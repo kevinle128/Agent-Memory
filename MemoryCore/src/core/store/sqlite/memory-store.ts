@@ -2351,56 +2351,66 @@ export class VectorStore implements IMemoryStore {
   /**
    * Get the total number of L0 message records matching optional filters.
    *
-   * **Fault-tolerant**: returns 0 on failure.
+   * **Fault-tolerant**: returns 0 on failure. Session presence uses countL0Exact, which throws.
    */
   countL0(filter?: L0CountFilter): number {
     if (this.degraded) return 0;
     try {
-      const conditions: string[] = [];
-      const params: SQLInputValue[] = [];
-
-      if (filter?.sessionId) {
-        conditions.push("(session_key = ? OR session_id = ?)");
-        params.push(filter.sessionId, filter.sessionId);
-      }
-      if (filter?.teamId !== undefined) {
-        conditions.push("team_id = ?");
-        params.push(filter.teamId);
-      }
-      if (filter?.userId !== undefined) {
-        conditions.push("user_id = ?");
-        params.push(filter.userId);
-      }
-      if (filter?.agentId !== undefined) {
-        conditions.push("agent_id = ?");
-        params.push(filter.agentId);
-      }
-      if (filter?.taskId !== undefined) {
-        conditions.push("task_id = ?");
-        params.push(filter.taskId);
-      }
-      if (filter?.timeStartMs !== undefined) {
-        conditions.push("timestamp >= ?");
-        params.push(filter.timeStartMs);
-      }
-      if (filter?.timeEndMs !== undefined) {
-        conditions.push("timestamp <= ?");
-        params.push(filter.timeEndMs);
-      }
-
-      const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-      const row = this.db
-        .prepare(`SELECT COUNT(*) AS cnt FROM l0_conversations ${where}`)
-        .get(...params) as { cnt: number } | undefined;
-      const total = row?.cnt ?? 0;
-      this.logger?.debug?.(`${TAG} [L0-count] total=${total}`);
-      return total;
+      return this.queryL0Count(filter);
     } catch (err) {
       this.logger?.warn(
         `${TAG} countL0 failed (non-fatal, returning 0): ${err instanceof Error ? err.message : String(err)}`,
       );
       return 0;
     }
+  }
+
+  /** countL0's query, but a closed database or degraded store throws instead of looking like zero rows. */
+  countL0Exact(filter?: L0CountFilter): number {
+    if (this.degraded) throw new Error(`${TAG} countL0Exact refused: store is degraded`);
+    return this.queryL0Count(filter);
+  }
+
+  private queryL0Count(filter?: L0CountFilter): number {
+    const conditions: string[] = [];
+    const params: SQLInputValue[] = [];
+
+    if (filter?.sessionId) {
+      conditions.push("(session_key = ? OR session_id = ?)");
+      params.push(filter.sessionId, filter.sessionId);
+    }
+    if (filter?.teamId !== undefined) {
+      conditions.push("team_id = ?");
+      params.push(filter.teamId);
+    }
+    if (filter?.userId !== undefined) {
+      conditions.push("user_id = ?");
+      params.push(filter.userId);
+    }
+    if (filter?.agentId !== undefined) {
+      conditions.push("agent_id = ?");
+      params.push(filter.agentId);
+    }
+    if (filter?.taskId !== undefined) {
+      conditions.push("task_id = ?");
+      params.push(filter.taskId);
+    }
+    if (filter?.timeStartMs !== undefined) {
+      conditions.push("timestamp >= ?");
+      params.push(filter.timeStartMs);
+    }
+    if (filter?.timeEndMs !== undefined) {
+      conditions.push("timestamp <= ?");
+      params.push(filter.timeEndMs);
+    }
+
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM l0_conversations ${where}`)
+      .get(...params) as { cnt: number } | undefined;
+    const total = row?.cnt ?? 0;
+    this.logger?.debug?.(`${TAG} [L0-count] total=${total}`);
+    return total;
   }
 
   // ── Re-index operations ──────────────────────────────────

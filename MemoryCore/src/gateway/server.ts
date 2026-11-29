@@ -1031,6 +1031,7 @@ export class TdaiGateway {
             // 数据源来自 config.upstream.supportedAgents。空数组 → 不 seed,
             // Proxy 拉到 items=[] 走"零行 fallback",行为等同 v1(全走全局 upstream)。
             getSupportedAgents: () => this.config.upstream.supportedAgents,
+            resolveMemoryStore: (instanceId) => this.resolveMemoryStoreForInstance(instanceId),
           },
         );
         if (handledInternal) return;

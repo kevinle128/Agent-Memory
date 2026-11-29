@@ -8,7 +8,8 @@
  * - Filter expressions for scalar field queries
  * - Time fields stored as uint64 epoch ms (ISO ↔ epoch conversion internal)
  *
- * All methods are fault-tolerant: return empty/false on error, never throw.
+ * Data methods are fault-tolerant: return empty/false on error, never throw.
+ * countL0Exact is the exception: a degraded store or a failed count throws.
  */
 
 import type { MemoryRecord } from "../../record/l1-writer.js";
@@ -1300,30 +1301,39 @@ export class TcvdbMemoryStore implements IMemoryStore {
 
   async countL0(filter?: L0CountFilter): Promise<number> {
     try {
-      await this._ensureInit();
-      if (this.degraded) return 0;
-      const conditions: string[] = [];
-      if (filter?.sessionId) {
-        const sid = escapeFilterString(filter.sessionId);
-        conditions.push(`(session_key = "${sid}" or session_id = "${sid}")`);
-      }
-      conditions.push(...buildIsolationConditions({
-        teamId: filter?.teamId,
-        userId: filter?.userId,
-        agentId: filter?.agentId,
-        taskId: filter?.taskId,
-      }));
-      if (filter?.timeStartMs !== undefined) {
-        conditions.push(`recorded_at_ms >= ${filter.timeStartMs}`);
-      }
-      if (filter?.timeEndMs !== undefined) {
-        conditions.push(`recorded_at_ms <= ${filter.timeEndMs}`);
-      }
-      return await this.client.count(this.l0Collection, joinFilter(conditions));
+      return await this.countL0Exact(filter);
     } catch (err) {
       this.logger?.warn(`${TAG} [L0-count] FAILED: ${err instanceof Error ? err.message : String(err)}`);
       return 0;
     }
+  }
+
+  /** The time window is `timestamp`, same as SQLite and MongoDB. A failed read throws. */
+  async countL0Exact(filter?: L0CountFilter): Promise<number> {
+    await this._ensureInit();
+    if (this.degraded) throw new Error(`${TAG} countL0Exact refused: store is degraded`);
+    return await this.client.count(this.l0Collection, this.l0CountFilter(filter));
+  }
+
+  private l0CountFilter(filter?: L0CountFilter): string | undefined {
+    const conditions: string[] = [];
+    if (filter?.sessionId) {
+      const sid = escapeFilterString(filter.sessionId);
+      conditions.push(`(session_key = "${sid}" or session_id = "${sid}")`);
+    }
+    conditions.push(...buildIsolationConditions({
+      teamId: filter?.teamId,
+      userId: filter?.userId,
+      agentId: filter?.agentId,
+      taskId: filter?.taskId,
+    }));
+    if (filter?.timeStartMs !== undefined) {
+      conditions.push(`timestamp >= ${filter.timeStartMs}`);
+    }
+    if (filter?.timeEndMs !== undefined) {
+      conditions.push(`timestamp <= ${filter.timeEndMs}`);
+    }
+    return joinFilter(conditions);
   }
 
   async queryL0ForL1(sessionKey: string, afterRecordedAtMs?: number, limit = 50): Promise<L0QueryRow[]> {

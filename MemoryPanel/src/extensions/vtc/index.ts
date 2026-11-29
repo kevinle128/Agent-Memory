@@ -48,6 +48,7 @@ export const vtcExtension: PanelExtension<VtcConfig> = {
       audit: ctx.audit,
       logger: ctx.logger,
       keyTtlDays: config.keyTtlDays,
+      renewLeadMs: SWEEP_INTERVAL_MS,
     });
 
     const replay = new ReplayGuard();
@@ -104,9 +105,29 @@ export const vtcExtension: PanelExtension<VtcConfig> = {
       ctx.http.beforePages((app) => registerPublicUrlRedirect(app, config.publicBaseUrl));
     }
 
+    let renewing = false;
+    const renewDeviceKeys = () => {
+      if (renewing) return;
+      renewing = true;
+      // A failed pass leaves the key for the next tick. The lead matches this interval, so a slightly late timer still extends it before the 401 gap.
+      void keys
+        .renewDue(instanceId)
+        .catch((err: unknown) => {
+          ctx.logger.warn('vtc key renew sweep failed', { code: err instanceof Error ? err.name : 'unexpected' });
+        })
+        .finally(() => {
+          renewing = false;
+        });
+    };
     let timer: NodeJS.Timeout | undefined;
     return {
       async start() {
+        // Verify first. A failed start does not call stop(), so a timer armed before this check would keep renewing.
+        if (!(await ctx.meta.system.verify(instanceId))) {
+          throw new Error(
+            'no system admin user key in Core: make the instance api_key one, or set PANEL_EXTENSIONS_SYSTEM_USER_KEY',
+          );
+        }
         timer = setInterval(() => {
           nonces.sweep();
           replay.sweep();
@@ -115,13 +136,10 @@ export const vtcExtension: PanelExtension<VtcConfig> = {
           void claims.sweepExpired().catch((err: unknown) => {
             ctx.logger.warn('vtc claim sweep failed', { code: err instanceof Error ? err.name : 'unexpected' });
           });
+          renewDeviceKeys();
         }, SWEEP_INTERVAL_MS);
         timer.unref();
-        if (!(await ctx.meta.system.verify(instanceId))) {
-          throw new Error(
-            'no system admin user key in Core: make the instance api_key one, or set PANEL_EXTENSIONS_SYSTEM_USER_KEY',
-          );
-        }
+        renewDeviceKeys();
       },
       async stop() {
         if (timer) clearInterval(timer);

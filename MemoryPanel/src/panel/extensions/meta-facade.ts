@@ -218,6 +218,22 @@ export function createMetaFacade(deps: PanelDeps): MetaFacade {
         await call(instanceId, 'user-key/revoke', { key_id: keyId });
       },
     },
+    sessions: {
+      async hasSession(instanceId, input) {
+        const envelope = await deps.kernelHttp.postEnvelope(
+          '/v3/internal/meta/user/has-session',
+          { user_id: input.userId, since: input.since.toISOString(), until: input.until.toISOString() },
+          toKernelCredentials(context(instanceId), { timeoutMs: deps.config.metadataRemoteTimeoutMs }, { omitUserKey: true }),
+          { logBodies: false },
+        );
+        if (envelope.code !== 0) throw new MetaError(errorCode(envelope), envelope.message);
+        const data = envelope.data as { has_session?: unknown } | null;
+        if (typeof data?.has_session !== 'boolean') {
+          throw new MetaError('kernel_error', 'user/has-session returned no decision');
+        }
+        return data.has_session;
+      },
+    },
     teams: {
       async get(instanceId, teamId) {
         const data = (await callOrNull(instanceId, 'team/get', { team_id: teamId }, NOT_FOUND)) as Row | null;

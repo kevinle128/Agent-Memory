@@ -185,6 +185,7 @@ export class MongoMemoryStore implements IMemoryStore {
         { key: { session_key: 1, recorded_at_ms: 1 } },
         { key: { session_id: 1 } },
         { key: { team_id: 1, agent_id: 1, user_id: 1 } },
+        { key: { user_id: 1, timestamp: 1 } },
       ]),
       db.collection(COLLECTIONS.L1).createIndexes([
         { key: { updated_time_ms: 1 } },
@@ -499,6 +500,13 @@ export class MongoMemoryStore implements IMemoryStore {
   // ════════════════════════════════════════════════════════
 
   async countL0(filter?: L0CountFilter): Promise<number> {
+    const coll = await this.coll(COLLECTIONS.L0);
+    return coll.countDocuments(this.l0CountQuery(filter) as never);
+  }
+
+  /** Same timestamp window as countL0. A degraded store or a failed query throws. */
+  async countL0Exact(filter?: L0CountFilter): Promise<number> {
+    if (this.degraded) throw new Error(`${TAG} countL0Exact refused: store is degraded`);
     const coll = await this.coll(COLLECTIONS.L0);
     return coll.countDocuments(this.l0CountQuery(filter) as never);
   }

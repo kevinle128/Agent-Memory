@@ -15,6 +15,8 @@ export interface DeviceRecord {
   encryptedKey?: string;
   /** SHA-256 of a device key, to recognise it at logout without keeping it. */
   keyHash?: string;
+  /** Set by logout. A later login replaces the row, so the flag does not survive a new key. */
+  loggedOutAt?: string;
 }
 
 export interface DeviceFile {
@@ -38,6 +40,13 @@ export class DeviceStore {
     return this.doc
       .read()
       .devices.filter((r) => r.instanceId === instanceId && r.coreUserId === coreUserId)
+      .map((r) => ({ ...r }));
+  }
+
+  list(instanceId: string): DeviceRecord[] {
+    return this.doc
+      .read()
+      .devices.filter((r) => r.instanceId === instanceId)
       .map((r) => ({ ...r }));
   }
 

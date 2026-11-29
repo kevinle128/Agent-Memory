@@ -1289,6 +1289,14 @@ upsert 知识明细（幂等）。
 
 **响应** `data`：`{ items, total, limit, offset }`。
 
+### POST /v3/internal/meta/user/has-session
+
+某 `user_id` 在闭区间 `[since, until]`（ISO datetime，对应 L0 的 `timestamp`，SQLite / MongoDB / TCVDB 都按这个字段过滤）内是否至少有一条 L0。读的是 `countL0Exact`：store 不存在、没有该方法、`isDegraded()`，或底层查询失败（库已关闭、网络错误）时返回 `503` `store_unavailable`。`countL0` 对旧调用方仍可在失败时返回 0，这条路由不会把那种 0 当成“没有会话”。
+
+**请求体**：`user_id`、`since`、`until`。
+
+**响应** `data`：`{ has_session: boolean }`。
+
 ### POST /v3/internal/meta/instance-upstream/list
 
 InstanceUpstreamConfig v2 的 §6.D 接口：Proxy 拉该实例全量组配置（**api_key 明文**），响应同时触发 default 组 seed。
