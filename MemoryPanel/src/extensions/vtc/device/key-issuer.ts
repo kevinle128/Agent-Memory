@@ -27,6 +27,8 @@ function sameDigest(a: string, b: string): boolean {
 type Audit = (event: string, fields?: Record<string, unknown>) => void;
 
 const DAY_MS = 86_400_000;
+const SESSION_LOOKBACK_MS = 5 * DAY_MS;
+const DEFAULT_RENEW_LEAD_MS = 60_000;
 // A key that is already gone or the user's last one is not a failure of the swap.
 const IGNORED_REVOKE_CODES = new Set(['user_key_not_found', 'last_key_cannot_revoke']);
 
@@ -36,6 +38,8 @@ const IGNORED_REVOKE_CODES = new Set(['user_key_not_found', 'last_key_cannot_rev
  */
 export class KeyIssuer {
   private readonly now: () => Date;
+  /** Keys that were already expired at this moment are never auto-renewed. */
+  private readonly startedAtMs: number;
   // Per user: two logins at once must not each create a key, or one of them would be left untracked.
   private readonly queues = new Map<string, Promise<unknown>>();
 
@@ -47,10 +51,13 @@ export class KeyIssuer {
       audit: Audit;
       logger: ExtensionLogger;
       keyTtlDays: number;
+      /** How early, and how slightly late, a sweep may still extend a device key. Matches the extension timer. */
+      renewLeadMs?: number;
       now?: () => Date;
     },
   ) {
     this.now = deps.now ?? (() => new Date());
+    this.startedAtMs = this.now().getTime();
   }
 
   /** One tracked Core key per user for Panel web sessions, renewed at each web login. */
@@ -168,7 +175,8 @@ export class KeyIssuer {
       const live = key?.expires_at == null || Date.parse(key.expires_at) > now.getTime();
       if (key && key.status === 'active' && key.user_id === coreUserId && live) {
         await meta.keys.update(instanceId, row.keyId, { expiresAt });
-        await devices.upsert({ ...row, deviceName: req.deviceName, expiresAt: expiresIso, lastLoginAt: loginIso });
+        const { loggedOutAt: _loggedOut, ...kept } = row;
+        await devices.upsert({ ...kept, deviceName: req.deviceName, expiresAt: expiresIso, lastLoginAt: loginIso });
         return { renewed: true as const, key_id: row.keyId, expires_at: expiresIso };
       }
     }
@@ -218,7 +226,7 @@ export class KeyIssuer {
       if (!row.keyHash || !sameDigest(row.keyHash, keyDigest(userKey))) return 'invalid_key' as const;
       const now = this.now();
       await meta.keys.update(instanceId, row.keyId, { expiresAt: now });
-      await devices.upsert({ ...row, expiresAt: now.toISOString() });
+      await devices.upsert({ ...row, expiresAt: now.toISOString(), loggedOutAt: now.toISOString() });
       audit('vtc.key.expired', { key_id: row.keyId });
       return 'ok' as const;
     });
@@ -235,6 +243,9 @@ export class KeyIssuer {
     for (const row of devices.listForUser(instanceId, coreUserId)) {
       // A live key of the current install is kept (create first, revoke second); a dead one frees its slot now.
       if (Date.parse(row.expiresAt) > time) continue;
+      // Still inside the auto-renew grace: a sweep that is a few seconds late must be able to extend it.
+      // Logged-out keys and keys that were already dead at startup are not in that window.
+      if (this.eligibleForAutoRenew(row, time)) continue;
       try {
         await meta.keys.revoke(instanceId, row.keyId);
       } catch (err) {
@@ -254,6 +265,61 @@ export class KeyIssuer {
       count += 1;
     }
     if (count > 0) audit('vtc.key.pruned', { count });
+  }
+
+  /**
+   * Extends tracked device keys that are about to expire, or have just expired, when the user still
+   * has an Agent-Memory session in the five days before that expiry. The same key id is kept.
+   * A Core error leaves the row untouched so the next sweep can try again while the window is open.
+   */
+  renewDue(instanceId: string): Promise<void> {
+    const userIds = [...new Set(this.deps.devices.list(instanceId).map((row) => row.coreUserId))];
+    return userIds.reduce(
+      (chain, coreUserId) => chain.then(() => this.serialized(instanceId, coreUserId, () => this.renewUser(instanceId, coreUserId))),
+      Promise.resolve(),
+    );
+  }
+
+  private async renewUser(instanceId: string, coreUserId: string): Promise<void> {
+    const nowMs = this.now().getTime();
+    for (const row of this.deps.devices.listForUser(instanceId, coreUserId)) {
+      if (!this.eligibleForAutoRenew(row, nowMs)) continue;
+      const expiresAtMs = Date.parse(row.expiresAt);
+      try {
+        const hasSession = await this.deps.meta.sessions.hasSession(instanceId, {
+          userId: coreUserId,
+          since: new Date(expiresAtMs - SESSION_LOOKBACK_MS),
+          until: new Date(expiresAtMs),
+        });
+        if (!hasSession) continue;
+        const key = await this.deps.meta.keys.get(instanceId, row.keyId);
+        if (!key || key.status !== 'active' || key.user_id !== coreUserId) continue;
+        const current = this.deps.devices.find(instanceId, coreUserId, row.installId);
+        if (!current || current.keyId !== row.keyId || current.loggedOutAt) continue;
+        const desiredMs = Math.max(expiresAtMs, nowMs) + this.deps.keyTtlDays * DAY_MS;
+        const coreMs = key.expires_at ? Date.parse(key.expires_at) : Number.NaN;
+        const nextMs = Number.isFinite(coreMs) && coreMs >= desiredMs ? coreMs : desiredMs;
+        if (!(Number.isFinite(coreMs) && coreMs >= desiredMs)) {
+          await this.deps.meta.keys.update(instanceId, row.keyId, { expiresAt: new Date(nextMs) });
+        }
+        const { loggedOutAt: _loggedOut, ...kept } = current;
+        await this.deps.devices.upsert({ ...kept, expiresAt: new Date(nextMs).toISOString() });
+        this.deps.audit('vtc.key.auto_renewed', { key_id: row.keyId });
+      } catch (err) {
+        this.deps.logger.warn('vtc key renew deferred', {
+          code: err instanceof MetaError ? err.code : 'unexpected',
+        });
+      }
+    }
+  }
+
+  /** Device keys only, still inside one sweep of expiry, and not logged out or already dead at startup. */
+  private eligibleForAutoRenew(row: { installId: string; expiresAt: string; loggedOutAt?: string }, nowMs: number): boolean {
+    if (row.installId === WEB_INSTALL_ID || row.loggedOutAt) return false;
+    const expiresAtMs = Date.parse(row.expiresAt);
+    if (!Number.isFinite(expiresAtMs) || expiresAtMs <= this.startedAtMs) return false;
+    const lead = this.deps.renewLeadMs ?? DEFAULT_RENEW_LEAD_MS;
+    return nowMs >= expiresAtMs - lead && nowMs <= expiresAtMs + lead;
   }
 
   /** Best effort: the caller already holds a working key, so a failed revoke must not fail the login. */

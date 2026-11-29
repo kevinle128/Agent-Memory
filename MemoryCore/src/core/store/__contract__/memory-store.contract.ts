@@ -131,6 +131,7 @@ export function runMemoryStoreContract(harness: MemoryStoreContractHarness): voi
         expect(await store.upsertL0(makeL0("l0-b", "A second conversation message"))).toBe(true);
 
         expect(await store.countL0()).toBe(2);
+        if (store.countL0Exact) expect(await store.countL0Exact()).toBe(2);
 
         const rows = await store.queryL0ForL1("sk-contract");
         expect(rows.length).toBe(2);

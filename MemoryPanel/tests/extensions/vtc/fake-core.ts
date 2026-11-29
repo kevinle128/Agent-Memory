@@ -82,6 +82,8 @@ export function createFakeCore(options: { now?: () => Date } = {}) {
   const agents: FakeAgent[] = [];
   const calls: FakeCall[] = [];
   const failures = new Map<string, number>();
+  const degraded = new Map<string, number>();
+  const sessions: Array<{ user_id: string; at: number }> = [];
 
   function newKey(userId: string, name: string, expiresAt: string | null, isDefault: boolean, value?: string): FakeKey {
     const key: FakeKey = {
@@ -271,6 +273,13 @@ export function createFakeCore(options: { now?: () => Date } = {}) {
     failNext(action: string, times = 1): void {
       failures.set(action, times);
     },
+    /** The next has-session check answers 503, the way a degraded memory store does. */
+    degradeNext(action: string, times = 1): void {
+      degraded.set(action, times);
+    },
+    addSession(userId: string, at: Date): void {
+      sessions.push({ user_id: userId, at: at.getTime() });
+    },
     /** Replaces the Core ports of the deps; the facade reads them at call time. */
     install(deps: PanelDeps): void {
       deps.metaKernel = {
@@ -280,6 +289,24 @@ export function createFakeCore(options: { now?: () => Date } = {}) {
       } as unknown as PanelDeps['metaKernel'];
       deps.kernelHttp = {
         postEnvelope: vi.fn(async (path: string, body: Record<string, unknown>, cred: { userKey?: string }) => {
+          if (path === '/v3/internal/meta/user/has-session') {
+            calls.push({ action: 'internal/user/has-session', body, ...(cred.userKey ? { userKey: cred.userKey } : {}) });
+            const down = degraded.get('internal/user/has-session') ?? 0;
+            if (down > 0) {
+              degraded.set('internal/user/has-session', down - 1);
+              return { code: 503, message: 'store_unavailable: memory store is not ready', request_id: 'req', data: null };
+            }
+            const missed = failures.get('internal/user/has-session') ?? 0;
+            if (missed > 0) {
+              failures.set('internal/user/has-session', missed - 1);
+              throw new Error('fetch failed');
+            }
+            const since = Date.parse(text(body.since));
+            const until = Date.parse(text(body.until));
+            const userId = text(body.user_id);
+            const has = sessions.some((s) => s.user_id === userId && s.at >= since && s.at <= until);
+            return { code: 0, message: 'ok', request_id: 'req', data: { has_session: has } };
+          }
           if (path === '/v3/internal/meta/user/list-by-instance') {
             // The internal listing returns full entities, password hash included.
             calls.push({ action: 'internal/user/list-by-instance', body });
@@ -317,6 +344,11 @@ export function createFakeCore(options: { now?: () => Date } = {}) {
     },
     addMember(teamId: string, userId: string, role = 'member', status = 'active'): void {
       members.push({ team_id: teamId, user_id: userId, role, status });
+    },
+    /** An active device key. The value stays inside the fake Core. */
+    seedKey(userId: string, input: { name: string; expiresAt: string | null }): { key_id: string; expires_at: string | null } {
+      const key = newKey(userId, input.name, input.expiresAt, false);
+      return { key_id: key.key_id, expires_at: key.expires_at };
     },
     /** Adds active untracked keys, for example to reach Core's cap. */
     addKeys(userId: string, count: number): void {

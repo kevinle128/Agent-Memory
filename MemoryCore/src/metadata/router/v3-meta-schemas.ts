@@ -417,6 +417,13 @@ export const internalListUsersByInstanceSchema = z.object({
   user_ids: optionalUserIdsFilter,
 }).merge(paginationInputSchema);
 
+/** internal：某用户在一段时间内是否有 L0 会话。since/until 为 ISO datetime，闭区间。 */
+export const userHasSessionSchema = z.object({
+  user_id: nonEmpty,
+  since: z.string().datetime({ offset: true }),
+  until: z.string().datetime({ offset: true }),
+});
+
 /** 路由 → schema 映射（55 公开接口）。 */
 // ── ConfigParam（v3.2）──
 export const instanceQuotaGetSchema = z.object({});

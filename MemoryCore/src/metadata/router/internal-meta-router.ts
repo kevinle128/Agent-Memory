@@ -15,7 +15,7 @@ import type { Logger } from "../../core/types.js";
 import { MetadataService, MetadataError } from "../service/metadata-service.js";
 import { extractInstanceId, normalizeInstanceIdForRoute } from "./instance.js";
 import { resolvePagination } from "./pagination.js";
-import { internalListUsersByInstanceSchema, initAdminSchema, instanceUpstreamInternalListSchema, subscriptionPoolAccountsListSchema, subscriptionPoolAccountCheckSchema, subscriptionPoolRefreshSchema, subscriptionPoolReportSchema, supportedAgentsSchema } from "./v3-meta-schemas.js";
+import { internalListUsersByInstanceSchema, initAdminSchema, instanceUpstreamInternalListSchema, subscriptionPoolAccountsListSchema, subscriptionPoolAccountCheckSchema, subscriptionPoolRefreshSchema, subscriptionPoolReportSchema, supportedAgentsSchema, userHasSessionSchema } from "./v3-meta-schemas.js";
 import {
   createMetaApiTraceContext,
   logMetaApiEntry,
@@ -32,6 +32,12 @@ export const V3_INTERNAL_PREFIX = "/v3/internal/meta";
 
 const TAG = "[META-V3-INTERNAL]";
 
+/** The slice of the memory store this route reads. countL0 can report 0 for a failed query, so this route uses countL0Exact. */
+interface SessionCountStore {
+  isDegraded?: () => boolean;
+  countL0Exact?(filter?: { userId?: string; timeStartMs?: number; timeEndMs?: number }): number | Promise<number>;
+}
+
 export interface InternalMetaRouterDeps {
   getMetadataService: (instanceId: string) => MetadataService | undefined | Promise<MetadataService | undefined>;
   logger: Logger;
@@ -40,10 +46,16 @@ export interface InternalMetaRouterDeps {
    * 与 v3-meta-router 的 deps.getSupportedAgents 是同一份数据(Core 启动时从 gateway yaml 读)。
    */
   getSupportedAgents: () => import("../types.js").SupportedAgent[];
+  /**
+   * L0 store for this instance: the pool in service mode, the core store when standalone.
+   * Absent, failing, or degraded means the caller must retry — a count of 0 is not proof of no session.
+   */
+  resolveMemoryStore?: (instanceId: string) => Promise<SessionCountStore | undefined>;
 }
 
 interface InternalRuntimeDeps {
   getSupportedAgents: () => import("../types.js").SupportedAgent[];
+  resolveMemoryStore?: (instanceId: string) => Promise<SessionCountStore | undefined>;
 }
 
 type InternalHandler = (
@@ -137,7 +149,44 @@ const routeTable: Record<string, InternalHandler> = {
     supportedAgentsSchema,
     async (_d, runtime) => ({ items: runtime.getSupportedAgents() }),
   ),
+  // A missing, degraded, or failing L0 read is 503. countL0 hides those failures as 0.
+  [`${V3_INTERNAL_PREFIX}/user/has-session`]: async (body, _svc, instanceId, requestId, runtime) => {
+    const parsed = userHasSessionSchema.safeParse(body);
+    if (!parsed.success) return errorEnvelope(400, formatZodError(parsed.error), requestId);
+    const sinceMs = Date.parse(parsed.data.since);
+    const untilMs = Date.parse(parsed.data.until);
+    if (!Number.isFinite(sinceMs) || !Number.isFinite(untilMs) || sinceMs > untilMs) {
+      return errorEnvelope(400, "invalid_session_window", requestId);
+    }
+    return sessionPresence(runtime, instanceId, parsed.data.user_id, sinceMs, untilMs, requestId);
+  },
 };
+
+const STORE_UNAVAILABLE = "store_unavailable: memory store is not ready";
+
+async function sessionPresence(
+  runtime: InternalRuntimeDeps,
+  instanceId: string,
+  userId: string,
+  sinceMs: number,
+  untilMs: number,
+  requestId: string,
+): Promise<ApiResponseEnvelope> {
+  let store: SessionCountStore | undefined;
+  try {
+    store = await runtime.resolveMemoryStore?.(instanceId);
+  } catch {
+    return errorEnvelope(503, STORE_UNAVAILABLE, requestId);
+  }
+  if (!store?.countL0Exact || store.isDegraded?.()) return errorEnvelope(503, STORE_UNAVAILABLE, requestId);
+  try {
+    const count = await store.countL0Exact({ userId, timeStartMs: sinceMs, timeEndMs: untilMs });
+    if (!Number.isFinite(count) || count < 0) return errorEnvelope(503, STORE_UNAVAILABLE, requestId);
+    return successEnvelope({ has_session: count > 0 }, requestId);
+  } catch {
+    return errorEnvelope(503, STORE_UNAVAILABLE, requestId);
+  }
+}
 
 /**
  * 免 `x-tdai-service-id` 的内部路由。
@@ -249,7 +298,10 @@ export async function handleInternalMetaRoute(
       async () => {
         logMetaApiEntry(traceCtx, body);
         deps.logger.debug?.(`${TAG} ${pathname} instance=${instanceId}`);
-        const runtime: InternalRuntimeDeps = { getSupportedAgents: deps.getSupportedAgents };
+        const runtime: InternalRuntimeDeps = {
+          getSupportedAgents: deps.getSupportedAgents,
+          resolveMemoryStore: deps.resolveMemoryStore,
+        };
         const envelope = await handler(body, svc, instanceId, requestId, runtime);
         const httpStatus = envelope.code === 0 ? 200 : envelope.code >= 400 && envelope.code < 600 ? envelope.code : 200;
         logMetaApiResponse(traceCtx, envelope, httpStatus);

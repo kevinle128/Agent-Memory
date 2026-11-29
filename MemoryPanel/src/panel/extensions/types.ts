@@ -138,6 +138,10 @@ export interface MetaFacade {
     update(instanceId: string, keyId: string, input: { expiresAt: Date }): Promise<void>;
     revoke(instanceId: string, keyId: string): Promise<void>;
   };
+  sessions: {
+    /** True when this user has at least one L0 session in the inclusive window. Throws when Core cannot answer. */
+    hasSession(instanceId: string, input: { userId: string; since: Date; until: Date }): Promise<boolean>;
+  };
   teams: {
     get(instanceId: string, teamId: string): Promise<{ team_id: string; name: string; owner_user_id: string } | null>;
     /**

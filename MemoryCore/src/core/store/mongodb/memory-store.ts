@@ -503,6 +503,13 @@ export class MongoMemoryStore implements IMemoryStore {
     return coll.countDocuments(this.l0CountQuery(filter) as never);
   }
 
+  /** Same timestamp window as countL0. A degraded store or a failed query throws. */
+  async countL0Exact(filter?: L0CountFilter): Promise<number> {
+    if (this.degraded) throw new Error(`${TAG} countL0Exact refused: store is degraded`);
+    const coll = await this.coll(COLLECTIONS.L0);
+    return coll.countDocuments(this.l0CountQuery(filter) as never);
+  }
+
   private l0CountQuery(filter?: L0CountFilter): Record<string, unknown> {
     const q: Record<string, unknown> = {};
     if (!filter) return q;
