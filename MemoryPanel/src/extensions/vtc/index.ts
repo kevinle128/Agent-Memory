@@ -105,11 +105,19 @@ export const vtcExtension: PanelExtension<VtcConfig> = {
       ctx.http.beforePages((app) => registerPublicUrlRedirect(app, config.publicBaseUrl));
     }
 
+    let renewing = false;
     const renewDeviceKeys = () => {
+      if (renewing) return;
+      renewing = true;
       // A failed pass leaves the key for the next tick. The lead matches this interval, so a slightly late timer still extends it before the 401 gap.
-      void keys.renewDue(instanceId).catch((err: unknown) => {
-        ctx.logger.warn('vtc key renew sweep failed', { code: err instanceof Error ? err.name : 'unexpected' });
-      });
+      void keys
+        .renewDue(instanceId)
+        .catch((err: unknown) => {
+          ctx.logger.warn('vtc key renew sweep failed', { code: err instanceof Error ? err.name : 'unexpected' });
+        })
+        .finally(() => {
+          renewing = false;
+        });
     };
     let timer: NodeJS.Timeout | undefined;
     return {

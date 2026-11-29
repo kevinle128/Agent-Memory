@@ -71,4 +71,20 @@ describe("MongoDB session count", () => {
     (store as unknown as { degraded: boolean }).degraded = true;
     await expect(store.countL0Exact(filter)).rejects.toThrow(/degraded/);
   });
+
+  it("ensures a compound (user_id, timestamp) index on L0 for session presence queries", async () => {
+    const store = new MongoMemoryStore({ pool: {} as never, mongoConfig: {} as never });
+    const createdByCollection = new Map<string, Array<{ key: Record<string, number> }>>();
+    const fakeDb = {
+      collection: (name: string) => ({
+        createIndexes: async (specs: Array<{ key: Record<string, number> }>) => {
+          createdByCollection.set(name, specs);
+          return [];
+        },
+      }),
+    };
+    await (store as unknown as { ensureSupportingIndexes(db: unknown): Promise<void> }).ensureSupportingIndexes(fakeDb);
+    const l0Indexes = createdByCollection.get("l0_conversations") ?? [];
+    expect(l0Indexes).toContainEqual({ key: { user_id: 1, timestamp: 1 } });
+  });
 });

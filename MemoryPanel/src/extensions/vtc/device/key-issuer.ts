@@ -29,6 +29,7 @@ type Audit = (event: string, fields?: Record<string, unknown>) => void;
 const DAY_MS = 86_400_000;
 const SESSION_LOOKBACK_MS = 5 * DAY_MS;
 const DEFAULT_RENEW_LEAD_MS = 60_000;
+const RENEW_CONCURRENCY = 5;
 // A key that is already gone or the user's last one is not a failure of the swap.
 const IGNORED_REVOKE_CODES = new Set(['user_key_not_found', 'last_key_cannot_revoke']);
 
@@ -131,8 +132,14 @@ export class KeyIssuer {
   }
 
   /** Prunes ran-out keys first (Core counts them toward its cap), then creates; a full cap is a KeyLimitError. */
-  private async createKey(instanceId: string, coreUserId: string, name: string, expiresAt: Date) {
-    await this.prune(instanceId, coreUserId);
+  private async createKey(
+    instanceId: string,
+    coreUserId: string,
+    name: string,
+    expiresAt: Date,
+    replacingInstallId?: string,
+  ) {
+    await this.prune(instanceId, coreUserId, replacingInstallId);
     try {
       return await this.deps.meta.keys.create(instanceId, coreUserId, { name, expiresAt });
     } catch (err) {
@@ -181,7 +188,7 @@ export class KeyIssuer {
       }
     }
 
-    const created = await this.createKey(instanceId, coreUserId, `paseo:${req.deviceName}`, expiresAt);
+    const created = await this.createKey(instanceId, coreUserId, `paseo:${req.deviceName}`, expiresAt, req.installId);
     // Prune may already have revoked and dropped the old row (it had run out); do not revoke it twice.
     const replaced = row !== null && devices.find(instanceId, coreUserId, req.installId)?.keyId === row.keyId;
     try {
@@ -216,15 +223,36 @@ export class KeyIssuer {
     installId: string,
   ): Promise<'ok' | 'invalid_key' | 'unknown_device'> {
     if (installId === WEB_INSTALL_ID) return 'unknown_device';
+    const digest = keyDigest(userKey);
     const user = await this.deps.meta.auth.verify(instanceId, userKey);
-    if (!user) return 'invalid_key';
-    return this.serialized(instanceId, user.user_id, async () => {
+    // Core rejects keys that just passed expiresAt; allow logout inside the auto-renew grace so a sweep cannot revive them.
+    const coreUserId =
+      user?.user_id ??
+      this.deps.devices
+        .list(instanceId)
+        .find(
+          (r) =>
+            r.installId === installId &&
+            r.keyHash !== undefined &&
+            sameDigest(r.keyHash, digest) &&
+            this.eligibleForAutoRenew(r, this.now().getTime()),
+        )?.coreUserId;
+    if (!coreUserId) return 'invalid_key';
+    return this.serialized(instanceId, coreUserId, async () => {
       const { meta, devices, audit } = this.deps;
-      const row = devices.find(instanceId, user.user_id, installId);
+      const row = devices.find(instanceId, coreUserId, installId);
       if (!row) return 'unknown_device' as const;
       // Only the key this device holds may log it out; another key of the same user must not.
-      if (!row.keyHash || !sameDigest(row.keyHash, keyDigest(userKey))) return 'invalid_key' as const;
+      if (!row.keyHash || !sameDigest(row.keyHash, digest)) return 'invalid_key' as const;
       const now = this.now();
+      if (!user) {
+        if (row.loggedOutAt) return 'invalid_key' as const;
+        if (Date.parse(row.expiresAt) <= now.getTime() && !this.eligibleForAutoRenew(row, now.getTime())) {
+          return 'invalid_key' as const;
+        }
+        const key = await meta.keys.get(instanceId, row.keyId);
+        if (!key || key.status !== 'active' || key.user_id !== coreUserId) return 'invalid_key' as const;
+      }
       await meta.keys.update(instanceId, row.keyId, { expiresAt: now });
       await devices.upsert({ ...row, expiresAt: now.toISOString(), loggedOutAt: now.toISOString() });
       audit('vtc.key.expired', { key_id: row.keyId });
@@ -236,16 +264,17 @@ export class KeyIssuer {
    * Revokes the user's tracked keys that ran out and drops their rows. Core counts expired keys that are
    * still active toward its cap, so this runs before every create.
    */
-  protected async prune(instanceId: string, coreUserId: string): Promise<void> {
+  protected async prune(instanceId: string, coreUserId: string, replacingInstallId?: string): Promise<void> {
     const { meta, devices, logger, audit } = this.deps;
     const time = this.now().getTime();
     let count = 0;
     for (const row of devices.listForUser(instanceId, coreUserId)) {
       // A live key of the current install is kept (create first, revoke second); a dead one frees its slot now.
       if (Date.parse(row.expiresAt) > time) continue;
-      // Still inside the auto-renew grace: a sweep that is a few seconds late must be able to extend it.
+      // Still inside the auto-renew grace: a sweep that is a few seconds late must be able to extend it,
+      // unless this install is being replaced right now.
       // Logged-out keys and keys that were already dead at startup are not in that window.
-      if (this.eligibleForAutoRenew(row, time)) continue;
+      if (row.installId !== replacingInstallId && this.eligibleForAutoRenew(row, time)) continue;
       try {
         await meta.keys.revoke(instanceId, row.keyId);
       } catch (err) {
@@ -272,12 +301,25 @@ export class KeyIssuer {
    * has an Agent-Memory session in the five days before that expiry. The same key id is kept.
    * A Core error leaves the row untouched so the next sweep can try again while the window is open.
    */
-  renewDue(instanceId: string): Promise<void> {
-    const userIds = [...new Set(this.deps.devices.list(instanceId).map((row) => row.coreUserId))];
-    return userIds.reduce(
-      (chain, coreUserId) => chain.then(() => this.serialized(instanceId, coreUserId, () => this.renewUser(instanceId, coreUserId))),
-      Promise.resolve(),
-    );
+  async renewDue(instanceId: string): Promise<void> {
+    const nowMs = this.now().getTime();
+    const userIds = [
+      ...new Set(
+        this.deps.devices
+          .list(instanceId)
+          .filter((row) => this.eligibleForAutoRenew(row, nowMs))
+          .map((row) => row.coreUserId),
+      ),
+    ];
+    if (userIds.length === 0) return;
+    let next = 0;
+    const workers = Array.from({ length: Math.min(RENEW_CONCURRENCY, userIds.length) }, async () => {
+      while (next < userIds.length) {
+        const coreUserId = userIds[next++]!;
+        await this.serialized(instanceId, coreUserId, () => this.renewUser(instanceId, coreUserId));
+      }
+    });
+    await Promise.all(workers);
   }
 
   private async renewUser(instanceId: string, coreUserId: string): Promise<void> {

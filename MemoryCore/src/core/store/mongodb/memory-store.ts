@@ -185,6 +185,7 @@ export class MongoMemoryStore implements IMemoryStore {
         { key: { session_key: 1, recorded_at_ms: 1 } },
         { key: { session_id: 1 } },
         { key: { team_id: 1, agent_id: 1, user_id: 1 } },
+        { key: { user_id: 1, timestamp: 1 } },
       ]),
       db.collection(COLLECTIONS.L1).createIndexes([
         { key: { updated_time_ms: 1 } },

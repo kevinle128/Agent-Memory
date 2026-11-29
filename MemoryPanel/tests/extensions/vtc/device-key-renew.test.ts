@@ -305,4 +305,103 @@ describe('device key auto-renew', () => {
     await issuer.renewDue('default');
     expect(mutations(core).some((c) => c.action === 'user-key/update' && c.body.key_id === second.key_id)).toBe(false);
   });
+
+  it('allows logout during the post-expiry grace window so auto-renew cannot revive the key', async () => {
+    const { clock, core, devices, makeIssuer, user } = await setup();
+    const issuer = makeIssuer();
+    const issued = await issuer.issueDeviceKey('default', user.user_id, MAC);
+    if (issued.renewed) throw new Error('expected a new key');
+    const expiresAtMs = Date.parse(issued.expires_at);
+    core.addSession(user.user_id, new Date(expiresAtMs - DAY));
+
+    // Inside [expiresAt, expiresAt + LEAD]: Core auth/verify rejects the expired key, but logout must still succeed.
+    clock.now = new Date(expiresAtMs + 15_000);
+    expect(await issuer.expireDeviceKey('default', issued.key_value, MAC.installId)).toBe('ok');
+    const row = devices.find('default', user.user_id, MAC.installId)!;
+    expect(row.loggedOutAt).toBe(clock.now.toISOString());
+
+    // A second logout on the already-logged-out key is rejected, and renewDue must not revive it.
+    expect(await issuer.expireDeviceKey('default', issued.key_value, MAC.installId)).toBe('invalid_key');
+    core.calls.length = 0;
+    await issuer.renewDue('default');
+    expect(mutations(core)).toEqual([]);
+    expect(core.keysOf(user.user_id).find((k) => k.key_id === issued.key_id)!.expires_at).toBe(clock.now.toISOString());
+  });
+
+  it('rejects post-expiry logout once the grace window has passed or the key is revoked', async () => {
+    const { clock, core, meta, makeIssuer, user } = await setup();
+    const issuer = makeIssuer();
+    const issued = await issuer.issueDeviceKey('default', user.user_id, MAC);
+    if (issued.renewed) throw new Error('expected a new key');
+    const expiresAtMs = Date.parse(issued.expires_at);
+
+    // Revoked key inside grace window must still fail logout.
+    await meta.keys.revoke('default', issued.key_id);
+    clock.now = new Date(expiresAtMs + 10_000);
+    expect(await issuer.expireDeviceKey('default', issued.key_value, MAC.installId)).toBe('invalid_key');
+
+    // Key past grace window must fail logout.
+    const second = await issuer.issueDeviceKey('default', user.user_id, { ...MAC, installId: 'install-mac-02' });
+    if (second.renewed) throw new Error('expected a new key');
+    clock.now = new Date(Date.parse(second.expires_at) + LEAD + 1_000);
+    expect(await issuer.expireDeviceKey('default', second.key_value, 'install-mac-02')).toBe('invalid_key');
+  });
+
+  it('prunes the current device expired key at the active-key cap during the renew grace window', async () => {
+    vi.stubEnv('TDAI_USER_KEY_MAX_ACTIVE', '3');
+    const { clock, core, devices, makeIssuer, user } = await setup();
+    const issuer = makeIssuer();
+    const issued = await issuer.issueDeviceKey('default', user.user_id, MAC);
+    if (issued.renewed) throw new Error('expected a new key');
+    const other = await issuer.issueDeviceKey('default', user.user_id, { ...MAC, installId: 'install-other-01' });
+    if (other.renewed) throw new Error('expected a new key');
+    // Default key + MAC + other = 3 active keys (at cap).
+    expect(core.keysOf(user.user_id).filter((k) => k.status === 'active')).toHaveLength(3);
+
+    // Move into [expiresAt, expiresAt + LEAD] without an L0 session and re-authenticate on the same installId.
+    clock.now = new Date(Date.parse(issued.expires_at) + 10_000);
+    const replacement = await issuer.issueDeviceKey('default', user.user_id, { ...MAC, hasKey: true });
+    expect(replacement.renewed).toBe(false);
+    expect(replacement.key_id).not.toBe(issued.key_id);
+    expect(core.keysOf(user.user_id).find((k) => k.key_id === issued.key_id)!.status).toBe('revoked');
+    // The other device's key in the grace window must still be preserved.
+    expect(core.keysOf(user.user_id).find((k) => k.key_id === other.key_id)!.status).toBe('active');
+    expect(devices.find('default', user.user_id, 'install-other-01')!.keyId).toBe(other.key_id);
+  });
+
+  it('renews due users concurrently without letting one slow user stall another', async () => {
+    const { clock, core, meta, makeIssuer, user } = await setup();
+    const other = core.seedUser({ username: 'two' });
+    const issuer = makeIssuer();
+    const firstKey = await issuer.issueDeviceKey('default', user.user_id, MAC);
+    const secondKey = await issuer.issueDeviceKey('default', other.user_id, { ...MAC, installId: 'install-two-01' });
+    if (firstKey.renewed || secondKey.renewed) throw new Error('expected new keys');
+    const expiresAtMs = Date.parse(firstKey.expires_at);
+    core.addSession(user.user_id, new Date(expiresAtMs - DAY));
+    core.addSession(other.user_id, new Date(expiresAtMs - DAY));
+    clock.now = new Date(expiresAtMs - 10_000);
+
+    let releaseFirst!: () => void;
+    const firstBlocked = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const origHasSession = meta.sessions.hasSession.bind(meta.sessions);
+    vi.spyOn(meta.sessions, 'hasSession').mockImplementation(async (instanceId, query) => {
+      if (query.userId === user.user_id) await firstBlocked;
+      return origHasSession(instanceId, query);
+    });
+
+    const sweep = issuer.renewDue('default');
+    // The second user must complete renewal even while the first user's hasSession call is still pending.
+    await vi.waitFor(() => {
+      expect(core.keysOf(other.user_id).find((k) => k.key_id === secondKey.key_id)!.expires_at).toBe(
+        new Date(expiresAtMs + 7 * DAY).toISOString(),
+      );
+    });
+    releaseFirst();
+    await sweep;
+    expect(core.keysOf(user.user_id).find((k) => k.key_id === firstKey.key_id)!.expires_at).toBe(
+      new Date(expiresAtMs + 7 * DAY).toISOString(),
+    );
+  });
 });
