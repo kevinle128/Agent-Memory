@@ -1,5 +1,5 @@
 import type { Hono } from 'hono';
-import { isAllowedSkillAction } from '../../../api/skill-actions.js';
+import { isAllowedSkillAction, SKILL_USER_KEY_ACTIONS } from '../../../api/skill-actions.js';
 import type { PanelDeps } from '../../../panel-deps.js';
 import { validatePanelMetaHeaders } from '../../middleware/validate-panel-headers.js';
 import { respondControlError, respondEnvelope } from '../../envelope.js';
@@ -40,7 +40,7 @@ export function registerSkillProxyRoutes(api: Hono, deps: PanelDeps): void {
     const panelMeta = c.get('panelMeta');
     // The authenticated header is the only user key Core may see. A JSON
     // user_key cannot name a different user, and the web client may omit it.
-    if (action === 'local-inventory/replace' || action === 'local-inventory/list') {
+    if ((SKILL_USER_KEY_ACTIONS as readonly string[]).includes(action)) {
       body = { ...body, user_key: panelMeta.userKey };
     }
     const ctx: MetaCallContext = {

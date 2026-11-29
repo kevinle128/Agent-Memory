@@ -18,6 +18,9 @@ export const SKILL_LIST_ACTIONS = new Set([
   'versions/diff',
   'proposals/list',
   'local-inventory/list',
+  'team-catalog/list',
+  'team-catalog/get',
+  'usage/list',
 ]);
 
 export const SKILL_ACTIONS = [
@@ -45,6 +48,24 @@ export const SKILL_ACTIONS = [
   'conversation/add',
   'local-inventory/replace',
   'local-inventory/list',
+  'team-catalog/upsert',
+  'team-catalog/delete',
+  'team-catalog/list',
+  'team-catalog/get',
+  'usage/record',
+  'usage/list',
+] as const;
+
+/** Actions whose user_key is taken from the authenticated panel header. */
+export const SKILL_USER_KEY_ACTIONS = [
+  'local-inventory/replace',
+  'local-inventory/list',
+  'team-catalog/upsert',
+  'team-catalog/delete',
+  'team-catalog/list',
+  'team-catalog/get',
+  'usage/record',
+  'usage/list',
 ] as const;
 
 export type SkillAction = (typeof SKILL_ACTIONS)[number];

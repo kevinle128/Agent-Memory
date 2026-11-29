@@ -185,6 +185,60 @@ export const LOCAL_SKILL_INVENTORY_DDL = `
     ON local_skill_inventory(user_id, machine_id, present);
 `;
 
+/**
+ * One current package per (team_id, kind, name). File bytes live in
+ * SkillResourceStore; manifest_json keeps path, size, and the executable bit
+ * because readResource does not return that bit.
+ *
+ * CREATE TABLE IF NOT EXISTS leaves skills, proposals, and local inventory rows
+ * in place on an older database.
+ */
+export const TEAM_CATALOG_DDL = `
+  CREATE TABLE IF NOT EXISTS team_catalog_items (
+    item_id         TEXT PRIMARY KEY,
+    team_id         TEXT NOT NULL,
+    kind            TEXT NOT NULL,
+    name            TEXT NOT NULL,
+    description     TEXT NOT NULL DEFAULT '',
+    version         INTEGER NOT NULL,
+    content_hash    TEXT NOT NULL,
+    file_count      INTEGER NOT NULL,
+    total_bytes     INTEGER NOT NULL,
+    manifest_json   TEXT NOT NULL,
+    updated_by      TEXT NOT NULL,
+    created_at_ms   INTEGER NOT NULL,
+    updated_at_ms   INTEGER NOT NULL,
+    UNIQUE(team_id, kind, name)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_team_catalog_team
+    ON team_catalog_items(team_id, kind, name);
+`;
+
+/**
+ * One row is one usage event for the caller. UNIQUE(user_id, event_id) makes
+ * INSERT OR IGNORE the duplicate count.
+ */
+export const LOCAL_SKILL_USAGE_DDL = `
+  CREATE TABLE IF NOT EXISTS local_skill_usage_events (
+    usage_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id         TEXT NOT NULL,
+    event_id        TEXT NOT NULL,
+    machine_id      TEXT NOT NULL,
+    harness         TEXT NOT NULL,
+    source          TEXT NOT NULL,
+    skill_name      TEXT NOT NULL,
+    root_kind       TEXT,
+    relative_path   TEXT,
+    content_hash    TEXT,
+    used_at_ms      INTEGER NOT NULL,
+    UNIQUE(user_id, event_id)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_local_skill_usage_user_time
+    ON local_skill_usage_events(user_id, used_at_ms DESC, usage_id DESC);
+`;
+
 // ═════════════════════════════════════════════════════════════════════
 //  skill_fts — FTS5 虚拟表（仅索引 head 行）
 // ═════════════════════════════════════════════════════════════════════

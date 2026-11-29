@@ -3,7 +3,7 @@
  * The sqlite skill store keeps these rows. Other skill stores do not.
  */
 
-export const LOCAL_SKILL_HARNESSES = ["claude", "codex", "omp", "agy"] as const;
+export const LOCAL_SKILL_HARNESSES = ["claude", "codex", "omp", "agy", "cursor"] as const;
 export const LOCAL_SKILL_SOURCES = ["user", "project", "third_party_plugin"] as const;
 
 export type LocalSkillHarness = (typeof LOCAL_SKILL_HARNESSES)[number];

@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { describe, expect, it, vi } from 'vitest';
 import type { PanelDeps } from '../../src/panel/panel-deps.js';
+import { SKILL_USER_KEY_ACTIONS } from '../../src/panel/api/skill-actions.js';
 import { registerSkillProxyRoutes } from '../../src/panel/http/routes/skill/proxy.js';
 
 function proxyApp(invoke: ReturnType<typeof vi.fn>) {
@@ -32,7 +33,7 @@ async function post(api: Hono, action: string, body: Record<string, unknown>, us
 }
 
 describe('local inventory proxy user key', () => {
-  it.each(['local-inventory/list', 'local-inventory/replace'])(
+  it.each(SKILL_USER_KEY_ACTIONS)(
     'binds %s user_key to the authenticated header',
     async (action) => {
       const invoke = vi.fn(async () => ({ code: 0, message: 'ok', request_id: 'r', data: { items: [] } }));
