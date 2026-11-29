@@ -24,6 +24,8 @@ import {
   SKILL_PROPOSALS_DDL,
   PROPOSALS_ADDED_COLUMNS,
   LOCAL_SKILL_INVENTORY_DDL,
+  TEAM_CATALOG_DDL,
+  LOCAL_SKILL_USAGE_DDL,
   SKILL_FTS_DDL,
   SKILL_VEC_DDL_TEMPLATE,
   FTS_CONTENT_MAX,
@@ -47,6 +49,17 @@ import {
   type LocalSkillInventoryStore,
   type ReplaceLocalSkillInventoryInput,
 } from "../../skill/local-skill-inventory.js";
+import {
+  type ListLocalSkillUsageInput,
+  type LocalSkillUsageRow,
+  type LocalSkillUsageStore,
+  type RecordLocalSkillUsageInput,
+} from "../../skill/local-skill-usage.js";
+import {
+  type TeamCatalogKind,
+  type TeamCatalogRecord,
+  type TeamCatalogStore,
+} from "../../skill/team-catalog.js";
 import type {
   AppendVersionInput,
   ListSkillsOptions,
@@ -227,7 +240,7 @@ function toSkill(raw: SkillRowRaw): Skill {
 //  Store 实现
 // ═══════════════════════════════════════════════════════════════════════
 
-export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore {
+export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, TeamCatalogStore, LocalSkillUsageStore {
   private readonly db: DatabaseSync;
   private readonly dimensions: number;
   private readonly logger?: StoreLogger;
@@ -254,6 +267,8 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore {
     this.migrateProposalColumns();
     // New table only. This statement does not change skills or skill_change_proposals.
     this.db.exec(LOCAL_SKILL_INVENTORY_DDL);
+    this.db.exec(TEAM_CATALOG_DDL);
+    this.db.exec(LOCAL_SKILL_USAGE_DDL);
     // 迁移：删除旧版 (team_id, name) 唯一索引（v2 重构后改为 team_id + owner_agent_id + name）
     this.db.exec("DROP INDEX IF EXISTS uniq_skills_team_name_head");
     this.db.exec(SKILL_FTS_DDL);
@@ -1019,6 +1034,150 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore {
   }
 
   // ────────────────────────────────────────────────────────────────────
+  //  Team catalog metadata. File bytes stay in SkillResourceStore.
+  // ────────────────────────────────────────────────────────────────────
+
+  getTeamCatalogItem(teamId: string, kind: TeamCatalogKind, name: string): TeamCatalogRecord | null {
+    const row = this.db.prepare(
+      `SELECT item_id, team_id, kind, name, description, version, content_hash, file_count, total_bytes,
+              manifest_json, updated_by, created_at_ms, updated_at_ms
+         FROM team_catalog_items
+        WHERE team_id=? AND kind=? AND name=?`,
+    ).get(teamId, kind, name) as TeamCatalogRowRaw | undefined;
+    return row ? toTeamCatalogRecord(row) : null;
+  }
+
+  listTeamCatalogItems(teamIds: string[], kind?: TeamCatalogKind): TeamCatalogRecord[] {
+    if (teamIds.length === 0) return [];
+    const placeholders = teamIds.map(() => "?").join(",");
+    const args: string[] = [...teamIds];
+    let kindSql = "";
+    if (kind) {
+      kindSql = " AND kind=?";
+      args.push(kind);
+    }
+    const rows = this.db.prepare(
+      `SELECT item_id, team_id, kind, name, description, version, content_hash, file_count, total_bytes,
+              manifest_json, updated_by, created_at_ms, updated_at_ms
+         FROM team_catalog_items
+        WHERE team_id IN (${placeholders})${kindSql}`,
+    ).all(...args) as unknown as TeamCatalogRowRaw[];
+    return rows.map(toTeamCatalogRecord);
+  }
+
+  upsertTeamCatalogItem(row: TeamCatalogRecord): void {
+    this.db.prepare(
+      `INSERT INTO team_catalog_items (
+         item_id, team_id, kind, name, description, version, content_hash, file_count, total_bytes,
+         manifest_json, updated_by, created_at_ms, updated_at_ms
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(team_id, kind, name) DO UPDATE SET
+         description=excluded.description,
+         version=excluded.version,
+         content_hash=excluded.content_hash,
+         file_count=excluded.file_count,
+         total_bytes=excluded.total_bytes,
+         manifest_json=excluded.manifest_json,
+         updated_by=excluded.updated_by,
+         updated_at_ms=excluded.updated_at_ms`,
+    ).run(
+      row.item_id,
+      row.team_id,
+      row.kind,
+      row.name,
+      row.description,
+      row.version,
+      row.content_hash,
+      row.file_count,
+      row.total_bytes,
+      JSON.stringify(row.files),
+      row.updated_by,
+      row.created_at_ms,
+      row.updated_at_ms,
+    );
+  }
+
+  deleteTeamCatalogItem(teamId: string, kind: TeamCatalogKind, name: string): boolean {
+    const result = this.db.prepare(
+      "DELETE FROM team_catalog_items WHERE team_id=? AND kind=? AND name=?",
+    ).run(teamId, kind, name);
+    return (result.changes ?? 0) > 0;
+  }
+
+  // ────────────────────────────────────────────────────────────────────
+  //  Usage events. INSERT OR IGNORE counts duplicates inside one transaction.
+  // ────────────────────────────────────────────────────────────────────
+
+  recordLocalSkillUsage(input: RecordLocalSkillUsageInput): { recorded: number; duplicates: number } {
+    const insert = this.db.prepare(
+      `INSERT OR IGNORE INTO local_skill_usage_events (
+         user_id, event_id, machine_id, harness, source, skill_name,
+         root_kind, relative_path, content_hash, used_at_ms
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    let recorded = 0;
+    let duplicates = 0;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const event of input.events) {
+        const result = insert.run(
+          input.user_id,
+          event.event_id,
+          event.machine_id,
+          event.harness,
+          event.source,
+          event.skill_name,
+          event.root_kind,
+          event.relative_path,
+          event.content_hash,
+          event.used_at_ms,
+        );
+        if ((result.changes ?? 0) === 0) duplicates += 1;
+        else recorded += 1;
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+    return { recorded, duplicates };
+  }
+
+  listLocalSkillUsage(input: ListLocalSkillUsageInput): LocalSkillUsageRow[] {
+    const where = ["user_id=?"];
+    const args: Array<string | number> = [input.user_id];
+    if (input.machine_id) {
+      where.push("machine_id=?");
+      args.push(input.machine_id);
+    }
+    if (input.harness) {
+      where.push("harness=?");
+      args.push(input.harness);
+    }
+    if (input.skill_name) {
+      where.push("skill_name=?");
+      args.push(input.skill_name);
+    }
+    const limit = input.limit ?? 100;
+    const rows = this.db.prepare(
+      `SELECT usage_id, event_id, machine_id, harness, source, skill_name,
+              root_kind, relative_path, content_hash, used_at_ms
+         FROM local_skill_usage_events
+        WHERE ${where.join(" AND ")}
+        ORDER BY used_at_ms DESC, usage_id DESC
+        LIMIT ?`,
+    ).all(...args, limit) as unknown as LocalSkillUsageRow[];
+    return rows.map((row) => ({
+      ...row,
+      usage_id: Number(row.usage_id),
+      used_at_ms: Number(row.used_at_ms),
+      root_kind: row.root_kind ?? null,
+      relative_path: row.relative_path ?? null,
+      content_hash: row.content_hash ?? null,
+    }));
+  }
+
+  // ────────────────────────────────────────────────────────────────────
   //  Embedding 维护
   // ────────────────────────────────────────────────────────────────────
   upsertEmbedding(skillId: string, embedding: Float32Array): void {
@@ -1043,4 +1202,47 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore {
       this.logger?.warn(`[skill-store] deleteEmbedding failed: ${(e as Error).message}`);
     }
   }
+}
+
+interface TeamCatalogRowRaw {
+  item_id: string;
+  team_id: string;
+  kind: string;
+  name: string;
+  description: string;
+  version: number;
+  content_hash: string;
+  file_count: number;
+  total_bytes: number;
+  manifest_json: string;
+  updated_by: string;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+function toTeamCatalogRecord(row: TeamCatalogRowRaw): TeamCatalogRecord {
+  const parsed = JSON.parse(row.manifest_json) as Array<{
+    path: string;
+    size_bytes: number;
+    is_executable: boolean;
+  }>;
+  return {
+    item_id: row.item_id,
+    team_id: row.team_id,
+    kind: row.kind === "plugin" ? "plugin" : "skill",
+    name: row.name,
+    description: row.description,
+    version: Number(row.version),
+    content_hash: row.content_hash,
+    file_count: Number(row.file_count),
+    total_bytes: Number(row.total_bytes),
+    updated_by: row.updated_by,
+    created_at_ms: Number(row.created_at_ms),
+    updated_at_ms: Number(row.updated_at_ms),
+    files: parsed.map((file) => ({
+      path: file.path,
+      size_bytes: Number(file.size_bytes),
+      is_executable: file.is_executable === true,
+    })),
+  };
 }

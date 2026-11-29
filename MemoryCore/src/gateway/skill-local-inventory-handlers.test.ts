@@ -163,6 +163,18 @@ describe("local skill inventory routes", () => {
     expect(rejected.code).toBe(40001);
   });
 
+  it("accepts harness cursor", async () => {
+    h = createSkillHarness();
+    const keys = { "key-a": "user-a" };
+    const saved = await handleLocalInventoryReplace(
+      replaceBody({}, { harness: "cursor", source: "user", relative_path: "demo/SKILL.md" }),
+      auth, "r", deps(keys),
+    );
+    expect(saved.code).toBe(0);
+    const listed = await handleLocalInventoryList({ user_key: "key-a", machine_id: "machine-a" }, auth, "r", deps(keys));
+    expect((listed.data as { items: Array<{ harness: string }> }).items.map((row) => row.harness)).toEqual(["cursor"]);
+  });
+
   it("accepts a real folder name and returns that path unchanged", async () => {
     h = createSkillHarness();
     const keys = { "key-a": "user-a" };

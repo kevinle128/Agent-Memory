@@ -56,10 +56,18 @@ import {
   proposalDecisionRequestSchema,
   localInventoryReplaceSchema,
   localInventoryListSchema,
+  teamCatalogUpsertSchema,
+  teamCatalogDeleteSchema,
+  teamCatalogListSchema,
+  teamCatalogGetSchema,
+  usageRecordSchema,
+  usageListSchema,
 } from "./skill-schemas.js";
 import type { ApiResponseEnvelope, V2AuthContext } from "./v2-schemas.js";
 import { authenticateV3 } from "../metadata/router/auth.js";
 import { SkillApprovalRequiredError, SkillCoreError, type SkillCore } from "../core/skill/skill-core.js";
+import { SkillResourceError } from "../core/skill/skill-resource-store.js";
+import { TeamCatalogError } from "../core/skill/team-catalog.js";
 import type { SkillChangeProposal } from "../core/skill/skill-proposal-types.js";
 import type { SkillExtractor } from "../core/skill/skill-extractor.js";
 import type { Logger } from "../core/types.js";
@@ -2007,6 +2015,272 @@ export async function handleLocalInventoryList(
 }
 
 // ═════════════════════════════════════════════════════════════════════
+//  Team catalog and usage events
+// ═════════════════════════════════════════════════════════════════════
+
+type CatalogMeta = {
+  getTeamMember(teamId: string, userId: string): Promise<{ status?: string; role?: string } | null>;
+  listTeamsByUser(
+    userId: string,
+    pagination: { limit: number; offset: number },
+  ): Promise<{ items: Array<{ team_id: string; status?: string }>; total: number }>;
+};
+
+async function resolveCatalogUser(
+  userKey: string,
+  auth: V2AuthContext,
+  deps: SkillRouterDeps,
+  requestId: string,
+): Promise<
+  { ok: true; userId: string; isSystemAdmin: boolean; meta: CatalogMeta }
+  | { ok: false; envelope: ApiResponseEnvelope }
+> {
+  if (!deps.getMetadataService) {
+    return { ok: false, envelope: errorEnvelope(401, "invalid_user_key", requestId) };
+  }
+  const meta = await deps.getMetadataService(auth.serviceId);
+  const result = await authenticateV3(userKey, meta);
+  if (!result.ok || !result.ctx?.userId) {
+    return { ok: false, envelope: errorEnvelope(401, "invalid_user_key", requestId) };
+  }
+  return {
+    ok: true,
+    userId: result.ctx.userId,
+    isSystemAdmin: result.ctx.isSystemAdmin,
+    meta: meta as unknown as CatalogMeta,
+  };
+}
+
+async function catalogWriteAllowed(meta: CatalogMeta, userId: string, isSystemAdmin: boolean, teamId: string): Promise<boolean> {
+  if (isSystemAdmin) return true;
+  const member = await meta.getTeamMember(teamId, userId);
+  return member?.status === "active" && member.role === "admin";
+}
+
+async function catalogReadAllowed(meta: CatalogMeta, userId: string, isSystemAdmin: boolean, teamId: string): Promise<boolean> {
+  if (isSystemAdmin) return true;
+  const member = await meta.getTeamMember(teamId, userId);
+  return member?.status === "active";
+}
+
+async function activeCatalogTeamIds(meta: CatalogMeta, userId: string): Promise<string[]> {
+  const ids: string[] = [];
+  let offset = 0;
+  const limit = 100;
+  for (;;) {
+    const page = await meta.listTeamsByUser(userId, { limit, offset });
+    const items = page.items ?? [];
+    for (const team of items) {
+      if (team.status === "archived") continue;
+      const member = await meta.getTeamMember(team.team_id, userId);
+      if (member?.status === "active") ids.push(team.team_id);
+    }
+    offset += items.length;
+    if (items.length === 0 || offset >= page.total) break;
+  }
+  return ids;
+}
+
+function catalogFailure(e: unknown, requestId: string, deps: SkillRouterDeps): ApiResponseEnvelope {
+  if (e instanceof TeamCatalogError) {
+    if (e.code === "UNSUPPORTED") {
+      return errorEnvelope(50301, "team catalog requires the sqlite skill store", requestId);
+    }
+    if (e.code === "TOO_LARGE") return errorEnvelope(41301, e.message, requestId);
+    if (e.code === "INVALID") return errorEnvelope(40001, e.message, requestId);
+    return errorEnvelope(50001, e.message, requestId);
+  }
+  if (e instanceof SkillResourceError) {
+    if (e.code === "RESOURCE_TOO_LARGE") return errorEnvelope(41301, e.message, requestId);
+    if (e.code === "INVALID_PATH") return errorEnvelope(40001, e.message, requestId);
+  }
+  if (e instanceof Error && e.message === "LOCAL_SKILL_USAGE_UNSUPPORTED") {
+    return errorEnvelope(50301, "skill usage requires the sqlite skill store", requestId);
+  }
+  deps.logger.warn(`${TAG} team catalog or usage failed: ${(e as Error).message} req_id=${requestId}`);
+  return errorEnvelope(50001, (e as Error).message ?? "internal error", requestId);
+}
+
+export async function handleTeamCatalogUpsert(
+  body: unknown,
+  auth: V2AuthContext,
+  requestId: string,
+  deps: SkillRouterDeps,
+): Promise<ApiResponseEnvelope> {
+  const parsed = teamCatalogUpsertSchema.safeParse(body);
+  if (!parsed.success) return errorEnvelope(40001, formatZodErr(parsed.error), requestId);
+  const caller = await resolveCatalogUser(parsed.data.user_key, auth, deps, requestId);
+  if (!caller.ok) return caller.envelope;
+  if (!(await catalogWriteAllowed(caller.meta, caller.userId, caller.isSystemAdmin, parsed.data.team_id))) {
+    return errorEnvelope(40301, "team catalog write requires a team admin", requestId);
+  }
+  const loaded = await resolveInventoryCore(auth, deps, requestId);
+  if (!loaded.ok) return loaded.envelope;
+  try {
+    const result = await loaded.core.upsertTeamCatalog({
+      team_id: parsed.data.team_id,
+      kind: parsed.data.kind,
+      name: parsed.data.name,
+      description: parsed.data.description,
+      updated_by: caller.userId,
+      files: parsed.data.files,
+      zip_base64: parsed.data.zip_base64,
+    });
+    return successEnvelope(result, requestId);
+  } catch (e) {
+    return catalogFailure(e, requestId, deps);
+  }
+}
+
+export async function handleTeamCatalogDelete(
+  body: unknown,
+  auth: V2AuthContext,
+  requestId: string,
+  deps: SkillRouterDeps,
+): Promise<ApiResponseEnvelope> {
+  const parsed = teamCatalogDeleteSchema.safeParse(body);
+  if (!parsed.success) return errorEnvelope(40001, formatZodErr(parsed.error), requestId);
+  const caller = await resolveCatalogUser(parsed.data.user_key, auth, deps, requestId);
+  if (!caller.ok) return caller.envelope;
+  if (!(await catalogWriteAllowed(caller.meta, caller.userId, caller.isSystemAdmin, parsed.data.team_id))) {
+    return errorEnvelope(40301, "team catalog write requires a team admin", requestId);
+  }
+  const loaded = await resolveInventoryCore(auth, deps, requestId);
+  if (!loaded.ok) return loaded.envelope;
+  try {
+    const deleted = await loaded.core.deleteTeamCatalog({
+      team_id: parsed.data.team_id,
+      kind: parsed.data.kind,
+      name: parsed.data.name,
+    });
+    return successEnvelope({
+      team_id: parsed.data.team_id,
+      kind: parsed.data.kind,
+      name: parsed.data.name,
+      deleted,
+    }, requestId);
+  } catch (e) {
+    return catalogFailure(e, requestId, deps);
+  }
+}
+
+export async function handleTeamCatalogList(
+  body: unknown,
+  auth: V2AuthContext,
+  requestId: string,
+  deps: SkillRouterDeps,
+): Promise<ApiResponseEnvelope> {
+  const parsed = teamCatalogListSchema.safeParse(body);
+  if (!parsed.success) return errorEnvelope(40001, formatZodErr(parsed.error), requestId);
+  const caller = await resolveCatalogUser(parsed.data.user_key, auth, deps, requestId);
+  if (!caller.ok) return caller.envelope;
+  let teamIds: string[];
+  if (parsed.data.team_id) {
+    if (!(await catalogReadAllowed(caller.meta, caller.userId, caller.isSystemAdmin, parsed.data.team_id))) {
+      return errorEnvelope(40301, "team catalog read requires an active team member", requestId);
+    }
+    teamIds = [parsed.data.team_id];
+  } else {
+    teamIds = await activeCatalogTeamIds(caller.meta, caller.userId);
+  }
+  const loaded = await resolveInventoryCore(auth, deps, requestId);
+  if (!loaded.ok) return loaded.envelope;
+  try {
+    const items = loaded.core.listTeamCatalog(teamIds, parsed.data.kind);
+    return successEnvelope({ items }, requestId);
+  } catch (e) {
+    return catalogFailure(e, requestId, deps);
+  }
+}
+
+export async function handleTeamCatalogGet(
+  body: unknown,
+  auth: V2AuthContext,
+  requestId: string,
+  deps: SkillRouterDeps,
+): Promise<ApiResponseEnvelope> {
+  const parsed = teamCatalogGetSchema.safeParse(body);
+  if (!parsed.success) return errorEnvelope(40001, formatZodErr(parsed.error), requestId);
+  const caller = await resolveCatalogUser(parsed.data.user_key, auth, deps, requestId);
+  if (!caller.ok) return caller.envelope;
+  if (!(await catalogReadAllowed(caller.meta, caller.userId, caller.isSystemAdmin, parsed.data.team_id))) {
+    return errorEnvelope(40301, "team catalog read requires an active team member", requestId);
+  }
+  const loaded = await resolveInventoryCore(auth, deps, requestId);
+  if (!loaded.ok) return loaded.envelope;
+  try {
+    const result = await loaded.core.getTeamCatalog({
+      team_id: parsed.data.team_id,
+      kind: parsed.data.kind,
+      name: parsed.data.name,
+    });
+    if (!result) return errorEnvelope(40401, "team catalog item not found", requestId);
+    return successEnvelope(result, requestId);
+  } catch (e) {
+    return catalogFailure(e, requestId, deps);
+  }
+}
+
+export async function handleUsageRecord(
+  body: unknown,
+  auth: V2AuthContext,
+  requestId: string,
+  deps: SkillRouterDeps,
+): Promise<ApiResponseEnvelope> {
+  const parsed = usageRecordSchema.safeParse(body);
+  if (!parsed.success) return errorEnvelope(40001, formatZodErr(parsed.error), requestId);
+  const caller = await resolveCatalogUser(parsed.data.user_key, auth, deps, requestId);
+  if (!caller.ok) return caller.envelope;
+  const loaded = await resolveInventoryCore(auth, deps, requestId);
+  if (!loaded.ok) return loaded.envelope;
+  try {
+    const result = loaded.core.recordLocalSkillUsage({
+      user_id: caller.userId,
+      events: parsed.data.events.map((event) => ({
+        event_id: event.event_id ?? randomUUID(),
+        machine_id: event.machine_id,
+        harness: event.harness,
+        source: event.source,
+        skill_name: event.skill_name,
+        root_kind: event.root_kind ?? null,
+        relative_path: event.relative_path ?? null,
+        content_hash: event.content_hash ? event.content_hash.toLowerCase() : null,
+        used_at_ms: event.used_at_ms,
+      })),
+    });
+    return successEnvelope(result, requestId);
+  } catch (e) {
+    return catalogFailure(e, requestId, deps);
+  }
+}
+
+export async function handleUsageList(
+  body: unknown,
+  auth: V2AuthContext,
+  requestId: string,
+  deps: SkillRouterDeps,
+): Promise<ApiResponseEnvelope> {
+  const parsed = usageListSchema.safeParse(body);
+  if (!parsed.success) return errorEnvelope(40001, formatZodErr(parsed.error), requestId);
+  const caller = await resolveCatalogUser(parsed.data.user_key, auth, deps, requestId);
+  if (!caller.ok) return caller.envelope;
+  const loaded = await resolveInventoryCore(auth, deps, requestId);
+  if (!loaded.ok) return loaded.envelope;
+  try {
+    const items = loaded.core.listLocalSkillUsage({
+      user_id: caller.userId,
+      machine_id: parsed.data.machine_id,
+      harness: parsed.data.harness,
+      skill_name: parsed.data.skill_name,
+      limit: parsed.data.limit ?? 100,
+    });
+    return successEnvelope({ items }, requestId);
+  } catch (e) {
+    return catalogFailure(e, requestId, deps);
+  }
+}
+
+// ═════════════════════════════════════════════════════════════════════
 //  Route table
 // ═════════════════════════════════════════════════════════════════════
 
@@ -2046,5 +2320,11 @@ export function makeSkillRouteTable(): Record<string, SkillHandler> {
     "/v3/skill/conversation/force-archive": handleForceArchive,
     "/v3/skill/local-inventory/replace": handleLocalInventoryReplace,
     "/v3/skill/local-inventory/list": handleLocalInventoryList,
+    "/v3/skill/team-catalog/upsert": handleTeamCatalogUpsert,
+    "/v3/skill/team-catalog/delete": handleTeamCatalogDelete,
+    "/v3/skill/team-catalog/list": handleTeamCatalogList,
+    "/v3/skill/team-catalog/get": handleTeamCatalogGet,
+    "/v3/skill/usage/record": handleUsageRecord,
+    "/v3/skill/usage/list": handleUsageList,
   };
 }

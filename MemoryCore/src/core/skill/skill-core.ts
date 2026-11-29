@@ -43,6 +43,26 @@ import {
   type LocalSkillInventoryRow,
   type ReplaceLocalSkillInventoryInput,
 } from "./local-skill-inventory.js";
+import {
+  asLocalSkillUsageStore,
+  type ListLocalSkillUsageInput,
+  type LocalSkillUsageEventWrite,
+  type LocalSkillUsageRow,
+} from "./local-skill-usage.js";
+import {
+  asTeamCatalogStore,
+  assertTeamCatalogPackage,
+  compareTeamCatalogItems,
+  describeTeamCatalogPackage,
+  loadTeamCatalogFiles,
+  teamCatalogContentHash,
+  teamCatalogSummary,
+  TeamCatalogError,
+  type TeamCatalogItemSummary,
+  type TeamCatalogKind,
+  type TeamCatalogRecord,
+  type TeamCatalogSourceFile,
+} from "./team-catalog.js";
 import { SkillVersioning } from "./skill-versioning.js";
 import { randomBase62 } from "../../utils/short-id.js";
 import { strToU8, zipSync } from "fflate";
@@ -970,6 +990,164 @@ export class SkillCore {
     const store = asLocalSkillInventoryStore(this.store);
     if (!store) throw new Error("LOCAL_SKILL_INVENTORY_UNSUPPORTED");
     return store.listLocalSkillInventory(input);
+  }
+
+  async upsertTeamCatalog(input: {
+    team_id: string;
+    kind: TeamCatalogKind;
+    name: string;
+    description?: string;
+    updated_by: string;
+    files?: TeamCatalogSourceFile[];
+    zip_base64?: string;
+  }): Promise<{ item: TeamCatalogItemSummary; unchanged: boolean }> {
+    const store = this.requireTeamCatalogStore();
+    const files = await loadTeamCatalogFiles(
+      { files: input.files, zip_base64: input.zip_base64 },
+      {
+        maxFileBytes: this.resources.getMaxResourceSizeBytes(),
+        maxTotalBytes: this.resources.getMaxSkillTotalBytes(),
+      },
+    );
+    assertTeamCatalogPackage(input.kind, files);
+    const contentHash = teamCatalogContentHash(files);
+    const existing = store.getTeamCatalogItem(input.team_id, input.kind, input.name);
+    if (existing && existing.content_hash === contentHash) {
+      return { item: teamCatalogSummary(existing), unchanged: true };
+    }
+    const now = this.now();
+    const itemId = existing?.item_id ?? `tcat-${randomBase62(12)}`;
+    const version = existing ? existing.version + 1 : 1;
+    const description = input.description !== undefined
+      ? input.description
+      : existing
+        ? existing.description
+        : describeTeamCatalogPackage(input.kind, files);
+    for (const file of files) {
+      await this.resources.writeResource(itemId, version, {
+        path: file.path,
+        content: file.bytes.toString("base64"),
+        encoding: "base64",
+        is_executable: file.is_executable,
+      });
+    }
+    const metas = files
+      .map((file) => ({ path: file.path, size_bytes: file.bytes.length, is_executable: file.is_executable }))
+      .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    const record: TeamCatalogRecord = {
+      item_id: itemId,
+      team_id: input.team_id,
+      kind: input.kind,
+      name: input.name,
+      description,
+      version,
+      content_hash: contentHash,
+      file_count: metas.length,
+      total_bytes: metas.reduce((sum, file) => sum + file.size_bytes, 0),
+      updated_by: input.updated_by,
+      created_at_ms: existing?.created_at_ms ?? now,
+      updated_at_ms: now,
+      files: metas,
+    };
+    store.upsertTeamCatalogItem(record);
+    return { item: teamCatalogSummary(record), unchanged: false };
+  }
+
+  async deleteTeamCatalog(input: { team_id: string; kind: TeamCatalogKind; name: string }): Promise<boolean> {
+    const store = this.requireTeamCatalogStore();
+    const existing = store.getTeamCatalogItem(input.team_id, input.kind, input.name);
+    if (!existing) return false;
+    const deleted = store.deleteTeamCatalogItem(input.team_id, input.kind, input.name);
+    if (!deleted) return false;
+    await this.removeTeamCatalogBytes(existing);
+    return true;
+  }
+
+  listTeamCatalog(teamIds: string[], kind?: TeamCatalogKind): TeamCatalogItemSummary[] {
+    const store = this.requireTeamCatalogStore();
+    return store.listTeamCatalogItems(teamIds, kind).map(teamCatalogSummary).sort(compareTeamCatalogItems);
+  }
+
+  async getTeamCatalog(input: { team_id: string; kind: TeamCatalogKind; name: string }): Promise<{
+    item: TeamCatalogItemSummary;
+    files: Array<{ path: string; content: string; encoding: "base64"; size_bytes: number; is_executable: boolean }>;
+  } | null> {
+    const store = this.requireTeamCatalogStore();
+    const existing = store.getTeamCatalogItem(input.team_id, input.kind, input.name);
+    if (!existing) return null;
+    const metas = [...existing.files].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    const files = [];
+    for (const meta of metas) {
+      const read = await this.resources.readResource(existing.item_id, existing.version, meta.path, "base64");
+      if (!read) throw new TeamCatalogError("STORAGE", `missing bytes for ${meta.path}`);
+      files.push({
+        path: meta.path,
+        content: read.content,
+        encoding: "base64" as const,
+        size_bytes: meta.size_bytes,
+        is_executable: meta.is_executable,
+      });
+    }
+    return { item: teamCatalogSummary(existing), files };
+  }
+
+  recordLocalSkillUsage(input: {
+    user_id: string;
+    events: Array<Omit<LocalSkillUsageEventWrite, "used_at_ms" | "root_kind" | "relative_path" | "content_hash"> & {
+      used_at_ms?: number;
+      root_kind?: string | null;
+      relative_path?: string | null;
+      content_hash?: string | null;
+    }>;
+  }): { recorded: number; duplicates: number } {
+    const store = asLocalSkillUsageStore(this.store);
+    if (!store) throw new Error("LOCAL_SKILL_USAGE_UNSUPPORTED");
+    const now = this.now();
+    return store.recordLocalSkillUsage({
+      user_id: input.user_id,
+      events: input.events.map((event) => ({
+        event_id: event.event_id,
+        machine_id: event.machine_id,
+        harness: event.harness,
+        source: event.source,
+        skill_name: event.skill_name,
+        root_kind: event.root_kind ?? null,
+        relative_path: event.relative_path ?? null,
+        content_hash: event.content_hash ?? null,
+        used_at_ms: event.used_at_ms ?? now,
+      })),
+    });
+  }
+
+  listLocalSkillUsage(input: ListLocalSkillUsageInput): LocalSkillUsageRow[] {
+    const store = asLocalSkillUsageStore(this.store);
+    if (!store) throw new Error("LOCAL_SKILL_USAGE_UNSUPPORTED");
+    return store.listLocalSkillUsage(input);
+  }
+
+  private requireTeamCatalogStore() {
+    const store = asTeamCatalogStore(this.store);
+    if (!store) throw new TeamCatalogError("UNSUPPORTED", "team catalog requires the sqlite skill store");
+    return store;
+  }
+
+  private async removeTeamCatalogBytes(record: TeamCatalogRecord): Promise<void> {
+    for (let version = 1; version <= record.version; version += 1) {
+      let paths = version === record.version ? record.files.map((file) => file.path) : [];
+      try {
+        const listed = await this.resources.listResources(record.item_id, version);
+        if (listed.length > 0) paths = listed.map((entry) => entry.path);
+      } catch {
+        /* The current manifest is enough when listing the version fails. */
+      }
+      for (const path of paths) {
+        try {
+          await this.resources.removeResource(record.item_id, version, path);
+        } catch {
+          /* Deleting the row already succeeded. A leftover byte is reported by the caller only if this throws. */
+        }
+      }
+    }
   }
 
   private assertVersionNotExpired(skill: Skill, headVersion: number): void {

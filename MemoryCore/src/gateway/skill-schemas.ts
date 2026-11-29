@@ -12,7 +12,9 @@
  */
 
 import { z } from "zod";
-import { LOCAL_SKILL_SOURCES, localSkillNameError, relativeSkillPathError } from "../core/skill/local-skill-inventory.js";
+import { LOCAL_SKILL_HARNESSES, LOCAL_SKILL_SOURCES, localSkillNameError, relativeSkillPathError } from "../core/skill/local-skill-inventory.js";
+import { usageEventIdError, usageSkillNameError } from "../core/skill/local-skill-usage.js";
+import { teamCatalogNameError } from "../core/skill/team-catalog.js";
 import { projectHashSchema, resolveProjectFields } from "./v2-schemas.js";
 
 export { relativeSkillPathError };
@@ -468,7 +470,7 @@ const MACHINE_ID = z.string().regex(
 );
 
 export const localInventoryItemSchema = z.object({
-  harness: z.enum(["claude", "codex", "omp", "agy"]),
+  harness: z.enum(LOCAL_SKILL_HARNESSES),
   source: z.enum(LOCAL_SKILL_SOURCES),
   name: z.string().superRefine((value, ctx) => {
     const reason = localSkillNameError(value);
@@ -496,6 +498,103 @@ export const localInventoryListSchema = z.object({
 
 export type LocalInventoryReplaceRequest = z.infer<typeof localInventoryReplaceSchema>;
 export type LocalInventoryListRequest = z.infer<typeof localInventoryListSchema>;
+
+const teamCatalogKindSchema = z.enum(["skill", "plugin"]);
+
+const teamCatalogFileSchema = z.object({
+  path: z.string(),
+  content: z.string(),
+  encoding: z.enum(["utf-8", "base64"]),
+  is_executable: z.boolean().optional(),
+}).strict();
+
+export const teamCatalogUpsertSchema = z.object({
+  user_key: z.string().min(1).max(512),
+  team_id: z.string().min(1).max(128),
+  kind: teamCatalogKindSchema,
+  name: z.string().superRefine((value, ctx) => {
+    const reason = teamCatalogNameError(value);
+    if (reason) ctx.addIssue({ code: z.ZodIssueCode.custom, message: reason });
+  }),
+  description: z.string().max(4096).optional(),
+  files: z.array(teamCatalogFileSchema).optional(),
+  zip_base64: z.string().optional(),
+}).strict().superRefine((value, ctx) => {
+  const hasFiles = Array.isArray(value.files) && value.files.length > 0;
+  const hasZip = typeof value.zip_base64 === "string" && value.zip_base64.length > 0;
+  if (hasFiles === hasZip) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "provide exactly one of files or zip_base64",
+    });
+  }
+});
+
+export const teamCatalogDeleteSchema = z.object({
+  user_key: z.string().min(1).max(512),
+  team_id: z.string().min(1).max(128),
+  kind: teamCatalogKindSchema,
+  name: z.string().superRefine((value, ctx) => {
+    const reason = teamCatalogNameError(value);
+    if (reason) ctx.addIssue({ code: z.ZodIssueCode.custom, message: reason });
+  }),
+}).strict();
+
+export const teamCatalogListSchema = z.object({
+  user_key: z.string().min(1).max(512),
+  team_id: z.string().min(1).max(128).optional(),
+  kind: teamCatalogKindSchema.optional(),
+}).strict();
+
+export const teamCatalogGetSchema = teamCatalogDeleteSchema;
+
+export type TeamCatalogUpsertRequest = z.infer<typeof teamCatalogUpsertSchema>;
+export type TeamCatalogDeleteRequest = z.infer<typeof teamCatalogDeleteSchema>;
+export type TeamCatalogListRequest = z.infer<typeof teamCatalogListSchema>;
+export type TeamCatalogGetRequest = z.infer<typeof teamCatalogGetSchema>;
+
+const usageEventSchema = z.object({
+  event_id: z.string().optional().superRefine((value, ctx) => {
+    if (value === undefined) return;
+    const reason = usageEventIdError(value);
+    if (reason) ctx.addIssue({ code: z.ZodIssueCode.custom, message: reason });
+  }),
+  machine_id: MACHINE_ID,
+  harness: z.enum(LOCAL_SKILL_HARNESSES),
+  source: z.string().regex(/^[A-Za-z0-9_.:-]{1,64}$/, "source must be a short label"),
+  skill_name: z.string().superRefine((value, ctx) => {
+    const reason = usageSkillNameError(value);
+    if (reason) ctx.addIssue({ code: z.ZodIssueCode.custom, message: reason });
+  }),
+  root_kind: z.string().regex(/^[a-z0-9_]{1,64}$/, "root_kind must be a short label").optional(),
+  relative_path: z.string().optional().superRefine((value, ctx) => {
+    if (value === undefined) return;
+    const reason = relativeSkillPathError(value);
+    if (reason) ctx.addIssue({ code: z.ZodIssueCode.custom, message: reason });
+  }),
+  content_hash: z.string().regex(/^[0-9a-fA-F]{64}$/, "content_hash must be 64 hex characters").optional(),
+  used_at_ms: z.number().int().nonnegative().optional(),
+}).strict();
+
+export const usageRecordSchema = z.object({
+  user_key: z.string().min(1).max(512),
+  events: z.array(usageEventSchema).min(1).max(200),
+}).strict();
+
+export const usageListSchema = z.object({
+  user_key: z.string().min(1).max(512),
+  machine_id: MACHINE_ID.optional(),
+  harness: z.enum(LOCAL_SKILL_HARNESSES).optional(),
+  skill_name: z.string().optional().superRefine((value, ctx) => {
+    if (value === undefined) return;
+    const reason = usageSkillNameError(value);
+    if (reason) ctx.addIssue({ code: z.ZodIssueCode.custom, message: reason });
+  }),
+  limit: z.number().int().min(1).max(1000).optional(),
+}).strict();
+
+export type UsageRecordRequest = z.infer<typeof usageRecordSchema>;
+export type UsageListRequest = z.infer<typeof usageListSchema>;
 
 export const forceArchiveRequestSchema = z.object({
   space_id: z.string().min(1),

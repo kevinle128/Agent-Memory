@@ -67,6 +67,11 @@ export class SkillResourceStore {
     return this.maxTotalBytes;
   }
 
+  /** 单个资源字节上限。team-catalog 在解压前用它拒绝过大的包。 */
+  getMaxResourceSizeBytes(): number {
+    return this.maxBytes;
+  }
+
   /**
    * 估算 payload 的解码后字节大小，不写盘。
    * 用于 SkillVersioning 在落盘前做整 skill 总大小聚合校验。
