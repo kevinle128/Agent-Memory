@@ -3,8 +3,8 @@
  * LLM to curl `<proxy>/subscription-bridge/v1/*` to show or change the Subscription Account that
  * serves the current conversation.
  *
- * Who gets the block: only a System Admin whose client (Claude Code or Codex) is served by a
- * Subscription Pool. Other users cannot use the bridge, and a client without a pool has no
+ * Who gets the block: only a System Admin, or an admin of the team of the session, whose client
+ * (Claude Code or Codex) is served by a Subscription Pool. Other users cannot use the bridge, and a client without a pool has no
  * account to show or change, so the block would only cost prompt tokens and invite failed calls.
  *
  * The permission comes from `canUseAccountSwitch` and the pool from `resolveSwitchPool`. The
@@ -55,7 +55,7 @@ export function renderSubscriptionToolsBlock(
 
   const lines: string[] = [
     "<subscription_tools>",
-    "These are the Account Switch tools for System Admins. They show or change the Subscription Account that serves this conversation.",
+    "These are the Account Switch tools for System Admins and team admins. They show or change the Subscription Account that serves this conversation.",
     "Call them with Bash + curl to the proxy. The proxy adds your identity. Never ask for, use or print any key or token.",
     "Call them only when the user asks which account serves this conversation, or explicitly asks to switch the account (also through the shortcuts `/sub` and `/sub <email>` in Claude Code, or `$sub` and `$sub <email>` in Codex).",
     "NEVER switch the account on your own.",
@@ -98,7 +98,7 @@ export class SubscriptionToolsInjector implements InjectionHook {
   anchor: AnchorTarget = { slot: "memory", relation: "before" };
   /** Right after TdaiMemoryToolsInjector (MEMORY + 5). */
   priority: HookPriority = HOOK_PRIORITY.MEMORY + 6;
-  description = "Inject <subscription_tools> curl recipes block for System Admins on pool-served sessions";
+  description = "Inject <subscription_tools> curl recipes block for System Admins and team admins on pool-served sessions";
   /**
    * Static tool instructions are session-stable; render once at session_init. An empty result is
    * not cached by the pipeline, so a failed role lookup is asked again on the next turn.
@@ -153,7 +153,7 @@ export class SubscriptionToolsInjector implements InjectionHook {
   private async shouldOffer(
     spaceId: string, userId: string, agentSource: string, teamId: string, userKey: string,
   ): Promise<boolean> {
-    if (!(await canUseAccountSwitch(this.cfg.config, { spaceId, userId }))) return false;
+    if (!(await canUseAccountSwitch(this.cfg.config, { spaceId, userId, teamId, userKey }))) return false;
     // The pool of the team of the session, the same one the bridge lists.
     return (await resolveSwitchPool(this.cfg.config, spaceId, agentSource, { userId, userKey, teamId })) !== null;
   }

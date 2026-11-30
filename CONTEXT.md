@@ -42,7 +42,7 @@ The link between one client session and the Subscription Account that serves it.
 _Avoid_: sticky session, assignment
 
 **Account Switch**:
-A System Admin's own change of the Subscription Account in the Session Binding of the conversation they are in. After the change, the Session Binding behaves as usual: the pool still moves it when the account reaches its quota.
+A System Admin's or Team admin's own change of the Subscription Account in the Session Binding of the conversation they are in. After the change, the Session Binding behaves as usual: the pool still moves it when the account reaches its quota.
 _Avoid_: pin, lock, sticky account
 
 **Quota Window**:
