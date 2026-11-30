@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { __primeCacheForTests, clearCache, type InstanceUpstreamRow } from "../../../instance-upstream-cache.js";
+import { setMetadataClient } from "../../../meta/client.js";
 import { resetAccountSwitchAccessForTests } from "../../../subscription-pool/account-switch-access.js";
 import { __primeMembershipForTests, clearTeamCaches } from "../../../subscription-pool/pool-team.js";
 import type { AgentContext, PrewarmInput } from "../../types.js";
@@ -27,6 +28,10 @@ const poolRow: InstanceUpstreamRow = {
 
 function listResponse(items: unknown[]): Response {
   return new Response(JSON.stringify({ code: 0, data: { items, total: items.length, limit: 1, offset: 0 } }), { status: 200 });
+}
+
+function teamMemberResponse(role: string, status = "active"): Response {
+  return new Response(JSON.stringify({ code: 0, data: { role, status } }), { status: 200 });
 }
 
 function ctxFor(agentSource: string, userId = ADMIN): AgentContext {
@@ -79,7 +84,9 @@ describe("SubscriptionToolsInjector", () => {
     clearTeamCaches();
     __primeMembershipForTests(SPACE, ADMIN, ["team-a", "team-b"]);
     __primeMembershipForTests(SPACE, "u-normal", ["team-a"]);
+    __primeMembershipForTests(SPACE, "u-team-admin", ["team-a"]);
     __primeCacheForTests(SPACE, [defaultRow, poolRow]);
+    setMetadataClient(null);
     // Only the role lookup reaches Core; the instance upstream config comes from the primed cache.
     fetchMock = vi.fn(async (url: string) => {
       if (url.endsWith("/user/list-by-instance")) return listResponse([{ user_id: ADMIN, user_type: "system_admin" }]);
@@ -90,6 +97,7 @@ describe("SubscriptionToolsInjector", () => {
   });
 
   afterEach(() => {
+    setMetadataClient(null);
     clearCache();
     clearTeamCaches();
     vi.unstubAllGlobals();
@@ -115,10 +123,29 @@ describe("SubscriptionToolsInjector", () => {
   });
 
   it("returns nothing for a normal user", async () => {
-    // Core filters by role, so a normal user gives an empty list.
-    fetchMock.mockImplementation(async () => listResponse([]));
+    // Core filters by role, so a normal user gives an empty list and a plain team member row.
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.endsWith("/user/list-by-instance")) return listResponse([]);
+      if (url.endsWith("/v3/meta/team-member/get")) return teamMemberResponse("member");
+      throw new Error(`unexpected Core call: ${url}`);
+    });
     expect(await injector.execute(ctxFor("claude-code", "u-normal"))).toEqual([]);
     expect(await injector.prewarm(prewarmFor("claude-code", "u-normal"))).toEqual([]);
+  });
+
+  it("offers the block to an active team admin on execute and prewarm", async () => {
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.endsWith("/user/list-by-instance")) return listResponse([]);
+      if (url.endsWith("/v3/meta/team-member/get")) return teamMemberResponse("admin", "active");
+      throw new Error(`unexpected Core call: ${url}`);
+    });
+    const fromExecute = await injector.execute(ctxFor("claude-code", "u-team-admin"));
+    resetAccountSwitchAccessForTests();
+    const fromPrewarm = await injector.prewarm(prewarmFor("claude-code", "u-team-admin"));
+    expect(fromExecute).toHaveLength(1);
+    expect(fromExecute[0]?.content).toBe(renderSubscriptionToolsBlock(BASE, SESSION, SPACE, "claude-code"));
+    expect(fromPrewarm).toHaveLength(1);
+    expect(fromPrewarm[0]?.content).toBe(fromExecute[0]?.content);
   });
 
   it("returns nothing when the client is not served by the pool", async () => {

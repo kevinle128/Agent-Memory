@@ -6,13 +6,17 @@
  * block that the Proxy injects and the command bridge) must ask here, so the two can never give
  * different answers for the same user.
  *
+ * Two kinds of user may use it: a System Admin of the instance, and an admin of the team of the
+ * session. The pool belongs to that team, so a team admin never reaches the pool of another team.
+ *
  * A failed role lookup in Core (network, HTTP or envelope error) denies the request and is not
  * cached: a Core outage must not grant access, and the next check must ask Core again so that a
- * real System Admin gets access back as soon as Core recovers.
+ * real admin gets access back as soon as Core recovers.
  */
 
 import { getInstanceUpstreamConfigs, resolveForAgent, type InstanceUpstreamRow } from "../instance-upstream-cache.js";
 import type { InstanceUpstreamConfig } from "../types.js";
+import { getMetadataClient } from "../meta/client.js";
 import { callInternalMeta, type PoolCoreConfig } from "./core-client.js";
 import { listMemberTeamIds } from "./pool-team.js";
 
@@ -36,24 +40,31 @@ const cache = new Map<string, CacheEntry>();
 const pending = new Map<string, Promise<boolean>>();
 
 /**
- * True when `userId` is a System Admin of the Memory instance `spaceId`. Results are cached per
- * instance and user; concurrent checks for the same key share one Core call.
+ * True when `userId` may use the Account Switch: a System Admin of the Memory instance `spaceId`,
+ * or, when `teamId` and `userKey` are given, an active admin of that team. Results are cached per
+ * instance, user and kind; concurrent checks for the same key share one Core call.
  */
 export async function canUseAccountSwitch(
   config: AccessConfig,
-  input: { spaceId: string; userId: string },
+  input: { spaceId: string; userId: string; teamId?: string; userKey?: string },
 ): Promise<boolean> {
-  const { spaceId, userId } = input;
+  const { spaceId, userId, teamId, userKey } = input;
   if (!spaceId || !userId || userId === "anonymous") return false;
 
-  const key = `${spaceId}\0${userId}`;
+  if (await cachedCheck(`${spaceId}\0${userId}`, spaceId, () => lookupSystemAdmin(config, spaceId, userId))) return true;
+  if (!teamId || !userKey) return false;
+  return cachedCheck(`${spaceId}\0${userId}\0${teamId}`, spaceId, () => lookupTeamAdmin(config, spaceId, userId, teamId, userKey));
+}
+
+/** One cached, de-duplicated check. A failed lookup denies and is not cached. */
+function cachedCheck(key: string, spaceId: string, lookup: () => Promise<boolean>): Promise<boolean> {
   const cached = cache.get(key);
-  if (cached && cached.expiresAt > Date.now()) return cached.allowed;
+  if (cached && cached.expiresAt > Date.now()) return Promise.resolve(cached.allowed);
 
   const inFlight = pending.get(key);
   if (inFlight) return inFlight;
 
-  const check = lookupSystemAdmin(config, spaceId, userId)
+  const check = lookup()
     .then((allowed) => {
       remember(key, allowed);
       return allowed;
@@ -67,6 +78,25 @@ export async function canUseAccountSwitch(
     });
   pending.set(key, check);
   return check;
+}
+
+/**
+ * The member row is read with the user's own key, so Core answers only for an active member of the
+ * team and rejects non-members or removed members with 403/404. Authoritative membership denials
+ * return false so `cachedCheck` caches them for `DENY_TTL_MS`; transient errors still throw.
+ */
+async function lookupTeamAdmin(
+  config: AccessConfig, spaceId: string, userId: string, teamId: string, userKey: string,
+): Promise<boolean> {
+  try {
+    const member = await getMetadataClient(config.coreSkill, spaceId, userKey).getTeamMember(teamId, userId);
+    return member.role === "admin" && member.status === "active";
+  } catch (err) {
+    if (err instanceof Error && /\b(?:permission_denied|member_not_found|team_not_found)\b/.test(err.message)) {
+      return false;
+    }
+    throw err;
+  }
 }
 
 /**

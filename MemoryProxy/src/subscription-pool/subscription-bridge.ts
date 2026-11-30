@@ -1,6 +1,6 @@
 /**
- * Subscription bridge: a System Admin sees or changes the Subscription Account that serves the
- * current conversation. The model calls it with Bash curl and writes the answer from the JSON.
+ * Subscription bridge: a System Admin, or an admin of the team of the session, sees or changes the
+ * Subscription Account that serves the current conversation. The model calls it with Bash curl and writes the answer from the JSON.
  *
  * Contract (all routes are POST with `content-type: application/json`):
  *
@@ -251,8 +251,8 @@ export function createSubscriptionBridgeHandler(
 
 async function handleAction(config: ProxyConfig, action: Action, session: PoolSession, c: Context, now: number): Promise<Response> {
   const { spaceId } = session;
-  if (!(await canUseAccountSwitch(config, { spaceId, userId: session.userId }))) {
-    throw new BridgeError(403, 40301, "not_system_admin", "Only a System Admin can see or change the subscription account.");
+  if (!(await canUseAccountSwitch(config, { spaceId, userId: session.userId, teamId: session.teamId, userKey: session.userKey }))) {
+    throw new BridgeError(403, 40301, "not_system_admin", "Only a System Admin or an admin of this team can see or change the subscription account.");
   }
   // The pool is the one of the team of the session, never the pool of another team of the user.
   const pool = await resolveSwitchPool(config, spaceId, session.agentSource, {

@@ -64,6 +64,11 @@ function coreHandler(call: RecordedCall): Response {
     const items = userId === "u-admin" ? [{ user_id: userId, user_type: "system_admin" }] : [];
     return jsonResponse({ code: 0, data: { items, total: items.length, limit: 1, offset: 0 } });
   }
+  if (call.url.endsWith("/team-member/get")) {
+    const { user_id: userId } = JSON.parse(call.body) as { user_id: string };
+    const role = userId === "u-lead" ? "admin" : "member";
+    return jsonResponse({ code: 0, data: { user_id: userId, team_id: POOL_TEST_TEAM, role, status: "active" } });
+  }
   if (call.url.endsWith("/subscription-pool/accounts/list")) {
     return jsonResponse({ code: 0, data: { threshold_pct: 95, accounts: poolAccounts } });
   }
@@ -423,6 +428,22 @@ describe("subscription bridge", () => {
         expect(status).toBe(403);
         expect(json).toMatchObject({ code: 40301, reason: "not_system_admin" });
       }
+      expect(await getBinding(getProxyStorage(config.storage), codexKey("s1"), Date.now())).toBeNull();
+    });
+
+    it("lets an admin of the team of the session see and switch, though not a System Admin", async () => {
+      await seedSession("codex", "s1", "u-lead");
+      expect((await callBridge("current")).status).toBe(200);
+      const { status, json } = await callBridge("switch", { email: "alice@example.test" });
+      expect(status).toBe(200);
+      expect(json.data.current.email).toBe("alice@example.test");
+    });
+
+    it("refuses a plain member of the team", async () => {
+      await seedSession("codex", "s1", "u-member");
+      const { status, json } = await callBridge("switch", { email: "alice@example.test" });
+      expect(status).toBe(403);
+      expect(json).toMatchObject({ code: 40301, reason: "not_system_admin" });
       expect(await getBinding(getProxyStorage(config.storage), codexKey("s1"), Date.now())).toBeNull();
     });
 

@@ -344,6 +344,17 @@ export class MetadataClient {
     );
   }
 
+  /**
+   * The membership row of `userId` in `teamId`. Core lets an active member of the team read it
+   * with the member's own user key, and refuses anyone else.
+   */
+  async getTeamMember(teamId: string, userId: string): Promise<{ role?: string; status?: string }> {
+    return this.fetch<{ role?: string; status?: string }>(
+      "/v3/meta/team-member/get",
+      { team_id: teamId, user_id: userId },
+    );
+  }
+
   /** Get a single agent by ID. Throws NotFoundError on 404. */
   async getAgent(agentId: string): Promise<AgentEntity> {
     return this.getOne<AgentEntity>("/v3/meta/agent/get", { agent_id: agentId }, "agent");

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { __primeCacheForTests, clearCache, type InstanceUpstreamRow } from "../../instance-upstream-cache.js";
 import { canUseAccountSwitch, resetAccountSwitchAccessForTests, resolveSwitchPool } from "../account-switch-access.js";
+import { setMetadataClient, type MetadataClient } from "../../meta/client.js";
 import { __primeMembershipForTests, clearTeamCaches } from "../pool-team.js";
 
 const CONFIG = {
@@ -134,6 +135,89 @@ describe("canUseAccountSwitch", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1001);
     await canUseAccountSwitch(CONFIG, { spaceId: "sp1", userId: "u-0" });
     expect(fetchMock).toHaveBeenCalledTimes(1002);
+  });
+});
+
+describe("canUseAccountSwitch for a team admin", () => {
+  let fetchMock: ReturnType<typeof vi.fn>;
+  let getTeamMember: ReturnType<typeof vi.fn>;
+  const input = { spaceId: "sp1", userId: "u-lead", teamId: "t1", userKey: "key-lead" };
+
+  beforeEach(() => {
+    resetAccountSwitchAccessForTests();
+    // The user is not a System Admin: Core returns no row for the role filter.
+    fetchMock = vi.fn(async () => listResponse([]));
+    vi.stubGlobal("fetch", fetchMock);
+    getTeamMember = vi.fn(async () => ({ role: "admin", status: "active" }));
+    setMetadataClient({ getTeamMember } as unknown as MetadataClient);
+  });
+  afterEach(() => {
+    setMetadataClient(null);
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("allows an active admin of the team of the session and caches the answer", async () => {
+    expect(await canUseAccountSwitch(CONFIG, input)).toBe(true);
+    expect(await canUseAccountSwitch(CONFIG, input)).toBe(true);
+    expect(getTeamMember).toHaveBeenCalledTimes(1);
+    expect(getTeamMember).toHaveBeenCalledWith("t1", "u-lead");
+  });
+
+  it("denies a plain member of the team", async () => {
+    getTeamMember.mockResolvedValue({ role: "member", status: "active" });
+    expect(await canUseAccountSwitch(CONFIG, input)).toBe(false);
+  });
+
+  it("denies an admin whose membership is not active", async () => {
+    getTeamMember.mockResolvedValue({ role: "admin", status: "removed" });
+    expect(await canUseAccountSwitch(CONFIG, input)).toBe(false);
+  });
+
+  it("does not carry an answer to another team of the same user", async () => {
+    expect(await canUseAccountSwitch(CONFIG, input)).toBe(true);
+    getTeamMember.mockResolvedValue({ role: "member", status: "active" });
+    expect(await canUseAccountSwitch(CONFIG, { ...input, teamId: "t2" })).toBe(false);
+    expect(getTeamMember).toHaveBeenLastCalledWith("t2", "u-lead");
+  });
+
+  it("denies when no team or no user key is given, without asking Core for the team", async () => {
+    expect(await canUseAccountSwitch(CONFIG, { spaceId: "sp1", userId: "u-lead" })).toBe(false);
+    expect(await canUseAccountSwitch(CONFIG, { ...input, userKey: "" })).toBe(false);
+    expect(getTeamMember).not.toHaveBeenCalled();
+  });
+
+  it("denies and caches authoritative membership denials from Core", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    getTeamMember.mockRejectedValue(
+      new Error('[meta-client] /v3/meta/team-member/get HTTP 403: {"code":403,"message":"permission_denied: not a team member"}'),
+    );
+    expect(await canUseAccountSwitch(CONFIG, input)).toBe(false);
+    expect(await canUseAccountSwitch(CONFIG, input)).toBe(false);
+    expect(getTeamMember).toHaveBeenCalledTimes(1);
+    expect(warn).not.toHaveBeenCalled();
+
+    getTeamMember.mockRejectedValue(
+      new Error('[meta-client] /v3/meta/team-member/get HTTP 404: {"code":404,"message":"member_not_found"}'),
+    );
+    expect(await canUseAccountSwitch(CONFIG, { ...input, teamId: "t2" })).toBe(false);
+    expect(await canUseAccountSwitch(CONFIG, { ...input, teamId: "t2" })).toBe(false);
+    expect(getTeamMember).toHaveBeenCalledTimes(2);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("denies when the member lookup fails, and asks Core again next time", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    getTeamMember.mockRejectedValueOnce(new Error("HTTP 503"));
+    expect(await canUseAccountSwitch(CONFIG, input)).toBe(false);
+    expect(await canUseAccountSwitch(CONFIG, input)).toBe(true);
+    expect(getTeamMember).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not ask for the team when the user is a System Admin", async () => {
+    fetchMock.mockImplementation(async () => listResponse([{ user_id: "u-lead", user_type: "system_admin" }]));
+    expect(await canUseAccountSwitch(CONFIG, input)).toBe(true);
+    expect(getTeamMember).not.toHaveBeenCalled();
   });
 });
 
