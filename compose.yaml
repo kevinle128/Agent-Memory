@@ -37,6 +37,8 @@ services:
       # Team that gets the subscription pool groups without a team at start. Unset: Core uses
       # the one team named default (else default-team).
       TDAI_METADATA_DEFAULT_TEAM_NAME: ${TDAI_METADATA_DEFAULT_TEAM_NAME:-}
+      # A team catalog upload holds a whole plugin; Core refuses a larger body with 413.
+      MEMORY_MAX_BODY_BYTES: ${MEMORY_MAX_BODY_BYTES:-1048576}
     # Optional server-only file with LANGFUSE_ENABLED, LANGFUSE_HOST,
     # LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY, so Core LLM calls are traced.
     # It is not in git; without it Langfuse stays off.

@@ -20,8 +20,6 @@ services:
       ANTIGRAVITY_OAUTH_CLIENT_SECRET: ${ANTIGRAVITY_OAUTH_CLIENT_SECRET:-}
       # Reasoning models on VTC need > 4096 output tokens so L1/L3 JSON is not cut off.
       TDAI_LLM_MAX_TOKENS: ${MEMORY_LLM_MAX_TOKENS:-32768}
-      # A team catalog upload holds a whole plugin; Core refuses a larger body with 413.
-      MEMORY_MAX_BODY_BYTES: ${MEMORY_MAX_BODY_BYTES:-1048576}
   memory-hub:
     image: ghcr.io/kevinle128/agent-memory-hub:${MEMORY_BUILD_REVISION:?set MEMORY_BUILD_REVISION}
     pull_policy: missing
