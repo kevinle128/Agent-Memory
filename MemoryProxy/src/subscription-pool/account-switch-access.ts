@@ -82,13 +82,21 @@ function cachedCheck(key: string, spaceId: string, lookup: () => Promise<boolean
 
 /**
  * The member row is read with the user's own key, so Core answers only for an active member of the
- * team. The row is checked again here for the role and the status.
+ * team and rejects non-members or removed members with 403/404. Authoritative membership denials
+ * return false so `cachedCheck` caches them for `DENY_TTL_MS`; transient errors still throw.
  */
 async function lookupTeamAdmin(
   config: AccessConfig, spaceId: string, userId: string, teamId: string, userKey: string,
 ): Promise<boolean> {
-  const member = await getMetadataClient(config.coreSkill, spaceId, userKey).getTeamMember(teamId, userId);
-  return member.role === "admin" && member.status === "active";
+  try {
+    const member = await getMetadataClient(config.coreSkill, spaceId, userKey).getTeamMember(teamId, userId);
+    return member.role === "admin" && member.status === "active";
+  } catch (err) {
+    if (err instanceof Error && /\b(?:permission_denied|member_not_found|team_not_found)\b/.test(err.message)) {
+      return false;
+    }
+    throw err;
+  }
 }
 
 /**

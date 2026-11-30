@@ -187,6 +187,25 @@ describe("canUseAccountSwitch for a team admin", () => {
     expect(getTeamMember).not.toHaveBeenCalled();
   });
 
+  it("denies and caches authoritative membership denials from Core", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    getTeamMember.mockRejectedValue(
+      new Error('[meta-client] /v3/meta/team-member/get HTTP 403: {"code":403,"message":"permission_denied: not a team member"}'),
+    );
+    expect(await canUseAccountSwitch(CONFIG, input)).toBe(false);
+    expect(await canUseAccountSwitch(CONFIG, input)).toBe(false);
+    expect(getTeamMember).toHaveBeenCalledTimes(1);
+    expect(warn).not.toHaveBeenCalled();
+
+    getTeamMember.mockRejectedValue(
+      new Error('[meta-client] /v3/meta/team-member/get HTTP 404: {"code":404,"message":"member_not_found"}'),
+    );
+    expect(await canUseAccountSwitch(CONFIG, { ...input, teamId: "t2" })).toBe(false);
+    expect(await canUseAccountSwitch(CONFIG, { ...input, teamId: "t2" })).toBe(false);
+    expect(getTeamMember).toHaveBeenCalledTimes(2);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
   it("denies when the member lookup fails, and asks Core again next time", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     getTeamMember.mockRejectedValueOnce(new Error("HTTP 503"));
