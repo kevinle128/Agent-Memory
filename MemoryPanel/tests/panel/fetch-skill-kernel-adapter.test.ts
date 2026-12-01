@@ -1,0 +1,47 @@
+import { describe, expect, it, vi } from 'vitest';
+
+import {
+  CATALOG_TRANSFER_TIMEOUT_MS,
+  FetchSkillKernelAdapter,
+} from '../../src/panel/kernel/adapters/fetch-skill-kernel-adapter.js';
+import type { KernelHttpPort } from '../../src/panel/kernel/ports/kernel-http-port.js';
+import type { MetaCallContext } from '../../src/panel/kernel/types.js';
+
+const ctx = {
+  gatewayEndpoint: 'http://core.test',
+  gatewayApiKey: 'gw-key',
+  instanceId: 'inst-1',
+  userKey: 'user-key',
+} as unknown as MetaCallContext;
+
+function adapter(timeoutMs: number) {
+  const postEnvelope = vi.fn(async () => ({ code: 0, data: {} }));
+  const http = { postEnvelope } as unknown as KernelHttpPort;
+  return { skill: new FetchSkillKernelAdapter(http, timeoutMs), postEnvelope };
+}
+
+const timeoutOf = (call: unknown[]) => (call[2] as { timeoutMs: number }).timeoutMs;
+
+describe('FetchSkillKernelAdapter', () => {
+  it('gives a catalog upload and download the longer timeout', async () => {
+    const { skill, postEnvelope } = adapter(15_000);
+    await skill.invoke('team-catalog/upsert', {}, ctx);
+    await skill.invoke('team-catalog/get', {}, ctx);
+    expect(timeoutOf(postEnvelope.mock.calls[0]!)).toBe(CATALOG_TRANSFER_TIMEOUT_MS);
+    expect(timeoutOf(postEnvelope.mock.calls[1]!)).toBe(CATALOG_TRANSFER_TIMEOUT_MS);
+    expect(postEnvelope.mock.calls[0]![0]).toBe('/v3/skill/team-catalog/upsert');
+  });
+
+  it('keeps the metadata timeout for every other skill action', async () => {
+    const { skill, postEnvelope } = adapter(15_000);
+    await skill.invoke('team-catalog/list', {}, ctx);
+    await skill.invoke('usage/list', {}, ctx);
+    expect(postEnvelope.mock.calls.map(timeoutOf)).toEqual([15_000, 15_000]);
+  });
+
+  it('never shortens a timeout that is already longer', async () => {
+    const { skill, postEnvelope } = adapter(120_000);
+    await skill.invoke('team-catalog/upsert', {}, ctx);
+    expect(timeoutOf(postEnvelope.mock.calls[0]!)).toBe(120_000);
+  });
+});
