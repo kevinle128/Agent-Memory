@@ -784,7 +784,7 @@ export function classifyError(err: Error): "transient" | "permanent" {
   if (err instanceof ExtractorUnavailableError) return "transient";
   // A paused model is a provider problem; its message holds a number of
   // seconds that the status-code patterns below could match.
-  if (err instanceof ProviderPausedError) return "transient";
+  if (err instanceof ProviderPausedError || providerResetAfterMs(err) > 0) return "transient";
   const raw = `${err?.name ?? ""} ${err?.message ?? ""}`;
   const msg = raw.toLowerCase();
   // AbortError（LLM 请求被 signal cancel / timeout）视为 transient

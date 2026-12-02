@@ -29,7 +29,7 @@ import type {
   Logger,
 } from "../../core/types.js";
 import type { LLMUsage } from "../../core/report/metric-tracking-runner.js";
-import { beginProviderCall, ProviderPausedError, providerResetAfterMs, settleProviderCall } from "../../core/report/provider-pause.js";
+import { beginProviderCall, providerErrorStatus, ProviderPausedError, providerResetAfterMs, settleProviderCall } from "../../core/report/provider-pause.js";
 
 const TAG = "[memory-tdai] [standalone-runner]";
 
@@ -482,7 +482,13 @@ export class StandaloneLLMRunner implements LLMRunner {
       }
       this.logger?.error(`${TAG} run() failed after ${totalMs}ms: ${errMsg}`);
       const resetMs = providerResetAfterMs(err);
-      const pauseMs = settleProviderCall(this.config.baseUrl, this.model, { ok: false, probe: gate.probe, resetMs });
+      const pauseMs = settleProviderCall(this.config.baseUrl, this.model, {
+        ok: false,
+        probe: gate.probe,
+        resetMs,
+        aborted: Boolean(params.abortSignal?.aborted),
+        httpStatus: providerErrorStatus(err),
+      });
       if (pauseMs > 0) {
         this.logger?.warn?.(`${TAG} model=${this.model} paused for ${Math.round(pauseMs / 1000)}s (provider wait ${Math.round(resetMs / 1000)}s, probe=${gate.probe})`);
       }

@@ -357,4 +357,39 @@ describe("PipelineWorker during an LLM provider pause", () => {
     expect(seen[1]!.data?.retryCount).toBeUndefined();
     expect(onDeadLetter).not.toHaveBeenCalled();
   });
+
+  it("preserves the pause delay without hot-looping when multiple tasks share one scope", async () => {
+    const backend = new LocalStateBackend();
+    let runs = 0;
+    const fail = async () => {
+      runs++;
+      // Keep the lock briefly so the second task parks on lock conflict first.
+      await new Promise((r) => setTimeout(r, 30));
+      throw new Error("provider paused");
+    };
+    const worker = new PipelineWorker(backend, {
+      executeL1: async () => {},
+      executeL2: fail,
+      executeL3: fail,
+    }, {
+      concurrency: 2,
+      pollIntervalMs: 10,
+      lockRetryDelaysMs: [20],
+      lockRetryJitterRatio: 0,
+      maxRetries: 3,
+      retryBaseDelayMs: 1,
+    }, quietLogger);
+    running.push(worker);
+    void worker.start();
+    pauseProvider("https://router.example/v1", "m", 10_000);
+
+    await backend.enqueueTask(task("L2"));
+    await backend.enqueueTask(task("L3"));
+    await vi.waitFor(() => expect(runs).toBeGreaterThanOrEqual(2), { timeout: 5_000 });
+    await vi.waitFor(() => expect(worker.getMetrics().tasksParked).toBeGreaterThanOrEqual(2), { timeout: 5_000 });
+    const runsAfterPark = runs;
+    // Wait several lock-retry intervals (20ms); pause-parked entries must stay parked.
+    await new Promise((r) => setTimeout(r, 200));
+    expect(runs).toBe(runsAfterPark);
+  });
 });

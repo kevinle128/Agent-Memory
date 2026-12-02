@@ -19,7 +19,8 @@ import { parseDurationMs, parseRetryAfterMs } from "./llm-error-classifier.js";
  */
 export const MAX_PROVIDER_PAUSE_MS = 15 * 60_000;
 
-const RESET_AFTER_TEXT = /resets? (?:after|in)\s+((?:\d+(?:\.\d+)?\s*(?:ms|h|m|s)\s*)+)/i;
+const RESET_AFTER_TEXT =
+  /resets? (?:after|in)\s+((?:\d+(?:\.\d+)?\s*(?:ms|d(?:ays?)?|h(?:ours?|rs?)?|m(?:in(?:ute)?s?)?|s(?:ec(?:ond)?s?)?)(?![a-z])\s*)+)/i;
 const MAX_UNWRAP_DEPTH = 6;
 
 /** Thrown instead of an LLM call while the model is paused. */
@@ -60,6 +61,19 @@ export function providerResetAfterMs(err: unknown, nowMs: number = Date.now()): 
     cur = e.lastError ?? e.cause;
   }
   return best;
+}
+
+/** HTTP status code carried by an error, unwrapping RetryError.lastError and cause links. */
+export function providerErrorStatus(err: unknown): number | undefined {
+  const seen = new Set<unknown>();
+  let cur: unknown = err;
+  for (let depth = 0; depth < MAX_UNWRAP_DEPTH && cur && typeof cur === "object" && !seen.has(cur); depth++) {
+    seen.add(cur);
+    const e = cur as Record<string, unknown>;
+    if (typeof e.statusCode === "number") return e.statusCode;
+    cur = e.lastError ?? e.cause;
+  }
+  return undefined;
 }
 
 /**
@@ -138,15 +152,27 @@ export function beginProviderCall(
 export function settleProviderCall(
   baseUrl: string | undefined,
   model: string,
-  result: { ok: true } | { ok: false; probe: boolean; resetMs: number },
+  result: { ok: true } | { ok: false; probe: boolean; resetMs: number; aborted?: boolean; httpStatus?: number },
   nowMs: number = Date.now(),
 ): number {
+  const key = pauseKey(baseUrl, model);
   if (result.ok) {
-    pauses.delete(pauseKey(baseUrl, model));
+    pauses.delete(key);
     return 0;
   }
   if (result.resetMs > 0) return pauseProvider(baseUrl, model, result.resetMs, nowMs);
-  if (result.probe) return pauseProvider(baseUrl, model, PROBE_WAIT_MS, nowMs);
+  if (result.probe) {
+    if (result.aborted) {
+      const state = pauses.get(key);
+      if (state) delete state.probeSince;
+      return 0;
+    }
+    if (result.httpStatus !== undefined && result.httpStatus >= 400 && result.httpStatus < 500 && result.httpStatus !== 429) {
+      pauses.delete(key);
+      return 0;
+    }
+    return pauseProvider(baseUrl, model, PROBE_WAIT_MS, nowMs);
+  }
   return 0;
 }
 

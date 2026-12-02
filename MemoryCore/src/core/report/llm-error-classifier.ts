@@ -73,15 +73,20 @@ interface ErrorLike {
   errors?: unknown;
 }
 
-/** Parse a duration such as "1s", "6m0s", "20ms" (OpenAI x-ratelimit-reset-*). */
+/** Parse a duration such as "1s", "6m0s", "20ms", "2d 5h 10m", "30 seconds". */
 export function parseDurationMs(value: string): number {
-  const re = /(\d+(?:\.\d+)?)(ms|s|m|h)/g;
+  const re = /(\d+(?:\.\d+)?)\s*(ms|d(?:ays?)?|h(?:ours?|rs?)?|m(?:in(?:ute)?s?)?|s(?:ec(?:ond)?s?)?)(?![a-z])/gi;
   let total = 0;
   let matched = false;
   for (const m of value.matchAll(re)) {
     matched = true;
     const n = Number(m[1]);
-    total += m[2] === "ms" ? n : m[2] === "s" ? n * 1_000 : m[2] === "m" ? n * 60_000 : n * 3_600_000;
+    const unit = m[2]!.toLowerCase();
+    if (unit === "ms") total += n;
+    else if (unit.startsWith("s")) total += n * 1_000;
+    else if (unit.startsWith("m")) total += n * 60_000;
+    else if (unit.startsWith("h")) total += n * 3_600_000;
+    else total += n * 86_400_000;
   }
   return matched ? Math.round(total) : 0;
 }
@@ -165,6 +170,10 @@ export function classifyLlmError(
   let cur: unknown = err;
   for (let depth = 0; depth < 4 && cur && typeof cur === "object"; depth++) {
     const e = cur as ErrorLike;
+    if (nameOf(e) === "AI_NoOutputGeneratedError" && e.cause !== undefined) {
+      cur = e.cause;
+      continue;
+    }
     if (nameOf(e) === "AI_RetryError" || (e.lastError !== undefined && Array.isArray(e.errors))) {
       sdkAttempts = Array.isArray(e.errors) ? e.errors.length : sdkAttempts;
       cur = e.lastError ?? (Array.isArray(e.errors) ? e.errors[e.errors.length - 1] : undefined);

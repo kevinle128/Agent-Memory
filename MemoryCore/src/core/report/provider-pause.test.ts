@@ -70,6 +70,15 @@ describe("providerResetAfterMs", () => {
     expect(providerResetAfterMs(new Error("fetch failed"))).toBe(0);
     expect(providerResetAfterMs(undefined)).toBe(0);
   });
+
+  it("parses spaced durations, day units, and ignores non-matching unit words like months", () => {
+    expect(providerResetAfterMs(quotaError('{"error":{"message":"reset after 30 s"}}'))).toBe(30_000);
+    expect(providerResetAfterMs(quotaError('{"error":{"message":"reset in 60 seconds"}}'))).toBe(60_000);
+    expect(providerResetAfterMs(quotaError('{"error":{"message":"reset after 2d 5h 10m"}}'))).toBe(
+      2 * 86_400_000 + 5 * HOUR + 10 * 60_000,
+    );
+    expect(providerResetAfterMs(quotaError('{"error":{"message":"reset in 2 months"}}'))).toBe(0);
+  });
 });
 
 describe("provider pause store", () => {
@@ -122,6 +131,17 @@ describe("probe after a pause", () => {
     pauseProvider("u", "m", 60_000, now);
     expect(beginProviderCall("u", "m", after).probe).toBe(true);
     expect(beginProviderCall("u", "m", after + MAX_PROVIDER_PAUSE_MS).probe).toBe(true);
+  });
+
+  it("releases the probe without re-pausing when the caller aborts, and clears the pause on non-429 4xx", () => {
+    pauseProvider("u", "m", 60_000, now);
+    expect(beginProviderCall("u", "m", after)).toEqual({ waitMs: 0, probe: true });
+    expect(settleProviderCall("u", "m", { ok: false, probe: true, resetMs: 0, aborted: true }, after + 10)).toBe(0);
+    // Next caller immediately becomes the probe instead of waiting PROBE_WAIT_MS.
+    expect(beginProviderCall("u", "m", after + 20)).toEqual({ waitMs: 0, probe: true });
+    // A 400 bad-input error proves the provider is serving again, so the pause clears.
+    expect(settleProviderCall("u", "m", { ok: false, probe: true, resetMs: 0, httpStatus: 400 }, after + 30)).toBe(0);
+    expect(beginProviderCall("u", "m", after + 40)).toEqual({ waitMs: 0, probe: false });
   });
 });
 

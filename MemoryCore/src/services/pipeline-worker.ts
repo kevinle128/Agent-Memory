@@ -142,6 +142,7 @@ interface ParkedTask {
   lockKey: string;
   attempt: number;
   nextRetryAt: number;
+  minRetryAt: number;
   ownershipLost: boolean;
 }
 
@@ -788,18 +789,21 @@ export class PipelineWorker {
 
   private parkTask(task: ClaimedTask, lockKey: string, delayMs?: number): void {
     const queue = this.parkedByScope.get(lockKey) ?? [];
+    const now = Date.now();
+    const minRetryAt = delayMs !== undefined ? now + delayMs : 0;
     queue.push({
       task,
       lockKey,
       attempt: 0,
-      nextRetryAt: Date.now() + (delayMs ?? this.getParkedRetryDelay(0)),
+      nextRetryAt: delayMs !== undefined ? minRetryAt : now + this.getParkedRetryDelay(0),
+      minRetryAt,
       ownershipLost: false,
     });
     this.parkedByScope.set(lockKey, queue);
     this.parkedTaskCount++;
     this.metrics.tasksParked++;
     this.logger?.debug?.(
-      `${TAG} Parked after lock conflict [${task.type}] (task=${task.id}, scope=${lockKey}, depth=${queue.length})`,
+      `${TAG} ${delayMs !== undefined ? `Parked for ${delayMs}ms` : "Parked after lock conflict"} [${task.type}] (task=${task.id}, scope=${lockKey}, depth=${queue.length})`,
     );
     this.ensureParkedHeartbeat();
     this.scheduleParkedRetries();
@@ -928,7 +932,12 @@ export class PipelineWorker {
     this.parkedTaskCount = Math.max(0, this.parkedTaskCount - 1);
     this.wakeParkedCapacityWaiters();
     if (queue.length === 0) this.parkedByScope.delete(scope);
-    else if (index === 0) queue[0]!.nextRetryAt = Date.now() + this.getParkedRetryDelay(0);
+    else if (index === 0) {
+      queue[0]!.nextRetryAt = Math.max(
+        queue[0]!.minRetryAt,
+        Date.now() + this.getParkedRetryDelay(0),
+      );
+    }
     if (this.parkedByScope.size === 0 && this.parkedHeartbeatTimer) {
       clearInterval(this.parkedHeartbeatTimer);
       this.parkedHeartbeatTimer = null;
