@@ -29,6 +29,12 @@ export interface LocalStorageBackendOptions {
   logger?: StorageLogger;
 }
 
+/**
+ * Name of a temp file of putObject (`<name>.tmp.<8 hex>`). Listings skip it:
+ * it is not a key, and it can stay after a crash during a write.
+ */
+const TEMP_WRITE_NAME = /\.tmp\.[0-9a-f]{8}$/;
+
 export class LocalStorageBackend implements IStorageBackend {
   readonly type = "local" as const;
   private readonly rootDir: string;
@@ -280,7 +286,7 @@ export class LocalStorageBackend implements IStorageBackend {
     }
 
     for (const item of items) {
-      if (item.endsWith(".meta.json")) continue;
+      if (item.endsWith(".meta.json") || TEMP_WRITE_NAME.test(item)) continue;
       if (!item.startsWith(namePrefix)) continue;
 
       try {
@@ -316,7 +322,7 @@ export class LocalStorageBackend implements IStorageBackend {
 
     for (const item of items) {
       if (entries.length >= limit) break;
-      if (item.endsWith(".meta.json")) continue;
+      if (item.endsWith(".meta.json") || TEMP_WRITE_NAME.test(item)) continue;
 
       const fullPath = join(dirPath, item);
       const itemKey = `${dirKey}${item}`;

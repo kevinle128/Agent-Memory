@@ -19,6 +19,7 @@ import { buildPipelineTimerMember } from "../core/state/timer-member.js";
 import { serializeTraceContext } from "../core/report/trace-propagation.js";
 import { obsLogger } from "../core/report/obs-logger.js";
 import { l1RearmDelayMs } from "../core/record/l1-failure.js";
+import { maxProviderPauseRemainingMs } from "../core/report/provider-pause.js";
 
 // ============================
 // Types
@@ -540,7 +541,7 @@ export class PipelineWorker {
         const errMsg = err instanceof Error ? err.message : String(err);
         this.metrics.tasksFailed++;
 
-        if (retryCount < this.config.maxRetries && !this.isRunnerScheduledL1Failure(task, err)) {
+        if (retryCount < this.config.maxRetries) {
           const delay = this.config.retryBaseDelayMs * Math.pow(3, retryCount);
           this.logger.warn(`${TAG} Task failed (lock-free, retry ${retryCount + 1}/${this.config.maxRetries}, delay=${delay}ms): ${errMsg}`);
           await this.sleep(delay);
@@ -696,6 +697,23 @@ export class PipelineWorker {
 
       this.metrics.tasksFailed++;
 
+      // While the LLM provider is paused, every L2/L3 call fails until the
+      // pause ends, and the short retries below would all fall inside it and
+      // dead-letter the task. Park the task (it stays in the PEL, keeps its
+      // data and its retry count) until the pause ends. The lock and the
+      // permit are released in finally, so nothing is held while it waits.
+      // shortcut: the worker does not know the model of a task, so any paused
+      // model parks L2/L3; give tasks their model when Core uses more than one.
+      const pausedMs = (task.type === "L2" || task.type === "L3") ? maxProviderPauseRemainingMs() : 0;
+      if (pausedMs > 0) {
+        this.logger.warn(
+          `${TAG} Task failed while the LLM provider is paused; parked for ${Math.round(pausedMs / 1000)}s: ` +
+          `${task.type} [${task.instanceId}/${task.sessionId}]: ${errMsg}`,
+        );
+        this.parkTask(claimedTask, lockKey, pausedMs);
+        return;
+      }
+
       // 指数退避重试
       if (retryCount < this.config.maxRetries && !this.isRunnerScheduledL1Failure(task, err)) {
         const delay = this.config.retryBaseDelayMs * Math.pow(3, retryCount); // 5s, 15s, 45s
@@ -768,13 +786,13 @@ export class PipelineWorker {
     this.parkedCapacityWaiters.clear();
   }
 
-  private parkTask(task: ClaimedTask, lockKey: string): void {
+  private parkTask(task: ClaimedTask, lockKey: string, delayMs?: number): void {
     const queue = this.parkedByScope.get(lockKey) ?? [];
     queue.push({
       task,
       lockKey,
       attempt: 0,
-      nextRetryAt: Date.now() + this.getParkedRetryDelay(0),
+      nextRetryAt: Date.now() + (delayMs ?? this.getParkedRetryDelay(0)),
       ownershipLost: false,
     });
     this.parkedByScope.set(lockKey, queue);

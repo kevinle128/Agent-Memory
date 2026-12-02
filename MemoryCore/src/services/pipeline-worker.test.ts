@@ -10,6 +10,7 @@ import type { TaskExecutor } from "./pipeline-worker.js";
 import { LocalStateBackend } from "../core/state/local-backend.js";
 import { buildPipelineTimerMember, parsePipelineTimerMember } from "../core/state/timer-member.js";
 import type { TaskPayload } from "../core/state/types.js";
+import { pauseProvider, resetProviderPauses } from "../core/report/provider-pause.js";
 
 const INSTANCE = "inst-1";
 const SESSION = "sess-1";
@@ -313,5 +314,47 @@ describe("PipelineWorker L1 tail drain", () => {
     const flagged = { ...task("L1"), _l1TailPending: true } as TaskPayload;
     const retry = (worker as unknown as { buildRetryTask(t: TaskPayload, n: number): TaskPayload }).buildRetryTask(flagged, 1);
     expect((retry as { _l1TailPending?: boolean })._l1TailPending).toBeUndefined();
+  });
+});
+
+describe("PipelineWorker during an LLM provider pause", () => {
+  afterEach(() => resetProviderPauses());
+
+  it.each(["L2", "L3"] as const)("parks a failed %s task until the pause ends instead of retrying it", async (type) => {
+    const backend = new LocalStateBackend();
+    const onDeadLetter = vi.fn(async () => {});
+    const runs: number[] = [];
+    const seen: TaskPayload[] = [];
+    const fail = async (t: TaskPayload) => {
+      runs.push(Date.now());
+      seen.push(t);
+      // L2/L3 runners report the paused call as a plain failure. The run
+      // after the pause succeeds.
+      if (runs.length === 1) throw new Error(`${type} runner failed`);
+    };
+    const worker = new PipelineWorker(backend, {
+      executeL1: async () => {},
+      executeL2: type === "L2" ? fail : async () => {},
+      executeL3: type === "L3" ? fail : async () => {},
+    }, { concurrency: 1, pollIntervalMs: 10, maxRetries: 3, retryBaseDelayMs: 1, onDeadLetter }, quietLogger);
+    running.push(worker);
+    void worker.start();
+    pauseProvider("https://router.example/v1", "m", 2_000);
+
+    await backend.enqueueTask(task(type));
+    await vi.waitFor(() => expect(worker.getMetrics().tasksParked).toBe(1), { timeout: 5_000 });
+    // No retry while the pause runs, and the task is not a dead letter.
+    expect(runs).toHaveLength(1);
+    expect(worker.getMetrics().tasksRetried).toBe(0);
+
+    // After the pause the parked task runs again with its retry budget intact.
+    resetProviderPauses();
+    await vi.waitFor(() => expect(worker.getMetrics().tasksCompleted).toBe(1), { timeout: 10_000 });
+    expect(runs).toHaveLength(2);
+    expect(runs[1]! - runs[0]!).toBeGreaterThanOrEqual(1_000);
+    // The same task (same id and data) runs again, and the pause did not use a retry.
+    expect(seen[1]!.id).toBe(seen[0]!.id);
+    expect(seen[1]!.data?.retryCount).toBeUndefined();
+    expect(onDeadLetter).not.toHaveBeenCalled();
   });
 });

@@ -29,7 +29,7 @@ import type {
   Logger,
 } from "../../core/types.js";
 import type { LLMUsage } from "../../core/report/metric-tracking-runner.js";
-import { pauseProvider, ProviderPausedError, providerPauseRemainingMs, providerResetAfterMs } from "../../core/report/provider-pause.js";
+import { beginProviderCall, ProviderPausedError, providerResetAfterMs, settleProviderCall } from "../../core/report/provider-pause.js";
 
 const TAG = "[memory-tdai] [standalone-runner]";
 
@@ -286,11 +286,6 @@ export class StandaloneLLMRunner implements LLMRunner {
   }
 
   async run(params: LLMRunParams): Promise<string> {
-    // A provider that said when its quota resets fails every call until
-    // then, so skip the call during the (capped) pause instead of sending it.
-    const pausedMs = providerPauseRemainingMs(this.config.baseUrl, this.model);
-    if (pausedMs > 0) throw new ProviderPausedError(this.model, pausedMs);
-
     const runStartMs = Date.now();
     const timeoutMs = params.timeoutMs ?? this.config.timeoutMs ?? 120_000;
     const maxTokens = params.maxTokens ?? this.config.maxTokens ?? 4096;
@@ -337,6 +332,12 @@ export class StandaloneLLMRunner implements LLMRunner {
       tools = undefined; // pure-text task — never expose any tool to the model
     }
 
+    // A provider that said when its quota resets fails every call until
+    // then, so skip the call during the (capped) pause instead of sending it.
+    const gate = beginProviderCall(this.config.baseUrl, this.model);
+    if (gate.waitMs > 0) throw new ProviderPausedError(this.model, gate.waitMs);
+    // Settle the gate on every path below: a probe that never settles keeps
+    // the other callers waiting.
     let streamError: unknown;
     try {
       // H-11 Step 2: combine internal timeout with caller-provided abortSignal
@@ -438,6 +439,8 @@ export class StandaloneLLMRunner implements LLMRunner {
         }
       }
 
+      settleProviderCall(this.config.baseUrl, this.model, { ok: true });
+
       // Metric
       if (params.instanceId) {
         report("llm_call", {
@@ -455,6 +458,11 @@ export class StandaloneLLMRunner implements LLMRunner {
       return text;
     } catch (err) {
       const totalMs = Date.now() - runStartMs;
+      // The stream path throws NoOutputGeneratedError with no cause. Attach
+      // the stream error, so callers can read the provider status and wait.
+      if (streamError !== undefined && streamError !== err && err instanceof Error && err.cause === undefined) {
+        Object.defineProperty(err, "cause", { value: streamError, configurable: true, writable: true });
+      }
       let errMsg = err instanceof Error ? err.message : String(err);
       if (streamError !== undefined && streamError !== err) {
         errMsg += ` (stream error: ${streamError instanceof Error ? streamError.message : String(streamError)})`;
@@ -473,10 +481,10 @@ export class StandaloneLLMRunner implements LLMRunner {
           ")";
       }
       this.logger?.error(`${TAG} run() failed after ${totalMs}ms: ${errMsg}`);
-      const resetMs = Math.max(providerResetAfterMs(err), providerResetAfterMs(streamError));
-      if (resetMs > 0) {
-        const pauseMs = pauseProvider(this.config.baseUrl, this.model, resetMs);
-        this.logger?.warn?.(`${TAG} model=${this.model} paused for ${Math.round(pauseMs / 1000)}s: the provider asked to wait ${Math.round(resetMs / 1000)}s`);
+      const resetMs = providerResetAfterMs(err);
+      const pauseMs = settleProviderCall(this.config.baseUrl, this.model, { ok: false, probe: gate.probe, resetMs });
+      if (pauseMs > 0) {
+        this.logger?.warn?.(`${TAG} model=${this.model} paused for ${Math.round(pauseMs / 1000)}s (provider wait ${Math.round(resetMs / 1000)}s, probe=${gate.probe})`);
       }
 
       if (params.instanceId) {

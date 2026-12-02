@@ -422,7 +422,7 @@ export class CheckpointManager {
     }
   }
 
-  /** Atomic write: write to tmp file, then rename into place (fs mode). Storage mode: direct overwrite. */
+  /** Atomic write: write to tmp file, then rename into place (fs mode). Storage mode: the backend write (the local backend also renames a temp file; object stores replace the object). */
   private async writeRaw(checkpoint: Checkpoint): Promise<void> {
     const content = JSON.stringify(checkpoint, null, 2);
     if (this.storage) {

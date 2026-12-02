@@ -31,4 +31,13 @@ describe("LocalStorageBackend.putObject", () => {
     expect([...seen].filter((s) => s.startsWith("torn"))).toEqual([]);
     expect(await readdir(join(root, ".metadata"))).toEqual(["checkpoint.json"]);
   });
+
+  it("does not list the temp file of a write", async () => {
+    const backend = new LocalStorageBackend(root);
+    await backend.putObject("dir/a.json", "{}");
+    const { writeFile } = await import("node:fs/promises");
+    await writeFile(join(root, "dir", "a.json.tmp.0a1b2c3d"), "partial");
+    expect((await backend.listObjects("dir/")).entries.map((e) => e.key)).toEqual(["dir/a.json"]);
+    expect((await backend.listObjects("dir/", { recursive: true })).entries.map((e) => e.key)).toEqual(["dir/a.json"]);
+  });
 });

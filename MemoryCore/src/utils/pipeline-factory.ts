@@ -425,11 +425,12 @@ export function l1RetryAfterMs(streak: number): number {
  * the profile scopes of stored groups wait for the next successful run. A
  * retry thus processes only the failed group: no loss and no duplicates.
  *
- * `failureClass` tells the scheduler what to do:
- * - "transient": retry after `retryAfterMs`, with no attempt limit.
- * - "deterministic": the normal retry path. After L1_QUARANTINE_AFTER
- *   failures of the same group, the runner quarantines the group and does
- *   not throw.
+ * The scheduler re-arms L1 after `retryAfterMs` for both classes, with no
+ * worker retries of its own. `failureClass` tells how the runner counts:
+ * - "transient": no attempt limit; the delay grows with the streak and
+ *   follows the provider wait.
+ * - "deterministic": after L1_QUARANTINE_AFTER failures of the same group,
+ *   the runner quarantines the group and does not throw.
  */
 export class L1ExtractionFailedError extends Error {
   readonly failureClass: L1FailureClass;

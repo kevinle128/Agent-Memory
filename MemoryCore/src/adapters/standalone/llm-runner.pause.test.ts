@@ -4,7 +4,7 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { StandaloneLLMRunner } from "./llm-runner.js";
-import { MAX_PROVIDER_PAUSE_MS, ProviderPausedError, resetProviderPauses } from "../../core/report/provider-pause.js";
+import { MAX_PROVIDER_PAUSE_MS, ProviderPausedError, providerResetAfterMs, resetProviderPauses } from "../../core/report/provider-pause.js";
 
 const BODY = '{"error":{"message":"[antigravity/gemini-4-hydrogen-medium] Unavailable (reset after 19h 5m 2s)"}}';
 
@@ -18,7 +18,9 @@ describe("StandaloneLLMRunner stream path", () => {
       config: { baseUrl: "https://router.example/v1", apiKey: "test", model: "ag/gemini-4-hydrogen-medium", stream: true } as never,
     });
 
-    await expect(runner.run({ prompt: "p", taskId: "l1" } as never)).rejects.toThrow();
+    const first = await runner.run({ prompt: "p", taskId: "l1" } as never).catch((e: unknown) => e);
+    // The thrown error carries the provider answer, so callers see the wait.
+    expect(providerResetAfterMs(first)).toBe(19 * 3_600_000 + 5 * 60_000 + 2_000);
     const callsAfterFirstRun = fetchMock.mock.calls.length;
     expect(callsAfterFirstRun).toBeGreaterThan(0);
 

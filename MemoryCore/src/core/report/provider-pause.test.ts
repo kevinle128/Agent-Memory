@@ -1,12 +1,16 @@
-import { APICallError } from "ai";
+import { APICallError, NoOutputGeneratedError, RetryError } from "ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  beginProviderCall,
   MAX_PROVIDER_PAUSE_MS,
+  maxProviderPauseRemainingMs,
   pauseProvider,
+  PROBE_WAIT_MS,
   ProviderPausedError,
   providerPauseRemainingMs,
   providerResetAfterMs,
   resetProviderPauses,
+  settleProviderCall,
 } from "./provider-pause.js";
 
 const generateText = vi.hoisted(() => vi.fn());
@@ -24,7 +28,12 @@ function quotaError(body: string, headers?: Record<string, string>): Error {
     responseHeaders: headers,
     responseBody: body,
   });
-  return new Error("No output generated. Check the stream for errors.", { cause: apiError });
+  // StandaloneLLMRunner throws this shape on the stream path: the SDK's
+  // NoOutputGeneratedError with the stream error (the SDK RetryError) as cause.
+  const retry = new RetryError({ message: "Failed after 3 attempts", reason: "maxRetriesExceeded", errors: [apiError, apiError, apiError] });
+  const err = new NoOutputGeneratedError();
+  Object.defineProperty(err, "cause", { value: retry });
+  return err;
 }
 
 const HOUR = 3_600_000;
@@ -73,6 +82,46 @@ describe("provider pause store", () => {
     expect(providerPauseRemainingMs("u", "m", now + 1_000)).toBe(MAX_PROVIDER_PAUSE_MS - 1_000);
     expect(providerPauseRemainingMs("u", "other", now)).toBe(0);
     expect(providerPauseRemainingMs("u", "m", now + MAX_PROVIDER_PAUSE_MS)).toBe(0);
+  });
+});
+
+describe("probe after a pause", () => {
+  const now = 1_000_000;
+  const after = now + 60_001;
+
+  it("lets one caller through when the pause ends and keeps the others waiting until it settles", () => {
+    pauseProvider("u", "m", 60_000, now);
+    expect(beginProviderCall("u", "m", now + 1_000)).toEqual({ waitMs: 59_000, probe: false });
+
+    expect(beginProviderCall("u", "m", after)).toEqual({ waitMs: 0, probe: true });
+    expect(beginProviderCall("u", "m", after)).toEqual({ waitMs: PROBE_WAIT_MS, probe: false });
+    expect(maxProviderPauseRemainingMs(after)).toBe(PROBE_WAIT_MS);
+
+    settleProviderCall("u", "m", { ok: true }, after + 10);
+    expect(beginProviderCall("u", "m", after + 20)).toEqual({ waitMs: 0, probe: false });
+    expect(maxProviderPauseRemainingMs(after + 20)).toBe(0);
+  });
+
+  it("starts a new pause when the probe fails, with the provider wait or the probe wait", () => {
+    pauseProvider("u", "m", 60_000, now);
+    expect(beginProviderCall("u", "m", after).probe).toBe(true);
+    expect(settleProviderCall("u", "m", { ok: false, probe: true, resetMs: 0 }, after)).toBe(PROBE_WAIT_MS);
+    expect(beginProviderCall("u", "m", after + 1).waitMs).toBe(PROBE_WAIT_MS - 1);
+
+    const later = after + PROBE_WAIT_MS + 1;
+    expect(beginProviderCall("u", "m", later).probe).toBe(true);
+    expect(settleProviderCall("u", "m", { ok: false, probe: true, resetMs: 5 * 60_000 }, later)).toBe(5 * 60_000);
+  });
+
+  it("does not pause on a failure without a wait when no probe runs", () => {
+    expect(settleProviderCall("u", "m", { ok: false, probe: false, resetMs: 0 }, now)).toBe(0);
+    expect(beginProviderCall("u", "m", now)).toEqual({ waitMs: 0, probe: false });
+  });
+
+  it("lets a new probe through when the old probe never settles", () => {
+    pauseProvider("u", "m", 60_000, now);
+    expect(beginProviderCall("u", "m", after).probe).toBe(true);
+    expect(beginProviderCall("u", "m", after + MAX_PROVIDER_PAUSE_MS).probe).toBe(true);
   });
 });
 

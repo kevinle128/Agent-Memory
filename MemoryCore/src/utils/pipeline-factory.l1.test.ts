@@ -15,7 +15,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { APICallError, RetryError } from "ai";
+import { APICallError, NoOutputGeneratedError, RetryError } from "ai";
 import * as pf from "./pipeline-factory.js";
 import { CheckpointManager } from "./checkpoint.js";
 import type { PipelineLogger } from "./pipeline-factory.js";
@@ -1535,7 +1535,12 @@ describe("createL1Runner provider quota pause", () => {
       statusCode: 503,
       responseBody: JSON.stringify({ error: { message: `[antigravity/m] Unavailable (reset after ${text})` } }),
     });
-    return new Error("No output generated. Check the stream for errors.", { cause: apiError });
+    // The shape StandaloneLLMRunner throws on the stream path.
+    const err = new NoOutputGeneratedError();
+    Object.defineProperty(err, "cause", {
+      value: new RetryError({ message: "Failed after 3 attempts", reason: "maxRetriesExceeded", errors: [apiError] }),
+    });
+    return err;
   }
 
   it.each([
@@ -1550,5 +1555,12 @@ describe("createL1Runner provider quota pause", () => {
     expect(err).toMatchObject({ name: "L1ExtractionFailedError", failureClass: "transient", retryAfterMs: expected });
     expect(await readCursor(dataDir, "s-test")).toBe(0);
     expect((await readState(dataDir)).l1_failure).toMatchObject({ transient_streak: 1, det_attempts: 0 });
+  });
+
+  it("records the provider status, not only the SDK message, for a stream quota error", async () => {
+    const dataDir = await tmpDataDir();
+    const store = stubStore([{ sessionId: "sess-1", content: TRAVEL }]);
+    await runAndCatch(() => build(dataDir, throwing(() => quotaReset("19h 5m 2s")), store)({ sessionKey: "s-test" }));
+    expect((await readState(dataDir)).l1_failure?.reason).toContain("status=503");
   });
 });

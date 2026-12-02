@@ -6,13 +6,13 @@
  * (reset after 20h 58m 26s)"; others: 429 with Retry-After). Each session
  * and each worker fails on its own, so without one shared pause every
  * caller keeps calling the provider. The LLM runner records the pause here
- * and refuses calls until it ends.
+ * and refuses calls until it ends; then one probe call checks the provider.
  */
 
 import { parseDurationMs, parseRetryAfterMs } from "./llm-error-classifier.js";
 
 /**
- * Longest pause. After it, one call checks the provider again. Keep it
+ * Longest pause. After it, one probe call checks the provider. Keep it
  * short: a router can report a stale quota lock (a reset many hours away)
  * while the upstream already serves the model again, so a long reset time
  * is not trusted.
@@ -62,7 +62,19 @@ export function providerResetAfterMs(err: unknown, nowMs: number = Date.now()): 
   return best;
 }
 
-const pausedUntil = new Map<string, number>();
+/**
+ * When a pause ends, one call (the probe) checks the provider. The other
+ * callers wait this long for its result, so they do not all call at once.
+ */
+export const PROBE_WAIT_MS = 60_000;
+
+interface PauseState {
+  until: number;
+  /** Start time of the probe call, while it runs. */
+  probeSince?: number;
+}
+
+const pauses = new Map<string, PauseState>();
 
 function pauseKey(baseUrl: string | undefined, model: string): string {
   return `${baseUrl ?? ""} ${model}`;
@@ -72,24 +84,73 @@ function pauseKey(baseUrl: string | undefined, model: string): string {
 export function pauseProvider(baseUrl: string | undefined, model: string, ms: number, nowMs: number = Date.now()): number {
   const pauseMs = Math.min(Math.max(0, ms), MAX_PROVIDER_PAUSE_MS);
   const key = pauseKey(baseUrl, model);
-  const until = Math.max(pausedUntil.get(key) ?? 0, nowMs + pauseMs);
-  pausedUntil.set(key, until);
+  const until = Math.max(pauses.get(key)?.until ?? 0, nowMs + pauseMs);
+  pauses.set(key, { until });
   return until - nowMs;
 }
 
-/** Remaining pause of the model in ms, or 0 when it is not paused. */
+/**
+ * Time in ms a caller must wait before it calls the model, or 0 when it
+ * can call. While the probe runs, the wait is PROBE_WAIT_MS. A probe that
+ * runs longer than the maximum pause is treated as lost.
+ */
 export function providerPauseRemainingMs(baseUrl: string | undefined, model: string, nowMs: number = Date.now()): number {
-  const key = pauseKey(baseUrl, model);
-  const until = pausedUntil.get(key);
-  if (until === undefined) return 0;
-  if (until <= nowMs) {
-    pausedUntil.delete(key);
+  const state = pauses.get(pauseKey(baseUrl, model));
+  if (!state) return 0;
+  if (state.until > nowMs) return state.until - nowMs;
+  if (state.probeSince !== undefined && nowMs - state.probeSince < MAX_PROVIDER_PAUSE_MS) return PROBE_WAIT_MS;
+  return 0;
+}
+
+/** Largest wait of all models (0 when no model is paused). */
+export function maxProviderPauseRemainingMs(nowMs: number = Date.now()): number {
+  let max = 0;
+  for (const key of pauses.keys()) {
+    const sep = key.indexOf(" ");
+    max = Math.max(max, providerPauseRemainingMs(key.slice(0, sep), key.slice(sep + 1), nowMs));
+  }
+  return max;
+}
+
+/**
+ * Ask to call the model. Returns the wait (> 0: do not call) and whether
+ * this call is the probe after a pause. Settle every allowed call with
+ * settleProviderCall.
+ */
+export function beginProviderCall(
+  baseUrl: string | undefined,
+  model: string,
+  nowMs: number = Date.now(),
+): { waitMs: number; probe: boolean } {
+  const waitMs = providerPauseRemainingMs(baseUrl, model, nowMs);
+  const state = pauses.get(pauseKey(baseUrl, model));
+  if (waitMs > 0 || !state) return { waitMs, probe: false };
+  state.probeSince = nowMs;
+  return { waitMs: 0, probe: true };
+}
+
+/**
+ * Record the result of an allowed call. A success ends the pause. A failure
+ * with a provider wait starts a new pause. A failed probe without a wait
+ * pauses the model for PROBE_WAIT_MS, so the waiting callers do not all try.
+ * Returns the new pause in ms, or 0.
+ */
+export function settleProviderCall(
+  baseUrl: string | undefined,
+  model: string,
+  result: { ok: true } | { ok: false; probe: boolean; resetMs: number },
+  nowMs: number = Date.now(),
+): number {
+  if (result.ok) {
+    pauses.delete(pauseKey(baseUrl, model));
     return 0;
   }
-  return until - nowMs;
+  if (result.resetMs > 0) return pauseProvider(baseUrl, model, result.resetMs, nowMs);
+  if (result.probe) return pauseProvider(baseUrl, model, PROBE_WAIT_MS, nowMs);
+  return 0;
 }
 
 /** Clear all pauses. For tests. */
 export function resetProviderPauses(): void {
-  pausedUntil.clear();
+  pauses.clear();
 }
