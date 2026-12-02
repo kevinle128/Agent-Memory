@@ -29,6 +29,7 @@ import type {
   Logger,
 } from "../../core/types.js";
 import type { LLMUsage } from "../../core/report/metric-tracking-runner.js";
+import { pauseProvider, ProviderPausedError, providerPauseRemainingMs, providerResetAfterMs } from "../../core/report/provider-pause.js";
 
 const TAG = "[memory-tdai] [standalone-runner]";
 
@@ -285,6 +286,11 @@ export class StandaloneLLMRunner implements LLMRunner {
   }
 
   async run(params: LLMRunParams): Promise<string> {
+    // A provider that said when its quota resets fails every call until
+    // then, so skip the call during the (capped) pause instead of sending it.
+    const pausedMs = providerPauseRemainingMs(this.config.baseUrl, this.model);
+    if (pausedMs > 0) throw new ProviderPausedError(this.model, pausedMs);
+
     const runStartMs = Date.now();
     const timeoutMs = params.timeoutMs ?? this.config.timeoutMs ?? 120_000;
     const maxTokens = params.maxTokens ?? this.config.maxTokens ?? 4096;
@@ -331,6 +337,7 @@ export class StandaloneLLMRunner implements LLMRunner {
       tools = undefined; // pure-text task — never expose any tool to the model
     }
 
+    let streamError: unknown;
     try {
       // H-11 Step 2: combine internal timeout with caller-provided abortSignal
       // (e.g. pipeline-worker lost its lock and wants the LLM call to bail out).
@@ -365,7 +372,12 @@ export class StandaloneLLMRunner implements LLMRunner {
       // ai@6.0.164 的字段是 inputTokens/outputTokens/totalTokens。
       const { text, usage, steps } = this.stream
         ? await (async () => {
-            const streamResult = streamText(callParams);
+            const streamResult = streamText({
+              ...callParams,
+              // The stream path throws NoOutputGeneratedError without the
+              // provider error in its chain; keep the real error here.
+              onError: ({ error }) => { streamError = error; },
+            });
             return {
               text: ((await streamResult.text) ?? "").trim(),
               usage: await streamResult.totalUsage,
@@ -444,6 +456,9 @@ export class StandaloneLLMRunner implements LLMRunner {
     } catch (err) {
       const totalMs = Date.now() - runStartMs;
       let errMsg = err instanceof Error ? err.message : String(err);
+      if (streamError !== undefined && streamError !== err) {
+        errMsg += ` (stream error: ${streamError instanceof Error ? streamError.message : String(streamError)})`;
+      }
       if (APICallError.isInstance(err)) {
         // err.message alone can be as terse as "Not Found"; the failing URL,
         // status and response body only exist on APICallError, so surface them
@@ -458,6 +473,11 @@ export class StandaloneLLMRunner implements LLMRunner {
           ")";
       }
       this.logger?.error(`${TAG} run() failed after ${totalMs}ms: ${errMsg}`);
+      const resetMs = Math.max(providerResetAfterMs(err), providerResetAfterMs(streamError));
+      if (resetMs > 0) {
+        const pauseMs = pauseProvider(this.config.baseUrl, this.model, resetMs);
+        this.logger?.warn?.(`${TAG} model=${this.model} paused for ${Math.round(pauseMs / 1000)}s: the provider asked to wait ${Math.round(resetMs / 1000)}s`);
+      }
 
       if (params.instanceId) {
         report("llm_call", {

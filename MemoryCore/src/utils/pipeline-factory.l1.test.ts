@@ -24,6 +24,7 @@ import type { LLMRunner } from "../core/types.js";
 import { StorageAdapter } from "../core/storage/adapter.js";
 import { LocalStorageBackend } from "../core/storage/local-backend.js";
 import { writeMemory } from "../core/record/l1-writer.js";
+import { MAX_PROVIDER_PAUSE_MS, ProviderPausedError } from "../core/report/provider-pause.js";
 
 // Lets a test make extractL1Memories throw for one group, the way a store or
 // embedding fault would. Without a hook the real function runs.
@@ -1482,5 +1483,72 @@ describe("persistence failures", () => {
       const viaJsonl = await writeMemory({ memory, decision, baseDir: "/tmp", sessionKey: "s", storage: okStorage, vectorStore: vector(async () => { throw new Error("vdb down"); }) });
       expect(viaJsonl?.content).toBe(memory.content);
     });
+  });
+});
+
+describe("createL1Runner failure state with a shared storage checkpoint", () => {
+  it("keeps the transient streak across runs while other sessions write the same checkpoint", async () => {
+    const dataDir = await tmpDataDir();
+    const storage = new StorageAdapter(new LocalStorageBackend(dataDir));
+    const shared = new CheckpointManager(dataDir, logger, storage);
+    // Many sessions share one checkpoint object in standalone mode, so it is large.
+    await shared.markL1ExtractionComplete("other", 0, undefined, undefined, {
+      replayGuard: Array.from({ length: 40_000 }, (_, i) => `guard-${i}-${"x".repeat(20)}`),
+    });
+    const store = stubStore([{ sessionId: "sess-1", content: TRAVEL }]);
+    const runner = pf.createL1Runner({
+      pluginDataDir: dataDir,
+      cfg: makeCfg(),
+      openclawConfig: undefined,
+      vectorStore: store,
+      embeddingService: undefined,
+      logger,
+      llmRunner: throwing(() => apiError(503, "Service Unavailable")),
+      storage,
+    });
+
+    let writing = true;
+    const otherWriter = (async () => {
+      for (let i = 0; writing; i++) await shared.markL1ExtractionComplete(`other-${i % 5}`, 0);
+    })();
+    const streaks: number[] = [];
+    try {
+      for (let i = 0; i < 8; i++) {
+        await runAndCatch(() => runner({ sessionKey: "s-test" }));
+        const state = shared.getRunnerState(await shared.read(), "s-test");
+        streaks.push(state.l1_failure?.transient_streak ?? 0);
+      }
+    } finally {
+      writing = false;
+      await otherWriter;
+    }
+    expect(streaks).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+  });
+});
+
+describe("createL1Runner provider quota pause", () => {
+  function quotaReset(text: string): Error {
+    const apiError = new APICallError({
+      message: "Service Unavailable",
+      url: "https://router.example/v1/chat/completions",
+      requestBodyValues: {},
+      statusCode: 503,
+      responseBody: JSON.stringify({ error: { message: `[antigravity/m] Unavailable (reset after ${text})` } }),
+    });
+    return new Error("No output generated. Check the stream for errors.", { cause: apiError });
+  }
+
+  it.each([
+    ["a quota reset far away (capped)", () => quotaReset("20h 58m 26s"), MAX_PROVIDER_PAUSE_MS],
+    ["a quota reset in ten minutes", () => quotaReset("10m 0s"), 10 * 60_000],
+    ["a quota reset sooner than the base delay (floored)", () => quotaReset("10s"), pf.L1_REARM_BASE_MS],
+    ["a paused model (the call is skipped)", () => new ProviderPausedError("m", 5 * 60_000), 5 * 60_000],
+  ])("waits for %s as a transient failure and keeps the cursor", async (_name, make, expected) => {
+    const dataDir = await tmpDataDir();
+    const store = stubStore([{ sessionId: "sess-1", content: TRAVEL }]);
+    const err = await runAndCatch(() => build(dataDir, throwing(make), store)({ sessionKey: "s-test" }));
+    expect(err).toMatchObject({ name: "L1ExtractionFailedError", failureClass: "transient", retryAfterMs: expected });
+    expect(await readCursor(dataDir, "s-test")).toBe(0);
+    expect((await readState(dataDir)).l1_failure).toMatchObject({ transient_streak: 1, det_attempts: 0 });
   });
 });

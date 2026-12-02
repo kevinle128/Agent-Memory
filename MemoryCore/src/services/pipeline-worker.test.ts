@@ -101,7 +101,8 @@ describe("PipelineWorker L1 re-arm", () => {
 
       await vi.waitFor(() => expect(worker.getMetrics().tasksRearmed).toBe(1), { timeout: 5_000 });
 
-      expect(calls).toHaveLength(2); // first run + one worker retry
+      // No worker retry: the runner already chose the delay, so another call now only fails again.
+      expect(calls).toHaveLength(1);
       expect(worker.getDeadLetterQueue()).toHaveLength(0);
       expect(worker.getMetrics().tasksDeadLettered).toBe(0);
       expect(onDeadLetter).not.toHaveBeenCalled();
@@ -165,7 +166,7 @@ describe("PipelineWorker L1 re-arm", () => {
     await backend.enqueueTask(task("L1"));
 
     await vi.waitFor(() => expect(fired).toHaveLength(1), { timeout: 5_000 });
-    expect(attempts).toBe(2);
+    expect(attempts).toBe(1);
     expect(worker.getMetrics().tasksRearmed).toBe(1);
     expect(worker.getDeadLetterQueue()).toHaveLength(0);
     // The successful run resets the count through cascadeSchedule.

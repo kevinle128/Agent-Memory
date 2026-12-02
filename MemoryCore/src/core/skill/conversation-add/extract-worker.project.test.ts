@@ -235,6 +235,12 @@ describe("extractor errors", () => {
     expect(classifyError(new ExtractorUnavailableError("config schema validation failed (400)"))).toBe("transient");
   });
 
+  it("treats a paused model as a transient failure even when its seconds look like a status code", async () => {
+    const { classifyError } = await import("./extract-worker.js");
+    const { ProviderPausedError } = await import("../../report/provider-pause.js");
+    expect(classifyError(new ProviderPausedError("m", 400_000))).toBe("transient");
+  });
+
   it("places a task as mixed when only part of the L0 rows could be read", () => {
     // An unknown label for the unread rows makes the unanimity rule disagree.
     const labels = [

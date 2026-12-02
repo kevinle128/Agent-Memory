@@ -540,7 +540,7 @@ export class PipelineWorker {
         const errMsg = err instanceof Error ? err.message : String(err);
         this.metrics.tasksFailed++;
 
-        if (retryCount < this.config.maxRetries) {
+        if (retryCount < this.config.maxRetries && !this.isRunnerScheduledL1Failure(task, err)) {
           const delay = this.config.retryBaseDelayMs * Math.pow(3, retryCount);
           this.logger.warn(`${TAG} Task failed (lock-free, retry ${retryCount + 1}/${this.config.maxRetries}, delay=${delay}ms): ${errMsg}`);
           await this.sleep(delay);
@@ -697,7 +697,7 @@ export class PipelineWorker {
       this.metrics.tasksFailed++;
 
       // 指数退避重试
-      if (retryCount < this.config.maxRetries) {
+      if (retryCount < this.config.maxRetries && !this.isRunnerScheduledL1Failure(task, err)) {
         const delay = this.config.retryBaseDelayMs * Math.pow(3, retryCount); // 5s, 15s, 45s
         this.logger.warn(
           `${TAG} Task failed (retry ${retryCount + 1}/${this.config.maxRetries}, delay=${delay}ms): ${errMsg}`,
@@ -1190,6 +1190,16 @@ export class PipelineWorker {
   // ============================
   // Dead Letter (#13)
   // ============================
+
+  /**
+   * True for an L1 extraction failure. The L1 runner already stored the
+   * failure state and chose the retry delay (for example the quota reset of
+   * the provider), so a short worker retry only makes one more LLM call that
+   * fails. moveToDeadLetter re-arms the task with the runner's delay.
+   */
+  private isRunnerScheduledL1Failure(task: TaskPayload, err: unknown): boolean {
+    return (task.type === "L1" || task.type === "flush") && l1RearmDelayMs(err) !== undefined;
+  }
 
   private async moveToDeadLetter(task: TaskPayload, error: string, retryCount: number, cause?: unknown): Promise<void> {
     const claimedTask = task as ClaimedTask;

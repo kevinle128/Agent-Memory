@@ -74,7 +74,7 @@ interface ErrorLike {
 }
 
 /** Parse a duration such as "1s", "6m0s", "20ms" (OpenAI x-ratelimit-reset-*). */
-function parseDurationMs(value: string): number {
+export function parseDurationMs(value: string): number {
   const re = /(\d+(?:\.\d+)?)(ms|s|m|h)/g;
   let total = 0;
   let matched = false;

@@ -5,7 +5,8 @@
  * Maps object keys to local file paths under a configurable root directory.
  */
 
-import { readFile, writeFile, mkdir, readdir, unlink, stat, rm, appendFile } from "node:fs/promises";
+import { readFile, writeFile, mkdir, readdir, unlink, stat, rm, appendFile, rename } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join, dirname, sep, resolve } from "node:path";
 import type {
@@ -93,7 +94,17 @@ export class LocalStorageBackend implements IStorageBackend {
     await mkdir(dirname(filePath), { recursive: true });
 
     const buf = typeof content === "string" ? Buffer.from(content, "utf-8") : content;
-    await writeFile(filePath, buf);
+    // Write a temp file and rename it into place. A plain writeFile truncates
+    // the target first, so a concurrent reader (for example the unlocked
+    // checkpoint read) can get an empty or partial file.
+    const tmp = `${filePath}.tmp.${randomBytes(4).toString("hex")}`;
+    try {
+      await writeFile(tmp, buf);
+      await rename(tmp, filePath);
+    } catch (err) {
+      await unlink(tmp).catch(() => {});
+      throw err;
+    }
 
     // Store metadata as a sidecar .meta.json file if metadata is provided
     if (opts?.contentType || (opts?.metadata && Object.keys(opts.metadata).length > 0)) {

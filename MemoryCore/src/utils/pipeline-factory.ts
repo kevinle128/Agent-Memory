@@ -81,6 +81,7 @@ import { createScopedStorageAdapter, scopeProfileStorageView, StorageAdapter } f
 import { createAllProjectsSceneView, createProjectScopedStorage, listProjectHashes } from "../core/storage/project-scoped-storage.js";
 import { isProjectHash, projectSceneFilenamePrefix } from "../core/storage/project-paths.js";
 import type { Logger } from "../core/types.js";
+import { MAX_PROVIDER_PAUSE_MS, providerResetAfterMs } from "../core/report/provider-pause.js";
 
 const TAG = "[memory-tdai] [pipeline-factory]";
 
@@ -406,9 +407,8 @@ const L1_QUARANTINE_IDS_MAX = 20;
 
 /**
  * Retry delay after `streak` consecutive transient failures. The first four
- * failures use the base delay (the worker also retries with its own short
- * backoff); after that the delay doubles up to the cap, so a long provider
- * outage does not cause a retry storm.
+ * failures use the base delay; after that the delay doubles up to the cap,
+ * so a long provider outage does not cause a retry storm.
  */
 export function l1RetryAfterMs(streak: number): number {
   const exponent = Math.max(0, streak - 4);
@@ -890,7 +890,13 @@ export function createL1Runner(opts: {
               first_at: sameGroup && previousFailure ? previousFailure.first_at : now,
               last_at: now,
             };
-            retryAfterMs = l1RetryAfterMs(streak);
+            // When the provider said when its quota resets (or the model is
+            // already paused), wait until then: earlier runs only fail again.
+            const resetMs = providerResetAfterMs(l1Result.error);
+            retryAfterMs = Math.max(
+              l1RetryAfterMs(streak),
+              resetMs > 0 ? Math.min(Math.max(resetMs, L1_REARM_BASE_MS), MAX_PROVIDER_PAUSE_MS) : 0,
+            );
           }
 
           // Persist the safe progress before the throw (see
