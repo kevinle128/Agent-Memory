@@ -80,6 +80,15 @@ import {
   codexFormAnswersAsMessages,
 } from "../../session/codex/form.js";
 import { buildCodexInjectionBlock, type CodexInjectionInput } from "../../common/codex-injection.js";
+import {
+  buildOrderedPoolHeaders,
+  clientHeaderPairs,
+  insertCodexDeveloperMessage,
+  recordClientBody,
+  serializeCodexBody,
+  shouldSkipCodexRequestHeader,
+  type ClientBodyRecord,
+} from "../../common/codex-passthrough.js";
 import { log } from "../../report/log.js";
 import {
   langfuseReportGeneration,
@@ -124,7 +133,7 @@ import { hasExplicitAgentName, requireWecomIdentity } from "../../wecom-identity
 // ── Constants ────────────────────────────────────────────────────────────────
 
 // SKIP header sets 已合并到 common/constants.ts (codex 用 WITH_INTERNAL 版本)
-import { shouldSkipRequestHeader, preserveRequestQuery, filterResponseHeaders } from "../../common/constants.js";
+import { preserveRequestQuery, filterResponseHeaders } from "../../common/constants.js";
 
 // ── TDAI L0 helpers (对齐 anthropicHandler / handler 姿势) ───────────────────
 
@@ -263,7 +272,7 @@ function buildUpstreamHeaders(
 ): Record<string, string> {
   const headers: Record<string, string> = {};
   for (const [k, v] of c.req.raw.headers.entries()) {
-    if (!shouldSkipRequestHeader(k)) {
+    if (!shouldSkipCodexRequestHeader(k)) {
       headers[k] = v;
     }
   }
@@ -329,6 +338,12 @@ export async function runCodexPipeline(
   // codex 的 skill/memory/session_context 从此全丢。TS 2588 一直报警
   // 但被当成"重构遗留基线错误"没人修。
   let body = parseResult.body;
+  // What the client sent, kept so the body goes upstream byte for byte when nothing changed it.
+  // Hono caches the body that `stageParseBody` read, so the text is the same bytes.
+  let clientBody: ClientBodyRecord | null = null;
+  if (resolveCodexRunnerAgent(path) === "codex") {
+    try { clientBody = recordClientBody(await c.req.text(), body); } catch { clientBody = null; }
+  }
   let wecomName = "";
   if (hasExplicitAgentName(path)) {
     const wecomIdentity = await requireWecomIdentity(config, apiKey, body, "responses");
@@ -471,7 +486,7 @@ export async function runCodexPipeline(
     pipe.info("CODEX_AUX", `auxiliary request → passthrough (path=${path})`);
     // aux 不上报 langfuse（跟 CC/CB 对齐——sidequery/fork 类 aux 不算真对话轮）
     // A compaction request carries the whole history, so it must not carry the hook gate items.
-    return forwardToUpstream(c, config, agent === "omp" ? stripOmpGateTurns(body, "openai-responses") : stripCodexGateTurns(body), traceId, startTime, keyId, wecomName || keyId, modelId, pipe, null, null, null, presetResolution, teamIdOf(requestTeam));
+    return forwardToUpstream(c, config, agent === "omp" ? stripOmpGateTurns(body, "openai-responses") : stripCodexGateTurns(body), traceId, startTime, keyId, wecomName || keyId, modelId, pipe, null, null, null, presetResolution, teamIdOf(requestTeam), clientBody);
   }
 
   // ── 6. Session ID extraction ───────────────────────────────────────────────
@@ -567,7 +582,7 @@ export async function runCodexPipeline(
     return forwardToUpstream(c, config, body, traceId, startTime, keyId, wecomName || keyId, modelId, pipe, lf, null, {
       seed: sessionTurnSeed,
       authUserId: userId,
-    }, presetResolution, null);
+    }, presetResolution, null, clientBody);
   }
 
   // ── 7. Session-init state machine ──────────────────────────────────────────
@@ -921,7 +936,11 @@ export async function runCodexPipeline(
         // 走 raw 模式原样嵌入 <tdai_injections> wrapper 内层——不再套
         // 内层 <available_skills> tag，也不 escape 内容里的 XML tag，
         // 否则模型看到的会是转义字符（`&lt;user_memory&gt;`）读不出结构。
-        body = injectCodexAssets(body, { raw: injectedText });
+        // Codex gets one added developer message and keeps every item it sent. The other agents
+        // of this runner keep the older append into the first message.
+        body = agent === "codex"
+          ? insertCodexDeveloperMessage(body, { raw: injectedText })
+          : injectCodexAssets(body, { raw: injectedText });
       }
     } catch (err: unknown) {
       console.error("[codex] injection pipeline error:", err instanceof Error ? err.message : String(err));
@@ -1015,7 +1034,7 @@ export async function runCodexPipeline(
     seed: sessionTurnSeed,
     sessionInfo,
     authUserId: userId,
-  }, lateSource, settledTeam.teamId);
+  }, lateSource, settledTeam.teamId, clientBody);
 }
 
 // ── Archive context (skill/conversation/add + TDAI L0 write) ─────────────────
@@ -1176,6 +1195,7 @@ async function forwardToUpstream(
   sessionTurn: PendingSessionTurn | null = null,
   presetResolution: ModelSourceResolution | undefined,
   teamId: string | null,
+  clientBody: ClientBodyRecord | null = null,
 ): Promise<Response> {
   const agent = resolveCodexRunnerAgent(c.req.path);
   // Per-agent upstream override (upstream.agents.codex.url) 优先于全局 url。
@@ -1216,8 +1236,18 @@ async function forwardToUpstream(
   if (isInstanceUpstreamBlocked(_upstreamResolve)) {
     return c.json(_upstreamResolve.errorBody, 400);
   }
+  // The earlier steps guess whether a pool serves the request and may have renamed the model
+  // (a pricing alias, the main model). Here the pool is known: the ChatGPT backend gets the name
+  // the client sent, unless a configured model source chose another model on purpose. This runs
+  // before the pool request opens, because the pool picks the account and reads the quota
+  // windows by the model of the body.
+  if (_upstreamResolve.pool && agent === "codex" && presetResolution === undefined
+      && clientBody?.model !== undefined && typeof body.model === "string") {
+    body.model = clientBody.model;
+    modelId = clientBody.model;
+  }
   // Subscription pool: the account, its credentials and the retry on a limit come from the pool.
-  // The ChatGPT backend needs `store: false`; the rest of the body stays as the client sent it.
+  // The body stays as the client sent it: Codex sets `store` itself.
   const poolRequest = _upstreamResolve.pool
     ? openPoolRequest({
         config,
@@ -1236,7 +1266,9 @@ async function forwardToUpstream(
     : null;
   if (poolRequest) {
     upstreamUrl = joinUrl(poolRequest.upstreamBase, c.req.path);
-    if (body.store === undefined) body.store = false;
+    // Codex sets `store` itself and its body stays as sent. The ChatGPT backend needs
+    // `store: false`, which the other agents of this runner do not always send.
+    if (agent !== "codex" && body.store === undefined) body.store = false;
     // The account's credentials are set per attempt. Until then the headers must not carry the
     // TokenHub key or the proxy user key, because hooks below may see them with the ChatGPT URL.
     delete upstreamHeaders["authorization"];
@@ -1351,11 +1383,13 @@ async function forwardToUpstream(
   let upstreamResp: Response;
   try {
     // Each attempt gets its own timeout signal, so a retry on another pool account is not cut short.
+    // The client's own bytes plus the one added item, or a new serialization when the body changed.
+    const bodyText = serializeCodexBody(body, clientBody);
     const buildFetchOpts = (headers: Record<string, string>): RequestInit => {
       const fetchOpts: RequestInit = {
         method: "POST",
         headers,
-        body: JSON.stringify(body),
+        body: bodyText,
       };
       if (forwardTimeoutMs > 0) {
         fetchOpts.signal = AbortSignal.timeout(forwardTimeoutMs);
@@ -1364,7 +1398,19 @@ async function forwardToUpstream(
     };
     upstreamResp = poolRequest
       ? await poolRequest.send((auth, signal) => {
-          const options = buildFetchOpts(applyPoolAuth(upstreamHeaders, c.req.raw.headers, auth));
+          // Codex keeps the client's header order and only the credentials change. The other
+          // agents of this runner keep the shared pool header rules.
+          const poolHeaders = agent === "codex"
+            ? buildOrderedPoolHeaders(
+                clientHeaderPairs((c.env as { incoming?: { rawHeaders?: string[] } } | undefined)?.incoming?.rawHeaders, c.req.raw.headers),
+                upstreamHeaders,
+                c.req.raw.headers,
+                auth.kind === "account"
+                  ? { kind: "account", accessToken: auth.accessToken, providerAccountId: auth.providerAccountId }
+                  : { kind: "client" },
+              )
+            : applyPoolAuth(upstreamHeaders, c.req.raw.headers, auth);
+          const options = buildFetchOpts(poolHeaders);
           if (signal) options.signal = options.signal ? AbortSignal.any([signal, options.signal]) : signal;
           return fetch(upstreamUrl, options);
         })
