@@ -16,6 +16,7 @@ const NOW = Date.now();
 const CHATGPT = "https://chatgpt.com/backend-api/codex";
 
 let injectedText = "";
+let pipelineProcessCalls = 0;
 vi.mock("../../stages/session-init-orchestrate.js", () => ({
   stageSessionInitOrchestrate: async () => ({
     proceed: true, response: null, wentThroughStateMachine: false,
@@ -29,10 +30,13 @@ vi.mock("../../stages/session-init-orchestrate.js", () => ({
 vi.mock("../../../injection/index.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../../injection/index.js")>()),
   getInjectionPipeline: () => ({
-    process: async (body: { messages: Array<{ content: string }> }) => ({
-      ...body,
-      messages: [{ ...body.messages[0], content: `${body.messages[0]!.content}${injectedText}` }, ...body.messages.slice(1)],
-    }),
+    process: async (body: { messages: Array<{ content: string }> }) => {
+      pipelineProcessCalls += 1;
+      return {
+        ...body,
+        messages: [{ ...body.messages[0], content: `${body.messages[0]!.content}${injectedText}` }, ...body.messages.slice(1)],
+      };
+    },
   }),
 }));
 
@@ -106,6 +110,7 @@ beforeEach(() => {
   __primeCacheForTests(SPACE, [poolRow]);
   __primeAccountCacheForTests(SPACE, { thresholdPct: 95, accounts: [account] });
   injectedText = "";
+  pipelineProcessCalls = 0;
   for (const method of ["log", "warn", "error", "info", "debug"] as const) vi.spyOn(console, method).mockImplementation(() => {});
 });
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
@@ -133,12 +138,13 @@ describe("codex pool request passthrough", () => {
     expect(text).toBe(body.replace(`\n ${turnUser}`, `\n ${item},${turnUser}`));
   });
 
-  it("does not add the block to a request that continues a response", async () => {
+  it("does not add the block or run the injection pipeline for a request that continues a response", async () => {
     const sent = stubFetch();
     injectedText = "MEMORY-BLOCK";
     const body = `{"model":"gpt-5-codex","previous_response_id":"resp_1","input":[ ${turnUser} ],"stream":true}`;
     await post(body);
     expect(sent[0]!.body).toBe(body);
+    expect(pipelineProcessCalls).toBe(0);
   });
 
   it("keeps the client's header order and replaces only the credentials", async () => {

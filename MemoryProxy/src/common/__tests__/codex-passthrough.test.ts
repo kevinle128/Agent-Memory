@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   buildOrderedPoolHeaders,
+  canInsertCodexDeveloperMessage,
   clientHeaderPairs,
   codexInjectionId,
   findCodexInsertIndex,
@@ -112,11 +113,15 @@ describe("insertCodexDeveloperMessage", () => {
 
   it("passes a request that only carries new input after previous_response_id", () => {
     const b = { model: "gpt-5", previous_response_id: "resp_1", input: [user("next")] };
+    expect(canInsertCodexDeveloperMessage(b)).toBe(false);
     expect(insertCodexDeveloperMessage(b, { raw: "MEM" })).toBe(b);
   });
 
   it("leaves an empty input unchanged", () => {
     const b = { input: [] };
+    expect(canInsertCodexDeveloperMessage(b)).toBe(false);
+    expect(canInsertCodexDeveloperMessage({})).toBe(false);
+    expect(canInsertCodexDeveloperMessage(body())).toBe(true);
     expect(insertCodexDeveloperMessage(b, { raw: "MEM" })).toBe(b);
   });
 });

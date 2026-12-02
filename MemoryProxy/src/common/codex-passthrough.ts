@@ -117,6 +117,18 @@ export function injectionOf(body: object): CodexInjection | undefined {
 }
 
 /**
+ * Whether `insertCodexDeveloperMessage` can add the Agent-Memory block to `body`.
+ * Requests without a non-empty `input` array or continuing a response (`previous_response_id`)
+ * pass unchanged, so callers can skip running the injection pipeline for them.
+ */
+export function canInsertCodexDeveloperMessage(body: Record<string, unknown>): boolean {
+  const input = body.input;
+  if (!Array.isArray(input) || input.length === 0) return false;
+  if (typeof body.previous_response_id === "string" && body.previous_response_id !== "") return false;
+  return true;
+}
+
+/**
  * A copy of `body` with the Agent-Memory block added as one developer message. No item of
  * the client is edited. A request that continues a response (`previous_response_id`) carries
  * only the new input, so it passes unchanged.
@@ -125,9 +137,8 @@ export function insertCodexDeveloperMessage(
   body: Record<string, unknown>,
   assets: CodexInjectionInput,
 ): Record<string, unknown> {
-  const input = body.input;
-  if (!Array.isArray(input) || input.length === 0) return body;
-  if (typeof body.previous_response_id === "string" && body.previous_response_id !== "") return body;
+  if (!canInsertCodexDeveloperMessage(body)) return body;
+  const input = body.input as unknown[];
 
   const index = findCodexInsertIndex(input);
   const block = buildCodexInjectionBlock(assets);

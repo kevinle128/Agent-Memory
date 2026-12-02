@@ -82,6 +82,7 @@ import {
 import { buildCodexInjectionBlock, type CodexInjectionInput } from "../../common/codex-injection.js";
 import {
   buildOrderedPoolHeaders,
+  canInsertCodexDeveloperMessage,
   clientHeaderPairs,
   insertCodexDeveloperMessage,
   recordClientBody,
@@ -859,7 +860,8 @@ export async function runCodexPipeline(
   //
   // This reuses 100% of the existing pipeline infrastructure (hook cache,
   // prewarm, all injectors) without writing a third protocol adapter.
-  if (!injectionSkipped && sessionInfo && config.injection?.enabled && (config.injection.injectors?.length ?? 0) > 0) {
+  const canInjectBody = agent !== "codex" || canInsertCodexDeveloperMessage(body);
+  if (!injectionSkipped && canInjectBody && sessionInfo && config.injection?.enabled && (config.injection.injectors?.length ?? 0) > 0) {
     try {
       const { getInjectionPipeline } = await import("../../injection/index.js");
       const pipeline = getInjectionPipeline(config);
