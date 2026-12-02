@@ -145,6 +145,12 @@ log.info("server.starting", {
   traceArchive: config.traceArchive.enabled ? config.traceArchive.dir : "disabled",
 });
 
+if (config.codexWebsocket.enabled) {
+  // The bridge is in place (pipeline/codex-ws-bridge.ts); the upstream WebSocket transport is not.
+  // Until it is, upgrades are not taken and the route answers 426, so Codex keeps using HTTP.
+  log.warn("codex.ws.no_upstream_transport", { enabled: true });
+}
+
 serve(
   {
     fetch: app.fetch,

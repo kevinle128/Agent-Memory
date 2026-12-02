@@ -975,6 +975,13 @@ hookGate:
   #                                             # 不设时取请求头 x-forwarded-proto/host，其次 Host。反向代理改写 Host 时请设置。
 
 
+# ── Codex over WebSocket ───────────────────────────────────────────────────
+# Codex clients with `supports_websockets = true` open a WebSocket on /codex/<space>/responses.
+# Off (default): the upgrade gets 426 and the client uses HTTP. On: the proxy accepts the upgrade.
+codexWebsocket:
+  enabled: false
+
+
 # ── Per-Agent 上游路由 ─────────────────────────────────────────────────────
 # 见文件顶部 `upstream.agents` 一段。
 

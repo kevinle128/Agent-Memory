@@ -219,6 +219,7 @@ export const DEFAULT_CONFIG: ProxyConfig = {
   hookRecall: { ...DEFAULT_HOOK_RECALL },
   ccRequestRouting: { enabled: true },
   hookGate: { enabled: true },
+  codexWebsocket: { enabled: false },
   workbuddyRequestRouting: { enabled: true },
   traceArchive: { enabled: false, dir: "logs/traces" },
 };
@@ -761,6 +762,10 @@ export function buildConfig(overrides: CliOverrides = {}): ProxyConfig {
       ...(typeof hookGateYaml?.publicOrigin === "string" && hookGateYaml.publicOrigin
         ? { publicOrigin: hookGateYaml.publicOrigin }
         : {}),
+    },
+    codexWebsocket: {
+      enabled: (yaml as { codexWebsocket?: { enabled?: boolean } }).codexWebsocket?.enabled
+        ?? DEFAULT_CONFIG.codexWebsocket.enabled,
     },
     workbuddyRequestRouting: {
       enabled:

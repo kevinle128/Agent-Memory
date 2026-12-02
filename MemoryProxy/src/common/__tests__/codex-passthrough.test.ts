@@ -117,6 +117,37 @@ describe("insertCodexDeveloperMessage", () => {
     expect(insertCodexDeveloperMessage(b, { raw: "MEM" })).toBe(b);
   });
 
+  it("adds the block to the first request after a prewarm: a previous response and the whole context", () => {
+    const b = { model: "gpt-5", previous_response_id: "resp_warm", input: [tools, dev("base"), env, user("hi")] };
+    const sent = insertCodexDeveloperMessage(b, { raw: "MEM" });
+    expect(injectionOf(sent)?.index).toBe(3);
+    expect((sent.input as unknown[]).length).toBe(5);
+  });
+
+  it("does not add the block to later requests that name a previous response and carry only new items", () => {
+    const output = { type: "custom_tool_call_output", call_id: "c1", output: "ok" };
+    for (const input of [[output], [dev("hook"), user("next")], [user("next")]]) {
+      const b = { model: "gpt-5", previous_response_id: "resp_1", input };
+      expect(insertCodexDeveloperMessage(b, { raw: "MEM" })).toBe(b);
+    }
+  });
+
+  it("decides with one rule whether the block can go in, for the insert and for the caller's check", () => {
+    const afterPrewarm = { previous_response_id: "resp_warm", input: [tools, dev("base"), env, user("hi")] };
+    const output = { type: "custom_tool_call_output", call_id: "c1", output: "ok" };
+    const cases: Array<[Record<string, unknown>, boolean]> = [
+      [afterPrewarm, true],
+      [{ previous_response_id: "resp_1", input: [output] }, false],
+      [{ previous_response_id: "resp_1", input: [dev("hook"), user("next")] }, false],
+      [{ previous_response_id: "", input: [dev("base"), user("hi")] }, true],
+      [{ input: [] }, false],
+    ];
+    for (const [b, expected] of cases) {
+      expect(canInsertCodexDeveloperMessage(b)).toBe(expected);
+      expect(insertCodexDeveloperMessage(b, { raw: "MEM" }) !== b).toBe(expected);
+    }
+  });
+
   it("leaves an empty input unchanged", () => {
     const b = { input: [] };
     expect(canInsertCodexDeveloperMessage(b)).toBe(false);

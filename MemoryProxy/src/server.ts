@@ -1,6 +1,6 @@
 /** Hono app factory — registers all routes. */
 
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { accessKeyMiddleware } from "./accessKeys.js";
 import { runOpenaiChatPipeline } from "./pipeline/runners/openai-chat.js";
 import { runAnthropicPipeline } from "./pipeline/runners/anthropic.js";
@@ -318,6 +318,11 @@ export function createApp(config: ProxyConfig): Hono {
   app.post("/codex/:spaceId/memories/trace_summarize", (c) => handleCodexEndpoint(c, config));
   app.post("/codex/:spaceId/realtime/calls", (c) => handleCodexEndpoint(c, config));
   app.post("/codex/:spaceId/responses", (c) => handleCodexEndpoint(c, config));
+  // A WebSocket upgrade that no upgrade listener took (the feature is off) is a plain GET here.
+  // 426 makes Codex use HTTP at once; a 404 would cost it a retry budget first.
+  const upgradeRequired = (c: Context) => c.json({ error: "WebSocket is not enabled for this endpoint; use HTTP POST" }, 426);
+  app.get("/codex/:spaceId/v1/responses", upgradeRequired);
+  app.get("/codex/:spaceId/responses", upgradeRequired);
 
   // ── Workbuddy endpoints (must precede generic /:agent/:spaceId routes) ────
   // WorkBuddy CLI/Desktop 客户端走 OpenAI Responses API（与 Codex 同协议），

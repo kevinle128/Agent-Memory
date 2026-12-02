@@ -11,6 +11,9 @@ import { createHash } from "node:crypto";
 import { shouldSkipRequestHeader } from "./constants.js";
 import { buildCodexInjectionBlock, type CodexInjectionInput } from "./codex-injection.js";
 
+/** Sends the upstream request. The default is `fetch`; the WebSocket bridge supplies its own. */
+export type UpstreamTransport = (url: string, init: RequestInit) => Promise<Response>;
+
 // ── Where the block goes ─────────────────────────────────────────────────────
 
 /**
@@ -71,6 +74,11 @@ function classifyItem(item: unknown): ContextKind {
  * `input[0]` or on a fixed position.
  */
 export function findCodexInsertIndex(input: readonly unknown[]): number {
+  return locateCodexContext(input).index;
+}
+
+/** The insert index, and whether the context group has its contextual user message. */
+function locateCodexContext(input: readonly unknown[]): { index: number; hasContextualUser: boolean } {
   let runEnd = 0;
   let afterContextualUser = -1;
   for (const item of input) {
@@ -81,7 +89,9 @@ export function findCodexInsertIndex(input: readonly unknown[]): number {
     runEnd += 1;
     if (kind === "contextual-user") afterContextualUser = runEnd;
   }
-  return afterContextualUser >= 0 ? afterContextualUser : runEnd;
+  return afterContextualUser >= 0
+    ? { index: afterContextualUser, hasContextualUser: true }
+    : { index: runEnd, hasContextualUser: false };
 }
 
 /** Namespace of the ids of added items (a fixed UUID, so the same text always gives the same id). */
@@ -117,30 +127,45 @@ export function injectionOf(body: object): CodexInjection | undefined {
 }
 
 /**
- * Whether `insertCodexDeveloperMessage` can add the Agent-Memory block to `body`.
- * Requests without a non-empty `input` array or continuing a response (`previous_response_id`)
- * pass unchanged, so callers can skip running the injection pipeline for them.
+ * Where the Agent-Memory block goes in `body`, or null when it goes nowhere. This is the one
+ * rule that both `insertCodexDeveloperMessage` and the caller's check use.
+ *
+ * - No block for a missing or empty `input` (a WebSocket prewarm has an empty one).
+ * - A request that continues a response (`previous_response_id`) usually carries only new
+ *   items, and the block is already in the server's copy of the conversation. But the first
+ *   request after a WebSocket prewarm also names a previous response and carries the whole
+ *   context. Only that one has the contextual user message of the session start, so a
+ *   continuation gets the block only when it has that message.
+ */
+function planCodexInsertion(body: Record<string, unknown>): { index: number } | null {
+  const input = body.input;
+  if (!Array.isArray(input) || input.length === 0) return null;
+  const located = locateCodexContext(input);
+  const continues = typeof body.previous_response_id === "string" && body.previous_response_id !== "";
+  if (continues && !located.hasContextualUser) return null;
+  return { index: located.index };
+}
+
+/**
+ * Whether `insertCodexDeveloperMessage` adds the Agent-Memory block to `body`, so that callers
+ * can skip running the injection pipeline for a request that passes unchanged.
  */
 export function canInsertCodexDeveloperMessage(body: Record<string, unknown>): boolean {
-  const input = body.input;
-  if (!Array.isArray(input) || input.length === 0) return false;
-  if (typeof body.previous_response_id === "string" && body.previous_response_id !== "") return false;
-  return true;
+  return planCodexInsertion(body) !== null;
 }
 
 /**
  * A copy of `body` with the Agent-Memory block added as one developer message. No item of
- * the client is edited. A request that continues a response (`previous_response_id`) carries
- * only the new input, so it passes unchanged.
+ * the client is edited. See `planCodexInsertion` for the requests that pass unchanged.
  */
 export function insertCodexDeveloperMessage(
   body: Record<string, unknown>,
   assets: CodexInjectionInput,
 ): Record<string, unknown> {
-  if (!canInsertCodexDeveloperMessage(body)) return body;
+  const plan = planCodexInsertion(body);
+  if (!plan) return body;
   const input = body.input as unknown[];
-
-  const index = findCodexInsertIndex(input);
+  const index = plan.index;
   const block = buildCodexInjectionBlock(assets);
   const item: Record<string, unknown> = {
     type: "message",

@@ -147,6 +147,17 @@ describe("codex pool request passthrough", () => {
     expect(pipelineProcessCalls).toBe(0);
   });
 
+  it("runs the injection pipeline and adds the block for a request that names a previous response and carries the whole context", async () => {
+    const sent = stubFetch();
+    injectedText = "MEMORY-BLOCK";
+    const body = rawBody().replace('"store" : false,', '"store" : false, "previous_response_id":"resp_warm",');
+    await post(body);
+    expect(pipelineProcessCalls).toBe(1);
+    const parsed = JSON.parse(sent[0]!.body) as { input: Array<Record<string, unknown>> };
+    expect(parsed.input).toHaveLength(5);
+    expect(JSON.stringify(parsed.input[3])).toContain("MEMORY-BLOCK");
+  });
+
   it("keeps the client's header order and replaces only the credentials", async () => {
     const sent = stubFetch();
     await post(rawBody());

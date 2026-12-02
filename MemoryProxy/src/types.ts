@@ -725,6 +725,11 @@ export interface ProxyConfig {
   ccRequestRouting: CcRequestRoutingConfig;
   /** Mandatory project hook for interactive Claude Code sessions. */
   hookGate: HookGateConfig;
+  /**
+   * Responses over WebSocket for Codex clients that set `supports_websockets = true`.
+   * Off: a WebSocket upgrade on the Codex responses path gets 426, and the client falls back to HTTP.
+   */
+  codexWebsocket: { enabled: boolean };
 
   /**
    * WorkBuddy 请求分流总开关（运维 kill switch）。

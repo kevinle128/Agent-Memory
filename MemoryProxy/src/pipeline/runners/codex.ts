@@ -89,6 +89,7 @@ import {
   serializeCodexBody,
   shouldSkipCodexRequestHeader,
   type ClientBodyRecord,
+  type UpstreamTransport,
 } from "../../common/codex-passthrough.js";
 import { log } from "../../report/log.js";
 import {
@@ -1382,6 +1383,10 @@ async function forwardToUpstream(
     }
   }
 
+  // How the request reaches the upstream: `fetch`, unless a WebSocket bridge supplies its own.
+  const upstreamTransport: UpstreamTransport =
+    (c.env as { codexUpstreamTransport?: UpstreamTransport } | undefined)?.codexUpstreamTransport
+    ?? ((url, init) => fetch(url, init));
   let upstreamResp: Response;
   try {
     // Each attempt gets its own timeout signal, so a retry on another pool account is not cut short.
@@ -1414,9 +1419,9 @@ async function forwardToUpstream(
             : applyPoolAuth(upstreamHeaders, c.req.raw.headers, auth);
           const options = buildFetchOpts(poolHeaders);
           if (signal) options.signal = options.signal ? AbortSignal.any([signal, options.signal]) : signal;
-          return fetch(upstreamUrl, options);
+          return upstreamTransport(upstreamUrl, options);
         })
-      : await fetch(upstreamUrl, buildFetchOpts(upstreamHeaders));
+      : await upstreamTransport(upstreamUrl, buildFetchOpts(upstreamHeaders));
   } catch (err: unknown) {
     if (err instanceof DOMException && err.name === "TimeoutError") {
       pipe.error("CODEX_FORWARD", `Timeout after ${forwardTimeoutMs / 1000}s`);
