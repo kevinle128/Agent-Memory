@@ -5,7 +5,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { LOCAL_SKILL_INVENTORY_DDL } from "../../skill/skill-store-ddl.js";
+import { LOCAL_SKILL_INVENTORY_DDL, TEAM_CATALOG_DDL } from "../../skill/skill-store-ddl.js";
 import { SqliteSkillStore } from "./skill-store.js";
 
 const OLD_SKILLS_DDL = `
@@ -70,5 +70,31 @@ describe("SqliteSkillStore.init adds team catalog and usage tables on an old dat
       "SELECT sql FROM sqlite_master WHERE name='local_skill_usage_events'",
     ).get() as { sql: string };
     expect(usageSql.sql).toContain("UNIQUE(user_id, event_id)");
+  });
+
+  it("adds approved_by and the request table to an existing catalog without changing its rows", () => {
+    db = new DatabaseSync(":memory:");
+    db.exec(OLD_SKILLS_DDL);
+    db.exec(TEAM_CATALOG_DDL);
+    db.prepare(
+      `INSERT INTO team_catalog_items (item_id, team_id, kind, name, version, content_hash, file_count,
+         total_bytes, manifest_json, updated_by, created_at_ms, updated_at_ms)
+       VALUES ('tcat-old', 't', 'plugin', 'p', 3, 'h', 1, 2, '[]', 'u', 1, 2)`,
+    ).run();
+
+    const store = new SqliteSkillStore({ db, dimensions: 0 });
+    store.init();
+    store.init();
+
+    expect(store.getTeamCatalogItem("t", "plugin", "p")).toMatchObject({ version: 3, updated_by: "u", approved_by: null });
+    expect(db.prepare("SELECT COUNT(*) AS c FROM team_catalog_requests").get()).toEqual({ c: 0 });
+    const index = db.prepare(
+      "SELECT sql FROM sqlite_master WHERE name='uniq_team_catalog_request_pending'",
+    ).get() as { sql: string };
+    expect(index.sql).toContain("WHERE status = 'pending'");
+    expect(store.getTeamCatalogVersionFloor("t", "plugin", "p")).toBe(0);
+    expect(store.deleteTeamCatalogItem("t", "plugin", "p")).toBe(true);
+    expect(store.getTeamCatalogVersionFloor("t", "plugin", "p")).toBe(3);
+    expect(db.prepare("SELECT name FROM sqlite_master WHERE name='idx_team_catalog_request_age'").get()).toBeTruthy();
   });
 });

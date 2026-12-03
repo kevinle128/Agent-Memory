@@ -32,11 +32,25 @@ describe('FetchSkillKernelAdapter', () => {
     expect(postEnvelope.mock.calls[0]![0]).toBe('/v3/skill/team-catalog/upsert');
   });
 
+  it('gives a request submit, review download, and approve the longer timeout', async () => {
+    const { skill, postEnvelope } = adapter(15_000);
+    for (const action of ['team-catalog/request/submit', 'team-catalog/request/get', 'team-catalog/request/approve']) {
+      await skill.invoke(action, {}, ctx);
+    }
+    expect(postEnvelope.mock.calls.map(timeoutOf)).toEqual([
+      CATALOG_TRANSFER_TIMEOUT_MS,
+      CATALOG_TRANSFER_TIMEOUT_MS,
+      CATALOG_TRANSFER_TIMEOUT_MS,
+    ]);
+    expect(postEnvelope.mock.calls[0]![0]).toBe('/v3/skill/team-catalog/request/submit');
+  });
+
   it('keeps the metadata timeout for every other skill action', async () => {
     const { skill, postEnvelope } = adapter(15_000);
     await skill.invoke('team-catalog/list', {}, ctx);
     await skill.invoke('usage/list', {}, ctx);
-    expect(postEnvelope.mock.calls.map(timeoutOf)).toEqual([15_000, 15_000]);
+    await skill.invoke('team-catalog/request/reject', {}, ctx);
+    expect(postEnvelope.mock.calls.map(timeoutOf)).toEqual([15_000, 15_000, 15_000]);
   });
 
   it('never shortens a timeout that is already longer', async () => {

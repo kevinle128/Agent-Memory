@@ -22,6 +22,15 @@ function envInt(key: string, fallback: number): number {
   return Number.isFinite(n) ? n : fallback;
 }
 
+/** Same default as Core `DEFAULT_MAX_BODY_BYTES` (MemoryCore/src/utils/env-config.ts). */
+export const DEFAULT_SKILL_MAX_BODY_BYTES = 1024 * 1024;
+
+/** Core ignores a value that is not a positive integer; the Panel must resolve the same way. */
+function positiveEnvInt(key: string, fallback: number): number {
+  const n = Number.parseInt(process.env[key] ?? '', 10);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
 /** 可选 ClickHouse API 调用审计配置。enabled=false 或 url 为空时全静默跳过。 */
 export interface PanelClickHouseConfig {
   enabled: boolean;
@@ -117,6 +126,12 @@ export interface PanelConfig {
   auth: PanelAuthConfig;
   processingHistory: PanelProcessingHistoryConfig;
   extensions: PanelExtensionsConfig;
+  /**
+   * Largest request body the skill proxy reads before it answers 413. It is the limit Core applies to
+   * every /v3/skill route (MEMORY_MAX_BODY_BYTES, default 1 MiB), so the Panel refuses what Core would
+   * refuse without buffering it first.
+   */
+  skillMaxBodyBytes: number;
 }
 
 /** Static extension host settings. Extensions are selected by environment only. */
@@ -306,6 +321,7 @@ export function loadPanelConfig(): PanelConfig {
     auth: buildAuthConfig(),
     processingHistory: buildProcessingHistoryConfig(agentTemplateDir),
     extensions: buildExtensionsConfig(agentTemplateDir),
+    skillMaxBodyBytes: positiveEnvInt('MEMORY_MAX_BODY_BYTES', DEFAULT_SKILL_MAX_BODY_BYTES),
   };
 }
 

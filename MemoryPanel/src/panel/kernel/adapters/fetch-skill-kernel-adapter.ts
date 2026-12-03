@@ -14,7 +14,13 @@ import { toKernelCredentials, type MetaCallContext } from '../types.js';
  * more time than the metadata timeout that every other skill action uses.
  */
 export const CATALOG_TRANSFER_TIMEOUT_MS = 60_000;
-const CATALOG_TRANSFER_ACTIONS = new Set(['team-catalog/upsert', 'team-catalog/get']);
+const CATALOG_TRANSFER_ACTIONS = new Set([
+  'team-catalog/upsert',
+  'team-catalog/get',
+  'team-catalog/request/submit',
+  'team-catalog/request/get',
+  'team-catalog/request/approve',
+]);
 
 export class FetchSkillKernelAdapter implements SkillKernelPort {
   constructor(

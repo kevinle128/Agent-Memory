@@ -16,6 +16,12 @@ describe('skill action allowlist', () => {
     'team-catalog/delete',
     'team-catalog/list',
     'team-catalog/get',
+    'team-catalog/request/submit',
+    'team-catalog/request/list',
+    'team-catalog/request/get',
+    'team-catalog/request/approve',
+    'team-catalog/request/reject',
+    'team-catalog/request/withdraw',
     'usage/record',
     'usage/list',
   ])('allows %s', (action) => {
@@ -33,12 +39,17 @@ describe('skill action allowlist', () => {
     expect(SKILL_LIST_ACTIONS.has('local-inventory/replace')).toBe(false);
     expect(SKILL_LIST_ACTIONS.has('team-catalog/upsert')).toBe(false);
     expect(SKILL_LIST_ACTIONS.has('usage/record')).toBe(false);
+    expect(SKILL_LIST_ACTIONS.has('team-catalog/request/list')).toBe(true);
+    expect(SKILL_LIST_ACTIONS.has('team-catalog/request/approve')).toBe(false);
+    for (const action of SKILL_ACTIONS.filter((name) => name.startsWith('team-catalog/'))) {
+      expect(SKILL_USER_KEY_ACTIONS).toContain(action);
+    }
     for (const action of SKILL_USER_KEY_ACTIONS) {
       expect(SKILL_ACTIONS).toContain(action);
     }
   });
 
-  it.each(['', 'proposals', 'proposals/delete', 'rollback/force', 'promote/all', 'settings/set', 'VERSIONS'])(
+  it.each(['', 'team-catalog/request', 'team-catalog/request/delete', 'proposals', 'proposals/delete', 'rollback/force', 'promote/all', 'settings/set', 'VERSIONS'])(
     'rejects %j',
     (action) => {
       expect(isAllowedSkillAction(action)).toBe(false);

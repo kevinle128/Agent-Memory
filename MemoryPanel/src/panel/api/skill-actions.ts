@@ -20,6 +20,8 @@ export const SKILL_LIST_ACTIONS = new Set([
   'local-inventory/list',
   'team-catalog/list',
   'team-catalog/get',
+  'team-catalog/request/list',
+  'team-catalog/request/get',
   'usage/list',
 ]);
 
@@ -52,6 +54,12 @@ export const SKILL_ACTIONS = [
   'team-catalog/delete',
   'team-catalog/list',
   'team-catalog/get',
+  'team-catalog/request/submit',
+  'team-catalog/request/list',
+  'team-catalog/request/get',
+  'team-catalog/request/approve',
+  'team-catalog/request/reject',
+  'team-catalog/request/withdraw',
   'usage/record',
   'usage/list',
 ] as const;
@@ -64,6 +72,12 @@ export const SKILL_USER_KEY_ACTIONS = [
   'team-catalog/delete',
   'team-catalog/list',
   'team-catalog/get',
+  'team-catalog/request/submit',
+  'team-catalog/request/list',
+  'team-catalog/request/get',
+  'team-catalog/request/approve',
+  'team-catalog/request/reject',
+  'team-catalog/request/withdraw',
   'usage/record',
   'usage/list',
 ] as const;

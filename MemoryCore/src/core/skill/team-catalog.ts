@@ -31,6 +31,11 @@ export interface TeamCatalogFileMeta {
   path: string;
   size_bytes: number;
   is_executable: boolean;
+  /**
+   * Resource path under the version key where the bytes live. Absent on items stored before keys
+   * existed; those bytes live under the literal `path`.
+   */
+  key?: string;
 }
 
 export interface TeamCatalogItemSummary {
@@ -44,6 +49,8 @@ export interface TeamCatalogItemSummary {
   file_count: number;
   total_bytes: number;
   updated_by: string;
+  /** Team admin who approved the member request behind this version; null for a direct admin upsert. */
+  approved_by: string | null;
   created_at_ms: number;
   updated_at_ms: number;
 }
@@ -75,29 +82,176 @@ export interface TeamCatalogLoadLimits {
   maxTotalBytes: number;
 }
 
-export type TeamCatalogErrorCode = "UNSUPPORTED" | "TOO_LARGE" | "INVALID" | "STORAGE";
+export type TeamCatalogRequestStatus = "pending" | "approved" | "rejected" | "withdrawn" | "stale" | "expired";
+
+/** A submitter may have at most this many pending requests in one team. */
+export const TEAM_CATALOG_MAX_PENDING_PER_SUBMITTER = 10;
+/** A pending request older than this is expired and its staged files are deleted. */
+export const TEAM_CATALOG_REQUEST_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** Closed requests (approved, rejected, withdrawn, stale, expired) are deleted this long after they were decided. */
+export const TEAM_CATALOG_CLOSED_REQUEST_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
+
+/**
+ * Storage key of a package file: a hash of its path, so no package path can clash with backend
+ * metadata (`name.meta.json` sidecars) or with another path that is a directory prefix of it.
+ */
+export function teamCatalogFileKey(path: string): string {
+  return createHash("sha256").update(path, "utf8").digest("hex");
+}
+
+/** Where the bytes of a manifest entry live; items written before keys existed use the literal path. */
+export function teamCatalogStorageKey(meta: TeamCatalogFileMeta): string {
+  return meta.key ?? meta.path;
+}
+
+/** A member's package waiting for a team admin. Staged bytes live in SkillResourceStore under request_id, version 1. */
+export interface TeamCatalogRequestSummary {
+  request_id: string;
+  team_id: string;
+  kind: TeamCatalogKind;
+  name: string;
+  description: string;
+  content_hash: string;
+  file_count: number;
+  total_bytes: number;
+  /** Catalog version the member started from; 0 when the item did not exist. */
+  base_version: number;
+  submitted_by: string;
+  submitted_at_ms: number;
+  status: TeamCatalogRequestStatus;
+  decided_by: string | null;
+  decided_at_ms: number | null;
+  reject_reason: string | null;
+  /** Catalog version that the approval published. */
+  result_version: number | null;
+}
+
+export interface TeamCatalogRequestRecord extends TeamCatalogRequestSummary {
+  files: TeamCatalogFileMeta[];
+}
+
+export interface TeamCatalogRequestTransition {
+  status: TeamCatalogRequestStatus;
+  decided_by: string | null;
+  decided_at_ms: number | null;
+  reject_reason?: string | null;
+  result_version?: number | null;
+}
+
+export interface ListTeamCatalogRequestsInput {
+  team_ids?: string[];
+  submitted_by?: string;
+  status?: TeamCatalogRequestStatus;
+  limit: number;
+}
+
+export type TeamCatalogErrorCode =
+  | "UNSUPPORTED"
+  | "TOO_LARGE"
+  | "INVALID"
+  | "STORAGE"
+  | "STALE"
+  | "VERSION_CONFLICT"
+  | "REQUEST_NOT_FOUND"
+  | "REQUEST_NOT_PENDING"
+  | "REQUEST_LIMIT";
 
 export class TeamCatalogError extends Error {
-  constructor(readonly code: TeamCatalogErrorCode, message: string) {
+  constructor(
+    readonly code: TeamCatalogErrorCode,
+    message: string,
+    readonly details?: Record<string, unknown>,
+  ) {
     super(message);
     this.name = "TeamCatalogError";
   }
 }
 
+export type TeamCatalogInsertResult =
+  | { ok: true; replaced: string[] }
+  | { ok: false; reason: "stale"; current_version: number }
+  | { ok: false; reason: "limit" };
+
+export interface TeamCatalogApprovalCommit {
+  /** The row to store. With `advance` it is the next version; without, the stored version gets new attribution only. */
+  item: TeamCatalogRecord;
+  advance: boolean;
+  request_id: string;
+  decided_by: string;
+  decided_at_ms: number;
+}
+
 export interface TeamCatalogStore {
   getTeamCatalogItem(teamId: string, kind: TeamCatalogKind, name: string): TeamCatalogRecord | null;
   listTeamCatalogItems(teamIds: string[], kind?: TeamCatalogKind): TeamCatalogRecord[];
-  upsertTeamCatalogItem(row: TeamCatalogRecord): void;
+  /**
+   * Insert version 1, or move an existing row from `row.version - 1` to `row.version`.
+   * Returns false and writes nothing when the stored version is not `row.version - 1`.
+   */
+  upsertTeamCatalogItem(row: TeamCatalogRecord): boolean;
+  /** Deletes the row and keeps its version as the floor of the name, so a recreated item continues after it. */
   deleteTeamCatalogItem(teamId: string, kind: TeamCatalogKind, name: string): boolean;
+  /** Highest version a deleted item of this name reached; 0 when none was deleted. */
+  getTeamCatalogVersionFloor(teamId: string, kind: TeamCatalogKind, name: string): number;
+  getTeamCatalogRequest(requestId: string): TeamCatalogRequestRecord | null;
+  listTeamCatalogRequests(input: ListTeamCatalogRequestsInput): TeamCatalogRequestRecord[];
+  /**
+   * One transaction: refuse when the catalog version is not `row.base_version`, refuse when the
+   * submitter already has `maxPending` pending requests in the team for other items, otherwise
+   * withdraw the submitter's earlier pending request for the same item and insert the new one.
+   */
+  insertTeamCatalogRequest(row: TeamCatalogRequestRecord, maxPending: number): TeamCatalogInsertResult;
+  /**
+   * One transaction: claim the request (pending, or approved without result_version) as approved with
+   * `result_version = item.version`, and write the catalog row. Nothing is kept unless both succeed.
+   * `stale`: the catalog row is not at the version the commit was built on.
+   */
+  commitTeamCatalogApproval(input: TeamCatalogApprovalCommit): "ok" | "stale" | "not_pending";
+  /** Marks pending requests submitted before `cutoffMs` as expired and returns them. */
+  expireTeamCatalogRequests(cutoffMs: number, nowMs: number): TeamCatalogRequestRecord[];
+  /**
+   * Requests that no longer need their staged bytes (anything but pending, or approved without
+   * result_version) and still list files in the manifest.
+   */
+  listClosedTeamCatalogRequestsWithFiles(): TeamCatalogRequestRecord[];
+  /** Empties the manifest of a closed request once its staged bytes are gone; a no-op for a request that still needs them. */
+  clearTeamCatalogRequestFiles(requestId: string): void;
+  /** Deletes closed requests decided (or, without a decision time, submitted) before `cutoffMs`. Returns how many. */
+  purgeClosedTeamCatalogRequests(cutoffMs: number): number;
+  /** Compare-and-set on status. Returns null when the stored status is not in `from`. */
+  transitionTeamCatalogRequest(
+    requestId: string,
+    from: TeamCatalogRequestStatus[],
+    patch: TeamCatalogRequestTransition,
+  ): TeamCatalogRequestRecord | null;
 }
 
 export function asTeamCatalogStore(store: object): TeamCatalogStore | null {
   const candidate = store as Partial<TeamCatalogStore>;
-  if (typeof candidate.getTeamCatalogItem !== "function") return null;
-  if (typeof candidate.listTeamCatalogItems !== "function") return null;
-  if (typeof candidate.upsertTeamCatalogItem !== "function") return null;
-  if (typeof candidate.deleteTeamCatalogItem !== "function") return null;
+  const methods: Array<keyof TeamCatalogStore> = [
+    "getTeamCatalogItem",
+    "listTeamCatalogItems",
+    "upsertTeamCatalogItem",
+    "deleteTeamCatalogItem",
+    "getTeamCatalogVersionFloor",
+    "getTeamCatalogRequest",
+    "listTeamCatalogRequests",
+    "insertTeamCatalogRequest",
+    "commitTeamCatalogApproval",
+    "expireTeamCatalogRequests",
+    "listClosedTeamCatalogRequestsWithFiles",
+    "clearTeamCatalogRequestFiles",
+    "purgeClosedTeamCatalogRequests",
+    "transitionTeamCatalogRequest",
+  ];
+  if (methods.some((method) => typeof candidate[method] !== "function")) return null;
   return candidate as TeamCatalogStore;
+}
+
+export function teamCatalogRequestSummary(record: TeamCatalogRequestRecord): TeamCatalogRequestSummary {
+  const { files: _files, ...summary } = record;
+  return summary;
 }
 
 export function teamCatalogNameError(value: string): string | null {
@@ -131,6 +285,7 @@ export function teamCatalogSummary(record: TeamCatalogRecord): TeamCatalogItemSu
     file_count: record.file_count,
     total_bytes: record.total_bytes,
     updated_by: record.updated_by,
+    approved_by: record.approved_by,
     created_at_ms: record.created_at_ms,
     updated_at_ms: record.updated_at_ms,
   };

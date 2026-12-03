@@ -215,6 +215,60 @@ export const TEAM_CATALOG_DDL = `
     ON team_catalog_items(team_id, kind, name);
 `;
 
+/** Columns added to team_catalog_items after its first release. Additive and nullable. */
+export const TEAM_CATALOG_ADDED_COLUMNS: ReadonlyArray<{ name: string; ddl: string }> = [
+  { name: "approved_by", ddl: "approved_by TEXT" },
+];
+
+/**
+ * A member's package waiting for a team admin. The partial unique index keeps
+ * one pending request per (team_id, kind, name, submitted_by). Rows are never
+ * deleted; a decision only changes status and the decided_* columns.
+ */
+export const TEAM_CATALOG_REQUESTS_DDL = `
+  CREATE TABLE IF NOT EXISTS team_catalog_requests (
+    request_id      TEXT PRIMARY KEY,
+    team_id         TEXT NOT NULL,
+    kind            TEXT NOT NULL,
+    name            TEXT NOT NULL,
+    description     TEXT NOT NULL DEFAULT '',
+    content_hash    TEXT NOT NULL,
+    file_count      INTEGER NOT NULL,
+    total_bytes     INTEGER NOT NULL,
+    manifest_json   TEXT NOT NULL,
+    base_version    INTEGER NOT NULL,
+    submitted_by    TEXT NOT NULL,
+    submitted_at_ms INTEGER NOT NULL,
+    status          TEXT NOT NULL,
+    decided_by      TEXT,
+    decided_at_ms   INTEGER,
+    reject_reason   TEXT,
+    result_version  INTEGER
+  );
+
+  CREATE UNIQUE INDEX IF NOT EXISTS uniq_team_catalog_request_pending
+    ON team_catalog_requests(team_id, kind, name, submitted_by) WHERE status = 'pending';
+
+  CREATE INDEX IF NOT EXISTS idx_team_catalog_request_team
+    ON team_catalog_requests(team_id, status, submitted_at_ms DESC);
+
+  CREATE INDEX IF NOT EXISTS idx_team_catalog_request_submitter
+    ON team_catalog_requests(submitted_by, submitted_at_ms DESC);
+
+  CREATE INDEX IF NOT EXISTS idx_team_catalog_request_age
+    ON team_catalog_requests(status, submitted_at_ms);
+
+  -- Highest version a deleted catalog item reached. Versions of a name never restart, so a
+  -- request or expected_version based on the deleted line cannot match a recreated item.
+  CREATE TABLE IF NOT EXISTS team_catalog_version_floor (
+    team_id  TEXT NOT NULL,
+    kind     TEXT NOT NULL,
+    name     TEXT NOT NULL,
+    version  INTEGER NOT NULL,
+    PRIMARY KEY (team_id, kind, name)
+  );
+`;
+
 /**
  * One row is one usage event for the caller. UNIQUE(user_id, event_id) makes
  * INSERT OR IGNORE the duplicate count.
