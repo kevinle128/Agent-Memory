@@ -17,6 +17,7 @@ model_provider = "team-proxy"
 [model_providers.team-proxy]
 name       = "TDAI team-proxy"
 wire_api   = "responses"
+supports_websockets = true
 base_url   = "http://127.0.0.1:8096/codex/default"
 experimental_bearer_token = "<业务用户的 sk-mem-... user_key>"
 
@@ -27,6 +28,7 @@ stream_idle_timeout_ms = 120000
 
 字段说明：
 - `wire_api = "responses"` — **必填**，Codex 使用 OpenAI Responses API 协议
+- `supports_websockets = true` — Codex 经 WebSocket 连 Proxy（订阅池上游）；Proxy 对不能走 WebSocket 的会话回 426，Codex 自动退回 HTTP
 - `base_url` — Proxy 地址 + `/codex/<spaceId>`；`default` 是 memory 实例 ID
 - `experimental_bearer_token` — 业务用户的 `user_key`（从面板获取）
 - `stream_idle_timeout_ms = 120000` — session-init 等待用户操作时避免被超时

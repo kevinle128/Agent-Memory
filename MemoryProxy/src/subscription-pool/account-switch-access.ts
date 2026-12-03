@@ -37,7 +37,7 @@ interface AccessConfig {
 }
 
 const cache = new Map<string, CacheEntry>();
-const pending = new Map<string, Promise<boolean>>();
+const pending = new Map<string, Promise<{ allowed: boolean; failed: boolean }>>();
 
 /**
  * True when `userId` may use the Account Switch: a System Admin of the Memory instance `spaceId`,
@@ -46,32 +46,52 @@ const pending = new Map<string, Promise<boolean>>();
  */
 export async function canUseAccountSwitch(
   config: AccessConfig,
-  input: { spaceId: string; userId: string; teamId?: string; userKey?: string },
+  input: {
+    spaceId: string; userId: string; teamId?: string; userKey?: string;
+    /**
+     * Called when a lookup of THIS call failed and was answered as "no access" (also when the call joined
+     * a lookup of another request that failed). A caller that keeps its result for a long time uses it
+     * to tell a failure from a real denial.
+     */
+    onLookupFailure?: () => void;
+  },
 ): Promise<boolean> {
-  const { spaceId, userId, teamId, userKey } = input;
+  const { spaceId, userId, teamId, userKey, onLookupFailure } = input;
   if (!spaceId || !userId || userId === "anonymous") return false;
 
-  if (await cachedCheck(`${spaceId}\0${userId}`, spaceId, () => lookupSystemAdmin(config, spaceId, userId))) return true;
-  if (!teamId || !userKey) return false;
-  return cachedCheck(`${spaceId}\0${userId}\0${teamId}`, spaceId, () => lookupTeamAdmin(config, spaceId, userId, teamId, userKey));
+  const sys = await cachedCheck(`${spaceId}\0${userId}`, spaceId, () => lookupSystemAdmin(config, spaceId, userId));
+  if (sys.allowed) return true;
+  if (!teamId || !userKey) {
+    if (sys.failed) onLookupFailure?.();
+    return false;
+  }
+  const team = await cachedCheck(`${spaceId}\0${userId}\0${teamId}`, spaceId, () => lookupTeamAdmin(config, spaceId, userId, teamId, userKey));
+  if (!team.allowed && (sys.failed || team.failed)) onLookupFailure?.();
+  return team.allowed;
+}
+
+interface CheckResult {
+  allowed: boolean;
+  /** The lookup threw; `allowed` is false but this is no real answer. */
+  failed: boolean;
 }
 
 /** One cached, de-duplicated check. A failed lookup denies and is not cached. */
-function cachedCheck(key: string, spaceId: string, lookup: () => Promise<boolean>): Promise<boolean> {
+function cachedCheck(key: string, spaceId: string, lookup: () => Promise<boolean>): Promise<CheckResult> {
   const cached = cache.get(key);
-  if (cached && cached.expiresAt > Date.now()) return Promise.resolve(cached.allowed);
+  if (cached && cached.expiresAt > Date.now()) return Promise.resolve({ allowed: cached.allowed, failed: false });
 
   const inFlight = pending.get(key);
   if (inFlight) return inFlight;
 
-  const check = lookup()
+  const check: Promise<CheckResult> = lookup()
     .then((allowed) => {
       remember(key, allowed);
-      return allowed;
+      return { allowed, failed: false };
     })
     .catch((err: unknown) => {
       console.warn(`${TAG} role lookup failed for spaceId=${spaceId}, access denied: ${err instanceof Error ? err.message : "unknown"}`);
-      return false;
+      return { allowed: false, failed: true };
     })
     .finally(() => {
       pending.delete(key);
@@ -128,6 +148,8 @@ function remember(key: string, allowed: boolean): void {
 
 /** The registered session whose pool the Account Switch looks up. */
 export interface SwitchSession {
+  /** Called when the team list of this call could not be read (the answer null is then no real answer). */
+  onLookupFailure?: () => void;
   userId: string;
   /** Key of the user that registered the session. Core reads the team list with it. */
   userKey: string;
@@ -152,6 +174,7 @@ export async function resolveSwitchPool(
       : agentSource === "antigravity" ? "antigravity" : null;
   if (!provider || !session.teamId || !session.userKey) return null;
   const teamIds = await listMemberTeamIds(config, spaceId, session.userId, session.userKey);
+  if (teamIds === null) session.onLookupFailure?.();
   if (!teamIds?.includes(session.teamId)) return null;
   const resolution = resolveForAgent(
     await getInstanceUpstreamConfigs(config.coreSkill, spaceId, config.instanceUpstream),

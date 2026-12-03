@@ -20,6 +20,7 @@
  * See `docs/design/knowledge-injection-v7.md`。
  */
 
+import { markDegraded } from "../degraded.js";
 import type {
   AgentContext,
   AnchorTarget,
@@ -277,6 +278,7 @@ export class KnowledgeToolsInjector implements InjectionHook {
         agentSource: ctx.metadata.agentSource,
         spaceId: ids.spaceId ?? undefined,
       },
+      () => markDegraded(ctx),
     );
   }
 
@@ -328,6 +330,7 @@ export class KnowledgeToolsInjector implements InjectionHook {
     assetCapabilities: AssetCapabilityFlags | undefined,
     phase: "prewarm" | "execute",
     telemetryContext: KnowledgeTelemetryContext,
+    onDegraded?: () => void,
   ): Promise<ContextBlock[]> {
     try {
       const client = this.clientOverride ?? getCoreKnowledgeClient(this.config.coreSkill);
@@ -339,15 +342,15 @@ export class KnowledgeToolsInjector implements InjectionHook {
       let resources: KnowledgeItem[];
       let scope: string;
       if (agentId && userKey) {
-        const ids = await client.listAgentKnowledgeIds(agentId, userKey, { serviceId: spaceId ?? undefined });
+        const ids = await client.listAgentKnowledgeIds(agentId, userKey, { serviceId: spaceId ?? undefined, onFailure: onDegraded });
         console.log(`${TAG} ${phase} per-agent path: listAgentKnowledgeIds → ${ids.length} ids [${ids.join(",")}]`);
-        resources = ids.length > 0 ? await client.listKnowledgeByIds(teamId, ids, { serviceId: spaceId ?? undefined }) : [];
+        resources = ids.length > 0 ? await client.listKnowledgeByIds(teamId, ids, { serviceId: spaceId ?? undefined, onFailure: onDegraded }) : [];
         console.log(`${TAG} ${phase} per-agent path: listKnowledgeByIds → ${resources.length} resources`);
         scope = `agent:${agentId}`;
       } else {
         // Fallback：无 caller 身份 → team 全量。
         // 传 space_id 作 kernel 租户路由 header（与 SkillInjector 一致）。
-        resources = await client.listKnowledge(teamId, { serviceId: spaceId ?? undefined });
+        resources = await client.listKnowledge(teamId, { serviceId: spaceId ?? undefined, onFailure: onDegraded });
         console.log(`${TAG} ${phase} fallback path: listKnowledge → ${resources.length} resources`);
         scope = `team:${teamId}`;
       }
@@ -367,6 +370,7 @@ export class KnowledgeToolsInjector implements InjectionHook {
       }];
     } catch (err) {
       console.warn(`${TAG} ${phase} failed: ${(err as Error).message}`);
+      onDegraded?.();
       return [];
     }
   }

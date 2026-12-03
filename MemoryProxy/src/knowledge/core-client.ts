@@ -101,8 +101,16 @@ export class CoreKnowledgeClient {
    *  - cacheTtlMs === 0 → 直通
    * doFetch 语义：成功返回值（可以是空数组），失败返回 null 或抛异常。
    */
-  private async _cachedFetch<T>(cacheKey: string, doFetch: () => Promise<T | null>): Promise<T | null> {
-    if (this.cacheTtlMs === 0) return doFetch();
+  private async _cachedFetch<T>(
+    cacheKey: string,
+    doFetch: () => Promise<T | null>,
+    onFailure?: () => void,
+  ): Promise<T | null> {
+    if (this.cacheTtlMs === 0) {
+      const direct = await doFetch();
+      if (direct === null || direct === undefined) onFailure?.();
+      return direct;
+    }
 
     const now = Date.now();
     const entry = this.cache.get(cacheKey) as CacheEntry<T> | undefined;
@@ -131,6 +139,7 @@ export class CoreKnowledgeClient {
       return stale;
     }
 
+    onFailure?.();
     if (fetchErr) throw fetchErr;
     return null;
   }
@@ -144,14 +153,19 @@ export class CoreKnowledgeClient {
    *   reading `sessionInfo.space_id`) MUST pass it — kernel routes tenants by
    *   this header, and the config value is only correct for standalone mode.
    */
-  async listKnowledge(teamId: string, opts: { serviceId?: string } = {}): Promise<KnowledgeItem[]> {
+  async listKnowledge(
+    teamId: string,
+    opts: { serviceId?: string; onFailure?: () => void } = {},
+  ): Promise<KnowledgeItem[]> {
     if (!teamId) return [];
 
     const effectiveServiceId = opts.serviceId || this.serviceId;
     const cacheKey = `list:${teamId}:${effectiveServiceId}`;
 
-    const result = await this._cachedFetch<KnowledgeItem[]>(cacheKey, () =>
-      this._doListKnowledge(teamId, effectiveServiceId),
+    const result = await this._cachedFetch<KnowledgeItem[]>(
+      cacheKey,
+      () => this._doListKnowledge(teamId, effectiveServiceId),
+      opts.onFailure,
     );
     return result ?? [];
   }
@@ -211,7 +225,7 @@ export class CoreKnowledgeClient {
   async listKnowledgeByIds(
     teamId: string,
     ids: string[],
-    opts: { serviceId?: string } = {},
+    opts: { serviceId?: string; onFailure?: () => void } = {},
   ): Promise<KnowledgeItem[]> {
     if (!teamId || ids.length === 0) return [];
 
@@ -230,7 +244,7 @@ export class CoreKnowledgeClient {
       // env.data.items 为 [] 是"合法空结果"（正常缓存）。
       if (!env) return null;
       return env.data?.items ?? [];
-    });
+    }, opts.onFailure);
     return result ?? [];
   }
 
@@ -244,7 +258,7 @@ export class CoreKnowledgeClient {
   async listAgentKnowledgeIds(
     agentId: string,
     userKey: string,
-    opts: { serviceId?: string } = {},
+    opts: { serviceId?: string; onFailure?: () => void } = {},
   ): Promise<string[]> {
     if (!agentId || !userKey) return [];
 
@@ -267,7 +281,7 @@ export class CoreKnowledgeClient {
       return items
         .filter((it) => it.status !== "archived" && it.status !== "deprecated" && it.status !== "failed")
         .map((it) => it.asset_id);
-    });
+    }, opts.onFailure);
     return result ?? [];
   }
 

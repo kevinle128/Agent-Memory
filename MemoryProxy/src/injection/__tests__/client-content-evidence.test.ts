@@ -6,7 +6,7 @@ import type { ProtocolAdapter } from "../adapters/interface.js";
 import { InjectionPipeline } from "../pipeline.js";
 import { HookRegistryImpl } from "../registry.js";
 import type { AgentContextMetadata, ContextBlock, InjectionHook } from "../types.js";
-import { injectCodexAssets } from "../../pipeline/runners/codex.js";
+import { appendInjectionToFirstItem, injectCodexAssets } from "../../pipeline/runners/codex.js";
 import { injectWorkbuddyAssets } from "../../pipeline/runners/workbuddy.js";
 
 const anthropicMeta: AgentContextMetadata = {
@@ -57,31 +57,36 @@ const imagePart = {
 };
 
 describe("acceptance evidence for forwarded content", () => {
-  it("keeps Responses input parts and only appends the Codex injection", () => {
+  it("keeps every Responses input item and only adds one developer message after the contextual user message", () => {
     const rules = { type: "input_text", text: "Follow the tool rules.", cache_control: { type: "ephemeral" }, client_tag: "rules" };
-    const user = { type: "input_text", text: "hi", client_tag: "user" };
-    const later = { type: "message", role: "user", content: [user], client_tag: "turn" };
-    const body = {
-      model: "gpt-5",
-      input: [
-        { type: "message", role: "developer", content: [rules], client_tag: "dev" },
-        later,
-      ],
-    };
+    const first = { type: "message", role: "developer", content: [rules], client_tag: "dev" };
+    const context = { type: "message", role: "user", content: [{ type: "input_text", text: "<environment_context>x</environment_context>" }] };
+    const later = { type: "message", role: "user", content: [{ type: "input_text", text: "hi", client_tag: "user" }], client_tag: "turn" };
+    const body = { model: "gpt-5", input: [first, context, later] };
 
     const sent = injectCodexAssets(body, { raw: "INJECT" });
     const input = sent.input as Array<Record<string, unknown>>;
-    const content = input[0].content as unknown[];
 
-    expect(content).toHaveLength(2);
-    expect(content[0]).toBe(rules);
-    expect(input[1]).toBe(later);
-    expect(input[0].client_tag).toBe("dev");
-    expect((content[1] as { text: string }).text).toContain("INJECT");
-    expect(body.input[0]).not.toBe(input[0]);
+    expect(input).toHaveLength(4);
+    expect(input[0]).toBe(first);
+    expect(input[1]).toBe(context);
+    expect(input[3]).toBe(later);
+    expect(input[2]).toMatchObject({ type: "message", role: "developer" });
+    expect(((input[2]!.content as Array<{ text: string }>)[0])!.text).toContain("INJECT");
+    expect(body.input).toHaveLength(3);
   });
 
-  it("leaves Codex input unchanged when the first item has no content array", () => {
+  it("keeps the injection of the agents that are not Codex as it was: appended to the first item", () => {
+    const first = { type: "message", role: "developer", content: [{ type: "input_text", text: "rules" }], client_tag: "dev" };
+    const later = { type: "message", role: "user", content: [] };
+    const sent = appendInjectionToFirstItem({ input: [first, later] }, { raw: "INJECT" });
+    const input = sent.input as Array<Record<string, unknown>>;
+    expect((input[0]!.content as unknown[]).length).toBe(2);
+    expect(input[0]!.client_tag).toBe("dev");
+    expect(input[1]).toBe(later);
+  });
+
+  it("adds nothing when no user message carries the environment context", () => {
     const body = { input: [{ type: "function_call", name: "lookup", client_tag: "call" }] };
     expect(injectCodexAssets(body, { raw: "INJECT" })).toBe(body);
   });

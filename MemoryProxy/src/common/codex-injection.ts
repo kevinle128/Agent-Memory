@@ -1,8 +1,10 @@
 /**
  * Codex 资产注入 —— `<tdai_injections>` wrapper 生成器。
  *
- * 在 codex body.input[0]（developer message）的 content[] 末尾追加一段
- * `{type:"input_text", text:"<tdai_injections>...\n</tdai_injections>"}` 文本块。
+ * 注入只"加"不"改"：把 wrapper 放进一条新的 developer message，由 codex runner
+ * 插到 `<environment_context>` 用户消息之后；client 发来的任何已有 item（包括
+ * input[0]）都不动。item 的 `id` 由 wrapper 文本的 SHA-256 派生，同一段文本在
+ * 每次完整请求里得到同一个 id，所以 Codex 重放历史时前缀保持稳定。
  *
  * 两种模式：
  *   - **raw**（当前 codex handler 走的路径）：pipeline 已经产出的**完整成品文本**
@@ -12,19 +14,14 @@
  *     **字节一致**——模型学到的语义完全一样，不需要"codex 专属提示词"。
  *
  *   - **structured**（`{skills, memory, ...}` 5 段拆分）：预留给未来 codex 专属
- *     渲染器（要真按段拆开时启用，比如 UI 层想按段分渲染）。**当前 pipeline
- *     产出是单一 text 串，无法拆回 5 段，所以此模式不能给主链路用**——错用了
- *     会把 pipeline 完整输出塞进 `<available_skills>` 一个 tag、且内部所有
- *     `<...>` 被 XML escape 成 `&lt;...&gt;`，模型看不懂。历史踩坑记在 P0 fix
- *     commit body 里。
+ *     渲染器。**当前 pipeline 产出是单一 text 串，无法拆回 5 段，所以此模式不能给
+ *     主链路用**——错用了会把 pipeline 完整输出塞进 `<available_skills>` 一个 tag、
+ *     且内部所有 `<...>` 被 XML escape 成 `&lt;...&gt;`，模型看不懂。
  *
- * 为什么用 wrapper 而不是把 pipeline 输出直接 append 一个 raw text：
- *   - 出问题 `grep '<tdai_injections>'` 一步能定位到本 handler 注入的段
- *   - 客户端下一轮 replay 时压缩上下文更方便
- *   - 后续 P2/P3 若想在 wrapper 内加 metadata 有落脚点
- *
- * 详见 docs/2026-08-07-codex-integration-plan.md §4。
+ * 为什么用 wrapper：出问题 `grep '<tdai_injections>'` 一步能定位到本 handler 注入的段。
  */
+
+import { createHash } from "node:crypto";
 
 // ── XML escape ───────────────────────────────────────────────────────────────
 
@@ -82,8 +79,8 @@ export interface CodexInjectionInputStructured {
 export type CodexInjectionInput = CodexInjectionInputRaw | CodexInjectionInputStructured;
 
 /**
- * 构建 `<tdai_injections>` wrapper，返回可直接 push 到 codex
- * `body.input[0].content` 数组的 input_text 对象。
+ * 构建 `<tdai_injections>` wrapper，返回 codex developer message 的一段
+ * input_text 对象。
  *
  * - raw 模式：`{raw: "..."}` → 原样嵌入 wrapper 内层，不 escape 不加子 tag
  * - structured 模式：`{skills, memory, ...}` → 每段用对应 tag 包裹 + XML escape，
@@ -114,3 +111,102 @@ export function buildCodexInjectionBlock(
 function isRawInput(input: CodexInjectionInput): input is CodexInjectionInputRaw {
   return typeof (input as CodexInjectionInputRaw).raw === "string";
 }
+
+/**
+ * Id of the added developer message: `msg_` plus a UUID-shaped digest of the
+ * text, the shape of the ids Codex gives its own messages. The same text always
+ * gives the same id.
+ */
+export function codexInjectionItemId(text: string): string {
+  const h = createHash("sha256").update(text).digest("hex");
+  return `msg_${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
+}
+
+/** The developer message that carries the injection, as JSON text ready to splice into `input`. */
+export function buildCodexInjectionItem(input: CodexInjectionInput): string {
+  const block = buildCodexInjectionBlock(input);
+  return JSON.stringify({
+    type: "message",
+    role: "developer",
+    id: codexInjectionItemId(block.text),
+    content: [block],
+  });
+}
+
+// ── Per-session freeze ───────────────────────────────────────────────────────
+
+/** Total memory of the kept texts (JS strings use 2 bytes per character). The least recently used session leaves first. */
+const MAX_FROZEN_BYTES = 64 * 1024 * 1024;
+/** A session binding lives 2 days (subscription-pool binding TTL); a kept text does not outlive it. */
+const FROZEN_TTL_MS = 2 * 24 * 60 * 60 * 1000;
+
+interface Frozen {
+  text: string;
+  bytes: number;
+  expiresAt: number;
+}
+
+// A Map keeps insertion order: a read re-inserts the entry, so the first key is the least recently used.
+const frozenBySession = new Map<string, Frozen>();
+let frozenBytes = 0;
+
+function dropFrozen(key: string): void {
+  const entry = frozenBySession.get(key);
+  if (!entry) return;
+  frozenBytes -= entry.bytes;
+  frozenBySession.delete(key);
+}
+
+export function getFrozenInjection(key: string, now = Date.now()): string | undefined {
+  const entry = frozenBySession.get(key);
+  if (!entry) return undefined;
+  if (entry.expiresAt <= now) {
+    dropFrozen(key);
+    return undefined;
+  }
+  frozenBySession.delete(key);
+  frozenBySession.set(key, entry);
+  return entry.text;
+}
+
+/**
+ * Keep `text` as the injection of the session unless one is already kept (a parallel first request
+ * may have won), and return the kept text.
+ */
+export function freezeInjection(key: string, text: string, now = Date.now()): string {
+  const existing = getFrozenInjection(key, now);
+  if (existing !== undefined) return existing;
+  // Memory, not wire size: 2 bytes per character for the text and for the key.
+  const bytes = (text.length + key.length) * 2;
+  // One text above the whole budget is used for its request but not kept.
+  if (bytes > MAX_FROZEN_BYTES) return text;
+  while (frozenBytes + bytes > MAX_FROZEN_BYTES) {
+    const oldest = frozenBySession.keys().next().value as string | undefined;
+    if (oldest === undefined) break;
+    dropFrozen(oldest);
+  }
+  frozenBySession.set(key, { text, bytes, expiresAt: now + FROZEN_TTL_MS });
+  frozenBytes += bytes;
+  return text;
+}
+
+/** Forget the kept text of every binding of one session (session reset, a new agent/team/task choice, a refresh). */
+export function clearFrozenInjection(sessionPrefix: string): void {
+  for (const key of [...frozenBySession.keys()]) if (key.startsWith(sessionPrefix)) dropFrozen(key);
+}
+
+export function frozenInjectionKey(parts: { agentSource: string; spaceId: string; userId: string; sessionId: string; binding: string }): string {
+  return `${frozenInjectionPrefix(parts)}${parts.binding}`;
+}
+
+export function frozenInjectionPrefix(parts: { agentSource: string; spaceId: string; userId: string; sessionId: string }): string {
+  return `${parts.agentSource}\0${parts.spaceId}\0${parts.userId}\0${parts.sessionId}\0`;
+}
+
+export function resetFrozenInjectionsForTests(): void {
+  frozenBySession.clear();
+  frozenBytes = 0;
+}
+
+/** Size limits, for tests. */
+export const FROZEN_LIMITS = { maxBytes: MAX_FROZEN_BYTES, ttlMs: FROZEN_TTL_MS } as const;

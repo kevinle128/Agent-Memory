@@ -259,6 +259,11 @@ export class InjectionPipeline {
       }
     }
 
+    // A caller that must know whether every hook ran (to keep the text for a whole session) passes
+    // `custom.hookReport`; a failed hook leaves a partial result that must not be kept.
+    const report = (ctx.metadata.custom as { hookReport?: { failed: number } } | undefined)?.hookReport;
+    if (report) report.failed = results.filter((r) => r.error !== undefined).length;
+
     return results;
   }
 
@@ -307,9 +312,17 @@ export class InjectionPipeline {
       // self-heal put**。因为 fork 请求的目的是复用 MAIN 已建的 cache 命中；如果
       // miss 时 self-heal，写入内容可能跟 MAIN 那次不 byte-level 一致，反而破坏
       // 后续主对话的 cache 语义。
+      // A hook that reports `degraded` swallowed a Core or network failure: its blocks are incomplete, so
+      // they serve this request only. Writing them would make every later request of the session read an
+      // incomplete block as if it were the real one. This holds for every client that shares this cache.
+      const report = (ctx.metadata.custom as { hookReport?: { degraded?: number } } | undefined)?.hookReport;
+      const degradedBefore = report?.degraded ?? 0;
       const fresh = await hook.execute(ctx);
+      const degraded = (report?.degraded ?? 0) > degradedBefore;
       const readOnly = ctx.metadata.readOnly === true;
-      if (fresh.length > 0 && !readOnly) {
+      if (degraded) {
+        console.log(`[hook-cache] session=${sessionId} hook=${hook.id} miss + degraded (not cached) blocks=${fresh.length}`);
+      } else if (fresh.length > 0 && !readOnly) {
         try {
           await this.hookCacheRepo.put(spaceId, userId, agentSource, sessionId, hookCacheId(hook, ctx.metadata.custom), fresh);
           console.log(`[hook-cache] session=${sessionId} hook=${hook.id} miss → self-heal put (blocks=${fresh.length})`);

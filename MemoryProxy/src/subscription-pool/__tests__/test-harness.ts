@@ -18,6 +18,7 @@ import { clearCache } from "../../instance-upstream-cache.js";
 import { __resetProxyStorageForTests } from "../../storage/factory.js";
 import { clearAccountCache } from "../account-cache.js";
 import { resetReporterForTests } from "../reporter.js";
+import { __setUpstreamTransportForTests } from "../raw-upstream.js";
 
 export const CORE_URL = "http://core.test";
 /** User that the stubbed auth service returns for every key. */
@@ -64,6 +65,15 @@ export function installFetch(
 ): { upstreamCalls: RecordedCall[]; coreCalls: RecordedCall[] } {
   const upstreamCalls: RecordedCall[] = [];
   const coreCalls: RecordedCall[] = [];
+  // Codex pool requests go out over node:https; here they reach the same recorder as the fetch calls.
+  // The recorder keeps lower-cased headers and no order, so tests that need the exact bytes and order
+  // of the provider request (codex-pass-through.test.ts) read them from a real socket instead.
+  __setUpstreamTransportForTests((url, init) => fetch(url, {
+    method: init.method,
+    headers: Object.fromEntries(init.headers.map(([name, value]) => [name.toLowerCase(), value])),
+    body: init.body?.toString("utf8"),
+    signal: init.signal,
+  }));
   vi.stubGlobal("fetch", async (input: unknown, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : (input as Request).url;
     const headers: Record<string, string> = {};
@@ -137,4 +147,5 @@ export function resetPoolState(): void {
   clearAccountCache();
   resetReporterForTests();
   __resetProxyStorageForTests();
+  __setUpstreamTransportForTests(null);
 }

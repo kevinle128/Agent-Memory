@@ -1,3 +1,4 @@
+import { markDegraded } from "../degraded.js";
 import type { AgentContext, AnchorTarget, CacheStrategy, ContextBlock, InjectionHook, HookPriority, PrewarmInput } from "../types.js";
 import { HOOK_PRIORITY } from "../types.js";
 import { TdaiClient } from "../../tdai/client.js";
@@ -56,15 +57,23 @@ export class TdaiProfileMemoryInjector implements InjectionHook {
   async execute(ctx: AgentContext): Promise<ContextBlock[]> {
     const caps = ctx.metadata.custom?.assetCapabilities as { chat_memory?: boolean } | undefined;
     if (caps?.chat_memory === false) return [];
-    return this.renderBlocksForContext(ctx);
+    const report = { degraded: false };
+    const blocks = await this.renderBlocksForContext(ctx, report);
+    if (report.degraded) markDegraded(ctx);
+    return blocks;
   }
 
   async prewarm(input: PrewarmInput): Promise<ContextBlock[]> {
     if (input.assetCapabilities?.chat_memory === false) return [];
-    return this.renderBlocksForContext(createPrewarmAgentContext(input));
+    const report = { degraded: false };
+    const hookReport = { failed: 0, degraded: 0 };
+    const blocks = await this.renderBlocksForContext(createPrewarmAgentContext(input, hookReport), report);
+    // A block built while a memory or fixed-asset read failed is not cached for the session; the first request builds it again.
+    return (report.degraded || hookReport.degraded > 0) ? [] : blocks;
   }
 
-  private async renderBlocksForContext(ctx: AgentContext): Promise<ContextBlock[]> {
+  /** `report.degraded` is set when a memory read failed and was answered as "nothing". */
+  private async renderBlocksForContext(ctx: AgentContext, report: { degraded: boolean }): Promise<ContextBlock[]> {
     const identity = getTdaiIdentity(ctx.metadata.custom);
     if (!identity) return [];
 
@@ -84,9 +93,10 @@ export class TdaiProfileMemoryInjector implements InjectionHook {
     });
 
     const mode = this.scopeMode();
+    const reads = <T>(value: T): T => { if (client.readFailures > 0) report.degraded = true; return value; };
     if (mode === "deny") {
       const l3Groups = await Promise.all(ctxs.map((c) => loadAgentProfile(client, c, { withL2: false })));
-      return renderUserGlobalBlocks(this.id, l3Groups, "deny");
+      return reads(renderUserGlobalBlocks(this.id, l3Groups, "deny"));
     }
     if (mode === "scoped") {
       // The project comes from the identity that the runner built from the hook
@@ -98,11 +108,12 @@ export class TdaiProfileMemoryInjector implements InjectionHook {
           ? Promise.all(ctxs.map((c) => loadAgentProfile(client, c, { withL2: true, projectHash })))
           : Promise.resolve([] as AgentProfileBundle[]),
       ]);
-      return renderScopedBlocks(this.id, l3Groups, projectHash, projectGroups, getProjectName(ctx.metadata.custom));
+      return reads(renderScopedBlocks(this.id, l3Groups, projectHash, projectGroups, getProjectName(ctx.metadata.custom)));
     }
 
     const groups = await Promise.all(ctxs.map((c) => loadAgentProfile(client, c)));
 
+    reads(null);
     const hasAnything = groups.some((g) => g.l3 || g.l2Entries.length > 0);
     if (!hasAnything) {
       return [{
@@ -164,7 +175,10 @@ export class TdaiProfileMemoryInjector implements InjectionHook {
   }
 }
 
-function createPrewarmAgentContext(input: PrewarmInput): AgentContext {
+function createPrewarmAgentContext(
+  input: PrewarmInput,
+  hookReport?: { failed: number; degraded: number },
+): AgentContext {
   return {
     messages: [],
     tools: [],
@@ -176,7 +190,7 @@ function createPrewarmAgentContext(input: PrewarmInput): AgentContext {
       modelId: "prewarm",
       stream: false,
       agentSource: "session-init",
-      custom: { session: input.sessionInfo },
+      custom: { session: input.sessionInfo, ...(hookReport ? { hookReport } : {}) },
     },
   };
 }

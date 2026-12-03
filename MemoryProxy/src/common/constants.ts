@@ -54,8 +54,9 @@ export const SKIP_REQUEST_HEADERS_WITH_INTERNAL: ReadonlySet<string> = new Set([
   "proxy-authenticate",
   "proxy-authorization",
   "te",
-  "trailers",
+  "trailer",
   "upgrade",
+  "proxy-connection",
   // Proxy-internal headers
   "x-tdai-user-key",
   "x-tdai-user-token",
@@ -80,7 +81,10 @@ export const SKIP_REQUEST_HEADERS_WITH_INTERNAL: ReadonlySet<string> = new Set([
   "x-request-start",
 ]);
 
-const SKIP_REQUEST_HEADER_PREFIXES = ["x-tdai-", "x-envoy-"] as const;
+// `tailscale-*` are the identity headers that Tailscale serve adds in front of the proxy; they
+// describe the caller's network path and must never reach a provider. The prefix match also covers
+// every `x-forwarded-*` header that a front door may add.
+const SKIP_REQUEST_HEADER_PREFIXES = ["x-tdai-", "x-envoy-", "tailscale-", "x-forwarded-"] as const;
 
 /**
  * 判断客户端请求头是否应在转发上游前剥离。

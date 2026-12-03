@@ -146,9 +146,19 @@ export interface PoolRequest {
   /** Base URL to join with the request path. */
   readonly upstreamBase: string;
   readonly provider: PoolProviderId;
+  /** Pool group id (`row.group_id`) that this request targets. */
+  readonly groupId: string;
   /** Account that served the request. Null before the call, or when the client's login was used. */
   readonly accountId: string | null;
   send(doFetch: (auth: PoolAuth, signal?: AbortSignal) => Promise<Response>): Promise<Response>;
+  /** Current session-bound account id in storage, or null when unbound/unavailable. */
+  boundAccountId(): Promise<string | null>;
+  /**
+   * A limit error that came in-band on a socket that this request opened (WebSocket carries no HTTP
+   * status). Records it like a 429, and returns true when Check now confirmed the account is full, so
+   * the next request is served by another account.
+   */
+  reportLimit(bodyText: string, headers: Headers, model?: string): Promise<boolean>;
 }
 
 /**
@@ -229,8 +239,10 @@ function coreConfig(config: ProxyConfig): PoolCoreConfig {
 
 class PoolRequestImpl implements PoolRequest {
   accountId: string | null = null;
+  private account: PoolAccount | null = null;
   readonly upstreamBase: string;
   readonly provider: PoolProviderId;
+  readonly groupId: string;
   private readonly now: () => number;
   private readonly model: string;
   private readonly clientLoginAllowed: boolean;
@@ -240,6 +252,7 @@ class PoolRequestImpl implements PoolRequest {
   constructor(private readonly input: PoolRequestInput) {
     this.now = input.now ?? Date.now;
     this.provider = input.provider ?? "codex";
+    this.groupId = input.row.group_id;
     this.upstreamBase = input.row.base_url || DEFAULT_BASE_URLS[this.provider];
     this.model = typeof input.body?.model === "string" ? input.body.model : "";
     // The client's own login is used only when the user key came in its own header and the
@@ -295,6 +308,7 @@ class PoolRequestImpl implements PoolRequest {
 
         const auth = accountAuth(account);
         this.accountId = account.account_id;
+        this.account = account;
         let resp: Response;
         try {
           resp = deadline === undefined ? await doFetch(auth, this.input.signal)
@@ -375,6 +389,30 @@ class PoolRequestImpl implements PoolRequest {
     }
   }
 
+  async boundAccountId(): Promise<string | null> {
+    const key = this.bindingKey();
+    if (!this.storage || !key) return null;
+    try {
+      const binding = await getBinding(this.storage, key, this.now());
+      return binding?.account_id ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  async reportLimit(bodyText: string, headers: Headers, model?: string): Promise<boolean> {
+    const account = this.account;
+    if (!account || !this.accountId) return false;
+    const key = `${this.input.spaceId}\0${account.account_id}`;
+    this.onLimitReached(account, bodyText, headers);
+    notePoolRetryAfter(key, limitHeaders(this.provider, headers, bodyText, this.now()));
+    try {
+      return await this.checkNow(account, key, Date.now() + POOL_RETRY_BUDGET_MS, model || this.model);
+    } catch {
+      return false;
+    }
+  }
+
   // ── selection ────────────────────────────────────────────────────────────
 
   /** Preserve session/cache on unclassified 429s; only Check now can authorize switching. */
@@ -426,7 +464,7 @@ class PoolRequestImpl implements PoolRequest {
   }
 
   /** True only when Core's usage API reports a full applicable window, fresh from this check. */
-  private async checkNow(account: PoolAccount, key: string, deadline: number): Promise<boolean> {
+  private async checkNow(account: PoolAccount, key: string, deadline: number, model: string = this.model): Promise<boolean> {
     try {
       const result = await withinRetryDeadline(() => sharedPoolUsageCheck(key, () => callPoolCore<{
         failed: boolean; account: Pick<PoolAccount, "usage" | "status" | "exhausted_until"> & { usage_updated_at?: number | null };
@@ -434,7 +472,7 @@ class PoolRequestImpl implements PoolRequest {
       if (result.failed !== false || !Array.isArray(result.account?.usage?.windows)) return false;
       observeAccountWindows(this.input.spaceId, account.account_id, result.account.usage.windows);
       const full = result.account.usage.windows.some((window) => (
-        windowAppliesToModel(window, this.model)
+        windowAppliesToModel(window, model)
         && window.source === "usage_api"
         && typeof result.account.usage_updated_at === "number"
         && window.observed_at >= result.account.usage_updated_at
@@ -633,6 +671,7 @@ class PoolRequestImpl implements PoolRequest {
   ): Promise<Response> {
     if (this.clientLoginAllowed) {
       this.accountId = null;
+      this.account = null;
       if (this.input.bindSession) {
         const key = this.bindingKey();
         if (key) markSessionClientLogin(key, this.now());

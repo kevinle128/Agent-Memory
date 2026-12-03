@@ -16,6 +16,7 @@
  * stays stable. The proxy adds the identity from the session; no key or token is in the text.
  */
 
+import { markDegraded } from "../degraded.js";
 import type {
   AgentContext,
   AnchorTarget,
@@ -115,7 +116,8 @@ export class SubscriptionToolsInjector implements InjectionHook {
     const spaceId = typeof session?.space_id === "string" ? session.space_id : ctx.metadata.spaceId;
     const teamId = typeof session?.team_id === "string" ? session.team_id : "";
     const userKey = typeof session?.user_key === "string" ? session.user_key : "";
-    return this.renderBlocks(identity?.sessionId, spaceId, userId, ctx.metadata.agentSource, teamId, userKey);
+    // A lookup that failed reads as "no access", which is a missing block, not a real answer.
+    return this.renderBlocks(identity?.sessionId, spaceId, userId, ctx.metadata.agentSource, teamId, userKey, () => markDegraded(ctx));
   }
 
   async prewarm(input: PrewarmInput): Promise<ContextBlock[]> {
@@ -136,9 +138,10 @@ export class SubscriptionToolsInjector implements InjectionHook {
     agentSource: string,
     teamId: string,
     userKey: string,
+    onLookupFailure?: () => void,
   ): Promise<ContextBlock[]> {
     if (!sessionId || !spaceId || !userId) return [];
-    if (!(await this.shouldOffer(spaceId, userId, agentSource, teamId, userKey))) return [];
+    if (!(await this.shouldOffer(spaceId, userId, agentSource, teamId, userKey, onLookupFailure))) return [];
     return [{
       type: "text",
       content: renderSubscriptionToolsBlock(this.cfg.proxyBaseUrl, sessionId, spaceId, agentSource),
@@ -151,10 +154,10 @@ export class SubscriptionToolsInjector implements InjectionHook {
   }
 
   private async shouldOffer(
-    spaceId: string, userId: string, agentSource: string, teamId: string, userKey: string,
+    spaceId: string, userId: string, agentSource: string, teamId: string, userKey: string, onLookupFailure?: () => void,
   ): Promise<boolean> {
-    if (!(await canUseAccountSwitch(this.cfg.config, { spaceId, userId, teamId, userKey }))) return false;
+    if (!(await canUseAccountSwitch(this.cfg.config, { spaceId, userId, teamId, userKey, onLookupFailure }))) return false;
     // The pool of the team of the session, the same one the bridge lists.
-    return (await resolveSwitchPool(this.cfg.config, spaceId, agentSource, { userId, userKey, teamId })) !== null;
+    return (await resolveSwitchPool(this.cfg.config, spaceId, agentSource, { userId, userKey, teamId, onLookupFailure })) !== null;
   }
 }

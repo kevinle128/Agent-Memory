@@ -38,7 +38,7 @@ export function isAllowed(presented: string[], keys: string[]): boolean {
   return ok;
 }
 
-export function accessKeyMiddleware(path: string): MiddlewareHandler {
+export function createAccessKeyChecker(path: string): (headers: Headers) => boolean {
   let mtimeMs = -1;
   let keys: string[] = [];
   const load = (): string[] => {
@@ -51,15 +51,23 @@ export function accessKeyMiddleware(path: string): MiddlewareHandler {
   };
   load();
 
-  return async (c, next) => {
-    if (c.req.path === "/health") return next();
+  return (headers: Headers): boolean => {
     let current = keys;
     try {
       current = load();
     } catch {
       // Keep the last good list if the file is briefly missing mid-rewrite.
     }
-    if (!isAllowed(presentedKeys(c.req.raw.headers), current)) {
+    return isAllowed(presentedKeys(headers), current);
+  };
+}
+
+export function accessKeyMiddleware(path: string): MiddlewareHandler {
+  const check = createAccessKeyChecker(path);
+
+  return async (c, next) => {
+    if (c.req.path === "/health") return next();
+    if (!check(c.req.raw.headers)) {
       return c.json(
         { error: { type: "authentication_error", message: "invalid or missing proxy access key" } },
         401,

@@ -313,3 +313,50 @@ describe("resolveSwitchPool", () => {
     expect(await resolveSwitchPool(CONFIG, SPACE, "codex", session)).toBeNull();
   });
 });
+
+describe("lookup failure of one request", () => {
+  beforeEach(() => resetAccountSwitchAccessForTests());
+  afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+
+  it("is reported to the request whose lookup failed, not to a concurrent request that succeeded", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body)) as { user_ids: string[] };
+      if (body.user_ids[0] === "u-broken") return new Response("down", { status: 503 });
+      return listResponse([{ user_id: "u-fine", user_type: "system_admin" }]);
+    });
+    const failed: string[] = [];
+    const [broken, fine] = await Promise.all([
+      canUseAccountSwitch(CONFIG, { spaceId: "sp1", userId: "u-broken", onLookupFailure: () => failed.push("broken") }),
+      canUseAccountSwitch(CONFIG, { spaceId: "sp1", userId: "u-fine", onLookupFailure: () => failed.push("fine") }),
+    ]);
+    expect(broken).toBe(false);
+    expect(fine).toBe(true);
+    expect(failed).toEqual(["broken"]);
+  });
+
+  it("is reported to every request that joined the failed lookup", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    vi.stubGlobal("fetch", async () => new Response("down", { status: 503 }));
+    const failed: string[] = [];
+    await Promise.all(["a", "b"].map((name) => canUseAccountSwitch(CONFIG, { spaceId: "sp1", userId: "u-same", onLookupFailure: () => failed.push(name) })));
+    expect(failed.sort()).toEqual(["a", "b"]);
+  });
+
+  it("does not fire onLookupFailure when lookupSystemAdmin fails but fallback lookupTeamAdmin grants access", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    vi.stubGlobal("fetch", async () => new Response("down", { status: 503 }));
+    setMetadataClient({ getTeamMember: async () => ({ role: "admin", status: "active" }) } as unknown as MetadataClient);
+    let failures = 0;
+    try {
+      const allowed = await canUseAccountSwitch(CONFIG, {
+        spaceId: "sp1", userId: "u-team-admin", teamId: "t1", userKey: "uk1",
+        onLookupFailure: () => { failures++; },
+      });
+      expect(allowed).toBe(true);
+      expect(failures).toBe(0);
+    } finally {
+      setMetadataClient(null);
+    }
+  });
+});

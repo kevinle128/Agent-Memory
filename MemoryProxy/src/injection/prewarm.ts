@@ -22,6 +22,7 @@ import type {
   PrewarmInput,
 } from "./types.js";
 import { hookCacheId } from "./types.js";
+import { clearFrozenInjection, frozenInjectionPrefix } from "../common/codex-injection.js";
 
 export interface PrewarmOptions {
   /** Total timeout for the whole prewarm pass, in ms. Defaults to 20000. */
@@ -104,6 +105,17 @@ export async function prewarmAll(
   const totalBudget = opts.totalTimeoutMs ?? DEFAULT_TOTAL_TIMEOUT_MS;
   const cachedHookIds: string[] = [];
   const skipped: Array<{ hookId: string; reason: string }> = [];
+
+  if (opts.clearBefore) {
+    // The text that a Codex session keeps for its prompt cache also includes session_context
+    // and non-cached hooks, so clear it even when no session_init/hybrid hooks are registered.
+    clearFrozenInjection(frozenInjectionPrefix({
+      agentSource: input.agentSource,
+      spaceId: input.spaceId || input.sessionInfo.space_id || "",
+      userId: input.userId,
+      sessionId,
+    }));
+  }
 
   const all = registry.getAll();
   const targets = all.filter(shouldPrewarm);
