@@ -1,0 +1,668 @@
+/**
+ * Codex over WebSocket: `GET /codex/<space>/responses` with an upgrade.
+ *
+ * The client socket is accepted after the user key check. Each client `response.create` goes through
+ * the same Codex runner as an HTTP request: session init (form), hook gate, `mem:` commands, pool
+ * service rejection, mode gate, session reset, injection. Where HTTP would answer on its own, the
+ * answer is a Responses SSE stream; here the same events go out as WebSocket text frames and the
+ * provider is not touched. Where HTTP would call the provider, the finished message goes over one
+ * provider socket that the bridge holds for the client socket, so `previous_response_id` keeps
+ * pointing at a response that the same account holds. That socket opens at the first turn that
+ * really goes to the provider (at once when the session is already usable), so an unfinished init
+ * holds no pool socket.
+ *
+ * A message that is not a `response.create` and every provider message pass unchanged.
+ *
+ * Two hops, two deflate sessions: `ws` negotiates permessage-deflate with the client and with the
+ * provider separately and passes whole messages, so frame boundaries are not kept; message
+ * payloads, their text/binary type and their order are.
+ */
+
+import { Hono } from "hono";
+import type { ClientRequest, IncomingMessage, Server } from "node:http";
+import type { Duplex } from "node:stream";
+import WebSocket, { WebSocketServer, type RawData } from "ws";
+import type { ProxyConfig } from "../../types.js";
+import { verifyUserKey } from "../../auth.js";
+import { extractBearerToken } from "../../opik.js";
+import { extractSpaceIdFromPath } from "../../credit-reporter.js";
+import { joinUrl } from "../../guard-adapter.js";
+import { openPoolRequest, type PoolAuth, type PoolRequest } from "../../subscription-pool/pool-request.js";
+import { buildPassThroughHeaders, decodeContentEncoding, type RawHeaders } from "../../subscription-pool/raw-upstream.js";
+import { immediateTeamError, resolveRequestTeam, teamIdOf } from "../../subscription-pool/pool-team.js";
+import { stageInstanceUpstreamResponses, isInstanceUpstreamBlocked } from "../stages/instance-upstream-responses.js";
+import { arrayItemTexts, inputItemTexts, memberText } from "../../common/codex-input-splice.js";
+import { ConversationViews, type ViewLimits } from "./codex-ws-view.js";
+import {
+  CODEX_WS_FORWARDED_HEADER, extractCodexSessionId, runCodexPipeline, type CodexWsForward, type CodexWsTurn,
+} from "./codex.js";
+
+const TAG = "[codex-ws]";
+const ROUTE = /^\/codex\/([^/]+)(?:\/v1)?\/responses$/;
+/** Handshake headers that belong to one hop; the others of the provider go back to the client. */
+const HOP_RESPONSE_HEADERS = new Set([
+  "connection", "upgrade", "date", "content-length", "transfer-encoding", "keep-alive",
+]);
+/** Headers that the `ws` library owns for each hop; their values are not the client's. */
+const WS_OWN_HEADERS = new Set([
+  "connection", "upgrade", "sec-websocket-key", "sec-websocket-version", "sec-websocket-extensions", "sec-websocket-protocol",
+]);
+const TERMINAL_EVENTS = new Set(["response.completed", "response.failed", "response.incomplete", "error"]);
+const HANDSHAKE_TIMEOUT_MS = 30_000;
+const DEFAULT_KEEPALIVE_MS = 30_000;
+/** Pause the sending side while the other side holds more than this many unsent bytes. */
+const HIGH_WATER = 1024 * 1024;
+const LOW_WATER = 256 * 1024;
+const KNOWN_RESPONSE_IDS = 512;
+const CLOSE_TRY_AGAIN = 1013;
+
+function refuse(socket: Duplex, status: number, text: string, headers: Record<string, string> = {}): void {
+  if (socket.destroyed) return;
+  const body = text ? JSON.stringify({ error: text }) : "";
+  const lines = [`HTTP/1.1 ${status} ${text || "Refused"}`.replace(/[\r\n]/g, " "), "connection: close", `content-length: ${Buffer.byteLength(body)}`];
+  if (body) lines.push("content-type: application/json");
+  for (const [k, v] of Object.entries(headers)) lines.push(`${k}: ${v}`);
+  socket.end(`${lines.join("\r\n")}\r\n\r\n${body}`);
+}
+
+/** A close code that may be sent in a close frame; null when the frame must carry none. */
+export function sendableCloseCode(code: number): number | null {
+  if (code === 1005) return null;
+  if ((code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014) || (code >= 3000 && code <= 4999)) return code;
+  // 1004, 1006 and 1015 are never on the wire, so the peer ended the connection without a code.
+  return 1011;
+}
+
+function closeWith(ws: WebSocket, code: number, reason: Buffer | string): void {
+  if (ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) return;
+  const sendable = sendableCloseCode(code);
+  const text = Buffer.from(reason).subarray(0, 123);
+  if (sendable === null) ws.close();
+  else ws.close(sendable, text);
+}
+
+interface ClientRequestInfo {
+  headers: RawHeaders;
+  lower: Record<string, string>;
+}
+
+function readHeaders(req: IncomingMessage): ClientRequestInfo {
+  const headers: RawHeaders = [];
+  const lower: Record<string, string> = {};
+  for (let i = 0; i + 1 < req.rawHeaders.length; i += 2) {
+    headers.push([req.rawHeaders[i]!, req.rawHeaders[i + 1]!]);
+    lower[req.rawHeaders[i]!.toLowerCase()] = req.rawHeaders[i + 1]!;
+  }
+  return { headers, lower };
+}
+
+/**
+ * Put the request of the `ws` client into the header order of the Codex client, with the
+ * credentials of the pool account. Runs before the request is written.
+ */
+function arrangeHandshakeHeaders(req: ClientRequest, client: RawHeaders, auth: PoolAuth, host: string): void {
+  const own = req.getHeaders();
+  const passed = new Map(buildPassThroughHeaders(client.filter(([n]) => !WS_OWN_HEADERS.has(n.toLowerCase())), host, null, auth)
+    .map(([n, v]) => [n.toLowerCase(), [n, v] as [string, string]]));
+  const ordered: RawHeaders = [];
+  const used = new Set<string>();
+  for (const [name] of client) {
+    const key = name.toLowerCase();
+    if (used.has(key)) continue;
+    const libValue = own[key];
+    if (WS_OWN_HEADERS.has(key)) {
+      if (libValue !== undefined) { ordered.push([name, String(libValue)]); used.add(key); }
+    } else if (passed.has(key)) {
+      ordered.push(passed.get(key)!);
+      used.add(key);
+      // A client without an account id gets the pool's right after the credential.
+      const account = passed.get("chatgpt-account-id");
+      if (key === "authorization" && account && !client.some(([n]) => n.toLowerCase() === "chatgpt-account-id")) {
+        ordered.push(account);
+        used.add("chatgpt-account-id");
+      }
+    }
+  }
+  for (const [key, entry] of passed) if (!used.has(key)) { ordered.push(entry); used.add(key); }
+  for (const [key, value] of Object.entries(own)) if (!used.has(key)) ordered.push([key, String(value)]);
+  for (const name of req.getHeaderNames()) req.removeHeader(name);
+  for (const [name, value] of ordered) req.setHeader(name, value);
+}
+
+interface Upstream {
+  ws: WebSocket;
+  headers: Headers;
+  /** The pool request that opened the socket; a limit error on the socket is reported through it. */
+  owner: PoolRequest;
+}
+
+/** One attempt to open the provider socket. A refusal comes back as an HTTP-shaped Response. */
+function openUpstream(
+  url: string, client: ClientRequestInfo, auth: PoolAuth, deflate: boolean, signal: AbortSignal | undefined,
+  hold: { current: Omit<Upstream, "owner"> | null },
+): Promise<Response> {
+  return new Promise<Response>((resolve, reject) => {
+    const host = new URL(url).host;
+    const protocols = (client.lower["sec-websocket-protocol"] ?? "").split(",").map((p) => p.trim()).filter(Boolean);
+    const ws = new WebSocket(url, protocols, {
+      perMessageDeflate: deflate,
+      handshakeTimeout: HANDSHAKE_TIMEOUT_MS,
+      finishRequest: (req) => {
+        arrangeHandshakeHeaders(req, client.headers, auth, host);
+        req.end();
+      },
+    });
+    const onAbort = (): void => { ws.terminate(); reject(signal?.reason ?? new Error("aborted")); };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    ws.once("unexpected-response", (_req, res) => {
+      signal?.removeEventListener("abort", onAbort);
+      const chunks: Buffer[] = [];
+      res.on("data", (chunk: Buffer) => chunks.push(chunk));
+      res.once("end", () => {
+        const headers = new Headers();
+        for (let i = 0; i + 1 < res.rawHeaders.length; i += 2) headers.append(res.rawHeaders[i]!, res.rawHeaders[i + 1]!);
+        // The pool reads the body to classify a 429, so a compressed refusal is decoded first.
+        let body: Buffer = Buffer.concat(chunks);
+        const encoding = headers.get("content-encoding");
+        if (encoding) {
+          const decoded = decodeContentEncoding(body, encoding);
+          if (decoded) {
+            body = decoded;
+            headers.delete("content-encoding");
+            headers.delete("content-length");
+          }
+        }
+        resolve(new Response(NO_BODY.has(res.statusCode ?? 0) ? null : new Uint8Array(body), { status: res.statusCode ?? 502, headers }));
+      });
+      res.once("error", reject);
+    });
+    ws.once("upgrade", (res) => {
+      signal?.removeEventListener("abort", onAbort);
+      const headers = new Headers();
+      for (let i = 0; i + 1 < res.rawHeaders.length; i += 2) headers.append(res.rawHeaders[i]!, res.rawHeaders[i + 1]!);
+      hold.current = { ws, headers };
+      // A pool retry must not see a socket as an answer: the caller reads `hold`, the response is a marker.
+      resolve(new Response(null, { status: 200, headers }));
+    });
+    ws.once("error", (err) => {
+      signal?.removeEventListener("abort", onAbort);
+      reject(err);
+    });
+  });
+}
+
+const NO_BODY = new Set([101, 204, 205, 304]);
+
+/** Open the provider socket through the pool (account choice, binding, refresh, retry on a limit). */
+async function openThroughPool(
+  pool: PoolRequest, upstreamUrl: string, client: ClientRequestInfo, deflate: boolean,
+): Promise<{ upstream: Upstream } | { refusal: Response }> {
+  const hold: { current: Omit<Upstream, "owner"> | null } = { current: null };
+  const answer = await pool.send((auth, signal) => openUpstream(upstreamUrl, client, auth, deflate, signal, hold));
+  if (!hold.current || answer.status !== 200) {
+    hold.current?.ws.terminate();
+    return { refusal: answer };
+  }
+  return { upstream: { ...hold.current, owner: pool } };
+}
+
+/** The wire error event of Codex: `{"type":"error","status":…,"error":{…}}`. */
+function errorEvent(status: number, message: string, code?: string, type = "proxy_error"): string {
+  return JSON.stringify({ type: "error", status, error: { type, ...(code ? { code } : {}), message } });
+}
+
+function errorEventFromBody(status: number, bodyText: string): string {
+  try {
+    const parsed = JSON.parse(bodyText) as { error?: unknown; message?: unknown };
+    if (typeof parsed.error === "string") return errorEvent(status, parsed.error);
+    if (parsed.error && typeof parsed.error === "object") {
+      const e = parsed.error as { type?: unknown; code?: unknown; message?: unknown };
+      return errorEvent(status, String(e.message ?? "request refused"), typeof e.code === "string" ? e.code : typeof e.type === "string" ? e.type : undefined, typeof e.type === "string" ? e.type : "proxy_error");
+    }
+    if (typeof parsed.message === "string") return errorEvent(status, parsed.message);
+  } catch { /* not JSON */ }
+  return errorEvent(status, bodyText.slice(0, 500) || "request refused");
+}
+
+interface Peek {
+  type: string;
+  continues: boolean;
+  previousId: string;
+  parsed: Record<string, unknown>;
+}
+
+function peekRequest(text: string): Peek | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const obj = parsed as Record<string, unknown>;
+  if (typeof obj.type !== "string") return null;
+  const previous = obj.previous_response_id;
+  return {
+    type: obj.type,
+    continues: typeof previous === "string" && previous.length > 0,
+    previousId: typeof previous === "string" ? previous : "",
+    parsed: obj,
+  };
+}
+
+/** The `data:` payloads of an SSE body, in order, as they arrive. */
+async function* sseData(body: ReadableStream<Uint8Array>): AsyncGenerator<string> {
+  const decoder = new TextDecoder();
+  const reader = body.getReader();
+  let buffer = "";
+  const events = (flush: boolean): string[] => {
+    const parts = buffer.split("\n\n");
+    buffer = flush ? "" : parts.pop() ?? "";
+    const out: string[] = [];
+    for (const part of parts) {
+      const data = part.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).replace(/^ /, "")).join("\n");
+      if (data) out.push(data);
+    }
+    return out;
+  };
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    for (const data of events(false)) yield data;
+  }
+  buffer += decoder.decode();
+  for (const data of events(true)) yield data;
+}
+
+export interface CodexWebSocketOptions {
+  keepAliveMs?: number;
+  /** Memory limits of the conversations that the sockets keep. */
+  viewLimits?: ViewLimits;
+}
+
+export function attachCodexWebSocket(server: Server, config: ProxyConfig, options: CodexWebSocketOptions = {}): void {
+  const wss = new WebSocketServer({ noServer: true, perMessageDeflate: true });
+  const views = new ConversationViews(options.viewLimits);
+  // One route table for the runner: a message becomes a POST to the HTTP route of the same path.
+  const app = new Hono();
+  const run = (c: import("hono").Context) => {
+    (c as unknown as { set(key: string, value: unknown): void }).set("codexWs", (c.env as { turn: CodexWsTurn }).turn);
+    return runCodexPipeline(c, config);
+  };
+  app.post("/codex/:spaceId/responses", run);
+  app.post("/codex/:spaceId/v1/responses", run);
+
+  server.on("upgrade", (req, socket, head) => {
+    // Before any await: a reset during the handshake must not become an uncaught socket error.
+    const state = { closed: false };
+    socket.on("error", () => { state.closed = true; });
+    socket.once("close", () => { state.closed = true; });
+    const path = (req.url ?? "").split("?")[0] ?? "";
+    if (!ROUTE.test(path) || (req.headers.upgrade ?? "").toLowerCase() !== "websocket") {
+      // Not a Codex route: do what Node does for an upgrade that nobody listens for.
+      socket.destroy();
+      return;
+    }
+    void handleUpgrade(wss, app, views, config, options, req, socket, head, state).catch((err: unknown) => {
+      console.error(`${TAG} upgrade failed: ${err instanceof Error ? err.message : "unknown"}`);
+      if (!socket.destroyed) refuse(socket, 502, "Upstream request failed");
+    });
+  });
+}
+
+async function handleUpgrade(
+  wss: WebSocketServer, app: Hono, views: ConversationViews, config: ProxyConfig, options: CodexWebSocketOptions,
+  req: IncomingMessage, socket: Duplex, head: Buffer, state: { closed: boolean },
+): Promise<void> {
+  const url = new URL(req.url ?? "", "http://proxy.local");
+  const path = url.pathname;
+  const spaceId = extractSpaceIdFromPath(path) ?? "";
+  const client = readHeaders(req);
+  const agent = "codex";
+  let eager: Upstream | null = null;
+  let bridged = false;
+  // Every exit that does not reach the bridge must leave nothing behind.
+  const cleanup = (): void => { if (!bridged) eager?.ws.terminate(); };
+  try {
+    const userKeyHeader = client.lower["x-tdai-user-key"]?.trim();
+    const apiKey = userKeyHeader || extractBearerToken(client.lower["authorization"] ?? "") || client.lower["x-api-key"] || "";
+    const verify = await verifyUserKey(apiKey, spaceId);
+    if (state.closed) return;
+    if (verify.rejected) {
+      if (verify.unavailable) refuse(socket, 503, "Memory service temporarily unavailable. Please retry.", { "retry-after": "5" });
+      else refuse(socket, 401, `Authentication failed: ${verify.rejectReason ?? "unknown"}`);
+      return;
+    }
+    const userId = verify.userId;
+
+    const sessionId = extractCodexSessionId(client.lower, {});
+    if (!sessionId) return refuse(socket, 426, "A session id is needed for WebSocket");
+    const teamSession = { keyId: `${agent}:${sessionId}`, agentSource: agent, sessionId };
+    const requestTeam = await resolveRequestTeam({
+      config, spaceId, userId, userKey: apiKey, agentSource: agent, session: teamSession,
+      lcHeaders: client.lower, model: undefined, sessionInitMayRun: config.sessionInit?.enabled === true,
+    });
+    if (state.closed) return;
+    if (immediateTeamError(requestTeam)) return refuse(socket, 426, "No team pool for WebSocket");
+
+    const resolved = await stageInstanceUpstreamResponses({
+      agent, spaceId, config, pathForOverride: path, poolSupported: true, teamId: teamIdOf(requestTeam),
+    });
+    if (state.closed) return;
+    // Only the subscription pool is reached over WebSocket; HTTP is the way for any other upstream.
+    if (isInstanceUpstreamBlocked(resolved) || !resolved.pool) return refuse(socket, 426, "WebSocket is not available for this upstream");
+
+    const deflate = /permessage-deflate/i.test(client.lower["sec-websocket-extensions"] ?? "");
+    const abort = new AbortController();
+    socket.once("close", () => abort.abort());
+
+    // A session that can go to the provider at once opens the provider socket now, so the handshake
+    // answer can carry the provider's headers. Any other session opens it at its first real turn.
+    let ready = !config.sessionInit?.enabled;
+    if (config.sessionInit?.enabled) {
+      const { getSessionStore, parsePresetIdentity } = await import("../../session/index.js");
+      const { getMetadataClient } = await import("../../meta/client.js");
+      const recovered = await getSessionStore().getOrRecover(
+        `${agent}:${sessionId}`,
+        { userId: userId || "anonymous", agentSource: agent, sessionId, spaceId },
+        {
+          metadataClient: getMetadataClient(config.coreSkill, spaceId, apiKey),
+          messages: [],
+          presetIdentity: parsePresetIdentity(config.sessionInit, client.lower) ?? {},
+        },
+      );
+      ready = recovered?.status === "initialized";
+      if (state.closed) return;
+    }
+    if (ready) {
+      const pool = openPoolRequest({
+        config, spaceId, row: resolved.pool.row, clientHeaders: new Headers(Object.entries(client.lower)),
+        signal: abort.signal, body: null, userKey: apiKey, bindSession: true, sessionId,
+      });
+      let opened: Awaited<ReturnType<typeof openThroughPool>>;
+      try {
+        opened = await openThroughPool(pool, joinUrl(pool.upstreamBase, path), client, deflate);
+      } catch (err) {
+        console.warn(`${TAG} upstream handshake failed account_id=${pool.accountId ?? "-"}: ${err instanceof Error ? err.name : "error"}`);
+        return refuse(socket, 502, "Upstream request failed");
+      }
+      if ("refusal" in opened) {
+        // The pool's own answer (limit reached, no account) or the provider's refusal goes to the client as it is.
+        const text = await opened.refusal.text();
+        const headers: Record<string, string> = {};
+        opened.refusal.headers.forEach((v, k) => { if (!HOP_RESPONSE_HEADERS.has(k) && k !== "content-type" && k !== "content-encoding") headers[k] = v; });
+        if (!socket.destroyed) {
+          socket.end(
+            `HTTP/1.1 ${opened.refusal.status} ${opened.refusal.statusText || "Refused"}\r\nconnection: close\r\ncontent-length: ${Buffer.byteLength(text)}\r\n`
+            + `content-type: ${opened.refusal.headers.get("content-type") ?? "application/json"}\r\n`
+            + `${Object.entries(headers).map(([k, v]) => `${k}: ${v}`).join("\r\n")}${Object.keys(headers).length ? "\r\n" : ""}\r\n${text}`,
+          );
+        }
+        return;
+      }
+      eager = opened.upstream;
+      if (state.closed) return;
+    }
+
+    // The provider's headers go into this handshake answer only: the listener is for this request
+    // and is removed on every path.
+    const onHeaders = (lines: string[], r: IncomingMessage): void => {
+      if (r !== req || !eager) return;
+      eager.headers.forEach((value, name) => {
+        const key = name.toLowerCase();
+        if (HOP_RESPONSE_HEADERS.has(key) || key.startsWith("sec-websocket-") || /[\r\n]/.test(value)) return;
+        lines.push(`${name}: ${value}`);
+      });
+    };
+    wss.on("headers", onHeaders);
+    try {
+      wss.handleUpgrade(req, socket, head, (clientWs) => {
+        bridged = true;
+        bridge({
+          app, views, clientWs, eager, client, deflate, path,
+          keepAliveMs: options.keepAliveMs ?? DEFAULT_KEEPALIVE_MS, abort,
+        });
+      });
+    } finally {
+      wss.off("headers", onHeaders);
+    }
+  } finally {
+    cleanup();
+  }
+}
+
+interface BridgeArgs {
+  app: Hono;
+  views: ConversationViews;
+  clientWs: WebSocket;
+  eager: Upstream | null;
+  client: ClientRequestInfo;
+  deflate: boolean;
+  path: string;
+  keepAliveMs: number;
+  abort: AbortController;
+}
+
+/** Send `data` to `to`, and stop reading `from` while `to` holds too many unsent bytes. */
+export function relay(from: WebSocket, to: WebSocket, data: Buffer, binary: boolean): void {
+  if (to.readyState !== WebSocket.OPEN) return;
+  to.send(data, { binary }, () => { if (to.bufferedAmount < LOW_WATER) from.resume(); });
+  if (to.bufferedAmount > HIGH_WATER) from.pause();
+}
+
+function bridge(args: BridgeArgs): void {
+  const { clientWs } = args;
+  let upstream: Upstream | null = args.eager;
+  let tap: { write(text: string): void; end(): void } | null = null;
+  // Responses that the provider produced on this socket: only these can be continued by the client.
+  const knownResponseIds = new Set<string>();
+  let queue: Promise<void> = Promise.resolve();
+  let closing = false;
+
+  const sendToClient = (text: string): void => {
+    if (clientWs.readyState === WebSocket.OPEN) clientWs.send(text, { binary: false });
+  };
+  const closeAll = (code: number, reason: string): void => {
+    closing = true;
+    tap?.end();
+    tap = null;
+    closeWith(clientWs, code, reason);
+    if (upstream) closeWith(upstream.ws, code, reason);
+  };
+
+  // Keepalive: a socket that did not answer the last ping is half open; end both sides of the pair.
+  const alive = { client: true, upstream: true };
+  clientWs.on("pong", () => { alive.client = true; });
+  const watch = (): void => {
+    if (!upstream) return;
+    upstream.ws.on("pong", () => { alive.upstream = true; });
+  };
+  const timer = setInterval(() => {
+    if (!alive.client || (upstream && !alive.upstream)) {
+      clearInterval(timer);
+      clientWs.terminate();
+      upstream?.ws.terminate();
+      return;
+    }
+    alive.client = false;
+    clientWs.ping();
+    if (upstream) { alive.upstream = false; upstream.ws.ping(); }
+  }, args.keepAliveMs);
+  timer.unref();
+  clientWs.once("close", () => clearInterval(timer));
+
+  const attachUpstream = (next: Upstream): void => {
+    upstream = next;
+    watch();
+    next.ws.on("message", (data: RawData, isBinary: boolean) => {
+      if (isBinary) { relay(next.ws, clientWs, data as Buffer, true); return; }
+      const buf = data as Buffer;
+      const text = buf.toString("utf8");
+      const peek = peekRequest(text);
+      // A limit error in the message stream stands for the HTTP 429: report it to the pool, keep it from
+      // the client, and close so that Codex connects again and the pool picks another account.
+      if (peek?.type === "error" && isLimitError(peek.parsed)) {
+        void next.owner.reportLimit(text, new Headers()).finally(() => closeAll(CLOSE_TRY_AGAIN, "usage limit reached"));
+        return;
+      }
+      const response = peek?.parsed.response as { id?: unknown } | undefined;
+      if (typeof response?.id === "string") {
+        knownResponseIds.add(response.id);
+        if (knownResponseIds.size > KNOWN_RESPONSE_IDS) knownResponseIds.delete(knownResponseIds.values().next().value as string);
+      }
+      relay(next.ws, clientWs, buf, false);
+      observe(peek, text);
+      tap?.write(text);
+      if (tap && peek && TERMINAL_EVENTS.has(peek.type)) { tap.end(); tap = null; }
+    });
+    next.ws.on("close", (code, reason) => { tap?.end(); if (!closing) closeWith(clientWs, code, reason); });
+    next.ws.on("error", () => { tap?.end(); if (!closing) closeWith(clientWs, 1011, "upstream error"); });
+  };
+  if (args.eager) attachUpstream(args.eager);
+
+  /** Send what the runner answered on its own as frames; nothing of it reaches the provider. */
+  const deliverLocal = async (res: Response): Promise<void> => {
+    if (res.headers.get(CODEX_WS_FORWARDED_HEADER)) return;
+    if ((res.headers.get("content-type") ?? "").includes("text/event-stream") && res.body) {
+      for await (const data of sseData(res.body)) {
+        sendToClient(data);
+        observe(peekRequest(data), data);
+      }
+      return;
+    }
+    sendToClient(errorEventFromBody(res.status >= 400 ? res.status : 500, await res.text()));
+  };
+
+  const forward = async (peek: Peek, f: CodexWsForward): Promise<void> => {
+    if (!f.poolRequest) {
+      sendToClient(errorEvent(400, "The upstream of this session does not accept WebSocket", "websocket_not_supported"));
+      closeAll(CLOSE_TRY_AGAIN, "websocket not supported");
+      return;
+    }
+    // A continuation needs a response of the provider on this socket. After a local answer or a reconnect
+    // there is none. Codex treats this error as retryable and sends the whole request again: the retry
+    // has no previous response, because Codex takes it when it builds the request (core/src/client.rs
+    // `get_last_response`; codex-api `responses_websocket.rs` maps `previous_response_not_found` to Retryable).
+    if (peek.continues && !knownResponseIds.has(peek.previousId)) {
+      sendToClient(errorEvent(400, "Previous response was not found. Retrying the full request.", "previous_response_not_found", "invalid_request_error"));
+      return;
+    }
+    if (!upstream || upstream.ws.readyState !== WebSocket.OPEN) {
+      let opened: Awaited<ReturnType<typeof openThroughPool>>;
+      try {
+        opened = await openThroughPool(f.poolRequest, joinUrl(f.poolRequest.upstreamBase, args.path), args.client, args.deflate);
+      } catch (err) {
+        console.warn(`${TAG} upstream handshake failed: ${err instanceof Error ? err.name : "error"}`);
+        sendToClient(errorEvent(502, "Upstream request failed"));
+        return;
+      }
+      // The client may have left while the pool was choosing an account and the handshake ran.
+      if (closing || clientWs.readyState !== WebSocket.OPEN) {
+        if ("upstream" in opened) opened.upstream.ws.terminate();
+        return;
+      }
+      if ("refusal" in opened) {
+        sendToClient(errorEventFromBody(opened.refusal.status, await opened.refusal.text()));
+        return;
+      }
+      attachUpstream(opened.upstream);
+    }
+    tap?.end();
+    tap = peek.parsed.generate === false ? null : f.openTap(upstream!.owner.accountId ?? undefined);
+    upstream!.ws.send(f.bodyText, { binary: false });
+  };
+
+  // The conversation as the client holds it (see codex-ws-view.ts); the memory of all sockets is bounded.
+  const view = args.views.create();
+  let current: { frameItems: string[]; outputs: string[]; full: boolean } | null = null;
+
+  /** Follow the events of a reply (the proxy's own or the provider's) to learn the items it added. */
+  const observe = (peek: Peek | null, raw: string): void => {
+    if (!current || !peek) return;
+    if (peek.type === "response.output_item.done") {
+      const item = memberText(raw, "item");
+      if (item !== null) current.outputs.push(item);
+    } else if (peek.type === "response.completed") {
+      const response = peek.parsed.response as { id?: unknown } | undefined;
+      let outputs = current.outputs;
+      if (outputs.length === 0) {
+        // A reply that sent its items only in the final event.
+        const responseText = memberText(raw, "response");
+        const output = responseText === null ? null : memberText(responseText, "output");
+        outputs = (output === null ? null : arrayItemTexts(output)) ?? [];
+      }
+      const id = typeof response?.id === "string" ? response.id : null;
+      if (current.full) view.replace([...current.frameItems, ...outputs], id);
+      else { view.add([...current.frameItems, ...outputs]); view.lastResponseId = id; }
+      current = null;
+    } else if (peek.type === "error" || peek.type === "response.failed" || peek.type === "response.incomplete") {
+      current = null;
+    }
+  };
+
+  const handleText = async (text: string): Promise<void> => {
+    const peek = peekRequest(text);
+    if (!peek || peek.type !== "response.create") {
+      if (upstream) relay(clientWs, upstream.ws, Buffer.from(text, "utf8"), false);
+      return;
+    }
+    const frameItems = inputItemTexts(text) ?? [];
+    let whole: unknown[] | undefined;
+    if (peek.continues) {
+      // The stages must not decide on a part of the conversation. Without the whole of it (never seen,
+      // dropped, over the cap, or another response than the last one), Codex sends the full request.
+      const held = view.read();
+      if (held === null || view.lastResponseId !== peek.previousId) {
+        sendToClient(errorEvent(400, "Previous response was not found. Retrying the full request.", "previous_response_not_found", "invalid_request_error"));
+        return;
+      }
+      whole = JSON.parse(`[${[...held, ...frameItems].join(",")}]`) as unknown[];
+    }
+    current = { frameItems, outputs: [], full: !peek.continues };
+    const wsTurn: CodexWsTurn = { continues: peek.continues, view: whole, forward: (f) => forward(peek, f) };
+    const headers = new Headers();
+    for (const [name, value] of args.client.headers) {
+      const key = name.toLowerCase();
+      if (WS_OWN_HEADERS.has(key) || key === "host" || key === "content-length") continue;
+      headers.append(name, value);
+    }
+    headers.set("content-type", "application/json");
+    const res = await args.app.request(
+      new Request(`http://proxy.local${args.path}`, { method: "POST", headers, body: text, signal: args.abort.signal }),
+      undefined,
+      { turn: wsTurn },
+    );
+    await deliverLocal(res);
+  };
+
+  clientWs.on("message", (data: RawData, isBinary: boolean) => {
+    // Messages are handled one after the other: a turn may wait on a lookup or on the provider handshake.
+    queue = queue.then(async () => {
+      if (closing) return;
+      if (isBinary) { if (upstream) relay(clientWs, upstream.ws, data as Buffer, true); return; }
+      await handleText((data as Buffer).toString("utf8"));
+    }).catch((err: unknown) => {
+      console.error(`${TAG} client message failed: ${err instanceof Error ? err.message : "unknown"}`);
+      sendToClient(errorEvent(500, "proxy error"));
+    });
+  });
+  clientWs.on("close", (code, reason) => {
+    closing = true;
+    view.close();
+    tap?.end();
+    args.abort.abort();
+    if (upstream) closeWith(upstream.ws, code, reason);
+  });
+  clientWs.on("error", () => upstream?.ws.terminate());
+}
+
+/**
+ * An error message that stands for the usage limit of the account, the code that the pool answers
+ * itself when it is out of accounts. A transient rate limit (also a 429 on HTTP) is not this: it goes
+ * to the client unchanged, and the socket stays open.
+ */
+function isLimitError(event: Record<string, unknown>): boolean {
+  const error = event.error as { type?: unknown; code?: unknown } | undefined;
+  return error?.type === "usage_limit_reached" || error?.code === "usage_limit_reached";
+}

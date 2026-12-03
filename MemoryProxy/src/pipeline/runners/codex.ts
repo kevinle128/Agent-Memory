@@ -79,7 +79,14 @@ import {
   buildFormResponse as buildCodexFormResponse,
   codexFormAnswersAsMessages,
 } from "../../session/codex/form.js";
-import { buildCodexInjectionBlock, type CodexInjectionInput } from "../../common/codex-injection.js";
+import {
+  buildCodexInjectionBlock, buildCodexInjectionItem, clearFrozenInjection, freezeInjection, frozenInjectionKey,
+  frozenInjectionPrefix, getFrozenInjection, type CodexInjectionInput,
+} from "../../common/codex-injection.js";
+import { editInputArray, isContextualUserMessage } from "../../common/codex-input-splice.js";
+import { buildPassThroughHeaders, sendRawUpstream, type RawHeaders } from "../../subscription-pool/raw-upstream.js";
+import type { IncomingMessage } from "node:http";
+import type { PoolRequest } from "../../subscription-pool/pool-request.js";
 import { log } from "../../report/log.js";
 import {
   langfuseReportGeneration,
@@ -224,35 +231,174 @@ export function detectDefaultModeGate(input: unknown): boolean {
 // ── Asset injection (exported for unit tests) ────────────────────────────────
 
 /**
- * Inject `<tdai_injections>` wrapper into codex body.input[0].content[].
- *
- * Appends the injection block to the developer message (input[0]) content.
- * Defensive: if input[0] is not a message with an array content, returns
- * the body unchanged.
- *
- * Returns a shallow copy — original body is not mutated.
+ * Add the injection as one new developer message right after the contextual user
+ * message (the `user` message with `<environment_context>`). No existing item is
+ * read for its position or changed; without a contextual message nothing is added.
+ * Returns a shallow copy and leaves `body` as it was.
  */
-export function injectCodexAssets(
+export function insertCodexInjectionItem(
+  body: Record<string, unknown>,
+  itemJson: string,
+): Record<string, unknown> {
+  const input = body.input;
+  if (!Array.isArray(input)) return body;
+  const at = input.findIndex(isContextualUserMessage);
+  if (at < 0) return body;
+  return { ...body, input: [...input.slice(0, at + 1), JSON.parse(itemJson), ...input.slice(at + 1)] };
+}
+
+/**
+ * The injection of the agents on the Responses wire that are not Codex (omp, hermes, openclaw): the
+ * block is appended to the content of the first item, as it always was for them. They have no
+ * `<environment_context>` message, so the added-message rule does not apply to them.
+ */
+export function appendInjectionToFirstItem(
   body: Record<string, unknown>,
   assets: CodexInjectionInput,
 ): Record<string, unknown> {
   const input = body.input;
   if (!Array.isArray(input) || input.length === 0) return body;
+  const first = input[0] as Record<string, unknown> | null;
+  if (!first || typeof first !== "object" || first.type !== "message" || !Array.isArray(first.content)) return body;
+  return { ...body, input: [{ ...first, content: [...first.content, buildCodexInjectionBlock(assets)] }, ...input.slice(1)] };
+}
 
-  const devMsg = input[0] as Record<string, unknown> | null;
-  if (!devMsg || typeof devMsg !== "object") return body;
-  if (devMsg.type !== "message") return body;
+export function injectCodexAssets(
+  body: Record<string, unknown>,
+  assets: CodexInjectionInput,
+): Record<string, unknown> {
+  return insertCodexInjectionItem(body, buildCodexInjectionItem(assets));
+}
 
-  const content = devMsg.content;
-  if (!Array.isArray(content)) return body;
+/**
+ * What the proxy changes in the request of the client, as edits on its raw JSON text:
+ * input items it removes (synthetic hook gate turns) and the one item it adds.
+ */
+export interface CodexWireEdits {
+  raw: string;
+  remove: Set<number>;
+  /** The developer message to add, as JSON text. Null when nothing is injected. */
+  injection: string | null;
+  /** Text appended to the first item (agents that are not Codex). Null when nothing is injected. */
+  legacyInjection?: string | null;
+}
 
-  const injectionBlock = buildCodexInjectionBlock(assets);
+/** Indexes of the items of `before` that are missing in `after` (the same objects are compared). */
+export function removedInputIndexes(before: unknown, after: unknown): Set<number> {
+  const removed = new Set<number>();
+  if (!Array.isArray(before) || !Array.isArray(after)) return removed;
+  const kept = new Set<unknown>(after);
+  before.forEach((item, n) => { if (!kept.has(item)) removed.add(n); });
+  return removed;
+}
 
-  // Shallow-copy chain: body → input → input[0] → content
-  const newContent = [...content, injectionBlock];
-  const newDevMsg = { ...devMsg, content: newContent };
-  const newInput = [newDevMsg, ...input.slice(1)];
-  return { ...body, input: newInput };
+/**
+ * Header list of the client in the order and case it was sent. The raw list exists only on the
+ * Node request; a request without one (an in-process test) falls back to the Web headers.
+ */
+export function readClientRawHeaders(c: Context): RawHeaders {
+  const incoming = (c.env as { incoming?: IncomingMessage } | undefined)?.incoming;
+  const raw = incoming?.rawHeaders;
+  if (raw && raw.length > 0) {
+    const list: RawHeaders = [];
+    for (let i = 0; i + 1 < raw.length; i += 2) list.push([raw[i]!, raw[i + 1]!]);
+    return list;
+  }
+  return [...c.req.raw.headers.entries()];
+}
+
+// ── Injection text (shared by HTTP and WebSocket) ────────────────────────────
+
+export interface CodexInjectionTextArgs {
+  config: ProxyConfig;
+  sessionInfo: Record<string, unknown>;
+  agentDetail: unknown;
+  taskDetail: unknown;
+  traceId: string;
+  keyId: string;
+  modelId: string;
+  isStream: boolean;
+  agentSource: string;
+  userId: string;
+  spaceId: string;
+  sessionKey: string;
+  turnSeq: number;
+  requestPath: string;
+  callerUserKey: string | null;
+  assetCapabilities?: import("../../injection/types.js").AssetCapabilityFlags;
+  projectHash?: string;
+  projectName?: string;
+  /** Session id to keep the text for; null keeps nothing (no real session id, or not a Codex request). */
+  freezeSessionId: string | null;
+}
+
+/**
+ * Text of the `<tdai_injections>` block for a session. The first non-empty text of a session is
+ * kept and served again on every later request: the provider caches the prompt by prefix, so the
+ * added message must not change while the session runs (an injector cache that expired, a skill
+ * list that was edited, or a role lookup that failed once would otherwise change it). Nothing is
+ * kept when the result is empty (a failed first lookup must not remove memory from the whole
+ * session) or when an injector failed or left its block out after a Core error (the text is partial;
+ * the next request tries again). The kept
+ * text is tied to the agent/team/task of the session, and is cleared when the session is reset.
+ */
+export async function resolveCodexInjectionText(args: CodexInjectionTextArgs): Promise<string> {
+  const info = args.sessionInfo as { team_id?: unknown; agent_id?: unknown; task_id?: unknown };
+  const freezeKey = args.freezeSessionId === null ? null : frozenInjectionKey({
+    agentSource: args.agentSource, spaceId: args.spaceId, userId: args.userId, sessionId: args.freezeSessionId,
+    binding: `${String(info.team_id ?? "")}|${String(info.agent_id ?? "")}|${String(info.task_id ?? "")}`,
+  });
+  const frozen = freezeKey === null ? undefined : getFrozenInjection(freezeKey);
+  if (frozen !== undefined) return frozen;
+
+  const { getInjectionPipeline } = await import("../../injection/index.js");
+  const pipeline = getInjectionPipeline(args.config);
+  // handleSessionInit keeps <session_context> ([Agent] and [Task]) inside a temporary message list, so
+  // it is built again here from the details of the session and placed first in the synthetic system message.
+  const { buildSessionContextBlockWithToggles } = await import("../../session/context-injector.js");
+  const sessionContextBlock = buildSessionContextBlockWithToggles(
+    args.agentDetail as any,
+    args.taskDetail as any,
+    args.config.sessionInit,
+    args.sessionKey,
+  );
+  // The injection pipeline reads and writes an OpenAI-shaped body; only the system text is taken back.
+  const syntheticBody: Record<string, unknown> = {
+    messages: [
+      { role: "system", content: sessionContextBlock ?? "" },
+      { role: "user", content: "." },
+    ],
+    model: args.modelId,
+  };
+  const hookReport: { failed: number; degraded: number } = { failed: 0, degraded: 0 };
+  const injectedBody = await pipeline.process(syntheticBody, {
+    protocol: "openai",
+    traceId: args.traceId,
+    keyId: args.keyId,
+    modelId: args.modelId,
+    stream: args.isStream,
+    agentSource: args.agentSource,
+    userId: args.userId,
+    spaceId: args.spaceId,
+    sessionKey: args.sessionKey,
+    // Same turn number as the Langfuse trace of the request, so the injection span joins that trace.
+    turnSeq: args.turnSeq,
+    requestPath: args.requestPath,
+    // Only system text is taken from the synthetic body; message-level injection has nowhere to land.
+    custom: {
+      session: args.sessionInfo,
+      userKey: args.callerUserKey ?? undefined,
+      assetCapabilities: args.assetCapabilities,
+      messageInjection: false,
+      projectHash: args.projectHash,
+      projectName: args.projectName,
+      hookReport,
+    },
+  });
+  const sysMsg = (injectedBody.messages as Array<Record<string, unknown>> | undefined)?.[0];
+  const text = typeof sysMsg?.content === "string" ? sysMsg.content : "";
+  if (text.length === 0) return "";
+  return freezeKey !== null && hookReport.failed === 0 && hookReport.degraded === 0 ? freezeInjection(freezeKey, text) : text;
 }
 
 // ── Upstream request helpers ─────────────────────────────────────────────────
@@ -291,6 +437,48 @@ export function resolveCodexRunnerAgent(path: string): string {
   return (RESPONSES_SOURCE_AGENTS as readonly string[]).includes(first) ? first : "codex";
 }
 
+// ── WebSocket turns ──────────────────────────────────────────────────────────
+
+/** Header of the empty answer that tells the WebSocket bridge: the turn went upstream by itself. */
+export const CODEX_WS_FORWARDED_HEADER = "x-codex-ws-forwarded";
+
+export interface CodexWsTap {
+  write(text: string): void;
+  end(): void;
+}
+
+export interface CodexWsForward {
+  /** The `response.create` message as it goes upstream, with the proxy's removals and added item. */
+  bodyText: string;
+  /** Pool of the turn; null when the settled upstream is not a pool. */
+  poolRequest: PoolRequest | null;
+  upstreamUrl: string;
+  /** Start the observation of one upstream reply (usage, billing, archive, Langfuse). */
+  /** `accountId` is the pool account of the socket, which may differ from this turn's own pool request. */
+  openTap(accountId?: string): CodexWsTap;
+}
+
+/**
+ * A request that arrives as a WebSocket `response.create`. The runner does every stage that it does
+ * for HTTP; where HTTP would call the provider, it hands the finished message to `forward`.
+ */
+export interface CodexWsTurn {
+  /** The message has a `previous_response_id`: nothing may be added to it. */
+  continues: boolean;
+  /**
+   * The conversation as the client sees it: what the bridge has seen on this socket plus the new input
+   * of a continuation. Stages that read the history (hook gate, turn number, archive) use it; the
+   * message that goes upstream is still the one the client sent. Absent for a full message, and for a
+   * continuation whose history the bridge no longer holds.
+   */
+  view?: unknown[];
+  forward(turn: CodexWsForward): Promise<void>;
+}
+
+function readWsTurn(c: Context): CodexWsTurn | undefined {
+  return (c as unknown as { get(key: string): unknown }).get("codexWs") as CodexWsTurn | undefined;
+}
+
 // ── Main handler ─────────────────────────────────────────────────────────────
 
 /**
@@ -307,6 +495,7 @@ export async function runCodexPipeline(
   const traceId = uuidv7();
   const startTime = new Date().toISOString();
   const path = c.req.path;
+  const wsTurn = readWsTurn(c);
 
   // ── 1. Auth (via shared stageAuth) ─────────────────────────────────────
   const auth = await stageAuth(c, "bearer-first");
@@ -318,17 +507,22 @@ export async function runCodexPipeline(
   const keyId = auth.keyId;
 
   // ── 2. Read body (via shared stageParseBody) ─────────────────────────
+  // The wire bytes come first: Hono keeps them, and `json()` afterwards parses the same bytes.
+  // Reading JSON first would make a later text read a re-serialized copy.
+  const rawBody = Buffer.from(await c.req.arrayBuffer()).toString("utf8");
   const parseResult = await stageParseBody(c);
   if (!parseResult.ok) {
     return c.json({ error: "Invalid JSON body" }, 400);
   }
-  // ⚠️ `let` 不能改回 `const`: 下面 § 9 注入阶段 (line 770 附近)
-  // 会 `body = injectCodexAssets(body, ...)` 原地替换为注入后的新对象。
-  // c6fa775d (stageParseBody 迁移) 不小心改成了 const, 导致运行时
-  // 抛 "Assignment to constant variable", catch 后降级为**无注入透传** —
-  // codex 的 skill/memory/session_context 从此全丢。TS 2588 一直报警
-  // 但被当成"重构遗留基线错误"没人修。
+  // `let`: the hook gate below replaces `body` with a copy that has the synthetic turns removed.
   let body = parseResult.body;
+  // A continuation carries only new items. The stages decide on the whole conversation, so they get the
+  // view of the bridge; `frameOffset` maps an index of the view back to an index of the client's message.
+  const frameInput = Array.isArray(body.input) ? body.input : [];
+  const frameOffset = wsTurn?.view ? wsTurn.view.length - frameInput.length : 0;
+  if (wsTurn?.view) body = { ...body, input: wsTurn.view };
+  // What the proxy changes in the request, applied to the raw text when the request is sent.
+  const wire: CodexWireEdits = { raw: rawBody, remove: new Set<number>(), injection: null };
   let wecomName = "";
   if (hasExplicitAgentName(path)) {
     const wecomIdentity = await requireWecomIdentity(config, apiKey, body, "responses");
@@ -471,7 +665,9 @@ export async function runCodexPipeline(
     pipe.info("CODEX_AUX", `auxiliary request → passthrough (path=${path})`);
     // aux 不上报 langfuse（跟 CC/CB 对齐——sidequery/fork 类 aux 不算真对话轮）
     // A compaction request carries the whole history, so it must not carry the hook gate items.
-    return forwardToUpstream(c, config, agent === "omp" ? stripOmpGateTurns(body, "openai-responses") : stripCodexGateTurns(body), traceId, startTime, keyId, wecomName || keyId, modelId, pipe, null, null, null, presetResolution, teamIdOf(requestTeam));
+    const auxBody = agent === "omp" ? stripOmpGateTurns(body, "openai-responses") : stripCodexGateTurns(body);
+    wire.remove = removedInputIndexes(body.input, auxBody.input);
+    return forwardToUpstream(c, config, auxBody, wire, traceId, startTime, keyId, wecomName || keyId, modelId, pipe, null, null, null, presetResolution, teamIdOf(requestTeam));
   }
 
   // ── 6. Session ID extraction ───────────────────────────────────────────────
@@ -496,6 +692,8 @@ export async function runCodexPipeline(
       return gate.response;
     }
     if (gate.body !== body) {
+      // Items of the view that the client sent earlier are not in this message, so there is nothing to cut.
+      wire.remove = new Set([...removedInputIndexes(body.input, gate.body.input)].filter((n) => n >= frameOffset).map((n) => n - frameOffset));
       body = gate.body as typeof body;
       console.log(`[hook-gate] session=${sessionId} agent=codex removed synthetic items: ${gate.reason}`);
     }
@@ -564,7 +762,7 @@ export async function runCodexPipeline(
   // 计费与 usage 落表照常。
   if (isLegacyProxyPath(path)) {
     pipe.info("CODEX_LEGACY_PROXY", `legacy /proxy prefix → route+compress only (path=${path})`);
-    return forwardToUpstream(c, config, body, traceId, startTime, keyId, wecomName || keyId, modelId, pipe, lf, null, {
+    return forwardToUpstream(c, config, body, wire, traceId, startTime, keyId, wecomName || keyId, modelId, pipe, lf, null, {
       seed: sessionTurnSeed,
       authUserId: userId,
     }, presetResolution, null);
@@ -691,7 +889,11 @@ export async function runCodexPipeline(
         });
       }
 
-      if (initResult.justRegistered) sessionJustRegistered = true;
+      if (initResult.justRegistered) {
+        sessionJustRegistered = true;
+        // A new registration (first init, a new agent/team/task choice, a reset) starts the session over.
+        clearFrozenInjection(frozenInjectionPrefix({ agentSource, spaceId, userId: userId || "anonymous", sessionId: sessionKey }));
+      }
       // Bypass path → skip injection (via shared stageSessionBypass)
       const _bypassResult = stageSessionBypass({
         bypassed: !!initResult.bypassed,
@@ -834,94 +1036,22 @@ export async function runCodexPipeline(
     {}, config, { spaceId, userId: userId || "anonymous", agentSource, sessionId: sessionKey },
   ) ?? {};
 
-  // ── 9. Asset injection (every turn, no caching) ────────────────────────────
-  // Only inject when session is initialized and not bypassed.
-  //
-  // Strategy: run the existing injection pipeline on a synthetic OpenAI-shaped
-  // body (with an empty system message). The pipeline appends text blocks to
-  // the system message's content — we extract those appended blocks and
-  // re-package them as `<tdai_injections>` for the codex body format.
-  //
-  // This reuses 100% of the existing pipeline infrastructure (hook cache,
-  // prewarm, all injectors) without writing a third protocol adapter.
-  if (!injectionSkipped && sessionInfo && config.injection?.enabled && (config.injection.injectors?.length ?? 0) > 0) {
+  // ── 9. Asset injection ─────────────────────────────────────────────────────
+  // Only when the session is initialized and not bypassed. A WebSocket turn that continues a response
+  // adds nothing: the provider already holds the message from the first turn.
+  if (!injectionSkipped && sessionInfo && !wsTurn?.continues && config.injection?.enabled && (config.injection.injectors?.length ?? 0) > 0) {
     try {
-      const { getInjectionPipeline } = await import("../../injection/index.js");
-      const pipeline = getInjectionPipeline(config);
-
-      // ── session_context 预填 ────────────────────────────────────────────────
-      // handleSessionInit 的 CB init 把 <session_context>（[Agent]+[Task] 描述）
-      // 塞进它内部持有的 messages[0]（我们传给它的临时数组），这份 messages
-      // 不会被返回给 codex handler；同时 initResult.systemAppend 只在 CC 分支
-      // 填充，CB 分支永远 undefined。结果 codex 侧只拿到 skill/memory/knowledge
-      // 段，**agent/task 描述完全没注入到最终 body 里**。
-      //
-      // 修法：直接用 buildSessionContextBlockWithToggles 从 handler 侧已经存好的
-      // agentDetail/taskDetail 构造同款 block，预填到合成 body 的 system
-      // message；下面 pipeline.process 会继续在同一 system message 后面 append
-      // 更多注入内容，最终 raw 模式一起抽出去 → developer 段包含 session_context。
-      const { buildSessionContextBlockWithToggles } = await import("../../session/context-injector.js");
-      const sessionContextBlock = buildSessionContextBlockWithToggles(
-        cachedAgentDetail as any,
-        cachedTaskDetail as any,
-        config.sessionInit,
-        sessionKey,
-      );
-
-      // Build a synthetic OpenAI body that the pipeline can parse/serialize.
-      // The pipeline's OpenAI adapter reads `body.messages` and injects
-      // text into the system message. We use a single system message as
-      // the injection target; all injected text ends up there.
-      const syntheticBody: Record<string, unknown> = {
-        messages: [
-          { role: "system", content: sessionContextBlock ?? "" },
-          { role: "user", content: "." },
-        ],
-        model: modelId,
-      };
-
-      const injectedBody = await pipeline.process(syntheticBody, {
-        protocol: "openai",
-        traceId,
-        keyId,
-        modelId: modelId as string,
-        stream: isStream,
-        agentSource,
-        userId: userId || "anonymous",
-        spaceId,
-        sessionKey,
-        // 必须与 lf.turnSeq 对齐 —— LangfuseInjectionObserver 用 (sessionKey,
-        // turnSeq) 派生 traceId, 跟 LLM generation 共享 trace 才能让"点开主
-        // 对话 trace 看到注入 span"的 UI 期望成立。硬编码 0 的历史写法让每
-        // 条 codex trace 都丢注入段 (CC/workbuddy 都是用本地权威值, 不是 0)。
-        turnSeq: lf.turnSeq,
-        requestPath: c.req.path,
-        // 合成 body 只抽取 system 文本，消息级注入（selected skill）无处落地。
-        custom: {
-          session: sessionInfo,
-          userKey: callerUserKey ?? undefined,
-          assetCapabilities,
-          messageInjection: false,
-          projectHash: sessionProject.projectHash,
-          projectName: sessionProject.projectName,
-        },
+      const injectedText = await resolveCodexInjectionText({
+        config, sessionInfo, agentDetail: cachedAgentDetail, taskDetail: cachedTaskDetail,
+        traceId, keyId, modelId: modelId as string, isStream, agentSource, userId: userId || "anonymous",
+        spaceId, sessionKey, turnSeq: lf.turnSeq, requestPath: c.req.path, callerUserKey,
+        assetCapabilities, projectHash: sessionProject.projectHash, projectName: sessionProject.projectName,
+        // Only a Codex request has the stable position and a real session id to keep the text for.
+        freezeSessionId: agent === "codex" ? sessionId : null,
       });
-
-      // Extract injected content from the synthetic body's system message.
-      // The pipeline appends to `messages[0].content` (system message).
-      const injectedMessages = injectedBody.messages as Array<Record<string, unknown>> | undefined;
-      const sysMsg = injectedMessages?.[0];
-      const injectedText = typeof sysMsg?.content === "string" ? sysMsg.content : "";
-
       if (injectedText.length > 0) {
-        // Pipeline 产出的 injectedText 已经是**成品 XML 文本**（含
-        // <skill_tools> / <available_skills> / <user_memory> /
-        // <tdai_profile_memory> / <memory-tools-guide> 等多组内部 tag)，
-        // 与 CC / CB 客户端在 system message 里看到的内容字节一致。
-        // 走 raw 模式原样嵌入 <tdai_injections> wrapper 内层——不再套
-        // 内层 <available_skills> tag，也不 escape 内容里的 XML tag，
-        // 否则模型看到的会是转义字符（`&lt;user_memory&gt;`）读不出结构。
-        body = injectCodexAssets(body, { raw: injectedText });
+        if (agent === "codex") wire.injection = buildCodexInjectionItem({ raw: injectedText });
+        else wire.legacyInjection = injectedText;
       }
     } catch (err: unknown) {
       console.error("[codex] injection pipeline error:", err instanceof Error ? err.message : String(err));
@@ -1011,7 +1141,7 @@ export async function runCodexPipeline(
   }
 
   // ── 11. Forward to upstream ────────────────────────────────────────────────
-  return forwardToUpstream(c, config, body, traceId, startTime, keyId, wecomName || keyId, modelId, pipe, lf, archiveCtx, {
+  return forwardToUpstream(c, config, body, wire, traceId, startTime, keyId, wecomName || keyId, modelId, pipe, lf, archiveCtx, {
     seed: sessionTurnSeed,
     sessionInfo,
     authUserId: userId,
@@ -1051,7 +1181,7 @@ interface SessionProjectFields {
   projectName?: string;
 }
 
-function buildArchiveCtx(args: {
+export function buildArchiveCtx(args: {
   config: ProxyConfig;
   sessionInfo: Record<string, unknown> | null | undefined;
   injectionSkipped: boolean;
@@ -1165,6 +1295,7 @@ async function forwardToUpstream(
   c: Context,
   config: ProxyConfig,
   body: Record<string, unknown>,
+  wire: CodexWireEdits,
   traceId: string,
   startTime: string,
   keyId: string,
@@ -1178,6 +1309,7 @@ async function forwardToUpstream(
   teamId: string | null,
 ): Promise<Response> {
   const agent = resolveCodexRunnerAgent(c.req.path);
+  const wsTurn = readWsTurn(c);
   // Per-agent upstream override (upstream.agents.codex.url) 优先于全局 url。
   // 对齐 anthropicHandler.ts:1029 的解析姿势。codex 通常需要单独指向支持
   // Responses API 的兼容层——部分 OpenAI 兼容上游只实现
@@ -1217,7 +1349,6 @@ async function forwardToUpstream(
     return c.json(_upstreamResolve.errorBody, 400);
   }
   // Subscription pool: the account, its credentials and the retry on a limit come from the pool.
-  // The ChatGPT backend needs `store: false`; the rest of the body stays as the client sent it.
   const poolRequest = _upstreamResolve.pool
     ? openPoolRequest({
         config,
@@ -1236,7 +1367,9 @@ async function forwardToUpstream(
     : null;
   if (poolRequest) {
     upstreamUrl = joinUrl(poolRequest.upstreamBase, c.req.path);
-    if (body.store === undefined) body.store = false;
+    // Codex always sends `store` itself. Other agents on the Responses wire may not, and the ChatGPT
+    // backend rejects a request without `store: false`.
+    if (agent !== "codex" && body.store === undefined) body.store = false;
     // The account's credentials are set per attempt. Until then the headers must not carry the
     // TokenHub key or the proxy user key, because hooks below may see them with the ChatGPT URL.
     delete upstreamHeaders["authorization"];
@@ -1262,7 +1395,9 @@ async function forwardToUpstream(
   // Auxiliary turns are excluded for the same reason they skip langfuse and
   // archive: they are client-driven background calls, not dialogue turns.
   let preparedStats: Record<string, unknown> | null = null;
-  if (lf && Array.isArray(body.input)) {
+  // A Codex request through the pool is forwarded as the client wrote it, so no stage may rewrite it.
+  const passThrough = agent === "codex" && poolRequest !== null;
+  if (lf && Array.isArray(body.input) && !passThrough) {
     preparedStats = await prepareUpstreamRequest({
       config,
       protocol: "responses",
@@ -1283,6 +1418,21 @@ async function forwardToUpstream(
       opikKeyId: obsProjectName,
     });
   }
+
+  // The body that goes out. A pass-through request keeps the bytes of the client and only gets the
+  // removals and the one added item; every other request is the (possibly rewritten) parsed body.
+  const bodyText = passThrough
+    ? editInputArray(wire.raw, {
+        remove: wire.remove,
+        insert: wire.injection ? { json: wire.injection, after: isContextualUserMessage } : undefined,
+      }).text
+    : JSON.stringify(
+      wire.injection ? insertCodexInjectionItem(body, wire.injection)
+        : wire.legacyInjection ? appendInjectionToFirstItem(body, { raw: wire.legacyInjection })
+          : body,
+    );
+  const bodyBytes = Buffer.from(bodyText, "utf8");
+  const clientRawHeaders = passThrough ? readClientRawHeaders(c) : [];
 
   const sessionTurnCtx = sessionTurn
     ? buildSessionTurnContext(config, sessionTurn.seed, {
@@ -1348,6 +1498,32 @@ async function forwardToUpstream(
     }
   }
 
+  // A WebSocket turn is sent by the bridge over the socket that it holds for the session. Everything
+  // before this point (stages, injection, team and pool choice, rate limit) ran as for HTTP.
+  if (wsTurn) {
+    await wsTurn.forward({
+      bodyText,
+      poolRequest,
+      upstreamUrl,
+      openTap: (accountId?: string) => {
+        const encoder = new TextEncoder();
+        let controller!: ReadableStreamDefaultController<Uint8Array>;
+        let ended = false;
+        consumeCodexStream(new ReadableStream<Uint8Array>({ start: (ctl) => { controller = ctl; } }), {
+          lf, modelId, startTime, upstreamUrl, inputBody: body, pipe, config, requestPath: c.req.path,
+          agentSource: agent, keyId, obsProjectName, sessionKey: lf?.sessionId ?? keyId, spaceId, traceId,
+          forkTraceId, upstreamRequestId: "", skipCreditReport, preparedStats, archiveCtx, sessionTurnCtx,
+          subscriptionAccountId: accountId ?? poolRequest?.accountId ?? undefined,
+        });
+        return {
+          write(text: string) { if (!ended) controller.enqueue(encoder.encode(`data: ${text}\n\n`)); },
+          end() { if (!ended) { ended = true; controller.close(); } },
+        };
+      },
+    });
+    return new Response(null, { status: 200, headers: { [CODEX_WS_FORWARDED_HEADER]: "1" } });
+  }
+
   let upstreamResp: Response;
   try {
     // Each attempt gets its own timeout signal, so a retry on another pool account is not cut short.
@@ -1355,7 +1531,7 @@ async function forwardToUpstream(
       const fetchOpts: RequestInit = {
         method: "POST",
         headers,
-        body: JSON.stringify(body),
+        body: bodyText,
       };
       if (forwardTimeoutMs > 0) {
         fetchOpts.signal = AbortSignal.timeout(forwardTimeoutMs);
@@ -1366,7 +1542,14 @@ async function forwardToUpstream(
       ? await poolRequest.send((auth, signal) => {
           const options = buildFetchOpts(applyPoolAuth(upstreamHeaders, c.req.raw.headers, auth));
           if (signal) options.signal = options.signal ? AbortSignal.any([signal, options.signal]) : signal;
-          return fetch(upstreamUrl, options);
+          if (!passThrough) return fetch(upstreamUrl, options);
+          // `fetch` would sort and extend the client's headers, so the call goes out over node:https.
+          return sendRawUpstream(upstreamUrl, {
+            method: "POST",
+            headers: buildPassThroughHeaders(clientRawHeaders, new URL(upstreamUrl).host, bodyBytes.length, auth),
+            body: bodyBytes,
+            signal: options.signal ?? undefined,
+          });
         })
       : await fetch(upstreamUrl, buildFetchOpts(upstreamHeaders));
   } catch (err: unknown) {
@@ -1411,6 +1594,15 @@ async function forwardToUpstream(
     stream: true,
     traceId,
   });
+
+  // A pass-through answer with a content coding that the transport could not undo is still encoded: it
+  // goes to the client as it came, with its coding header, and is not read for usage or billing.
+  if (passThrough && upstreamResp.headers.get("content-encoding")) {
+    const headers = filterResponseHeaders(upstreamResp.headers);
+    headers.set("content-encoding", upstreamResp.headers.get("content-encoding")!);
+    pipe.info("CODEX_ENCODED", "answer with a content coding that cannot be decoded is passed through unread");
+    return new Response(upstreamResp.body, { status: upstreamResp.status, headers });
+  }
 
   // ── 上游 4xx/5xx：拷贝一份 body 文本用于 langfuse 错误上报；成功则 tap ──
   // codex Responses API 只有 SSE 流式响应，不区分 stream / non-stream 处理。

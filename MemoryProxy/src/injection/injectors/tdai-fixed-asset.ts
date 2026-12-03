@@ -7,6 +7,7 @@
  * instead of TMC's proxy endpoint.
  */
 
+import { markDegraded } from "../degraded.js";
 import type { AgentContext } from "../types.js";
 import type { TdaiIdentity } from "../../tdai/types.js";
 import type { MetadataClient } from "../../meta/client.js";
@@ -118,6 +119,7 @@ export async function resolveFixedAssetCtxs(
   } catch (err) {
     // Silently degrade: inject only self
     console.warn("[fixed-asset] kernel error, injecting only self:", (err as Error).message);
+    markDegraded(ctx);
   }
 
   custom[CACHE_KEY] = result;

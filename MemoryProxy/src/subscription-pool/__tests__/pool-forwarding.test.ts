@@ -82,7 +82,7 @@ describe("codex pool forwarding", () => {
   });
   afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
-  it("sends the chosen account's token and chatgpt-account-id to the ChatGPT backend and sets store:false", async () => {
+  it("sends the chosen account's token and chatgpt-account-id to the ChatGPT backend and forwards the client body unchanged", async () => {
     prime([acct("a"), acct("b")]);
     const { upstreamCalls } = installFetch(() => sse());
     const t = turn();
@@ -97,9 +97,8 @@ describe("codex pool forwarding", () => {
     expect(call.headers["x-tdai-user-key"]).toBeUndefined();
     expect(call.headers["x-custom-client"]).toBe("keep-me");
     expect(call.headers["originator"]).toBe("codex_cli_rs");
-    const sent = JSON.parse(call.body);
-    expect(sent.store).toBe(false);
-    expect(sent.model).toBe("gpt-5-codex");
+    // The client sent no `store`; the proxy must not add one.
+    expect(call.body).toBe(JSON.stringify(t.body));
   });
 
   it("keeps a store value the client already set", async () => {

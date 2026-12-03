@@ -345,6 +345,9 @@ export class TdaiClient {
     return { content, updatedAt: typeof data?.updated_at === "string" ? data.updated_at : undefined };
   }
 
+  /** Reads that failed and were answered as "nothing" (an empty result and a failed call look the same). */
+  readFailures = 0;
+
   private async postForCtx<T>(
     path: string,
     ctx: TdaiAgentCtx,
@@ -376,16 +379,19 @@ export class TdaiClient {
       });
       if (!res.ok) {
         if (options.throwOnError) throw new Error(`TDAI ${path} failed: HTTP ${res.status}`);
+        this.readFailures++;
         return {} as T;
       }
       const envelope = await res.json() as TdaiEnvelope<T>;
       if (typeof envelope.code === "number" && envelope.code !== 0) {
         if (options.throwOnError) throw new Error(`TDAI ${path} failed: code ${envelope.code}`);
+        this.readFailures++;
         return {} as T;
       }
       return (envelope.data ?? {}) as T;
     } catch (error) {
       if (options.throwOnError) throw error;
+      this.readFailures++;
       return {} as T;
     } finally {
       clearTimeout(timer);

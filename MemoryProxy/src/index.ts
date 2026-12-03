@@ -9,6 +9,7 @@ if (!process.version.startsWith("v22.")) {
   process.exit(1);
 }
 
+import { attachCodexWebSocket } from "./pipeline/runners/codex-websocket.js";
 import { serve } from "@hono/node-server";
 import { buildConfig, parseArgv } from "./config.js";
 import { createApp } from "./server.js";
@@ -145,7 +146,7 @@ log.info("server.starting", {
   traceArchive: config.traceArchive.enabled ? config.traceArchive.dir : "disabled",
 });
 
-serve(
+const httpServer = serve(
   {
     fetch: app.fetch,
     hostname: config.server.host,
@@ -160,6 +161,9 @@ serve(
     });
   },
 );
+
+// Codex reaches /codex/<space>/responses over WebSocket; the upgrade is not an HTTP route of the app.
+attachCodexWebSocket(httpServer as import("node:http").Server, config);
 
 // ── Graceful shutdown ────────────────────────────────────────────────────────
 // L0 flush 顺序放在最前：streaming 场景 recordTdaiTurn 是 fire-and-forget，

@@ -22,6 +22,7 @@ import type {
   PrewarmInput,
 } from "./types.js";
 import { hookCacheId } from "./types.js";
+import { clearFrozenInjection, frozenInjectionPrefix } from "../common/codex-injection.js";
 
 export interface PrewarmOptions {
   /** Total timeout for the whole prewarm pass, in ms. Defaults to 20000. */
@@ -125,6 +126,10 @@ export async function prewarmAll(
   // clearBySession 内部对底层错误 swallow(见 hookCacheRepo 各实现),不会
   // 阻断后续 prewarm,符合 "prewarm 是 best-effort" 的整体语义。
   if (opts.clearBefore) {
+    // The text that a Codex session keeps for its prompt cache comes from these caches.
+    clearFrozenInjection(frozenInjectionPrefix({
+      agentSource: input.agentSource, spaceId: input.spaceId ?? "", userId: input.userId, sessionId,
+    }));
     try {
       await repo.clearBySession(input.spaceId ?? "", input.userId, input.agentSource, sessionId);
       console.log(

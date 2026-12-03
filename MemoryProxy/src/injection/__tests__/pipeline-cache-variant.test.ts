@@ -8,6 +8,7 @@ import { prewarmAll } from "../prewarm.js";
 import { HookRegistryImpl } from "../registry.js";
 import type { AgentContextMetadata, ContextBlock, InjectionHook, PrewarmInput } from "../types.js";
 import { hookCacheId } from "../types.js";
+import { markDegraded } from "../degraded.js";
 
 /** In-memory cache for one session: the key is the cache id the caller passes. */
 class MemoryHookCache implements HookCacheRepo {
@@ -200,5 +201,60 @@ describe("session_init cache keyed by project", () => {
     expect(b).not.toContain("LIVE_aaaaaaaaaaaaaaaa");
     expect(a2).toContain("LIVE_aaaaaaaaaaaaaaaa");
     expect(execute).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("hook report", () => {
+  it("counts the hooks that failed, so a caller does not keep a partial result", async () => {
+    const registry = new HookRegistryImpl();
+    registry.register({ id: "ok", point: "system.suffix", priority: 50, description: "ok", execute: () => [text("fine")] } as InjectionHook);
+    registry.register({
+      id: "broken", point: "system.suffix", priority: 60, description: "broken",
+      execute: () => { throw new Error("lookup failed"); },
+    } as InjectionHook);
+    const pipeline = new InjectionPipeline(registry, new Map<string, ProtocolAdapter>([["anthropic", new AnthropicAdapter()]]));
+    const hookReport = { failed: 0 };
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    await pipeline.process(body(), { ...metadata, custom: { session: { session_id: "s1" }, hookReport } } as AgentContextMetadata);
+    expect(hookReport.failed).toBe(1);
+  });
+});
+
+describe("degraded hook result and the session cache", () => {
+  /** A hook that returns a block even when its lookup failed, as the profile memory injector does. */
+  function flaky(state: { fail: boolean }): InjectionHook {
+    return {
+      id: "flaky", point: "system.suffix", priority: 50, description: "flaky", cacheStrategy: "session_init",
+      execute: (ctx: { metadata: { custom?: unknown } }) => {
+        if (state.fail) markDegraded(ctx);
+        return [text(state.fail ? "partial" : "complete")];
+      },
+    } as unknown as InjectionHook;
+  }
+  const withReport = (): AgentContextMetadata => ({
+    ...metadata, custom: { session: { session_id: "s1" }, hookReport: { failed: 0, degraded: 0 } },
+  } as AgentContextMetadata);
+
+  it("does not cache the blocks of a request that was degraded, and caches the next healthy one", async () => {
+    const cache = new MemoryHookCache();
+    const state = { fail: true };
+    const pipeline = makePipeline(flaky(state), cache);
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const first = await pipeline.process(body(), withReport());
+    expect(JSON.stringify(first)).toContain("partial");
+    expect(cache.entries.size).toBe(0);
+
+    state.fail = false;
+    await pipeline.process(body(), withReport());
+    expect(cache.entries.size).toBe(1);
+    expect(JSON.stringify([...cache.entries.values()])).toContain("complete");
+  });
+
+  it("still caches the result for a caller that sends no report (other clients keep their behavior)", async () => {
+    const cache = new MemoryHookCache();
+    const pipeline = makePipeline(flaky({ fail: true }), cache);
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    await pipeline.process(body(), metadata);
+    expect(cache.entries.size).toBe(1);
   });
 });

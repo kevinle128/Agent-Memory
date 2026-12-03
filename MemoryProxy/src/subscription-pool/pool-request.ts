@@ -149,6 +149,12 @@ export interface PoolRequest {
   /** Account that served the request. Null before the call, or when the client's login was used. */
   readonly accountId: string | null;
   send(doFetch: (auth: PoolAuth, signal?: AbortSignal) => Promise<Response>): Promise<Response>;
+  /**
+   * A limit error that came in-band on a socket that this request opened (WebSocket carries no HTTP
+   * status). Records it like a 429, and returns true when Check now confirmed the account is full, so
+   * the next request is served by another account.
+   */
+  reportLimit(bodyText: string, headers: Headers): Promise<boolean>;
 }
 
 /**
@@ -229,6 +235,7 @@ function coreConfig(config: ProxyConfig): PoolCoreConfig {
 
 class PoolRequestImpl implements PoolRequest {
   accountId: string | null = null;
+  private account: PoolAccount | null = null;
   readonly upstreamBase: string;
   readonly provider: PoolProviderId;
   private readonly now: () => number;
@@ -295,6 +302,7 @@ class PoolRequestImpl implements PoolRequest {
 
         const auth = accountAuth(account);
         this.accountId = account.account_id;
+        this.account = account;
         let resp: Response;
         try {
           resp = deadline === undefined ? await doFetch(auth, this.input.signal)
@@ -372,6 +380,19 @@ class PoolRequestImpl implements PoolRequest {
     } catch (error) {
       if (error instanceof PoolRetryDeadline && last429) return last429;
       throw error;
+    }
+  }
+
+  async reportLimit(bodyText: string, headers: Headers): Promise<boolean> {
+    const account = this.account;
+    if (!account) return false;
+    const key = `${this.input.spaceId}\0${account.account_id}`;
+    this.onLimitReached(account, bodyText, headers);
+    notePoolRetryAfter(key, limitHeaders(this.provider, headers, bodyText, this.now()));
+    try {
+      return await this.checkNow(account, key, Date.now() + POOL_RETRY_BUDGET_MS);
+    } catch {
+      return false;
     }
   }
 

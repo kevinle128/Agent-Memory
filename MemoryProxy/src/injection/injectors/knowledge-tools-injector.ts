@@ -20,6 +20,7 @@
  * See `docs/design/knowledge-injection-v7.md`。
  */
 
+import { markDegraded } from "../degraded.js";
 import type {
   AgentContext,
   AnchorTarget,
@@ -277,6 +278,7 @@ export class KnowledgeToolsInjector implements InjectionHook {
         agentSource: ctx.metadata.agentSource,
         spaceId: ids.spaceId ?? undefined,
       },
+      () => markDegraded(ctx),
     );
   }
 
@@ -328,6 +330,7 @@ export class KnowledgeToolsInjector implements InjectionHook {
     assetCapabilities: AssetCapabilityFlags | undefined,
     phase: "prewarm" | "execute",
     telemetryContext: KnowledgeTelemetryContext,
+    onDegraded?: () => void,
   ): Promise<ContextBlock[]> {
     try {
       const client = this.clientOverride ?? getCoreKnowledgeClient(this.config.coreSkill);
@@ -367,6 +370,7 @@ export class KnowledgeToolsInjector implements InjectionHook {
       }];
     } catch (err) {
       console.warn(`${TAG} ${phase} failed: ${(err as Error).message}`);
+      onDegraded?.();
       return [];
     }
   }

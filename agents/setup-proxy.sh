@@ -1010,6 +1010,7 @@ write_codex() {
       echo "[model_providers.team-proxy]"
       echo "name       = \"TDAI team-proxy\""
       echo "wire_api   = \"responses\""
+      echo "supports_websockets = true"
       echo "base_url   = \"${base_url}\""
       codex_auth_lines
       echo ""
@@ -1028,6 +1029,7 @@ model_provider = "team-proxy"
 [model_providers.team-proxy]
 name       = "TDAI team-proxy"
 wire_api   = "responses"
+supports_websockets = true
 base_url   = "${base_url}"
 $(codex_auth_lines)
 

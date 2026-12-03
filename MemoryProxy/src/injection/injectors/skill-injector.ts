@@ -20,6 +20,7 @@
  * The LLM can discover team-wide skills via the skill_search tool (separate).
  */
 
+import { markDegraded } from "../degraded.js";
 import type {
   AgentContext,
   AnchorTarget,
@@ -242,6 +243,7 @@ export class SkillInjector implements InjectionHook {
       query: undefined,
       trigger: "execute",
       projectHash: getProjectHash(custom),
+      onDegraded: () => markDegraded(ctx),
     });
   }
 
@@ -312,6 +314,8 @@ export class SkillInjector implements InjectionHook {
     /** 'activity' 触发 core 的活跃度分支; 未传 = auto (老逻辑)。 */
     mode?: "auto" | "activity";
     trigger: "prewarm" | "execute" | "prewarm-default";
+    /** Called when a Core failure leaves the listing out, so a caller can tell the block is incomplete. */
+    onDegraded?: () => void;
     /** Project of the session; undefined when the hook has not reported one. */
     projectHash?: string;
   }): Promise<ContextBlock[]> {
@@ -356,6 +360,7 @@ export class SkillInjector implements InjectionHook {
       console.warn(
         `${TAG} ${trigger} core listing failed, degrading to empty <available_skills>: ${(err as Error).message}`,
       );
+      args.onDegraded?.();
       return [];
     }
 
@@ -363,6 +368,7 @@ export class SkillInjector implements InjectionHook {
     // that catalog must not reach the model. An empty catalog is the safe result.
     if (filtered && !isSkillViewAnswer(result, projectHash)) {
       console.warn(`${TAG} ${trigger}: core did not apply the project view — no <available_skills>`);
+      args.onDegraded?.();
       return [];
     }
 
