@@ -114,15 +114,43 @@ fail() {
 # JSON tool selection: jq, then python3, then node.
 # ---------------------------------------------------------------------------
 
-# On macOS /usr/bin/python3 is a stub that opens an install dialog when the
-# command line tools are missing. Do not run it in that case.
-tool_usable() {
-  command -v "$1" >/dev/null 2>&1 || return 1
-  if [ "$1" = "python3" ] && [ "$(command -v python3)" = "/usr/bin/python3" ] \
-    && [ "$(uname -s)" = "Darwin" ] && ! xcode-select -p >/dev/null 2>&1; then
-    return 1
+# "python3" means any working Python 3. PY3 holds the command that runs it.
+PY3=(python3)
+run_python() { "${PY3[@]}" "$@"; }
+
+# Find a Python 3 and set PY3: python3, then python, then py -3 (the Windows
+# launcher). On macOS /usr/bin/python3 is a stub that opens an install dialog
+# when the command line tools are missing, so do not run it. On Windows
+# python3 and python in WindowsApps can be the Microsoft Store stub, which only
+# prints "Python was not found" and fails, so run those once to check them.
+find_python() {
+  local p c
+  if p=$(command -v python3 2>/dev/null); then
+    if [ "$p" = "/usr/bin/python3" ] && [ "$(uname -s)" = "Darwin" ] \
+      && ! xcode-select -p >/dev/null 2>&1; then
+      :
+    else
+      case "$p" in
+        */WindowsApps/*) python3 -c '' >/dev/null 2>&1 </dev/null && { PY3=(python3); return 0; } ;;
+        *) PY3=(python3); return 0 ;;
+      esac
+    fi
   fi
-  return 0
+  # python can be Python 2 on old systems, so check the major version.
+  for c in python "py -3"; do
+    command -v "${c%% *}" >/dev/null 2>&1 || continue
+    # shellcheck disable=SC2086
+    if $c -c 'import sys; sys.exit(sys.version_info[0] != 3)' >/dev/null 2>&1 </dev/null; then
+      read -r -a PY3 <<< "$c"
+      return 0
+    fi
+  done
+  return 1
+}
+
+tool_usable() {
+  [ "$1" = "python3" ] && { find_python; return; }
+  command -v "$1" >/dev/null 2>&1
 }
 
 detect_json_tool() {
@@ -137,7 +165,7 @@ detect_json_tool() {
       return
     fi
   done
-  fail "a JSON tool is required. Install one of: jq (brew install jq, apt install jq), python3, or node. Then run this command again."
+  fail "a JSON tool is required. Install one of: jq (brew install jq, apt install jq), Python 3 (python3, python or py -3), or node. Then run this command again."
 }
 
 # Read JSON on stdin. Print the string value found at the key path.
@@ -150,7 +178,7 @@ json_get() {
       jq -r --argjson p "$path" 'getpath($p) | select(type == "string")' || true
       ;;
     python3)
-      python3 -c 'import json, sys
+      run_python -c 'import json, sys
 try:
     v = json.loads(sys.stdin.buffer.read().decode("utf-8"))
     for k in json.loads(sys.argv[1]):
@@ -185,7 +213,7 @@ session_json() {
       jq -n -c '{session_id: env.AM_SID, cwd: env.AM_CWD, hook_event_name: "Install"}'
       ;;
     python3)
-      python3 -c 'import json, os
+      run_python -c 'import json, os
 print(json.dumps({"session_id": os.environ["AM_SID"], "cwd": os.environ["AM_CWD"],
                   "hook_event_name": "Install"}, separators=(",", ":")))'
       ;;
@@ -228,7 +256,7 @@ edit_settings() {
       fi
       ;;
     python3)
-      python3 -c '
+      run_python -c '
 import json, sys
 
 cmd, mode = sys.argv[1], sys.argv[2]
@@ -345,7 +373,7 @@ new_uuid() {
   elif [ -r /proc/sys/kernel/random/uuid ]; then
     u=$(cat /proc/sys/kernel/random/uuid)
   elif tool_usable python3; then
-    u=$(python3 -c 'import uuid; print(uuid.uuid4())')
+    u=$(run_python -c 'import uuid; print(uuid.uuid4())')
   elif command -v node >/dev/null 2>&1; then
     u=$(node -e 'console.log(require("crypto").randomUUID())')
   fi
@@ -366,7 +394,7 @@ ensure_device_id() {
     return
   fi
   new=$(new_uuid)
-  [ -n "$new" ] || fail "cannot create a device id (no uuidgen, python3 or node)"
+  [ -n "$new" ] || fail "cannot create a device id (no uuidgen, Python 3 or node)"
   mkdir -p "$AM_DIR"
   chmod 700 "$AM_DIR"
   tmp=$(mktemp "$AM_DIR/device.XXXXXX")
@@ -747,7 +775,7 @@ codex_hooks_summary() {
           end' 2>/dev/null || true
       ;;
     python3)
-      python3 -c '
+      run_python -c '
 import json, sys
 cmd = sys.argv[1]
 for line in sys.stdin:
@@ -1194,7 +1222,7 @@ edit_agy_hooks() {
         | if $new == $orig then empty else $new end'
       ;;
     python3)
-      python3 -c '
+      run_python -c '
 import json, sys
 
 name, cmd, mode = sys.argv[1], sys.argv[2], sys.argv[3]
