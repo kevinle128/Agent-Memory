@@ -287,4 +287,15 @@ describe.each([
     );
     expect(r).toEqual({ code: 0, out: "python3|Python312/python|py -c x\n" });
   });
+
+  it("returns 0 from detect_json_tool for non-python3 AGENT_MEMORY_JSON_TOOL overrides", () => {
+    const r = lookup(
+      {},
+      {
+        cmd: `set -e\ndetect_json_tool\nprintf '%s' "$JSON_TOOL"`,
+        env: { AGENT_MEMORY_JSON_TOOL: "jq" },
+      },
+    );
+    expect(r).toEqual({ code: 0, out: "jq" });
+  });
 });

@@ -150,8 +150,10 @@ detect_json_tool() {
   local t
   if [ -n "${AGENT_MEMORY_JSON_TOOL:-}" ]; then
     JSON_TOOL="$AGENT_MEMORY_JSON_TOOL"
-    [ "$JSON_TOOL" = "python3" ] && { find_python || true; }
-    return
+    if [ "$JSON_TOOL" = "python3" ]; then
+      find_python || true
+    fi
+    return 0
   fi
   for t in jq python3 node; do
     if tool_usable "$t"; then
