@@ -326,7 +326,7 @@ describe.each(HOOK_TOOLS)("hook.sh for antigravity with the %s JSON tool", (tool
       cwd: work,
       client: "antigravity",
       hook_event: "SessionStart",
-      hook_version: "3",
+      hook_version: "4",
     });
     expect(JSON.parse(requests[0].body)).not.toHaveProperty("prompt");
   });

@@ -124,27 +124,36 @@ run_python() { "${PY3[@]}" "$@"; }
 # python3 and python in WindowsApps can be the Microsoft Store stub, which only
 # prints "Python was not found" and fails, so run those once to check them.
 find_python() {
-  local p c
-  if p=$(command -v python3 2>/dev/null); then
+  local p
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
     if [ "$p" = "/usr/bin/python3" ] && [ "$(uname -s)" = "Darwin" ] \
       && ! xcode-select -p >/dev/null 2>&1; then
-      :
-    else
-      case "$p" in
-        */WindowsApps/*) python3 -c '' >/dev/null 2>&1 </dev/null && { PY3=(python3); return 0; } ;;
-        *) PY3=(python3); return 0 ;;
-      esac
+      continue
     fi
-  fi
-  # python can be Python 2 on old systems, so check the major version.
-  for c in python "py -3"; do
-    command -v "${c%% *}" >/dev/null 2>&1 || continue
-    # shellcheck disable=SC2086
-    if $c -c 'import sys; sys.exit(sys.version_info[0] != 3)' >/dev/null 2>&1 </dev/null; then
-      read -r -a PY3 <<< "$c"
+    case "$p" in
+      */[Ww]indows[Aa]pps/*) "$p" -c '' >/dev/null 2>&1 </dev/null || continue ;;
+    esac
+    PY3=("$p")
+    return 0
+  done <<EOF
+$(type -ap python3 2>/dev/null || true)
+EOF
+  # python can be Python 2 on old systems or the Store stub, so check every candidate.
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    if "$p" -c 'import sys; sys.exit(sys.version_info[0] != 3)' >/dev/null 2>&1 </dev/null; then
+      PY3=("$p")
       return 0
     fi
-  done
+  done <<EOF
+$(type -ap python 2>/dev/null || true)
+EOF
+  if command -v py >/dev/null 2>&1 \
+    && py -3 -c 'import sys; sys.exit(sys.version_info[0] != 3)' >/dev/null 2>&1 </dev/null; then
+    PY3=(py -3)
+    return 0
+  fi
   return 1
 }
 
@@ -157,6 +166,7 @@ detect_json_tool() {
   local t
   if [ -n "${AGENT_MEMORY_JSON_TOOL:-}" ]; then
     JSON_TOOL="$AGENT_MEMORY_JSON_TOOL"
+    [ "$JSON_TOOL" = "python3" ] && { find_python || true; }
     return
   fi
   for t in jq python3 node; do
@@ -373,7 +383,7 @@ new_uuid() {
   elif [ -r /proc/sys/kernel/random/uuid ]; then
     u=$(cat /proc/sys/kernel/random/uuid)
   elif tool_usable python3; then
-    u=$(run_python -c 'import uuid; print(uuid.uuid4())')
+    u=$(run_python -c 'import sys, uuid; sys.stdout.write(str(uuid.uuid4()))')
   elif command -v node >/dev/null 2>&1; then
     u=$(node -e 'console.log(require("crypto").randomUUID())')
   fi
