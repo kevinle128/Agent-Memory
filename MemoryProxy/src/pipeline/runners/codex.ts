@@ -544,6 +544,7 @@ export async function runCodexPipeline(
   }
   const requestKind = classifyCodexRequest(body, path, headers);
   const isAuxiliary = requestKind === "auxiliary";
+  const isWsWarmup = Boolean(wsTurn?.warmup);
   // omp, hermes and openclaw send the shared conversation headers; omp also sends the id as
   // `prompt_cache_key`. Codex keeps its own lookup.
   const sessionId = agent === "codex"
@@ -555,7 +556,7 @@ export async function runCodexPipeline(
   // no team pool serves this client; the request then runs as before.
   const spaceIdForTeam = extractSpaceIdFromPath(path) ?? "";
   const teamSession = sessionId ? { keyId: `${agent}:${sessionId}`, agentSource: agent, sessionId } : null;
-  const sessionInitMayRun = config.sessionInit?.enabled === true && sessionId !== null && !isAuxiliary;
+  const sessionInitMayRun = config.sessionInit?.enabled === true && sessionId !== null && !isAuxiliary && !isWsWarmup;
   const requestTeam = isLegacyProxyPath(path) ? null : await resolveRequestTeam({
     config, spaceId: spaceIdForTeam, userId, userKey: apiKey, agentSource: agent, session: teamSession,
     lcHeaders: headers, model: body.model, sessionInitMayRun,
@@ -666,7 +667,6 @@ export async function runCodexPipeline(
   const pipe = createPipeline(config, traceId, modelId);
 
   // ── 5. Aux / WS warmup passthrough ─────────────────────────────────────────
-  const isWsWarmup = Boolean(wsTurn?.warmup);
   if (isAuxiliary || isWsWarmup) {
     pipe.info("CODEX_AUX", `${isWsWarmup ? "ws warmup" : "auxiliary"} request → passthrough (path=${path})`);
     // aux / warmup 不上报 langfuse（跟 CC/CB 对齐——sidequery/fork/warmup 类不算真对话轮）
@@ -1364,7 +1364,7 @@ async function forwardToUpstream(
         signal: c.req.raw.signal,
         body,
         userKey: extractApiKeyFromContext(c, "bearer-first"),
-        bindSession: lf !== null,
+        bindSession: lf !== null || Boolean(wsTurn),
         // The agents that are not codex name the conversation in `prompt_cache_key`.
         sessionId: agent !== "codex" && typeof body.prompt_cache_key === "string" && body.prompt_cache_key
           ? body.prompt_cache_key

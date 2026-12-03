@@ -12,13 +12,17 @@ import { resetFrozenInjectionsForTests } from "../../../common/codex-injection.j
 import { __primeCacheForTests, type InstanceUpstreamRow } from "../../../instance-upstream-cache.js";
 import { poolServiceFor } from "../../../guard-adapter.js";
 import { MemoryStorage } from "../../../storage/memory-storage.js";
+import { getProxyStorage } from "../../../storage/factory.js";
 import { SessionWorkspaceStore, setSessionWorkspaceStore } from "../../../project-scope/session-workspace.js";
 import { resetHookGateCache } from "../../../session/hook-gate-core.js";
 import { buildFormResponse } from "../../../session/codex/form.js";
 import { __primeAccountCacheForTests } from "../../../subscription-pool/account-cache.js";
+import { bindSession, getBinding, sessionBindingKey } from "../../../subscription-pool/binding-store.js";
+import { poolSessionKey } from "../../../subscription-pool/pool-request.js";
+import { clearTeamCaches } from "../../../subscription-pool/pool-team.js";
 import { __setUpstreamTransportForTests } from "../../../subscription-pool/raw-upstream.js";
 import type { PoolAccount } from "../../../subscription-pool/types.js";
-import { installFetch, makeApp, makeConfig, resetPoolState } from "../../../subscription-pool/__tests__/test-harness.js";
+import { installFetch, makeApp, makeConfig, resetPoolState, setPoolTestTeams, useRealSessionTeams } from "../../../subscription-pool/__tests__/test-harness.js";
 import { attachCodexWebSocket } from "../codex-websocket.js";
 import { DEFAULT_VIEW_LIMITS } from "../codex-ws-view.js";
 
@@ -146,6 +150,7 @@ describe("codex WebSocket session init", () => {
   let proxy: ServerType;
   let proxyPort: number;
   let ws: WebSocket | null = null;
+  let config: ReturnType<typeof makeConfig>;
   const limits = { ...DEFAULT_VIEW_LIMITS };
 
   beforeEach(async () => {
@@ -170,7 +175,7 @@ describe("codex WebSocket session init", () => {
     __primeAccountCacheForTests(SPACE, { thresholdPct: 95, accounts: [account] });
     installFetch(() => new Response("unexpected", { status: 500 }));
     __setUpstreamTransportForTests(null);
-    const config = makeConfig();
+    config = makeConfig();
     config.sessionInit = { ...(config.sessionInit ?? {}), enabled: true } as typeof config.sessionInit;
     config.hookGate = { enabled: true };
     config.injection = { ...config.injection, enabled: true, injectors: ["tdai-memory"] };
@@ -438,5 +443,44 @@ describe("codex WebSocket session init", () => {
       { group_id: "d", group_type: "default", name: "default", agents: ["codex"], enabled: true, mode: "official", base_url: "", api_key: "", model_id: "" },
     ]);
     await expect(connect()).rejects.toMatchObject({ status: 426 });
+  });
+
+  it("returns team/pool errors immediately on a WebSocket warmup instead of dropping them", async () => {
+    const socket = await connect();
+    useRealSessionTeams();
+    clearTeamCaches();
+    setPoolTestTeams([]);
+    const events = untilCompleted(socket);
+    const warmup = `{"type":"response.create","model":"gpt-5.5","stream":true,"generate":false,"input":[],"tools":[],"store":false,"prompt_cache_key":"${SESSION}"}`;
+    socket.send(warmup);
+    const seen = await events;
+    expect(seen.at(-1)).toMatchObject({ type: "error", status: 403 });
+    expect(JSON.stringify(seen.at(-1))).toContain("not an active member of any team");
+    expect(provider.handshakes).toBe(0);
+  });
+
+  it("persists the session binding when a WebSocket warmup opens the pool socket lazily", async () => {
+    state.init = "ready";
+    const storage = getProxyStorage(config.storage);
+    const bindingKey = sessionBindingKey(SPACE, "codex", poolSessionKey(SESSION));
+    await bindSession(storage, bindingKey, "stale-exhausted", Date.now());
+
+    const socket = await connect();
+    expect(provider.handshakes).toBe(0);
+
+    let events = untilCompleted(socket);
+    const warmup = `{"type":"response.create","model":"gpt-5.5","stream":true,"generate":false,"input":[],"tools":[],"store":false,"prompt_cache_key":"${SESSION}"}`;
+    socket.send(warmup);
+    await events;
+    expect(provider.handshakes).toBe(1);
+    const updated = await getBinding(storage, bindingKey, Date.now());
+    expect(updated?.account_id).toBe("a");
+
+    events = untilCompleted(socket);
+    socket.send(frame("hello after warmup", ',"previous_response_id":"resp_up_1"'));
+    const seen = await events;
+    expect(seen.at(-1)!.type).toBe("response.completed");
+    expect(seen.at(-1)!.response.id).toBe("resp_up_2");
+    expect(provider.handshakes).toBe(1);
   });
 });

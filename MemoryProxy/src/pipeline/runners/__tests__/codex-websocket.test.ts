@@ -388,6 +388,46 @@ describe("codex WebSocket through the pool", () => {
       expect(sent).toContain("MEMORY BLOCK");
       ws.close();
     });
+
+    it("keeps needsInjection set when the first post-warmup continuation fails and is retried", async () => {
+      injection.text = "MEMORY BLOCK";
+      const ws = await connect();
+      const warmup = `{"type":"response.create","model":"gpt-5.5","stream":true,"generate":false,"input":[],${TAIL}}`;
+      let reply = completed(ws);
+      ws.send(warmup);
+      await reply;
+
+      let calls = 0;
+      provider!.onCreate = (upWs) => {
+        calls++;
+        if (calls === 1) {
+          upWs.send(JSON.stringify({ type: "error", status: 429, error: { type: "rate_limit_exceeded", message: "slow down" } }));
+          return;
+        }
+        const id = `resp_up_${++provider!.responses}`;
+        upWs.send(JSON.stringify({ type: "response.created", response: { id } }));
+        upWs.send(JSON.stringify({ type: "response.completed", response: { id, usage: { input_tokens: 1, output_tokens: 1 } } }));
+      };
+
+      const realTurn = `{"type":"response.create","model":"gpt-5.5","stream":true,"previous_response_id":"resp_up_1","input":[${JSON.stringify(CONTEXT)},${USER}],${TAIL}}`;
+      const errMsg = nextMessage(ws);
+      ws.send(realTurn);
+      expect(JSON.parse((await errMsg).data.toString()).type).toBe("error");
+
+      reply = completed(ws);
+      ws.send(realTurn);
+      await reply;
+      const retried = provider!.received[2]!.data.toString();
+      expect(retried).toContain("<tdai_injections>");
+      expect(retried).toContain("MEMORY BLOCK");
+
+      const followUp = `{"type":"response.create","model":"gpt-5.5","stream":true,"previous_response_id":"resp_up_2","input":[${USER}],${TAIL}}`;
+      reply = completed(ws);
+      ws.send(followUp);
+      await reply;
+      expect(provider!.received[3]!.data.toString()).not.toContain("<tdai_injections>");
+      ws.close();
+    });
   });
 
   describe("refusals", () => {
@@ -532,6 +572,48 @@ describe("codex WebSocket through the pool", () => {
       expect((await msg).data.toString()).toBe(limit);
       expect(ws.readyState).toBe(WebSocket.OPEN);
       expect(coreCalls.some((c) => c.url.endsWith("/check-usage"))).toBe(true);
+      ws.close();
+    });
+
+    it("preserves frame order and turn tracking when frames arrive during an async reportLimit check", async () => {
+      let releaseCheck!: () => void;
+      let markCheckStarted!: () => void;
+      const checkStarted = new Promise<void>((resolve) => { markCheckStarted = resolve; });
+      const checkGate = new Promise<void>((resolve) => { releaseCheck = resolve; });
+      await boot({
+        core: async (call) => {
+          if (call.url.endsWith("/check-usage")) {
+            markCheckStarted();
+            await checkGate;
+            return new Response(JSON.stringify({ code: 0, data: { failed: true } }), { status: 200, headers: { "content-type": "application/json" } });
+          }
+          return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200, headers: { "content-type": "application/json" } });
+        },
+      });
+      const limit = JSON.stringify({ type: "error", status: 429, error: { type: "usage_limit_reached", resets_at: Math.floor(Date.now() / 1000) + 600 } });
+      let seen = 0;
+      provider!.onCreate = (upWs) => {
+        seen++;
+        if (seen === 1) return;
+        upWs.send(limit);
+        upWs.send(JSON.stringify({ type: "response.created", response: { id: "resp_up_2" } }));
+        upWs.send(JSON.stringify({ type: "response.completed", response: { id: "resp_up_2", usage: { input_tokens: 1, output_tokens: 1 } } }));
+      };
+      const ws = await connect();
+      const events: Array<{ type: string }> = [];
+      const done = new Promise<void>((resolve) => {
+        ws.on("message", (d) => {
+          const parsed = JSON.parse(d.toString()) as { type: string };
+          events.push(parsed);
+          if (parsed.type === "response.completed") resolve();
+        });
+      });
+      ws.send(FULL);
+      ws.send(FULL);
+      await checkStarted;
+      releaseCheck();
+      await done;
+      expect(events.map((e) => e.type)).toEqual(["error", "response.created", "response.completed"]);
       ws.close();
     });
 

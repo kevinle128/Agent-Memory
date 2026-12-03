@@ -465,6 +465,7 @@ interface TurnState {
   frameItems: string[];
   outputs: string[];
   full: boolean;
+  warmup: boolean;
   model?: string;
   tap: CodexWsTap | null;
 }
@@ -539,8 +540,17 @@ function bridge(args: BridgeArgs): void {
     upstream = next;
     alive.upstream = true;
     watch();
-    next.ws.on("message", (data: RawData, isBinary: boolean) => {
-      if (upstream !== next) return;
+    let checkingLimit = false;
+    const deferred: Array<{ data: RawData; isBinary: boolean }> = [];
+    const drainDeferred = (): void => {
+      while (!checkingLimit && deferred.length > 0) {
+        if (upstream !== next || closing) { deferred.length = 0; return; }
+        const item = deferred.shift()!;
+        handleUpstreamMessage(item.data, item.isBinary);
+      }
+    };
+    const handleUpstreamMessage = (data: RawData, isBinary: boolean): void => {
+      if (upstream !== next || closing) return;
       if (isBinary) { relay(next.ws, clientWs, data as Buffer, true); return; }
       const buf = data as Buffer;
       const text = buf.toString("utf8");
@@ -549,19 +559,28 @@ function bridge(args: BridgeArgs): void {
       // Only swallow and close with 1013 when Core confirms full quota (so reconnect picks another
       // account); otherwise relay the error to the client so it does not loop on the same account.
       if (peek?.type === "error" && isLimitError(peek.parsed)) {
-        const activeModel = upstreamTurns[0]?.model;
-        void next.owner.reportLimit(text, new Headers(), activeModel).then((confirmed) => {
-          if (upstream !== next || closing) return;
+        const failedTurn = upstreamTurns.shift() ?? null;
+        checkingLimit = true;
+        next.ws.pause();
+        void next.owner.reportLimit(text, new Headers(), failedTurn?.model).then((confirmed) => {
+          checkingLimit = false;
+          if (upstream !== next || closing) {
+            failedTurn?.tap?.end();
+            deferred.length = 0;
+            return;
+          }
           if (confirmed) {
+            failedTurn?.tap?.end();
+            deferred.length = 0;
             closeAll(CLOSE_TRY_AGAIN, "usage limit reached");
             return;
           }
           relay(next.ws, clientWs, buf, false);
-          const head = upstreamTurns[0] ?? null;
-          observe(head, peek, text);
-          head?.tap?.write(text);
-          const done = upstreamTurns.shift();
-          done?.tap?.end();
+          observe(failedTurn, peek, text, true);
+          failedTurn?.tap?.write(text);
+          failedTurn?.tap?.end();
+          drainDeferred();
+          if (!checkingLimit && clientWs.bufferedAmount <= HIGH_WATER) next.ws.resume();
         });
         return;
       }
@@ -572,12 +591,20 @@ function bridge(args: BridgeArgs): void {
       }
       relay(next.ws, clientWs, buf, false);
       const head = upstreamTurns[0] ?? null;
-      observe(head, peek, text);
+      observe(head, peek, text, true);
       head?.tap?.write(text);
       if (peek && TERMINAL_EVENTS.has(peek.type)) {
         const done = upstreamTurns.shift();
         done?.tap?.end();
       }
+    };
+    next.ws.on("message", (data: RawData, isBinary: boolean) => {
+      if (upstream !== next || closing) return;
+      if (checkingLimit) {
+        deferred.push({ data, isBinary });
+        return;
+      }
+      handleUpstreamMessage(data, isBinary);
     });
     next.ws.on("close", (code, reason) => {
       if (upstream !== next) return;
@@ -679,10 +706,7 @@ function bridge(args: BridgeArgs): void {
       }
       attachUpstream(opened.upstream);
     }
-    const isWarmup = peek.parsed.generate === false;
-    if (!peek.continues) needsInjection = isWarmup;
-    else if (!isWarmup) needsInjection = false;
-    turn.tap = isWarmup ? null : f.openTap(upstream!.owner.accountId ?? undefined);
+    turn.tap = turn.warmup ? null : f.openTap(upstream!.owner.accountId ?? undefined);
     upstreamTurns.push(turn);
     localTurn = null;
     upstream!.ws.send(f.bodyText, { binary: false });
@@ -692,7 +716,7 @@ function bridge(args: BridgeArgs): void {
   const view = args.views.create();
 
   /** Follow the events of a reply (the proxy's own or the provider's) to learn the items it added. */
-  const observe = (target: TurnState | null, peek: Peek | null, raw: string): void => {
+  const observe = (target: TurnState | null, peek: Peek | null, raw: string, fromUpstream = false): void => {
     if (!target || !peek) return;
     if (peek.type === "response.output_item.done") {
       const item = memberText(raw, "item");
@@ -709,6 +733,10 @@ function bridge(args: BridgeArgs): void {
       const id = typeof response?.id === "string" ? response.id : null;
       if (target.full) view.replace([...target.frameItems, ...outputs], id);
       else { view.add([...target.frameItems, ...outputs]); view.lastResponseId = id; }
+      if (fromUpstream) {
+        if (target.full) needsInjection = target.warmup;
+        else if (!target.warmup) needsInjection = false;
+      }
     }
   };
 
@@ -735,6 +763,7 @@ function bridge(args: BridgeArgs): void {
       frameItems,
       outputs: [],
       full: !peek.continues,
+      warmup: isWarmup,
       model: typeof peek.parsed.model === "string" ? peek.parsed.model : undefined,
       tap: null,
     };
