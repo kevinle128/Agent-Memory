@@ -517,6 +517,8 @@ export const teamCatalogUpsertSchema = z.object({
     if (reason) ctx.addIssue({ code: z.ZodIssueCode.custom, message: reason });
   }),
   description: z.string().max(4096).optional(),
+  /** Stored version the caller edited; 0 = the item must not exist yet. Omit to overwrite. */
+  expected_version: z.number().int().min(0).optional(),
   files: z.array(teamCatalogFileSchema).optional(),
   zip_base64: z.string().optional(),
 }).strict().superRefine((value, ctx) => {
@@ -547,6 +549,46 @@ export const teamCatalogListSchema = z.object({
 }).strict();
 
 export const teamCatalogGetSchema = teamCatalogDeleteSchema;
+
+const teamCatalogRequestIdSchema = z.string().regex(/^tcreq-[0-9A-Za-z]{12}$/, "request_id is not valid");
+
+export const teamCatalogRequestSubmitSchema = z.object({
+  user_key: z.string().min(1).max(512),
+  team_id: z.string().min(1).max(128),
+  /** Members may only request plugins; skills stay admin-published. */
+  kind: z.literal("plugin"),
+  name: z.string().superRefine((value, ctx) => {
+    const reason = teamCatalogNameError(value);
+    if (reason) ctx.addIssue({ code: z.ZodIssueCode.custom, message: reason });
+  }),
+  description: z.string().max(4096).optional(),
+  base_version: z.number().int().min(0).optional(),
+  files: z.array(teamCatalogFileSchema).optional(),
+  zip_base64: z.string().optional(),
+}).strict().superRefine((value, ctx) => {
+  const hasFiles = Array.isArray(value.files) && value.files.length > 0;
+  const hasZip = typeof value.zip_base64 === "string" && value.zip_base64.length > 0;
+  if (hasFiles === hasZip) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "provide exactly one of files or zip_base64" });
+  }
+});
+
+export const teamCatalogRequestListSchema = z.object({
+  user_key: z.string().min(1).max(512),
+  team_id: z.string().min(1).max(128).optional(),
+  limit: z.number().int().min(1).max(200).optional(),
+}).strict();
+
+export const teamCatalogRequestIdBodySchema = z.object({
+  user_key: z.string().min(1).max(512),
+  request_id: teamCatalogRequestIdSchema,
+}).strict();
+
+export const teamCatalogRequestRejectSchema = z.object({
+  user_key: z.string().min(1).max(512),
+  request_id: teamCatalogRequestIdSchema,
+  reason: z.string().max(1000).optional(),
+}).strict();
 
 export type TeamCatalogUpsertRequest = z.infer<typeof teamCatalogUpsertSchema>;
 export type TeamCatalogDeleteRequest = z.infer<typeof teamCatalogDeleteSchema>;

@@ -23,6 +23,19 @@
  *   QUEUE_UNAVAILABLE         → 50301  (extract 时队列未就绪)
  *   LLM_UNAVAILABLE           → 50302  (LLM 不可用)
  *   其他                       → 50001
+ *
+ * Team catalog routes add `data.error_code` (stable string) to a refusal:
+ *   TEAM_CATALOG_ADMIN_REQUIRED        → 40301 (upsert, delete, request approve/reject/review by a non-admin;
+ *                                               a member can use team-catalog/request/submit instead)
+ *   TEAM_CATALOG_MEMBER_REQUIRED       → 40301 (request submit/list by a non-member)
+ *   TEAM_CATALOG_REQUEST_FORBIDDEN     → 40301 (request get/withdraw by someone who is not the submitter or an admin,
+ *                                               or whose active membership of the request's team ended)
+ *   TEAM_CATALOG_REQUEST_NOT_FOUND     → 40401
+ *   TEAM_CATALOG_REQUEST_LIMIT         → 42901 (submitter has the maximum of pending requests in the team; data.limit)
+ *   TEAM_CATALOG_REQUEST_NOT_PENDING   → 40902 (data.request = current state)
+ *   TEAM_CATALOG_VERSION_CONFLICT      → 40901 (upsert expected_version is not the stored version; data.current_version)
+ *   TEAM_CATALOG_REQUEST_STALE         → 40901 (request base_version is not the stored version; data.current_version;
+ *                                               on approve also data.request, now stale)
  */
 
 import { randomUUID } from "node:crypto";
@@ -60,6 +73,10 @@ import {
   teamCatalogDeleteSchema,
   teamCatalogListSchema,
   teamCatalogGetSchema,
+  teamCatalogRequestSubmitSchema,
+  teamCatalogRequestListSchema,
+  teamCatalogRequestIdBodySchema,
+  teamCatalogRequestRejectSchema,
   usageRecordSchema,
   usageListSchema,
 } from "./skill-schemas.js";
@@ -2081,6 +2098,12 @@ async function activeCatalogTeamIds(meta: CatalogMeta, userId: string): Promise<
   return ids;
 }
 
+function adminRequired(requestId: string): ApiResponseEnvelope {
+  return errorEnvelope(40301, "team catalog write requires a team admin", requestId, {
+    error_code: "TEAM_CATALOG_ADMIN_REQUIRED",
+  });
+}
+
 function catalogFailure(e: unknown, requestId: string, deps: SkillRouterDeps): ApiResponseEnvelope {
   if (e instanceof TeamCatalogError) {
     if (e.code === "UNSUPPORTED") {
@@ -2088,6 +2111,21 @@ function catalogFailure(e: unknown, requestId: string, deps: SkillRouterDeps): A
     }
     if (e.code === "TOO_LARGE") return errorEnvelope(41301, e.message, requestId);
     if (e.code === "INVALID") return errorEnvelope(40001, e.message, requestId);
+    if (e.code === "VERSION_CONFLICT") {
+      return errorEnvelope(40901, e.message, requestId, { error_code: "TEAM_CATALOG_VERSION_CONFLICT", ...e.details });
+    }
+    if (e.code === "STALE") {
+      return errorEnvelope(40901, e.message, requestId, { error_code: "TEAM_CATALOG_REQUEST_STALE", ...e.details });
+    }
+    if (e.code === "REQUEST_LIMIT") {
+      return errorEnvelope(42901, e.message, requestId, { error_code: "TEAM_CATALOG_REQUEST_LIMIT", ...e.details });
+    }
+    if (e.code === "REQUEST_NOT_FOUND") {
+      return errorEnvelope(40401, e.message, requestId, { error_code: "TEAM_CATALOG_REQUEST_NOT_FOUND" });
+    }
+    if (e.code === "REQUEST_NOT_PENDING") {
+      return errorEnvelope(40902, e.message, requestId, { error_code: "TEAM_CATALOG_REQUEST_NOT_PENDING", ...e.details });
+    }
     return errorEnvelope(50001, e.message, requestId);
   }
   if (e instanceof SkillResourceError) {
@@ -2112,7 +2150,7 @@ export async function handleTeamCatalogUpsert(
   const caller = await resolveCatalogUser(parsed.data.user_key, auth, deps, requestId);
   if (!caller.ok) return caller.envelope;
   if (!(await catalogWriteAllowed(caller.meta, caller.userId, caller.isSystemAdmin, parsed.data.team_id))) {
-    return errorEnvelope(40301, "team catalog write requires a team admin", requestId);
+    return adminRequired(requestId);
   }
   const loaded = await resolveInventoryCore(auth, deps, requestId);
   if (!loaded.ok) return loaded.envelope;
@@ -2123,6 +2161,7 @@ export async function handleTeamCatalogUpsert(
       name: parsed.data.name,
       description: parsed.data.description,
       updated_by: caller.userId,
+      expected_version: parsed.data.expected_version,
       files: parsed.data.files,
       zip_base64: parsed.data.zip_base64,
     });
@@ -2143,7 +2182,7 @@ export async function handleTeamCatalogDelete(
   const caller = await resolveCatalogUser(parsed.data.user_key, auth, deps, requestId);
   if (!caller.ok) return caller.envelope;
   if (!(await catalogWriteAllowed(caller.meta, caller.userId, caller.isSystemAdmin, parsed.data.team_id))) {
-    return errorEnvelope(40301, "team catalog write requires a team admin", requestId);
+    return adminRequired(requestId);
   }
   const loaded = await resolveInventoryCore(auth, deps, requestId);
   if (!loaded.ok) return loaded.envelope;
@@ -2216,6 +2255,237 @@ export async function handleTeamCatalogGet(
     });
     if (!result) return errorEnvelope(40401, "team catalog item not found", requestId);
     return successEnvelope(result, requestId);
+  } catch (e) {
+    return catalogFailure(e, requestId, deps);
+  }
+}
+
+// ─── Member requests: a member stages a plugin, a team admin approves or rejects it ───
+
+const DEFAULT_REQUEST_LIST_LIMIT = 50;
+
+function memberRequired(requestId: string): ApiResponseEnvelope {
+  return errorEnvelope(40301, "team catalog request requires an active team member", requestId, {
+    error_code: "TEAM_CATALOG_MEMBER_REQUIRED",
+  });
+}
+
+/** Load a request and decide who may act on it: `admin` = team admin, `submitter` = the member who sent it. */
+async function loadCatalogRequest(
+  requestIdValue: string,
+  caller: { userId: string; isSystemAdmin: boolean; meta: CatalogMeta },
+  core: SkillCore,
+  requestId: string,
+): Promise<
+  { ok: true; isAdmin: boolean; isSubmitter: boolean }
+  | { ok: false; envelope: ApiResponseEnvelope }
+> {
+  const found = core.getTeamCatalogRequestRecord(requestIdValue);
+  if (!found) {
+    return {
+      ok: false,
+      envelope: errorEnvelope(40401, "team catalog request not found", requestId, {
+        error_code: "TEAM_CATALOG_REQUEST_NOT_FOUND",
+      }),
+    };
+  }
+  // The submitter only acts while still an active member of the team; a removed member loses access.
+  return {
+    ok: true,
+    isAdmin: await catalogWriteAllowed(caller.meta, caller.userId, caller.isSystemAdmin, found.team_id),
+    isSubmitter: found.submitted_by === caller.userId
+      && await catalogReadAllowed(caller.meta, caller.userId, caller.isSystemAdmin, found.team_id),
+  };
+}
+
+function requestForbidden(
+  requestId: string,
+  message = "only the submitter or a team admin may do this",
+): ApiResponseEnvelope {
+  return errorEnvelope(40301, message, requestId, {
+    error_code: "TEAM_CATALOG_REQUEST_FORBIDDEN",
+  });
+}
+
+/** `POST /v3/skill/team-catalog/request/submit` — any active member stages a plugin for admin review. */
+export async function handleTeamCatalogRequestSubmit(
+  body: unknown,
+  auth: V2AuthContext,
+  requestId: string,
+  deps: SkillRouterDeps,
+): Promise<ApiResponseEnvelope> {
+  const parsed = teamCatalogRequestSubmitSchema.safeParse(body);
+  if (!parsed.success) return errorEnvelope(40001, formatZodErr(parsed.error), requestId);
+  const caller = await resolveCatalogUser(parsed.data.user_key, auth, deps, requestId);
+  if (!caller.ok) return caller.envelope;
+  if (!(await catalogReadAllowed(caller.meta, caller.userId, caller.isSystemAdmin, parsed.data.team_id))) {
+    return memberRequired(requestId);
+  }
+  const loaded = await resolveInventoryCore(auth, deps, requestId);
+  if (!loaded.ok) return loaded.envelope;
+  try {
+    const result = await loaded.core.submitTeamCatalogRequest({
+      team_id: parsed.data.team_id,
+      kind: parsed.data.kind,
+      name: parsed.data.name,
+      description: parsed.data.description,
+      base_version: parsed.data.base_version ?? 0,
+      submitted_by: caller.userId,
+      files: parsed.data.files,
+      zip_base64: parsed.data.zip_base64,
+    });
+    return successEnvelope(result, requestId);
+  } catch (e) {
+    return catalogFailure(e, requestId, deps);
+  }
+}
+
+/**
+ * `POST /v3/skill/team-catalog/request/list` — `review`: pending requests of the teams where the
+ * caller is admin; `mine`: the caller's own requests in any status, in teams where the caller is an active member. Both newest first, bounded by limit.
+ */
+export async function handleTeamCatalogRequestList(
+  body: unknown,
+  auth: V2AuthContext,
+  requestId: string,
+  deps: SkillRouterDeps,
+): Promise<ApiResponseEnvelope> {
+  const parsed = teamCatalogRequestListSchema.safeParse(body);
+  if (!parsed.success) return errorEnvelope(40001, formatZodErr(parsed.error), requestId);
+  const caller = await resolveCatalogUser(parsed.data.user_key, auth, deps, requestId);
+  if (!caller.ok) return caller.envelope;
+  let teamIds: string[];
+  if (parsed.data.team_id) {
+    if (!(await catalogReadAllowed(caller.meta, caller.userId, caller.isSystemAdmin, parsed.data.team_id))) {
+      return memberRequired(requestId);
+    }
+    teamIds = [parsed.data.team_id];
+  } else {
+    teamIds = await activeCatalogTeamIds(caller.meta, caller.userId);
+  }
+  const adminTeamIds: string[] = [];
+  for (const teamId of teamIds) {
+    if (await catalogWriteAllowed(caller.meta, caller.userId, caller.isSystemAdmin, teamId)) adminTeamIds.push(teamId);
+  }
+  const loaded = await resolveInventoryCore(auth, deps, requestId);
+  if (!loaded.ok) return loaded.envelope;
+  try {
+    const limit = parsed.data.limit ?? DEFAULT_REQUEST_LIST_LIMIT;
+    const review = await loaded.core.listTeamCatalogRequests({ team_ids: adminTeamIds, status: "pending", limit });
+    // A former member keeps no view of their old requests: only teams where they are still active.
+    const mine = await loaded.core.listTeamCatalogRequests({
+      team_ids: teamIds,
+      submitted_by: caller.userId,
+      limit,
+    });
+    return successEnvelope({ review, mine }, requestId);
+  } catch (e) {
+    return catalogFailure(e, requestId, deps);
+  }
+}
+
+/** `POST /v3/skill/team-catalog/request/get` — request and staged files, for a team admin or the submitter. */
+export async function handleTeamCatalogRequestGet(
+  body: unknown,
+  auth: V2AuthContext,
+  requestId: string,
+  deps: SkillRouterDeps,
+): Promise<ApiResponseEnvelope> {
+  const parsed = teamCatalogRequestIdBodySchema.safeParse(body);
+  if (!parsed.success) return errorEnvelope(40001, formatZodErr(parsed.error), requestId);
+  const caller = await resolveCatalogUser(parsed.data.user_key, auth, deps, requestId);
+  if (!caller.ok) return caller.envelope;
+  const loaded = await resolveInventoryCore(auth, deps, requestId);
+  if (!loaded.ok) return loaded.envelope;
+  try {
+    const access = await loadCatalogRequest(parsed.data.request_id, caller, loaded.core, requestId);
+    if (!access.ok) return access.envelope;
+    if (!access.isAdmin && !access.isSubmitter) return requestForbidden(requestId);
+    const result = await loaded.core.getTeamCatalogRequest(parsed.data.request_id);
+    if (!result) throw new TeamCatalogError("REQUEST_NOT_FOUND", "team catalog request not found");
+    return successEnvelope(result, requestId);
+  } catch (e) {
+    return catalogFailure(e, requestId, deps);
+  }
+}
+
+/** `POST /v3/skill/team-catalog/request/approve` — team admin publishes the request as a new catalog version. */
+export async function handleTeamCatalogRequestApprove(
+  body: unknown,
+  auth: V2AuthContext,
+  requestId: string,
+  deps: SkillRouterDeps,
+): Promise<ApiResponseEnvelope> {
+  const parsed = teamCatalogRequestIdBodySchema.safeParse(body);
+  if (!parsed.success) return errorEnvelope(40001, formatZodErr(parsed.error), requestId);
+  const caller = await resolveCatalogUser(parsed.data.user_key, auth, deps, requestId);
+  if (!caller.ok) return caller.envelope;
+  const loaded = await resolveInventoryCore(auth, deps, requestId);
+  if (!loaded.ok) return loaded.envelope;
+  try {
+    const access = await loadCatalogRequest(parsed.data.request_id, caller, loaded.core, requestId);
+    if (!access.ok) return access.envelope;
+    if (!access.isAdmin) return adminRequired(requestId);
+    const result = await loaded.core.approveTeamCatalogRequest({
+      request_id: parsed.data.request_id,
+      approved_by: caller.userId,
+    });
+    return successEnvelope(result, requestId);
+  } catch (e) {
+    return catalogFailure(e, requestId, deps);
+  }
+}
+
+/** `POST /v3/skill/team-catalog/request/reject` — team admin closes the request with an optional reason. */
+export async function handleTeamCatalogRequestReject(
+  body: unknown,
+  auth: V2AuthContext,
+  requestId: string,
+  deps: SkillRouterDeps,
+): Promise<ApiResponseEnvelope> {
+  const parsed = teamCatalogRequestRejectSchema.safeParse(body);
+  if (!parsed.success) return errorEnvelope(40001, formatZodErr(parsed.error), requestId);
+  const caller = await resolveCatalogUser(parsed.data.user_key, auth, deps, requestId);
+  if (!caller.ok) return caller.envelope;
+  const loaded = await resolveInventoryCore(auth, deps, requestId);
+  if (!loaded.ok) return loaded.envelope;
+  try {
+    const access = await loadCatalogRequest(parsed.data.request_id, caller, loaded.core, requestId);
+    if (!access.ok) return access.envelope;
+    if (!access.isAdmin) return adminRequired(requestId);
+    const request = await loaded.core.rejectTeamCatalogRequest({
+      request_id: parsed.data.request_id,
+      decided_by: caller.userId,
+      reason: parsed.data.reason,
+    });
+    return successEnvelope({ request }, requestId);
+  } catch (e) {
+    return catalogFailure(e, requestId, deps);
+  }
+}
+
+/** `POST /v3/skill/team-catalog/request/withdraw` — the submitter takes back a pending request. */
+export async function handleTeamCatalogRequestWithdraw(
+  body: unknown,
+  auth: V2AuthContext,
+  requestId: string,
+  deps: SkillRouterDeps,
+): Promise<ApiResponseEnvelope> {
+  const parsed = teamCatalogRequestIdBodySchema.safeParse(body);
+  if (!parsed.success) return errorEnvelope(40001, formatZodErr(parsed.error), requestId);
+  const caller = await resolveCatalogUser(parsed.data.user_key, auth, deps, requestId);
+  if (!caller.ok) return caller.envelope;
+  const loaded = await resolveInventoryCore(auth, deps, requestId);
+  if (!loaded.ok) return loaded.envelope;
+  try {
+    const access = await loadCatalogRequest(parsed.data.request_id, caller, loaded.core, requestId);
+    if (!access.ok) return access.envelope;
+    if (!access.isSubmitter) return requestForbidden(requestId, "only the submitter may withdraw a request");
+    const request = await loaded.core.withdrawTeamCatalogRequest({
+      request_id: parsed.data.request_id,
+      withdrawn_by: caller.userId,
+    });
+    return successEnvelope({ request }, requestId);
   } catch (e) {
     return catalogFailure(e, requestId, deps);
   }
@@ -2324,6 +2594,12 @@ export function makeSkillRouteTable(): Record<string, SkillHandler> {
     "/v3/skill/team-catalog/delete": handleTeamCatalogDelete,
     "/v3/skill/team-catalog/list": handleTeamCatalogList,
     "/v3/skill/team-catalog/get": handleTeamCatalogGet,
+    "/v3/skill/team-catalog/request/submit": handleTeamCatalogRequestSubmit,
+    "/v3/skill/team-catalog/request/list": handleTeamCatalogRequestList,
+    "/v3/skill/team-catalog/request/get": handleTeamCatalogRequestGet,
+    "/v3/skill/team-catalog/request/approve": handleTeamCatalogRequestApprove,
+    "/v3/skill/team-catalog/request/reject": handleTeamCatalogRequestReject,
+    "/v3/skill/team-catalog/request/withdraw": handleTeamCatalogRequestWithdraw,
     "/v3/skill/usage/record": handleUsageRecord,
     "/v3/skill/usage/list": handleUsageList,
   };

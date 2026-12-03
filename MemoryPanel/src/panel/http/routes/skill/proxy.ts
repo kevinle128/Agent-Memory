@@ -18,6 +18,39 @@ function readAction(path: string): string {
 }
 
 /**
+ * Read the JSON body, but stop and return null once more than `maxBytes` have arrived, so a large
+ * upload is never buffered whole. An empty or invalid body is `{}`, as before.
+ */
+async function readJsonBody(req: Request, maxBytes: number): Promise<Record<string, unknown> | null> {
+  const declared = Number.parseInt(req.headers.get('content-length') ?? '', 10);
+  if (Number.isFinite(declared) && declared > maxBytes) return null;
+  const chunks: Uint8Array[] = [];
+  let received = 0;
+  if (req.body) {
+    const reader = req.body.getReader();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        received += value.byteLength;
+        if (received > maxBytes) {
+          return null;
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  }
+  try {
+    const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
+    return parsed !== null && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
  * 注册 skill 数据面透明代理：POST /api/v1/skill/{action} → 内核 POST /v3/skill/{action}。
  *
  * 复用 validatePanelMetaHeaders：对 /skill/* 路径 readAction 返回 ''（非 auth/verify），
@@ -30,12 +63,12 @@ export function registerSkillProxyRoutes(api: Hono, deps: PanelDeps): void {
       return respondControlError(c, 404, 'UNKNOWN_SKILL_ACTION');
     }
 
-    let body: Record<string, unknown>;
-    try {
-      body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
-    } catch {
-      body = {};
+    const parsedBody = await readJsonBody(c.req.raw, deps.config.skillMaxBodyBytes);
+    if (parsedBody === null) {
+      c.header('Connection', 'close');
+      return respondControlError(c, 413, `BODY_TOO_LARGE (max ${deps.config.skillMaxBodyBytes} bytes)`);
     }
+    let body = parsedBody;
 
     const panelMeta = c.get('panelMeta');
     // The authenticated header is the only user key Core may see. A JSON

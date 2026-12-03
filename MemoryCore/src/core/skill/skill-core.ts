@@ -56,11 +56,20 @@ import {
   describeTeamCatalogPackage,
   loadTeamCatalogFiles,
   teamCatalogContentHash,
+  teamCatalogRequestSummary,
+  teamCatalogFileKey,
+  teamCatalogStorageKey,
   teamCatalogSummary,
+  TEAM_CATALOG_MAX_PENDING_PER_SUBMITTER,
+  TEAM_CATALOG_CLOSED_REQUEST_RETENTION_MS,
+  TEAM_CATALOG_REQUEST_TTL_MS,
   TeamCatalogError,
+  type TeamCatalogBytesFile,
   type TeamCatalogItemSummary,
   type TeamCatalogKind,
   type TeamCatalogRecord,
+  type TeamCatalogRequestRecord,
+  type TeamCatalogRequestSummary,
   type TeamCatalogSourceFile,
 } from "./team-catalog.js";
 import { SkillVersioning } from "./skill-versioning.js";
@@ -316,6 +325,7 @@ export class SkillCore {
   readonly changes: SkillChangeService;
   private readonly onSkillArchived?: SkillCoreOptions["onSkillArchived"];
   private readonly onSkillAccessed?: SkillCoreOptions["onSkillAccessed"];
+  private catalogWriteQueue: Promise<unknown> = Promise.resolve();
 
   constructor(opts: SkillCoreOptions) {
     this.store = opts.store;
@@ -992,48 +1002,50 @@ export class SkillCore {
     return store.listLocalSkillInventory(input);
   }
 
+  /**
+   * Publish a package. `expected_version` (0 = item must not exist) refuses with VERSION_CONFLICT
+   * when the stored version differs. Writes queue in this process, and the row write itself only
+   * advances from `version - 1`, so two writers that read the same version cannot both win.
+   */
   async upsertTeamCatalog(input: {
     team_id: string;
     kind: TeamCatalogKind;
     name: string;
     description?: string;
     updated_by: string;
+    approved_by?: string;
+    expected_version?: number;
     files?: TeamCatalogSourceFile[];
     zip_base64?: string;
   }): Promise<{ item: TeamCatalogItemSummary; unchanged: boolean }> {
     const store = this.requireTeamCatalogStore();
-    const files = await loadTeamCatalogFiles(
-      { files: input.files, zip_base64: input.zip_base64 },
-      {
-        maxFileBytes: this.resources.getMaxResourceSizeBytes(),
-        maxTotalBytes: this.resources.getMaxSkillTotalBytes(),
-      },
-    );
-    assertTeamCatalogPackage(input.kind, files);
+    const files = await this.loadCatalogPackage(input.kind, input);
+    return this.serializeCatalogWrite(() => this.publishTeamCatalog(store, input, files));
+  }
+
+  private async publishTeamCatalog(
+    store: ReturnType<SkillCore["requireTeamCatalogStore"]>,
+    input: Parameters<SkillCore["upsertTeamCatalog"]>[0],
+    files: TeamCatalogBytesFile[],
+  ): Promise<{ item: TeamCatalogItemSummary; unchanged: boolean }> {
     const contentHash = teamCatalogContentHash(files);
     const existing = store.getTeamCatalogItem(input.team_id, input.kind, input.name);
+    const currentVersion = existing?.version ?? 0;
+    if (input.expected_version !== undefined && input.expected_version !== currentVersion) {
+      throw versionConflict(currentVersion, input.expected_version);
+    }
     if (existing && existing.content_hash === contentHash) {
       return { item: teamCatalogSummary(existing), unchanged: true };
     }
     const now = this.now();
     const itemId = existing?.item_id ?? `tcat-${randomBase62(12)}`;
-    const version = existing ? existing.version + 1 : 1;
+    const version = existing ? existing.version + 1 : store.getTeamCatalogVersionFloor(input.team_id, input.kind, input.name) + 1;
     const description = input.description !== undefined
       ? input.description
       : existing
         ? existing.description
         : describeTeamCatalogPackage(input.kind, files);
-    for (const file of files) {
-      await this.resources.writeResource(itemId, version, {
-        path: file.path,
-        content: file.bytes.toString("base64"),
-        encoding: "base64",
-        is_executable: file.is_executable,
-      });
-    }
-    const metas = files
-      .map((file) => ({ path: file.path, size_bytes: file.bytes.length, is_executable: file.is_executable }))
-      .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    const metas = await this.writeCatalogVersion(itemId, version, files);
     const record: TeamCatalogRecord = {
       item_id: itemId,
       team_id: input.team_id,
@@ -1045,22 +1057,391 @@ export class SkillCore {
       file_count: metas.length,
       total_bytes: metas.reduce((sum, file) => sum + file.size_bytes, 0),
       updated_by: input.updated_by,
+      approved_by: input.approved_by ?? null,
       created_at_ms: existing?.created_at_ms ?? now,
       updated_at_ms: now,
       files: metas,
     };
-    store.upsertTeamCatalogItem(record);
+    if (!store.upsertTeamCatalogItem(record, currentVersion)) {
+      // Another process moved the row after our read. A new item_id holds only our bytes, so drop them;
+      // for an existing item the winner may own the next version key, and the next write clears leftovers.
+      if (!existing) await this.removeCatalogVersion(itemId, version);
+      const now = store.getTeamCatalogItem(input.team_id, input.kind, input.name)?.version ?? 0;
+      throw versionConflict(now, input.expected_version ?? currentVersion);
+    }
     return { item: teamCatalogSummary(record), unchanged: false };
   }
 
   async deleteTeamCatalog(input: { team_id: string; kind: TeamCatalogKind; name: string }): Promise<boolean> {
     const store = this.requireTeamCatalogStore();
-    const existing = store.getTeamCatalogItem(input.team_id, input.kind, input.name);
-    if (!existing) return false;
-    const deleted = store.deleteTeamCatalogItem(input.team_id, input.kind, input.name);
-    if (!deleted) return false;
-    await this.removeTeamCatalogBytes(existing);
-    return true;
+    return this.serializeCatalogWrite(async () => {
+      const existing = store.getTeamCatalogItem(input.team_id, input.kind, input.name);
+      if (!existing) return false;
+      const deleted = store.deleteTeamCatalogItem(input.team_id, input.kind, input.name);
+      if (!deleted) return false;
+      await this.removeTeamCatalogBytes(existing);
+      return true;
+    });
+  }
+
+  /**
+   * Stage a member's package for admin review. The package is checked with the same loader,
+   * limits, and manifest rules as upsert. Refuses with STALE when base_version is not the
+   * current catalog version, so the member learns it before an admin looks.
+   */
+  async submitTeamCatalogRequest(input: {
+    team_id: string;
+    kind: TeamCatalogKind;
+    name: string;
+    description?: string;
+    base_version: number;
+    submitted_by: string;
+    files?: TeamCatalogSourceFile[];
+    zip_base64?: string;
+  }): Promise<{ request: TeamCatalogRequestSummary; replaced_request_ids: string[] }> {
+    const store = this.requireTeamCatalogStore();
+    const files = await this.loadCatalogPackage(input.kind, input);
+    return this.serializeCatalogWrite(async () => {
+      await this.sweepRequests();
+      const existing = store.getTeamCatalogItem(input.team_id, input.kind, input.name);
+      const description = input.description !== undefined
+        ? input.description
+        : existing
+          ? existing.description
+          : describeTeamCatalogPackage(input.kind, files);
+      const requestId = `tcreq-${randomBase62(12)}`;
+      let record: TeamCatalogRequestRecord;
+      let replaced: string[];
+      try {
+        const metas = await this.writeCatalogVersion(requestId, 1, files);
+        record = {
+          request_id: requestId,
+          team_id: input.team_id,
+          kind: input.kind,
+          name: input.name,
+          description,
+          content_hash: teamCatalogContentHash(files),
+          file_count: metas.length,
+          total_bytes: metas.reduce((sum, file) => sum + file.size_bytes, 0),
+          base_version: input.base_version,
+          submitted_by: input.submitted_by,
+          submitted_at_ms: this.now(),
+          status: "pending",
+          decided_by: null,
+          decided_at_ms: null,
+          reject_reason: null,
+          result_version: null,
+          files: metas,
+        };
+        // The store re-checks base_version and the per-submitter cap in the same transaction as the insert.
+        const inserted = store.insertTeamCatalogRequest(record, TEAM_CATALOG_MAX_PENDING_PER_SUBMITTER);
+        if (!inserted.ok && inserted.reason === "limit") {
+          throw new TeamCatalogError(
+            "REQUEST_LIMIT",
+            `at most ${TEAM_CATALOG_MAX_PENDING_PER_SUBMITTER} pending requests per submitter and team`,
+            { limit: TEAM_CATALOG_MAX_PENDING_PER_SUBMITTER },
+          );
+        }
+        if (!inserted.ok) {
+          throw new TeamCatalogError(
+            "STALE",
+            `catalog item is at v${inserted.current_version}, the package was based on v${input.base_version}`,
+            { current_version: inserted.current_version },
+          );
+        }
+        replaced = inserted.replaced;
+      } catch (err) {
+        await this.removeCatalogVersion(requestId, 1);
+        throw err;
+      }
+      for (const id of replaced) {
+        const old = store.getTeamCatalogRequest(id);
+        if (old) await this.removeRequestBytes(old);
+      }
+      return { request: teamCatalogRequestSummary(record), replaced_request_ids: replaced };
+    });
+  }
+
+  getTeamCatalogRequestRecord(requestId: string): TeamCatalogRequestSummary | null {
+    const found = this.requireTeamCatalogStore().getTeamCatalogRequest(requestId);
+    return found ? teamCatalogRequestSummary(found) : null;
+  }
+
+  /** Expires pending requests older than the TTL first, so the caller never sees them as pending. */
+  async listTeamCatalogRequests(input: Parameters<ReturnType<SkillCore["requireTeamCatalogStore"]>["listTeamCatalogRequests"]>[0]): Promise<TeamCatalogRequestSummary[]> {
+    const store = this.requireTeamCatalogStore();
+    await this.serializeCatalogWrite(() => this.sweepRequests());
+    return store.listTeamCatalogRequests(input).map(teamCatalogRequestSummary);
+  }
+
+  /** Request plus staged files. Files are empty once the request left pending (staged bytes are dropped then). */
+  async getTeamCatalogRequest(requestId: string): Promise<{
+    request: TeamCatalogRequestSummary;
+    files: Array<{ path: string; content: string; encoding: "base64"; size_bytes: number; is_executable: boolean }>;
+  } | null> {
+    const store = this.requireTeamCatalogStore();
+    return this.serializeCatalogWrite(async () => {
+      await this.sweepRequests();
+      const found = store.getTeamCatalogRequest(requestId);
+      if (!found) return null;
+      if (found.status !== "pending") return { request: teamCatalogRequestSummary(found), files: [] };
+      return {
+        request: teamCatalogRequestSummary(found),
+        files: await this.readCatalogFiles(found.request_id, 1, found.files),
+      };
+    });
+  }
+
+  /**
+   * Publish a pending request. Bytes go to a new version key first (nothing references it yet), then
+   * one database transaction writes the catalog row and marks the request approved with result_version.
+   * A crash before the commit leaves the request pending; a retry rewrites the same keys. A request
+   * that an older build left approved without result_version is finished by the same call.
+   *
+   * Version rule: a new catalog version is written when the bytes or the description differ from the
+   * stored item. When both are identical the version stays, only updated_by (submitter),
+   * approved_by (admin) and updated_at_ms change, and result_version is the stored version
+   * (`unchanged: true`). A catalog that moved past base_version turns the request stale.
+   */
+  async approveTeamCatalogRequest(input: { request_id: string; approved_by: string }): Promise<{
+    request: TeamCatalogRequestSummary;
+    item: TeamCatalogItemSummary;
+    unchanged: boolean;
+  }> {
+    const store = this.requireTeamCatalogStore();
+    return this.serializeCatalogWrite(async () => {
+      await this.sweepRequests();
+      const found = store.getTeamCatalogRequest(input.request_id);
+      if (!found) throw new TeamCatalogError("REQUEST_NOT_FOUND", `request ${input.request_id} not found`);
+      if (!(found.status === "pending" || (found.status === "approved" && found.result_version === null))) {
+        throw notPending(found);
+      }
+      const existing = store.getTeamCatalogItem(found.team_id, found.kind, found.name);
+      const currentVersion = existing?.version ?? 0;
+      if (currentVersion !== found.base_version) return this.failStaleRequest(found, input.approved_by, currentVersion);
+
+      const staged = await this.readCatalogFiles(found.request_id, 1, found.files);
+      const files = staged.map((file) => ({
+        path: file.path,
+        bytes: Buffer.from(file.content, "base64"),
+        is_executable: file.is_executable,
+      }));
+      const contentHash = teamCatalogContentHash(files);
+      const now = this.now();
+      const advance = !existing || existing.content_hash !== contentHash || existing.description !== found.description;
+      let item: TeamCatalogRecord;
+      if (advance) {
+        // A new item gets an id derived from the request, so a retry after a crash reuses the same keys.
+        const itemId = existing?.item_id ?? `tcat-${found.request_id.slice("tcreq-".length)}`;
+        const version = existing
+          ? existing.version + 1
+          : store.getTeamCatalogVersionFloor(found.team_id, found.kind, found.name) + 1;
+        const metas = await this.writeCatalogVersion(itemId, version, files);
+        item = {
+          item_id: itemId,
+          team_id: found.team_id,
+          kind: found.kind,
+          name: found.name,
+          description: found.description,
+          version,
+          content_hash: contentHash,
+          file_count: metas.length,
+          total_bytes: metas.reduce((sum, file) => sum + file.size_bytes, 0),
+          updated_by: found.submitted_by,
+          approved_by: input.approved_by,
+          created_at_ms: existing?.created_at_ms ?? now,
+          updated_at_ms: now,
+          files: metas,
+        };
+      } else {
+        item = { ...existing!, updated_by: found.submitted_by, approved_by: input.approved_by, updated_at_ms: now };
+      }
+      const outcome = store.commitTeamCatalogApproval({
+        item,
+        advance,
+        request_id: found.request_id,
+        decided_by: input.approved_by,
+        decided_at_ms: now,
+      });
+      if (outcome !== "ok") {
+        // Same rule as publish: only a new item's key is ours alone.
+        if (advance && !existing) await this.removeCatalogVersion(item.item_id, item.version);
+        const latest = store.getTeamCatalogRequest(found.request_id) ?? found;
+        if (outcome === "not_pending") throw notPending(latest);
+        return this.failStaleRequest(found, input.approved_by, store.getTeamCatalogItem(found.team_id, found.kind, found.name)?.version ?? 0);
+      }
+      const final = store.getTeamCatalogRequest(found.request_id) ?? { ...found, status: "approved" as const, result_version: item.version };
+      await this.removeRequestBytes(final);
+      return { request: teamCatalogRequestSummary(final), item: teamCatalogSummary(item), unchanged: !advance };
+    });
+  }
+
+  private async failStaleRequest(found: TeamCatalogRequestRecord, decidedBy: string, currentVersion: number): Promise<never> {
+    const store = this.requireTeamCatalogStore();
+    const stale = store.transitionTeamCatalogRequest(found.request_id, ["pending", "approved"], {
+      status: "stale",
+      decided_by: decidedBy,
+      decided_at_ms: this.now(),
+    });
+    if (!stale) throw notPending(store.getTeamCatalogRequest(found.request_id) ?? found);
+    await this.removeRequestBytes(stale);
+    throw new TeamCatalogError(
+      "STALE",
+      `catalog item is at v${currentVersion}, the package was based on v${found.base_version}`,
+      { current_version: currentVersion, request: teamCatalogRequestSummary(stale) },
+    );
+  }
+
+  /**
+   * Housekeeping that runs before list, get, submit, approve, reject and withdraw answer:
+   * expires pending requests older than the TTL, deletes the staged files of every request that no
+   * longer needs them (this also finishes a cleanup that a crash cut short), and purges closed
+   * requests older than the retention period. Each step is safe to repeat.
+   */
+  private async sweepRequests(): Promise<void> {
+    const store = this.requireTeamCatalogStore();
+    const now = this.now();
+    store.expireTeamCatalogRequests(now - TEAM_CATALOG_REQUEST_TTL_MS, now);
+    for (const request of store.listClosedTeamCatalogRequestsWithFiles()) await this.removeRequestBytes(request);
+    store.purgeClosedTeamCatalogRequests(now - TEAM_CATALOG_CLOSED_REQUEST_RETENTION_MS);
+  }
+
+  async rejectTeamCatalogRequest(input: { request_id: string; decided_by: string; reason?: string }): Promise<TeamCatalogRequestSummary> {
+    return this.closeTeamCatalogRequest(input.request_id, {
+      status: "rejected",
+      decided_by: input.decided_by,
+      decided_at_ms: this.now(),
+      reject_reason: input.reason ?? "",
+    });
+  }
+
+  async withdrawTeamCatalogRequest(input: { request_id: string; withdrawn_by: string }): Promise<TeamCatalogRequestSummary> {
+    return this.closeTeamCatalogRequest(input.request_id, {
+      status: "withdrawn",
+      decided_by: input.withdrawn_by,
+      decided_at_ms: this.now(),
+    });
+  }
+
+  private async closeTeamCatalogRequest(
+    requestId: string,
+    patch: Parameters<ReturnType<SkillCore["requireTeamCatalogStore"]>["transitionTeamCatalogRequest"]>[2],
+  ): Promise<TeamCatalogRequestSummary> {
+    const store = this.requireTeamCatalogStore();
+    return this.serializeCatalogWrite(async () => {
+      await this.sweepRequests();
+      const found = this.requirePendingRequest(requestId);
+      const closed = store.transitionTeamCatalogRequest(found.request_id, ["pending"], patch);
+      if (!closed) throw notPending(store.getTeamCatalogRequest(found.request_id) ?? found);
+      await this.removeRequestBytes(closed);
+      return teamCatalogRequestSummary(closed);
+    });
+  }
+
+  private requirePendingRequest(requestId: string): TeamCatalogRequestRecord {
+    const found = this.requireTeamCatalogStore().getTeamCatalogRequest(requestId);
+    if (!found) throw new TeamCatalogError("REQUEST_NOT_FOUND", `request ${requestId} not found`);
+    if (found.status !== "pending") throw notPending(found);
+    return found;
+  }
+
+  private async loadCatalogPackage(
+    kind: TeamCatalogKind,
+    input: { files?: TeamCatalogSourceFile[]; zip_base64?: string },
+  ): Promise<TeamCatalogBytesFile[]> {
+    const files = await loadTeamCatalogFiles(
+      { files: input.files, zip_base64: input.zip_base64 },
+      {
+        maxFileBytes: this.resources.getMaxResourceSizeBytes(),
+        maxTotalBytes: this.resources.getMaxSkillTotalBytes(),
+      },
+    );
+    assertTeamCatalogPackage(kind, files);
+    return files;
+  }
+
+  private async readCatalogFiles(
+    id: string,
+    version: number,
+    metas: TeamCatalogRecord["files"],
+  ): Promise<Array<{ path: string; content: string; encoding: "base64"; size_bytes: number; is_executable: boolean }>> {
+    const sorted = [...metas].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    const files = [];
+    for (const meta of sorted) {
+      const read = await this.resources.readResource(id, version, teamCatalogStorageKey(meta), "base64");
+      if (!read) throw new TeamCatalogError("STORAGE", `missing bytes for ${meta.path}`);
+      files.push({
+        path: meta.path,
+        content: read.content,
+        encoding: "base64" as const,
+        size_bytes: meta.size_bytes,
+        is_executable: meta.is_executable,
+      });
+    }
+    return files;
+  }
+
+  /**
+   * Deletes exactly the keys in the manifest of a closed request, then empties the manifest so the
+   * sweep does not repeat it. A crash between the two steps repeats the delete, which is idempotent.
+   */
+  private async removeRequestBytes(request: TeamCatalogRequestRecord): Promise<void> {
+    for (const meta of request.files) {
+      await this.resources.removeResource(request.request_id, 1, teamCatalogStorageKey(meta)).catch(() => undefined);
+    }
+    this.requireTeamCatalogStore().clearTeamCatalogRequestFiles(request.request_id);
+  }
+
+  /**
+   * Write the files of one version under hash keys (see teamCatalogFileKey), so no package path can
+   * collide with backend metadata or with another path. Anything already under that version key is removed first, so a retry
+   * after a crash leaves exactly these files. Returns the manifest, sorted by path.
+   */
+  private async writeCatalogVersion(
+    id: string,
+    version: number,
+    files: TeamCatalogBytesFile[],
+  ): Promise<TeamCatalogRecord["files"]> {
+    await this.removeCatalogVersion(id, version);
+    for (const file of files) {
+      await this.resources.writeResource(id, version, {
+        path: teamCatalogFileKey(file.path),
+        content: file.bytes.toString("base64"),
+        encoding: "base64",
+        is_executable: file.is_executable,
+      });
+    }
+    return files
+      .map((file) => ({
+        path: file.path,
+        size_bytes: file.bytes.length,
+        is_executable: file.is_executable,
+        key: teamCatalogFileKey(file.path),
+      }))
+      .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  }
+
+  /** Remove every file stored under one version key. Never throws: a leftover byte is harmless. */
+  private async removeCatalogVersion(id: string, version: number): Promise<void> {
+    let listed: Array<{ path: string }> = [];
+    try {
+      listed = await this.resources.listResources(id, version);
+    } catch {
+      /* nothing to remove when the key cannot be listed */
+    }
+    for (const entry of listed) {
+      await this.resources.removeResource(id, version, entry.path).catch(() => undefined);
+    }
+  }
+
+  /**
+   * Catalog writes in this process run one at a time, so the version read, the byte writes, and
+   * the row write of one publish do not interleave with another. The sqlite store is single-process.
+   */
+  private serializeCatalogWrite<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.catalogWriteQueue.then(task, task);
+    this.catalogWriteQueue = run.catch(() => undefined);
+    return run;
   }
 
   listTeamCatalog(teamIds: string[], kind?: TeamCatalogKind): TeamCatalogItemSummary[] {
@@ -1075,19 +1456,7 @@ export class SkillCore {
     const store = this.requireTeamCatalogStore();
     const existing = store.getTeamCatalogItem(input.team_id, input.kind, input.name);
     if (!existing) return null;
-    const metas = [...existing.files].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-    const files = [];
-    for (const meta of metas) {
-      const read = await this.resources.readResource(existing.item_id, existing.version, meta.path, "base64");
-      if (!read) throw new TeamCatalogError("STORAGE", `missing bytes for ${meta.path}`);
-      files.push({
-        path: meta.path,
-        content: read.content,
-        encoding: "base64" as const,
-        size_bytes: meta.size_bytes,
-        is_executable: meta.is_executable,
-      });
-    }
+    const files = await this.readCatalogFiles(existing.item_id, existing.version, existing.files);
     return { item: teamCatalogSummary(existing), files };
   }
 
@@ -1133,10 +1502,9 @@ export class SkillCore {
 
   private async removeTeamCatalogBytes(record: TeamCatalogRecord): Promise<void> {
     for (let version = 1; version <= record.version; version += 1) {
-      let paths = version === record.version ? record.files.map((file) => file.path) : [];
+      const paths = new Set(version === record.version ? record.files.map(teamCatalogStorageKey) : []);
       try {
-        const listed = await this.resources.listResources(record.item_id, version);
-        if (listed.length > 0) paths = listed.map((entry) => entry.path);
+        for (const entry of await this.resources.listResources(record.item_id, version)) paths.add(entry.path);
       } catch {
         /* The current manifest is enough when listing the version fails. */
       }
@@ -1204,6 +1572,20 @@ function countOccurrences(haystack: string, needle: string): number {
 
 function splitJoin(s: string, find: string, replace: string): string {
   return s.split(find).join(replace);
+}
+
+function versionConflict(currentVersion: number, expectedVersion: number): TeamCatalogError {
+  return new TeamCatalogError(
+    "VERSION_CONFLICT",
+    `catalog item is at v${currentVersion}, expected v${expectedVersion}`,
+    { current_version: currentVersion },
+  );
+}
+
+function notPending(request: TeamCatalogRequestRecord): TeamCatalogError {
+  return new TeamCatalogError("REQUEST_NOT_PENDING", `request ${request.request_id} is ${request.status}`, {
+    request: teamCatalogRequestSummary(request),
+  });
 }
 
 // ═════════════════════════════════════════════════════════════════════

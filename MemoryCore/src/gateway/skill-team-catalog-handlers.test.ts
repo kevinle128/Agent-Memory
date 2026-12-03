@@ -1,7 +1,7 @@
 /**
  * Team catalog routes: package hash, zip or files, permissions, and sqlite rows.
  */
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -15,11 +15,17 @@ import { SkillVersioning } from "../core/skill/skill-versioning.js";
 import { SqliteSkillStore } from "../core/store/sqlite/skill-store.js";
 import { LocalStorageBackend } from "../core/storage/local-backend.js";
 import { StorageAdapter } from "../core/storage/adapter.js";
-import { PLUGIN_MANIFEST_PATHS } from "../core/skill/team-catalog.js";
+import { PLUGIN_MANIFEST_PATHS, teamCatalogFileKey } from "../core/skill/team-catalog.js";
 import {
   handleTeamCatalogDelete,
   handleTeamCatalogGet,
   handleTeamCatalogList,
+  handleTeamCatalogRequestApprove,
+  handleTeamCatalogRequestGet,
+  handleTeamCatalogRequestList,
+  handleTeamCatalogRequestReject,
+  handleTeamCatalogRequestSubmit,
+  handleTeamCatalogRequestWithdraw,
   handleTeamCatalogUpsert,
   makeSkillRouteTable,
   type SkillRouterDeps,
@@ -316,7 +322,9 @@ describe("team catalog routes", () => {
     };
     const d = deps(serviceFor({ keys, members }));
     expect((await handleTeamCatalogUpsert(upsertBody(), auth, "r", d)).code).toBe(0);
-    expect((await handleTeamCatalogUpsert(upsertBody({ user_key: "key-member", name: "other" }), auth, "r", d)).code).toBe(40301);
+    const refused = await handleTeamCatalogUpsert(upsertBody({ user_key: "key-member", name: "other" }), auth, "r", d);
+    expect(refused.code).toBe(40301);
+    expect(refused.data).toEqual({ error_code: "TEAM_CATALOG_ADMIN_REQUIRED" });
     expect((await handleTeamCatalogUpsert(upsertBody({ user_key: "key-out", name: "other" }), auth, "r", d)).code).toBe(40301);
     expect((await handleTeamCatalogUpsert(upsertBody({ user_key: "key-sys", name: "sys" }), auth, "r", d)).code).toBe(0);
     expect((await handleTeamCatalogGet({
@@ -450,9 +458,737 @@ describe("team catalog routes", () => {
     expect(saved.code).toBe(50301);
   });
 
+  it("writes when expected_version matches and refuses a stale one with 40901 without writing", async () => {
+    h = createSkillHarness();
+    const d = deps(serviceFor());
+    const created = await handleTeamCatalogUpsert(upsertBody({ expected_version: 0 }), auth, "r", d);
+    expect((created.data as { item: { version: number } }).item.version).toBe(1);
+
+    const exists = await handleTeamCatalogUpsert(upsertBody({ expected_version: 0, files: [skillFile("new")] }), auth, "r", d);
+    expect(exists.code).toBe(40901);
+    expect(exists.data).toEqual({ error_code: "TEAM_CATALOG_VERSION_CONFLICT", current_version: 1 });
+
+    const next = await handleTeamCatalogUpsert(upsertBody({ expected_version: 1, files: [skillFile("v2")] }), auth, "r", d);
+    expect((next.data as { item: { version: number } }).item.version).toBe(2);
+    const stale = await handleTeamCatalogUpsert(upsertBody({ expected_version: 1, files: [skillFile("v3")] }), auth, "r", d);
+    expect(stale.code).toBe(40901);
+    expect(stale.data).toEqual({ error_code: "TEAM_CATALOG_VERSION_CONFLICT", current_version: 2 });
+
+    const got = await handleTeamCatalogGet({ user_key: "key-admin", team_id: "team-1", kind: "skill", name: "demo" }, auth, "r", d);
+    const data = got.data as { item: { version: number }; files: Array<{ content: string }> };
+    expect(data.item.version).toBe(2);
+    expect(Buffer.from(data.files[0]!.content, "base64").toString("utf8")).toBe("v2");
+
+    const bad = await handleTeamCatalogUpsert(upsertBody({ expected_version: -1 }), auth, "r", d);
+    expect(bad.code).toBe(40001);
+  });
+
+  it("lets only one of two concurrent upserts with the same expected_version win", async () => {
+    h = createSkillHarness();
+    const d = deps(serviceFor());
+    await handleTeamCatalogUpsert(upsertBody(), auth, "r", d);
+    const results = await Promise.all([
+      handleTeamCatalogUpsert(upsertBody({ expected_version: 1, files: [skillFile("a")] }), auth, "r", d),
+      handleTeamCatalogUpsert(upsertBody({ expected_version: 1, files: [skillFile("b")] }), auth, "r", d),
+    ]);
+    expect(results.map((res) => res.code).sort()).toEqual([0, 40901]);
+    expect(h.db.prepare("SELECT version FROM team_catalog_items WHERE name='demo'").get()).toEqual({ version: 2 });
+  });
+
+  it("refuses a row write in the store when the stored version moved", async () => {
+    h = createSkillHarness();
+    const d = deps(serviceFor());
+    await handleTeamCatalogUpsert(upsertBody(), auth, "r", d);
+    const row = h.store.getTeamCatalogItem("team-1", "skill", "demo")!;
+    expect(h.store.upsertTeamCatalogItem({ ...row, version: 3, content_hash: "x" })).toBe(false);
+    expect(h.store.upsertTeamCatalogItem({ ...row, item_id: "tcat-other", version: 1, content_hash: "x" })).toBe(false);
+    expect(h.store.getTeamCatalogItem("team-1", "skill", "demo")).toMatchObject({ version: 1, content_hash: row.content_hash });
+    expect(h.store.upsertTeamCatalogItem({ ...row, version: 2, content_hash: "y" })).toBe(true);
+  });
+
   it("returns 401 for a bad user key", async () => {
     h = createSkillHarness();
     const saved = await handleTeamCatalogUpsert(upsertBody(), auth, "r", deps(serviceFor({ keys: {} })));
     expect(saved.code).toBe(401);
+  });
+});
+
+describe("team catalog member requests", () => {
+  const keys = {
+    "key-admin": { userId: "user-admin" },
+    "key-admin2": { userId: "user-admin2" },
+    "key-member": { userId: "user-member" },
+    "key-member2": { userId: "user-member2" },
+    "key-out": { userId: "user-out" },
+  };
+  const members = {
+    "team-1:user-admin": { status: "active", role: "admin" },
+    "team-1:user-admin2": { status: "active", role: "admin" },
+    "team-1:user-member": { status: "active", role: "member" },
+    "team-1:user-member2": { status: "active", role: "member" },
+    "team-2:user-admin": { status: "active", role: "member" },
+  };
+  const teams = {
+    "user-admin": [{ team_id: "team-1", status: "active" }, { team_id: "team-2", status: "active" }],
+    "user-member": [{ team_id: "team-1", status: "active" }],
+  };
+
+  type RequestView = {
+    request_id: string;
+    status: string;
+    submitted_by: string;
+    base_version: number;
+    content_hash: string;
+    reject_reason: string | null;
+    result_version: number | null;
+    decided_by: string | null;
+  };
+
+  function reqDeps(core?: () => SkillCore) {
+    return deps(serviceFor({ keys, members, teams }), core);
+  }
+
+  function manifest(description = "plugin desc") {
+    return { path: ".claude-plugin/plugin.json", content: JSON.stringify({ name: "p", description }), encoding: "utf-8" as const };
+  }
+
+  function submitBody(over: Record<string, unknown> = {}) {
+    return {
+      user_key: "key-member",
+      team_id: "team-1",
+      kind: "plugin",
+      name: "tool",
+      files: [manifest(), { path: "bin/run.sh", content: "echo hi\n", encoding: "utf-8", is_executable: true }],
+      ...over,
+    };
+  }
+
+  async function submit(d: SkillRouterDeps, over: Record<string, unknown> = {}): Promise<RequestView> {
+    const res = await handleTeamCatalogRequestSubmit(submitBody(over), auth, "r", d);
+    expect(res.code, JSON.stringify(res)).toBe(0);
+    return (res.data as { request: RequestView }).request;
+  }
+
+  it("registers the six request routes", () => {
+    const table = makeSkillRouteTable();
+    for (const action of ["submit", "list", "get", "approve", "reject", "withdraw"]) {
+      expect(table[`/v3/skill/team-catalog/request/${action}`], action).toBeTypeOf("function");
+    }
+  });
+
+  it("lets a member submit a plugin and refuses a non-member and a skill", async () => {
+    h = createSkillHarness();
+    const d = reqDeps();
+    const request = await submit(d);
+    expect(request).toMatchObject({ status: "pending", submitted_by: "user-member", base_version: 0, reject_reason: null });
+    expect(request.request_id).toMatch(/^tcreq-[0-9A-Za-z]{12}$/);
+    expect((request as unknown as { description: string }).description).toBe("plugin desc");
+
+    const outsider = await handleTeamCatalogRequestSubmit(submitBody({ user_key: "key-out" }), auth, "r", d);
+    expect(outsider.code).toBe(40301);
+    expect(outsider.data).toEqual({ error_code: "TEAM_CATALOG_MEMBER_REQUIRED" });
+    const skill = await handleTeamCatalogRequestSubmit(submitBody({
+      kind: "skill", files: [{ path: "SKILL.md", content: "x", encoding: "utf-8" }],
+    }), auth, "r", d);
+    expect(skill.code).toBe(40001);
+    expect(h.db.prepare("SELECT COUNT(*) AS c FROM team_catalog_items").get()).toEqual({ c: 0 });
+  });
+
+  it("replaces the submitter's earlier pending request for the same plugin only", async () => {
+    h = createSkillHarness();
+    const d = reqDeps();
+    const first = await submit(d);
+    const other = await submit(d, { user_key: "key-member2" });
+    const res = await handleTeamCatalogRequestSubmit(submitBody({ files: [manifest("v2")] }), auth, "r", d);
+    expect((res.data as { replaced_request_ids: string[] }).replaced_request_ids).toEqual([first.request_id]);
+    const statuses = h.db.prepare("SELECT request_id, status FROM team_catalog_requests ORDER BY submitted_at_ms, rowid").all() as Array<{ request_id: string; status: string }>;
+    expect(statuses.find((row) => row.request_id === first.request_id)!.status).toBe("withdrawn");
+    expect(statuses.find((row) => row.request_id === other.request_id)!.status).toBe("pending");
+    expect(statuses.filter((row) => row.status === "pending")).toHaveLength(2);
+  });
+
+  it("lists pending requests for review to admins and own requests to the member", async () => {
+    h = createSkillHarness();
+    const d = reqDeps();
+    const mine = await submit(d);
+    await submit(d, { user_key: "key-member2", name: "other" });
+    const admin = await handleTeamCatalogRequestList({ user_key: "key-admin" }, auth, "r", d);
+    const adminData = admin.data as { review: RequestView[]; mine: RequestView[] };
+    expect(adminData.review.map((row) => row.submitted_by).sort()).toEqual(["user-member", "user-member2"]);
+    expect(adminData.mine).toEqual([]);
+
+    await handleTeamCatalogRequestReject({ user_key: "key-admin", request_id: mine.request_id, reason: "needs a README" }, auth, "r", d);
+    const member = await handleTeamCatalogRequestList({ user_key: "key-member" }, auth, "r", d);
+    const memberData = member.data as { review: RequestView[]; mine: RequestView[] };
+    expect(memberData.review).toEqual([]);
+    expect(memberData.mine).toHaveLength(1);
+    expect(memberData.mine[0]).toMatchObject({ status: "rejected", reject_reason: "needs a README", decided_by: "user-admin" });
+
+    const outsider = await handleTeamCatalogRequestList({ user_key: "key-out", team_id: "team-1" }, auth, "r", d);
+    expect(outsider.code).toBe(40301);
+  });
+
+  it("gives files to an admin and the submitter only", async () => {
+    h = createSkillHarness();
+    const d = reqDeps();
+    const request = await submit(d);
+    for (const key of ["key-admin", "key-member"]) {
+      const got = await handleTeamCatalogRequestGet({ user_key: key, request_id: request.request_id }, auth, "r", d);
+      expect(got.code, key).toBe(0);
+      const files = (got.data as { files: Array<{ path: string; content: string; is_executable: boolean }> }).files;
+      expect(files.map((file) => file.path)).toEqual([".claude-plugin/plugin.json", "bin/run.sh"]);
+      expect(Buffer.from(files[1]!.content, "base64").toString("utf8")).toBe("echo hi\n");
+      expect(files[1]!.is_executable).toBe(true);
+    }
+    const other = await handleTeamCatalogRequestGet({ user_key: "key-member2", request_id: request.request_id }, auth, "r", d);
+    expect(other.data).toEqual({ error_code: "TEAM_CATALOG_REQUEST_FORBIDDEN" });
+    const missing = await handleTeamCatalogRequestGet({ user_key: "key-admin", request_id: "tcreq-AAAAAAAAAAAA" }, auth, "r", d);
+    expect(missing.code).toBe(40401);
+  });
+
+  it("approves into a new catalog version with the submitter as updated_by and the admin as approved_by", async () => {
+    h = createSkillHarness();
+    const d = reqDeps();
+    const request = await submit(d);
+    const denied = await handleTeamCatalogRequestApprove({ user_key: "key-member", request_id: request.request_id }, auth, "r", d);
+    expect(denied.data).toEqual({ error_code: "TEAM_CATALOG_ADMIN_REQUIRED" });
+
+    const approved = await handleTeamCatalogRequestApprove({ user_key: "key-admin", request_id: request.request_id }, auth, "r", d);
+    expect(approved.code).toBe(0);
+    const data = approved.data as { request: RequestView; item: { version: number; updated_by: string; approved_by: string; content_hash: string } };
+    expect(data.item).toMatchObject({ version: 1, updated_by: "user-member", approved_by: "user-admin", content_hash: request.content_hash });
+    expect(data.request).toMatchObject({ status: "approved", decided_by: "user-admin", result_version: 1 });
+
+    const got = await handleTeamCatalogGet({ user_key: "key-member", team_id: "team-1", kind: "plugin", name: "tool" }, auth, "r", d);
+    const files = (got.data as { files: Array<{ path: string; is_executable: boolean }> }).files;
+    expect(files.map((file) => file.path)).toEqual([".claude-plugin/plugin.json", "bin/run.sh"]);
+    expect(files[1]!.is_executable).toBe(true);
+
+    const direct = await handleTeamCatalogUpsert(upsertBody({
+      kind: "plugin", name: "tool", files: [manifest("admin edit")],
+    }), auth, "r", d);
+    expect((direct.data as { item: { version: number; approved_by: string | null } }).item).toMatchObject({ version: 2, approved_by: null });
+
+    const next = await submit(d, { base_version: 2, files: [manifest("member edit")] });
+    const second = await handleTeamCatalogRequestApprove({ user_key: "key-admin", request_id: next.request_id }, auth, "r", d);
+    expect((second.data as { item: { version: number } }).item.version).toBe(3);
+  });
+
+  it("refuses a stale base at submit and at approve without overwriting the catalog", async () => {
+    h = createSkillHarness();
+    const d = reqDeps();
+    const request = await submit(d);
+    await handleTeamCatalogUpsert(upsertBody({ kind: "plugin", name: "tool", files: [manifest("admin first")] }), auth, "r", d);
+
+    const approve = await handleTeamCatalogRequestApprove({ user_key: "key-admin", request_id: request.request_id }, auth, "r", d);
+    expect(approve.code).toBe(40901);
+    expect(approve.data).toMatchObject({
+      error_code: "TEAM_CATALOG_REQUEST_STALE",
+      current_version: 1,
+      request: { status: "stale", request_id: request.request_id },
+    });
+    const item = h.db.prepare("SELECT version, updated_by FROM team_catalog_items WHERE name='tool'").get();
+    expect(item).toEqual({ version: 1, updated_by: "user-admin" });
+
+    const lateSubmit = await handleTeamCatalogRequestSubmit(submitBody({ base_version: 0 }), auth, "r", d);
+    expect(lateSubmit.code).toBe(40901);
+    expect(lateSubmit.data).toMatchObject({ error_code: "TEAM_CATALOG_REQUEST_STALE", current_version: 1 });
+  });
+
+  it("lets exactly one of two concurrent approvals publish", async () => {
+    h = createSkillHarness();
+    const d = reqDeps();
+    const request = await submit(d);
+    const results = await Promise.all([
+      handleTeamCatalogRequestApprove({ user_key: "key-admin", request_id: request.request_id }, auth, "r", d),
+      handleTeamCatalogRequestApprove({ user_key: "key-admin2", request_id: request.request_id }, auth, "r", d),
+    ]);
+    expect(results.map((res) => res.code).sort()).toEqual([0, 40902]);
+    const loser = results.find((res) => res.code === 40902)!;
+    expect(loser.data).toMatchObject({ error_code: "TEAM_CATALOG_REQUEST_NOT_PENDING", request: { status: "approved" } });
+    expect(h.db.prepare("SELECT version FROM team_catalog_items WHERE name='tool'").get()).toEqual({ version: 1 });
+    expect(h.db.prepare("SELECT status, result_version FROM team_catalog_requests").get()).toEqual({ status: "approved", result_version: 1 });
+    // A second process sees the same row: the status test in the UPDATE refuses a second claim.
+    expect(h.store.transitionTeamCatalogRequest(request.request_id, ["pending"], {
+      status: "approved", decided_by: "user-admin2", decided_at_ms: 1,
+    })).toBeNull();
+  });
+
+  it("lets only the submitter withdraw, only while pending", async () => {
+    h = createSkillHarness();
+    const d = reqDeps();
+    const request = await submit(d);
+    const byAdmin = await handleTeamCatalogRequestWithdraw({ user_key: "key-admin", request_id: request.request_id }, auth, "r", d);
+    expect(byAdmin.code).toBe(40301);
+    expect(byAdmin.message).toBe("only the submitter may withdraw a request");
+    const withdrawn = await handleTeamCatalogRequestWithdraw({ user_key: "key-member", request_id: request.request_id }, auth, "r", d);
+    expect((withdrawn.data as { request: RequestView }).request.status).toBe("withdrawn");
+    const again = await handleTeamCatalogRequestWithdraw({ user_key: "key-member", request_id: request.request_id }, auth, "r", d);
+    expect(again.code).toBe(40902);
+    const approve = await handleTeamCatalogRequestApprove({ user_key: "key-admin", request_id: request.request_id }, auth, "r", d);
+    expect(approve.code).toBe(40902);
+    const got = await handleTeamCatalogRequestGet({ user_key: "key-member", request_id: request.request_id }, auth, "r", d);
+    expect((got.data as { files: unknown[] }).files).toEqual([]);
+  });
+
+  it("bounds the reject reason and refuses a reject by a member", async () => {
+    h = createSkillHarness();
+    const d = reqDeps();
+    const request = await submit(d);
+    const long = await handleTeamCatalogRequestReject({ user_key: "key-admin", request_id: request.request_id, reason: "x".repeat(1001) }, auth, "r", d);
+    expect(long.code).toBe(40001);
+    const byMember = await handleTeamCatalogRequestReject({ user_key: "key-member", request_id: request.request_id }, auth, "r", d);
+    expect(byMember.data).toEqual({ error_code: "TEAM_CATALOG_ADMIN_REQUIRED" });
+  });
+
+  it("refuses an unsafe path, a missing manifest, and an oversize package", async () => {
+    h = createSkillHarness();
+    const d = reqDeps();
+    for (const path of ["../escape.sh", "/abs.sh", "C:/x.sh", "a\\b.sh"]) {
+      const res = await handleTeamCatalogRequestSubmit(submitBody({
+        files: [manifest(), { path, content: "x", encoding: "utf-8" }],
+      }), auth, "r", d);
+      expect(res.code, path).toBe(40001);
+    }
+    const zipped = zipSync({ "../plugin.json": strToU8("{}") });
+    const badZip = await handleTeamCatalogRequestSubmit(submitBody({
+      files: undefined, zip_base64: Buffer.from(zipped).toString("base64"),
+    }), auth, "r", d);
+    expect(badZip.code).toBe(40001);
+    const noManifest = await handleTeamCatalogRequestSubmit(submitBody({
+      files: [{ path: "README.md", content: "x", encoding: "utf-8" }],
+    }), auth, "r", d);
+    expect(noManifest.code).toBe(40001);
+
+    const core = limitedCatalogCore();
+    const big = await handleTeamCatalogRequestSubmit(submitBody({
+      files: [{ path: "plugin.json", content: "{\"a\":1}", encoding: "utf-8" }],
+    }), auth, "r", reqDeps(() => core));
+    expect(big.code).toBe(41301);
+    expect(h.db.prepare("SELECT COUNT(*) AS c FROM team_catalog_requests").get()).toEqual({ c: 0 });
+  });
+
+  // ── review fixes ──
+
+  type ItemView = { version: number; updated_by: string; approved_by: string | null; description: string; item_id: string };
+  const stagedFiles = (core: SkillCore, id: string, version = 1) =>
+    (core as unknown as { resources: SkillResourceStore }).resources.listResources(id, version);
+
+  it("denies get and withdraw to a submitter who left the team", async () => {
+    h = createSkillHarness();
+    const request = await submit(reqDeps());
+    const { "team-1:user-member": _left, ...rest } = members;
+    const gone = deps(serviceFor({ keys, members: { ...rest, "team-1:user-member": { status: "removed", role: "member" } }, teams }));
+    const got = await handleTeamCatalogRequestGet({ user_key: "key-member", request_id: request.request_id }, auth, "r", gone);
+    expect(got.code).toBe(40301);
+    expect(got.data).toEqual({ error_code: "TEAM_CATALOG_REQUEST_FORBIDDEN" });
+    const withdrawn = await handleTeamCatalogRequestWithdraw({ user_key: "key-member", request_id: request.request_id }, auth, "r", gone);
+    expect(withdrawn.data).toEqual({ error_code: "TEAM_CATALOG_REQUEST_FORBIDDEN" });
+    expect(h.db.prepare("SELECT status FROM team_catalog_requests").get()).toEqual({ status: "pending" });
+    // An admin of the team still reads it.
+    const byAdmin = await handleTeamCatalogRequestGet({ user_key: "key-admin", request_id: request.request_id }, auth, "r", gone);
+    expect(byAdmin.code).toBe(0);
+  });
+
+  it("keeps versions growing after a delete so a request on the old line is stale", async () => {
+    h = createSkillHarness();
+    const d = reqDeps();
+    const plugin = (text: string) => ({ kind: "plugin", name: "tool", files: [manifest(text)] });
+    await handleTeamCatalogUpsert(upsertBody(plugin("one")), auth, "r", d);
+    await handleTeamCatalogUpsert(upsertBody(plugin("two")), auth, "r", d);
+    const request = await submit(d, { base_version: 2, files: [manifest("member")] });
+
+    const del = await handleTeamCatalogDelete({ user_key: "key-admin", team_id: "team-1", kind: "plugin", name: "tool" }, auth, "r", d);
+    expect(del.code).toBe(0);
+    const again = await handleTeamCatalogUpsert(upsertBody({ ...plugin("fresh"), expected_version: 0 }), auth, "r", d);
+    expect((again.data as { item: ItemView }).item.version).toBe(3);
+
+    const approve = await handleTeamCatalogRequestApprove({ user_key: "key-admin", request_id: request.request_id }, auth, "r", d);
+    expect(approve.code).toBe(40901);
+    expect(approve.data).toMatchObject({ error_code: "TEAM_CATALOG_REQUEST_STALE", current_version: 3 });
+    const old = await handleTeamCatalogUpsert(upsertBody({ ...plugin("late"), expected_version: 2 }), auth, "r", d);
+    expect(old.code).toBe(40901);
+  });
+
+  it("does not leave a half approval when the commit fails and finishes it on retry", async () => {
+    h = createSkillHarness();
+    const d = reqDeps();
+    const request = await submit(d);
+    const spy = vi.spyOn(h.store, "commitTeamCatalogApproval").mockImplementationOnce(() => {
+      throw new Error("crash before commit");
+    });
+    const crashed = await handleTeamCatalogRequestApprove({ user_key: "key-admin", request_id: request.request_id }, auth, "r", d);
+    expect(crashed.code).toBe(50001);
+    spy.mockRestore();
+    expect(h.db.prepare("SELECT status, result_version FROM team_catalog_requests").get()).toEqual({ status: "pending", result_version: null });
+    expect(h.db.prepare("SELECT COUNT(*) AS c FROM team_catalog_items").get()).toEqual({ c: 0 });
+
+    const retry = await handleTeamCatalogRequestApprove({ user_key: "key-admin", request_id: request.request_id }, auth, "r", d);
+    expect(retry.code).toBe(0);
+    expect(h.db.prepare("SELECT status, result_version FROM team_catalog_requests").get()).toEqual({ status: "approved", result_version: 1 });
+    const item = (retry.data as { item: ItemView }).item;
+    expect(await stagedFiles(h.core, request.request_id)).toEqual([]);
+    expect((await stagedFiles(h.core, item.item_id)).map((f) => f.path).sort())
+      .toEqual([".claude-plugin/plugin.json", "bin/run.sh"].map(teamCatalogFileKey).sort());
+  });
+
+  it("finishes a request that an older build left approved without a result version", async () => {
+    h = createSkillHarness();
+    const d = reqDeps();
+    const request = await submit(d);
+    h.db.prepare("UPDATE team_catalog_requests SET status='approved', decided_by='user-admin', decided_at_ms=1").run();
+    const retry = await handleTeamCatalogRequestApprove({ user_key: "key-admin", request_id: request.request_id }, auth, "r", d);
+    expect(retry.code, JSON.stringify(retry)).toBe(0);
+    expect((retry.data as { request: RequestView }).request.result_version).toBe(1);
+    const second = await handleTeamCatalogRequestApprove({ user_key: "key-admin", request_id: request.request_id }, auth, "r", d);
+    expect(second.code).toBe(40902);
+  });
+
+  it("refuses the 11th pending request and frees a slot when one is withdrawn or replaced", async () => {
+    h = createSkillHarness();
+    const d = reqDeps();
+    const ids: string[] = [];
+    for (let i = 0; i < 10; i += 1) ids.push((await submit(d, { name: `tool-${i}` })).request_id);
+    const refused = await handleTeamCatalogRequestSubmit(submitBody({ name: "tool-10" }), auth, "r", d);
+    expect(refused.code).toBe(42901);
+    expect(refused.data).toEqual({ error_code: "TEAM_CATALOG_REQUEST_LIMIT", limit: 10 });
+    expect(h.db.prepare("SELECT COUNT(*) AS c FROM team_catalog_requests").get()).toEqual({ c: 10 });
+    // A resubmission of the same plugin replaces the older request, so it is not a new slot.
+    const replaced = await handleTeamCatalogRequestSubmit(submitBody({ name: "tool-3", files: [manifest("v2")] }), auth, "r", d);
+    expect(replaced.code).toBe(0);
+    // Another submitter has their own budget.
+    expect((await handleTeamCatalogRequestSubmit(submitBody({ user_key: "key-member2", name: "tool-10" }), auth, "r", d)).code).toBe(0);
+    await handleTeamCatalogRequestWithdraw({ user_key: "key-member", request_id: ids[0]! }, auth, "r", d);
+    expect((await handleTeamCatalogRequestSubmit(submitBody({ name: "tool-10" }), auth, "r", d)).code).toBe(0);
+  });
+
+  it("expires pending requests after 30 days on list, submit and approve and deletes their files", async () => {
+    let clock = 1_000_000;
+    h = createSkillHarness({ coreOptions: { now: () => clock } });
+    const d = reqDeps();
+    const day = 24 * 60 * 60 * 1000;
+    const old = await submit(d, { name: "old-a" });
+    const old2 = await submit(d, { name: "old-b" });
+    const old3 = await submit(d, { name: "old-c" });
+    clock += 29 * day;
+    const fresh = await submit(d, { name: "fresh" });
+    expect((await stagedFiles(h.core, old.request_id)).length).toBe(2);
+    clock += 2 * day;
+
+    const listed = await handleTeamCatalogRequestList({ user_key: "key-admin" }, auth, "r", d);
+    const review = (listed.data as { review: RequestView[] }).review;
+    expect(review.map((row) => row.request_id)).toEqual([fresh.request_id]);
+    expect(h.db.prepare("SELECT status FROM team_catalog_requests WHERE request_id=?").get(old.request_id)).toEqual({ status: "expired" });
+    expect(await stagedFiles(h.core, old.request_id)).toEqual([]);
+
+    const approve = await handleTeamCatalogRequestApprove({ user_key: "key-admin", request_id: old2.request_id }, auth, "r", d);
+    expect(approve.code).toBe(40902);
+    expect(approve.data).toMatchObject({ request: { status: "expired" } });
+    // Submit sweeps too: the expired request no longer counts toward the cap.
+    expect(old3.request_id).toBeTruthy();
+    expect(h.db.prepare("SELECT COUNT(*) AS c FROM team_catalog_requests WHERE status='pending'").get()).toEqual({ c: 1 });
+  });
+
+  it("records an approval of identical bytes: attribution only, or a new version for a new description", async () => {
+    h = createSkillHarness();
+    const d = reqDeps();
+    const files = [manifest("same")];
+    await handleTeamCatalogUpsert(upsertBody({ kind: "plugin", name: "tool", description: "same", files }), auth, "r", d);
+
+    const sameDesc = await submit(d, { base_version: 1, files });
+    const first = await handleTeamCatalogRequestApprove({ user_key: "key-admin", request_id: sameDesc.request_id }, auth, "r", d);
+    expect(first.code).toBe(0);
+    const firstData = first.data as { request: RequestView; item: ItemView; unchanged: boolean };
+    expect(firstData.unchanged).toBe(true);
+    expect(firstData.item).toMatchObject({ version: 1, updated_by: "user-member", approved_by: "user-admin" });
+    expect(firstData.request).toMatchObject({ status: "approved", result_version: 1 });
+    expect(h.db.prepare("SELECT version, updated_by, approved_by FROM team_catalog_items").get())
+      .toEqual({ version: 1, updated_by: "user-member", approved_by: "user-admin" });
+
+    const newDesc = await submit(d, { user_key: "key-member2", base_version: 1, description: "new words", files });
+    const second = await handleTeamCatalogRequestApprove({ user_key: "key-admin", request_id: newDesc.request_id }, auth, "r", d);
+    const secondData = second.data as { request: RequestView; item: ItemView; unchanged: boolean };
+    expect(secondData.unchanged).toBe(false);
+    expect(secondData.item).toMatchObject({ version: 2, description: "new words", updated_by: "user-member2", approved_by: "user-admin" });
+    expect(secondData.request.result_version).toBe(2);
+    const got = await handleTeamCatalogGet({ user_key: "key-member", team_id: "team-1", kind: "plugin", name: "tool" }, auth, "r", d);
+    expect((got.data as { files: unknown[] }).files).toHaveLength(1);
+  });
+
+  it("refuses a submit when the catalog moved after the package was staged and removes the staged files", async () => {
+    h = createSkillHarness();
+    const d = reqDeps();
+    const resources = (h.core as unknown as { resources: SkillResourceStore }).resources;
+    const write = resources.writeResource.bind(resources);
+    let moved = false;
+    vi.spyOn(resources, "writeResource").mockImplementation(async (id, version, payload) => {
+      const out = await write(id, version, payload);
+      if (!moved) {
+        moved = true;
+        const row = {
+          item_id: "tcat-race", team_id: "team-1", kind: "plugin" as const, name: "tool", description: "", version: 1,
+          content_hash: "x", file_count: 0, total_bytes: 0, updated_by: "user-admin", approved_by: null,
+          created_at_ms: 1, updated_at_ms: 1, files: [],
+        };
+        expect(h!.store.upsertTeamCatalogItem(row)).toBe(true);
+      }
+      return out;
+    });
+    const res = await handleTeamCatalogRequestSubmit(submitBody({ base_version: 0 }), auth, "r", d);
+    expect(res.code).toBe(40901);
+    expect(res.data).toMatchObject({ error_code: "TEAM_CATALOG_REQUEST_STALE", current_version: 1 });
+    expect(h.db.prepare("SELECT COUNT(*) AS c FROM team_catalog_requests").get()).toEqual({ c: 0 });
+    const writes = vi.mocked(resources.writeResource).mock.calls.map((call) => call[0]);
+    expect(writes.length).toBeGreaterThan(0);
+    for (const id of new Set(writes)) expect(await stagedFiles(h.core, id as string)).toEqual([]);
+  });
+
+  /** Every file on disk under the storage root whose path contains `id`, sidecars included. */
+  const diskFiles = (core: SkillCore, id: string): string[] => {
+    const resources = (core as unknown as { resources: { storage: { getBackend(): unknown } } }).resources;
+    const root = (resources.storage.getBackend() as { rootDir: string }).rootDir;
+    const out: string[] = [];
+    const walk = (dir: string) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) walk(full);
+        else if (full.includes(id)) out.push(full.slice(root.length));
+      }
+    };
+    walk(root);
+    return out;
+  };
+
+  const tricky = [
+    "notes",
+    "notes.meta.json",
+    "notes.meta.json~/child.txt",
+    "dir.meta.json/a.txt",
+    "dir.meta.json/deep/b.meta.json",
+  ];
+  const trickyFile = (path: string) => ({ path, content: `content of ${path}`, encoding: "utf-8" as const });
+
+  it("stores files under hash keys, so metadata-like names and file/dir clashes neither collide nor survive cleanup", async () => {
+    h = createSkillHarness();
+    const d = reqDeps();
+    for (const order of [tricky, [...tricky].reverse()]) {
+      const request = await submit(d, { files: [manifest(), ...order.map(trickyFile)] });
+      const got = await handleTeamCatalogRequestGet({ user_key: "key-admin", request_id: request.request_id }, auth, "r", d);
+      const read = (got.data as { files: Array<{ path: string; content: string }> }).files;
+      for (const name of tricky) {
+        const file = read.find((entry) => entry.path === name);
+        expect(file, name).toBeDefined();
+        expect(Buffer.from(file!.content, "base64").toString("utf8"), name).toBe(`content of ${name}`);
+      }
+      const staged = diskFiles(h.core, request.request_id);
+      expect(staged.length).toBeGreaterThan(0);
+      for (const path of staged) expect(path).not.toMatch(/\/files\/.*\//);
+      await handleTeamCatalogRequestWithdraw({ user_key: "key-member", request_id: request.request_id }, auth, "r", d);
+      expect(diskFiles(h.core, request.request_id)).toEqual([]);
+    }
+    const request = await submit(d, { files: [manifest(), ...tricky.map(trickyFile)] });
+    const approved = await handleTeamCatalogRequestApprove({ user_key: "key-admin", request_id: request.request_id }, auth, "r", d);
+    expect(approved.code).toBe(0);
+    const got = await handleTeamCatalogGet({ user_key: "key-member", team_id: "team-1", kind: "plugin", name: "tool" }, auth, "r", d);
+    const read = (got.data as { files: Array<{ path: string; content: string }> }).files;
+    expect(read.map((file) => file.path).sort()).toEqual([".claude-plugin/plugin.json", ...tricky].sort());
+    for (const name of tricky) {
+      expect(Buffer.from(read.find((file) => file.path === name)!.content, "base64").toString("utf8")).toBe(`content of ${name}`);
+    }
+    const itemId = (approved.data as { item: ItemView }).item.item_id;
+    expect(diskFiles(h.core, request.request_id)).toEqual([]);
+    const del = await handleTeamCatalogDelete({ user_key: "key-admin", team_id: "team-1", kind: "plugin", name: "tool" }, auth, "r", d);
+    expect(del.code).toBe(0);
+    expect(diskFiles(h.core, itemId)).toEqual([]);
+  });
+
+  it("still reads and deletes an item whose manifest has no storage keys (stored under literal paths)", async () => {
+    h = createSkillHarness();
+    const d = reqDeps();
+    const resources = (h.core as unknown as { resources: SkillResourceStore }).resources;
+    const paths = [".claude-plugin/plugin.json", "bin/run.sh"];
+    for (const path of paths) {
+      await resources.writeResource("tcat-legacy", 1, {
+        path,
+        content: path === paths[0] ? JSON.stringify({ name: "p" }) : "echo old\n",
+        encoding: "utf-8",
+        is_executable: path === paths[1],
+      });
+    }
+    const row = {
+      item_id: "tcat-legacy", team_id: "team-1", kind: "plugin" as const, name: "tool", description: "old", version: 1,
+      content_hash: "legacy", file_count: 2, total_bytes: 20, updated_by: "user-admin", approved_by: null,
+      created_at_ms: 1, updated_at_ms: 1,
+      files: paths.map((path) => ({ path, size_bytes: 10, is_executable: path === paths[1] })),
+    };
+    expect(h.store.upsertTeamCatalogItem(row)).toBe(true);
+    const got = await handleTeamCatalogGet({ user_key: "key-member", team_id: "team-1", kind: "plugin", name: "tool" }, auth, "r", d);
+    expect(got.code).toBe(0);
+    const files = (got.data as { files: Array<{ path: string; content: string; is_executable: boolean }> }).files;
+    expect(files.map((file) => file.path)).toEqual(paths);
+    expect(Buffer.from(files[1]!.content, "base64").toString("utf8")).toBe("echo old\n");
+    expect(files[1]!.is_executable).toBe(true);
+    const del = await handleTeamCatalogDelete({ user_key: "key-admin", team_id: "team-1", kind: "plugin", name: "tool" }, auth, "r", d);
+    expect(del.code).toBe(0);
+    expect(diskFiles(h.core, "tcat-legacy")).toEqual([]);
+  });
+
+  it("deletes the staged files that a crash left behind after the approval commit, once", async () => {
+    h = createSkillHarness();
+    const d = reqDeps();
+    const request = await submit(d, { files: [manifest(), ...tricky.map(trickyFile)] });
+    const core = h.core as unknown as { removeRequestBytes(r: unknown): Promise<void> };
+    vi.spyOn(core, "removeRequestBytes").mockRejectedValueOnce(new Error("process died after commit"));
+    const approved = await handleTeamCatalogRequestApprove({ user_key: "key-admin", request_id: request.request_id }, auth, "r", d);
+    expect(approved.code).not.toBe(0);
+    expect(h.db.prepare("SELECT status, result_version FROM team_catalog_requests").get()).toEqual({ status: "approved", result_version: 1 });
+    expect(diskFiles(h.core, request.request_id).length).toBeGreaterThan(0);
+
+    const resources = (h.core as unknown as { resources: SkillResourceStore }).resources;
+    const remove = vi.spyOn(resources, "removeResource");
+    const listed = await handleTeamCatalogRequestList({ user_key: "key-member" }, auth, "r", d);
+    expect(listed.code).toBe(0);
+    expect(diskFiles(h.core, request.request_id)).toEqual([]);
+    expect(h.db.prepare("SELECT manifest_json FROM team_catalog_requests").get()).toEqual({ manifest_json: "[]" });
+    const removed = remove.mock.calls.length;
+    expect(removed).toBe(tricky.length + 1);
+    await handleTeamCatalogRequestList({ user_key: "key-member" }, auth, "r", d);
+    expect(remove.mock.calls.length).toBe(removed);
+    // The published item keeps its own files.
+    const { item_id: itemId } = h.db.prepare("SELECT item_id FROM team_catalog_items").get() as { item_id: string };
+    expect(diskFiles(h.core, itemId).length).toBeGreaterThan(0);
+  });
+
+  it("answers get, withdraw and reject as expired for a pending request older than 30 days", async () => {
+    let clock = 1_000_000;
+    h = createSkillHarness({ coreOptions: { now: () => clock } });
+    const d = reqDeps();
+    const day = 24 * 60 * 60 * 1000;
+    const a = await submit(d, { name: "old-a" });
+    const b = await submit(d, { name: "old-b" });
+    const c = await submit(d, { name: "old-c" });
+    clock += 31 * day;
+
+    const got = await handleTeamCatalogRequestGet({ user_key: "key-member", request_id: a.request_id }, auth, "r", d);
+    expect(got.code).toBe(0);
+    expect(got.data).toMatchObject({ request: { status: "expired" }, files: [] });
+    expect(diskFiles(h.core, a.request_id)).toEqual([]);
+
+    const withdrawn = await handleTeamCatalogRequestWithdraw({ user_key: "key-member", request_id: b.request_id }, auth, "r", d);
+    expect(withdrawn.code).toBe(40902);
+    expect(withdrawn.data).toMatchObject({ request: { status: "expired" } });
+    const rejected = await handleTeamCatalogRequestReject({ user_key: "key-admin", request_id: c.request_id, reason: "no" }, auth, "r", d);
+    expect(rejected.code).toBe(40902);
+    expect(h.db.prepare("SELECT status FROM team_catalog_requests ORDER BY request_id").all().map((row) => (row as { status: string }).status))
+      .toEqual(["expired", "expired", "expired"]);
+  });
+
+  it("purges closed requests and their manifests 90 days after the decision, and keeps pending ones", async () => {
+    let clock = 1_000_000;
+    h = createSkillHarness({ coreOptions: { now: () => clock } });
+    const d = reqDeps();
+    const day = 24 * 60 * 60 * 1000;
+    const withdrawn = await submit(d, { name: "gone" });
+    await handleTeamCatalogRequestWithdraw({ user_key: "key-member", request_id: withdrawn.request_id }, auth, "r", d);
+    const rejected = await submit(d, { name: "no" });
+    await handleTeamCatalogRequestReject({ user_key: "key-admin", request_id: rejected.request_id }, auth, "r", d);
+    const approved = await submit(d, { name: "yes" });
+    await handleTeamCatalogRequestApprove({ user_key: "key-admin", request_id: approved.request_id }, auth, "r", d);
+    const expiring = await submit(d, { name: "idle" });
+    clock += 89 * day;
+    const live = await submit(d, { name: "live" });
+    const count = () => (h!.db.prepare("SELECT COUNT(*) AS c FROM team_catalog_requests").get() as { c: number }).c;
+    // 89 days after the decisions: closed rows stay; the idle one expired at day 89 of its life.
+    await handleTeamCatalogRequestList({ user_key: "key-admin" }, auth, "r", d);
+    expect(count()).toBe(5);
+    clock += 2 * day;
+    const listed = await handleTeamCatalogRequestList({ user_key: "key-admin" }, auth, "r", d);
+    const rows = h.db.prepare("SELECT request_id, status FROM team_catalog_requests ORDER BY request_id").all() as Array<{ request_id: string; status: string }>;
+    // withdrawn, rejected and approved are 91 days old and gone. The idle one expired at day 89 and stays.
+    expect(rows.map((row) => row.request_id).sort()).toEqual([expiring.request_id, live.request_id].sort());
+    expect(rows.find((row) => row.request_id === expiring.request_id)?.status).toBe("expired");
+    expect((listed.data as { review: RequestView[] }).review.map((row) => row.request_id)).toEqual([live.request_id]);
+    expect(h.db.prepare("SELECT COUNT(*) AS c FROM team_catalog_items").get()).toEqual({ c: 1 });
+  });
+
+  it("lists own requests only for teams where the caller is still an active member", async () => {
+    h = createSkillHarness();
+    const request = await submit(reqDeps());
+    const before = await handleTeamCatalogRequestList({ user_key: "key-member" }, auth, "r", reqDeps());
+    expect((before.data as { mine: RequestView[] }).mine.map((row) => row.request_id)).toEqual([request.request_id]);
+    const left = deps(serviceFor({
+      keys,
+      members: { ...members, "team-1:user-member": { status: "removed", role: "member" } },
+      teams,
+    }));
+    const after = await handleTeamCatalogRequestList({ user_key: "key-member" }, auth, "r", left);
+    expect(after.code).toBe(0);
+    expect(after.data).toEqual({ review: [], mine: [] });
+  });
+
+  it("preserves existing catalog description when an update request omits description", async () => {
+    h = createSkillHarness();
+    const d = reqDeps();
+    const noDescManifest = { path: ".claude-plugin/plugin.json", content: JSON.stringify({ name: "p" }), encoding: "utf-8" as const };
+    const initialFiles = [noDescManifest, { path: "bin/run.sh", content: "echo v1\n", encoding: "utf-8" as const, is_executable: true }];
+    const up = await handleTeamCatalogUpsert({
+      user_key: "key-admin",
+      team_id: "team-1",
+      kind: "plugin",
+      name: "tool",
+      description: "kept description",
+      files: initialFiles,
+    }, auth, "r", d);
+    expect(up.code).toBe(0);
+
+    const sameReq = await submit(d, { base_version: 1, files: initialFiles });
+    const sameApproved = await handleTeamCatalogRequestApprove({ user_key: "key-admin", request_id: sameReq.request_id }, auth, "r", d);
+    expect(sameApproved.code).toBe(0);
+    expect(sameApproved.data).toMatchObject({
+      unchanged: true,
+      item: { version: 1, description: "kept description" },
+    });
+
+    const changedFiles = [noDescManifest, { path: "bin/run.sh", content: "echo v2\n", encoding: "utf-8" as const, is_executable: true }];
+    const updateReq = await submit(d, { base_version: 1, files: changedFiles });
+    const updateApproved = await handleTeamCatalogRequestApprove({ user_key: "key-admin", request_id: updateReq.request_id }, auth, "r", d);
+    expect(updateApproved.code).toBe(0);
+    expect(updateApproved.data).toMatchObject({
+      unchanged: false,
+      item: { version: 2, description: "kept description" },
+    });
+  });
+
+  it("serializes getTeamCatalogRequest with concurrent withdraw so staged files are not unlinked mid-read", async () => {
+    h = createSkillHarness();
+    const d = reqDeps();
+    const request = await submit(d);
+    const origRead = h.resources.readResource.bind(h.resources);
+    let releaseRead!: () => void;
+    let firstReadStarted!: () => void;
+    const started = new Promise<void>((resolve) => { firstReadStarted = resolve; });
+    const gate = new Promise<void>((resolve) => { releaseRead = resolve; });
+    let paused = false;
+    vi.spyOn(h.resources, "readResource").mockImplementation(async (...args) => {
+      if (!paused) {
+        paused = true;
+        firstReadStarted();
+        await gate;
+      }
+      return origRead(...args);
+    });
+
+    const getPromise = h.core.getTeamCatalogRequest(request.request_id);
+    await started;
+    const withdrawPromise = h.core.withdrawTeamCatalogRequest({ request_id: request.request_id, withdrawn_by: "user-member" });
+    releaseRead();
+
+    const [got, withdrawn] = await Promise.all([getPromise, withdrawPromise]);
+    expect(got?.request.status).toBe("pending");
+    expect(got?.files.length).toBe(2);
+    expect(withdrawn.status).toBe("withdrawn");
+    const after = await h.core.getTeamCatalogRequest(request.request_id);
+    expect(after?.request.status).toBe("withdrawn");
+    expect(after?.files).toEqual([]);
   });
 });

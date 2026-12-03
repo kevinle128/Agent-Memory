@@ -129,6 +129,7 @@ data/tdai-memory.db
 # Test coverage output
 coverage/
 **/coverage/
+MemoryCore/test-data/
 
 # Local project docs (generated, not for VCS)
 .local-docs/
