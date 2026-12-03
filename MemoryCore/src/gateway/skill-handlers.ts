@@ -2298,8 +2298,11 @@ async function loadCatalogRequest(
   };
 }
 
-function requestForbidden(requestId: string): ApiResponseEnvelope {
-  return errorEnvelope(40301, "only the submitter or a team admin may do this", requestId, {
+function requestForbidden(
+  requestId: string,
+  message = "only the submitter or a team admin may do this",
+): ApiResponseEnvelope {
+  return errorEnvelope(40301, message, requestId, {
     error_code: "TEAM_CATALOG_REQUEST_FORBIDDEN",
   });
 }
@@ -2477,7 +2480,7 @@ export async function handleTeamCatalogRequestWithdraw(
   try {
     const access = await loadCatalogRequest(parsed.data.request_id, caller, loaded.core, requestId);
     if (!access.ok) return access.envelope;
-    if (!access.isSubmitter) return requestForbidden(requestId);
+    if (!access.isSubmitter) return requestForbidden(requestId, "only the submitter may withdraw a request");
     const request = await loaded.core.withdrawTeamCatalogRequest({
       request_id: parsed.data.request_id,
       withdrawn_by: caller.userId,

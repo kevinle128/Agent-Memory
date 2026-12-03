@@ -186,10 +186,11 @@ export interface TeamCatalogStore {
   getTeamCatalogItem(teamId: string, kind: TeamCatalogKind, name: string): TeamCatalogRecord | null;
   listTeamCatalogItems(teamIds: string[], kind?: TeamCatalogKind): TeamCatalogRecord[];
   /**
-   * Insert version 1, or move an existing row from `row.version - 1` to `row.version`.
-   * Returns false and writes nothing when the stored version is not `row.version - 1`.
+   * Insert a new item at `floor + 1` (1 when never deleted), or move an existing row from
+   * `row.version - 1` to `row.version`. When `baseVersion` is given, 0 requires an absent row
+   * and > 0 requires an existing row at `baseVersion`. Returns false and writes nothing on mismatch.
    */
-  upsertTeamCatalogItem(row: TeamCatalogRecord): boolean;
+  upsertTeamCatalogItem(row: TeamCatalogRecord, baseVersion?: number): boolean;
   /** Deletes the row and keeps its version as the floor of the name, so a recreated item continues after it. */
   deleteTeamCatalogItem(teamId: string, kind: TeamCatalogKind, name: string): boolean;
   /** Highest version a deleted item of this name reached; 0 when none was deleted. */

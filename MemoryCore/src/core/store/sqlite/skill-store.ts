@@ -1091,31 +1091,53 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
     return rows.map(toTeamCatalogRecord);
   }
 
-  upsertTeamCatalogItem(row: TeamCatalogRecord): boolean {
-    return this.writeTeamCatalogRow(row);
+  upsertTeamCatalogItem(row: TeamCatalogRecord, baseVersion?: number): boolean {
+    return this.immediate(() => this.writeTeamCatalogRow(row, baseVersion));
   }
 
   /**
-   * The WHERE on DO UPDATE makes the version check and the write one statement, so two writers
-   * that read the same version cannot both advance it.
+   * Enforces compare-and-set for both existing-row updates and absent-row inserts (checking
+   * `team_catalog_version_floor`). Callers must run inside a write transaction.
    */
-  private writeTeamCatalogRow(row: TeamCatalogRecord): boolean {
-    const result = this.db.prepare(
+  private writeTeamCatalogRow(row: TeamCatalogRecord, baseVersion?: number): boolean {
+    const manifestJson = JSON.stringify(row.files);
+    if (baseVersion === undefined || baseVersion > 0) {
+      if (baseVersion !== undefined && row.version !== baseVersion + 1) return false;
+      const updated = this.db.prepare(
+        `UPDATE team_catalog_items
+            SET description=?, version=?, content_hash=?, file_count=?, total_bytes=?,
+                manifest_json=?, updated_by=?, approved_by=?, updated_at_ms=?
+          WHERE team_id=? AND kind=? AND name=? AND version=?`,
+      ).run(
+        row.description,
+        row.version,
+        row.content_hash,
+        row.file_count,
+        row.total_bytes,
+        manifestJson,
+        row.updated_by,
+        row.approved_by,
+        row.updated_at_ms,
+        row.team_id,
+        row.kind,
+        row.name,
+        row.version - 1,
+      );
+      if ((updated.changes ?? 0) > 0) return true;
+      if (baseVersion !== undefined) return false;
+    }
+    const inserted = this.db.prepare(
       `INSERT INTO team_catalog_items (
          item_id, team_id, kind, name, description, version, content_hash, file_count, total_bytes,
          manifest_json, updated_by, approved_by, created_at_ms, updated_at_ms
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(team_id, kind, name) DO UPDATE SET
-         description=excluded.description,
-         version=excluded.version,
-         content_hash=excluded.content_hash,
-         file_count=excluded.file_count,
-         total_bytes=excluded.total_bytes,
-         manifest_json=excluded.manifest_json,
-         updated_by=excluded.updated_by,
-         approved_by=excluded.approved_by,
-         updated_at_ms=excluded.updated_at_ms
-       WHERE team_catalog_items.version = excluded.version - 1`,
+       )
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        WHERE NOT EXISTS (
+          SELECT 1 FROM team_catalog_items WHERE team_id=? AND kind=? AND name=?
+        )
+          AND COALESCE((
+            SELECT version FROM team_catalog_version_floor WHERE team_id=? AND kind=? AND name=?
+          ), 0) = ? - 1`,
     ).run(
       row.item_id,
       row.team_id,
@@ -1126,13 +1148,20 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
       row.content_hash,
       row.file_count,
       row.total_bytes,
-      JSON.stringify(row.files),
+      manifestJson,
       row.updated_by,
       row.approved_by,
       row.created_at_ms,
       row.updated_at_ms,
+      row.team_id,
+      row.kind,
+      row.name,
+      row.team_id,
+      row.kind,
+      row.name,
+      row.version,
     );
-    return (result.changes ?? 0) > 0;
+    return (inserted.changes ?? 0) > 0;
   }
 
   deleteTeamCatalogItem(teamId: string, kind: TeamCatalogKind, name: string): boolean {
@@ -1240,6 +1269,10 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
   commitTeamCatalogApproval(input: TeamCatalogApprovalCommit): "ok" | "stale" | "not_pending" {
     try {
       return this.immediate(() => {
+        const reqRow = this.db.prepare(
+          "SELECT base_version FROM team_catalog_requests WHERE request_id=?",
+        ).get(input.request_id) as { base_version: number } | undefined;
+        if (!reqRow) return "not_pending";
         const claimed = this.db.prepare(
           `UPDATE team_catalog_requests
               SET status='approved', decided_by=?, decided_at_ms=?, result_version=?
@@ -1247,7 +1280,7 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
         ).run(input.decided_by, input.decided_at_ms, input.item.version, input.request_id);
         if ((claimed.changes ?? 0) === 0) return "not_pending";
         const wrote = input.advance
-          ? this.writeTeamCatalogRow(input.item)
+          ? this.writeTeamCatalogRow(input.item, Number(reqRow.base_version))
           : (this.db.prepare(
             `UPDATE team_catalog_items SET updated_by=?, approved_by=?, updated_at_ms=?
               WHERE item_id=? AND version=?`,

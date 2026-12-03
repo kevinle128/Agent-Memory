@@ -720,6 +720,7 @@ describe("team catalog member requests", () => {
     const request = await submit(d);
     const byAdmin = await handleTeamCatalogRequestWithdraw({ user_key: "key-admin", request_id: request.request_id }, auth, "r", d);
     expect(byAdmin.code).toBe(40301);
+    expect(byAdmin.message).toBe("only the submitter may withdraw a request");
     const withdrawn = await handleTeamCatalogRequestWithdraw({ user_key: "key-member", request_id: request.request_id }, auth, "r", d);
     expect((withdrawn.data as { request: RequestView }).request.status).toBe("withdrawn");
     const again = await handleTeamCatalogRequestWithdraw({ user_key: "key-member", request_id: request.request_id }, auth, "r", d);
@@ -1123,5 +1124,71 @@ describe("team catalog member requests", () => {
     const after = await handleTeamCatalogRequestList({ user_key: "key-member" }, auth, "r", left);
     expect(after.code).toBe(0);
     expect(after.data).toEqual({ review: [], mine: [] });
+  });
+
+  it("preserves existing catalog description when an update request omits description", async () => {
+    h = createSkillHarness();
+    const d = reqDeps();
+    const noDescManifest = { path: ".claude-plugin/plugin.json", content: JSON.stringify({ name: "p" }), encoding: "utf-8" as const };
+    const initialFiles = [noDescManifest, { path: "bin/run.sh", content: "echo v1\n", encoding: "utf-8" as const, is_executable: true }];
+    const up = await handleTeamCatalogUpsert({
+      user_key: "key-admin",
+      team_id: "team-1",
+      kind: "plugin",
+      name: "tool",
+      description: "kept description",
+      files: initialFiles,
+    }, auth, "r", d);
+    expect(up.code).toBe(0);
+
+    const sameReq = await submit(d, { base_version: 1, files: initialFiles });
+    const sameApproved = await handleTeamCatalogRequestApprove({ user_key: "key-admin", request_id: sameReq.request_id }, auth, "r", d);
+    expect(sameApproved.code).toBe(0);
+    expect(sameApproved.data).toMatchObject({
+      unchanged: true,
+      item: { version: 1, description: "kept description" },
+    });
+
+    const changedFiles = [noDescManifest, { path: "bin/run.sh", content: "echo v2\n", encoding: "utf-8" as const, is_executable: true }];
+    const updateReq = await submit(d, { base_version: 1, files: changedFiles });
+    const updateApproved = await handleTeamCatalogRequestApprove({ user_key: "key-admin", request_id: updateReq.request_id }, auth, "r", d);
+    expect(updateApproved.code).toBe(0);
+    expect(updateApproved.data).toMatchObject({
+      unchanged: false,
+      item: { version: 2, description: "kept description" },
+    });
+  });
+
+  it("serializes getTeamCatalogRequest with concurrent withdraw so staged files are not unlinked mid-read", async () => {
+    h = createSkillHarness();
+    const d = reqDeps();
+    const request = await submit(d);
+    const origRead = h.resources.readResource.bind(h.resources);
+    let releaseRead!: () => void;
+    let firstReadStarted!: () => void;
+    const started = new Promise<void>((resolve) => { firstReadStarted = resolve; });
+    const gate = new Promise<void>((resolve) => { releaseRead = resolve; });
+    let paused = false;
+    vi.spyOn(h.resources, "readResource").mockImplementation(async (...args) => {
+      if (!paused) {
+        paused = true;
+        firstReadStarted();
+        await gate;
+      }
+      return origRead(...args);
+    });
+
+    const getPromise = h.core.getTeamCatalogRequest(request.request_id);
+    await started;
+    const withdrawPromise = h.core.withdrawTeamCatalogRequest({ request_id: request.request_id, withdrawn_by: "user-member" });
+    releaseRead();
+
+    const [got, withdrawn] = await Promise.all([getPromise, withdrawPromise]);
+    expect(got?.request.status).toBe("pending");
+    expect(got?.files.length).toBe(2);
+    expect(withdrawn.status).toBe("withdrawn");
+    const after = await h.core.getTeamCatalogRequest(request.request_id);
+    expect(after?.request.status).toBe("withdrawn");
+    expect(after?.files).toEqual([]);
   });
 });

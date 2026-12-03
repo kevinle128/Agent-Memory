@@ -1062,7 +1062,7 @@ export class SkillCore {
       updated_at_ms: now,
       files: metas,
     };
-    if (!store.upsertTeamCatalogItem(record)) {
+    if (!store.upsertTeamCatalogItem(record, currentVersion)) {
       // Another process moved the row after our read. A new item_id holds only our bytes, so drop them;
       // for an existing item the winner may own the next version key, and the next write clears leftovers.
       if (!existing) await this.removeCatalogVersion(itemId, version);
@@ -1103,6 +1103,12 @@ export class SkillCore {
     const files = await this.loadCatalogPackage(input.kind, input);
     return this.serializeCatalogWrite(async () => {
       await this.sweepRequests();
+      const existing = store.getTeamCatalogItem(input.team_id, input.kind, input.name);
+      const description = input.description !== undefined
+        ? input.description
+        : existing
+          ? existing.description
+          : describeTeamCatalogPackage(input.kind, files);
       const requestId = `tcreq-${randomBase62(12)}`;
       let record: TeamCatalogRequestRecord;
       let replaced: string[];
@@ -1113,7 +1119,7 @@ export class SkillCore {
           team_id: input.team_id,
           kind: input.kind,
           name: input.name,
-          description: input.description ?? describeTeamCatalogPackage(input.kind, files),
+          description,
           content_hash: teamCatalogContentHash(files),
           file_count: metas.length,
           total_bytes: metas.reduce((sum, file) => sum + file.size_bytes, 0),
@@ -1174,11 +1180,16 @@ export class SkillCore {
     files: Array<{ path: string; content: string; encoding: "base64"; size_bytes: number; is_executable: boolean }>;
   } | null> {
     const store = this.requireTeamCatalogStore();
-    await this.serializeCatalogWrite(() => this.sweepRequests());
-    const found = store.getTeamCatalogRequest(requestId);
-    if (!found) return null;
-    if (found.status !== "pending") return { request: teamCatalogRequestSummary(found), files: [] };
-    return { request: teamCatalogRequestSummary(found), files: await this.readCatalogFiles(found.request_id, 1, found.files) };
+    return this.serializeCatalogWrite(async () => {
+      await this.sweepRequests();
+      const found = store.getTeamCatalogRequest(requestId);
+      if (!found) return null;
+      if (found.status !== "pending") return { request: teamCatalogRequestSummary(found), files: [] };
+      return {
+        request: teamCatalogRequestSummary(found),
+        files: await this.readCatalogFiles(found.request_id, 1, found.files),
+      };
+    });
   }
 
   /**

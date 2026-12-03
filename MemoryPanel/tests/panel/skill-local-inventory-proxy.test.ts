@@ -63,15 +63,19 @@ describe('local inventory proxy user key', () => {
 describe('skill proxy body limit', () => {
   const headers = { 'content-type': 'application/json', 'x-tdai-service-id': 'default', 'x-tdai-user-key': 'header-key' };
 
-  it('answers 413 and does not call Core when a chunked body passes the limit, without reading the rest', async () => {
+  it('answers 413 and does not call Core when a chunked body passes the limit, without reading the rest or cancelling the stream', async () => {
     const invoke = vi.fn();
     const api = proxyApp(invoke, 64);
     let pulled = 0;
+    let cancelled = false;
     const stream = new ReadableStream<Uint8Array>({
       pull(controller) {
         pulled += 1;
         controller.enqueue(new TextEncoder().encode('x'.repeat(40)));
         if (pulled > 1000) controller.close();
+      },
+      cancel() {
+        cancelled = true;
       },
     });
     const res = await api.request('/skill/team-catalog/request/submit', {
@@ -81,9 +85,11 @@ describe('skill proxy body limit', () => {
       duplex: 'half',
     } as RequestInit);
     expect(res.status).toBe(413);
+    expect(res.headers.get('connection')).toBe('close');
     expect(((await res.json()) as { message: string }).message).toContain('BODY_TOO_LARGE');
     expect(invoke).not.toHaveBeenCalled();
     expect(pulled).toBeLessThan(10);
+    expect(cancelled).toBe(false);
   });
 
   it('answers 413 for an oversize declared length and forwards a body at the limit', async () => {

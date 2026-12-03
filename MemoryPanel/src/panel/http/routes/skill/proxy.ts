@@ -28,15 +28,18 @@ async function readJsonBody(req: Request, maxBytes: number): Promise<Record<stri
   let received = 0;
   if (req.body) {
     const reader = req.body.getReader();
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      received += value.byteLength;
-      if (received > maxBytes) {
-        await reader.cancel().catch(() => undefined);
-        return null;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        received += value.byteLength;
+        if (received > maxBytes) {
+          return null;
+        }
+        chunks.push(value);
       }
-      chunks.push(value);
+    } finally {
+      reader.releaseLock();
     }
   }
   try {
@@ -62,6 +65,7 @@ export function registerSkillProxyRoutes(api: Hono, deps: PanelDeps): void {
 
     const parsedBody = await readJsonBody(c.req.raw, deps.config.skillMaxBodyBytes);
     if (parsedBody === null) {
+      c.header('Connection', 'close');
       return respondControlError(c, 413, `BODY_TOO_LARGE (max ${deps.config.skillMaxBodyBytes} bytes)`);
     }
     let body = parsedBody;

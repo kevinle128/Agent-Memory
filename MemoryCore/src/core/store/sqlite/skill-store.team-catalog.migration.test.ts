@@ -97,4 +97,77 @@ describe("SqliteSkillStore.init adds team catalog and usage tables on an old dat
     expect(store.getTeamCatalogVersionFloor("t", "plugin", "p")).toBe(3);
     expect(db.prepare("SELECT name FROM sqlite_master WHERE name='idx_team_catalog_request_age'").get()).toBeTruthy();
   });
+
+  it("enforces version and version-floor checks when no row exists in team_catalog_items", () => {
+    db = new DatabaseSync(":memory:");
+    db.exec(OLD_SKILLS_DDL);
+    const store = new SqliteSkillStore({ db, dimensions: 0 });
+    store.init();
+
+    const makeRow = (version: number) => ({
+      item_id: `tcat-v${version}`,
+      team_id: "t",
+      kind: "plugin" as const,
+      name: "p",
+      description: "d",
+      version,
+      content_hash: `h${version}`,
+      file_count: 1,
+      total_bytes: 2,
+      updated_by: "u",
+      approved_by: null,
+      created_at_ms: 1,
+      updated_at_ms: 2,
+      files: [],
+    });
+
+    // Empty table: version > 1 must be rejected.
+    expect(store.upsertTeamCatalogItem(makeRow(3))).toBe(false);
+    expect(store.getTeamCatalogItem("t", "plugin", "p")).toBeNull();
+
+    // Create v1, then delete it so floor = 1 and row is absent.
+    expect(store.upsertTeamCatalogItem(makeRow(1), 0)).toBe(true);
+    expect(store.deleteTeamCatalogItem("t", "plugin", "p")).toBe(true);
+    expect(store.getTeamCatalogVersionFloor("t", "plugin", "p")).toBe(1);
+
+    // Stale create (v1 below floor) and stale update (baseVersion = 1 on absent row) must fail.
+    expect(store.upsertTeamCatalogItem(makeRow(1))).toBe(false);
+    expect(store.upsertTeamCatalogItem(makeRow(2), 1)).toBe(false);
+    expect(store.getTeamCatalogItem("t", "plugin", "p")).toBeNull();
+
+    // Recreate at floor + 1 with baseVersion = 0 succeeds.
+    expect(store.upsertTeamCatalogItem(makeRow(2), 0)).toBe(true);
+    expect(store.getTeamCatalogItem("t", "plugin", "p")?.version).toBe(2);
+
+    // Submit a request based on v2, then delete v2 (floor = 2, row absent): approval must be stale.
+    const inserted = store.insertTeamCatalogRequest({
+      request_id: "tcreq-stale",
+      team_id: "t",
+      kind: "plugin",
+      name: "p",
+      description: "d",
+      content_hash: "h3",
+      file_count: 1,
+      total_bytes: 2,
+      base_version: 2,
+      submitted_by: "u",
+      submitted_at_ms: 10,
+      status: "pending",
+      decided_by: null,
+      decided_at_ms: null,
+      reject_reason: null,
+      result_version: null,
+      files: [],
+    }, 10);
+    expect(inserted).toEqual({ ok: true, replaced: [] });
+    expect(store.deleteTeamCatalogItem("t", "plugin", "p")).toBe(true);
+    expect(store.commitTeamCatalogApproval({
+      item: makeRow(3),
+      advance: true,
+      request_id: "tcreq-stale",
+      decided_by: "admin",
+      decided_at_ms: 20,
+    })).toBe("stale");
+    expect(store.getTeamCatalogItem("t", "plugin", "p")).toBeNull();
+  });
 });
