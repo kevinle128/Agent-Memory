@@ -556,12 +556,14 @@ export async function runCodexPipeline(
   // no team pool serves this client; the request then runs as before.
   const spaceIdForTeam = extractSpaceIdFromPath(path) ?? "";
   const teamSession = sessionId ? { keyId: `${agent}:${sessionId}`, agentSource: agent, sessionId } : null;
-  const sessionInitMayRun = config.sessionInit?.enabled === true && sessionId !== null && !isAuxiliary && !isWsWarmup;
+  const sessionInitMayRun = config.sessionInit?.enabled === true && sessionId !== null && !isAuxiliary;
   const requestTeam = isLegacyProxyPath(path) ? null : await resolveRequestTeam({
     config, spaceId: spaceIdForTeam, userId, userKey: apiKey, agentSource: agent, session: teamSession,
     lcHeaders: headers, model: body.model, sessionInitMayRun,
   });
-  const requestTeamError = immediateTeamError(requestTeam);
+  const requestTeamError = isWsWarmup && requestTeam?.kind === "error"
+    ? requestTeam
+    : immediateTeamError(requestTeam);
   if (requestTeamError) return teamErrorResponse(c, "anthropic", requestTeamError);
 
   // `<source>/<model>` of a multi-source agent. Returns `none` before any other work for every
@@ -628,7 +630,7 @@ export async function runCodexPipeline(
   // alias rewrite, the client's model name goes upstream unchanged. Auxiliary requests use the
   // pool too, so the pool check does not depend on the gate being skipped for them.
   let _codexIsPool = false;
-  const gateDeferred = teamMayChangeInInit(requestTeam, sessionInitMayRun);
+  const gateDeferred = teamMayChangeInInit(requestTeam, sessionInitMayRun && !isWsWarmup);
   if (codexAgent.stageGates.modelGate) {
     try {
       const { getInstanceUpstreamConfigs, resolveForAgent, shouldOverride } =

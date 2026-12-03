@@ -654,5 +654,92 @@ describe("codex WebSocket through the pool", () => {
       relay(from as unknown as WebSocket, slow as unknown as WebSocket, Buffer.from("x"), false);
       expect(calls).toEqual(["resume", "pause"]);
     });
+
+    it("does not resume the sender in relay when canResume returns false", () => {
+      const calls: string[] = [];
+      const to = { readyState: WebSocket.OPEN, bufferedAmount: 0, send: (_d: Buffer, _o: unknown, cb: () => void) => { cb(); } };
+      const from = { pause: () => calls.push("pause"), resume: () => calls.push("resume") };
+      relay(from as unknown as WebSocket, to as unknown as WebSocket, Buffer.from("x"), false, () => false);
+      expect(calls).toEqual([]);
+      relay(from as unknown as WebSocket, to as unknown as WebSocket, Buffer.from("x"), false, () => true);
+      expect(calls).toEqual(["resume"]);
+    });
+
+    it("sends close code 1013 when upstream closes during a confirmed reportLimit check", async () => {
+      const checkedAt = Date.now();
+      let releaseCheck!: () => void;
+      let markCheckStarted!: () => void;
+      const checkStarted = new Promise<void>((resolve) => { markCheckStarted = resolve; });
+      const checkGate = new Promise<void>((resolve) => { releaseCheck = resolve; });
+      await boot({
+        core: async (call) => {
+          if (call.url.endsWith("/check-usage")) {
+            markCheckStarted();
+            await checkGate;
+            return new Response(JSON.stringify({
+              code: 0,
+              data: {
+                failed: false,
+                account: {
+                  status: "exhausted",
+                  exhausted_until: checkedAt + HOUR,
+                  usage_updated_at: checkedAt,
+                  usage: {
+                    windows: [{ window_id: "5h", used_pct: 100, resets_at: checkedAt + HOUR, source: "usage_api", observed_at: checkedAt, model_scope: "gpt-5.5" }],
+                  },
+                },
+              },
+            }), { status: 200, headers: { "content-type": "application/json" } });
+          }
+          return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200, headers: { "content-type": "application/json" } });
+        },
+      });
+      provider!.onCreate = (upWs) => {
+        upWs.send(JSON.stringify({ type: "error", status: 429, error: { type: "usage_limit_reached", resets_at: Math.floor(Date.now() / 1000) + 600 } }));
+        upWs.close(1000, "provider closing");
+      };
+      const ws = await connect();
+      const events: string[] = [];
+      ws.on("message", (d) => events.push(d.toString()));
+      const closed = new Promise<number>((resolve) => ws.once("close", (code) => resolve(code)));
+      ws.send(FULL);
+      await checkStarted;
+      await new Promise((r) => setTimeout(r, 30));
+      releaseCheck();
+      expect(await closed).toBe(1013);
+      expect(events).toHaveLength(0);
+    });
+
+    it("relays buffered usage_limit_reached before closing when upstream closes during an unconfirmed reportLimit check", async () => {
+      let releaseCheck!: () => void;
+      let markCheckStarted!: () => void;
+      const checkStarted = new Promise<void>((resolve) => { markCheckStarted = resolve; });
+      const checkGate = new Promise<void>((resolve) => { releaseCheck = resolve; });
+      await boot({
+        core: async (call) => {
+          if (call.url.endsWith("/check-usage")) {
+            markCheckStarted();
+            await checkGate;
+            return new Response(JSON.stringify({ code: 0, data: { failed: true } }), { status: 200, headers: { "content-type": "application/json" } });
+          }
+          return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200, headers: { "content-type": "application/json" } });
+        },
+      });
+      const limit = JSON.stringify({ type: "error", status: 429, error: { type: "usage_limit_reached", resets_at: Math.floor(Date.now() / 1000) + 600 } });
+      provider!.onCreate = (upWs) => {
+        upWs.send(limit);
+        upWs.close(1000, "provider closing");
+      };
+      const ws = await connect();
+      const events: string[] = [];
+      ws.on("message", (d) => events.push(d.toString()));
+      const closed = new Promise<number>((resolve) => ws.once("close", (code) => resolve(code)));
+      ws.send(FULL);
+      await checkStarted;
+      await new Promise((r) => setTimeout(r, 30));
+      releaseCheck();
+      expect(await closed).toBe(1000);
+      expect(events).toEqual([limit]);
+    });
   });
 });

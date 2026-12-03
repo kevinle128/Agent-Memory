@@ -483,4 +483,47 @@ describe("codex WebSocket session init", () => {
     expect(seen.at(-1)!.response.id).toBe("resp_up_2");
     expect(provider.handshakes).toBe(1);
   });
+
+  it("predicts header-preset team on a WebSocket warmup instead of falling back to another team's pool", async () => {
+    config.sessionInit = {
+      ...(config.sessionInit ?? {}),
+      enabled: true,
+      headerAutoSelect: {
+        enabled: true,
+        teamHeader: "x-team-id",
+        agentHeader: "x-agent-id",
+        taskHeader: "x-task-id",
+        onMismatch: "fallback_form",
+      },
+    } as typeof config.sessionInit;
+    const rows: InstanceUpstreamRow[] = [
+      {
+        group_id: "pool-a", group_type: "custom", name: "Pool A", agents: ["codex"], enabled: true, mode: "subscription_pool",
+        team_id: "team-a", base_url: `http://127.0.0.1:${provider.port}/backend`, api_key: "", model_id: "",
+      },
+      {
+        group_id: "pool-b", group_type: "custom", name: "Pool B", agents: ["codex"], enabled: true, mode: "subscription_pool",
+        team_id: "team-b", base_url: `http://127.0.0.1:${provider.port}/backend`, api_key: "", model_id: "",
+      },
+    ];
+    __primeCacheForTests(SPACE, rows);
+    __primeAccountCacheForTests(SPACE, {
+      thresholdPct: 95,
+      accounts: [
+        { ...account, account_id: "acct-a", group_id: "pool-a" },
+        { ...account, account_id: "acct-b", group_id: "pool-b", status: "exhausted", exhausted_until: Date.now() + HOUR },
+      ],
+    });
+    useRealSessionTeams();
+    clearTeamCaches();
+    setPoolTestTeams(["team-a", "team-b"]);
+
+    const socket = await connect({ "x-team-id": "team-b" });
+    const events = untilCompleted(socket);
+    const warmup = `{"type":"response.create","model":"gpt-5.5","stream":true,"generate":false,"input":[],"tools":[],"store":false,"prompt_cache_key":"${SESSION}"}`;
+    socket.send(warmup);
+    const seen = await events;
+    expect(seen.at(-1)).toMatchObject({ type: "error", status: 429 });
+    expect(provider.handshakes).toBe(0);
+  });
 });

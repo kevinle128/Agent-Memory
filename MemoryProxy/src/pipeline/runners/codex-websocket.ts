@@ -481,9 +481,11 @@ function normalizeForwardedProto(value: string): string {
 }
 
 /** Send `data` to `to`, and stop reading `from` while `to` holds too many unsent bytes. */
-export function relay(from: WebSocket, to: WebSocket, data: Buffer, binary: boolean): void {
+export function relay(
+  from: WebSocket, to: WebSocket, data: Buffer, binary: boolean, canResume?: () => boolean,
+): void {
   if (to.readyState !== WebSocket.OPEN) return;
-  to.send(data, { binary }, () => { if (to.bufferedAmount < LOW_WATER) from.resume(); });
+  to.send(data, { binary }, () => { if (to.bufferedAmount < LOW_WATER && (!canResume || canResume())) from.resume(); });
   if (to.bufferedAmount > HIGH_WATER) from.pause();
 }
 
@@ -541,7 +543,11 @@ function bridge(args: BridgeArgs): void {
     alive.upstream = true;
     watch();
     let checkingLimit = false;
+    let pendingClose: { code: number; reason: Buffer | string } | null = null;
     const deferred: Array<{ data: RawData; isBinary: boolean }> = [];
+    const relayUpstream = (data: Buffer, binary: boolean): void => {
+      relay(next.ws, clientWs, data, binary, () => !checkingLimit);
+    };
     const drainDeferred = (): void => {
       while (!checkingLimit && deferred.length > 0) {
         if (upstream !== next || closing) { deferred.length = 0; return; }
@@ -551,7 +557,7 @@ function bridge(args: BridgeArgs): void {
     };
     const handleUpstreamMessage = (data: RawData, isBinary: boolean): void => {
       if (upstream !== next || closing) return;
-      if (isBinary) { relay(next.ws, clientWs, data as Buffer, true); return; }
+      if (isBinary) { relayUpstream(data as Buffer, true); return; }
       const buf = data as Buffer;
       const text = buf.toString("utf8");
       const peek = peekRequest(text);
@@ -567,19 +573,28 @@ function bridge(args: BridgeArgs): void {
           if (upstream !== next || closing) {
             failedTurn?.tap?.end();
             deferred.length = 0;
+            pendingClose = null;
             return;
           }
           if (confirmed) {
             failedTurn?.tap?.end();
             deferred.length = 0;
+            pendingClose = null;
             closeAll(CLOSE_TRY_AGAIN, "usage limit reached");
             return;
           }
-          relay(next.ws, clientWs, buf, false);
+          relayUpstream(buf, false);
           observe(failedTurn, peek, text, true);
           failedTurn?.tap?.write(text);
           failedTurn?.tap?.end();
           drainDeferred();
+          if (!checkingLimit && pendingClose) {
+            const closeInfo = pendingClose;
+            pendingClose = null;
+            endAllTaps();
+            if (!closing) closeWith(clientWs, closeInfo.code, closeInfo.reason);
+            return;
+          }
           if (!checkingLimit && clientWs.bufferedAmount <= HIGH_WATER) next.ws.resume();
         });
         return;
@@ -589,7 +604,7 @@ function bridge(args: BridgeArgs): void {
         knownResponseIds.add(response.id);
         if (knownResponseIds.size > KNOWN_RESPONSE_IDS) knownResponseIds.delete(knownResponseIds.values().next().value as string);
       }
-      relay(next.ws, clientWs, buf, false);
+      relayUpstream(buf, false);
       const head = upstreamTurns[0] ?? null;
       observe(head, peek, text, true);
       head?.tap?.write(text);
@@ -608,11 +623,19 @@ function bridge(args: BridgeArgs): void {
     });
     next.ws.on("close", (code, reason) => {
       if (upstream !== next) return;
+      if (checkingLimit) {
+        if (!pendingClose) pendingClose = { code, reason };
+        return;
+      }
       endAllTaps();
       if (!closing) closeWith(clientWs, code, reason);
     });
     next.ws.on("error", () => {
       if (upstream !== next) return;
+      if (checkingLimit) {
+        if (!pendingClose) pendingClose = { code: 1011, reason: "upstream error" };
+        return;
+      }
       endAllTaps();
       if (!closing) closeWith(clientWs, 1011, "upstream error");
     });
