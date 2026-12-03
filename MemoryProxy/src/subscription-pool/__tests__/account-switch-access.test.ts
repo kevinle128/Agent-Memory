@@ -342,4 +342,21 @@ describe("lookup failure of one request", () => {
     await Promise.all(["a", "b"].map((name) => canUseAccountSwitch(CONFIG, { spaceId: "sp1", userId: "u-same", onLookupFailure: () => failed.push(name) })));
     expect(failed.sort()).toEqual(["a", "b"]);
   });
+
+  it("does not fire onLookupFailure when lookupSystemAdmin fails but fallback lookupTeamAdmin grants access", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    vi.stubGlobal("fetch", async () => new Response("down", { status: 503 }));
+    setMetadataClient({ getTeamMember: async () => ({ role: "admin", status: "active" }) } as unknown as MetadataClient);
+    let failures = 0;
+    try {
+      const allowed = await canUseAccountSwitch(CONFIG, {
+        spaceId: "sp1", userId: "u-team-admin", teamId: "t1", userKey: "uk1",
+        onLookupFailure: () => { failures++; },
+      });
+      expect(allowed).toBe(true);
+      expect(failures).toBe(0);
+    } finally {
+      setMetadataClient(null);
+    }
+  });
 });

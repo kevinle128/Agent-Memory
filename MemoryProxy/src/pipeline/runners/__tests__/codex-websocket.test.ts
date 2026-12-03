@@ -4,6 +4,9 @@
  */
 import http from "node:http";
 import net from "node:net";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { serve } from "@hono/node-server";
 import type { ServerType } from "@hono/node-server";
 import WebSocket, { WebSocketServer } from "ws";
@@ -50,12 +53,14 @@ const account: PoolAccount = {
 
 interface Provider {
   port: number;
-  handshakes: Array<{ raw: string[]; extensions: string }>;
+  handshakes: Array<{ raw: string[]; pairs: Array<[string, string]>; extensions: string }>;
   received: Array<{ data: Buffer; binary: boolean }>;
   sockets: WebSocket[];
   responses: number;
   /** Replaces the default reply to a response.create. */
   onCreate: ((ws: WebSocket) => void) | null;
+  /** Invoked when a provider connection opens (for client-disconnect race tests). */
+  onConnection: (() => void) | null;
   close(): Promise<void>;
 }
 
@@ -63,7 +68,7 @@ function startProvider(deflate: boolean): Promise<Provider> {
   const server = http.createServer();
   const wss = new WebSocketServer({ server, perMessageDeflate: deflate });
   const provider: Provider = {
-    port: 0, handshakes: [], received: [], sockets: [], responses: 0, onCreate: null,
+    port: 0, handshakes: [], received: [], sockets: [], responses: 0, onCreate: null, onConnection: null,
     close: () => new Promise((done) => { wss.clients.forEach((c) => c.terminate()); wss.close(() => server.close(() => done())); }),
   };
   let connections = 0;
@@ -71,8 +76,11 @@ function startProvider(deflate: boolean): Promise<Provider> {
     headers.push("x-codex-turn-state: turn-abc", "openai-model: gpt-5.5-real", "x-reasoning-included: true", `x-conn: ${++connections}`);
   });
   wss.on("connection", (ws, req) => {
-    provider.handshakes.push({ raw: req.rawHeaders.filter((_, i) => i % 2 === 0), extensions: String(req.headers["sec-websocket-extensions"] ?? "") });
+    const pairs: Array<[string, string]> = [];
+    for (let i = 0; i + 1 < req.rawHeaders.length; i += 2) pairs.push([req.rawHeaders[i]!, req.rawHeaders[i + 1]!]);
+    provider.handshakes.push({ raw: pairs.map(([n]) => n), pairs, extensions: String(req.headers["sec-websocket-extensions"] ?? "") });
     provider.sockets.push(ws);
+    provider.onConnection?.();
     ws.on("message", (data, binary) => {
       provider.received.push({ data: data as Buffer, binary });
       if (!binary && (data as Buffer).toString("utf8").startsWith('{"type":"response.create"')) {
@@ -107,13 +115,19 @@ function completed(ws: WebSocket): Promise<void> {
 }
 
 describe("codex WebSocket through the pool", () => {
-  let provider: Provider;
-  let proxy: ServerType;
+  let provider: Provider | undefined;
+  let proxy: ServerType | undefined;
   let proxyPort: number;
 
   let coreCalls: Array<{ url: string }> = [];
 
-  async function boot(options: { deflate?: boolean; sessionInit?: boolean; pool?: boolean; keepAliveMs?: number } = {}): Promise<void> {
+  async function boot(options: {
+    deflate?: boolean;
+    sessionInit?: boolean;
+    pool?: boolean;
+    keepAliveMs?: number;
+    core?: (call: { url: string; body: string }) => Response | Promise<Response>;
+  } = {}): Promise<void> {
     resetPoolState();
     resetFrozenInjectionsForTests();
     injection.text = "";
@@ -130,7 +144,7 @@ describe("codex WebSocket through the pool", () => {
     }
     __primeCacheForTests(SPACE, rows);
     __primeAccountCacheForTests(SPACE, { thresholdPct: 95, accounts: [account] });
-    coreCalls = installFetch(() => new Response("unexpected", { status: 500 })).coreCalls;
+    coreCalls = installFetch(() => new Response("unexpected", { status: 500 }), options.core).coreCalls;
     __setUpstreamTransportForTests(null);
     const config = makeConfig();
     config.sessionInit = { ...(config.sessionInit ?? {}), enabled: options.sessionInit === true } as typeof config.sessionInit;
@@ -142,7 +156,7 @@ describe("codex WebSocket through the pool", () => {
     const app = makeApp(config);
     proxy = serve({ fetch: app.fetch, port: 0, hostname: "127.0.0.1" });
     attachCodexWebSocket(proxy as unknown as http.Server, config, { keepAliveMs: options.keepAliveMs });
-    await new Promise((resolve) => proxy.once("listening", resolve));
+    await new Promise((resolve) => proxy!.once("listening", resolve));
     proxyPort = (proxy.address() as net.AddressInfo).port;
   }
 
@@ -159,8 +173,11 @@ describe("codex WebSocket through the pool", () => {
   }
 
   afterEach(async () => {
-    proxy.close();
-    await provider.close();
+    proxy?.close();
+    proxy = undefined;
+    await provider?.close();
+    provider = undefined;
+    delete process.env.TDAI_PROXY_ACCESS_KEYS_FILE;
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -191,9 +208,30 @@ describe("codex WebSocket through the pool", () => {
         socket.on("data", (chunk) => { out += chunk.toString("latin1"); if (out.includes("\r\n\r\n")) { socket.destroy(); resolve(out); } });
       });
       expect(reply.startsWith("HTTP/1.1 101")).toBe(true);
-      expect(provider.handshakes).toHaveLength(1);
-      const names = provider.handshakes[0]!.raw;
+      expect(provider!.handshakes).toHaveLength(1);
+      const { raw: names, pairs } = provider!.handshakes[0]!;
       expect(names).toEqual(["Host", "Authorization", "chatgpt-account-id", "session-id", "X-Weird-Case", "Connection", "Upgrade", "Sec-WebSocket-Version", "Sec-WebSocket-Key"]);
+      expect(pairs.slice(0, 5)).toEqual([
+        ["Host", `127.0.0.1:${provider!.port}`],
+        ["Authorization", "Bearer secret-token-a"],
+        ["chatgpt-account-id", "chatgpt-a"],
+        ["session-id", "sess-1"],
+        ["X-Weird-Case", "Keep-Me"],
+      ]);
+      expect(JSON.stringify(pairs)).not.toContain("sk-mem-user");
+    });
+
+    it("accepts session_id (underscore) header on handshake", async () => {
+      const ws = await new Promise<WebSocket>((resolve, reject) => {
+        const socket = new WebSocket(`ws://127.0.0.1:${proxyPort}/codex/${SPACE}/responses`, {
+          headers: { authorization: "Bearer sk-mem-user", session_id: "sess-underscore" },
+        });
+        socket.once("open", () => resolve(socket));
+        socket.once("error", reject);
+        socket.once("unexpected-response", (_req, res) => reject(Object.assign(new Error("refused"), { status: res.statusCode })));
+      });
+      expect(ws.readyState).toBe(WebSocket.OPEN);
+      ws.close();
     });
 
     it("passes the handshake answer headers of the provider back to the client", async () => {
@@ -217,8 +255,8 @@ describe("codex WebSocket through the pool", () => {
       const echoed = nextMessage(ws);
       ws.send(text);
       expect((await echoed).data.toString()).toBe(`echo:${text}`);
-      expect(provider.received[0]!.data.toString()).toBe(text);
-      expect(provider.received[0]!.binary).toBe(false);
+      expect(provider!.received[0]!.data.toString()).toBe(text);
+      expect(provider!.received[0]!.binary).toBe(false);
 
       const bytes = Buffer.from([0, 1, 2, 255, 254]);
       const echoedBinary = nextMessage(ws);
@@ -226,27 +264,27 @@ describe("codex WebSocket through the pool", () => {
       const back = await echoedBinary;
       expect(back.binary).toBe(true);
       expect(back.data.equals(bytes)).toBe(true);
-      expect(provider.received[1]!.binary).toBe(true);
+      expect(provider!.received[1]!.binary).toBe(true);
       ws.close();
     });
 
     it("closes the client with the code of the provider", async () => {
       const ws = await connect();
       const closed = new Promise<{ code: number; reason: string }>((resolve) => ws.once("close", (code, reason) => resolve({ code, reason: reason.toString() })));
-      provider.sockets[0]!.close(4001, "model switch");
+      provider!.sockets[0]!.close(4001, "model switch");
       expect(await closed).toEqual({ code: 4001, reason: "model switch" });
     });
 
     it("closes the client with an error code when the provider drops the connection", async () => {
       const ws = await connect();
       const closed = new Promise<number>((resolve) => ws.once("close", (code) => resolve(code)));
-      provider.sockets[0]!.terminate();
+      provider!.sockets[0]!.terminate();
       expect(await closed).toBe(1011);
     });
 
     it("closes the provider socket when the client closes", async () => {
       const ws = await connect();
-      const closed = new Promise<number>((resolve) => provider.sockets[0]!.once("close", (code) => resolve(code)));
+      const closed = new Promise<number>((resolve) => provider!.sockets[0]!.once("close", (code) => resolve(code)));
       ws.close(1000, "done");
       expect(await closed).toBe(1000);
     });
@@ -265,7 +303,7 @@ describe("codex WebSocket through the pool", () => {
       await boot({ deflate: true });
       const ws = await connect({}, true);
       expect(ws.extensions).toContain("permessage-deflate");
-      expect(provider.handshakes[0]!.extensions).toContain("permessage-deflate");
+      expect(provider!.handshakes[0]!.extensions).toContain("permessage-deflate");
       ws.close();
     });
 
@@ -273,7 +311,7 @@ describe("codex WebSocket through the pool", () => {
       await boot({ deflate: true });
       const ws = await connect({}, false);
       expect(ws.extensions).toBe("");
-      expect(provider.handshakes[0]!.extensions).toBe("");
+      expect(provider!.handshakes[0]!.extensions).toBe("");
       ws.close();
     });
   });
@@ -287,7 +325,7 @@ describe("codex WebSocket through the pool", () => {
       const reply = completed(ws);
       ws.send(FULL);
       await reply;
-      const sent = provider.received[0]!.data.toString();
+      const sent = provider!.received[0]!.data.toString();
       const added = JSON.parse(sent).input[2];
       expect(added).toMatchObject({ type: "message", role: "developer" });
       expect(added.content[0].text).toBe("<tdai_injections>\nMEMORY BLOCK\n</tdai_injections>");
@@ -304,7 +342,7 @@ describe("codex WebSocket through the pool", () => {
       reply = completed(ws);
       ws.send(CONTINUED);
       await reply;
-      expect(provider.received[1]!.data.toString()).toBe(CONTINUED);
+      expect(provider!.received[1]!.data.toString()).toBe(CONTINUED);
       ws.close();
     });
 
@@ -318,7 +356,7 @@ describe("codex WebSocket through the pool", () => {
       reply = completed(ws);
       ws.send(FULL);
       await reply;
-      const [a, b] = provider.received.map((m) => JSON.parse(m.data.toString()).input[2]);
+      const [a, b] = provider!.received.map((m) => JSON.parse(m.data.toString()).input[2]);
       expect(b).toEqual(a);
       ws.close();
     });
@@ -330,16 +368,49 @@ describe("codex WebSocket through the pool", () => {
       const reply = completed(ws);
       ws.send(plain);
       await reply;
-      expect(provider.received[0]!.data.toString()).toBe(plain);
+      expect(provider!.received[0]!.data.toString()).toBe(plain);
+      ws.close();
+    });
+
+    it("injects into the first real continuation after a generate: false warmup", async () => {
+      injection.text = "MEMORY BLOCK";
+      const ws = await connect();
+      const warmup = `{"type":"response.create","model":"gpt-5.5","stream":true,"generate":false,"input":[],${TAIL}}`;
+      let reply = completed(ws);
+      ws.send(warmup);
+      await reply;
+      const realTurn = `{"type":"response.create","model":"gpt-5.5","stream":true,"previous_response_id":"resp_up_1","input":[${JSON.stringify(CONTEXT)},${USER}],${TAIL}}`;
+      reply = completed(ws);
+      ws.send(realTurn);
+      await reply;
+      const sent = provider!.received[1]!.data.toString();
+      expect(sent).toContain("<tdai_injections>");
+      expect(sent).toContain("MEMORY BLOCK");
       ws.close();
     });
   });
 
   describe("refusals", () => {
+    it("rejects WebSocket upgrade with 401 when TDAI_PROXY_ACCESS_KEYS_FILE is set and key is invalid", async () => {
+      const keyFile = path.join(os.tmpdir(), `ws-keys-${Date.now()}.txt`);
+      fs.writeFileSync(keyFile, "valid-proxy-key\n");
+      process.env.TDAI_PROXY_ACCESS_KEYS_FILE = keyFile;
+      try {
+        await boot();
+        await expect(connect({ authorization: "Bearer wrong-key" })).rejects.toMatchObject({ status: 401 });
+        expect(provider!.handshakes).toHaveLength(0);
+        const ws = await connect({ authorization: "Bearer valid-proxy-key" });
+        expect(ws.readyState).toBe(WebSocket.OPEN);
+        ws.close();
+      } finally {
+        fs.rmSync(keyFile, { force: true });
+      }
+    });
+
     it("answers 426 when the upstream is not a pool", async () => {
       await boot({ pool: false });
       await expect(connect()).rejects.toMatchObject({ status: 426 });
-      expect(provider.handshakes).toHaveLength(0);
+      expect(provider!.handshakes).toHaveLength(0);
     });
 
     it("answers 426 when the request carries no session id", async () => {
@@ -389,14 +460,21 @@ describe("codex WebSocket through the pool", () => {
       const reply = await readHead(upgrade([], "12"));
       expect(reply).toMatch(/^http\/1\.1 400/);
       await settle();
-      expect(provider.sockets.length).toBeGreaterThan(0);
-      expect(provider.sockets.every((s) => s.readyState === WebSocket.CLOSED || s.readyState === WebSocket.CLOSING)).toBe(true);
+      expect(provider!.sockets.length).toBeGreaterThan(0);
+      expect(provider!.sockets.every((s) => s.readyState === WebSocket.CLOSED || s.readyState === WebSocket.CLOSING)).toBe(true);
     });
 
     it("closes the provider socket when the client leaves during the handshake", async () => {
-      await readHead(upgrade(), (socket) => socket.destroy());
+      let clientSocket: net.Socket | null = null;
+      provider!.onConnection = () => { clientSocket?.destroy(); };
+      await new Promise<void>((resolve) => {
+        clientSocket = net.connect(proxyPort, "127.0.0.1", () => clientSocket!.write(upgrade()));
+        clientSocket.on("close", () => resolve());
+        clientSocket.on("error", () => undefined);
+      });
       await settle();
-      expect(provider.sockets.every((s) => s.readyState === WebSocket.CLOSED || s.readyState === WebSocket.CLOSING)).toBe(true);
+      expect(provider!.sockets.length).toBeGreaterThan(0);
+      expect(provider!.sockets.every((s) => s.readyState === WebSocket.CLOSED || s.readyState === WebSocket.CLOSING)).toBe(true);
     });
 
     it("does not put the provider headers of one handshake into the answer of the next", async () => {
@@ -410,9 +488,30 @@ describe("codex WebSocket through the pool", () => {
   });
 
   describe("limits and keepalive", () => {
-    it("reports a usage-limit error from the provider to the pool and closes the client so that it reconnects", async () => {
-      await boot();
-      provider.onCreate = (ws) => ws.send(JSON.stringify({ type: "error", status: 429, error: { type: "usage_limit_reached", resets_at: Math.floor(Date.now() / 1000) + 600 } }));
+    it("reports a usage-limit error from the provider to the pool and closes the client when Core confirms full quota", async () => {
+      const checkedAt = Date.now();
+      await boot({
+        core: (call) => {
+          if (call.url.endsWith("/check-usage")) {
+            return new Response(JSON.stringify({
+              code: 0,
+              data: {
+                failed: false,
+                account: {
+                  status: "exhausted",
+                  exhausted_until: checkedAt + HOUR,
+                  usage_updated_at: checkedAt,
+                  usage: {
+                    windows: [{ window_id: "5h", used_pct: 100, resets_at: checkedAt + HOUR, source: "usage_api", observed_at: checkedAt, model_scope: "gpt-5.5" }],
+                  },
+                },
+              },
+            }), { status: 200, headers: { "content-type": "application/json" } });
+          }
+          return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200, headers: { "content-type": "application/json" } });
+        },
+      });
+      provider!.onCreate = (ws) => ws.send(JSON.stringify({ type: "error", status: 429, error: { type: "usage_limit_reached", resets_at: Math.floor(Date.now() / 1000) + 600 } }));
       const ws = await connect();
       const events: string[] = [];
       ws.on("message", (d) => events.push(d.toString()));
@@ -423,10 +522,23 @@ describe("codex WebSocket through the pool", () => {
       expect(coreCalls.some((c) => c.url.endsWith("/check-usage"))).toBe(true);
     });
 
+    it("relays usage_limit_reached to the client instead of closing with 1013 when Core does not confirm full quota", async () => {
+      await boot();
+      const limit = JSON.stringify({ type: "error", status: 429, error: { type: "usage_limit_reached", resets_at: Math.floor(Date.now() / 1000) + 600 } });
+      provider!.onCreate = (ws) => ws.send(limit);
+      const ws = await connect();
+      const msg = nextMessage(ws);
+      ws.send(FULL);
+      expect((await msg).data.toString()).toBe(limit);
+      expect(ws.readyState).toBe(WebSocket.OPEN);
+      expect(coreCalls.some((c) => c.url.endsWith("/check-usage"))).toBe(true);
+      ws.close();
+    });
+
     it("forwards a transient rate limit unchanged and keeps the socket open", async () => {
       await boot();
       const limit = JSON.stringify({ type: "error", status: 429, error: { type: "rate_limit_exceeded", message: "slow down" } });
-      provider.onCreate = (ws) => ws.send(limit);
+      provider!.onCreate = (ws) => ws.send(limit);
       const ws = await connect();
       const message = nextMessage(ws);
       ws.send(FULL);
@@ -446,7 +558,7 @@ describe("codex WebSocket through the pool", () => {
         socket.once("error", reject);
       });
       const closed = new Promise<void>((resolve) => ws.once("close", () => resolve()));
-      const providerClosed = new Promise<void>((resolve) => provider.sockets[0]!.once("close", () => resolve()));
+      const providerClosed = new Promise<void>((resolve) => provider!.sockets[0]!.once("close", () => resolve()));
       await Promise.all([closed, providerClosed]);
     });
 

@@ -59,14 +59,15 @@ export async function canUseAccountSwitch(
   const { spaceId, userId, teamId, userKey, onLookupFailure } = input;
   if (!spaceId || !userId || userId === "anonymous") return false;
 
-  const run = async (key: string, lookup: () => Promise<boolean>): Promise<boolean> => {
-    const result = await cachedCheck(key, spaceId, lookup);
-    if (result.failed) onLookupFailure?.();
-    return result.allowed;
-  };
-  if (await run(`${spaceId}\0${userId}`, () => lookupSystemAdmin(config, spaceId, userId))) return true;
-  if (!teamId || !userKey) return false;
-  return run(`${spaceId}\0${userId}\0${teamId}`, () => lookupTeamAdmin(config, spaceId, userId, teamId, userKey));
+  const sys = await cachedCheck(`${spaceId}\0${userId}`, spaceId, () => lookupSystemAdmin(config, spaceId, userId));
+  if (sys.allowed) return true;
+  if (!teamId || !userKey) {
+    if (sys.failed) onLookupFailure?.();
+    return false;
+  }
+  const team = await cachedCheck(`${spaceId}\0${userId}\0${teamId}`, spaceId, () => lookupTeamAdmin(config, spaceId, userId, teamId, userKey));
+  if (!team.allowed && (sys.failed || team.failed)) onLookupFailure?.();
+  return team.allowed;
 }
 
 interface CheckResult {

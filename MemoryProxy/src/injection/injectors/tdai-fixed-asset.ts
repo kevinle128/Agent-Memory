@@ -72,6 +72,7 @@ export async function resolveFixedAssetCtxs(
   }
 
   let result: FixedAssetCtx[] = [selfCtx];
+  let degraded = false;
   try {
     // 只关心 chat_memory 绑定（下方循环 `item.asset_type !== "chat_memory"` 一律跳过），
     // 让 core 在 SQL 层过滤：无关类型（skill / wiki / code_graph）不再占分页额度，
@@ -98,8 +99,15 @@ export async function resolveFixedAssetCtxs(
           agentName: sourceAgent.name || item.name || sourceAgent.agent_id,
           isSelf: false,
         });
-      } catch {
-        // 绑定的来源 agent 已删除/不可见时跳过，避免用 chat_memory asset_id 当 agent_id 查询导致空召回。
+      } catch (err) {
+        // 绑定的来源 agent 已删除/不可见时跳过，避免用 chat_memory asset_id 当 agent_id 查询导致空召回；
+        // 瞬态超时或 5xx 必须标 degraded，避免缓存/冻结缺失 imported agent 的部分记忆。
+        const permanent = (err as { notFound?: boolean } | null)?.notFound === true
+          || (err instanceof Error && (/\bHTTP 403\b/.test(err.message) || /\bpermission_denied\b/i.test(err.message)));
+        if (!permanent) {
+          degraded = true;
+          markDegraded(ctx);
+        }
       }
     }
 
@@ -119,10 +127,13 @@ export async function resolveFixedAssetCtxs(
   } catch (err) {
     // Silently degrade: inject only self
     console.warn("[fixed-asset] kernel error, injecting only self:", (err as Error).message);
+    degraded = true;
     markDegraded(ctx);
   }
 
-  custom[CACHE_KEY] = result;
-  ctx.metadata.custom = custom;
+  if (!degraded) {
+    custom[CACHE_KEY] = result;
+    ctx.metadata.custom = custom;
+  }
   return result;
 }

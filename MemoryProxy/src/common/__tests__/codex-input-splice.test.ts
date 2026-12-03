@@ -54,6 +54,14 @@ describe("editInputArray", () => {
     expect(out.removed).toBe(2);
   });
 
+  it("skips removed items when matching insert.after", () => {
+    const raw = `{"input":[${ctx},${dev},${ctx},${user}]}`;
+    const out = editInputArray(raw, { remove: new Set([0]), insert: after });
+    expect(out.text).toBe(`{"input":[${dev},${ctx},${added},${user}]}`);
+    expect(out.removed).toBe(1);
+    expect(out.inserted).toBe(true);
+  });
+
   it("returns malformed text as it is", () => {
     expect(editInputArray('{"input":[1,', { insert: after }).text).toBe('{"input":[1,');
     expect(editInputArray("not json", { insert: after }).inserted).toBe(false);

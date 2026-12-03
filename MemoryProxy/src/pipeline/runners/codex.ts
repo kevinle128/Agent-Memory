@@ -200,6 +200,7 @@ export function extractCodexSessionId(
   if (typeof parentId === "string" && parentId.length > 0) return parentId;
 
   if (headers["session-id"]) return headers["session-id"];
+  if (headers["session_id"]) return headers["session_id"];
   const meta = body.client_metadata as { session_id?: string } | undefined;
   if (typeof meta?.session_id === "string") return meta.session_id;
   return null;
@@ -463,8 +464,12 @@ export interface CodexWsForward {
  * for HTTP; where HTTP would call the provider, it hands the finished message to `forward`.
  */
 export interface CodexWsTurn {
-  /** The message has a `previous_response_id`: nothing may be added to it. */
+  /** The message has a `previous_response_id`: nothing may be added to it unless `needsInjection` is set. */
   continues: boolean;
+  /** True for non-generating WebSocket warmup frames (`generate: false`). */
+  warmup?: boolean;
+  /** True when this turn should run asset injection even if it continues a warmup response. */
+  needsInjection?: boolean;
   /**
    * The conversation as the client sees it: what the bridge has seen on this socket plus the new input
    * of a continuation. Stages that read the history (hook gate, turn number, archive) use it; the
@@ -660,10 +665,11 @@ export async function runCodexPipeline(
 
   const pipe = createPipeline(config, traceId, modelId);
 
-  // ── 5. Aux passthrough ─────────────────────────────────────────────────────
-  if (isAuxiliary) {
-    pipe.info("CODEX_AUX", `auxiliary request → passthrough (path=${path})`);
-    // aux 不上报 langfuse（跟 CC/CB 对齐——sidequery/fork 类 aux 不算真对话轮）
+  // ── 5. Aux / WS warmup passthrough ─────────────────────────────────────────
+  const isWsWarmup = Boolean(wsTurn?.warmup);
+  if (isAuxiliary || isWsWarmup) {
+    pipe.info("CODEX_AUX", `${isWsWarmup ? "ws warmup" : "auxiliary"} request → passthrough (path=${path})`);
+    // aux / warmup 不上报 langfuse（跟 CC/CB 对齐——sidequery/fork/warmup 类不算真对话轮）
     // A compaction request carries the whole history, so it must not carry the hook gate items.
     const auxBody = agent === "omp" ? stripOmpGateTurns(body, "openai-responses") : stripCodexGateTurns(body);
     wire.remove = removedInputIndexes(body.input, auxBody.input);
@@ -673,7 +679,7 @@ export async function runCodexPipeline(
   // ── 6. Session ID extraction ───────────────────────────────────────────────
   const sessionKey = sessionId ?? `${keyId}:${traceId}`;
   const agentSource = agent;
-  const isStream = body.stream !== false;
+  const isStream = Boolean(wsTurn) || body.stream !== false;
 
   // ── 6a. Hook gate (before anything stores or forwards the turn) ────────────
   // An interactive Codex session without a hook report gets an install tool call
@@ -1038,8 +1044,8 @@ export async function runCodexPipeline(
 
   // ── 9. Asset injection ─────────────────────────────────────────────────────
   // Only when the session is initialized and not bypassed. A WebSocket turn that continues a response
-  // adds nothing: the provider already holds the message from the first turn.
-  if (!injectionSkipped && sessionInfo && !wsTurn?.continues && config.injection?.enabled && (config.injection.injectors?.length ?? 0) > 0) {
+  // adds nothing unless the chain began with an uninjected warmup (`wsTurn.needsInjection`).
+  if (!injectionSkipped && sessionInfo && (!wsTurn?.continues || wsTurn.needsInjection) && config.injection?.enabled && (config.injection.injectors?.length ?? 0) > 0) {
     try {
       const injectedText = await resolveCodexInjectionText({
         config, sessionInfo, agentDetail: cachedAgentDetail, taskDetail: cachedTaskDetail,
@@ -1421,16 +1427,17 @@ async function forwardToUpstream(
 
   // The body that goes out. A pass-through request keeps the bytes of the client and only gets the
   // removals and the one added item; every other request is the (possibly rewritten) parsed body.
+  const sentBody = wire.injection
+    ? insertCodexInjectionItem(body, wire.injection)
+    : wire.legacyInjection
+      ? appendInjectionToFirstItem(body, { raw: wire.legacyInjection })
+      : body;
   const bodyText = passThrough
     ? editInputArray(wire.raw, {
         remove: wire.remove,
         insert: wire.injection ? { json: wire.injection, after: isContextualUserMessage } : undefined,
       }).text
-    : JSON.stringify(
-      wire.injection ? insertCodexInjectionItem(body, wire.injection)
-        : wire.legacyInjection ? appendInjectionToFirstItem(body, { raw: wire.legacyInjection })
-          : body,
-    );
+    : JSON.stringify(sentBody);
   const bodyBytes = Buffer.from(bodyText, "utf8");
   const clientRawHeaders = passThrough ? readClientRawHeaders(c) : [];
 
@@ -1439,7 +1446,7 @@ async function forwardToUpstream(
         spaceId,
         sessionInfo: sessionTurn.sessionInfo,
         authUserId: sessionTurn.authUserId,
-        upstreamBody: body,
+        upstreamBody: sentBody,
       })
     : null;
 
@@ -1451,26 +1458,28 @@ async function forwardToUpstream(
   // must not be null), 整条 codex 链路在 Opik 侧完全不可见。
   // opik.enabled=false 时内部 no-op (返 "")。
   let forkTraceId: string | undefined;
-  try {
-    const { extractSimpleMessages: extractForOpik } = await import("../../mem-command/index.js");
-    const inputMessages = extractForOpik(body.input);
-    forkTraceId = opikCreateTrace(config, {
-      traceId,
-      projectName: obsProjectName,
-      name: `${modelId} / ${obsProjectName}`,
-      startTime,
-      input: { messages: inputMessages },
-      tags: lf?.tags ?? [],
-      forkProjectName: "request_log",
-      forkMetadata: {
-        keyId,
-        modelId,
-        stream: true,
-        upstreamUrl,
-      },
-    });
-  } catch (opikErr: unknown) {
-    pipe.error("OPIK_TRACE", opikErr instanceof Error ? opikErr : new Error(String(opikErr)));
+  if (!wsTurn?.warmup) {
+    try {
+      const { extractSimpleMessages: extractForOpik } = await import("../../mem-command/index.js");
+      const inputMessages = extractForOpik(sentBody.input);
+      forkTraceId = opikCreateTrace(config, {
+        traceId,
+        projectName: obsProjectName,
+        name: `${modelId} / ${obsProjectName}`,
+        startTime,
+        input: { messages: inputMessages },
+        tags: lf?.tags ?? [],
+        forkProjectName: "request_log",
+        forkMetadata: {
+          keyId,
+          modelId,
+          stream: true,
+          upstreamUrl,
+        },
+      });
+    } catch (opikErr: unknown) {
+      pipe.error("OPIK_TRACE", opikErr instanceof Error ? opikErr : new Error(String(opikErr)));
+    }
   }
 
   // Bug B9 fix (handler-audit): 老 codex 无 AbortSignal.timeout, 上游卡死时 fetch
@@ -1481,7 +1490,7 @@ async function forwardToUpstream(
   // 打爆时无法保护自家运营账号。由 codex agent.stageGates.rateLimit 门控 (现走 full
   // preset, 恒 true)。custom upstream (用户自付) 时用户自己管 quota, 跳过。
   const codexAgentForForward = resolveAgentStrategy(agent);
-  if (codexAgentForForward.stageGates.rateLimit && !skipCreditReport) {
+  if (codexAgentForForward.stageGates.rateLimit && !skipCreditReport && !wsTurn?.warmup) {
     try {
       await enforceRateLimit({
         config,
@@ -1510,7 +1519,7 @@ async function forwardToUpstream(
         let controller!: ReadableStreamDefaultController<Uint8Array>;
         let ended = false;
         consumeCodexStream(new ReadableStream<Uint8Array>({ start: (ctl) => { controller = ctl; } }), {
-          lf, modelId, startTime, upstreamUrl, inputBody: body, pipe, config, requestPath: c.req.path,
+          lf, modelId, startTime, upstreamUrl, inputBody: sentBody, pipe, config, requestPath: c.req.path,
           agentSource: agent, keyId, obsProjectName, sessionKey: lf?.sessionId ?? keyId, spaceId, traceId,
           forkTraceId, upstreamRequestId: "", skipCreditReport, preparedStats, archiveCtx, sessionTurnCtx,
           subscriptionAccountId: accountId ?? poolRequest?.accountId ?? undefined,
@@ -1566,7 +1575,7 @@ async function forwardToUpstream(
           model: modelId,
           startTime,
           endTime: new Date().toISOString(),
-          input: buildLangfuseRequestInput(body),
+          input: buildLangfuseRequestInput(sentBody),
           statusMessage: `forward error: ${err instanceof Error ? err.message : String(err)}`.slice(0, 500),
           extraTags: ["error"],
           observationMetadata: { stage: "forward", stream: true, upstreamUrl },
@@ -1617,7 +1626,7 @@ async function forwardToUpstream(
           model: modelId,
           startTime,
           endTime: new Date().toISOString(),
-          input: buildLangfuseRequestInput(body),
+          input: buildLangfuseRequestInput(sentBody),
           status: upstreamResp.status,
           statusMessage: errText.slice(0, 500),
           extraTags: ["error"],
@@ -1755,7 +1764,7 @@ async function forwardToUpstream(
     modelId,
     startTime,
     upstreamUrl,
-    inputBody: body,
+    inputBody: sentBody,
     pipe,
     config,
     requestPath: c.req.path,

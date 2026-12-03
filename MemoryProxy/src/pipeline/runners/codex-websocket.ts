@@ -23,6 +23,7 @@ import type { ClientRequest, IncomingMessage, Server } from "node:http";
 import type { Duplex } from "node:stream";
 import WebSocket, { WebSocketServer, type RawData } from "ws";
 import type { ProxyConfig } from "../../types.js";
+import { accessKeyMiddleware, createAccessKeyChecker } from "../../accessKeys.js";
 import { verifyUserKey } from "../../auth.js";
 import { extractBearerToken } from "../../opik.js";
 import { extractSpaceIdFromPath } from "../../credit-reporter.js";
@@ -34,7 +35,7 @@ import { stageInstanceUpstreamResponses, isInstanceUpstreamBlocked } from "../st
 import { arrayItemTexts, inputItemTexts, memberText } from "../../common/codex-input-splice.js";
 import { ConversationViews, type ViewLimits } from "./codex-ws-view.js";
 import {
-  CODEX_WS_FORWARDED_HEADER, extractCodexSessionId, runCodexPipeline, type CodexWsForward, type CodexWsTurn,
+  CODEX_WS_FORWARDED_HEADER, extractCodexSessionId, runCodexPipeline, type CodexWsForward, type CodexWsTap, type CodexWsTurn,
 } from "./codex.js";
 
 const TAG = "[codex-ws]";
@@ -47,7 +48,7 @@ const HOP_RESPONSE_HEADERS = new Set([
 const WS_OWN_HEADERS = new Set([
   "connection", "upgrade", "sec-websocket-key", "sec-websocket-version", "sec-websocket-extensions", "sec-websocket-protocol",
 ]);
-const TERMINAL_EVENTS = new Set(["response.completed", "response.failed", "response.incomplete", "error"]);
+const TERMINAL_EVENTS = new Set(["response.completed", "response.failed", "response.incomplete", "response.cancelled", "error"]);
 const HANDSHAKE_TIMEOUT_MS = 30_000;
 const DEFAULT_KEEPALIVE_MS = 30_000;
 /** Pause the sending side while the other side holds more than this many unsent bytes. */
@@ -134,12 +135,14 @@ interface Upstream {
   headers: Headers;
   /** The pool request that opened the socket; a limit error on the socket is reported through it. */
   owner: PoolRequest;
+  groupId: string;
+  upstreamBase: string;
 }
 
 /** One attempt to open the provider socket. A refusal comes back as an HTTP-shaped Response. */
 function openUpstream(
   url: string, client: ClientRequestInfo, auth: PoolAuth, deflate: boolean, signal: AbortSignal | undefined,
-  hold: { current: Omit<Upstream, "owner"> | null },
+  hold: { current: Pick<Upstream, "ws" | "headers"> | null },
 ): Promise<Response> {
   return new Promise<Response>((resolve, reject) => {
     const host = new URL(url).host;
@@ -197,13 +200,13 @@ const NO_BODY = new Set([101, 204, 205, 304]);
 async function openThroughPool(
   pool: PoolRequest, upstreamUrl: string, client: ClientRequestInfo, deflate: boolean,
 ): Promise<{ upstream: Upstream } | { refusal: Response }> {
-  const hold: { current: Omit<Upstream, "owner"> | null } = { current: null };
+  const hold: { current: Pick<Upstream, "ws" | "headers"> | null } = { current: null };
   const answer = await pool.send((auth, signal) => openUpstream(upstreamUrl, client, auth, deflate, signal, hold));
   if (!hold.current || answer.status !== 200) {
     hold.current?.ws.terminate();
     return { refusal: answer };
   }
-  return { upstream: { ...hold.current, owner: pool } };
+  return { upstream: { ...hold.current, owner: pool, groupId: pool.groupId, upstreamBase: pool.upstreamBase } };
 }
 
 /** The wire error event of Codex: `{"type":"error","status":…,"error":{…}}`. */
@@ -286,6 +289,9 @@ export function attachCodexWebSocket(server: Server, config: ProxyConfig, option
   const views = new ConversationViews(options.viewLimits);
   // One route table for the runner: a message becomes a POST to the HTTP route of the same path.
   const app = new Hono();
+  const accessKeysFile = process.env.TDAI_PROXY_ACCESS_KEYS_FILE?.trim();
+  const checkAccessKey = accessKeysFile ? createAccessKeyChecker(accessKeysFile) : null;
+  if (accessKeysFile) app.use("*", accessKeyMiddleware(accessKeysFile));
   const run = (c: import("hono").Context) => {
     (c as unknown as { set(key: string, value: unknown): void }).set("codexWs", (c.env as { turn: CodexWsTurn }).turn);
     return runCodexPipeline(c, config);
@@ -304,7 +310,7 @@ export function attachCodexWebSocket(server: Server, config: ProxyConfig, option
       socket.destroy();
       return;
     }
-    void handleUpgrade(wss, app, views, config, options, req, socket, head, state).catch((err: unknown) => {
+    void handleUpgrade(wss, app, views, config, options, checkAccessKey, req, socket, head, state).catch((err: unknown) => {
       console.error(`${TAG} upgrade failed: ${err instanceof Error ? err.message : "unknown"}`);
       if (!socket.destroyed) refuse(socket, 502, "Upstream request failed");
     });
@@ -313,18 +319,28 @@ export function attachCodexWebSocket(server: Server, config: ProxyConfig, option
 
 async function handleUpgrade(
   wss: WebSocketServer, app: Hono, views: ConversationViews, config: ProxyConfig, options: CodexWebSocketOptions,
+  checkAccessKey: ((headers: Headers) => boolean) | null,
   req: IncomingMessage, socket: Duplex, head: Buffer, state: { closed: boolean },
 ): Promise<void> {
   const url = new URL(req.url ?? "", "http://proxy.local");
   const path = url.pathname;
   const spaceId = extractSpaceIdFromPath(path) ?? "";
   const client = readHeaders(req);
+  const scheme = (req.socket as { encrypted?: boolean }).encrypted ? "https" : "http";
+  let origin = "http://proxy.local";
+  if (client.lower["host"]) {
+    try { origin = new URL(`${scheme}://${client.lower["host"]}`).origin; } catch { /* fall back */ }
+  }
   const agent = "codex";
   let eager: Upstream | null = null;
   let bridged = false;
   // Every exit that does not reach the bridge must leave nothing behind.
   const cleanup = (): void => { if (!bridged) eager?.ws.terminate(); };
   try {
+    if (checkAccessKey && !checkAccessKey(new Headers(Object.entries(client.lower)))) {
+      refuse(socket, 401, "invalid or missing proxy access key");
+      return;
+    }
     const userKeyHeader = client.lower["x-tdai-user-key"]?.trim();
     const apiKey = userKeyHeader || extractBearerToken(client.lower["authorization"] ?? "") || client.lower["x-api-key"] || "";
     const verify = await verifyUserKey(apiKey, spaceId);
@@ -420,7 +436,7 @@ async function handleUpgrade(
       wss.handleUpgrade(req, socket, head, (clientWs) => {
         bridged = true;
         bridge({
-          app, views, clientWs, eager, client, deflate, path,
+          app, views, clientWs, eager, client, deflate, origin, path,
           keepAliveMs: options.keepAliveMs ?? DEFAULT_KEEPALIVE_MS, abort,
         });
       });
@@ -439,9 +455,28 @@ interface BridgeArgs {
   eager: Upstream | null;
   client: ClientRequestInfo;
   deflate: boolean;
+  origin: string;
   path: string;
   keepAliveMs: number;
   abort: AbortController;
+}
+
+interface TurnState {
+  frameItems: string[];
+  outputs: string[];
+  full: boolean;
+  model?: string;
+  tap: CodexWsTap | null;
+}
+
+/** Normalize `ws`/`wss` forwarded protocol tokens to `http`/`https` for origin derivation. */
+function normalizeForwardedProto(value: string): string {
+  return value.split(",").map((part) => {
+    const t = part.trim().toLowerCase();
+    if (t === "wss") return "https";
+    if (t === "ws") return "http";
+    return part.trim();
+  }).join(", ");
 }
 
 /** Send `data` to `to`, and stop reading `from` while `to` holds too many unsent bytes. */
@@ -454,19 +489,26 @@ export function relay(from: WebSocket, to: WebSocket, data: Buffer, binary: bool
 function bridge(args: BridgeArgs): void {
   const { clientWs } = args;
   let upstream: Upstream | null = args.eager;
-  let tap: { write(text: string): void; end(): void } | null = null;
+  const upstreamTurns: TurnState[] = [];
+  let localTurn: TurnState | null = null;
+  // True after a `generate: false` warmup starts a chain without injection, so the first real
+  // continuation still gets `<tdai_injections>`.
+  let needsInjection = false;
   // Responses that the provider produced on this socket: only these can be continued by the client.
   const knownResponseIds = new Set<string>();
   let queue: Promise<void> = Promise.resolve();
   let closing = false;
 
+  const endAllTaps = (): void => {
+    for (const t of upstreamTurns) t.tap?.end();
+    upstreamTurns.length = 0;
+  };
   const sendToClient = (text: string): void => {
     if (clientWs.readyState === WebSocket.OPEN) clientWs.send(text, { binary: false });
   };
   const closeAll = (code: number, reason: string): void => {
     closing = true;
-    tap?.end();
-    tap = null;
+    endAllTaps();
     closeWith(clientWs, code, reason);
     if (upstream) closeWith(upstream.ws, code, reason);
   };
@@ -476,7 +518,8 @@ function bridge(args: BridgeArgs): void {
   clientWs.on("pong", () => { alive.client = true; });
   const watch = (): void => {
     if (!upstream) return;
-    upstream.ws.on("pong", () => { alive.upstream = true; });
+    const watched = upstream;
+    watched.ws.on("pong", () => { if (upstream === watched) alive.upstream = true; });
   };
   const timer = setInterval(() => {
     if (!alive.client || (upstream && !alive.upstream)) {
@@ -494,16 +537,32 @@ function bridge(args: BridgeArgs): void {
 
   const attachUpstream = (next: Upstream): void => {
     upstream = next;
+    alive.upstream = true;
     watch();
     next.ws.on("message", (data: RawData, isBinary: boolean) => {
+      if (upstream !== next) return;
       if (isBinary) { relay(next.ws, clientWs, data as Buffer, true); return; }
       const buf = data as Buffer;
       const text = buf.toString("utf8");
       const peek = peekRequest(text);
-      // A limit error in the message stream stands for the HTTP 429: report it to the pool, keep it from
-      // the client, and close so that Codex connects again and the pool picks another account.
+      // A limit error in the message stream stands for the HTTP 429: report it to the pool.
+      // Only swallow and close with 1013 when Core confirms full quota (so reconnect picks another
+      // account); otherwise relay the error to the client so it does not loop on the same account.
       if (peek?.type === "error" && isLimitError(peek.parsed)) {
-        void next.owner.reportLimit(text, new Headers()).finally(() => closeAll(CLOSE_TRY_AGAIN, "usage limit reached"));
+        const activeModel = upstreamTurns[0]?.model;
+        void next.owner.reportLimit(text, new Headers(), activeModel).then((confirmed) => {
+          if (upstream !== next || closing) return;
+          if (confirmed) {
+            closeAll(CLOSE_TRY_AGAIN, "usage limit reached");
+            return;
+          }
+          relay(next.ws, clientWs, buf, false);
+          const head = upstreamTurns[0] ?? null;
+          observe(head, peek, text);
+          head?.tap?.write(text);
+          const done = upstreamTurns.shift();
+          done?.tap?.end();
+        });
         return;
       }
       const response = peek?.parsed.response as { id?: unknown } | undefined;
@@ -512,33 +571,85 @@ function bridge(args: BridgeArgs): void {
         if (knownResponseIds.size > KNOWN_RESPONSE_IDS) knownResponseIds.delete(knownResponseIds.values().next().value as string);
       }
       relay(next.ws, clientWs, buf, false);
-      observe(peek, text);
-      tap?.write(text);
-      if (tap && peek && TERMINAL_EVENTS.has(peek.type)) { tap.end(); tap = null; }
+      const head = upstreamTurns[0] ?? null;
+      observe(head, peek, text);
+      head?.tap?.write(text);
+      if (peek && TERMINAL_EVENTS.has(peek.type)) {
+        const done = upstreamTurns.shift();
+        done?.tap?.end();
+      }
     });
-    next.ws.on("close", (code, reason) => { tap?.end(); if (!closing) closeWith(clientWs, code, reason); });
-    next.ws.on("error", () => { tap?.end(); if (!closing) closeWith(clientWs, 1011, "upstream error"); });
+    next.ws.on("close", (code, reason) => {
+      if (upstream !== next) return;
+      endAllTaps();
+      if (!closing) closeWith(clientWs, code, reason);
+    });
+    next.ws.on("error", () => {
+      if (upstream !== next) return;
+      endAllTaps();
+      if (!closing) closeWith(clientWs, 1011, "upstream error");
+    });
   };
   if (args.eager) attachUpstream(args.eager);
 
   /** Send what the runner answered on its own as frames; nothing of it reaches the provider. */
   const deliverLocal = async (res: Response): Promise<void> => {
-    if (res.headers.get(CODEX_WS_FORWARDED_HEADER)) return;
-    if ((res.headers.get("content-type") ?? "").includes("text/event-stream") && res.body) {
-      for await (const data of sseData(res.body)) {
-        sendToClient(data);
-        observe(peekRequest(data), data);
+    try {
+      if (res.headers.get(CODEX_WS_FORWARDED_HEADER)) return;
+      if ((res.headers.get("content-type") ?? "").includes("text/event-stream") && res.body) {
+        for await (const data of sseData(res.body)) {
+          sendToClient(data);
+          observe(localTurn, peekRequest(data), data);
+        }
+        return;
       }
-      return;
+      const bodyText = await res.text();
+      if (res.status < 400) {
+        try {
+          const parsed = JSON.parse(bodyText) as { object?: unknown; output?: unknown };
+          if (parsed && typeof parsed === "object" && parsed.object === "response") {
+            const emit = (payload: Record<string, unknown>): void => {
+              const raw = JSON.stringify(payload);
+              sendToClient(raw);
+              observe(localTurn, peekRequest(raw), raw);
+            };
+            emit({ type: "response.created", response: parsed });
+            if (Array.isArray(parsed.output)) {
+              for (const item of parsed.output) emit({ type: "response.output_item.done", item });
+            }
+            emit({ type: "response.completed", response: parsed });
+            return;
+          }
+        } catch { /* fall through to errorEventFromBody */ }
+      }
+      sendToClient(errorEventFromBody(res.status >= 400 ? res.status : 500, bodyText));
+    } finally {
+      localTurn = null;
     }
-    sendToClient(errorEventFromBody(res.status >= 400 ? res.status : 500, await res.text()));
   };
 
-  const forward = async (peek: Peek, f: CodexWsForward): Promise<void> => {
+  const forward = async (peek: Peek, turn: TurnState, f: CodexWsForward): Promise<void> => {
     if (!f.poolRequest) {
       sendToClient(errorEvent(400, "The upstream of this session does not accept WebSocket", "websocket_not_supported"));
       closeAll(CLOSE_TRY_AGAIN, "websocket not supported");
       return;
+    }
+    // Check whether the open provider socket still belongs to the session's current pool and bound account.
+    if (upstream && upstream.ws.readyState === WebSocket.OPEN) {
+      const groupChanged = upstream.groupId !== f.poolRequest.groupId || upstream.upstreamBase !== f.poolRequest.upstreamBase;
+      const boundAccount = groupChanged ? null : await f.poolRequest.boundAccountId();
+      const accountChanged = Boolean(boundAccount && upstream.owner.accountId && boundAccount !== upstream.owner.accountId);
+      if (groupChanged || accountChanged) {
+        const old = upstream;
+        upstream = null;
+        endAllTaps();
+        knownResponseIds.clear();
+        closeWith(old.ws, 1000, "pool switch");
+        if (peek.continues) {
+          sendToClient(errorEvent(400, "Previous response was not found. Retrying the full request.", "previous_response_not_found", "invalid_request_error"));
+          return;
+        }
+      }
     }
     // A continuation needs a response of the provider on this socket. After a local answer or a reconnect
     // there is none. Codex treats this error as retryable and sends the whole request again: the retry
@@ -568,24 +679,27 @@ function bridge(args: BridgeArgs): void {
       }
       attachUpstream(opened.upstream);
     }
-    tap?.end();
-    tap = peek.parsed.generate === false ? null : f.openTap(upstream!.owner.accountId ?? undefined);
+    const isWarmup = peek.parsed.generate === false;
+    if (!peek.continues) needsInjection = isWarmup;
+    else if (!isWarmup) needsInjection = false;
+    turn.tap = isWarmup ? null : f.openTap(upstream!.owner.accountId ?? undefined);
+    upstreamTurns.push(turn);
+    localTurn = null;
     upstream!.ws.send(f.bodyText, { binary: false });
   };
 
   // The conversation as the client holds it (see codex-ws-view.ts); the memory of all sockets is bounded.
   const view = args.views.create();
-  let current: { frameItems: string[]; outputs: string[]; full: boolean } | null = null;
 
   /** Follow the events of a reply (the proxy's own or the provider's) to learn the items it added. */
-  const observe = (peek: Peek | null, raw: string): void => {
-    if (!current || !peek) return;
+  const observe = (target: TurnState | null, peek: Peek | null, raw: string): void => {
+    if (!target || !peek) return;
     if (peek.type === "response.output_item.done") {
       const item = memberText(raw, "item");
-      if (item !== null) current.outputs.push(item);
+      if (item !== null) target.outputs.push(item);
     } else if (peek.type === "response.completed") {
       const response = peek.parsed.response as { id?: unknown } | undefined;
-      let outputs = current.outputs;
+      let outputs = target.outputs;
       if (outputs.length === 0) {
         // A reply that sent its items only in the final event.
         const responseText = memberText(raw, "response");
@@ -593,11 +707,8 @@ function bridge(args: BridgeArgs): void {
         outputs = (output === null ? null : arrayItemTexts(output)) ?? [];
       }
       const id = typeof response?.id === "string" ? response.id : null;
-      if (current.full) view.replace([...current.frameItems, ...outputs], id);
-      else { view.add([...current.frameItems, ...outputs]); view.lastResponseId = id; }
-      current = null;
-    } else if (peek.type === "error" || peek.type === "response.failed" || peek.type === "response.incomplete") {
-      current = null;
+      if (target.full) view.replace([...target.frameItems, ...outputs], id);
+      else { view.add([...target.frameItems, ...outputs]); view.lastResponseId = id; }
     }
   };
 
@@ -619,17 +730,31 @@ function bridge(args: BridgeArgs): void {
       }
       whole = JSON.parse(`[${[...held, ...frameItems].join(",")}]`) as unknown[];
     }
-    current = { frameItems, outputs: [], full: !peek.continues };
-    const wsTurn: CodexWsTurn = { continues: peek.continues, view: whole, forward: (f) => forward(peek, f) };
+    const isWarmup = peek.parsed.generate === false;
+    const turn: TurnState = {
+      frameItems,
+      outputs: [],
+      full: !peek.continues,
+      model: typeof peek.parsed.model === "string" ? peek.parsed.model : undefined,
+      tap: null,
+    };
+    localTurn = turn;
+    const wsTurn: CodexWsTurn = {
+      continues: peek.continues,
+      warmup: isWarmup,
+      needsInjection: peek.continues && needsInjection && !isWarmup,
+      view: whole,
+      forward: (f) => forward(peek, turn, f),
+    };
     const headers = new Headers();
     for (const [name, value] of args.client.headers) {
       const key = name.toLowerCase();
-      if (WS_OWN_HEADERS.has(key) || key === "host" || key === "content-length") continue;
-      headers.append(name, value);
+      if (WS_OWN_HEADERS.has(key) || key === "content-length") continue;
+      headers.append(name, key === "x-forwarded-proto" ? normalizeForwardedProto(value) : value);
     }
     headers.set("content-type", "application/json");
     const res = await args.app.request(
-      new Request(`http://proxy.local${args.path}`, { method: "POST", headers, body: text, signal: args.abort.signal }),
+      new Request(`${args.origin}${args.path}`, { method: "POST", headers, body: text, signal: args.abort.signal }),
       undefined,
       { turn: wsTurn },
     );
@@ -650,7 +775,7 @@ function bridge(args: BridgeArgs): void {
   clientWs.on("close", (code, reason) => {
     closing = true;
     view.close();
-    tap?.end();
+    endAllTaps();
     args.abort.abort();
     if (upstream) closeWith(upstream.ws, code, reason);
   });

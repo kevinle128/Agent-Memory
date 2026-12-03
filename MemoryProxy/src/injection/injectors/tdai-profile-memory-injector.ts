@@ -66,9 +66,10 @@ export class TdaiProfileMemoryInjector implements InjectionHook {
   async prewarm(input: PrewarmInput): Promise<ContextBlock[]> {
     if (input.assetCapabilities?.chat_memory === false) return [];
     const report = { degraded: false };
-    const blocks = await this.renderBlocksForContext(createPrewarmAgentContext(input), report);
-    // A block built while a memory read failed is not cached for the session; the first request builds it again.
-    return report.degraded ? [] : blocks;
+    const hookReport = { failed: 0, degraded: 0 };
+    const blocks = await this.renderBlocksForContext(createPrewarmAgentContext(input, hookReport), report);
+    // A block built while a memory or fixed-asset read failed is not cached for the session; the first request builds it again.
+    return (report.degraded || hookReport.degraded > 0) ? [] : blocks;
   }
 
   /** `report.degraded` is set when a memory read failed and was answered as "nothing". */
@@ -174,7 +175,10 @@ export class TdaiProfileMemoryInjector implements InjectionHook {
   }
 }
 
-function createPrewarmAgentContext(input: PrewarmInput): AgentContext {
+function createPrewarmAgentContext(
+  input: PrewarmInput,
+  hookReport?: { failed: number; degraded: number },
+): AgentContext {
   return {
     messages: [],
     tools: [],
@@ -186,7 +190,7 @@ function createPrewarmAgentContext(input: PrewarmInput): AgentContext {
       modelId: "prewarm",
       stream: false,
       agentSource: "session-init",
-      custom: { session: input.sessionInfo },
+      custom: { session: input.sessionInfo, ...(hookReport ? { hookReport } : {}) },
     },
   };
 }

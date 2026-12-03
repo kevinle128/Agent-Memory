@@ -192,6 +192,7 @@ export function editInputArray(raw: string, edit: InputEdit): InputEditResult {
   let insertAt = -1;
   if (edit.insert) {
     for (let n = 0; n < layout.items.length; n++) {
+      if (remove.has(n)) continue;
       const span = layout.items[n]!;
       let parsed: unknown;
       try {

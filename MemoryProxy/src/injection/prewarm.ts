@@ -106,6 +106,17 @@ export async function prewarmAll(
   const cachedHookIds: string[] = [];
   const skipped: Array<{ hookId: string; reason: string }> = [];
 
+  if (opts.clearBefore) {
+    // The text that a Codex session keeps for its prompt cache also includes session_context
+    // and non-cached hooks, so clear it even when no session_init/hybrid hooks are registered.
+    clearFrozenInjection(frozenInjectionPrefix({
+      agentSource: input.agentSource,
+      spaceId: input.spaceId || input.sessionInfo.space_id || "",
+      userId: input.userId,
+      sessionId,
+    }));
+  }
+
   const all = registry.getAll();
   const targets = all.filter(shouldPrewarm);
 
@@ -126,10 +137,6 @@ export async function prewarmAll(
   // clearBySession 内部对底层错误 swallow(见 hookCacheRepo 各实现),不会
   // 阻断后续 prewarm,符合 "prewarm 是 best-effort" 的整体语义。
   if (opts.clearBefore) {
-    // The text that a Codex session keeps for its prompt cache comes from these caches.
-    clearFrozenInjection(frozenInjectionPrefix({
-      agentSource: input.agentSource, spaceId: input.spaceId ?? "", userId: input.userId, sessionId,
-    }));
     try {
       await repo.clearBySession(input.spaceId ?? "", input.userId, input.agentSource, sessionId);
       console.log(

@@ -10,7 +10,7 @@
 import http from "node:http";
 import https from "node:https";
 import zlib from "node:zlib";
-import { Readable } from "node:stream";
+import { pipeline, Readable } from "node:stream";
 import { shouldSkipRequestHeader } from "../common/constants.js";
 import type { PoolAuth } from "./pool-request.js";
 
@@ -112,16 +112,19 @@ function decodersFor(header: string): NodeJS.ReadWriteStream[] | null {
   return decoders;
 }
 
+const MAX_DECODED_ERROR_BYTES = 4 * 1024 * 1024;
+
 /** Undo a `content-encoding` list on a whole body. Null when a coding is unknown or the bytes do not decode. */
 export function decodeContentEncoding(body: Buffer, header: string): Buffer | null {
   const codings = header.split(",").map((c) => c.trim().toLowerCase()).filter((c) => c && c !== "identity").reverse();
   let out = body;
+  const opts = { maxOutputLength: MAX_DECODED_ERROR_BYTES };
   try {
     for (const coding of codings) {
-      if (coding === "gzip" || coding === "x-gzip") out = zlib.gunzipSync(out);
-      else if (coding === "deflate") out = zlib.inflateSync(out);
-      else if (coding === "br") out = zlib.brotliDecompressSync(out);
-      else if (coding === "zstd" && typeof zlib.zstdDecompressSync === "function") out = zlib.zstdDecompressSync(out);
+      if (coding === "gzip" || coding === "x-gzip") out = zlib.gunzipSync(out, opts);
+      else if (coding === "deflate") out = zlib.inflateSync(out, opts);
+      else if (coding === "br") out = zlib.brotliDecompressSync(out, opts);
+      else if (coding === "zstd" && typeof zlib.zstdDecompressSync === "function") out = zlib.zstdDecompressSync(out, opts);
       else return null;
     }
   } catch {
@@ -169,22 +172,27 @@ const nodeTransport: UpstreamTransport = (url, init) => new Promise<Response>((r
     const headers = new Headers();
     for (let i = 0; i + 1 < res.rawHeaders.length; i += 2) headers.append(res.rawHeaders[i]!, res.rawHeaders[i + 1]!);
     const status = res.statusCode ?? 502;
+    const noBody = NO_BODY_STATUS.has(status);
     let stream: Readable = res;
-    const decoders = decodersFor(headers.get("content-encoding") ?? "");
-    if (decoders && decoders.length > 0) {
-      for (const decoder of decoders) {
-        const source: Readable = stream;
-        stream = source.pipe(decoder as NodeJS.ReadWriteStream) as unknown as Readable;
-        source.once("error", (err) => stream.destroy(err));
+    if (noBody) {
+      res.resume();
+    } else {
+      const decoders = decodersFor(headers.get("content-encoding") ?? "");
+      if (decoders && decoders.length > 0) {
+        stream = pipeline([res, ...decoders], () => {}) as unknown as Readable;
+        headers.delete("content-encoding");
+        headers.delete("content-length");
       }
-      headers.delete("content-encoding");
-      headers.delete("content-length");
     }
     // The signal now ends the body stream, not the (already answered) request.
     init.signal?.removeEventListener("abort", onAbort);
-    init.signal?.addEventListener("abort", () => res.destroy(), { once: true });
+    const onBodyAbort = (): void => {
+      res.destroy(init.signal?.reason instanceof Error ? init.signal.reason : new DOMException("aborted", "AbortError"));
+    };
+    init.signal?.addEventListener("abort", onBodyAbort, { once: true });
+    res.once("close", () => init.signal?.removeEventListener("abort", onBodyAbort));
     resolve(new Response(
-      NO_BODY_STATUS.has(status) ? null : (Readable.toWeb(stream) as ReadableStream<Uint8Array>),
+      noBody ? null : (Readable.toWeb(stream) as ReadableStream<Uint8Array>),
       { status, statusText: res.statusMessage ?? "", headers },
     ));
   });

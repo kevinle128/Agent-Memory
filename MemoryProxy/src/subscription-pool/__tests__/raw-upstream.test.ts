@@ -1,7 +1,7 @@
 import net from "node:net";
 import zlib from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
-import { buildPassThroughHeaders, sendRawUpstream, type RawHeaders } from "../raw-upstream.js";
+import { buildPassThroughHeaders, decodeContentEncoding, sendRawUpstream, type RawHeaders } from "../raw-upstream.js";
 
 const account = { kind: "account" as const, accountId: "a", accessToken: "tok", providerAccountId: "acct" };
 const client: RawHeaders = [
@@ -97,5 +97,38 @@ describe("sendRawUpstream", () => {
     const pending = sendRawUpstream(`http://127.0.0.1:${port}/`, { method: "POST", headers: [], body: null, signal: controller.signal });
     controller.abort(new DOMException("slow", "TimeoutError"));
     await expect(pending).rejects.toMatchObject({ name: "TimeoutError" });
+  });
+
+  it("handles bodyless 204 responses with content-encoding without crashing", async () => {
+    const { port } = await listen(() => Buffer.from("HTTP/1.1 204 No Content\r\ncontent-encoding: gzip\r\n\r\n"));
+    const res = await sendRawUpstream(`http://127.0.0.1:${port}/`, { method: "POST", headers: [], body: null });
+    expect(res.status).toBe(204);
+    expect(res.body).toBeNull();
+  });
+
+  it("ends a compressed response stream when aborted mid-body", async () => {
+    const chunks = zlib.gzipSync("hello world");
+    server = net.createServer((socket) => {
+      socket.once("data", () => {
+        socket.write(`HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: ${chunks.length + 100}\r\n\r\n`);
+        socket.write(chunks.subarray(0, 4));
+      });
+    });
+    const port = await new Promise<number>((resolve) => server!.listen(0, "127.0.0.1", () => resolve((server!.address() as net.AddressInfo).port)));
+    const controller = new AbortController();
+    const res = await sendRawUpstream(`http://127.0.0.1:${port}/`, { method: "POST", headers: [], body: null, signal: controller.signal });
+    const reading = res.text();
+    controller.abort(new DOMException("stop", "AbortError"));
+    await expect(reading).rejects.toBeDefined();
+  });
+});
+
+describe("decodeContentEncoding", () => {
+  it("decodes gzip, br, and chained codings, and rejects unknown or oversized payloads", () => {
+    expect(decodeContentEncoding(zlib.gzipSync("ok"), "gzip")?.toString()).toBe("ok");
+    expect(decodeContentEncoding(zlib.brotliCompressSync(zlib.gzipSync("chain")), "gzip, br")?.toString()).toBe("chain");
+    expect(decodeContentEncoding(Buffer.from("x"), "rot13")).toBeNull();
+    const bomb = zlib.gzipSync(Buffer.alloc(5 * 1024 * 1024, 65));
+    expect(decodeContentEncoding(bomb, "gzip")).toBeNull();
   });
 });
