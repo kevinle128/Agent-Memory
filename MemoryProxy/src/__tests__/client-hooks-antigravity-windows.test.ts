@@ -219,3 +219,83 @@ describe.each(TOOLS)("install.sh --client antigravity on Windows with the %s JSO
     expect(r.stdout).toContain("Open a new shell, run agy");
   });
 });
+
+// Git Bash can find the Microsoft Store stub as python3 or python in WindowsApps. The
+// stub prints "Python was not found" and fails, so the scripts must skip it and try
+// python, then py -3 (the Windows launcher), and use the first real Python 3.
+const STUB = "echo 'Python was not found; run without arguments to install from the Microsoft Store' >&2; exit 49";
+describe.each([
+  ["install.sh", INSTALL_SH],
+  ["hook.sh", HOOK_SH],
+])("%s Python 3 lookup", (_name, script) => {
+  const block = /^PY3=\(python3\)\n[\s\S]*?\ndetect_json_tool\(\) \{\n[\s\S]*?\n\}$/m.exec(fs.readFileSync(script, "utf8"))?.[0] ?? "";
+  // Each key is "<dir>/<name>", for example "WindowsApps/python3". PATH holds only these dirs.
+  const lookup = (bins: Record<string, string>, opts?: { cmd?: string; env?: Record<string, string> }) => {
+    const root = mkTmp("am-py-");
+    const dirs = new Set<string>();
+    for (const [rel, body] of Object.entries(bins)) {
+      const dir = path.join(root, path.dirname(rel));
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(root, rel), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+      dirs.add(dir);
+    }
+    const env = { ...process.env, PATH: [...dirs].join(path.delimiter), ...opts?.env };
+    const cmd = opts?.cmd ?? `tool_usable python3 || exit 1\nprintf '%s|' "\${PY3[*]}"\nrun_python -c x`;
+    const r = spawnSync("/bin/bash", ["-c", `${block}\n${cmd}`], { env, encoding: "utf8" });
+    return { code: r.status, out: r.stdout.replaceAll(`${root}/`, "") };
+  };
+
+  it("rejects the Store stub when there is no other Python", () => {
+    expect(block).not.toBe("");
+    expect(lookup({ "WindowsApps/python3": STUB, "WindowsApps/python": STUB }).code).toBe(1);
+  });
+
+  it("keeps a working python3 in WindowsApps", () => {
+    expect(lookup({ "WindowsApps/python3": 'echo "py3 $*"' })).toEqual({ code: 0, out: "WindowsApps/python3|py3 -c x\n" });
+  });
+
+  it("skips a python3 stub and uses a later python3 on PATH", () => {
+    expect(lookup({ "WindowsApps/python3": STUB, "Python312/python3": 'echo "py3 $*"' })).toEqual({
+      code: 0,
+      out: "Python312/python3|py3 -c x\n",
+    });
+  });
+
+  it("uses python when python3 and WindowsApps/python are stubs", () => {
+    expect(lookup({ "WindowsApps/python3": STUB, "WindowsApps/python": STUB, "Python312/python": 'echo "py $*"' })).toEqual({
+      code: 0,
+      out: "Python312/python|py -c x\n",
+    });
+  });
+
+  it("uses py -3 when python is missing or is not Python 3", () => {
+    const r = lookup({
+      "WindowsApps/python3": STUB,
+      "old/python": "exit 1",
+      "launcher/py": '[ "$1" = "-3" ] || exit 2; shift; echo "launcher $*"',
+    });
+    expect(r).toEqual({ code: 0, out: "py -3|launcher -c x\n" });
+  });
+
+  it("resolves PY3 when AGENT_MEMORY_JSON_TOOL=python3 is set", () => {
+    const r = lookup(
+      { "WindowsApps/python3": STUB, "WindowsApps/python": STUB, "Python312/python": 'echo "py $*"' },
+      {
+        cmd: `detect_json_tool\nprintf '%s|%s|' "$JSON_TOOL" "\${PY3[*]}"\nrun_python -c x`,
+        env: { AGENT_MEMORY_JSON_TOOL: "python3" },
+      },
+    );
+    expect(r).toEqual({ code: 0, out: "python3|Python312/python|py -c x\n" });
+  });
+
+  it("returns 0 from detect_json_tool for non-python3 AGENT_MEMORY_JSON_TOOL overrides", () => {
+    const r = lookup(
+      {},
+      {
+        cmd: `set -e\ndetect_json_tool\nprintf '%s' "$JSON_TOOL"`,
+        env: { AGENT_MEMORY_JSON_TOOL: "jq" },
+      },
+    );
+    expect(r).toEqual({ code: 0, out: "jq" });
+  });
+});
