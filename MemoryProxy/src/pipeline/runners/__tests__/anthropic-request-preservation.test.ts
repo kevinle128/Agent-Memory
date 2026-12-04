@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { describe, expect, it, vi, afterEach } from "vitest";
 import { shouldSkipRequestHeader, preserveRequestQuery } from "../../../common/constants.js";
 import { createApp } from "../../../server.js";
@@ -186,6 +187,40 @@ describe("Claude Code request & header preservation", () => {
     expect(out["user-agent"]).toBe("claude-cli/2.1.308 (external, cli)");
   });
 
+  // fetch lower-cases header names and sorts them, so only the presence and the value can be checked here.
+  it("forwards a header name the proxy has never seen, with its value, and drops only the blocklist (fetch path: presence and value only)", async () => {
+    const unseen = `X-Future-${randomUUID().slice(0, 8)}`;
+    const value = randomUUID();
+    let capturedHeaders: Record<string, string> = {};
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith("https://api.anthropic.com")) capturedHeaders = Object.fromEntries(new Headers(init?.headers).entries());
+      return new Response(
+        JSON.stringify({ id: "msg_test", type: "message", role: "assistant", model: "claude-sonnet-4-6", content: [{ type: "text", text: "ok" }], usage: { input_tokens: 1, output_tokens: 1 } }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+    const res = await createApp(makeConfig()).request("http://proxy.local/claude-code/space1/v1/messages", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "authorization": "Bearer sk-ant-oat01-client-token",
+        "anthropic-version": "2023-06-01",
+        [unseen]: value,
+        "x-app": "cli",
+        "X-TDAI-Future-Key": "internal",
+        "X-Forwarded-For": "1.2.3.4",
+      },
+      body: JSON.stringify({ model: "claude-sonnet-4-6", max_tokens: 16, stream: false, messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }] }),
+    });
+    expect(res.status).toBe(200);
+    expect(capturedHeaders[unseen.toLowerCase()]).toBe(value);
+    expect(capturedHeaders["anthropic-version"]).toBe("2023-06-01");
+    expect(capturedHeaders["x-app"]).toBe("cli");
+    expect(capturedHeaders["x-tdai-future-key"]).toBeUndefined();
+    expect(capturedHeaders["x-forwarded-for"]).toBeUndefined();
+  });
+
   it("forwards Codex /responses preserving native headers & query string while stripping proxy headers", async () => {
     let capturedUrl = "";
     let capturedHeaders: Record<string, string> = {};
@@ -315,5 +350,50 @@ describe("Claude Code request & header preservation", () => {
     expect(capturedHeaders["x-goog-user-project"]).toBeUndefined();
     expect(capturedHeaders["cookie"]).toBeUndefined();
     expect(capturedHeaders["accept-encoding"]).toBe("zstd");
+  });
+
+  it("forwards a header name the proxy has never seen through the subscription pool (fetch path: presence and value only)", async () => {
+    resetPoolState();
+    const space = "sp-claude-unseen";
+    const poolRow: InstanceUpstreamRow = {
+      group_id: "pool-claude", group_type: "custom", name: "claude pool", agents: ["claude-code"], enabled: true,
+      mode: "subscription_pool", team_id: "team-a", base_url: "", api_key: "", model_id: "",
+    };
+    const account: PoolAccount = {
+      account_id: "a1", group_id: "pool-claude", provider: "claude", provider_account_id: "c-a1",
+      status: "active", enabled: true, access_token: "claude-oauth-token",
+      token_expires_at: Date.now() + 3_600_000, usage: { windows: [] }, exhausted_until: null,
+    };
+    __primeCacheForTests(space, [poolRow]);
+    __primeAccountCacheForTests(space, { thresholdPct: 95, accounts: [account] });
+    const unseen = `X-Future-${randomUUID().slice(0, 8)}`;
+    const value = randomUUID();
+    let capturedHeaders: Record<string, string> = {};
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith("https://api.anthropic.com")) {
+        capturedHeaders = Object.fromEntries(new Headers(init?.headers).entries());
+        return new Response(
+          JSON.stringify({ id: "msg_test", type: "message", role: "assistant", model: "claude-sonnet-4-6", content: [{ type: "text", text: "ok" }], usage: { input_tokens: 1, output_tokens: 1 } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ code: 0, data: { valid: true, user: { user_id: "usr-pool" } } }), { status: 200, headers: { "content-type": "application/json" } });
+    });
+    const res = await createApp(makeConfig()).request(`http://proxy.local/claude-code/${space}/v1/messages`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "authorization": "Bearer sk-ant-oat01-client-token",
+        "anthropic-version": "2023-06-01",
+        [unseen]: value,
+        "x-app": "cli",
+      },
+      body: JSON.stringify({ model: "claude-sonnet-4-6", max_tokens: 16, stream: false, messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }] }),
+    });
+    expect(res.status).toBe(200);
+    expect(capturedHeaders["authorization"]).toBe("Bearer claude-oauth-token");
+    expect(capturedHeaders[unseen.toLowerCase()]).toBe(value);
+    expect(capturedHeaders["x-app"]).toBe("cli");
   });
 });

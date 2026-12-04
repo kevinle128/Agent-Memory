@@ -3,6 +3,7 @@
  * the client sent, except the pool credentials and the one added developer message. The "provider"
  * is a TCP server that records the exact bytes of the request.
  */
+import { randomUUID } from "node:crypto";
 import net from "node:net";
 import { serve } from "@hono/node-server";
 import type { ServerType } from "@hono/node-server";
@@ -202,6 +203,21 @@ describe("codex request through the pool", () => {
     for (const name of ["tailscale-user-login", "tailscale-user-name", "tailscale-headers-info", "x-forwarded-for", "x-memory-mode", "x-tdai-user-key", "sk-mem-user"]) {
       expect(head).not.toContain(name);
     }
+  });
+
+  it("passes a header name the proxy has never seen with its case, value and position, and still drops the blocklist", async () => {
+    const unseen = `X-FuTuRe-${randomUUID().slice(0, 8)}`;
+    const value = randomUUID();
+    const request = clientRequest(CLIENT_BODY, ["X-TDAI-Future-Key: internal", "X-Forwarded-For: 10.9.9.9"])
+      .replace("originator: codex_cli_rs\r\n", `originator: codex_cli_rs\r\n${unseen}: ${value}\r\n`);
+    await rawRequest(proxyPort, request);
+    const lines = provider.requests[0]!.head.split("\r\n");
+    const at = lines.indexOf(`${unseen}: ${value}`);
+    expect(at).toBeGreaterThan(0);
+    expect(lines[at - 1]).toBe("originator: codex_cli_rs");
+    expect(lines[at + 1]).toBe("X-Weird-Case: Keep-Me");
+    const head = provider.requests[0]!.head.toLowerCase();
+    for (const name of ["x-tdai-future-key", "x-forwarded-for", "10.9.9.9", "internal"]) expect(head).not.toContain(name);
   });
 
   it("forwards the body bytes of the client when nothing is injected", async () => {
