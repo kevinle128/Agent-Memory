@@ -45,6 +45,8 @@ export interface ForwardWithRetryInput {
    * that reports a failure knows the last attempt that was really tried, also when it throws.
    */
   onAttempt?: (attempt: { body: Record<string, unknown>; model: string }) => void;
+  /** Transport for each attempt. Defaults to `fetch`; a caller that must keep header case and order passes its own. */
+  send?: (url: string, init: RequestInit) => Promise<Response>;
 }
 
 export interface ForwardWithRetryResult {
@@ -61,6 +63,7 @@ export async function stageForwardWithRetry(
 ): Promise<ForwardWithRetryResult> {
   let upstreamResp: Response | undefined;
   let forwardFailed = false;
+  const send = input.send ?? ((url: string, init: RequestInit) => fetch(url, init));
 
   const setTimeoutSignal = (init: RequestInit) => {
     if (input.timeoutBehavior === "always") {
@@ -88,7 +91,7 @@ export async function stageForwardWithRetry(
   setTimeoutSignal(primaryFetchOpts);
 
   try {
-    upstreamResp = await fetch(input.target.url, primaryFetchOpts);
+    upstreamResp = await send(input.target.url, primaryFetchOpts);
   } catch (err: unknown) {
     if (err instanceof DOMException && err.name === "TimeoutError") {
       input.pipe.error("FORWARD", `Timeout after ${input.forwardTimeoutMs / 1000}s`);
@@ -134,7 +137,7 @@ export async function stageForwardWithRetry(
         body: JSON.stringify(retryBody),
       };
       setTimeoutSignal(retryFetchOpts);
-      upstreamResp = await fetch(retryTarget.url, retryFetchOpts);
+      upstreamResp = await send(retryTarget.url, retryFetchOpts);
       if (upstreamResp.ok) {
         input.pipe.info("RETRY_SUCCESS", `Retry returned ${upstreamResp.status}`);
       } else {

@@ -56,6 +56,8 @@ import { inspectAndRecord } from "../../identity.js";
 import { writeFailedReportRaw } from "../../clickhouse.js";
 import { verifyUserKey } from "../../auth.js";
 import { openPoolRequest, applyPoolAuth } from "../../subscription-pool/pool-request.js";
+import { sendRawUpstream, type RawHeaders } from "../../subscription-pool/raw-upstream.js";
+import { readClientRawHeaders } from "./codex.js";
 import {
   immediateTeamError, resolveRequestTeam, settleRequestTeam, teamErrorResponse, teamIdOf,
 } from "../../subscription-pool/pool-team.js";
@@ -392,6 +394,39 @@ function buildUpstreamHeaders(
 }
 
 /**
+ * Upstream header list in the client's own spelling and order. The client list decides the order,
+ * `final` (the map the runner computed: credentials, overrides, beta flags) decides which names go
+ * and their values. A name the runner removed is dropped; a name only the runner added follows at
+ * the end under the name the runner gave it. `host` and `content-length` describe this upstream call.
+ */
+export function buildClaudeRawHeaders(
+  client: RawHeaders,
+  final: Record<string, string>,
+  upstreamHost: string,
+  bodyLength: number,
+): RawHeaders {
+  const wanted = new Map<string, [string, string]>();
+  for (const [name, value] of Object.entries(final)) wanted.set(name.toLowerCase(), [name, value]);
+  const out: RawHeaders = [];
+  const used = new Set<string>();
+  for (const [name, value] of client) {
+    const lower = name.toLowerCase();
+    if (used.has(lower)) continue;
+    if (lower === "host") out.push([name, upstreamHost]);
+    else if (lower === "content-length") out.push([name, String(bodyLength)]);
+    else if (shouldSkipRequestHeader(lower) || !wanted.has(lower)) continue;
+    else out.push([name, wanted.get(lower)![1]]);
+    used.add(lower);
+  }
+  for (const [lower, [name, value]] of wanted) {
+    if (!used.has(lower)) out.push([name, value]);
+  }
+  if (!used.has("host")) out.unshift(["host", upstreamHost]);
+  if (!used.has("content-length")) out.push(["content-length", String(bodyLength)]);
+  return out;
+}
+
+/**
  * Forward request to upstream and handle retry if retryTarget is set.
  * anthropic 版本: retryBody = originalBody (不覆写 model), timeout 恒开。
  * 委托 stageForwardWithRetry, 独有 4-md5 debug (cache_control anchor) 保留在 caller。
@@ -407,6 +442,7 @@ async function forwardWithRetry(
   sessionKeyForDebug?: string,
   rateLimitContext?: { config: ProxyConfig; instanceId?: string },
   onAttempt?: (attempt: { body: Record<string, unknown>; model: string }) => void,
+  send?: (url: string, init: RequestInit) => Promise<Response>,
 ): Promise<{ resp: Response; retried: boolean }> {
   // ── anthropic 独有 md5 debug (cache_control anchor + sys 双 md5) ──
   // 用于观测 KV cache 命中: cache 前缀 bytes 一致才命中。
@@ -448,6 +484,7 @@ async function forwardWithRetry(
     timeoutBehavior: "always",
     buildRetryBody: (orig, _retryModel) => orig, // anthropic 不覆写 model
     onAttempt,
+    send,
   });
 }
 
@@ -1419,6 +1456,16 @@ export async function runAnthropicPipeline(
     // 上游 quota 由用户自己管;proxy 的 QPM/TPM 桶是运营方按自家上游算的,套到 custom
     // 上等于错杀。传 undefined → forwardWithRetry 内 `if (rateLimitContext)` 自然跳过。
     // rateLimit gate 关闭时(codex/wb bootstrap)同样跳过。
+    const clientRawHeaders = readClientRawHeaders(c);
+    const sendClaudeRaw = (url: string, headers: Record<string, string>, body: string, signal?: AbortSignal): Promise<Response> => {
+      const bytes = Buffer.from(body);
+      return sendRawUpstream(url, {
+        method: "POST",
+        headers: buildClaudeRawHeaders(clientRawHeaders, headers, new URL(url).host, bytes.length),
+        body: bytes,
+        ...(signal ? { signal } : {}),
+      });
+    };
     const rateLimitContext = (_isCustomUpstream || poolRequest || !_gates.rateLimit) ? undefined : { config, instanceId: spaceId || undefined };
     if (poolRequest) {
       // A subscription account gets the configured cache TTL. Apply it per attempt, so a
@@ -1426,12 +1473,8 @@ export async function runAnthropicPipeline(
       const cacheTtl = config.subscriptionPool?.promptCacheTtl ?? "default";
       upstreamResp = await poolRequest.send((auth, signal) => {
         sentBody = auth.kind === "account" ? applyPromptCacheTtl(upstreamBody, cacheTtl) : upstreamBody;
-        return fetch(target.url, {
-          method: "POST",
-          headers: applyPoolAuth(upstreamHeaders, c.req.raw.headers, auth, "claude"),
-          body: JSON.stringify(sentBody),
-          signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(forwardTimeoutMs)]) : AbortSignal.timeout(forwardTimeoutMs),
-        });
+        return sendClaudeRaw(target.url, applyPoolAuth(upstreamHeaders, c.req.raw.headers, auth, "claude"), JSON.stringify(sentBody),
+          signal ? AbortSignal.any([signal, AbortSignal.timeout(forwardTimeoutMs)]) : AbortSignal.timeout(forwardTimeoutMs));
       });
       retried = false;
     } else {
@@ -1445,6 +1488,7 @@ export async function runAnthropicPipeline(
           sentBody = attempt.body;
           sentModel = attempt.model;
         },
+        (url, init) => sendClaudeRaw(url, init.headers as Record<string, string>, init.body as string, init.signal ?? undefined),
       );
       upstreamResp = result.resp;
       retried = result.retried;
