@@ -11,7 +11,11 @@
  * key of every other agent, and never leaves this file: logs, traces and upstream calls only see
  * `maskKeyedPath()` output.
  *
- * The request body is sent as agy built it. The one change is the Cloud Code envelope
+ * The request headers are sent as agy built them: same names, letter case, values and order, so
+ * Cloud Code sees the client it expects and no header of the proxy. Only the credential (the pool
+ * account token), the host and the content length change, because they belong to the upstream call.
+ *
+ * The request body is sent with the bytes agy wrote. The one change is the Cloud Code envelope
  * `{model, project, request, requestType, userAgent, requestId}`; the response is unwrapped
  * (`{"response": X}` becomes `X`) line by line, so streaming stays live. The effort level that agy
  * moves out of the model name (`generationConfig.thinkingConfig.thinkingLevel`) is put back as a
@@ -25,13 +29,13 @@
 
 import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
-import { gunzip } from "node:zlib";
+import { gunzip, gzip } from "node:zlib";
 import type { Context } from "hono";
 import type { ProxyConfig } from "../../types.js";
 import { verifyUserKey } from "../../auth.js";
 import { apiKeyToKeyId, uuidv7 } from "../../opik.js";
 import { writeLog } from "../../logger.js";
-import { shouldSkipRequestHeader, preserveRequestQuery, filterResponseHeaders } from "../../common/constants.js";
+import { preserveRequestQuery, filterResponseHeaders } from "../../common/constants.js";
 import { extractUserQueryText } from "../../common/user-query-extractor.js";
 import { getInstanceUpstreamConfigs, resolveForAgent, type InstanceUpstreamRow } from "../../instance-upstream-cache.js";
 import {
@@ -50,6 +54,8 @@ import { deriveTdaiIdentity } from "../../tdai/identity.js";
 import { stripAgentMessages, recordTdaiTurn } from "../../tdai/recorder.js";
 import { trackWrite, withL0Retry } from "../../tdai/pending-writes.js";
 import type { TdaiMessage } from "../../tdai/types.js";
+import { readClientRawHeaders } from "./codex.js";
+import { isClientOnlyHeader, sendRawUpstream, type RawHeaders } from "../../subscription-pool/raw-upstream.js";
 import { stageAssetCapabilities } from "../stages/asset-capabilities.js";
 import { stageSessionInitOrchestrate } from "../stages/session-init-orchestrate.js";
 
@@ -58,18 +64,6 @@ const AGENT = "antigravity";
 const MASK = "***";
 
 // ── Constants ────────────────────────────────────────────────────────────────
-
-function osType(): string {
-  return process.platform === "darwin" ? "darwin" : process.platform === "win32" ? "windows" : "linux";
-}
-
-/**
- * User agent that Cloud Code accepts from the AntiGravity client. Older client strings are
- * answered with UNSUPPORTED_CLIENT, so keep this in step with the agy version that was tested.
- */
-export const ANTIGRAVITY_USER_AGENT =
-  `antigravity/cli/1.5.13 (aidev_client; os_type=${osType()}; arch=${process.arch === "arm64" ? "arm64" : "amd64"}; ` +
-  "cl=1025641825; auth_method=consumer)";
 
 /** Model ids that Cloud Code lists but a coding client cannot use. */
 const NOISE_MODEL_RE = /^(?:chat_|tab_|gpt-oss-)|-(?:disabled|tiered|sonar|worker-agy)$|image/i;
@@ -143,13 +137,23 @@ export function upstreamModelFor(
   return model;
 }
 
+/**
+ * The Cloud Code envelope as bytes. `requestBytes` is the request exactly as agy wrote it and is
+ * spliced in as it is, because a parse and stringify round trip can change bytes (unicode escapes,
+ * number formatting), and a text decode would replace invalid UTF-8. The field order is the one of
+ * the Cloud Code protocol.
+ */
 export function wrapEnvelope(
   model: string,
   project: string,
-  request: Record<string, unknown>,
+  requestBytes: Buffer,
   requestId: string = `agent-${randomUUID()}`,
-): Record<string, unknown> {
-  return { model, project, request, requestType: "agent", userAgent: "antigravity", requestId };
+): Buffer {
+  return Buffer.concat([
+    Buffer.from(`{"model":${JSON.stringify(model)},"project":${JSON.stringify(project)},"request":`),
+    requestBytes,
+    Buffer.from(`,"requestType":"agent","userAgent":"antigravity","requestId":${JSON.stringify(requestId)}}`),
+  ]);
 }
 
 /** Text of the visible (not `thought`) parts of one Gemini response. */
@@ -277,18 +281,31 @@ function googleError(status: number, message: string, code = "INVALID_ARGUMENT")
 }
 
 const gunzipAsync = promisify(gunzip);
+const gzipAsync = promisify(gzip);
+
+/** True when the client body coding is a single gzip coding. This one rule decides decoding, the kept header and the new gzip. */
+const isGzipCoding = (value: string): boolean => ["gzip", "x-gzip"].includes(value.trim().toLowerCase());
+
+/** A client body coding that the proxy can neither decode nor write again (br, deflate, a list). */
+const isUnsupportedBodyCoding = (value: string | undefined): boolean => {
+  const v = (value ?? "").trim().toLowerCase();
+  return v !== "" && v !== "identity" && !isGzipCoding(v);
+};
 /** Largest decompressed gzip body. A small gzip bomb must not exhaust the memory of the shared proxy. */
 const MAX_GUNZIP_BYTES = 64 * 1024 * 1024;
 
-/** Request body bytes, with a gzip body decompressed. Chunked bodies are handled by the server. */
-async function readJsonBody(c: Context): Promise<Record<string, unknown> | null> {
+/**
+ * Request body, with a gzip body decompressed. Chunked bodies are handled by the server. `bytes` is
+ * what agy sent and goes upstream; `parsed` is a decoded copy that is only for reading.
+ */
+async function readJsonBody(c: Context): Promise<{ bytes: Buffer; parsed: Record<string, unknown> } | null> {
   try {
     let bytes = Buffer.from(await c.req.arrayBuffer());
-    if ((c.req.header("content-encoding") ?? "").toLowerCase().includes("gzip")) {
+    if (isGzipCoding(c.req.header("content-encoding") ?? "")) {
       bytes = await gunzipAsync(bytes, { maxOutputLength: MAX_GUNZIP_BYTES });
     }
     const parsed: unknown = JSON.parse(bytes.toString("utf8"));
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? { bytes, parsed: parsed as Record<string, unknown> } : null;
   } catch {
     return null;
   }
@@ -374,51 +391,90 @@ function upstreamBaseOf(config: ProxyConfig, row: InstanceUpstreamRow): string {
 }
 
 /**
- * Client headers that are never sent to Cloud Code. The call runs with the credentials of a
- * pool account, so a client header that names other credentials or another quota project would
- * conflict with them. `cookie` belongs to the client. The proxy re-serializes the body and reads
- * the response itself, so it owns the body and response encodings.
+ * Client headers that are never sent to Cloud Code. The call runs with the credentials of a pool
+ * account, so a client header that names other credentials or another quota project would
+ * conflict with them. `cookie` belongs to the client. `content-encoding` stays when it is gzip, which
+ * the proxy writes again (see `isGzipCoding`), or identity; another coding cannot be reproduced.
  */
-const ANTIGRAVITY_SKIP_CLIENT_HEADERS: ReadonlySet<string> = new Set([
-  "authorization",
+const ANTIGRAVITY_DROP_CLIENT_HEADERS: ReadonlySet<string> = new Set([
   "x-api-key",
   "x-goog-api-key",
   "x-goog-user-project",
   "cookie",
   "content-encoding",
-  "accept-encoding",
 ]);
 
+const GO_PREFIX_HEADERS: ReadonlySet<string> = new Set(["host", "user-agent", "content-length"]);
+
 /**
- * Headers for one Cloud Code call: the other client headers, then the headers that the proxy
- * owns. The user agent is always ANTIGRAVITY_USER_AGENT, because Cloud Code answers other
- * client strings with UNSUPPORTED_CLIENT.
+ * Headers for one Cloud Code call: the client list as it came, in order and letter case. Only
+ * `host` (upstream host), `content-length` (length of the body sent) and `authorization` (pool
+ * account token) get new values, in the place the client had them. A supported `content-encoding` stays. Cloud Code accepts only the
+ * client string of agy, so the proxy adds nothing else. A header the client list lacks is written
+ * the way agy's Go HTTP client writes it: canonical name, `Content-Length` after `User-Agent`,
+ * `Authorization` and `Content-Type` in the sorted place before `Accept-Encoding`. A content type
+ * is added only when a body is sent.
  */
-function buildAntigravityUpstreamHeaders(
-  incomingHeaders: Headers,
+export function buildAntigravityRawHeaders(
+  client: RawHeaders,
+  upstreamHost: string,
+  bodyLength: number,
   accessToken: string,
-  stream: boolean,
-): Record<string, string> {
-  const headers: Record<string, string> = {};
-  for (const [k, v] of incomingHeaders.entries()) {
-    const lower = k.toLowerCase();
-    if (shouldSkipRequestHeader(lower) || ANTIGRAVITY_SKIP_CLIENT_HEADERS.has(lower)) continue;
-    headers[lower] = v;
+): RawHeaders {
+  const out: RawHeaders = [];
+  const seen = new Set<string>();
+  // Fields that a Connection field names are hop-by-hop for the proxy and do not go upstream.
+  const hopByHop = new Set<string>();
+  for (const [name, value] of client) {
+    if (name.toLowerCase() === "connection") for (const t of value.split(",")) hopByHop.add(t.trim().toLowerCase());
   }
-  headers["authorization"] = `Bearer ${accessToken}`;
-  headers["content-type"] = "application/json";
-  headers["user-agent"] = ANTIGRAVITY_USER_AGENT;
-  if (stream) headers["accept"] = "text/event-stream";
-  return headers;
+  // These get new values or are end-to-end, so a Connection token never removes them.
+  for (const name of ["host", "content-length", "authorization", "content-encoding"]) hopByHop.delete(name);
+  for (const [name, value] of client) {
+    const lower = name.toLowerCase();
+    const replacement =
+      lower === "host" ? upstreamHost
+      : lower === "content-length" ? String(bodyLength)
+      : lower === "authorization" ? `Bearer ${accessToken}`
+      : null;
+    const keepEncoding = lower === "content-encoding" && !isUnsupportedBodyCoding(value);
+    if (replacement === null && hopByHop.has(lower)) continue;
+    if (replacement === null && !keepEncoding && (isClientOnlyHeader(lower) || ANTIGRAVITY_DROP_CLIENT_HEADERS.has(lower))) continue;
+    if (replacement !== null && seen.has(lower)) continue;
+    seen.add(lower);
+    out.push([name, replacement ?? value]);
+  }
+  const indexOfName = (lower: string): number => out.findIndex(([n]) => n.toLowerCase() === lower);
+
+  if (bodyLength > 0 && !seen.has("content-length")) {
+    const after = indexOfName("user-agent") >= 0 ? indexOfName("user-agent") : indexOfName("host");
+    out.splice(after + 1, 0, ["Content-Length", String(bodyLength)]);
+  }
+
+  // Go sorts the other headers by canonical name and the transport appends Accept-Encoding last.
+  const insertSorted = (name: string, value: string): void => {
+    let prefixEnd = 0;
+    while (prefixEnd < out.length && GO_PREFIX_HEADERS.has(out[prefixEnd]![0].toLowerCase())) prefixEnd++;
+    const key = name.toLowerCase();
+    let at = -1;
+    for (let i = prefixEnd; i < out.length; i++) {
+      const other = out[i]![0].toLowerCase();
+      if (other !== "accept-encoding" && other > key) { at = i; break; }
+    }
+    if (at < 0) at = out.length > 0 && out[out.length - 1]![0].toLowerCase() === "accept-encoding" ? out.length - 1 : out.length;
+    out.splice(at, 0, [name, value]);
+  };
+  if (!seen.has("authorization")) insertSorted("Authorization", `Bearer ${accessToken}`);
+  if (bodyLength > 0 && !seen.has("content-type")) insertSorted("Content-Type", "application/json");
+  return out;
 }
 
 /** One upstream call with the credentials of the selected account. The path key is never part of it. */
 function accountFetch(
   config: ProxyConfig,
   url: string,
-  incomingHeaders: Headers,
-  makePayload: (auth: Extract<PoolAuth, { kind: "account" }> & { projectId: string }) => Record<string, unknown>,
-  stream: boolean,
+  clientRawHeaders: RawHeaders,
+  makePayload: (auth: Extract<PoolAuth, { kind: "account" }> & { projectId: string }) => Buffer,
 ): (auth: PoolAuth, signal?: AbortSignal) => Promise<Response> {
   const timeoutMs = config.server?.forwardTimeoutMs ?? 600_000;
   return async (auth, signal) => {
@@ -429,10 +485,17 @@ function accountFetch(
     }
     const timeout = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
     const combined = signal && timeout ? AbortSignal.any([signal, timeout]) : signal ?? timeout;
-    return fetch(url, {
+    const abortError = (): unknown => combined?.reason ?? new DOMException("aborted", "AbortError");
+    if (combined?.aborted) throw abortError();
+    // A client that gzipped its body gets a gzipped body upstream, with its own content-encoding header.
+    const plain = makePayload({ ...auth, projectId: auth.projectId });
+    const gzipped = clientRawHeaders.some(([n, v]) => n.toLowerCase() === "content-encoding" && isGzipCoding(v));
+    const body = gzipped ? await gzipAsync(plain) : plain;
+    if (combined?.aborted) throw abortError();
+    return sendRawUpstream(url, {
       method: "POST",
-      headers: buildAntigravityUpstreamHeaders(incomingHeaders, auth.accessToken, stream),
-      body: JSON.stringify(makePayload({ ...auth, projectId: auth.projectId })),
+      headers: buildAntigravityRawHeaders(clientRawHeaders, new URL(url).host, body.length, auth.accessToken),
+      body,
       ...(combined ? { signal: combined } : {}),
     });
   };
@@ -472,7 +535,8 @@ export async function runAntigravityModels(c: Context, config: ProxyConfig): Pro
         body: null, userKey: route.accessKey, bindSession: false, signal: c.req.raw.signal,
       });
       const url = `${upstreamBaseOf(config, row)}/v1internal:fetchAvailableModels`;
-      const resp = await pool.send(accountFetch(config, url, c.req.raw.headers, (a) => ({ project: a.projectId }), false));
+      // The body here is the proxy's own `{project}`, so a client content-encoding never applies.
+      const resp = await pool.send(accountFetch(config, url, readClientRawHeaders(c).filter(([n]) => n.toLowerCase() !== "content-encoding"), (a) => Buffer.from(JSON.stringify({ project: a.projectId }))));
       if (resp.status !== 200) {
         console.warn(`${TAG} model list upstream status=${resp.status} space=${route.spaceId}`);
         return new Response(await resp.text(), { status: resp.status, headers: clientHeaders(resp.headers, "application/json") });
@@ -536,11 +600,18 @@ export async function runAntigravityPipeline(c: Context, config: ProxyConfig): P
     const isStream = route.kind === "stream";
     const { spaceId, memoryOff } = route;
 
-    const original = await readJsonBody(c);
-    if (!original) return googleError(400, "Invalid JSON body.");
+    if (isUnsupportedBodyCoding(c.req.header("content-encoding"))) {
+      return googleError(415, "The request body coding is not supported. Send the body as plain JSON or gzip.", "INVALID_ARGUMENT");
+    }
+    const raw = await readJsonBody(c);
+    if (!raw) return googleError(400, "Invalid JSON body.");
+    const original = raw.parsed;
     // The turns of the session-init questions are never sent upstream. The gate still reads the
     // original history (its own answers are found by their marker); the L0 row reads the clean one.
     const body = stripSessionInitTurns(original);
+    // Same object means nothing was removed, so agy's own bytes go upstream; only a body that lost
+    // the proxy's session-init turns has to be serialized again.
+    const requestBytes = body === original ? raw.bytes : Buffer.from(JSON.stringify(body));
 
     const sessionId = cascadeIdOf(body);
     const headers: Record<string, string> = {};
@@ -650,7 +721,7 @@ export async function runAntigravityPipeline(c: Context, config: ProxyConfig): P
       `${upstreamBaseOf(config, row)}/v1internal:${isStream ? "streamGenerateContent?alt=sse" : "generateContent"}`,
       c.req.url,
     );
-    const sendPromise = pool.send(accountFetch(config, url, c.req.raw.headers, (a) => wrapEnvelope(resolvedModel, a.projectId, body), isStream));
+    const sendPromise = pool.send(accountFetch(config, url, readClientRawHeaders(c), (a) => wrapEnvelope(resolvedModel, a.projectId, requestBytes)));
     const l0: L0Context | null = sessionInfo && sessionId
       ? { config, spaceId, userId, sessionId, userKey: route.accessKey, sessionInfo, chatMemory, userMessage: extractUserMessage(body) }
       : null;
