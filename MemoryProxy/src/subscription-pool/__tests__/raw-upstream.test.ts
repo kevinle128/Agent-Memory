@@ -1,3 +1,4 @@
+import http from "node:http";
 import net from "node:net";
 import zlib from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
@@ -56,6 +57,24 @@ describe("sendRawUpstream", () => {
     });
     return new Promise((resolve) => server!.listen(0, "127.0.0.1", () => resolve({ port: (server!.address() as net.AddressInfo).port, heads })));
   }
+
+  it("keeps Host where the client list has it, and puts the upstream host first when the list has none", async () => {
+    const seen: string[][] = [];
+    const web = http.createServer((req, res) => { seen.push(req.rawHeaders); res.end("ok"); });
+    await new Promise<void>((resolve) => web.listen(0, "127.0.0.1", resolve));
+    try {
+      const { port } = web.address() as net.AddressInfo;
+      const host = `127.0.0.1:${port}`;
+      await (await sendRawUpstream(`http://${host}/x`, { method: "GET", headers: [["A", "1"], ["Host", host], ["B", "2"]], body: null })).text();
+      await (await sendRawUpstream(`http://${host}/x`, { method: "GET", headers: [["A", "1"], ["B", "2"]], body: null })).text();
+      expect(seen[0]).toEqual(["A", "1", "Host", host, "B", "2"]);
+      expect(seen[1]![0]!.toLowerCase()).toBe("host");
+      expect(seen[1]!.slice(2)).toEqual(["A", "1", "B", "2"]);
+    } finally {
+      web.closeAllConnections();
+      await new Promise<void>((resolve) => web.close(() => resolve()));
+    }
+  });
 
   it("writes exactly the given header list: no connection, accept or user-agent header is added", async () => {
     const { port, heads } = await listen(() => Buffer.from("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"));

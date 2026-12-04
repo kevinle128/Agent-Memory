@@ -147,6 +147,8 @@ const nodeTransport: UpstreamTransport = (url, init) => new Promise<Response>((r
     port: target.port || undefined,
     path: `${target.pathname}${target.search}`,
     method: init.method,
+    // Node would store its own Host first and a later setHeader would only update that slot.
+    setHost: false,
   });
   // setHeader keeps the case of each name and the order of the calls.
   const grouped = new Map<string, { name: string; values: string[] }>();
@@ -155,6 +157,8 @@ const nodeTransport: UpstreamTransport = (url, init) => new Promise<Response>((r
     if (entry) entry.values.push(value);
     else grouped.set(name.toLowerCase(), { name, values: [value] });
   }
+  // Without a Host in the list, the upstream host goes first, as Node writes it by default.
+  if (!grouped.has("host")) req.setHeader("Host", target.host);
   for (const { name, values } of grouped.values()) req.setHeader(name, values.length === 1 ? values[0]! : values);
   // The client's list decides whether a `connection` header exists; Node must not add one.
   if (!grouped.has("connection")) req.removeHeader("connection");

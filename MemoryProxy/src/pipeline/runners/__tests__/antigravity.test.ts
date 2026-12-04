@@ -5,6 +5,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../../../server.js";
+import { __setUpstreamTransportForTests } from "../../../subscription-pool/raw-upstream.js";
 import { __primeCacheForTests, type InstanceUpstreamRow } from "../../../instance-upstream-cache.js";
 import { __primeAccountCacheForTests, unavailableAccountIds } from "../../../subscription-pool/account-cache.js";
 import type { PoolAccount } from "../../../subscription-pool/types.js";
@@ -17,7 +18,7 @@ import {
   useRealSessionTeams, type RecordedCall,
 } from "../../../subscription-pool/__tests__/test-harness.js";
 import {
-  ANTIGRAVITY_USER_AGENT, createSseUnwrapStream, extractUserMessage, geminiModelList, maskKeyedPath,
+  buildAntigravityRawHeaders, createSseUnwrapStream, extractUserMessage, geminiModelList, maskKeyedPath,
   modelsFromUpstream, openaiModelList, parseAntigravityPath, unwrapSseLine, upstreamModelFor, wrapEnvelope,
 } from "../antigravity.js";
 import { isAntigravityCapacityError, isAntigravityModelNotFoundError, parseAntigravityLimitBody } from "../../../subscription-pool/quota-signals.js";
@@ -123,15 +124,18 @@ beforeEach(() => {
   }
   app = createApp(configured());
 });
-afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); setSessionWorkspaceStore(null); });
+afterEach(() => { __setUpstreamTransportForTests(null); vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); setSessionWorkspaceStore(null); });
 
 describe("antigravity wire helpers", () => {
-  it("wraps the body in the Cloud Code envelope without changing it", () => {
-    const body = { contents: [], labels: { cascade_id: "c" } };
-    const env = wrapEnvelope("m", "proj", body, "agent-x");
-    expect(env).toEqual({ model: "m", project: "proj", request: body, requestType: "agent", userAgent: "antigravity", requestId: "agent-x" });
-    expect(env.request).toBe(body);
-    expect(String(wrapEnvelope("m", "p", {}).requestId)).toMatch(/^agent-[0-9a-f-]{36}$/);
+  it("wraps the body bytes in the Cloud Code envelope without changing them", () => {
+    const bytes = Buffer.concat([Buffer.from('{"contents":[],"n":1.0,"s":"\\u00e9é'), Buffer.from([0xff]), Buffer.from('","labels":{"cascade_id":"c"}}')]);
+    const env = wrapEnvelope("m", "proj", bytes, "agent-x");
+    const expected = Buffer.concat([
+      Buffer.from('{"model":"m","project":"proj","request":'), bytes,
+      Buffer.from(',"requestType":"agent","userAgent":"antigravity","requestId":"agent-x"}'),
+    ]);
+    expect(env.equals(expected)).toBe(true);
+    expect(JSON.parse(wrapEnvelope("m", "p", Buffer.from("{}")).toString("utf8")).requestId).toMatch(/^agent-[0-9a-f-]{36}$/);
   });
 
   it("puts the thinking level back as a model suffix only when it is missing", () => {
@@ -156,8 +160,85 @@ describe("antigravity wire helpers", () => {
     expect(upstreamModelFor("claude-opus-5-5", body("HIGH"), catalog)).toBe("claude-opus-5-5-high");
   });
 
-  it("uses the agy user agent string", () => {
-    expect(ANTIGRAVITY_USER_AGENT).toMatch(/^antigravity\/cli\/1\.5\.13 \(aidev_client; os_type=(darwin|linux|windows); arch=(arm64|amd64); cl=1025641825; auth_method=consumer\)$/);
+  it("passes the agy header list through and changes only host, length and credential", () => {
+    const ua = "antigravity/cli/1.5.23 (aidev_client; os_type=darwin; arch=arm64; cl=1035033525; auth_method=consumer)";
+    const client: Array<[string, string]> = [
+      ["Host", "proxy.example.test"],
+      ["User-Agent", ua],
+      ["X-Forwarded-For", "1.2.3.4"],
+      ["Content-Length", "10"],
+      ["Tailscale-User-Login", "someone@example.test"],
+      ["Content-Type", "application/json"],
+      ["X-Goog-Ext-525006001-Bin", "AbC="],
+      ["Accept-Encoding", "gzip"],
+    ];
+    expect(buildAntigravityRawHeaders(client, "cc.example.test", 42, "tok")).toEqual([
+      ["Host", "cc.example.test"],
+      ["User-Agent", ua],
+      ["Content-Length", "42"],
+      ["Authorization", "Bearer tok"],
+      ["Content-Type", "application/json"],
+      ["X-Goog-Ext-525006001-Bin", "AbC="],
+      ["Accept-Encoding", "gzip"],
+    ]);
+  });
+
+  it("writes a header that agy list lacks the way the Go client does (GET models case)", () => {
+    const client: Array<[string, string]> = [
+      ["Host", "p"], ["User-Agent", "ua"], ["X-Goog-Ext-525006001-Bin", "AbC="], ["Accept-Encoding", "gzip"],
+    ];
+    expect(buildAntigravityRawHeaders(client, "cc.example.test", 17, "tok")).toEqual([
+      ["Host", "cc.example.test"],
+      ["User-Agent", "ua"],
+      ["Content-Length", "17"],
+      ["Authorization", "Bearer tok"],
+      ["Content-Type", "application/json"],
+      ["X-Goog-Ext-525006001-Bin", "AbC="],
+      ["Accept-Encoding", "gzip"],
+    ]);
+  });
+
+  it("keeps a gzip content-encoding in its place and drops any other coding", () => {
+    const list = (coding: string): Array<[string, string]> => [["Host", "p"], ["Content-Encoding", coding], ["Accept-Encoding", "gzip"]];
+    expect(buildAntigravityRawHeaders(list("gzip"), "h", 0, "tok").map(([n]) => n)).toEqual(["Host", "Authorization", "Content-Encoding", "Accept-Encoding"]);
+    expect(buildAntigravityRawHeaders(list("br"), "h", 0, "tok").map(([n]) => n)).toEqual(["Host", "Authorization", "Accept-Encoding"]);
+  });
+
+  it("drops the fields that a Connection field names, together with Connection", () => {
+    const client: Array<[string, string]> = [
+      ["Host", "p"], ["Connection", "keep-alive, X-Internal-Route"], ["X-Internal-Route", "a"], ["User-Agent", "ua"], ["Accept-Encoding", "gzip"],
+    ];
+    expect(buildAntigravityRawHeaders(client, "h", 0, "tok").map(([n]) => n)).toEqual(["Host", "User-Agent", "Authorization", "Accept-Encoding"]);
+  });
+
+  it("keeps an x-gzip content-encoding with its own value", () => {
+    const out = buildAntigravityRawHeaders([["Host", "p"], ["Content-Encoding", "x-gzip"]], "h", 0, "tok");
+    expect(out).toContainEqual(["Content-Encoding", "x-gzip"]);
+  });
+
+  it("keeps Content-Encoding identity in its own position and spelling", () => {
+    const out = buildAntigravityRawHeaders([["Host", "p"], ["content-encoding", "Identity"], ["Accept-Encoding", "gzip"]], "h", 0, "tok");
+    expect(out).toEqual([["Host", "h"], ["Authorization", "Bearer tok"], ["content-encoding", "Identity"], ["Accept-Encoding", "gzip"]]);
+  });
+
+  it("does not let a Connection token remove content-encoding", () => {
+    const out = buildAntigravityRawHeaders([["Host", "p"], ["Connection", "Content-Encoding"], ["Content-Encoding", "gzip"]], "h", 0, "tok");
+    expect(out).toContainEqual(["Content-Encoding", "gzip"]);
+  });
+
+  it("keeps the client authorization slot, drops other credentials and adds length and content type for a body without them", () => {
+    const client: Array<[string, string]> = [
+      ["Host", "p"], ["X-Goog-Api-Key", "k"], ["Authorization", "Bearer client"], ["Cookie", "a=b"],
+      ["Content-Encoding", "br"], ["X-Goog-Ext-525006001-Bin", "AbC="], ["Accept-Encoding", "gzip"],
+    ];
+    expect(buildAntigravityRawHeaders(client, "cc.example.test", 17, "tok")).toEqual([
+      ["Host", "cc.example.test"],
+      ["Content-Length", "17"],
+      ["Authorization", "Bearer tok"],
+      ["Content-Type", "application/json"],
+      ["X-Goog-Ext-525006001-Bin", "AbC="],
+      ["Accept-Encoding", "gzip"],
+    ]);
   });
 
   it("parses the path shapes of the Panel guide and masks the key", () => {
@@ -280,7 +361,7 @@ describe("antigravity stream route", () => {
   it("wraps the request, calls Cloud Code with the account token and unwraps the stream", async () => {
     prime([acct("a")]);
     const { upstreamCalls } = installFetch(() => sse());
-    const res = await post(streamPath(), agyBody());
+    const res = await post(streamPath(), agyBody(), { "user-agent": "antigravity/cli/9.9.9 (test)" });
     const text = await res.text();
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toContain("text/event-stream");
@@ -293,7 +374,8 @@ describe("antigravity stream route", () => {
     const call = upstreamCalls[0]!;
     expect(call.url).toBe(`${UPSTREAM}/v1internal:streamGenerateContent?alt=sse`);
     expect(call.headers["authorization"]).toBe("Bearer secret-token-a");
-    expect(call.headers["user-agent"]).toBe(ANTIGRAVITY_USER_AGENT);
+    expect(call.headers["user-agent"]).toBe("antigravity/cli/9.9.9 (test)");
+    expect(call.headers["accept"]).toBeUndefined();
     const sent = JSON.parse(call.body);
     expect(sent.model).toBe("gemini-3.8-flash-medium");
     expect(sent.project).toBe("proj-a");

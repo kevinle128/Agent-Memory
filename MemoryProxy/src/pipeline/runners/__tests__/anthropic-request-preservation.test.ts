@@ -1,7 +1,7 @@
 import { describe, expect, it, vi, afterEach } from "vitest";
 import { shouldSkipRequestHeader, preserveRequestQuery } from "../../../common/constants.js";
 import { createApp } from "../../../server.js";
-import { ANTIGRAVITY_USER_AGENT } from "../antigravity.js";
+import { __setUpstreamTransportForTests } from "../../../subscription-pool/raw-upstream.js";
 import { applyPoolAuth } from "../../../subscription-pool/pool-request.js";
 import { __primeCacheForTests, type InstanceUpstreamRow } from "../../../instance-upstream-cache.js";
 import { __primeAccountCacheForTests } from "../../../subscription-pool/account-cache.js";
@@ -239,7 +239,7 @@ describe("Claude Code request & header preservation", () => {
     expect(capturedHeaders["via"]).toBeUndefined();
   });
 
-  it("forwards AntiGravity client headers and query params with the fixed user agent and without conflicting credentials", async () => {
+  it("forwards AntiGravity client headers and query params unchanged except the credential, and without conflicting credentials", async () => {
     resetPoolState();
     const space = "sp-agy-preserve";
     const poolRow: InstanceUpstreamRow = {
@@ -255,7 +255,7 @@ describe("Claude Code request & header preservation", () => {
     __primeAccountCacheForTests(space, { thresholdPct: 95, accounts: [account] });
 
     let capturedUrl = "";
-    let capturedHeaders: Record<string, string> = {};
+    let capturedList: Array<[string, string]> = [];
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -264,10 +264,12 @@ describe("Claude Code request & header preservation", () => {
           status: 200, headers: { "content-type": "application/json" },
         });
       }
-      if (url.startsWith("https://daily-cloudcode-pa.googleapis.com")) {
-        capturedUrl = url;
-        capturedHeaders = Object.fromEntries(new Headers(init?.headers).entries());
-      }
+      void init;
+      return new Response("{}", { status: 404 });
+    });
+    __setUpstreamTransportForTests(async (url, init) => {
+      capturedUrl = url;
+      capturedList = init.headers;
       return new Response(
         JSON.stringify({ response: { candidates: [{ content: { role: "model", parts: [{ text: "ok" }] } }] } }),
         { status: 200, headers: { "content-type": "application/json" } },
@@ -298,10 +300,12 @@ describe("Claude Code request & header preservation", () => {
       },
     );
 
+    __setUpstreamTransportForTests(null);
+    const capturedHeaders = Object.fromEntries(capturedList.map(([k, v]) => [k.toLowerCase(), v]));
     expect(res.status).toBe(200);
     expect(capturedUrl).toBe("https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent?trace=1");
     expect(capturedHeaders["authorization"]).toBe("Bearer agy-oauth-token");
-    expect(capturedHeaders["user-agent"]).toBe(ANTIGRAVITY_USER_AGENT);
+    expect(capturedHeaders["user-agent"]).toBe("antigravity/cli/2.0.0 (aidev_client; os_type=darwin; arch=arm64)");
     expect(capturedHeaders["x-goog-api-client"]).toBe("gl-node/22.0.0");
     expect(capturedHeaders["x-tdai-user-token"]).toBeUndefined();
     expect(capturedHeaders["x-forwarded-for"]).toBeUndefined();
@@ -310,6 +314,6 @@ describe("Claude Code request & header preservation", () => {
     expect(capturedHeaders["x-goog-api-key"]).toBeUndefined();
     expect(capturedHeaders["x-goog-user-project"]).toBeUndefined();
     expect(capturedHeaders["cookie"]).toBeUndefined();
-    expect(capturedHeaders["accept-encoding"]).toBeUndefined();
+    expect(capturedHeaders["accept-encoding"]).toBe("zstd");
   });
 });
