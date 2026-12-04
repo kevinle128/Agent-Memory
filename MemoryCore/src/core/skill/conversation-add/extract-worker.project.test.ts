@@ -235,6 +235,26 @@ describe("extractor errors", () => {
     expect(classifyError(new ExtractorUnavailableError("config schema validation failed (400)"))).toBe("transient");
   });
 
+  it("treats a paused model as a transient failure even when its seconds look like a status code", async () => {
+    const { classifyError } = await import("./extract-worker.js");
+    const { ProviderPausedError } = await import("../../report/provider-pause.js");
+    const { APICallError, RetryError } = await import("ai");
+    expect(classifyError(new ProviderPausedError("m", 400_000))).toBe("transient");
+    const apiErr = new APICallError({
+      message: "Unavailable (reset after 400s)",
+      url: "https://router.example/v1/chat/completions",
+      requestBodyValues: {},
+      statusCode: 503,
+      responseBody: '{"error":{"message":"Unavailable (reset after 400s)"}}',
+    });
+    const retryErr = new RetryError({
+      message: "Failed after 3 attempts. Last error: Unavailable (reset after 400s)",
+      reason: "maxRetriesExceeded",
+      errors: [apiErr],
+    });
+    expect(classifyError(retryErr)).toBe("transient");
+  });
+
   it("places a task as mixed when only part of the L0 rows could be read", () => {
     // An unknown label for the unread rows makes the unanimity rule disagree.
     const labels = [

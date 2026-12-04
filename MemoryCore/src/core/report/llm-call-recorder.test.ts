@@ -5,6 +5,7 @@ import type { LLMRunner, LLMRunParams } from "../types.js";
 import { DEFAULT_LLM_CALL_LOG_CONFIG, LlmCallRecordingRunner, type LlmCallLogConfig } from "./llm-call-recorder.js";
 import type { LlmCallRecord, LlmCallStore } from "./llm-call-types.js";
 import { MetricTrackingRunnerFactory } from "./metric-tracking-runner.js";
+import { ProviderPausedError } from "./provider-pause.js";
 
 const logger = { warn: vi.fn(), debug: vi.fn() };
 
@@ -105,6 +106,14 @@ describe("LlmCallRecordingRunner failures", () => {
     });
     await runner.run(params()).catch(() => {});
     expect(store.rows).toHaveLength(1);
+  });
+
+  it("does not record a call skipped by ProviderPausedError", async () => {
+    const store = makeStore();
+    const paused = new ProviderPausedError("model-x", 60_000);
+    const { runner } = wrap(runnerOf(() => paused), store);
+    await expect(runner.run(params())).rejects.toBe(paused);
+    expect(store.rows).toHaveLength(0);
   });
 });
 

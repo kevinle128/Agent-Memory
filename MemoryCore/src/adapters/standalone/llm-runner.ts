@@ -29,6 +29,7 @@ import type {
   Logger,
 } from "../../core/types.js";
 import type { LLMUsage } from "../../core/report/metric-tracking-runner.js";
+import { beginProviderCall, providerErrorStatus, ProviderPausedError, providerResetAfterMs, settleProviderCall } from "../../core/report/provider-pause.js";
 
 const TAG = "[memory-tdai] [standalone-runner]";
 
@@ -331,6 +332,13 @@ export class StandaloneLLMRunner implements LLMRunner {
       tools = undefined; // pure-text task — never expose any tool to the model
     }
 
+    // A provider that said when its quota resets fails every call until
+    // then, so skip the call during the (capped) pause instead of sending it.
+    const gate = beginProviderCall(this.config.baseUrl, this.model);
+    if (gate.waitMs > 0) throw new ProviderPausedError(this.model, gate.waitMs);
+    // Settle the gate on every path below: a probe that never settles keeps
+    // the other callers waiting.
+    let streamError: unknown;
     try {
       // H-11 Step 2: combine internal timeout with caller-provided abortSignal
       // (e.g. pipeline-worker lost its lock and wants the LLM call to bail out).
@@ -365,7 +373,12 @@ export class StandaloneLLMRunner implements LLMRunner {
       // ai@6.0.164 的字段是 inputTokens/outputTokens/totalTokens。
       const { text, usage, steps } = this.stream
         ? await (async () => {
-            const streamResult = streamText(callParams);
+            const streamResult = streamText({
+              ...callParams,
+              // The stream path throws NoOutputGeneratedError without the
+              // provider error in its chain; keep the real error here.
+              onError: ({ error }) => { streamError = error; },
+            });
             return {
               text: ((await streamResult.text) ?? "").trim(),
               usage: await streamResult.totalUsage,
@@ -426,6 +439,8 @@ export class StandaloneLLMRunner implements LLMRunner {
         }
       }
 
+      settleProviderCall(this.config.baseUrl, this.model, { ok: true });
+
       // Metric
       if (params.instanceId) {
         report("llm_call", {
@@ -443,7 +458,15 @@ export class StandaloneLLMRunner implements LLMRunner {
       return text;
     } catch (err) {
       const totalMs = Date.now() - runStartMs;
+      // The stream path throws NoOutputGeneratedError with no cause. Attach
+      // the stream error, so callers can read the provider status and wait.
+      if (streamError !== undefined && streamError !== err && err instanceof Error && err.cause === undefined) {
+        Object.defineProperty(err, "cause", { value: streamError, configurable: true, writable: true });
+      }
       let errMsg = err instanceof Error ? err.message : String(err);
+      if (streamError !== undefined && streamError !== err) {
+        errMsg += ` (stream error: ${streamError instanceof Error ? streamError.message : String(streamError)})`;
+      }
       if (APICallError.isInstance(err)) {
         // err.message alone can be as terse as "Not Found"; the failing URL,
         // status and response body only exist on APICallError, so surface them
@@ -458,6 +481,17 @@ export class StandaloneLLMRunner implements LLMRunner {
           ")";
       }
       this.logger?.error(`${TAG} run() failed after ${totalMs}ms: ${errMsg}`);
+      const resetMs = providerResetAfterMs(err);
+      const pauseMs = settleProviderCall(this.config.baseUrl, this.model, {
+        ok: false,
+        probe: gate.probe,
+        resetMs,
+        aborted: Boolean(params.abortSignal?.aborted),
+        httpStatus: providerErrorStatus(err),
+      });
+      if (pauseMs > 0) {
+        this.logger?.warn?.(`${TAG} model=${this.model} paused for ${Math.round(pauseMs / 1000)}s (provider wait ${Math.round(resetMs / 1000)}s, probe=${gate.probe})`);
+      }
 
       if (params.instanceId) {
         report("llm_call", {

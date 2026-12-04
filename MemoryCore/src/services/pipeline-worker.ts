@@ -19,6 +19,7 @@ import { buildPipelineTimerMember } from "../core/state/timer-member.js";
 import { serializeTraceContext } from "../core/report/trace-propagation.js";
 import { obsLogger } from "../core/report/obs-logger.js";
 import { l1RearmDelayMs } from "../core/record/l1-failure.js";
+import { maxProviderPauseRemainingMs } from "../core/report/provider-pause.js";
 
 // ============================
 // Types
@@ -141,6 +142,7 @@ interface ParkedTask {
   lockKey: string;
   attempt: number;
   nextRetryAt: number;
+  minRetryAt: number;
   ownershipLost: boolean;
 }
 
@@ -696,8 +698,25 @@ export class PipelineWorker {
 
       this.metrics.tasksFailed++;
 
+      // While the LLM provider is paused, every L2/L3 call fails until the
+      // pause ends, and the short retries below would all fall inside it and
+      // dead-letter the task. Park the task (it stays in the PEL, keeps its
+      // data and its retry count) until the pause ends. The lock and the
+      // permit are released in finally, so nothing is held while it waits.
+      // shortcut: the worker does not know the model of a task, so any paused
+      // model parks L2/L3; give tasks their model when Core uses more than one.
+      const pausedMs = (task.type === "L2" || task.type === "L3") ? maxProviderPauseRemainingMs() : 0;
+      if (pausedMs > 0) {
+        this.logger.warn(
+          `${TAG} Task failed while the LLM provider is paused; parked for ${Math.round(pausedMs / 1000)}s: ` +
+          `${task.type} [${task.instanceId}/${task.sessionId}]: ${errMsg}`,
+        );
+        this.parkTask(claimedTask, lockKey, pausedMs);
+        return;
+      }
+
       // 指数退避重试
-      if (retryCount < this.config.maxRetries) {
+      if (retryCount < this.config.maxRetries && !this.isRunnerScheduledL1Failure(task, err)) {
         const delay = this.config.retryBaseDelayMs * Math.pow(3, retryCount); // 5s, 15s, 45s
         this.logger.warn(
           `${TAG} Task failed (retry ${retryCount + 1}/${this.config.maxRetries}, delay=${delay}ms): ${errMsg}`,
@@ -768,20 +787,23 @@ export class PipelineWorker {
     this.parkedCapacityWaiters.clear();
   }
 
-  private parkTask(task: ClaimedTask, lockKey: string): void {
+  private parkTask(task: ClaimedTask, lockKey: string, delayMs?: number): void {
     const queue = this.parkedByScope.get(lockKey) ?? [];
+    const now = Date.now();
+    const minRetryAt = delayMs !== undefined ? now + delayMs : 0;
     queue.push({
       task,
       lockKey,
       attempt: 0,
-      nextRetryAt: Date.now() + this.getParkedRetryDelay(0),
+      nextRetryAt: delayMs !== undefined ? minRetryAt : now + this.getParkedRetryDelay(0),
+      minRetryAt,
       ownershipLost: false,
     });
     this.parkedByScope.set(lockKey, queue);
     this.parkedTaskCount++;
     this.metrics.tasksParked++;
     this.logger?.debug?.(
-      `${TAG} Parked after lock conflict [${task.type}] (task=${task.id}, scope=${lockKey}, depth=${queue.length})`,
+      `${TAG} ${delayMs !== undefined ? `Parked for ${delayMs}ms` : "Parked after lock conflict"} [${task.type}] (task=${task.id}, scope=${lockKey}, depth=${queue.length})`,
     );
     this.ensureParkedHeartbeat();
     this.scheduleParkedRetries();
@@ -910,7 +932,12 @@ export class PipelineWorker {
     this.parkedTaskCount = Math.max(0, this.parkedTaskCount - 1);
     this.wakeParkedCapacityWaiters();
     if (queue.length === 0) this.parkedByScope.delete(scope);
-    else if (index === 0) queue[0]!.nextRetryAt = Date.now() + this.getParkedRetryDelay(0);
+    else if (index === 0) {
+      queue[0]!.nextRetryAt = Math.max(
+        queue[0]!.minRetryAt,
+        Date.now() + this.getParkedRetryDelay(0),
+      );
+    }
     if (this.parkedByScope.size === 0 && this.parkedHeartbeatTimer) {
       clearInterval(this.parkedHeartbeatTimer);
       this.parkedHeartbeatTimer = null;
@@ -1190,6 +1217,16 @@ export class PipelineWorker {
   // ============================
   // Dead Letter (#13)
   // ============================
+
+  /**
+   * True for an L1 extraction failure. The L1 runner already stored the
+   * failure state and chose the retry delay (for example the quota reset of
+   * the provider), so a short worker retry only makes one more LLM call that
+   * fails. moveToDeadLetter re-arms the task with the runner's delay.
+   */
+  private isRunnerScheduledL1Failure(task: TaskPayload, err: unknown): boolean {
+    return (task.type === "L1" || task.type === "flush") && l1RearmDelayMs(err) !== undefined;
+  }
 
   private async moveToDeadLetter(task: TaskPayload, error: string, retryCount: number, cause?: unknown): Promise<void> {
     const claimedTask = task as ClaimedTask;

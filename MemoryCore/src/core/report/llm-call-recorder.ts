@@ -81,6 +81,8 @@ export class LlmCallRecordingRunner implements LLMRunner {
     try {
       text = await this.inner.run(params);
     } catch (err) {
+      // Skipped calls during a provider pause never hit the provider.
+      if (err instanceof Error && err.name === "ProviderPausedError") throw err;
       // Recording must never replace or hide the original error.
       let classified: ClassifiedLlmError;
       try {

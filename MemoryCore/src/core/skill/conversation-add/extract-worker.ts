@@ -43,6 +43,10 @@ import { metricProducer } from "../../report/kafka-metric-producer.js";
 import { runInRootContext } from "../../report/otel-context.js";
 import { obsLogger } from "../../report/obs-logger.js";
 import { trace } from "../../report/trace.js";
+import { ProviderPausedError, providerResetAfterMs } from "../../report/provider-pause.js";
+
+/** Longest wait per loop while the model is paused, so the loop still sees new state. */
+const MAX_PAUSE_SLEEP_MS = 60_000;
 
 /**
  * 把 candidates 落到业务侧（例如调 SkillCore.create/patch，或者直接写 SkillStore）。
@@ -523,7 +527,14 @@ export class SkillConversationExtractWorker {
               worker_id: workerId, task_id: head.task_id, instance_id: instanceId,
               outcome: "retry_transient", dur_ms: Date.now() - t0Task,
             });
-            await sleep(this.opts.failureRequeueSleepMs ?? 2000);
+            // While the provider quota is used up, every call fails until the
+            // reset. Wait for the pause (in stop-aware slices, at most a
+            // minute per loop) instead of the short requeue sleep.
+            const baseSleepMs = this.opts.failureRequeueSleepMs ?? 2000;
+            await sleepUnlessStopped(
+              Math.max(baseSleepMs, Math.min(providerResetAfterMs(err), MAX_PAUSE_SLEEP_MS)),
+              this.opts.shouldStop ?? (() => this.closed),
+            );
             // 2026-08-03: 原子 peek 路径下 agent 仍在 List, task.json 也未动,
             // 下一轮 peek 直接拿到同一 head 重跑; 降级路径显式 requeue。
             if (isDowngrade) await q.requeueAgent(agent);
@@ -771,6 +782,9 @@ export class ExtractorUnavailableError extends Error {
 
 export function classifyError(err: Error): "transient" | "permanent" {
   if (err instanceof ExtractorUnavailableError) return "transient";
+  // A paused model is a provider problem; its message holds a number of
+  // seconds that the status-code patterns below could match.
+  if (err instanceof ProviderPausedError || providerResetAfterMs(err) > 0) return "transient";
   const raw = `${err?.name ?? ""} ${err?.message ?? ""}`;
   const msg = raw.toLowerCase();
   // AbortError（LLM 请求被 signal cancel / timeout）视为 transient
