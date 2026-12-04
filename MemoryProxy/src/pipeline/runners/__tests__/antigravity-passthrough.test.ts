@@ -3,6 +3,7 @@
  * headers and the body bytes that agy sent, except the pool credential, host, content length and
  * the Cloud Code envelope. The "Cloud Code" is a local node:http server that records the raw request.
  */
+import { randomUUID } from "node:crypto";
 import http from "node:http";
 import net from "node:net";
 import { gunzipSync, gzipSync } from "node:zlib";
@@ -160,6 +161,22 @@ describe("antigravity request through the pool", () => {
       "X-Goog-Ext-525006001-Bin", "AbCd+/==",
       "Accept-Encoding", "gzip",
     ]);
+  });
+
+  it("passes a header name the proxy has never seen with its case, value and position", async () => {
+    const unseen = `X-FuTuRe-${randomUUID().slice(0, 8)}`;
+    const value = randomUUID();
+    const body = Buffer.from(CLIENT_BODY, "utf8");
+    const raw = agyRequest(body).toString("latin1").replace("X-Goog-Ext-525006001-Bin:", `${unseen}: ${value}\r\nX-Goog-Ext-525006001-Bin:`);
+    await rawRequest(proxyPort, Buffer.from(raw, "latin1"));
+
+    expect(requests).toHaveLength(1);
+    const sent = requests[0]!.rawHeaders;
+    const at = sent.indexOf(unseen);
+    expect(at).toBeGreaterThan(0);
+    expect(sent[at + 1]).toBe(value);
+    expect(sent[at - 2]).toBe("Content-Type");
+    expect(sent[at + 2]).toBe("X-Goog-Ext-525006001-Bin");
   });
 
   it("sends a byte that is not valid UTF-8 exactly as the client wrote it", async () => {
