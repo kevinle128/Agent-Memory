@@ -241,6 +241,25 @@ describe("antigravity wire helpers", () => {
     ]);
   });
 
+  it("deduplicates replaced singleton headers (host, content-length, authorization)", () => {
+    const client: Array<[string, string]> = [
+      ["Host", "p1"],
+      ["host", "p2"],
+      ["Content-Length", "10"],
+      ["content-length", "20"],
+      ["Authorization", "Bearer client-1"],
+      ["authorization", "Bearer client-2"],
+      ["Accept-Encoding", "gzip"],
+    ];
+    expect(buildAntigravityRawHeaders(client, "cc.example.test", 42, "tok")).toEqual([
+      ["Host", "cc.example.test"],
+      ["Content-Length", "42"],
+      ["Authorization", "Bearer tok"],
+      ["Content-Type", "application/json"],
+      ["Accept-Encoding", "gzip"],
+    ]);
+  });
+
   it("parses the path shapes of the Panel guide and masks the key", () => {
     expect(parseAntigravityPath(`/antigravity/${SPACE}/${KEY}/v1/models`)).toEqual({ kind: "models-openai", spaceId: SPACE, accessKey: KEY, memoryOff: false });
     expect(parseAntigravityPath(`/antigravity/${SPACE}/analyse/${KEY}/v1beta/models`)).toEqual({ kind: "models-gemini", spaceId: SPACE, accessKey: KEY, memoryOff: false });

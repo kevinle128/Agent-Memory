@@ -440,6 +440,7 @@ export function buildAntigravityRawHeaders(
     const keepEncoding = lower === "content-encoding" && !isUnsupportedBodyCoding(value);
     if (replacement === null && hopByHop.has(lower)) continue;
     if (replacement === null && !keepEncoding && (isClientOnlyHeader(lower) || ANTIGRAVITY_DROP_CLIENT_HEADERS.has(lower))) continue;
+    if (replacement !== null && seen.has(lower)) continue;
     seen.add(lower);
     out.push([name, replacement ?? value]);
   }

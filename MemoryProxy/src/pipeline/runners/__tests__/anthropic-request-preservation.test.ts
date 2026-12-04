@@ -22,6 +22,7 @@ function makeConfig() {
 
 describe("Claude Code request & header preservation", () => {
   afterEach(() => {
+    __setUpstreamTransportForTests(null);
     vi.restoreAllMocks();
   });
 
@@ -300,7 +301,6 @@ describe("Claude Code request & header preservation", () => {
       },
     );
 
-    __setUpstreamTransportForTests(null);
     const capturedHeaders = Object.fromEntries(capturedList.map(([k, v]) => [k.toLowerCase(), v]));
     expect(res.status).toBe(200);
     expect(capturedUrl).toBe("https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent?trace=1");
