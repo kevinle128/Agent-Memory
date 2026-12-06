@@ -45,6 +45,9 @@
 # hold; any difference exits 1.
 set -euo pipefail
 
+command -v sqlite3 >/dev/null || { echo "sqlite3 is not installed (apt install sqlite3)" >&2; exit 2; }
+echo "sqlite3 $(sqlite3 --version | cut -d' ' -f1-2)"
+
 ALLOW=0
 REPLACE_ADMIN=0
 ARGS=()
@@ -61,7 +64,6 @@ if [ "$#" -ne 2 ] && [ "$#" -ne 4 ]; then
   echo "usage: $0 [--allow-conflicts] [--replace-fresh-admin] <source metadata.db copy> <new metadata.db> [<source vectors.db> <new vectors.db>]" >&2
   exit 2
 fi
-command -v sqlite3 >/dev/null || { echo "sqlite3 is not installed" >&2; exit 2; }
 
 SRC_META=$1
 DST_META=$2
@@ -91,11 +93,16 @@ SPECS_VEC=(
   "entity_teams|||team_id"
 )
 
-# Checks run inside the transaction as rows of _chk: a row with a non-zero bad count aborts the
-# statement, and sqlite3 -bail then exits with the transaction open, which SQLite rolls back.
+# Checks run inside the transaction as rows of _chk. FAIL_GATE prints every row with a non-zero bad
+# count, then inserts into _abort, whose trigger raises; sqlite3 -bail exits with the transaction
+# open, which SQLite rolls back. The message of RAISE must be a literal (SQLite before 3.48 rejects
+# an expression there), so the failing labels come from the SELECT, not from the error text.
 PRELUDE="CREATE TEMP TABLE _chk(label TEXT, bad INTEGER);
-CREATE TEMP TRIGGER _chk_fail AFTER INSERT ON _chk WHEN NEW.bad != 0
-BEGIN SELECT RAISE(ABORT, 'check failed: ' || NEW.label || ' (' || NEW.bad || ')'); END;"
+CREATE TEMP TABLE _abort(x);
+CREATE TEMP TRIGGER _abort_fail AFTER INSERT ON _abort
+BEGIN SELECT RAISE(ABORT, 'migration check failed'); END;"
+FAIL_GATE="SELECT 'CHECK FAILED: ' || label || ' (' || bad || ')' FROM _chk WHERE bad != 0;
+INSERT INTO _abort SELECT 1 WHERE EXISTS (SELECT 1 FROM _chk WHERE bad != 0);"
 
 # SQL that deletes the system admin of a fresh destination with all rows that point at it.
 admin_delete_sql() {
@@ -247,6 +254,7 @@ ${COPY_PRE:-}
 $sql
 $checks
 INSERT INTO _chk SELECT 'foreign key violations', count(*) FROM pragma_foreign_key_check(NULL, 'main');
+$FAIL_GATE
 COMMIT;" || return 1
 }
 
@@ -260,6 +268,7 @@ if [ -n "$PRE_SQL" ]; then
   sqlite3 -bail "$CHECK_DST" "$PRELUDE
 BEGIN;
 $PRE_SQL
+$FAIL_GATE
 COMMIT;" || { echo "the admin delete failed its checks; nothing was written" >&2; exit 1; }
 fi
 check_conflicts "$SRC_META" "$CHECK_DST" "${SPECS_META[@]}"
