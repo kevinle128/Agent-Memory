@@ -62,36 +62,51 @@ k3s kubectl -n agent-memory create secret generic agent-memory-secrets \
 
 ## Cutover (Komodo to K3s)
 
-Run on the node `vtc-dev` as root. `KUBECONFIG=/etc/rancher/k3s/k3s.yaml`; `K="k3s kubectl -n agent-memory"`.
-The old Core data is in the Docker volume `agent-memory-core-data`; its metadata database is
-`<volume>/metadata/tdai_metadata_default/metadata.db`.
+The cutover ran on 2026-12-06 and succeeded. It was done by one script that ran on the node as root,
+not by the manual steps of the first draft. Reasons:
 
-1. Back up the old database. With the Komodo `memory-core` still running or stopped:
-   `mkdir -p ~/backups/$(date +%F)-pre-k3s && sqlite3 <old metadata.db> ".backup ~/backups/$(date +%F)-pre-k3s/metadata.db"`.
-2. Stop the Komodo stack `agent-memory` (stop, do not destroy; keep the volumes).
-3. Check that the ports are free: `ss -ltnp | grep -E ':(8420|8125|8424|8096)\b'` prints nothing.
-4. Create the namespace and the Secret (table above), and the Argo CD repo credential for
-   `https://github.com/kevinle128/Agent-Memory.git` on the management host.
-5. Register the app with auto-sync off, then sync once by hand:
+- The session that ran the cutover sent its own traffic through the old proxy. Stopping that proxy by hand
+  would cut the session in the middle of the work, so the script runs on the server and does not depend on it.
+- The manifests use `hostPort`. A K3s pod with `hostPort` takes the port from the old container as soon as it
+  starts, or fails to start while the old container still holds the port. The old containers must be stopped
+  before `kubectl apply`.
+
+Prerequisites on the node `vtc-dev`: `KUBECONFIG=/etc/rancher/k3s/k3s.yaml`, the namespace and the Secret
+(table above), the Argo CD repo credential, and `sqlite3` (`apt install sqlite3`; the CLI was missing before
+the cutover and the node now has 3.45.1). `migrate-accounts.sh` stops with exit 2 when `sqlite3` is missing
+and prints the version it uses; it works on SQLite 3.45 and later. The old Core data is in the Docker volume
+`agent-memory-core-data`; its metadata database is `<volume>/metadata/tdai_metadata_default/metadata.db`.
+`K="k3s kubectl -n agent-memory"`.
+
+Steps of the script, in order:
+
+1. Pre-initialise the Core schema. Start a one-off pod of the Core image without `hostPort` on the PVC
+   `memory-core-data`, wait until it has created the schema in the empty volume, then delete it. The final
+   Core pods then start on a database that already has its tables, and the migration has a destination.
+2. `docker stop` the old `proxy`, `memory-hub` and `memory-core` containers (stop, do not remove; keep the volumes).
+3. Back up the old database: `mkdir -p ~/backups/$(date +%F)-pre-k3s && sqlite3 <old metadata.db> ".backup ~/backups/$(date +%F)-pre-k3s/metadata.db"`.
+4. Migrate the accounts, with the new Core not running (path of the new database:
+   `/var/lib/rancher/k3s/storage/pvc-*_agent-memory_memory-core-data/metadata/tdai_metadata_default/metadata.db`):
+   `./migrate-accounts.sh ~/backups/<date>-pre-k3s/metadata.db <new metadata.db>`.
+   The script saves `<new>.pre-migrate.<time>`, copies the tables with `INSERT OR IGNORE` (it never changes a
+   destination row) and exits 1 on any difference; a failed check prints `CHECK FAILED: <check> (<count>)`
+   for each failing check and then rolls back. Before it writes, it lists source rows that collide with a
+   different destination row (table, index and id only, no secret) and stops without writing;
+   `--allow-conflicts` writes the other rows and keeps the destination row. A rerun on identical data is safe.
+   Do not start Core after a non-zero exit. `entity_users` and `entity_teams` live in `vectors.db`; if the
+   Panel needs them, add the old and new `vectors.db` of the `default` instance as third and fourth arguments.
+   `--replace-fresh-admin` deletes the system admin that a new Core creates at first start (with its keys,
+   team and members) so that the old admin and its key `PANEL_EXTENSIONS_SYSTEM_USER_KEY` are kept. The cutover
+   did not need it: the fresh Core had no system admin.
+5. Wait until `ss -ltnp | grep -E ':(8420|8125|8424|8096)\b'` prints nothing.
+6. `kubectl apply -k deploy/k8s`.
+7. Health gate: poll the four health endpoints (see Validation) and wait for all pods Ready. On a timeout or a
+   failed check the script rolls back to the old containers (see Rollback).
+8. After the gate passes, register the Argo CD app with auto-sync off and sync once by hand:
    `sed '/automated:/,/selfHeal: true/d' argocd-application.yaml | kubectl apply -f -` then
-   `argocd app sync agent-memory`. Wait until Core is Ready: it creates its schema on the empty PVC.
-6. Scale to 0: `$K scale deploy memory-core memory-hub proxy --replicas=0`; wait until the pods are gone.
-7. Migrate (new database path: `/var/lib/rancher/k3s/storage/pvc-*_agent-memory_memory-core-data/metadata/tdai_metadata_default/metadata.db`):
-   `./migrate-accounts.sh --replace-fresh-admin ~/backups/<date>-pre-k3s/metadata.db <new metadata.db>`.
-   The flag deletes the system admin that the new Core created (with its keys, team and members) in the
-   same transaction, so the old admin and its key `PANEL_EXTENSIONS_SYSTEM_USER_KEY` are kept. It
-   refuses, with exit 1 and no change, when the new database holds any other user or a pool account;
-   after the first successful run, rerun without the flag. It saves
-   `<new>.pre-migrate.<time>`, copies the tables with `INSERT OR IGNORE` (it never changes a destination row),
-   and exits 1 on any difference. Before it writes, it lists source rows that collide with a different
-   destination row (table, index and id only, no secret) and stops without writing; `--allow-conflicts`
-   writes the other rows and keeps the destination row. A rerun on identical data is safe. Do not start
-   Core after a non-zero exit.
-   `entity_users` and `entity_teams` live in `vectors.db`, not in `metadata.db`. If the Panel needs them,
-   add the old and new `vectors.db` of the `default` instance as third and fourth arguments.
-8. Scale up: `$K scale deploy memory-core memory-hub proxy --replicas=1`. Run the validation below.
-9. Turn on auto-sync: `argocd app set agent-memory --sync-policy automated --auto-prune --self-heal`.
-   Keep the Komodo stack stopped for 48 h, then remove it.
+   `argocd app sync agent-memory`. Then turn on auto-sync:
+   `argocd app set agent-memory --sync-policy automated --auto-prune --self-heal`.
+   Keep the old containers stopped for 48 h, then remove them.
 
 ## Validation
 
