@@ -1,0 +1,131 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: memory-hub-data
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: memory-hub
+  labels:
+    app: memory-hub
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: memory-hub
+  template:
+    metadata:
+      labels:
+        app: memory-hub
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: memory-hub
+          image: ghcr.io/kevinle128/agent-memory-hub
+          ports:
+            - name: panel
+              containerPort: 8125
+              hostPort: 8125
+              hostIP: 100.88.18.71
+            - name: knowledge
+              containerPort: 8424
+              hostPort: 8424
+              hostIP: 100.88.18.71
+          env:
+            - { name: PANEL_PORT, value: "8125" }
+            - { name: MEMORY_MAX_BODY_BYTES, value: "1048576" }
+            - { name: KNOWLEDGE_PORT, value: "8424" }
+            - { name: KNOWLEDGE_DATA_DIR, value: /data/knowledge }
+            - name: KNOWLEDGE_PUBLIC_BASE_URL
+              valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: KNOWLEDGE_PUBLIC_BASE_URL } }
+            - name: KNOWLEDGE_SERVICE_KEY
+              valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: KNOWLEDGE_SERVICE_KEY } }
+            - name: KNOWLEDGE_AUTH_TOKEN
+              valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: KNOWLEDGE_SERVICE_KEY } }
+            - { name: REMOTE_INSTANCE_ID, value: default }
+            - { name: REMOTE_INSTANCE_NAME, value: Agent Memory }
+            - { name: REMOTE_INSTANCE_URL, value: "http://memory-core.agent-memory.svc:8420" }
+            - name: REMOTE_INSTANCE_KEY
+              valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: MEMORY_CORE_GATEWAY_API_KEY } }
+            - { name: REMOTE_INSTANCE_PROXY_URL, value: "https://vtc.taildae6a9.ts.net:8097" }
+            - { name: LLM_MODE, value: custom }
+            - { name: LLM_PROTOCOL, value: openai }
+            - name: LLM_BASE_URL
+              valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: MEMORY_LLM_BASE_URL } }
+            - name: LLM_API_KEY
+              valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: MEMORY_LLM_API_KEY } }
+            - name: LLM_MODEL
+              valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: MEMORY_LLM_MODEL } }
+            - { name: KNOWLEDGE_LLM_BINDING_SYNC, value: "0" }
+            # Processing History page: the Panel server reads the recall log from the proxy.
+            - { name: PANEL_PROXY_ADMIN_URL, value: "http://proxy.agent-memory.svc:8096" }
+            - name: PANEL_PROXY_ADMIN_API_KEY
+              valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: TDAI_PROXY_ADMIN_API_KEY } }
+            - name: PANEL_LANGFUSE_PROJECT_URL
+              valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: PANEL_LANGFUSE_PROJECT_URL, optional: true } }
+            # Panel extension: VTC SSO login.
+            - { name: PANEL_EXTENSIONS, value: vtc }
+            - name: PANEL_EXTENSIONS_SYSTEM_USER_KEY
+              valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: PANEL_EXTENSIONS_SYSTEM_USER_KEY } }
+            - { name: PANEL_AUTH_SESSION_SECURE, value: "true" }
+            - { name: PANEL_EXT_VTC_SSO_BASE_URL, value: "https://inside.vtcmobile.vn/sso" }
+            - { name: PANEL_EXT_VTC_SERVICE_ID, value: "566618" }
+            - name: PANEL_EXT_VTC_PRIVATE_KEY
+              valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: PANEL_EXT_VTC_PRIVATE_KEY } }
+            - { name: PANEL_EXT_VTC_PUBLIC_BASE_URL, value: "https://vtc.taildae6a9.ts.net:8126" }
+            - { name: PANEL_EXT_VTC_SUCCESS_STATE, value: "1" }
+          # Compose healthcheck: both /health endpoints, 60 s start period, 10 retries.
+          startupProbe:
+            exec:
+              command: [sh, -c, "curl -fsS http://127.0.0.1:8125/health && curl -fsS http://127.0.0.1:8424/health"]
+            periodSeconds: 5
+            timeoutSeconds: 8
+            failureThreshold: 36
+          readinessProbe:
+            exec:
+              command: [sh, -c, "curl -fsS http://127.0.0.1:8125/health && curl -fsS http://127.0.0.1:8424/health"]
+            periodSeconds: 15
+            timeoutSeconds: 8
+          livenessProbe:
+            exec:
+              command: [sh, -c, "curl -fsS http://127.0.0.1:8125/health && curl -fsS http://127.0.0.1:8424/health"]
+            periodSeconds: 15
+            timeoutSeconds: 8
+            failureThreshold: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+          volumeMounts:
+            - name: data
+              mountPath: /data/knowledge
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: memory-hub-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: memory-hub
+spec:
+  selector:
+    app: memory-hub
+  ports:
+    - name: panel
+      port: 8125
+      targetPort: panel
+    - name: knowledge
+      port: 8424
+      targetPort: knowledge

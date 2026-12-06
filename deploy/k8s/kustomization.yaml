@@ -1,0 +1,30 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: agent-memory
+
+resources:
+  - redis.yaml
+  - memory-core.yaml
+  - memory-hub.yaml
+  - proxy.yaml
+
+# The name of each generated ConfigMap carries a hash of its content, so a
+# config change rolls the pod that mounts it.
+configMapGenerator:
+  - name: memory-core-config
+    files:
+      - tdai-gateway.yaml=config/core.yaml
+  - name: proxy-config
+    files:
+      - config/proxy-config.yaml
+      - config/render.js
+
+# CI rewrites the three newTag lines (the short commit of the build). Keep each
+# value quoted: an unquoted all-digit sha would be read as a number.
+images:
+  - name: ghcr.io/kevinle128/agent-memory-core
+    newTag: "9fc060a"
+  - name: ghcr.io/kevinle128/agent-memory-hub
+    newTag: "9fc060a"
+  - name: ghcr.io/kevinle128/agent-memory-proxy
+    newTag: "9fc060a"

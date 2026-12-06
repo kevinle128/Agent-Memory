@@ -1,0 +1,74 @@
+# Template of the proxy config. The init container (render.js) replaces each
+# dollar-brace placeholder with the JSON-quoted value of the environment variable it
+# names. The values come from Secret agent-memory-secrets. The proxy cannot expand
+# every secret field itself, so the result goes to a volume that the proxy reads.
+server:
+  host: 0.0.0.0
+  port: 8096
+  forwardTimeoutMs: 600000
+log:
+  file: ""
+  level: info
+  backend: console
+tdai:
+  enabled: true
+  endpoint: http://memory-core.agent-memory.svc:8420
+  apiKey: ${MEMORY_CORE_GATEWAY_API_KEY}
+  serviceId: default
+  memory:
+    enabled: true
+    inject: true
+    writeL0: true
+    recallL1: true
+    injectL2L3: true
+skill:
+  endpoint: http://memory-core.agent-memory.svc:8420
+  serviceToken: ${MEMORY_CORE_GATEWAY_API_KEY}
+auth:
+  enabled: true
+  url: http://memory-core.agent-memory.svc:8420
+  timeoutMs: 5000
+  apiKey: ${MEMORY_CORE_GATEWAY_API_KEY}
+  staleOnErrorMs: 900000
+sessionInit:
+  enabled: true
+  skipAssetConfirm: true
+  maxRetries: 3
+  injectAgentContext: true
+  injectTaskContext: true
+  headerAutoSelect:
+    enabled: true
+    teamHeader: x-team-id
+    agentHeader: x-agent-id
+    taskHeader: x-task-id
+    onMismatch: form
+storage:
+  enabled: true
+  backend: sqlite
+  sqlite:
+    dbPath: /data/tdai-memory-proxy/proxy.db
+subscriptionPool:
+  promptCacheTtl: "1h"
+hookRecall:
+  enabled: true
+  allowAgentIds: ["agt-f0bzvpye01"]
+costGuard:
+  enabled: false
+modelSources:
+  enabled: true
+injection:
+  enabled: true
+  externalGatewayUrl: https://vtc.taildae6a9.ts.net:8097
+  injectors:
+    - skill
+    - tdai-memory
+langfuse:
+  enabled: true
+  host: ${LANGFUSE_HOST}
+  publicKey: ${LANGFUSE_PUBLIC_KEY}
+  secretKey: ${LANGFUSE_SECRET_KEY}
+traceArchive:
+  enabled: false
+  dir: /data/tdai-memory-proxy/traces
+redis:
+  enabled: false

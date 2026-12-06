@@ -1,9 +1,9 @@
 name: Build and deploy
 
-# Each push to master builds the three images, pushes them to GHCR with the short
-# commit as tag, and deploys that tag to the Komodo stack agent-memory on the VTC
-# server. The deploy job runs on a self-hosted runner on that server, because the
-# Komodo API listens only on the server (localhost:9120).
+# Each push to master builds the three images and pushes them to GHCR with the short
+# commit as tag. The deploy job then commits that tag to deploy/k8s/kustomization.yaml
+# on master; Argo CD syncs the K3s cluster common-dev from that file. The commit
+# carries [skip ci], so it does not start another run.
 
 on:
   push:
@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       deploy:
-        description: Deploy to Komodo after the build
+        description: Commit the new image tag to the manifests after the build
         type: boolean
         default: true
 
@@ -72,18 +72,33 @@ jobs:
           cache-to: type=gha,mode=max,scope=${{ matrix.service }}
 
   deploy:
-    name: Deploy to Komodo
+    name: Commit image tag
     needs: build
     if: github.event_name == 'push' || inputs.deploy
-    runs-on: [self-hosted, agent-memory-deploy]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
     env:
-      KOMODO_URL: http://localhost:9120
-      KOMODO_API_KEY: ${{ secrets.KOMODO_API_KEY }}
-      KOMODO_API_SECRET: ${{ secrets.KOMODO_API_SECRET }}
       REVISION: ${{ needs.build.outputs.revision }}
     steps:
       - uses: actions/checkout@v4
         with:
-          sparse-checkout: deploy/komodo
-      - name: Deploy the new revision
-        run: python3 deploy/komodo/deploy-revision.py agent-memory "$REVISION"
+          ref: master
+      - name: Set the image tag in the manifests
+        run: |
+          set -euo pipefail
+          sed -i -E "s/^( *newTag: ).*/\1\"${REVISION}\"/" deploy/k8s/kustomization.yaml
+          test "$(grep -c "newTag: \"${REVISION}\"" deploy/k8s/kustomization.yaml)" -eq 3
+          if git diff --quiet; then
+            echo "tag ${REVISION} is already in the manifests"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "chore(deploy): set image tag to ${REVISION} [skip ci]"
+          for _ in 1 2 3; do
+            git push origin HEAD:master && exit 0
+            git pull --rebase origin master
+          done
+          echo "could not push the tag commit" >&2
+          exit 1

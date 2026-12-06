@@ -1,0 +1,120 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: memory-core-data
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: memory-core
+  labels:
+    app: memory-core
+spec:
+  # These settings state the intended single-writer deployment (one replica, Recreate, one RWO
+  # PVC). They do not stop a pod that someone creates by hand.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: memory-core
+  template:
+    metadata:
+      labels:
+        app: memory-core
+    spec:
+      # Service links would inject variables such as REDIS_PORT=tcp://... that shadow settings of the same name.
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: memory-core
+          image: ghcr.io/kevinle128/agent-memory-core
+          ports:
+            - name: http
+              containerPort: 8420
+              hostPort: 8420
+              hostIP: 100.88.18.71
+          env:
+            - { name: TDAI_DEPLOY_MODE, value: standalone }
+            - { name: STORE_MODE, value: sqlite }
+            - { name: TDAI_DATA_DIR, value: /data/tdai-memory }
+            - { name: TDAI_GATEWAY_HOST, value: 0.0.0.0 }
+            - { name: TDAI_GATEWAY_PORT, value: "8420" }
+            - name: TDAI_GATEWAY_API_KEY
+              valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: MEMORY_CORE_GATEWAY_API_KEY } }
+            - name: TDAI_LLM_BASE_URL
+              valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: MEMORY_LLM_BASE_URL } }
+            - name: TDAI_LLM_API_KEY
+              valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: MEMORY_LLM_API_KEY } }
+            - name: TDAI_LLM_MODEL
+              valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: MEMORY_LLM_MODEL } }
+            # 9Router answers AntiGravity models with SSE even without "stream", so Core must stream.
+            - { name: TDAI_LLM_STREAM, value: "true" }
+            # Reasoning models need more than 4096 output tokens so L1/L3 JSON is not cut off.
+            - { name: TDAI_LLM_MAX_TOKENS, value: "32768" }
+            - name: TDAI_METADATA_DEFAULT_TEAM_NAME
+              valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: TDAI_METADATA_DEFAULT_TEAM_NAME, optional: true } }
+            - { name: MEMORY_MAX_BODY_BYTES, value: "1048576" }
+            - { name: LANGFUSE_ENABLED, value: "true" }
+            - name: LANGFUSE_HOST
+              valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: LANGFUSE_HOST } }
+            - name: LANGFUSE_PUBLIC_KEY
+              valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: LANGFUSE_PUBLIC_KEY } }
+            - name: LANGFUSE_SECRET_KEY
+              valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: LANGFUSE_SECRET_KEY } }
+            - name: ANTIGRAVITY_OAUTH_CLIENT_ID
+              valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: ANTIGRAVITY_OAUTH_CLIENT_ID } }
+            - name: ANTIGRAVITY_OAUTH_CLIENT_SECRET
+              valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: ANTIGRAVITY_OAUTH_CLIENT_SECRET } }
+          # Compose healthcheck: GET /health every 15 s, 30 s start period, 10 retries.
+          startupProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 15
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+          volumeMounts:
+            - name: data
+              mountPath: /data/tdai-memory
+            - name: config
+              mountPath: /data/config
+              readOnly: true
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: memory-core-data
+        - name: config
+          configMap:
+            name: memory-core-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: memory-core
+spec:
+  selector:
+    app: memory-core
+  ports:
+    - name: http
+      port: 8420
+      targetPort: http
