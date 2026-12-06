@@ -1,0 +1,114 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: proxy-data
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: proxy
+  labels:
+    app: proxy
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: proxy
+  template:
+    metadata:
+      labels:
+        app: proxy
+    spec:
+      enableServiceLinks: false
+      securityContext:
+        # The image runs as uid 10001.
+        fsGroup: 10001
+      initContainers:
+        - name: render-config
+          image: ghcr.io/kevinle128/agent-memory-proxy
+          command: [node, /template/render.js]
+          env:
+            - name: MEMORY_CORE_GATEWAY_API_KEY
+              valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: MEMORY_CORE_GATEWAY_API_KEY } }
+            - name: LANGFUSE_HOST
+              valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: LANGFUSE_HOST } }
+            - name: LANGFUSE_PUBLIC_KEY
+              valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: LANGFUSE_PUBLIC_KEY } }
+            - name: LANGFUSE_SECRET_KEY
+              valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: LANGFUSE_SECRET_KEY } }
+          volumeMounts:
+            - name: template
+              mountPath: /template
+              readOnly: true
+            - name: rendered
+              mountPath: /rendered
+      containers:
+        - name: proxy
+          image: ghcr.io/kevinle128/agent-memory-proxy
+          # The image CMD reads /data/config.yaml; the rendered file is in its own volume.
+          args: [--config, /rendered/config.yaml]
+          ports:
+            - name: http
+              containerPort: 8096
+              hostPort: 8096
+              hostIP: 100.88.18.71
+          env:
+            - name: TDAI_PROXY_ADMIN_API_KEY
+              valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: TDAI_PROXY_ADMIN_API_KEY } }
+          # Image HEALTHCHECK: GET /health every 30 s, 15 s start period, 3 retries.
+          startupProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 24
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 15
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+          volumeMounts:
+            - name: data
+              mountPath: /data/tdai-memory-proxy
+            - name: rendered
+              mountPath: /rendered
+              readOnly: true
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: proxy-data
+        - name: template
+          configMap:
+            name: proxy-config
+        - name: rendered
+          emptyDir:
+            medium: Memory
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: proxy
+spec:
+  selector:
+    app: proxy
+  ports:
+    - name: http
+      port: 8096
+      targetPort: http
