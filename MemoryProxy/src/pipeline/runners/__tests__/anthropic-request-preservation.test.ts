@@ -13,6 +13,19 @@ import { __primeAccountCacheForTests } from "../../../subscription-pool/account-
 import type { PoolAccount } from "../../../subscription-pool/types.js";
 import { installFetch, makeConfig as makeBaseConfig, resetPoolState } from "../../../subscription-pool/__tests__/test-harness.js";
 
+// Cost guard hands out the retry target; it is set only by the retry test.
+const retryRoute = vi.hoisted(() => ({ url: null as string | null }));
+vi.mock("../../../guard-adapter.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../../guard-adapter.js")>();
+  return {
+    ...actual,
+    resolveForwardTarget: async (...args: Parameters<typeof actual.resolveForwardTarget>) => {
+      const target = await actual.resolveForwardTarget(...args);
+      return retryRoute.url ? { ...target, retryTarget: { url: retryRoute.url, model: "claude-retry-model", authHeaders: null } } : target;
+    },
+  };
+});
+
 function makeConfig() {
   const cfg = makeBaseConfig();
   cfg.upstream.url = "https://api.anthropic.com";
@@ -471,5 +484,64 @@ describe("Claude Code headers reach Anthropic as the client wrote them", () => {
     expectClientList(raw, unseen, value);
     expect(valueOf(raw, "Authorization")).toBe("Bearer claude-oauth-token");
     expect(valueOf(raw, "anthropic-beta")).toBe(`claude-code-20250219,interleaved-thinking-2025-05-14,${OAUTH_BETA}`);
+  });
+
+  it("keeps the client's case and order on the retry attempt, with the retry upstream's Host and Content-Length and the effective key", async () => {
+    const retried: Array<{ rawHeaders: string[]; body: string }> = [];
+    const retryUpstream = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        retried.push({ rawHeaders: req.rawHeaders, body: Buffer.concat(chunks).toString("utf8") });
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ id: "msg_retry", type: "message", role: "assistant", model: "claude-retry-model", content: [{ type: "text", text: "from retry" }], usage: { input_tokens: 1, output_tokens: 1 } }));
+      });
+    });
+    await new Promise<void>((resolve) => retryUpstream.listen(0, "127.0.0.1", resolve));
+    const retryPort = (retryUpstream.address() as net.AddressInfo).port;
+    // The primary answers 404: a client error that triggers the retry.
+    anthropic.removeAllListeners("request");
+    anthropic.on("request", (req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        received.push({ rawHeaders: req.rawHeaders, body: Buffer.concat(chunks).toString("utf8") });
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ type: "error", error: { type: "not_found_error", message: "no such model" } }));
+      });
+    });
+    retryRoute.url = `http://127.0.0.1:${retryPort}/v1/messages`;
+    try {
+      const cfg = makeConfig();
+      cfg.upstream.url = `http://127.0.0.1:${anthropicPort}`;
+      cfg.upstream.apiKey = "sk-effective-key";
+      await startProxy(cfg);
+      const unseen = `X-FuTuRe-${randomUUID().slice(0, 8)}`;
+      const value = randomUUID();
+      const reply = await rawRequest(clientRequest("/claude-code/space1/v1/messages", unseen, value));
+      expect(reply).toContain("200 OK");
+      expect(reply).toContain("from retry");
+      expect(received).toHaveLength(1);
+      expect(retried).toHaveLength(1);
+      const raw = retried[0]!.rawHeaders;
+      const list = names(raw);
+      // The client's own order and case; Authorization is replaced by the effective key, which follows at the end.
+      expect(list).toEqual([
+        "Host", "X-Stainless-Lang", "anthropic-version", "anthropic-beta", "x-app", "User-Agent",
+        unseen, "Content-Type", "Content-Length", "x-api-key",
+      ]);
+      expect(list[list.indexOf(unseen) - 1]).toBe("User-Agent");
+      expect(list[list.indexOf(unseen) + 1]).toBe("Content-Type");
+      expect(valueOf(raw, unseen)).toBe(value);
+      expect(valueOf(raw, "Host")).toBe(`127.0.0.1:${retryPort}`);
+      expect(valueOf(raw, "Content-Length")).toBe(String(Buffer.byteLength(retried[0]!.body)));
+      expect(retried[0]!.body).toContain('"max_tokens":16');
+      expect(valueOf(raw, "x-api-key")).toBe("sk-effective-key");
+      expect(raw.join("\n").toLowerCase()).not.toMatch(/x-forwarded-for|x-tdai-user-key|sk-ant-oat01-client-token|sk-mem-secret/);
+    } finally {
+      retryRoute.url = null;
+      retryUpstream.closeAllConnections();
+      await new Promise<void>((resolve) => retryUpstream.close(() => resolve()));
+    }
   });
 });
