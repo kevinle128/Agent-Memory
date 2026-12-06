@@ -4,6 +4,7 @@
  */
 import http from "node:http";
 import net from "node:net";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -19,6 +20,7 @@ import type { PoolAccount } from "../../../subscription-pool/types.js";
 import {
   installFetch, makeApp, makeConfig, registerPoolTestSession, resetPoolState, useRealSessionTeams,
 } from "../../../subscription-pool/__tests__/test-harness.js";
+import { resetPoolRetryForTests } from "../../../subscription-pool/retry.js";
 import { attachCodexWebSocket, relay, sendableCloseCode } from "../codex-websocket.js";
 
 const SPACE = "sp-ws";
@@ -129,6 +131,8 @@ describe("codex WebSocket through the pool", () => {
     core?: (call: { url: string; body: string }) => Response | Promise<Response>;
   } = {}): Promise<void> {
     resetPoolState();
+    // The 10 s shared usage check of an earlier test must not answer this test's limit check.
+    resetPoolRetryForTests();
     resetFrozenInjectionsForTests();
     injection.text = "";
     provider = await startProvider(options.deflate ?? true);
@@ -219,6 +223,45 @@ describe("codex WebSocket through the pool", () => {
         ["X-Weird-Case", "Keep-Me"],
       ]);
       expect(JSON.stringify(pairs)).not.toContain("sk-mem-user");
+    });
+
+    it("passes a header the proxy has never seen with its case, value and neighbours, and drops the blocklist", async () => {
+      const future = `X-Future-${randomUUID().slice(0, 8)}`;
+      const value = `v-${randomUUID()}`;
+      const raw = [
+        `GET /codex/${SPACE}/responses HTTP/1.1`,
+        "Host: proxy.example:8097",
+        "Authorization: Bearer sk-mem-user",
+        "session-id: sess-1",
+        "originator: codex_cli_rs",
+        `${future}: ${value}`,
+        "x-codex-turn-metadata: {\"turn\":1}",
+        "X-Forwarded-For: 10.0.0.1",
+        "x-tdai-test-header: internal",
+        "Connection: Upgrade",
+        "Upgrade: websocket",
+        "Sec-WebSocket-Version: 13",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+        "", "",
+      ].join("\r\n");
+      const reply = await new Promise<string>((resolve) => {
+        const socket = net.connect(proxyPort, "127.0.0.1", () => socket.write(raw));
+        let out = "";
+        socket.on("data", (chunk) => { out += chunk.toString("latin1"); if (out.includes("\r\n\r\n")) { socket.destroy(); resolve(out); } });
+      });
+      expect(reply.startsWith("HTTP/1.1 101")).toBe(true);
+      const { raw: names, pairs } = provider!.handshakes[0]!;
+      const at = names.indexOf(future);
+      expect(at).toBeGreaterThan(0);
+      expect(pairs[at]).toEqual([future, value]);
+      expect(names[at - 1]).toBe("originator");
+      expect(names[at + 1]).toBe("x-codex-turn-metadata");
+      const lower = names.map((n) => n.toLowerCase());
+      expect(lower).not.toContain("x-forwarded-for");
+      expect(lower.some((n) => n.startsWith("x-tdai-"))).toBe(false);
+      const auth = lower.indexOf("authorization");
+      expect(pairs[auth]![1]).toBe("Bearer secret-token-a");
+      expect(pairs[auth + 1]).toEqual(["chatgpt-account-id", "chatgpt-a"]);
     });
 
     it("accepts session_id (underscore) header on handshake", async () => {
