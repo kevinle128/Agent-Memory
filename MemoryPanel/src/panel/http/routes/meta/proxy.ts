@@ -202,6 +202,21 @@ export function registerMetaProxyRoutes(api: Hono, deps: PanelDeps): void {
       return respondEnvelope(c, { code: 0, message: 'ok', request_id: ctx.reqId ?? '', data: template ?? {} });
     }
 
+    // Self-service provisioning for the proxy: the same routine an admin triggers through
+    // team-member/add, but only for the caller, so a user key never provisions for someone else.
+    if (action === 'agent/ensure-default') {
+      const teamId = typeof body.team_id === 'string' ? body.team_id : '';
+      if (!teamId) return respondControlError(c, 400, 'INVALID_PARAM');
+      const callerId = await resolveCallerUserId(deps, ctx);
+      if (!callerId) return respondControlError(c, 401, 'INVALID_USER_KEY');
+      const memberEnv = await deps.metaKernel.invoke('team-member/get', { team_id: teamId, user_id: callerId }, ctx);
+      const member = memberEnv.code === 0 ? (memberEnv.data as { status?: string } | null) : null;
+      if (member?.status !== 'active') return respondControlError(c, 403, 'NOT_TEAM_MEMBER');
+      const agentId = await cloneDefaultAgentForNewMember({ team_id: teamId, user_id: callerId }, ctx, deps);
+      if (!agentId) return respondControlError(c, 502, 'PROVISION_FAILED');
+      return respondEnvelope(c, { code: 0, message: 'ok', request_id: ctx.reqId ?? '', data: { agent_id: agentId } });
+    }
+
     const envelope = await deps.metaKernel.invoke(action, body, ctx);
 
     // team-member/add 成功后，为默认 Agent 复制模板资产（best-effort，异步不阻塞响应）
@@ -234,14 +249,34 @@ const DEFAULT_AGENT_METADATA_JSON = JSON.stringify({
  * 有模板 → 建同名 Agent（owner=新用户）→ 复制模板资产（skill fork / code_graph·wiki allocate）；
  * 无模板 → 建 default-agent-{username} → 导入预置 Skill。
  */
-export async function cloneDefaultAgentForNewMember(
+export function cloneDefaultAgentForNewMember(
   body: Record<string, unknown>,
   ctx: MetaCallContext,
   deps: PanelDeps,
-): Promise<void> {
+): Promise<string | null> {
   const userId = body.user_id as string | undefined;
   const teamId = body.team_id as string | undefined;
-  if (!userId || !teamId) return;
+  if (!userId || !teamId) return Promise.resolve(null);
+
+  // Admin add-member and self-service ensure can run together; both would read an
+  // empty agent list and both create. Share one in-flight run per member.
+  // Relies on a single Panel replica (memory-hub runs replicas: 1).
+  const key = `${ctx.instanceId}:${teamId}:${userId}`;
+  const pending = inFlightProvisioning.get(key);
+  if (pending) return pending;
+  const run = provisionDefaultAgent(userId, teamId, ctx, deps).finally(() => inFlightProvisioning.delete(key));
+  inFlightProvisioning.set(key, run);
+  return run;
+}
+
+const inFlightProvisioning = new Map<string, Promise<string | null>>();
+
+async function provisionDefaultAgent(
+  userId: string,
+  teamId: string,
+  ctx: MetaCallContext,
+  deps: PanelDeps,
+): Promise<string | null> {
 
   // 1. 读本地模板文件
   const template = readTemplateFile(deps.config.agentTemplateDir, ctx.instanceId, teamId);
@@ -256,9 +291,12 @@ export async function cloneDefaultAgentForNewMember(
   const agentName = hasTemplate ? template!.name : defaultAgentName;
 
   // 4. 幂等查重：已存在同名 active agent 则跳过建本体
+  // Only an active agent counts: an archived default agent must not be returned,
+  // the caller could not use it.
   const agentsEnv = await deps.metaKernel.invoke('agent/list', {
     team_id: teamId,
     owner_user_id: userId,
+    status: 'active',
     limit: 50,
     offset: 0,
   }, ctx);
@@ -269,22 +307,25 @@ export async function cloneDefaultAgentForNewMember(
 
   if (!defaultAgent) {
     // 建本体（owner=新用户；有模板用模板字段，无模板用 default-agent 预置字段）
-    const createEnv = await deps.metaKernel.invoke('agent/create', {
+    // Core accepts a string or an absent field, never null, so unset fields are left out.
+    const createBody: Record<string, unknown> = {
       team_id: teamId,
       owner_user_id: userId,
       name: agentName,
-      description: hasTemplate ? template!.description ?? null : DEFAULT_AGENT_DESCRIPTION,
-      prompt: hasTemplate ? template!.prompt ?? '' : DEFAULT_AGENT_PROMPT,
       visibility: hasTemplate ? template!.visibility ?? 'team' : 'team',
-      metadata_json: hasTemplate ? template!.metadata_json ?? '{}' : DEFAULT_AGENT_METADATA_JSON,
       status: 'active',
-    }, ctx);
+    };
+    const description = hasTemplate ? template!.description : DEFAULT_AGENT_DESCRIPTION;
+    if (typeof description === 'string') createBody.description = description;
+    createBody.prompt = hasTemplate ? template!.prompt ?? '' : DEFAULT_AGENT_PROMPT;
+    createBody.metadata_json = hasTemplate ? template!.metadata_json ?? '{}' : DEFAULT_AGENT_METADATA_JSON;
+    const createEnv = await deps.metaKernel.invoke('agent/create', createBody, ctx);
     if (createEnv.code !== 0) {
       deps.logger.warn('create default agent failed', {
         instanceId: ctx.instanceId, userId, teamId, agentName,
         code: createEnv.code, message: createEnv.message,
       });
-      return;
+      return null;
     }
     defaultAgent = {
       agent_id: (createEnv.data as { agent_id: string }).agent_id,
@@ -296,8 +337,9 @@ export async function cloneDefaultAgentForNewMember(
   if (hasTemplate) {
     await cloneTemplateAssets(deps, ctx, userId, teamId, template!, defaultAgent.agent_id);
   } else {
-    await importDefaultSkillsForNewMember(body, ctx, deps);
+    await importDefaultSkillsForNewMember({ team_id: teamId, user_id: userId }, ctx, deps);
   }
+  return defaultAgent.agent_id;
 }
 
 /** 复制模板资产：skill fork 副本 + code_graph/wiki allocate 引用。 */
@@ -469,6 +511,7 @@ async function importDefaultSkillsForNewMember(
     const agentsEnv = await deps.metaKernel.invoke('agent/list', {
       team_id: teamId,
       owner_user_id: userId,
+      status: 'active',
       limit: 50,
       offset: 0,
     }, ctx);

@@ -50,6 +50,7 @@ export const META_ACTIONS = [
   'agent/archive',
   'agent/set-default-template',
   'agent/get-default-template',
+  'agent/ensure-default',
   'task/create',
   'task/get',
   'task/update',

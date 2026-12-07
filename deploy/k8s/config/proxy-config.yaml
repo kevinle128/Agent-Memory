@@ -33,6 +33,8 @@ auth:
 sessionInit:
   enabled: true
   skipAssetConfirm: true
+  # In-cluster Panel (memory-hub): provisions a user's default agent when the user owns none.
+  panelBaseUrl: http://memory-hub.agent-memory.svc:8125
   maxRetries: 3
   injectAgentContext: true
   injectTaskContext: true

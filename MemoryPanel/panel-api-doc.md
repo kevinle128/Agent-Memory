@@ -173,7 +173,7 @@
 | user-key | create、list、get、revoke、update |
 | team | create、get、update、delete、list |
 | team-member | add、remove、list、get |
-| agent | create、get、update、delete、list、archive、set-default-template、get-default-template |
+| agent | create、get、update、delete、list、archive、set-default-template、get-default-template、ensure-default |
 | task | create、get、update、delete、list、archive |
 | task-agent | link、unlink、list |
 | participation-log | append、list |
@@ -195,6 +195,7 @@
 | `user/create`、`user/create-with-key`、`team/create`、`agent/create`、`task/create` | 先按 name/username/title 查重，重名返回 `409` 中文提示 |
 | `agent/set-default-template` | **不转发内核**，Panel 本地写模板文件；需 `system_admin` 权限，否则 `403 permission_denied`；缺 `team_id`/`template` 返回 `400 INVALID_PARAM` |
 | `agent/get-default-template` | **不转发内核**，Panel 本地读模板文件 |
+| `agent/ensure-default` | **不转发内核**，仅为调用者本人在 `team_id` 团队内执行与 `team-member/add` 相同的默认 Agent 开通（模板/无模板、幂等）；调用者须为该团队 active 成员，否则 `403 NOT_TEAM_MEMBER`；user key 无效 `401 INVALID_USER_KEY`；缺 `team_id` `400 INVALID_PARAM`；开通失败 `502 PROVISION_FAILED`；成功返回 `data.agent_id`（已存在或新建）。供 MemoryProxy 在用户无 Agent 时自动开通 |
 | `team-member/add` | 成功后异步为默认 Agent 复制模板资产（best-effort） |
 | `user/list` | 隐藏内部 `knowledge-service` 计费用户 |
 
