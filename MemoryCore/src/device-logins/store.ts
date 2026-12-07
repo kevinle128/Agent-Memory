@@ -29,6 +29,17 @@ export interface LoginAccount {
   /** The refresh token lineage may be known to a revoked device. */
   needsRotate: boolean;
   keyId: string;
+  /** The provider said the quota is used up until this time (ms); 0 when it is not exhausted. */
+  exhaustedUntilMs: number;
+}
+
+/** The account a device uses for a tool, and whether the device confirmed the last `use` message. */
+export interface AssignmentRow {
+  deviceId: string;
+  tool: DeviceLoginProvider;
+  accountId: string;
+  /** Version the device acked for this account, or null while the `use` is not confirmed. */
+  ackedVersion: number | null;
 }
 
 export interface DeviceRow {
@@ -73,6 +84,8 @@ export interface PutLoginInput {
 export interface DeviceKeyRecord {
   keyId: string;
   userId: string;
+  /** The key's name in Core, for display only: it grants nothing. */
+  name: string;
   status: string;
   /** Set only by the device-key issuing path (metadata_json.kind). The key's name grants nothing. */
   isDevice: boolean;
@@ -110,6 +123,7 @@ export class DeviceLoginStore {
         last_refresh_device TEXT NOT NULL DEFAULT '',
         state TEXT NOT NULL DEFAULT 'fresh',
         needs_rotate INTEGER NOT NULL DEFAULT 0,
+        exhausted_until INTEGER NOT NULL DEFAULT 0,
         updated_at INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS device_login_pending (
@@ -138,7 +152,20 @@ export class DeviceLoginStore {
         ended_at INTEGER,
         tried TEXT NOT NULL DEFAULT '[]'
       );
+      CREATE TABLE IF NOT EXISTS device_login_assignments (
+        device_id TEXT NOT NULL,
+        tool TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        acked_version INTEGER,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (device_id, tool)
+      );
     `);
+    // A database made before the quota state existed gets the column here.
+    const cols = this.db.prepare("PRAGMA table_info(device_login_accounts)").all().map((r) => r.name as string);
+    if (!cols.includes("exhausted_until")) {
+      this.db.exec("ALTER TABLE device_login_accounts ADD COLUMN exhausted_until INTEGER NOT NULL DEFAULT 0");
+    }
   }
 
   close(): void {
@@ -174,6 +201,7 @@ export class DeviceLoginStore {
       state: r.state as RefreshState,
       needsRotate: r.needs_rotate === 1,
       keyId: r.key_id as string,
+      exhaustedUntilMs: (r.exhausted_until as number | undefined) ?? 0,
     };
   }
 
@@ -184,6 +212,12 @@ export class DeviceLoginStore {
 
   listAccounts(): LoginAccount[] {
     return this.db.prepare("SELECT * FROM device_login_accounts ORDER BY id").all().map((r) => this.toAccount(r));
+  }
+
+  /** The accounts of one owner, by id. */
+  listAccountsOf(ownerUserId: string): LoginAccount[] {
+    return this.db.prepare("SELECT * FROM device_login_accounts WHERE owner_user_id = ? ORDER BY id")
+      .all(ownerUserId).map((r) => this.toAccount(r));
   }
 
   /** The decrypted login of the current version. */
@@ -252,6 +286,11 @@ export class DeviceLoginStore {
 
   setNeedsRotate(id: string, value: boolean): void {
     this.db.prepare("UPDATE device_login_accounts SET needs_rotate=? WHERE id=?").run(value ? 1 : 0, id);
+  }
+
+  /** Records the provider's "quota used up" state until `untilMs`; 0 clears it. */
+  setExhausted(id: string, untilMs: number): void {
+    this.db.prepare("UPDATE device_login_accounts SET exhausted_until=? WHERE id=?").run(untilMs, id);
   }
 
   setEnabled(id: string, enabled: boolean, reason = ""): void {
@@ -358,6 +397,55 @@ export class DeviceLoginStore {
     this.db.prepare("INSERT OR IGNORE INTO device_login_holders (device_id, account_id) VALUES (?,?)").run(deviceId, accountId);
   }
 
+  /** The live (not revoked) devices of an owner. */
+  listDevicesOf(ownerUserId: string): DeviceRow[] {
+    return this.db.prepare("SELECT * FROM device_login_devices WHERE user_id = ? AND revoked_at IS NULL ORDER BY device_id")
+      .all(ownerUserId).map((r) => ({
+        deviceId: r.device_id as string, userId: r.user_id as string, os: r.os as string,
+        lastSeenAt: r.last_seen_at as number, revokedAt: null,
+      }));
+  }
+
+  // ---- assignments: the account a device uses per tool ----
+
+  private toAssignment(r: Record<string, unknown>): AssignmentRow {
+    return {
+      deviceId: r.device_id as string,
+      tool: r.tool as DeviceLoginProvider,
+      accountId: r.account_id as string,
+      ackedVersion: (r.acked_version as number | null) ?? null,
+    };
+  }
+
+  getAssignments(deviceId: string): AssignmentRow[] {
+    return this.db.prepare("SELECT * FROM device_login_assignments WHERE device_id = ? ORDER BY tool")
+      .all(deviceId).map((r) => this.toAssignment(r));
+  }
+
+  /** Records the account a device uses for a tool. A new account opens a delivery (no ack yet); the same account changes nothing. */
+  setAssignment(deviceId: string, tool: DeviceLoginProvider, accountId: string, nowMs: number): void {
+    const existing = this.db.prepare("SELECT account_id FROM device_login_assignments WHERE device_id=? AND tool=?").get(deviceId, tool);
+    if (existing?.account_id === accountId) return;
+    this.db.prepare(
+      `INSERT INTO device_login_assignments (device_id, tool, account_id, acked_version, updated_at) VALUES (?,?,?,NULL,?)
+       ON CONFLICT(device_id, tool) DO UPDATE SET account_id=excluded.account_id, acked_version=NULL, updated_at=excluded.updated_at`,
+    ).run(deviceId, tool, accountId, nowMs);
+  }
+
+  /** The device confirmed it applies this account at this version. */
+  markUseAcked(deviceId: string, tool: DeviceLoginProvider, accountId: string, version: number): void {
+    this.db.prepare("UPDATE device_login_assignments SET acked_version=? WHERE device_id=? AND tool=? AND account_id=?")
+      .run(version, deviceId, tool, accountId);
+  }
+
+  /** What the live devices of an owner use, so "an account another device already uses" can be found. */
+  listOwnerAssignments(ownerUserId: string): AssignmentRow[] {
+    return this.db.prepare(
+      `SELECT a.* FROM device_login_assignments a JOIN device_login_devices d ON d.device_id = a.device_id
+       WHERE d.user_id = ? AND d.revoked_at IS NULL ORDER BY a.device_id, a.tool`,
+    ).all(ownerUserId).map((r) => this.toAssignment(r));
+  }
+
   isHolder(deviceId: string, accountId: string): boolean {
     return !!this.db.prepare("SELECT 1 AS x FROM device_login_holders WHERE device_id=? AND account_id=?").get(deviceId, accountId);
   }
@@ -399,7 +487,10 @@ export class DeviceLoginStore {
   private toKeyRecord(r: Record<string, unknown>): DeviceKeyRecord {
     let kind: unknown;
     try { kind = (JSON.parse((r.metadata_json as string) || "{}") as { kind?: unknown }).kind; } catch { kind = undefined; }
-    return { keyId: r.key_id as string, userId: r.user_id as string, status: r.status as string, isDevice: kind === "device" };
+    return {
+      keyId: r.key_id as string, userId: r.user_id as string, name: (r.name as string | null) ?? "",
+      status: r.status as string, isDevice: kind === "device",
+    };
   }
 
   /** The active, unexpired Core key with this value, or null. */
@@ -407,7 +498,7 @@ export class DeviceLoginStore {
     let r: Record<string, unknown> | undefined;
     try {
       r = this.db.prepare(
-        "SELECT key_id, user_id, status, metadata_json, expires_at FROM meta_user_keys WHERE key_value = ? AND status = 'active'",
+        "SELECT key_id, user_id, name, status, metadata_json, expires_at FROM meta_user_keys WHERE key_value = ? AND status = 'active'",
       ).get(keyValue);
     } catch {
       return null; // no metadata schema in this file
@@ -420,7 +511,7 @@ export class DeviceLoginStore {
 
   /** A Core key by id, whatever its status, or null when there is no such row. A query error is thrown, never read as "no row". */
   getKeyRecord(keyId: string): DeviceKeyRecord | null {
-    const r = this.db.prepare("SELECT key_id, user_id, status, metadata_json FROM meta_user_keys WHERE key_id = ?").get(keyId);
+    const r = this.db.prepare("SELECT key_id, user_id, name, status, metadata_json FROM meta_user_keys WHERE key_id = ?").get(keyId);
     return r ? this.toKeyRecord(r) : null;
   }
 }

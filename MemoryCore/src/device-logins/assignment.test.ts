@@ -1,0 +1,241 @@
+import { describe, expect, it } from "vitest";
+import { AccountAssigner } from "./assignment.js";
+import { DeviceLoginStore } from "./store.js";
+import { agyBlob, claudeBlob, codexBlob, testConfig } from "./test-fixtures.js";
+
+const NOW = 1_800_000_000_000;
+const HOUR = 3_600_000;
+const OWNER = "owner-1";
+const OTHER = "owner-2";
+
+function setup() {
+  const store = new DeviceLoginStore(":memory:", testConfig().keyring);
+  store.init();
+  let now = NOW;
+  const assigner = new AccountAssigner(store, () => now);
+  const add = (id: string, over: { owner?: string; provider?: "claude" | "codex" | "agy"; email?: string } = {}) => {
+    const provider = over.provider ?? "claude";
+    const blob = provider === "claude" ? claudeBlob(NOW + 8 * HOUR, id) : provider === "codex" ? codexBlob(NOW + 8 * HOUR) : agyBlob(NOW + 8 * HOUR);
+    const r = store.putLogin({
+      accountId: id, ownerUserId: over.owner ?? OWNER, baseVersion: 0, blob, provider, email: over.email ?? id.split(":")[1],
+      deviceId: "seed", nowMs: NOW, refreshLeadMs: 600_000,
+    });
+    if (!r.ok) throw new Error(r.reason);
+  };
+  const device = (id: string, owner = OWNER) => store.upsertDevice(id, owner, "darwin", NOW);
+  const using = (deviceId: string, tool: "claude" | "codex" | "agy", account: string) => store.setAssignment(deviceId, tool, account, NOW);
+  return { store, assigner, add, device, using, advance: (ms: number) => { now += ms; }, now: () => now };
+}
+
+const accountOf = (r: ReturnType<AccountAssigner["assign"]>) => (r.kind === "use" ? r.account.id : r.kind);
+
+describe("assign order", () => {
+  it("keeps the device's current account while it has quota, even if others are unused", () => {
+    const t = setup();
+    t.add("claude:a@x.com");
+    t.add("claude:b@x.com");
+    t.device("m1");
+    t.using("m1", "claude", "claude:b@x.com");
+    expect(accountOf(t.assigner.assign("m1", OWNER, "claude"))).toBe("claude:b@x.com");
+  });
+
+  it("prefers an account another device of the owner already uses over an unused one", () => {
+    const t = setup();
+    t.add("claude:a@x.com"); // unused, first alphabetically
+    t.add("claude:b@x.com"); // used by m1
+    t.device("m1");
+    t.device("m2");
+    t.using("m1", "claude", "claude:b@x.com");
+    expect(accountOf(t.assigner.assign("m2", OWNER, "claude"))).toBe("claude:b@x.com");
+  });
+
+  it("falls back to any other enabled account of the owner, and persists the choice", () => {
+    const t = setup();
+    t.add("claude:a@x.com");
+    t.device("m1");
+    const r = t.assigner.assign("m1", OWNER, "claude");
+    expect(accountOf(r)).toBe("claude:a@x.com");
+    expect(t.store.getAssignments("m1")).toMatchObject([{ tool: "claude", accountId: "claude:a@x.com" }]);
+  });
+
+  it("picks the account most devices use when several are used by others", () => {
+    const t = setup();
+    t.add("claude:a@x.com");
+    t.add("claude:b@x.com");
+    for (const d of ["m1", "m2", "m3"]) t.device(d);
+    t.using("m1", "claude", "claude:a@x.com");
+    t.using("m2", "claude", "claude:b@x.com");
+    t.using("m3", "claude", "claude:b@x.com");
+    t.device("m4");
+    expect(accountOf(t.assigner.assign("m4", OWNER, "claude"))).toBe("claude:b@x.com");
+  });
+
+  it("assigns per tool: a Claude device account never answers a Codex request", () => {
+    const t = setup();
+    t.add("claude:a@x.com");
+    t.add("codex:c@x.com", { provider: "codex" });
+    t.device("m1");
+    expect(accountOf(t.assigner.assign("m1", OWNER, "codex"))).toBe("codex:c@x.com");
+  });
+});
+
+describe("skip rules", () => {
+  it("skips disabled, needs_login, exhausted and other owners' accounts", () => {
+    const t = setup();
+    t.add("claude:disabled@x.com");
+    t.add("claude:login@x.com");
+    t.add("claude:tired@x.com");
+    t.add("claude:theirs@x.com", { owner: OTHER });
+    t.add("claude:ok@x.com");
+    t.store.setEnabled("claude:disabled@x.com", false, "owner");
+    t.store.setState("claude:login@x.com", "needs_login");
+    t.store.setExhausted("claude:tired@x.com", NOW + HOUR);
+    t.device("m1");
+    expect(accountOf(t.assigner.assign("m1", OWNER, "claude"))).toBe("claude:ok@x.com");
+  });
+
+  it("does not stay on a current account that became exhausted, disabled or needs_login", () => {
+    for (const break_ of [
+      (t: ReturnType<typeof setup>) => t.store.setExhausted("claude:a@x.com", NOW + HOUR),
+      (t: ReturnType<typeof setup>) => t.store.setEnabled("claude:a@x.com", false, "owner"),
+      (t: ReturnType<typeof setup>) => t.store.setState("claude:a@x.com", "needs_login"),
+    ]) {
+      const t = setup();
+      t.add("claude:a@x.com");
+      t.add("claude:b@x.com");
+      t.device("m1");
+      t.using("m1", "claude", "claude:a@x.com");
+      break_(t);
+      expect(accountOf(t.assigner.assign("m1", OWNER, "claude"))).toBe("claude:b@x.com");
+    }
+  });
+
+  it("counts an account as exhausted only until its reset time", () => {
+    const t = setup();
+    t.add("claude:a@x.com");
+    t.device("m1");
+    t.store.setExhausted("claude:a@x.com", NOW + HOUR);
+    expect(accountOf(t.assigner.assign("m1", OWNER, "claude"))).toBe("none");
+    t.advance(HOUR + 1);
+    expect(accountOf(t.assigner.assign("m1", OWNER, "claude"))).toBe("claude:a@x.com");
+  });
+
+  it("ignores the use of an account by a revoked device or a device of another owner", () => {
+    const t = setup();
+    t.add("claude:a@x.com");
+    t.add("claude:b@x.com");
+    t.device("gone");
+    t.device("stranger", OTHER);
+    t.device("m1");
+    t.using("gone", "claude", "claude:b@x.com");
+    t.using("stranger", "claude", "claude:b@x.com");
+    t.store.revokeDevice("gone", NOW);
+    // Neither counts as "used by another device of the owner": the first account in order is taken.
+    expect(accountOf(t.assigner.assign("m1", OWNER, "claude"))).toBe("claude:a@x.com");
+  });
+});
+
+describe("none available", () => {
+  it("answers none with the earliest reset time and does not move the device", () => {
+    const t = setup();
+    t.add("claude:a@x.com");
+    t.add("claude:b@x.com");
+    t.device("m1");
+    t.using("m1", "claude", "claude:a@x.com");
+    t.store.setExhausted("claude:a@x.com", NOW + 3 * HOUR);
+    t.store.setExhausted("claude:b@x.com", NOW + 2 * HOUR);
+    const r = t.assigner.assign("m1", OWNER, "claude");
+    expect(r).toEqual({ kind: "none", earliestResetAt: NOW + 2 * HOUR });
+    expect(t.store.getAssignments("m1")).toMatchObject([{ accountId: "claude:a@x.com" }]);
+  });
+
+  it("does not flap: after resets the device stays on the account it moved to", () => {
+    const t = setup();
+    t.add("claude:a@x.com");
+    t.add("claude:b@x.com");
+    t.device("m1");
+    t.using("m1", "claude", "claude:a@x.com");
+    t.store.setExhausted("claude:a@x.com", NOW + 2 * HOUR);
+    expect(accountOf(t.assigner.assign("m1", OWNER, "claude"))).toBe("claude:b@x.com"); // moved off the tired one
+    t.advance(3 * HOUR); // a is usable again
+    expect(accountOf(t.assigner.assign("m1", OWNER, "claude"))).toBe("claude:b@x.com"); // no switch back
+    expect(accountOf(t.assigner.assign("m1", OWNER, "claude"))).toBe("claude:b@x.com");
+  });
+
+  it("answers none without a reset time when the owner has no account for the tool", () => {
+    const t = setup();
+    t.device("m1");
+    expect(t.assigner.assign("m1", OWNER, "agy")).toEqual({ kind: "none", earliestResetAt: null });
+  });
+
+  it("ignores accounts that are disabled or need a login when it reports the earliest reset", () => {
+    const t = setup();
+    t.add("claude:a@x.com");
+    t.add("claude:b@x.com");
+    t.device("m1");
+    t.store.setExhausted("claude:a@x.com", NOW + 5 * HOUR);
+    t.store.setExhausted("claude:b@x.com", NOW + HOUR);
+    t.store.setEnabled("claude:b@x.com", false, "owner");
+    expect(t.assigner.assign("m1", OWNER, "claude")).toEqual({ kind: "none", earliestResetAt: NOW + 5 * HOUR });
+  });
+});
+
+describe("move by email", () => {
+  it("moves to an enabled account of the same owner and tool, case-insensitively", () => {
+    const t = setup();
+    t.add("claude:a@x.com");
+    t.add("claude:b@x.com");
+    t.device("m1");
+    t.using("m1", "claude", "claude:a@x.com");
+    const r = t.assigner.move("m1", OWNER, "claude", "B@X.com");
+    expect(r).toMatchObject({ ok: true, account: { id: "claude:b@x.com" } });
+    expect(t.store.getAssignments("m1")).toMatchObject([{ accountId: "claude:b@x.com" }]);
+  });
+
+  it("rejects an unknown email, another owner's account and an account of another tool", () => {
+    const t = setup();
+    t.add("claude:a@x.com");
+    t.add("claude:theirs@x.com", { owner: OTHER });
+    t.add("codex:c@x.com", { provider: "codex" });
+    t.device("m1");
+    expect(t.assigner.move("m1", OWNER, "claude", "nobody@x.com")).toEqual({ ok: false, reason: "account_not_found" });
+    expect(t.assigner.move("m1", OWNER, "claude", "theirs@x.com")).toEqual({ ok: false, reason: "account_not_found" });
+    expect(t.assigner.move("m1", OWNER, "claude", "c@x.com")).toEqual({ ok: false, reason: "account_not_found" });
+    expect(t.store.getAssignments("m1")).toEqual([]);
+  });
+
+  it("rejects a disabled account and an account that needs a login", () => {
+    const t = setup();
+    t.add("claude:a@x.com");
+    t.add("claude:b@x.com");
+    t.device("m1");
+    t.store.setEnabled("claude:a@x.com", false, "owner");
+    t.store.setState("claude:b@x.com", "needs_login");
+    expect(t.assigner.move("m1", OWNER, "claude", "a@x.com")).toEqual({ ok: false, reason: "account_disabled" });
+    expect(t.assigner.move("m1", OWNER, "claude", "b@x.com")).toEqual({ ok: false, reason: "account_needs_login" });
+  });
+
+  it("lets the owner move onto an exhausted account: the provider's reply decides, not the record", () => {
+    const t = setup();
+    t.add("claude:a@x.com");
+    t.device("m1");
+    t.store.setExhausted("claude:a@x.com", NOW + HOUR);
+    expect(t.assigner.move("m1", OWNER, "claude", "a@x.com")).toMatchObject({ ok: true });
+  });
+});
+
+describe("use and ack records", () => {
+  it("keeps the delivery open until the device acks that version", () => {
+    const t = setup();
+    t.add("claude:a@x.com");
+    t.device("m1");
+    t.assigner.assign("m1", OWNER, "claude");
+    expect(t.store.getAssignments("m1")[0]).toMatchObject({ ackedVersion: null });
+    t.store.markUseAcked("m1", "claude", "claude:a@x.com", 1);
+    expect(t.store.getAssignments("m1")[0]).toMatchObject({ ackedVersion: 1 });
+    // A move to another account opens a new delivery.
+    t.add("claude:b@x.com");
+    t.assigner.move("m1", OWNER, "claude", "b@x.com");
+    expect(t.store.getAssignments("m1")[0]).toMatchObject({ accountId: "claude:b@x.com", ackedVersion: null });
+  });
+});

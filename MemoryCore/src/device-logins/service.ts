@@ -18,6 +18,7 @@ import { RefreshCoordinator } from "./coordinator.js";
 import { clientMessageSchema, type ClientMessage, type ServerMessage } from "./messages.js";
 import { DeviceRegistry, type DeviceConnection, type ToolName } from "./registry.js";
 import type { RefreshKeys } from "./refresh-keys.js";
+import { AccountAssigner, type AssignResult, type MoveResult } from "./assignment.js";
 import type { DeviceLoginStore, LoginAccount, PutLoginResult } from "./store.js";
 
 const SWEEP_MS = 15_000;
@@ -39,6 +40,7 @@ type Logger = { info(msg: string): void; warn(msg: string): void };
 export class DeviceLoginService {
   readonly registry: DeviceRegistry;
   readonly coordinator: RefreshCoordinator;
+  readonly assigner: AccountAssigner;
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: MAX_FRAME_BYTES });
   private readonly identities = new Map<string, DeviceIdentity>();
   private sweep: NodeJS.Timeout | null = null;
@@ -50,6 +52,7 @@ export class DeviceLoginService {
     private readonly log: Logger,
   ) {
     this.registry = new DeviceRegistry(config.heartbeatTimeoutMs);
+    this.assigner = new AccountAssigner(store);
     this.coordinator = new RefreshCoordinator({
       store,
       registry: this.registry,
@@ -123,6 +126,7 @@ export class DeviceLoginService {
     this.store.upsertDevice(identity.deviceId, identity.userId, "", now);
     void this.keys.mirrorPresence(identity.deviceId, this.config.heartbeatTimeoutMs).catch(() => {});
     void this.coordinator.reconcile().catch(() => {});
+    this.resendUnackedUse(conn.deviceId);
 
     ws.on("message", (data) => {
       // A frame from a socket that is no longer the registered one (revoked, replaced) is dropped.
@@ -157,6 +161,7 @@ export class DeviceLoginService {
         this.registry.heartbeat(conn.deviceId, now, { os: msg.os, accounts: msg.accounts });
         if (msg.os) this.store.upsertDevice(conn.deviceId, conn.userId, msg.os, now);
         for (const id of Object.values(msg.accounts ?? {})) if (this.owned(id, conn.userId)) this.store.noteHolder(conn.deviceId, id);
+        this.recordReportedUse(conn, msg.accounts);
         void this.keys.mirrorPresence(conn.deviceId, this.config.heartbeatTimeoutMs).catch(() => {});
         return;
       }
@@ -199,7 +204,29 @@ export class DeviceLoginService {
         return;
       case "ack":
         // The device holds this version: remember it as a holder of the account.
-        if (msg.account && this.owned(msg.account, conn.userId)) this.store.noteHolder(conn.deviceId, msg.account);
+        if (msg.account && this.owned(msg.account, conn.userId)) {
+          this.store.noteHolder(conn.deviceId, msg.account);
+          // An ack that names the tool confirms a `use` message.
+          if (msg.tool) this.store.markUseAcked(conn.deviceId, msg.tool, msg.account, msg.version);
+        }
+        return;
+      case "current":
+        conn.send({ type: "current-result", accounts: this.currentOf(conn.deviceId), request_id: msg.request_id });
+        return;
+      case "assign": {
+        const result = this.assign(conn.deviceId, conn.userId, msg.tool);
+        if (result.kind === "none") conn.send({ type: "assign-none", tool: msg.tool, earliest_reset_at: result.earliestResetAt, request_id: msg.request_id });
+        else this.sendUse(conn.deviceId, msg.tool, result.account, msg.request_id);
+        return;
+      }
+      case "move": {
+        const result = this.move(conn.deviceId, conn.userId, msg.tool, msg.email);
+        if (result.ok) this.sendUse(conn.deviceId, msg.tool, result.account, msg.request_id);
+        else conn.send({ type: "move-rejected", tool: msg.tool, reason: result.reason, request_id: msg.request_id });
+        return;
+      }
+      case "quota":
+        this.recordQuota(conn.deviceId, conn.userId, msg);
         return;
     }
   }
@@ -245,9 +272,129 @@ export class DeviceLoginService {
       .map((d) => d.deviceId);
   }
 
+  // ---- account assignment ----
+
+  /** The assignment of a device for a tool, and the `use` message that delivers it. Offline devices get it at connect. */
+  assign(deviceId: string, ownerUserId: string, tool: ToolName): AssignResult {
+    return this.assigner.assign(deviceId, ownerUserId, tool);
+  }
+
+  move(deviceId: string, ownerUserId: string, tool: ToolName, email: string): MoveResult {
+    return this.assigner.move(deviceId, ownerUserId, tool, email);
+  }
+
+  /** Sends `use` to a device if it is online. The stored assignment keeps it open until the device acks. */
+  sendUse(deviceId: string, tool: ToolName, account: LoginAccount, requestId?: string): boolean {
+    return this.registry.send(deviceId, { type: "use", tool, account: account.id, email: account.email, version: account.version, request_id: requestId });
+  }
+
+  /** `use` for every assignment the device has not confirmed, at connect: a move made while it was offline reaches it. */
+  private resendUnackedUse(deviceId: string): void {
+    for (const row of this.store.getAssignments(deviceId)) {
+      if (row.ackedVersion !== null) continue;
+      const account = this.store.getAccount(row.accountId);
+      if (account) this.sendUse(deviceId, row.tool, account);
+    }
+  }
+
+  /** The account per tool a device uses, with the current version. */
+  currentOf(deviceId: string): Partial<Record<ToolName, { account: string; email: string; version: number }>> {
+    const out: Partial<Record<ToolName, { account: string; email: string; version: number }>> = {};
+    for (const row of this.store.getAssignments(deviceId)) {
+      const a = this.store.getAccount(row.accountId);
+      if (a) out[row.tool] = { account: a.id, email: a.email, version: a.version };
+    }
+    return out;
+  }
+
+  /**
+   * What a device reports in its heartbeat is what it really uses, so it is recorded, unless a `use`
+   * message for that tool is still waiting for its ack (the device has not applied it yet).
+   */
+  private recordReportedUse(conn: DeviceConnection, accounts: Partial<Record<ToolName, string>> | undefined): void {
+    if (!accounts) return;
+    const pending = new Set(this.store.getAssignments(conn.deviceId).filter((r) => r.ackedVersion === null).map((r) => r.tool));
+    for (const [tool, id] of Object.entries(accounts) as Array<[ToolName, string]>) {
+      const a = this.owned(id, conn.userId);
+      if (a && a.provider === tool && !pending.has(tool)) this.store.setAssignment(conn.deviceId, tool, id, Date.now());
+    }
+  }
+
+  /**
+   * The provider's own reply about an account's quota. `exhausted` (with a reset time) records the state
+   * and, on the change from usable to exhausted, tells every online device of the owner that uses the
+   * account to ask `assign`. `ok` before the reset time clears it. Reports for accounts the owner does
+   * not own, or for another tool, are ignored.
+   */
+  recordQuota(deviceId: string, ownerUserId: string, msg: { account: string; tool: ToolName; state: "exhausted" | "ok"; reset_at?: number }): void {
+    const account = this.owned(msg.account, ownerUserId);
+    if (!account || account.provider !== msg.tool) return;
+    const now = Date.now();
+    if (msg.state === "ok") {
+      if (account.exhaustedUntilMs > 0) this.store.setExhausted(account.id, 0);
+      return;
+    }
+    if (!msg.reset_at || msg.reset_at <= now) return;
+    const wasExhausted = account.exhaustedUntilMs > now;
+    if (account.exhaustedUntilMs !== msg.reset_at) this.store.setExhausted(account.id, msg.reset_at);
+    if (wasExhausted) return;
+    const users = new Set([deviceId]);
+    for (const r of this.store.listOwnerAssignments(ownerUserId)) if (r.accountId === account.id && r.tool === msg.tool) users.add(r.deviceId);
+    for (const id of users) {
+      if (this.registry.isOnline(id, now)) this.registry.send(id, { type: "reassign", tool: msg.tool, account: account.id, reset_at: msg.reset_at });
+    }
+  }
+
+  /** Enables or disables an account of the owner. A disabled account is not assigned and is not refreshed. */
+  setAccountEnabled(ownerUserId: string, accountId: string, enabled: boolean, reason: string): boolean {
+    if (!this.owned(accountId, ownerUserId)) return false;
+    this.store.setEnabled(accountId, enabled, reason);
+    void this.coordinator.rearm(accountId).then(() => (enabled ? this.coordinator.refreshDue(accountId) : undefined)).catch(() => {});
+    return true;
+  }
+
+  /** The owner's accounts and devices for the Panel. It carries state only: never a token or a blob. */
+  overview(ownerUserId: string): {
+    accounts: Array<Record<string, unknown>>;
+    devices: Array<Record<string, unknown>>;
+  } {
+    const now = Date.now();
+    const assignments = this.store.listOwnerAssignments(ownerUserId);
+    const accounts = this.store.listAccountsOf(ownerUserId).map((a) => ({
+      account: a.id,
+      provider: a.provider,
+      label: a.label,
+      email: a.email,
+      enabled: a.enabled,
+      disabled_reason: a.disabledReason,
+      version: a.version,
+      access_expires_at: a.accessExpiresAtMs,
+      state: a.state,
+      needs_rotate: a.needsRotate,
+      exhausted_until: a.exhaustedUntilMs > now ? a.exhaustedUntilMs : 0,
+      devices: assignments.filter((r) => r.accountId === a.id).map((r) => ({ device_id: r.deviceId, tool: r.tool })),
+    }));
+    const devices = this.store.listDevicesOf(ownerUserId).map((d) => {
+      const online = this.registry.isOnline(d.deviceId, now);
+      const used: Record<string, string> = {};
+      for (const r of assignments) if (r.deviceId === d.deviceId) used[r.tool] = r.accountId;
+      const name = this.store.getKeyRecord(d.deviceId)?.name ?? "";
+      return {
+        device_id: d.deviceId,
+        name: name.startsWith("paseo:") ? name.slice("paseo:".length) : name,
+        os: d.os,
+        last_seen_at: online ? (this.registry.get(d.deviceId)?.lastSeenMs ?? d.lastSeenAt) : d.lastSeenAt,
+        online,
+        accounts: used,
+      };
+    });
+    return { accounts, devices };
+  }
+
   /** Tells a device to apply an account (result of a move or an assign). */
   pushUse(deviceId: string, tool: ToolName, account: string, version: number): boolean {
-    return this.registry.send(deviceId, { type: "use", tool, account, version } satisfies ServerMessage);
+    const a = this.store.getAccount(account);
+    return this.registry.send(deviceId, { type: "use", tool, account, email: a?.email ?? "", version } satisfies ServerMessage);
   }
 
   /**

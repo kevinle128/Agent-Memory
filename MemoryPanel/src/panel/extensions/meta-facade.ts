@@ -5,6 +5,8 @@ import type { PanelDeps } from '../panel-deps.js';
 import {
   MetaError,
   type ExtensionSessionUser,
+  type DeviceAccountView,
+  type DeviceView,
   type MetaFacade,
   type MetaUserDetail,
   type MetaUserSummary,
@@ -122,7 +124,61 @@ export function createMetaFacade(deps: PanelDeps): MetaFacade {
     return items(data).map((row) => ({ agent_id: str(row.agent_id), name: str(row.name) }));
   }
 
+  /** One of Core's /v1/devices routes, as the system user, for one user. A tool of the page, never a token reader. */
+  async function deviceCall(instanceId: string, action: string, userId: string, body: Record<string, unknown> = {}): Promise<unknown> {
+    const envelope = await deps.kernelHttp.postEnvelope(
+      `/v1/devices/${action}`,
+      { acting_user_id: userId, ...body },
+      toKernelCredentials(context(instanceId), { timeoutMs: deps.config.metadataRemoteTimeoutMs }, {}),
+      { logBodies: false },
+    );
+    if (envelope.code !== 0) throw new MetaError(errorCode(envelope), envelope.message);
+    return envelope.data;
+  }
+  const num = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) ? value : 0);
+
   return {
+    devices: {
+      async overview(instanceId, userId) {
+        const data = (await deviceCall(instanceId, 'overview', userId)) as Row | null;
+        const list = (key: string): Row[] => (Array.isArray(data?.[key]) ? (data![key] as Row[]) : []);
+        // Field by field: Core's rows are never passed through, so nothing but these fields can reach the browser.
+        const accounts: DeviceAccountView[] = list('accounts').map((a) => ({
+          account: str(a.account),
+          provider: str(a.provider),
+          label: str(a.label),
+          email: str(a.email),
+          enabled: a.enabled === true,
+          disabled_reason: str(a.disabled_reason),
+          version: num(a.version),
+          access_expires_at: num(a.access_expires_at),
+          state: str(a.state),
+          needs_rotate: a.needs_rotate === true,
+          exhausted_until: num(a.exhausted_until),
+          needs_login: str(a.state) === 'needs_login',
+          devices: (Array.isArray(a.devices) ? (a.devices as Row[]) : []).map((d) => ({ device_id: str(d.device_id), tool: str(d.tool) })),
+        }));
+        const devices: DeviceView[] = list('devices').map((d) => {
+          const used: Record<string, string> = {};
+          for (const [tool, id] of Object.entries((d.accounts ?? {}) as Row)) if (typeof id === 'string') used[tool] = id;
+          return {
+            device_id: str(d.device_id),
+            name: str(d.name),
+            os: str(d.os),
+            last_seen_at: num(d.last_seen_at),
+            online: d.online === true,
+            accounts: used,
+          };
+        });
+        return { accounts, devices };
+      },
+      async setAccountEnabled(instanceId, userId, account, enabled) {
+        await deviceCall(instanceId, 'account', userId, { account, enabled });
+      },
+      async revoke(instanceId, userId, deviceId) {
+        await deviceCall(instanceId, 'revoke', userId, { device_id: deviceId });
+      },
+    },
     users: {
       async findByExternal(instanceId, authProvider, externalId) {
         const data = (await callOrNull(

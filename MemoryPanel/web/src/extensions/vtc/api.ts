@@ -1,9 +1,18 @@
 import { ApiError, request, unwrapEnvelope } from '@/lib/api/base';
 import type { MetaEnvelope } from '@/lib/api/types';
 import { getPanelSession } from '@/lib/panelSession';
-import { asVtcErrorCode, candidatesFromConflictBody, type Candidate, type PendingItem, type VtcErrorCode } from './logic';
+import {
+  asVtcErrorCode,
+  candidatesFromConflictBody,
+  type Candidate,
+  type DeviceAccount,
+  type DeviceInfo,
+  type PendingItem,
+  type VtcErrorCode,
+} from './logic';
 
-const BASE = '/api/v1/ext/vtc/pending';
+const EXT = '/api/v1/ext/vtc';
+const BASE = `${EXT}/pending`;
 
 export const PENDING_CHANGED_EVENT = 'ext-vtc:pending-changed';
 
@@ -18,12 +27,12 @@ export interface ApproveResult {
 }
 
 // Same headers as the meta calls: a cookie session carries no user key and relies on the cookie.
-async function call<T>(action: string, body: Record<string, unknown> = {}): Promise<T> {
+async function call<T>(action: string, body: Record<string, unknown> = {}, base = BASE): Promise<T> {
   const session = getPanelSession();
   if (!session) throw new ApiError(401, 'Unauthorized', 'no active panel session');
   const headers: Record<string, string> = { 'X-Tdai-Service-Id': session.instanceId };
   if (session.userKey) headers['X-Tdai-User-Key'] = session.userKey;
-  const envelope = await request<MetaEnvelope<T>>('POST', `${BASE}/${action}`, body, headers);
+  const envelope = await request<MetaEnvelope<T>>('POST', `${base}/${action}`, body, headers);
   return unwrapEnvelope(envelope, 'empty response');
 }
 
@@ -41,6 +50,17 @@ export const vtcApi = {
   },
   /** Teams this caller may approve into. The server applies the same rule as approve. */
   teams: () => call<{ teams: Array<{ team_id: string; name: string }> }>('teams'),
+};
+
+/** The account page: the signed-in owner's stored logins and devices. No call here returns a token. */
+export const devicesApi = {
+  overview: () => call<{ accounts: DeviceAccount[]; devices: DeviceInfo[] }>('overview', {}, `${EXT}/devices`),
+  setEnabled: async (account: string, enabled: boolean): Promise<void> => {
+    await call('account', { account, enabled }, `${EXT}/devices`);
+  },
+  revoke: async (deviceId: string): Promise<void> => {
+    await call('revoke', { device_id: deviceId }, `${EXT}/devices`);
+  },
 };
 
 /** The candidate list of a 409 CANDIDATES_EXIST answer; null for any other failure. */

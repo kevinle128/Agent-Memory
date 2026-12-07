@@ -69,7 +69,7 @@ import { handleV2Route, errorEnvelope, makeRequestId } from "./v2-router.js";
 import type { V2RouterDeps } from "./v2-router.js";
 import { handleV3MetaRoute, V3_PREFIX } from "../metadata/router/v3-meta-router.js";
 import { readDeviceLoginConfig, startDeviceLogins, type DeviceLoginService } from "../device-logins/index.js";
-import { DEVICE_REVOKE_PATH, DeviceGateway } from "../device-logins/gateway-glue.js";
+import { DEVICE_HTTP_PREFIX, DeviceGateway } from "../device-logins/gateway-glue.js";
 import { handleV3TaskSourceRoute } from "../metadata/router/v3-task-source-router.js";
 import { handleV3SessionRoute, V3_SESSION_ADD_PATH } from "./v3-session-router.js";
 import { handleInternalMetaRoute, V3_INTERNAL_PREFIX } from "../metadata/router/internal-meta-router.js";
@@ -1019,9 +1019,9 @@ export class TdaiGateway {
     }
 
     try {
-      // ── /v1/devices/revoke — device login revocation (only when the feature is on).
-      if (method === "POST" && pathname === DEVICE_REVOKE_PATH && this.deviceGateway) {
-        return await this.deviceGateway.handleRevoke(req, res, await parseJsonBody(req), sendJson);
+      // ── /v1/devices/* — device login routes: current, assign, move, overview, account, revoke (only when the feature is on).
+      if (method === "POST" && pathname.startsWith(DEVICE_HTTP_PREFIX) && this.deviceGateway) {
+        return await this.deviceGateway.handleHttp(req, res, await parseJsonBody(req), sendJson);
       }
 
       // ── /v2/instance/destroy — admin endpoint, gated by the v1-style

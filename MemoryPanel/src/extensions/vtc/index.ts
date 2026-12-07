@@ -9,6 +9,7 @@ import { DeviceStore, type DeviceFile } from './device/device-store.js';
 import { KeyIssuer } from './device/key-issuer.js';
 import { registerAdminRoutes } from './http/admin-routes.js';
 import { registerDeviceApiRoutes, registerDevicePageRoutes } from './http/device-routes.js';
+import { registerDevicesRoutes } from './http/devices-routes.js';
 import { registerPublicUrlRedirect } from './http/public-url-redirect.js';
 import { registerSsoRoutes } from './http/sso-routes.js';
 import { NonceStore } from './sso/nonce-store.js';
@@ -96,7 +97,20 @@ export const vtcExtension: PanelExtension<VtcConfig> = {
       audit: ctx.audit,
       logger: ctx.logger,
     });
-    ctx.web.advertise({ pages: [{ id: 'pending_users', visible_to: 'team_admin' }], loginMethodIds: ['vtc'] });
+    registerDevicesRoutes(ctx.http.api, {
+      instanceId,
+      auth: ctx.auth,
+      meta: ctx.meta,
+      logger: ctx.logger,
+      limiter: ctx.rateLimit('devices', { perMinute: 120 }),
+    });
+    ctx.web.advertise({
+      pages: [
+        { id: 'pending_users', visible_to: 'team_admin' },
+        { id: 'accounts', visible_to: 'all' },
+      ],
+      loginMethodIds: ['vtc'],
+    });
     // Last, so a failure above leaves no provider registered.
     ctx.auth.registerProvider(provider);
     // Plain http stays local. An https public origin sends browser navigations that arrived

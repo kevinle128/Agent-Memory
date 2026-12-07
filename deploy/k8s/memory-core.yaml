@@ -74,6 +74,15 @@ spec:
               valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: ANTIGRAVITY_OAUTH_CLIENT_ID } }
             - name: ANTIGRAVITY_OAUTH_CLIENT_SECRET
               valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: ANTIGRAVITY_OAUTH_CLIENT_SECRET } }
+            # Device logins (stored subscription logins, device channel, refresh coordinator). Off until the
+            # Secret key DEVICE_LOGIN_KEYS ("<id>:<base64 of 32 bytes>") exists and the flag is set to "true".
+            # The key is optional here, so Core starts with the flag off and without the key. Core needs the
+            # sqlite metadata backend and a single replica for this feature.
+            - { name: DEVICE_LOGINS_ENABLED, value: "false" }
+            - name: DEVICE_LOGIN_KEYS
+              valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: DEVICE_LOGIN_KEYS, optional: true } }
+            # The in-cluster Redis (its `notify-keyspace-events Ex` setting is in redis.yaml).
+            - { name: DEVICE_LOGIN_REDIS_URL, value: "redis://redis:6379" }
           # Compose healthcheck: GET /health every 15 s, 30 s start period, 10 retries.
           startupProbe:
             httpGet: { path: /health, port: http }

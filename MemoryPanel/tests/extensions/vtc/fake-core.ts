@@ -278,6 +278,39 @@ export function createFakeCore(options: { now?: () => Date } = {}) {
     }
   }
 
+  // The device login routes of Core (/v1/devices/*). Raw rows are kept as given, extra fields included,
+  // so a test can prove the Panel drops what the browser must never see.
+  const deviceRows = new Map<string, { accounts: Array<Record<string, unknown>>; devices: Array<Record<string, unknown>> }>();
+  let devicesDown = false;
+  function deviceRoute(action: string, body: Record<string, unknown>, userKey: string | undefined) {
+    calls.push({ action: `devices/${action}`, body, ...(userKey ? { userKey } : {}) });
+    const reply = (code: number, message: string, data: unknown = null) => ({ code, message, request_id: 'req', data });
+    if (devicesDown) return reply(503, 'core_unavailable: cannot read the key table');
+    if (userKey !== FAKE_API_KEY) return reply(403, 'forbidden: acting_user_id is for system admins');
+    const acting = text(body.acting_user_id);
+    const mine = deviceRows.get(acting) ?? { accounts: [], devices: [] };
+    if (action === 'overview') return reply(0, 'ok', mine);
+    if (action === 'account') {
+      const account = mine.accounts.find((x) => x.account === body.account);
+      if (!account) {
+        const elsewhere = [...deviceRows.values()].some((r) => r.accounts.some((x) => x.account === body.account));
+        return elsewhere ? reply(403, 'forbidden: not an account of this user') : reply(404, 'account_not_found: no such account');
+      }
+      account.enabled = body.enabled;
+      return reply(0, 'ok', { account: body.account, enabled: body.enabled });
+    }
+    if (action === 'revoke') {
+      const device = mine.devices.find((x) => x.device_id === body.device_id);
+      if (!device) {
+        const elsewhere = [...deviceRows.values()].some((r) => r.devices.some((x) => x.device_id === body.device_id));
+        return elsewhere ? reply(403, 'forbidden: not a device of this user') : reply(404, 'device_not_found: no such device');
+      }
+      mine.devices = mine.devices.filter((x) => x !== device);
+      return reply(0, 'ok', { revoked: true, accounts_to_rotate: [], accounts_need_login: [] });
+    }
+    return reply(404, 'not_found: unknown device route');
+  }
+
   const core = {
     calls,
     /** Makes the next call of `action` fail like an unreachable Core. */
@@ -326,6 +359,7 @@ export function createFakeCore(options: { now?: () => Date } = {}) {
             const all = [...users.values()];
             return { code: 0, message: 'ok', request_id: 'req', data: { items: all.slice(offset, offset + limit), total: all.length } };
           }
+          if (path.startsWith('/v1/devices/')) return deviceRoute(path.slice('/v1/devices/'.length), body, cred.userKey);
           return envelope(path.replace(/^\/v3\/meta\//, ''), body, cred.userKey);
         }),
       } as unknown as PanelDeps['kernelHttp'];
@@ -392,6 +426,17 @@ export function createFakeCore(options: { now?: () => Date } = {}) {
       return [...keys.values()].filter((k) => k.user_id === userId);
     },
     userCount: () => users.size,
+    /** The rows Core's device routes return for a user. Fields are kept as given. */
+    seedDevices(userId: string, rows: { accounts: Array<Record<string, unknown>>; devices: Array<Record<string, unknown>> }): void {
+      deviceRows.set(userId, rows);
+    },
+    deviceRowsOf(userId: string) {
+      return deviceRows.get(userId);
+    },
+    /** Makes Core's device routes answer 503. */
+    setDevicesDown(down: boolean): void {
+      devicesDown = down;
+    },
     /** Calls that changed Core state. */
     writes(): FakeCall[] {
       return calls.filter((c) => /^(user\/create|user-key\/(create|update|revoke)|team-member\/add|agent\/create)$/.test(c.action));

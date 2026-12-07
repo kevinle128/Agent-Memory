@@ -114,7 +114,40 @@ export interface MetaUserDetail extends MetaUserSummary {
   external_id: string;
   status: string;
 }
+/** One stored subscription login as the account page shows it. State only: never a token. */
+export interface DeviceAccountView {
+  account: string;
+  provider: string;
+  label: string;
+  email: string;
+  enabled: boolean;
+  disabled_reason: string;
+  version: number;
+  /** Access token expiry, ms since epoch. */
+  access_expires_at: number;
+  state: string;
+  needs_rotate: boolean;
+  /** The provider's quota is used up until this time (ms); 0 when it is not. */
+  exhausted_until: number;
+  /** True when the state is `needs_login`: a person must log in again on any machine. */
+  needs_login: boolean;
+  devices: Array<{ device_id: string; tool: string }>;
+}
+export interface DeviceView {
+  device_id: string;
+  name: string;
+  os: string;
+  last_seen_at: number;
+  online: boolean;
+  accounts: Record<string, string>;
+}
 export interface MetaFacade {
+  /** Core's device login routes, called as the system user on behalf of one user. */
+  devices: {
+    overview(instanceId: string, userId: string): Promise<{ accounts: DeviceAccountView[]; devices: DeviceView[] }>;
+    setAccountEnabled(instanceId: string, userId: string, account: string, enabled: boolean): Promise<void>;
+    revoke(instanceId: string, userId: string, deviceId: string): Promise<void>;
+  };
   users: {
     findByExternal(instanceId: string, authProvider: string, externalId: string): Promise<{ user_id: string } | null>;
     create(
