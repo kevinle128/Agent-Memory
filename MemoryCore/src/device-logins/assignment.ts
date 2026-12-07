@@ -41,13 +41,14 @@ export class AccountAssigner {
     return null;
   }
 
-  /** Opens a move to `chosen`, or none when the device already uses it (a pending move to elsewhere is dropped). */
+  /**
+   * Opens a move to `chosen`. With nothing pending and the device already on `chosen`, no move is needed.
+   * With a move pending, every choice is its own delivery, also one back to the recorded account: the
+   * device may already have applied the pending move, so "recorded" no longer tells where it is.
+   */
   private decide(deviceId: string, tool: DeviceLoginProvider, chosen: LoginAccount, manual: boolean): { deliveryId?: string } {
     const used = this.store.getAssignments(deviceId).find((r) => r.tool === tool);
-    if (used?.accountId === chosen.id) {
-      this.store.clearPendingMove(deviceId, tool);
-      return {};
-    }
+    if (!this.store.getPendingMove(deviceId, tool) && used?.accountId === chosen.id) return {};
     return { deliveryId: this.store.setPendingMove(deviceId, tool, chosen.id, manual, this.now()).deliveryId };
   }
 

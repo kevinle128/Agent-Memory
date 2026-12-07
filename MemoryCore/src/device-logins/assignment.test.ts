@@ -242,18 +242,40 @@ describe("pending moves and delivery ids", () => {
     expect(moved.ok && moved.deliveryId).not.toBe(first.kind === "use" ? first.deliveryId : "");
   });
 
-  it("opens no move for the account the device already uses, and drops an older pending one", () => {
+  it("opens no move for the account the device already uses when nothing is pending", () => {
+    const t = setup();
+    t.add("claude:a@x.com");
+    t.device("m1");
+    t.using("m1", "claude", "claude:a@x.com");
+    const r = t.assigner.assign("m1", OWNER, "claude");
+    expect(r.kind === "use" && r.deliveryId).toBeUndefined();
+    expect(t.store.getPendingMoves("m1")).toEqual([]);
+  });
+
+  it("makes a move back to the recorded account its own delivery while another move is pending", () => {
+    const t = setup();
+    t.add("claude:a@x.com");
+    t.add("claude:b@x.com");
+    t.device("m1");
+    t.using("m1", "claude", "claude:a@x.com");
+    const toB = t.assigner.move("m1", OWNER, "claude", "b@x.com"); // the device may already have applied this
+    const back = t.assigner.move("m1", OWNER, "claude", "a@x.com"); // back to what is recorded
+    expect(back.ok && back.deliveryId).toBeTruthy();
+    expect(back.ok && back.deliveryId).not.toBe(toB.ok ? toB.deliveryId : "");
+    expect(t.store.getPendingMoves("m1")).toMatchObject([{ accountId: "claude:a@x.com", deliveryId: back.ok ? back.deliveryId : "" }]);
+  });
+
+  it("an automatic choice that falls back to the recorded account is also a delivery while a move is pending", () => {
     const t = setup();
     t.add("claude:a@x.com");
     t.add("claude:b@x.com");
     t.device("m1");
     t.using("m1", "claude", "claude:a@x.com");
     t.assigner.move("m1", OWNER, "claude", "b@x.com");
-    expect(t.store.getPendingMoves("m1")).toHaveLength(1);
-    const back = t.assigner.move("m1", OWNER, "claude", "a@x.com"); // back to what it already uses
-    expect(back.ok).toBe(true);
-    expect(back.ok && back.deliveryId).toBeUndefined();
-    expect(t.store.getPendingMoves("m1")).toEqual([]);
+    t.store.setEnabled("claude:b@x.com", false, "owner"); // the pending target is gone; a is still usable
+    const r = t.assigner.assign("m1", OWNER, "claude");
+    expect(accountOf(r)).toBe("claude:a@x.com");
+    expect(r.kind === "use" && r.deliveryId).toBeTruthy();
   });
 
   it("confirms a move only with its own delivery id: a stale id changes nothing", () => {

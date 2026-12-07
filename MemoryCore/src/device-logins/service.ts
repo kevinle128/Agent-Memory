@@ -26,6 +26,22 @@ const MAX_FRAME_BYTES = 512 * 1024;
 /** A graceful close that the peer does not answer is cut after this long. */
 const CLOSE_GRACE_MS = 2_000;
 
+/** Two quota reports closer than this are a tie: the clocks cannot order them, so `exhausted` wins over `ok`. */
+const QUOTA_TIE_MS = 2_000;
+
+/**
+ * Whether a quota report changes the stored state. A report clearly newer than the newest one applies; one
+ * clearly older does not. Within the tie window `exhausted` wins: it applies over a cleared or older state,
+ * and an `ok` never clears an exhausted one. (An ok is the dangerous one to believe: a wrong ok hands out an
+ * account that has no quota.)
+ */
+export function quotaReportApplies(state: "exhausted" | "ok", observed: number, stored: number, storedExhausted: boolean): boolean {
+  if (observed > stored + QUOTA_TIE_MS) return true;
+  if (observed < stored - QUOTA_TIE_MS) return false;
+  if (state === "exhausted") return !storedExhausted || observed > stored;
+  return !storedExhausted && observed > stored;
+}
+
 export interface DeviceIdentity {
   /** The id of the device key in Core. */
   deviceId: string;
@@ -159,9 +175,10 @@ export class DeviceLoginService {
     switch (msg.type) {
       case "heartbeat": {
         this.registry.heartbeat(conn.deviceId, now, { os: msg.os, accounts: msg.accounts });
+        if (msg.device_now) this.registry.noteClock(conn.deviceId, msg.device_now, now);
         if (msg.os) this.store.upsertDevice(conn.deviceId, conn.userId, msg.os, now);
         for (const id of Object.values(msg.accounts ?? {})) if (this.owned(id, conn.userId)) this.store.noteHolder(conn.deviceId, id);
-        this.recordReportedUse(conn, msg.accounts);
+        this.recordReportedUse(conn, msg.accounts, msg.applied_deliveries);
         void this.keys.mirrorPresence(conn.deviceId, this.config.heartbeatTimeoutMs).catch(() => {});
         return;
       }
@@ -327,18 +344,21 @@ export class DeviceLoginService {
   }
 
   /**
-   * What a device reports in its heartbeat is what it really uses, so it is recorded. It is kept apart
-   * from a pending move: a report of the old account leaves the move pending, and a report of the pending
-   * account closes it (the device applied it and its ack was lost).
+   * What a device reports in its heartbeat is what it really uses, so it is recorded. That is all an account
+   * report does: a pending move closes only on its own delivery id, through an ack or through
+   * `applied_deliveries` (the device applied it and its ack was lost). A late report of an earlier move to
+   * the same account therefore cannot close a newer one.
    */
-  private recordReportedUse(conn: DeviceConnection, accounts: Partial<Record<ToolName, string>> | undefined): void {
-    if (!accounts) return;
-    for (const [tool, id] of Object.entries(accounts) as Array<[ToolName, string]>) {
+  private recordReportedUse(
+    conn: DeviceConnection,
+    accounts: Partial<Record<ToolName, string>> | undefined,
+    applied: Partial<Record<ToolName, string>> | undefined,
+  ): void {
+    for (const [tool, id] of Object.entries(accounts ?? {}) as Array<[ToolName, string]>) {
       const a = this.owned(id, conn.userId);
-      if (!a || a.provider !== tool) continue;
-      this.store.setAssignment(conn.deviceId, tool, id, Date.now());
-      if (this.store.getPendingMove(conn.deviceId, tool)?.accountId === id) this.store.clearPendingMove(conn.deviceId, tool);
+      if (a && a.provider === tool) this.store.setAssignment(conn.deviceId, tool, id, Date.now());
     }
+    for (const deliveryId of Object.values(applied ?? {})) this.store.confirmMove(conn.deviceId, deliveryId);
   }
 
   /**
@@ -356,16 +376,19 @@ export class DeviceLoginService {
     const account = this.owned(msg.account, ownerUserId);
     if (!account || account.provider !== msg.tool) return;
     const now = Date.now();
-    // A device clock that runs ahead cannot pin the account against later reports.
-    const observed = Math.min(msg.observed_at, now);
-    if (observed <= account.quotaObservedAtMs) return;
+    // The device's clock is read as Core time with the offset measured from its heartbeats, so devices whose
+    // clocks differ compare fairly. A clock far ahead cannot pin the account against later reports.
+    const observed = Math.min(msg.observed_at + this.registry.clockOffset(deviceId), now);
+    const wasExhausted = account.exhaustedUntilMs > now;
+    if (!quotaReportApplies(msg.state, observed, account.quotaObservedAtMs, wasExhausted)) return;
+    // The newest observed time is kept even when an `exhausted` report that is a little older wins a tie.
+    const stamp = Math.max(observed, account.quotaObservedAtMs);
     if (msg.state === "ok") {
-      this.store.setExhausted(account.id, 0, observed);
+      this.store.setExhausted(account.id, 0, stamp);
       return;
     }
     if (!msg.reset_at || msg.reset_at <= now) return;
-    const wasExhausted = account.exhaustedUntilMs > now;
-    this.store.setExhausted(account.id, msg.reset_at, observed);
+    this.store.setExhausted(account.id, msg.reset_at, stamp);
     if (wasExhausted) return;
     const users = new Set([deviceId]);
     for (const r of this.store.listOwnerAssignments(ownerUserId)) if (r.accountId === account.id && r.tool === msg.tool) users.add(r.deviceId);

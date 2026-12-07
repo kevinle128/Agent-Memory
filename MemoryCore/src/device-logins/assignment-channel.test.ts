@@ -229,22 +229,48 @@ describe("heartbeat reports what the device uses", () => {
     expect(store.getPendingMoves(keys.a1.key_id)).toEqual([]);
   });
 
-  it("a report of the pending account confirms the move; a report of the old one leaves it pending", async () => {
+  it("a heartbeat closes a pending move only with the delivery id the device applied, not by the account it reports", async () => {
     const { connect, keys, store } = await setup();
     const a = await connect(keys.a1.key_value);
     await addLogin(a, X);
     await addLogin(a, Y);
     a.send({ type: "heartbeat", accounts: { claude: X } });
     await sleep(80);
-    await move(a, "y@x.com");
+    const toY = await move(a, "y@x.com");
+    if (toY.type !== "use") throw new Error("not use");
     a.send({ type: "heartbeat", accounts: { claude: X } }); // still on x
     await sleep(80);
     expect(store.getPendingMoves(keys.a1.key_id)).toMatchObject([{ accountId: Y }]);
     expect(store.getAssignments(keys.a1.key_id)).toMatchObject([{ accountId: X }]);
-    a.send({ type: "heartbeat", accounts: { claude: Y } }); // applied, ack lost
+    a.send({ type: "heartbeat", accounts: { claude: Y } }); // reports y, but names no delivery
+    await sleep(80);
+    expect(store.getAssignments(keys.a1.key_id)).toMatchObject([{ accountId: Y }]); // in use follows the report
+    expect(store.getPendingMoves(keys.a1.key_id)).toMatchObject([{ accountId: Y, deliveryId: toY.delivery_id }]); // the move stays open
+    a.send({ type: "heartbeat", accounts: { claude: Y }, applied_deliveries: { claude: toY.delivery_id } }); // applied, ack lost
     await sleep(80);
     expect(store.getPendingMoves(keys.a1.key_id)).toEqual([]);
-    expect(store.getAssignments(keys.a1.key_id)).toMatchObject([{ accountId: Y }]);
+  });
+
+  it("a late heartbeat from an earlier move to x does not close the final move to x", async () => {
+    const { connect, keys, store } = await setup();
+    const a = await connect(keys.a1.key_value);
+    await addLogin(a, X);
+    await addLogin(a, Y);
+    await addLogin(a, "claude:w@x.com");
+    a.send({ type: "heartbeat", accounts: { claude: "claude:w@x.com" } });
+    await sleep(80);
+    const d1 = await move(a, "x@x.com");
+    await move(a, "y@x.com");
+    const d3 = await move(a, "x@x.com");
+    if (d1.type !== "use" || d3.type !== "use") throw new Error("not use");
+    expect(d3.delivery_id).not.toBe(d1.delivery_id);
+    // The device applied the first move to x long ago; this heartbeat is old news.
+    a.send({ type: "heartbeat", accounts: { claude: X }, applied_deliveries: { claude: d1.delivery_id } });
+    await sleep(100);
+    expect(store.getPendingMoves(keys.a1.key_id)).toMatchObject([{ accountId: X, deliveryId: d3.delivery_id }]);
+    a.send({ type: "heartbeat", accounts: { claude: X }, applied_deliveries: { claude: d3.delivery_id } });
+    await sleep(100);
+    expect(store.getPendingMoves(keys.a1.key_id)).toEqual([]);
   });
 
   it("a device still on x with a move to y pending is told when x is exhausted", async () => {
@@ -258,6 +284,95 @@ describe("heartbeat reports what the device uses", () => {
     await move(a2, "y@x.com"); // pending, not applied
     a1.send({ type: "quota", account: X, tool: "claude", state: "exhausted", reset_at: Date.now() + HOUR, observed_at: Date.now() });
     expect(await waitAny(a2, ["reassign"])).toMatchObject({ account: X });
+  });
+});
+
+describe("a move back to the recorded account", () => {
+  it("is its own delivery while another move is pending, and a reconnect replays that one", async () => {
+    const { connect, keys, store } = await setup();
+    const a = await connect(keys.a1.key_value);
+    await addLogin(a, X);
+    await addLogin(a, Y);
+    await useAccount(a, "x@x.com"); // x is recorded as in use
+    const toY = await move(a, "y@x.com"); // the device applies y, but its ack is lost
+    const backX = await move(a, "x@x.com");
+    if (toY.type !== "use" || backX.type !== "use") throw new Error("not use");
+    expect(backX.account).toBe(X);
+    expect(backX.delivery_id).toBeTruthy();
+    expect(backX.delivery_id).not.toBe(toY.delivery_id);
+    a.ws.close();
+    await a.closed;
+    const again = await connect(keys.a1.key_value);
+    const replay = await waitAny(again, ["use"]);
+    expect(replay).toMatchObject({ account: X, delivery_id: backX.delivery_id });
+    expect(store.getPendingMoves(keys.a1.key_id)).toMatchObject([{ accountId: X, deliveryId: backX.delivery_id }]);
+  });
+});
+
+describe("device clock skew", () => {
+  const HOURS = 3_600_000;
+  const accounts = ["x", "y", "z", "w"].map((n) => `claude:${n}@x.com`);
+
+  /** Two devices of one owner: a1's clock runs an hour ahead, a2's an hour behind. Both heartbeat first. */
+  async function skewed() {
+    const ctx = await setup();
+    const ahead = await ctx.connect(ctx.keys.a1.key_value);
+    const behind = await ctx.connect(ctx.keys.a2.key_value);
+    for (const id of accounts) await addLogin(ahead, id);
+    ahead.send({ type: "heartbeat", device_now: Date.now() + HOURS });
+    behind.send({ type: "heartbeat", device_now: Date.now() - HOURS });
+    await sleep(150);
+    // The device's own clock reading for a moment `agoMs` ago.
+    const report = (dev: Client, skew: number, account: string, state: "exhausted" | "ok", agoMs: number) =>
+      dev.send({
+        type: "quota", account, tool: "claude", state, observed_at: Date.now() - agoMs + skew,
+        ...(state === "exhausted" ? { reset_at: Date.now() + 5 * HOURS } : {}),
+      });
+    return { ...ctx, ahead, behind, ahead_report: (a: string, s: "exhausted" | "ok", ago: number) => report(ahead, HOURS, a, s, ago), behind_report: (a: string, s: "exhausted" | "ok", ago: number) => report(behind, -HOURS, a, s, ago) };
+  }
+
+  it("a newer ok from the slow clock clears an exhausted report from the fast clock", async () => {
+    const t = await skewed();
+    t.ahead_report(accounts[0]!, "exhausted", 12_000); // true time: 12 s ago
+    await sleep(100);
+    expect(t.store.getAccount(accounts[0]!)!.exhaustedUntilMs).toBeGreaterThan(Date.now());
+    t.behind_report(accounts[0]!, "ok", 2_000); // true time: 2 s ago, though the raw number is an hour smaller
+    await sleep(150);
+    expect(t.store.getAccount(accounts[0]!)!.exhaustedUntilMs).toBe(0);
+  });
+
+  it("an older ok from the fast clock does not clear a newer exhausted report from the slow clock", async () => {
+    const t = await skewed();
+    t.behind_report(accounts[1]!, "exhausted", 2_000);
+    await sleep(100);
+    t.ahead_report(accounts[1]!, "ok", 12_000); // true time is older, though the raw number is an hour larger
+    await sleep(150);
+    expect(t.store.getAccount(accounts[1]!)!.exhaustedUntilMs).toBeGreaterThan(Date.now());
+  });
+
+  it("within 2 seconds of each other, exhausted wins over ok in either order", async () => {
+    const t = await skewed();
+    // ok first, then exhausted a moment later
+    t.ahead_report(accounts[2]!, "ok", 3_000);
+    await sleep(80);
+    t.behind_report(accounts[2]!, "exhausted", 2_500);
+    await sleep(150);
+    expect(t.store.getAccount(accounts[2]!)!.exhaustedUntilMs).toBeGreaterThan(Date.now());
+    // exhausted first, then an ok a moment later (inside the window)
+    t.behind_report(accounts[3]!, "exhausted", 3_000);
+    await sleep(80);
+    t.ahead_report(accounts[3]!, "ok", 2_500);
+    await sleep(150);
+    expect(t.store.getAccount(accounts[3]!)!.exhaustedUntilMs).toBeGreaterThan(Date.now());
+  });
+
+  it("a device that never sent its clock is read as Core time", async () => {
+    const { connect, keys, store } = await setup();
+    const a = await connect(keys.a1.key_value);
+    await addLogin(a, X);
+    a.send({ type: "quota", account: X, tool: "claude", state: "exhausted", reset_at: Date.now() + HOUR, observed_at: Date.now() - 1000 });
+    await sleep(100);
+    expect(store.getAccount(X)!.quotaObservedAtMs).toBeGreaterThan(Date.now() - 5000);
   });
 });
 
@@ -322,11 +437,11 @@ describe("quota", () => {
     const a = await connect(keys.a1.key_value);
     await addLogin(a, X);
     await useAccount(a, "x@x.com");
-    const t0 = Date.now();
-    a.send(exhausted(X, t0 + 5 * HOUR, t0));
+    const t0 = Date.now() - 10_000;
+    a.send(exhausted(X, Date.now() + 5 * HOUR, t0));
     await waitAny(a, ["reassign"]);
     expect(await assign(a)).toMatchObject({ type: "assign-none" });
-    a.send({ type: "quota", account: X, tool: "claude", state: "ok", observed_at: t0 + 10 }); // the provider still serves
+    a.send({ type: "quota", account: X, tool: "claude", state: "ok", observed_at: t0 + 5_000 }); // the provider still serves
     await sleep(100);
     expect(store.getAccount(X)?.exhaustedUntilMs).toBe(0);
     expect(await assign(a)).toMatchObject({ type: "use", account: X });
@@ -374,22 +489,22 @@ describe("quota", () => {
     const { connect, keys, store } = await setup();
     const a = await connect(keys.a1.key_value);
     await addLogin(a, X);
-    const t = Date.now() - 10_000; // the provider replied a few seconds ago
+    const t = Date.now() - 20_000; // the provider replied some seconds ago
     const reset = Date.now() + 3 * HOUR;
-    a.send(exhausted(X, reset, t + 100)); // newest so far
+    a.send(exhausted(X, reset, t)); // newest so far
     await sleep(100);
-    a.send({ type: "quota", account: X, tool: "claude", state: "ok", observed_at: t + 50 }); // older ok arrives late
+    a.send({ type: "quota", account: X, tool: "claude", state: "ok", observed_at: t - 5_000 }); // an older ok arrives late
     await sleep(100);
-    expect(store.getAccount(X)).toMatchObject({ exhaustedUntilMs: reset, quotaObservedAtMs: t + 100 });
-    a.send({ type: "quota", account: X, tool: "claude", state: "ok", observed_at: t + 200 }); // a newer ok clears it
+    expect(store.getAccount(X)).toMatchObject({ exhaustedUntilMs: reset, quotaObservedAtMs: t });
+    a.send({ type: "quota", account: X, tool: "claude", state: "ok", observed_at: t + 5_000 }); // a newer ok clears it
     await sleep(100);
-    expect(store.getAccount(X)).toMatchObject({ exhaustedUntilMs: 0, quotaObservedAtMs: t + 200 });
-    a.send(exhausted(X, reset, t + 150)); // an older exhausted after the ok does not bring it back
-    await sleep(100);
-    expect(store.getAccount(X)?.exhaustedUntilMs).toBe(0);
-    a.send(exhausted(X, reset, t + 200)); // the same observed time is a duplicate
+    expect(store.getAccount(X)).toMatchObject({ exhaustedUntilMs: 0, quotaObservedAtMs: t + 5_000 });
+    a.send(exhausted(X, reset, t + 1_000)); // an exhausted report clearly older than the ok does not bring it back
     await sleep(100);
     expect(store.getAccount(X)?.exhaustedUntilMs).toBe(0);
+    a.send(exhausted(X, reset, t + 5_500)); // within 2 s of the ok, exhausted wins
+    await sleep(100);
+    expect(store.getAccount(X)?.exhaustedUntilMs).toBe(reset);
   });
 
   it("does not trust a device clock that is far ahead", async () => {
@@ -399,6 +514,7 @@ describe("quota", () => {
     a.send(exhausted(X, Date.now() + HOUR, Date.now() + 10 * 365 * 24 * HOUR)); // ten years ahead
     await sleep(100);
     expect(store.getAccount(X)!.quotaObservedAtMs).toBeLessThan(Date.now() + HOUR);
+    await sleep(2_300); // later reports are read against Core time, so a clock far ahead cannot hold the account
     a.send({ type: "quota", account: X, tool: "claude", state: "ok", observed_at: Date.now() + 1000 });
     await sleep(100);
     expect(store.getAccount(X)?.exhaustedUntilMs).toBe(0);

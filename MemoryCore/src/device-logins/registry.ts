@@ -22,6 +22,8 @@ interface Entry {
   conn: DeviceConnection;
   os: string;
   lastSeenMs: number;
+  /** Core time minus device time (ms), smoothed over the heartbeats; null until the device sent its clock. */
+  clockOffsetMs: number | null;
   accounts: Partial<Record<ToolName, string>>;
 }
 
@@ -33,7 +35,9 @@ export class DeviceRegistry {
   /** A new socket of the same device replaces the old one. Returns the replaced socket, which the caller closes. */
   add(conn: DeviceConnection, nowMs: number): DeviceConnection | null {
     const old = this.entries.get(conn.deviceId);
-    this.entries.set(conn.deviceId, { conn, os: old?.os ?? "", lastSeenMs: nowMs, accounts: old?.accounts ?? {} });
+    this.entries.set(conn.deviceId, {
+      conn, os: old?.os ?? "", lastSeenMs: nowMs, clockOffsetMs: old?.clockOffsetMs ?? null, accounts: old?.accounts ?? {},
+    });
     return old && old.conn !== conn ? old.conn : null;
   }
 
@@ -51,6 +55,23 @@ export class DeviceRegistry {
     e.lastSeenMs = nowMs;
     if (update?.os) e.os = update.os;
     if (update?.accounts) e.accounts = { ...update.accounts };
+  }
+
+  /**
+   * Measures a device's clock from a heartbeat: the offset is Core's receive time minus the device's own
+   * reading, smoothed so one slow packet does not move it much. A reading is only as good as the network
+   * delay, which is small against the 2 s window quota reports are compared with.
+   */
+  noteClock(deviceId: string, deviceNowMs: number, coreNowMs: number): void {
+    const e = this.entries.get(deviceId);
+    if (!e) return;
+    const sample = coreNowMs - deviceNowMs;
+    e.clockOffsetMs = e.clockOffsetMs === null ? sample : e.clockOffsetMs + 0.2 * (sample - e.clockOffsetMs);
+  }
+
+  /** Add this to a time read on the device's clock to get Core time. Zero for a device that never sent its clock. */
+  clockOffset(deviceId: string): number {
+    return this.entries.get(deviceId)?.clockOffsetMs ?? 0;
   }
 
   get(deviceId: string): Entry | undefined {

@@ -17,6 +17,10 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
     os: z.string().max(64).optional(),
     /** Account in use per tool on this device. */
     accounts: z.partialRecord(tool, accountId).optional(),
+    /** The device clock when it sent this (ms). Core measures the clock offset from it to compare quota reports. */
+    device_now: z.number().int().positive().optional(),
+    /** Per tool, the delivery id of the last `use` the device applied. Only this closes a pending move through a heartbeat. */
+    applied_deliveries: z.partialRecord(tool, z.string().min(1).max(64)).optional(),
   }),
   z.object({ type: z.literal("sync"), versions: z.record(accountId, version) }),
   z.object({
