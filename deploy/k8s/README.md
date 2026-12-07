@@ -7,22 +7,105 @@ The cluster, Argo CD and Rancher are described in the operator repo `docs/blr-k3
 |---|---|---|---|
 | `memory-core` | 8420 | `memory-core:8420` | `memory-core-data` 50 Gi at `/data/tdai-memory` |
 | `memory-hub` | 8125 (Panel), 8424 (Knowledge) | `memory-hub:8125`, `:8424` | `memory-hub-data` 5 Gi at `/data/knowledge` |
-| `proxy` (until it is removed) | 8096 | `proxy:8096` | `proxy-data` 1 Gi at `/data/tdai-memory-proxy` |
+| `proxy` (until it is removed) | 8096 (Service `externalIPs`, see below) | `proxy:8096` | `proxy-data` 1 Gi at `/data/tdai-memory-proxy` |
 | `redis` (AOF on, `notify-keyspace-events Ex`) | none | `redis:6379` | `redis-data` 1 Gi at `/data` |
 
-All Deployments use `replicas: 1` and `strategy: Recreate`. The host ports are `hostPort` entries with
-`hostIP: 100.88.18.71`; `tailscale serve` (`:8126 -> 8125`, `:8097 -> 8096`) is unchanged. Core stays on
-`stateBackend: local` in `config/core.yaml`: Core has no Redis integration yet, so it gets no Redis
+All Deployments use `replicas: 1`. `memory-core`, `memory-hub` and `redis` use `strategy: Recreate`; Core and the
+Hub publish their node ports with `hostPort` entries and `hostIP: 100.88.18.71`. `tailscale serve`
+(`:8126 -> 8125`, `:8097 -> 8096`) is unchanged.
+
+The `proxy` has no `hostPort`: with a `hostPort`, readiness does not gate traffic and two pods cannot hold the
+same port, so a rolling update is impossible. Its Service `proxy` carries `externalIPs: [100.88.18.71]`, so
+kube-proxy forwards only traffic addressed to the Tailscale IP of the node (not the public IP) to Ready pods.
+The Service keeps its in-cluster name `proxy:8096`. Never enable ServiceLB for this: it would bind every node IP.
+`spec.externalIPs` is deprecated since Kubernetes 1.36 (kubectl prints a warning). It still works on the
+cluster version, K3s v1.37.2; check it again before a Kubernetes upgrade.
+
+A deploy rolls the proxy with `RollingUpdate` (`maxSurge: 1`, `maxUnavailable: 0`):
+
+1. The new pod starts and becomes Ready (startup probe, then a readiness probe on `/health` every 5 s).
+2. The old pod leaves the Service endpoints, then `preStop` sleeps 10 s so that every kube-proxy path has dropped it.
+3. SIGTERM: the proxy stops accepting connections, closes idle keep-alive sockets and lets open requests and
+   streams finish. The wait is capped at `server.forwardTimeoutMs` of `config/proxy-config.yaml` (600 s, the
+   longest a request may run, so a deploy never cuts a request the proxy still allows);
+   `PROXY_SHUTDOWN_DRAIN_MS` overrides it. Then it flushes pending memory writes (up to 10 s), also after a
+   drain that hit the cap, and exits. `/health` does not fail during the drain: the endpoint is already gone
+   from the Service and the closed listener refuses new connections. An open Codex WebSocket refuses new turns
+   from that moment (a new upgrade gets 503) and closes with code 1013 ("try again later") when its current turn
+   ends, or at once when it is idle. A request that arrives meanwhile is not forwarded and gets no reply; the turn
+   in progress is not cut, and the 1013 close makes Codex send the request again on a new connection, to the new pod. 1013 is the code that the proxy
+   already uses for its other reconnect closes and that its tests pin; 1012 ("service restart") would fit by
+   name, but no Codex behaviour for it is verified. A request that was started before the shutdown but is still
+   running at the cap is cut: a retry chain that runs longer than `forwardTimeoutMs` is an accepted edge.
+4. `terminationGracePeriodSeconds` is 650 s: `preStop` 10 s + drain 600 s + flush 10 s + 30 s margin. Raise it
+   together with `forwardTimeoutMs`.
+
+Cost of a rollout: the old pod stays until its last request ends, up to about 10 min while a long stream or a
+Codex turn is open. The new pod serves all new requests meanwhile, so clients see no gap; only the Argo CD
+sync and `kubectl rollout status` take that long.
+
+Both pods open the same RWO volume (same node) at the same time: from the start of the new pod until the old
+pod exits, that is the new pod start, `preStop`, the drain and the flush, so up to about 10 min. This is safe
+for the proxy because its SQLite files use WAL mode with a busy timeout, it reads shared state through SQLite on
+every operation, and its read-modify-write updates are single transactions (`BEGIN IMMEDIATE`):
+`KvBindingRepo.touchLastSeen`, `putBinding` and `deleteBinding` (on SQLite one transaction; on other backends
+the same per-key lock, so a pending touch cannot bring a deleted binding back), the session rebind and the
+round-robin cursor of the subscription pool. A cursor update only applies if the cursor still has the value
+the request read, so a stale pod never moves it back. A last-used refresh of a pool binding (`touchBinding`)
+changes only the timestamp and keeps the account stored now, so it cannot undo a `/sub` switch made through
+the other pod; only a real change of account calls `rebindSession`.
+State kept in memory (pending `mem:` confirmations, caches) is not shared; it rebuilds after a restart.
+The Hub is not safe to roll this way (it caches JSON files in memory), so it stays on `Recreate`.
+
+Core stays on `stateBackend: local` in `config/core.yaml`: Core has no Redis integration yet, so it gets no Redis
 settings. Only the `redis` pod and its PVC are deployed. The PVCs carry `Prune=false`, so removing one from Git never deletes data.
 
 ## Deploy path
 
 A push to `master` runs `.github/workflows/deploy.yml`. It builds and pushes
-`ghcr.io/kevinle128/agent-memory-{core,hub,proxy}:<short-sha>`, then commits the new `newTag` values in
-`kustomization.yaml` to `master` with `[skip ci]`. Argo CD syncs the change (about 3 minutes). The
-Komodo files under `deploy/komodo/` stay for the rollback window; nothing calls them.
+`ghcr.io/kevinle128/agent-memory-{core,hub,proxy}:<short-sha>` for the services whose sources changed, then
+commits the new `newTag` of those services in `kustomization.yaml` to `master` with `[skip ci]`. A service
+that did not change keeps its tag, so Argo CD does not restart its pod: a proxy-only change no longer
+recreates Core and the Hub. Argo CD syncs the change (about 3 minutes). The Komodo files under
+`deploy/komodo/` stay for the rollback window; nothing calls them.
+
+`.github/scripts/changed-services.sh` decides what changed. It compares the commit with the commit of the tag
+that runs now (the `newTag`), so a change is never lost after a failed run. A service is built from:
+
+| Service | Inputs |
+|---|---|
+| `core` | `MemoryCore/` |
+| `hub` | `MemoryPanel/`, `MemoryKnowledge/`, `deploy/compose/Hub.Dockerfile` (and its `.dockerignore`), `deploy/panel-knowledge-combined/start-combined.sh`, `deploy/panel-knowledge-combined/README.md` |
+| `proxy` | `MemoryProxy/`, `deploy/compose/Proxy.Dockerfile` (and its `.dockerignore`) |
+
+The build matrix holds only the changed services, so a failing build of one service cannot block another, and
+a push that changes none builds and tags nothing. An unknown tag rebuilds the service. Run the workflow by hand with `all` set to build all three. Change the
+script when a Dockerfile starts to copy another path. A change to `deploy/k8s/` alone builds nothing; Argo CD
+applies it directly.
+
 `config/core.yaml` is a copy of `deploy/compose/core.yaml` (Kustomize cannot read outside this folder);
 change both while Komodo remains a rollback path.
+
+## One-time switch of the proxy from `hostPort` to the Service
+
+The first rollout that carries this change cannot be zero-downtime. The pod that runs now has the old
+template and the old shutdown code: it holds `hostPort` 8096, it has no `preStop` sleep and its SIGTERM handler
+exits at once. A `hostPort` is a port mapping of the container network plugin that sits in front of the
+Service rules. Until the old pod exits, new connections and open ones to `100.88.18.71:8096` still go to the
+old pod, even when the new pod is Ready. When the old pod exits the mapping goes and traffic moves to the
+Service.
+
+- Expected impact, from the local test: requests that are open at that moment end (streams, the Codex
+  WebSocket; clients retry), and about 1 new request fails in a gap of 2 s or less. The total is a few seconds,
+  not the minute of a `Recreate` rollout.
+- Schedule it off-peak, once. Pause auto-sync before the merge (`argocd app set agent-memory --sync-policy none`),
+  merge, run `argocd app sync agent-memory` at the chosen time, then turn auto-sync on again
+  (`argocd app set agent-memory --sync-policy automated --auto-prune --self-heal`). Every later rollout drains.
+- Checks after it: `$K rollout status deploy/proxy`; `$K get svc proxy -o jsonpath='{.spec.externalIPs}'` prints
+  `["100.88.18.71"]`; `curl -fsS http://100.88.18.71:8096/health` and
+  `curl -fsS https://vtc.taildae6a9.ts.net:8097/health` answer; on the node `ss -ltnp | grep :8096` prints
+  nothing and `iptables-save | grep CNI-HOSTPORT | grep 8096` prints nothing; a `curl` to the public IP of
+  the node on port 8096 is refused.
 
 ## Secret `agent-memory-secrets`
 
@@ -123,5 +206,8 @@ Steps of the script, in order:
 ## Rollback
 
 1. Pause Argo CD first: `argocd app set agent-memory --sync-policy none` (or revert the Git change).
-2. `$K scale deploy --all --replicas=0`; wait until the pods are gone and `ss -ltnp` shows the four ports free.
+2. `$K scale deploy --all --replicas=0`; wait until the pods are gone and `ss -ltnp` shows the ports 8420, 8125 and
+   8424 free. Then `$K delete svc proxy`: the port 8096 is not a host listener any more, so `ss` never shows it,
+   and while the Service exists with no endpoints kube-proxy rejects traffic to `100.88.18.71:8096`. Wait a few
+   seconds after the delete for kube-proxy to remove that rule before you start the Komodo stack.
 3. Start the Komodo stack `agent-memory` with its original volumes. Check that only one stack answers on each port.

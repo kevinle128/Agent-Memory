@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { MemoryStorage } from "../../storage/memory-storage.js";
 import {
-  BINDING_TTL_MS, bindSession, countSessionsByAccount, getBinding, getCursor, rebindSession, sessionBindingKey, setCursor,
+  BINDING_TTL_MS, bindSession, countSessionsByAccount, getBinding, getCursor, rebindSession, sessionBindingKey, advanceCursor,
 } from "../binding-store.js";
 
 const NOW = 1_800_000_000_000;
@@ -86,7 +86,7 @@ describe("binding store", () => {
   it("stores the round-robin cursor per instance, provider and pool group", async () => {
     const storage = new MemoryStorage();
     expect(await getCursor(storage, "sp1", "codex", "g1")).toBe(0);
-    await setCursor(storage, "sp1", "codex", "g1", 3);
+    await advanceCursor(storage, "sp1", "codex", "g1", 0, 3);
     expect(await getCursor(storage, "sp1", "codex", "g1")).toBe(3);
     expect(await getCursor(storage, "sp1", "codex", "g2")).toBe(0);
     expect(await getCursor(storage, "sp2", "codex", "g1")).toBe(0);
@@ -95,8 +95,8 @@ describe("binding store", () => {
 
   it("keeps one cursor per pool group", async () => {
     const storage = new MemoryStorage();
-    await setCursor(storage, "sp1", "claude", "team-a-group", 2);
-    await setCursor(storage, "sp1", "claude", "team-b-group", 5);
+    await advanceCursor(storage, "sp1", "claude", "team-a-group", 0, 2);
+    await advanceCursor(storage, "sp1", "claude", "team-b-group", 0, 5);
     expect(await getCursor(storage, "sp1", "claude", "team-a-group")).toBe(2);
     expect(await getCursor(storage, "sp1", "claude", "team-b-group")).toBe(5);
   });

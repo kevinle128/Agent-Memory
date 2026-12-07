@@ -83,6 +83,29 @@ export class SqliteStorage implements ProxyStorage {
     return info.changes === 1;
   }
 
+  /**
+   * One IMMEDIATE transaction takes the write lock before the read, so two pods (or two
+   * connections) that update the same key never overwrite each other's change.
+   */
+  async mutateJSON<T>(key: string, fn: (current: T | null) => T | null | undefined): Promise<void> {
+    this.db
+      .transaction(() => {
+        const row = this.getStmt.get(key) as { v: Buffer } | undefined;
+        let current: T | null = null;
+        if (row) {
+          try {
+            current = JSON.parse(row.v.toString("utf-8")) as T;
+          } catch {
+            current = null;
+          }
+        }
+        const next = fn(current);
+        if (next === null) this.delStmt.run(key);
+        else if (next !== undefined) this.putStmt.run(key, Buffer.from(JSON.stringify(next), "utf-8"), bucketOf(key), Date.now());
+      })
+      .immediate();
+  }
+
   async putJSONIfAbsent(key: string, value: unknown): Promise<boolean> {
     return this.putTextIfAbsent(key, JSON.stringify(value));
   }

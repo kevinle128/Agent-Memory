@@ -26,6 +26,13 @@ export interface ProxyStorage {
   putJSONIfAbsent(key: string, value: unknown): Promise<boolean>;
   putTextIfAbsent(key: string, value: string): Promise<boolean>;
 
+  /**
+   * 原子 read-modify-write。`fn` 同步返回新值则写入，返回 undefined 则不写，返回 null 则删除 key。
+   * 只有 sqlite 后端实现（BEGIN IMMEDIATE 事务，跨进程/连接安全）；其他后端用
+   * `mutateJSON()`（storage/mutate-json.ts），退回到进程内 per-key 锁。
+   */
+  mutateJSON?<T>(key: string, fn: (current: T | null) => T | null | undefined): Promise<void>;
+
   getJSON<T>(key: string): Promise<T | null>;
   getText(key: string): Promise<string | null>;
   exists(key: string): Promise<boolean>;

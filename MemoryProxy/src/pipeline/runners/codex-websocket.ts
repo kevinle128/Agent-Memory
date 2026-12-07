@@ -55,7 +55,30 @@ const DEFAULT_KEEPALIVE_MS = 30_000;
 const HIGH_WATER = 1024 * 1024;
 const LOW_WATER = 256 * 1024;
 const KNOWN_RESPONSE_IDS = 512;
+/**
+ * Close code for a socket that should reconnect, for a usage limit and for a shutdown. The repo's tests
+ * pin 1013 for the limit close, which Codex answers with a new connection; 1012 (service restart) would
+ * fit a shutdown by name, but no Codex behaviour for it is verified here.
+ */
 const CLOSE_TRY_AGAIN = 1013;
+
+/** The bridges that are open; a shutdown asks each one to close as soon as its turn ends. */
+const openBridges = new Set<{ closeWhenIdle(): void }>();
+let shuttingDown = false;
+
+/**
+ * Start a shutdown of the WebSocket side. A new upgrade is refused and a new turn on an open socket
+ * closes it, so Codex reconnects (to the new pod). A socket that is in a turn closes when that turn ends.
+ */
+export function drainCodexWebSockets(): void {
+  shuttingDown = true;
+  for (const b of [...openBridges]) b.closeWhenIdle();
+}
+
+/** Tests only. */
+export function __resetCodexWebSocketDrainForTests(): void {
+  shuttingDown = false;
+}
 
 function refuse(socket: Duplex, status: number, text: string, headers: Record<string, string> = {}): void {
   if (socket.destroyed) return;
@@ -310,6 +333,10 @@ export function attachCodexWebSocket(server: Server, config: ProxyConfig, option
       socket.destroy();
       return;
     }
+    if (shuttingDown) {
+      refuse(socket, 503, "Shutting down", { "retry-after": "1" });
+      return;
+    }
     void handleUpgrade(wss, app, views, config, options, checkAccessKey, req, socket, head, state).catch((err: unknown) => {
       console.error(`${TAG} upgrade failed: ${err instanceof Error ? err.message : "unknown"}`);
       if (!socket.destroyed) refuse(socket, 502, "Upstream request failed");
@@ -434,6 +461,11 @@ async function handleUpgrade(
     wss.on("headers", onHeaders);
     try {
       wss.handleUpgrade(req, socket, head, (clientWs) => {
+        if (shuttingDown) {
+          // The handshake ended after the shutdown began; `cleanup` closes the provider socket.
+          clientWs.close(CLOSE_TRY_AGAIN, "server restarting");
+          return;
+        }
         bridged = true;
         bridge({
           app, views, clientWs, eager, client, deflate, origin, path,
@@ -501,6 +533,8 @@ function bridge(args: BridgeArgs): void {
   const knownResponseIds = new Set<string>();
   let queue: Promise<void> = Promise.resolve();
   let closing = false;
+  // Messages that are queued or running; a turn is over when none is left and the provider has answered all.
+  let pendingMessages = 0;
 
   const endAllTaps = (): void => {
     for (const t of upstreamTurns) t.tap?.end();
@@ -515,6 +549,15 @@ function bridge(args: BridgeArgs): void {
     closeWith(clientWs, code, reason);
     if (upstream) closeWith(upstream.ws, code, reason);
   };
+
+  const closeWhenIdle = (): void => {
+    if (shuttingDown && !closing && pendingMessages === 0 && upstreamTurns.length === 0 && localTurn === null) {
+      closeAll(CLOSE_TRY_AGAIN, "server restarting");
+    }
+  };
+  const self = { closeWhenIdle };
+  openBridges.add(self);
+  clientWs.once("close", () => openBridges.delete(self));
 
   // Keepalive: a socket that did not answer the last ping is half open; end both sides of the pair.
   const alive = { client: true, upstream: true };
@@ -588,6 +631,7 @@ function bridge(args: BridgeArgs): void {
           failedTurn?.tap?.write(text);
           failedTurn?.tap?.end();
           drainDeferred();
+          closeWhenIdle();
           if (!checkingLimit && pendingClose) {
             const closeInfo = pendingClose;
             pendingClose = null;
@@ -611,6 +655,7 @@ function bridge(args: BridgeArgs): void {
       if (peek && TERMINAL_EVENTS.has(peek.type)) {
         const done = upstreamTurns.shift();
         done?.tap?.end();
+        closeWhenIdle();
       }
     };
     next.ws.on("message", (data: RawData, isBinary: boolean) => {
@@ -814,14 +859,25 @@ function bridge(args: BridgeArgs): void {
   };
 
   clientWs.on("message", (data: RawData, isBinary: boolean) => {
+    pendingMessages++;
     // Messages are handled one after the other: a turn may wait on a lookup or on the provider handshake.
     queue = queue.then(async () => {
       if (closing) return;
       if (isBinary) { if (upstream) relay(clientWs, upstream.ws, data as Buffer, true); return; }
-      await handleText((data as Buffer).toString("utf8"));
+      const text = (data as Buffer).toString("utf8");
+      if (shuttingDown && peekRequest(text)?.type === "response.create") {
+        // Not forwarded, and no reply: an error event for it could be shown to the user, while a close
+        // before any event of the request is what Codex retries on a new connection (the 1013 close of a
+        // usage limit does the same). A turn in progress is left alone; the socket closes when it ends.
+        return;
+      }
+      await handleText(text);
     }).catch((err: unknown) => {
       console.error(`${TAG} client message failed: ${err instanceof Error ? err.message : "unknown"}`);
       sendToClient(errorEvent(500, "proxy error"));
+    }).finally(() => {
+      pendingMessages--;
+      closeWhenIdle();
     });
   });
   clientWs.on("close", (code, reason) => {

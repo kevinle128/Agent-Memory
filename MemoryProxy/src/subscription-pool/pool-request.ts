@@ -25,7 +25,7 @@ import {
   getPoolSnapshot, markAccountUnavailable, observeAccountWindows, replaceAccountToken, unavailableAccountIds,
 } from "./account-cache.js";
 import {
-  BINDING_TTL_MS, bindSession, countSessionsByAccount, getBinding, getCursor, rebindSession, sessionBindingKey, setCursor,
+  BINDING_TTL_MS, bindSession, countSessionsByAccount, getBinding, getCursor, rebindSession, sessionBindingKey, advanceCursor, touchBinding,
   type SessionBinding,
 } from "./binding-store.js";
 import { callPoolCore, PoolCoreError, type PoolCoreConfig } from "./core-client.js";
@@ -564,7 +564,7 @@ class PoolRequestImpl implements PoolRequest {
     const selection = selectAccount(snapshot.accounts, binding?.account_id ?? null, now, snapshot.thresholdPct, this.model, cursor, skipped);
     if (!selection) return null;
     if (this.input.bindSession && storage && key) {
-      await this.persist(storage, key, selection, binding, snapshot, now);
+      await this.persist(storage, key, selection, binding, snapshot, now, cursor);
     }
     return selection.account;
   }
@@ -577,14 +577,15 @@ class PoolRequestImpl implements PoolRequest {
     binding: SessionBinding | null,
     snapshot: PoolSnapshot,
     now: number,
+    cursor: number,
   ): Promise<void> {
     const accountId = selection.account.account_id;
     try {
       if (selection.kind === "bound") {
-        if (binding && now - binding.last_used_at > BINDING_TOUCH_MS) await rebindSession(storage, key, accountId, now);
+        if (binding && now - binding.last_used_at > BINDING_TOUCH_MS) await touchBinding(storage, key, now);
         return;
       }
-      if (selection.kind === "round_robin") await setCursor(storage, this.input.spaceId, this.provider, this.input.row.group_id, selection.nextCursor);
+      if (selection.kind === "round_robin") await advanceCursor(storage, this.input.spaceId, this.provider, this.input.row.group_id, cursor, selection.nextCursor);
 
       let changed = false;
       if (binding) {
