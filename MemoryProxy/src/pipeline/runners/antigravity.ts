@@ -523,12 +523,16 @@ export async function runAntigravityModels(c: Context, config: ProxyConfig): Pro
       config, spaceId: route.spaceId, userId: auth.userId, userKey: route.accessKey, agentSource: AGENT,
       session: null, lcHeaders: {}, model: "", sessionInitMayRun: false,
     });
-    // Only "no team pool" means the 400 below; a full, unreachable or unknown team keeps its own answer.
-    if (listTeam?.kind === "error" && listTeam.code !== "no_team_pool") return teamErrorResponse(listTeam);
-    const row = await resolvePool(config, route.spaceId, teamIdOf(listTeam));
+    // Only "no team pool" means the 400 below; an unreachable or unknown team keeps its own answer.
+    // A pool at its usage limit still lists its stored catalog: listing uses no quota.
+    const limited = listTeam?.kind === "error" && listTeam.code === "pool_exhausted" && listTeam.poolTeamId ? listTeam : null;
+    if (listTeam?.kind === "error" && listTeam.code !== "no_team_pool" && !limited) return teamErrorResponse(listTeam);
+    const row = await resolvePool(config, route.spaceId, limited?.poolTeamId ?? teamIdOf(listTeam));
     if (row instanceof Response) return row;
 
     let models = modelsFromRow(row);
+    // No stored catalog and no account that can be selected: keep the usage-limit answer.
+    if (!models && limited) return teamErrorResponse(limited);
     if (!models) {
       const pool = openPoolRequest({
         config, spaceId: route.spaceId, row, provider: "antigravity", clientHeaders: new Headers(),

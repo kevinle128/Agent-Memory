@@ -61,6 +61,8 @@ export interface RequestTeamError {
   message: string;
   /** Earliest reset in epoch milliseconds, for `pool_exhausted`. Null when no account reports one. */
   resetAtMs?: number | null;
+  /** First team, in Core order, that has an enabled pool for the client. Set for `pool_exhausted`, so a call that needs no quota (the model list) can still read that pool. */
+  poolTeamId?: string;
   /**
    * True when session init (or a session reset / local mem command) may still run for this
    * request. The caller then goes on with no team, lets those stages run (they may answer without
@@ -325,6 +327,7 @@ export async function resolveRequestTeam(input: RequestTeamInput): Promise<Reque
   // first team with such a row is kept in case no team pool serves the request.
   let switchedOffSourceTeam: string | null = null;
   const poolAccounts: PoolAccount[] = [];
+  let firstPoolTeamId: string | null = null;
   for (const teamId of teamIds) {
     if (switchedOffSourceTeam === null && prefix !== null
       && rows.some((r) => isTeamPoolRow(r, teamId) && r.source_name === prefix
@@ -335,6 +338,7 @@ export async function resolveRequestTeam(input: RequestTeamInput): Promise<Reque
       && poolRowServes(r, agentSource, prefix, model));
     if (!row) continue;
     hasPool = true;
+    firstPoolTeamId ??= teamId;
     const accounts = snapshot.accounts.filter((account) => account.group_id === row.group_id);
     if (selectAccount(accounts, null, now, snapshot.thresholdPct, model, 0, skipped) !== null) {
       return { kind: "team", teamId, source: "fallback" };
@@ -347,7 +351,10 @@ export async function resolveRequestTeam(input: RequestTeamInput): Promise<Reque
   if (snapshot.unavailable || hasAccountBelowQuota(poolAccounts, now, model)) {
     return failure("pool_unavailable", 503, agentSource, deferrable);
   }
-  return failure("pool_exhausted", 429, agentSource, deferrable, earliestReset(poolAccounts, now, snapshot.thresholdPct, model));
+  return {
+    ...failure("pool_exhausted", 429, agentSource, deferrable, earliestReset(poolAccounts, now, snapshot.thresholdPct, model)),
+    ...(firstPoolTeamId ? { poolTeamId: firstPoolTeamId } : {}),
+  };
 }
 
 /**

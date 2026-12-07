@@ -952,6 +952,36 @@ describe("antigravity teams", () => {
     expect(upstreamCalls[0]!.headers["authorization"]).toBe("Bearer secret-token-team-a");
   });
 
+  describe("model list when every account is at its usage limit", () => {
+    const out = { status: "exhausted" as const, exhausted_until: NOW + 3_600_000 };
+    const catalog = [{ id: "gemini-4-neon-medium", display_name: "Gemini 4 Neon", enabled: true, available: true }];
+    const withCatalog = (team: string, models?: typeof catalog): InstanceUpstreamRow => ({ ...teamPool(team), ...(models ? { source_models: models } : {}) });
+
+    it("returns the stored catalog of the first pool in Core order and calls no upstream", async () => {
+      __primeCacheForTests(SPACE, [defaultRow, withCatalog("team-a"), withCatalog("team-b", catalog)]);
+      __primeAccountCacheForTests(SPACE, { thresholdPct: 95, accounts: [teamAcct("team-a", out), teamAcct("team-b", out)] });
+      const { upstreamCalls } = installFetch(() => sse());
+      const gemini = await app.request(`/antigravity/${SPACE}/${KEY}/v1beta/models`);
+      expect(gemini.status).toBe(200);
+      expect(await gemini.json()).toEqual(geminiModelList([{ id: "gemini-4-neon-medium", displayName: "Gemini 4 Neon" }]));
+      const openai = await app.request(`/antigravity/${SPACE}/${KEY}/v1/models`);
+      expect(openai.status).toBe(200);
+      expect(await openai.json()).toEqual(openaiModelList([{ id: "gemini-4-neon-medium" }]));
+      expect(upstreamCalls).toHaveLength(0);
+    });
+
+    it("keeps the usage-limit 429 when the pool has no stored catalog, and chat is still limited", async () => {
+      __primeCacheForTests(SPACE, [defaultRow, withCatalog("team-a"), withCatalog("team-b")]);
+      __primeAccountCacheForTests(SPACE, { thresholdPct: 95, accounts: [teamAcct("team-a", out), teamAcct("team-b", out)] });
+      const { upstreamCalls } = installFetch(() => sse());
+      const res = await app.request(`/antigravity/${SPACE}/${KEY}/v1beta/models`);
+      expect(res.status).toBe(429);
+      expect(JSON.stringify(await res.json())).toContain("usage limit");
+      expect((await post(streamPath(), agyBody())).status).toBe(429);
+      expect(upstreamCalls).toHaveLength(0);
+    });
+  });
+
   it("answers the 400 of an unconfigured pool on the model list when no team of the user has a pool", async () => {
     setPoolTestTeams(["team-x"]);
     primeTeams([teamAcct("team-a")]);
