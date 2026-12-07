@@ -186,6 +186,7 @@ configs:
       sessionInit:
         enabled: true
         skipAssetConfirm: true
+        panelBaseUrl: http://memory-hub:8125
         maxRetries: 3
         injectAgentContext: true
         injectTaskContext: true

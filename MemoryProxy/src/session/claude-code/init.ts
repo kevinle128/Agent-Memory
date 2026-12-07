@@ -29,6 +29,7 @@ import {
 import type { MetadataClient } from "../../meta/client.js";
 import { resolvePresetIdentity, type PresetIdentity } from "../preset.js";
 import { resolveUserSessionDefault } from "../user-default.js";
+import { ensureTeamAgents, toAgentOptions } from "../ensure-default-agent.js";
 
 import { buildFormResponse, FormData, MORE_LABEL } from "./form.js";
 import { computePagination } from "./pagination.js";
@@ -144,11 +145,7 @@ async function fetchTeamsAndAgents(
       return {
         team_id: t.team_id,
         team_name: t.name,
-        agents: agentsRaw.map((a) => ({
-          agent_id: a.agent_id,
-          agent_name: a.name,
-          description: a.description ?? undefined,
-        })),
+        agents: toAgentOptions(agentsRaw),
         tasks,
       };
     }),
@@ -234,6 +231,12 @@ async function advanceFromTeamPicked(
   spaceId: string | undefined,
 ): Promise<SessionInitResult> {
   const teamId = team.team_id;
+
+  // The team is known now: a member without an agent here gets the default
+  // agent the Panel would have created when the member was added.
+  if (team.agents.length === 0 && userId && metadataClient) {
+    await ensureTeamAgents(team, metadataClient, config.panelBaseUrl, userId);
+  }
 
   if (team.agents.length === 0) {
     console.warn(
@@ -741,10 +744,11 @@ async function handleSessionInitInner(
       return { intercepted: false, bypassed: true, resetFlow: state?.resetFlow ?? false };
     }
 
-    const totalAgents = teams.reduce((acc, t) => acc + t.agents.length, 0);
-    if (totalAgents === 0) {
+    // A team without an agent is no longer a reason to bypass: the agent is
+    // provisioned once the team is known. Only a user without any team bypasses.
+    if (teams.length === 0) {
       console.warn(
-        `[session-init:cc] session=${compositeKey} user=${userId} has no active agents, bypassing`,
+        `[session-init:cc] session=${compositeKey} user=${userId} has no teams, bypassing`,
       );
       await store.set(compositeKey, {
         status: "initialized",

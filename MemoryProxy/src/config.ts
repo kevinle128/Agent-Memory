@@ -156,6 +156,7 @@ export const DEFAULT_CONFIG: ProxyConfig = {
     injectTaskContext: true,
     defaultTaskId: "default",
     skipAssetConfirm: false,
+    panelBaseUrl: undefined,
     headerAutoSelect: {
       enabled: true,
       teamHeader: "x-team-id",
@@ -613,6 +614,9 @@ export function buildConfig(overrides: CliOverrides = {}): ProxyConfig {
       ? (yaml.sessionInit.defaultTaskId.trim() || undefined)   // empty string → disabled
       : DEFAULT_CONFIG.sessionInit.defaultTaskId,
     skipAssetConfirm: yaml.sessionInit?.skipAssetConfirm ?? DEFAULT_CONFIG.sessionInit.skipAssetConfirm,
+    panelBaseUrl: typeof yaml.sessionInit?.panelBaseUrl === "string"
+      ? (yaml.sessionInit.panelBaseUrl.trim() || undefined)
+      : DEFAULT_CONFIG.sessionInit.panelBaseUrl,
     headerAutoSelect: {
       enabled: yaml.sessionInit?.headerAutoSelect?.enabled ?? DEFAULT_CONFIG.sessionInit.headerAutoSelect!.enabled,
       teamHeader: (yaml.sessionInit?.headerAutoSelect?.teamHeader ?? DEFAULT_CONFIG.sessionInit.headerAutoSelect!.teamHeader).toLowerCase(),

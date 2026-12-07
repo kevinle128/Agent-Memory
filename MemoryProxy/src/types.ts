@@ -292,6 +292,13 @@ export interface SessionInitConfig {
    * 默认 false（保持原有行为，弹 asset_confirm 对话框）。
    */
   skipAssetConfirm?: boolean;
+  /**
+   * Panel (memory-hub) base URL, e.g. `http://memory-hub.agent-memory.svc:8125`.
+   * When a user owns no active agent in a team, session init calls the Panel to
+   * provision the default agent (same routine as an admin adding the member)
+   * instead of bypassing. Unset → no provisioning; such users keep bypassing.
+   */
+  panelBaseUrl?: string;
   headerAutoSelect?: {
     /** 是否启用 header 自动预选。默认 true。 */
     enabled: boolean;
@@ -1157,6 +1164,8 @@ export interface RawYamlConfig {
     defaultTaskId?: string;
     /** 一步到位: 预选 team/agent 都命中时, 跳过 asset_confirm 直接 initialized。 */
     skipAssetConfirm?: boolean;
+    /** Panel base URL used to auto-provision a user's default agent. */
+    panelBaseUrl?: string;
     debugForceIdentity?: {
       team_id?: string;
       agent_id?: string;

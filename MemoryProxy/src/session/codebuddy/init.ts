@@ -54,6 +54,7 @@ import {
 import { MORE_LABEL as WB_MORE_LABEL } from "../claude-code/form.js";
 import { computePagination as computeCCPagination } from "../claude-code/pagination.js";
 import type { ClientCapabilities } from "../client-capabilities.js";
+import { ensureTeamAgents, toAgentOptions } from "../ensure-default-agent.js";
 
 // ── Types ──────────────────────────────────────────────────────────────────────
 
@@ -329,11 +330,7 @@ async function fetchTeamsAndAgents(
       return {
         team_id: t.team_id,
         team_name: t.name,
-        agents: agentsRaw.map((a) => ({
-          agent_id: a.agent_id,
-          agent_name: a.name,
-          description: a.description ?? undefined,
-        })),
+        agents: toAgentOptions(agentsRaw),
         tasks,
       };
     }),
@@ -537,6 +534,132 @@ export async function completeRegistration(
  * 埋点装饰绝不改动状态机；失败/异常静默，业务链路零感知。
  * 详见 docs/design/2026-08-03-internal-usage-telemetry-plan.md §7.2。
  */
+
+/**
+ * A team is known (picked, preset or the only one) and the form would otherwise
+ * be shown. A team with no agent cannot bind a session, so it bypasses; a split
+ * stage client cannot render a one-option agent form, so a single agent is
+ * auto-selected and the flow goes on to the task step. Returns null when a
+ * normal agent form is right.
+ */
+async function advanceFromKnownTeamAuto(
+  selectedTeam: TeamOption,
+  teams: TeamOption[],
+  state: SessionInitState,
+  useSplitStage: boolean,
+  sessionKey: string,
+  compositeKey: string,
+  userId: string | null,
+  config: SessionInitConfig,
+  store: SessionStore,
+  messages: MessageArr,
+  reqCtx: SessionRequestContext,
+  metadataClient: MetadataClient | undefined,
+  userKey: string | undefined,
+  spaceId: string | undefined,
+): Promise<SessionInitResult | null> {
+  const teamId = selectedTeam.team_id;
+  if (selectedTeam.agents.length > 1 || (selectedTeam.agents.length === 1 && !useSplitStage)) return null;
+  // 分支 A: agents.length === 0 → bypass (team 无 agent, 无法建立绑定)
+  if (selectedTeam.agents.length === 0) {
+    await store.set(compositeKey, {
+      ...state,
+      status: "initialized",
+      selectedTeamId: teamId,
+      sessionInfo: null,
+      agentDetail: null,
+      taskDetail: null,
+      bypassed: true,
+    } as SessionInitState);
+    console.log(
+      `[session-init:cb] session=${compositeKey} team=${teamId} has 0 agents → bypass`,
+    );
+    return {
+      intercepted: false,
+      messages: messages as Record<string, unknown>[],
+      bypassed: true,
+      justRegistered: true,
+      resetFlow: state?.resetFlow ?? false,
+    };
+  }
+
+  // 分支 B: agents.length === 1 → auto-select agent, 级联判 task
+  const soloAgent = selectedTeam.agents[0];
+  const nextState: SessionInitState = {
+    ...state,
+    keyId: sessionKey,
+    attemptCount: 0,
+    selectedTeamId: teamId,
+    selectedAgentId: soloAgent.agent_id,
+  };
+  console.log(
+    `[session-init:cb] session=${compositeKey} team=${teamId} auto-select single agent=${soloAgent.agent_id}`,
+  );
+
+  // B.1: 0 task → bypass (team+agent+task 缺一不注入)
+  if (selectedTeam.tasks.length === 0) {
+    await store.set(compositeKey, {
+      ...nextState,
+      status: "initialized",
+      sessionInfo: null,
+      agentDetail: null,
+      taskDetail: null,
+      bypassed: true,
+    } as SessionInitState);
+    console.log(
+      `[session-init:cb] session=${compositeKey} agent=${soloAgent.agent_id} has 0 tasks → bypass`,
+    );
+    return {
+      intercepted: false,
+      messages: messages as Record<string, unknown>[],
+      bypassed: true,
+      justRegistered: true,
+      resetFlow: state?.resetFlow ?? false,
+    };
+  }
+  // B.2: 1 task → 直接 completeRegistration (含 defaultTaskId 虚拟条目场景)
+  if (selectedTeam.tasks.length === 1) {
+    const soleTaskId = selectedTeam.tasks[0].task_id;
+    console.log(
+      `[session-init:cb] session=${compositeKey} auto-select single task=${soleTaskId} → completeRegistration`,
+    );
+    return await completeRegistration(
+      { agent_id: soloAgent.agent_id, task_id: soleTaskId },
+      nextState,
+      teams,
+      compositeKey,
+      sessionKey,
+      userId,
+      config,
+      store,
+      messages,
+      metadataClient,
+      userKey,
+      spaceId,
+    );
+  }
+  // B.3: ≥2 tasks → 推进到 pending_task_select 弹 task form
+  await store.set(compositeKey, {
+    ...nextState,
+    status: "pending_task_select",
+  });
+  console.log(
+    `[session-init:cb] session=${compositeKey} → pending_task_select (tasks=${selectedTeam.tasks.length})`,
+  );
+  const fd: FormData = {
+    teams: teams,
+    stage: "task_select",
+    selectedTeamId: teamId,
+    selectedAgentId: soloAgent.agent_id,
+    stream: reqCtx.stream,
+    questionsAsArray: reqCtx.questionsAsArray,
+    modelId: reqCtx.modelId,
+    protocol: reqCtx.protocol,
+  };
+  return { intercepted: true, response: buildFormResponse(fd), formData: fd };
+
+}
+
 /**
  * Clients that get the two-step agent then task questions (`pending_agent_select`,
  * `pending_task_select`) and the single-choice auto-select cascade, not the one-shot
@@ -820,10 +943,26 @@ async function handleSessionInitInner(
       return { intercepted: false, bypassed: true, justRegistered: true, resetFlow: state?.resetFlow ?? false };
     }
 
-    const totalAgents = teams.reduce((acc, t) => acc + t.agents.length, 0);
-    if (totalAgents === 0) {
+    // A team without an agent is no longer a reason to bypass: the default
+    // agent is provisioned once the team is known. Only a user without any
+    // team passes through.
+    // The only team, or the team named by the preset headers, is known without
+    // a user choice, so provision it now. With several teams and no preset the
+    // pick (pending_team_select) provisions the chosen one.
+    const knownTeam = teams.length === 1
+      ? teams[0]
+      : presetIdentity && config.headerAutoSelect?.enabled
+        ? teams.find((t) => t.team_id === presetIdentity.teamId)
+        : undefined;
+    if (knownTeam) {
+      await ensureTeamAgents(knownTeam, metadataClient, config.panelBaseUrl, userId);
+    }
+
+    // Still no agent anywhere after provisioning (or no team at all): the Panel
+    // is unset or unreachable, or the user has no team — pass through as before.
+    if (teams.length === 0 || (knownTeam && teams.every((t) => t.agents.length === 0))) {
       console.warn(
-        `[session-init:cb] session=${compositeKey} user=${userId} has no active agents, passing through`,
+        `[session-init:cb] session=${compositeKey} user=${userId} has no teams or no agent could be provisioned, passing through`,
       );
       await store.set(compositeKey, {
         status: "initialized",
@@ -1001,6 +1140,27 @@ async function handleSessionInitInner(
         //
         // opencode 说明：opencode 客户端原生 `question` tool 每次只能弹一个题，
         // 无法承载"同时问 agent+task"的语义，必须拆 stage（同 codex/wb/dsh）。
+        const presetTeam = teams.find((t) => t.team_id === pr.teamId);
+        if (presetTeam) {
+          const auto = await advanceFromKnownTeamAuto(
+            presetTeam,
+            teams,
+            {
+              status: "uninitialized",
+              keyId: sessionKey,
+              startedAt: Date.now(),
+              attemptCount: 0,
+              userId,
+              cachedTeams: teams,
+              selectedTeamId: pr.teamId,
+              resetFlow: state?.resetFlow,
+              resetEpoch: state?.resetEpoch,
+            },
+            usesSplitStages(agentSource),
+            sessionKey, compositeKey, userId, config, store, messages, reqCtx, metadataClient, userKey, spaceId,
+          );
+          if (auto) return auto;
+        }
         const nextStatus = usesSplitStages(agentSource) ? "pending_agent_select" : "pending_agent_task";
         const nextStage: FormData["stage"] = usesSplitStages(agentSource) ? "agent_select" : "agent_task";
         await store.set(compositeKey, {
@@ -1471,104 +1631,17 @@ async function handleSessionInitInner(
       // CB 老一发同问路径 (useSplitStage=false) 不进这段, 因为 CB 老 form 不做断言,
       // agent 只有 1 个时正常弹只列该 agent 的 agent_task form。
       const selectedTeam = cachedTeamsForMore.find((t) => t.team_id === teamId);
-      if (useSplitStage && selectedTeam && selectedTeam.agents.length <= 1) {
-        // 分支 A: agents.length === 0 → bypass (team 无 agent, 无法建立绑定)
-        if (selectedTeam.agents.length === 0) {
-          await store.set(compositeKey, {
-            ...state,
-            status: "initialized",
-            selectedTeamId: teamId,
-            sessionInfo: null,
-            agentDetail: null,
-            taskDetail: null,
-            bypassed: true,
-          } as SessionInitState);
-          console.log(
-            `[session-init:cb] session=${compositeKey} team=${teamId} has 0 agents → bypass`,
-          );
-          return {
-            intercepted: false,
-            messages: messages as Record<string, unknown>[],
-            bypassed: true,
-            justRegistered: true,
-            resetFlow: state?.resetFlow ?? false,
-          };
-        }
-
-        // 分支 B: agents.length === 1 → auto-select agent, 级联判 task
-        const soloAgent = selectedTeam.agents[0];
-        const nextState: SessionInitState = {
-          ...state,
-          keyId: sessionKey,
-          attemptCount: 0,
-          selectedTeamId: teamId,
-          selectedAgentId: soloAgent.agent_id,
-        };
-        console.log(
-          `[session-init:cb] session=${compositeKey} team=${teamId} auto-select single agent=${soloAgent.agent_id}`,
+      if (selectedTeam && selectedTeam.agents.length === 0 && userId && metadataClient) {
+        await ensureTeamAgents(selectedTeam, metadataClient, config.panelBaseUrl, userId);
+      }
+      // A team that still has no agent cannot bind a session on any client, so
+      // it takes the bypass in branch A for split and one-form clients alike.
+      if (selectedTeam) {
+        const auto = await advanceFromKnownTeamAuto(
+          selectedTeam, cachedTeamsForMore, state, useSplitStage, sessionKey, compositeKey,
+          userId, config, store, messages, reqCtx, metadataClient, userKey, spaceId,
         );
-
-        // B.1: 0 task → bypass (team+agent+task 缺一不注入)
-        if (selectedTeam.tasks.length === 0) {
-          await store.set(compositeKey, {
-            ...nextState,
-            status: "initialized",
-            sessionInfo: null,
-            agentDetail: null,
-            taskDetail: null,
-            bypassed: true,
-          } as SessionInitState);
-          console.log(
-            `[session-init:cb] session=${compositeKey} agent=${soloAgent.agent_id} has 0 tasks → bypass`,
-          );
-          return {
-            intercepted: false,
-            messages: messages as Record<string, unknown>[],
-            bypassed: true,
-            justRegistered: true,
-            resetFlow: state?.resetFlow ?? false,
-          };
-        }
-        // B.2: 1 task → 直接 completeRegistration (含 defaultTaskId 虚拟条目场景)
-        if (selectedTeam.tasks.length === 1) {
-          const soleTaskId = selectedTeam.tasks[0].task_id;
-          console.log(
-            `[session-init:cb] session=${compositeKey} auto-select single task=${soleTaskId} → completeRegistration`,
-          );
-          return await completeRegistration(
-            { agent_id: soloAgent.agent_id, task_id: soleTaskId },
-            nextState,
-            cachedTeamsForMore,
-            compositeKey,
-            sessionKey,
-            userId,
-            config,
-            store,
-            messages,
-            metadataClient,
-            userKey,
-            spaceId,
-          );
-        }
-        // B.3: ≥2 tasks → 推进到 pending_task_select 弹 task form
-        await store.set(compositeKey, {
-          ...nextState,
-          status: "pending_task_select",
-        });
-        console.log(
-          `[session-init:cb] session=${compositeKey} → pending_task_select (tasks=${selectedTeam.tasks.length})`,
-        );
-        const fd: FormData = {
-          teams: cachedTeamsForMore,
-          stage: "task_select",
-          selectedTeamId: teamId,
-          selectedAgentId: soloAgent.agent_id,
-          stream: reqCtx.stream,
-          questionsAsArray: reqCtx.questionsAsArray,
-          modelId: reqCtx.modelId,
-          protocol: reqCtx.protocol,
-        };
-        return { intercepted: true, response: buildFormResponse(fd), formData: fd };
+        if (auto) return auto;
       }
 
       // ── 原逻辑保留: agents ≥ 2 (或 CB 老一发同问路径) → 推进到 next stage 弹 form ──

@@ -305,6 +305,45 @@ export class MetadataClient {
 
   // ── Public API ──────────────────────────────────────────────────────────
 
+  /**
+   * Ask the Panel to provision the caller's default agent in a team — the same
+   * routine an admin triggers by adding a member. The Panel authorizes with the
+   * caller's own user key and only ever provisions for that caller, so no
+   * service token is sent. Returns the agent id (existing or newly created).
+   *
+   * Uses its own timeout: provisioning also imports default skills and is much
+   * slower than the metadata reads that `defaultTimeoutMs` is sized for.
+   */
+  async ensureDefaultAgent(panelBaseUrl: string, teamId: string, timeoutMs: number): Promise<string> {
+    const path = "/api/v1/meta/agent/ensure-default";
+    const headers: Record<string, string> = {
+      "x-tdai-service-id": this.serviceId,
+      "Content-Type": "application/json",
+    };
+    if (this.userKey) headers["x-tdai-user-key"] = this.userKey;
+
+    let resp: Response;
+    try {
+      resp = await this.fetcher(`${panelBaseUrl.replace(/\/$/, "")}${path}`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ team_id: teamId }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      throw new Error(`${TAG} panel ${path} fetch failed: ${(err as Error).message}`);
+    }
+    if (!resp.ok) {
+      throw new Error(`${TAG} panel ${path} HTTP ${resp.status}`);
+    }
+    const env = (await resp.json()) as CoreEnvelope<{ agent_id?: string }>;
+    const agentId = env.data?.agent_id;
+    if (env.code !== 0 || !agentId) {
+      throw new Error(`${TAG} panel ${path} envelope error ${env.code}: ${env.message ?? ""}`);
+    }
+    return agentId;
+  }
+
   /** List all teams for a user (paginated aggregation). */
   async listTeams(userId: string): Promise<TeamEntity[]> {
     return this.fetchAll<TeamEntity>(
