@@ -287,6 +287,72 @@ describe("heartbeat reports what the device uses", () => {
   });
 });
 
+describe("a repeated assign while a move is pending", () => {
+  it("keeps the delivery id, the ack of that id closes the move, and a reconnect replays the same id", async () => {
+    const { connect, keys, store } = await setup();
+    const a = await connect(keys.a1.key_value);
+    await addLogin(a, X);
+    await addLogin(a, Y);
+    await useAccount(a, "x@x.com");
+    store.setExhausted(X, Date.now() + HOUR, Date.now()); // the device has to leave x
+    const d1 = await assign(a);
+    const d1again = await assign(a);
+    const d1third = await assign(a);
+    if (d1.type !== "use" || d1again.type !== "use" || d1third.type !== "use") throw new Error("not use");
+    expect(d1.account).toBe(Y);
+    expect(d1again.delivery_id).toBe(d1.delivery_id);
+    expect(d1third.delivery_id).toBe(d1.delivery_id);
+    a.ws.close();
+    await a.closed;
+    const again = await connect(keys.a1.key_value);
+    const replay = await waitAny(again, ["use"]);
+    expect(replay.type === "use" && replay.delivery_id).toBe(d1.delivery_id);
+    await apply(again, d1); // the ack of the first delivery id still counts
+    expect(store.getAssignments(keys.a1.key_id)).toMatchObject([{ accountId: Y }]);
+    expect(store.getPendingMoves(keys.a1.key_id)).toEqual([]);
+  });
+
+  it("applied_deliveries with the first id closes it too, after repeated assigns", async () => {
+    const { connect, keys, store } = await setup();
+    const a = await connect(keys.a1.key_value);
+    await addLogin(a, X);
+    await addLogin(a, Y);
+    await useAccount(a, "x@x.com");
+    store.setExhausted(X, Date.now() + HOUR, Date.now());
+    const d1 = await assign(a);
+    await assign(a);
+    if (d1.type !== "use") throw new Error("not use");
+    a.send({ type: "heartbeat", accounts: { claude: Y }, applied_deliveries: { claude: d1.delivery_id } });
+    await sleep(150);
+    expect(store.getPendingMoves(keys.a1.key_id)).toEqual([]);
+  });
+
+  it("an owner's manual move to the account an automatic move targets gets its own id; x to y to x still works", async () => {
+    const { connect, keys, store } = await setup();
+    const a = await connect(keys.a1.key_value);
+    await addLogin(a, X);
+    await addLogin(a, Y);
+    await useAccount(a, "x@x.com");
+    store.setExhausted(X, Date.now() + HOUR, Date.now());
+    const auto = await assign(a); // automatic, to y
+    const manual = await move(a, "y@x.com"); // by hand, to the same y
+    if (auto.type !== "use" || manual.type !== "use") throw new Error("not use");
+    expect(manual.delivery_id).not.toBe(auto.delivery_id);
+    // The old automatic id no longer confirms anything; the manual one does.
+    a.send({ type: "ack", tool: "claude", account: Y, version: auto.version, delivery_id: auto.delivery_id });
+    await sleep(100);
+    expect(store.getPendingMoves(keys.a1.key_id)).toMatchObject([{ deliveryId: manual.delivery_id, manual: true }]);
+    await apply(a, manual);
+    expect(store.getAssignments(keys.a1.key_id)).toMatchObject([{ accountId: Y }]);
+    // and back to x, then y again: each change is its own delivery
+    store.setExhausted(X, 0, Date.now());
+    const backX = await move(a, "x@x.com");
+    const toY = await move(a, "y@x.com");
+    if (backX.type !== "use" || toY.type !== "use") throw new Error("not use");
+    expect(toY.delivery_id).not.toBe(backX.delivery_id);
+  });
+});
+
 describe("a move back to the recorded account", () => {
   it("is its own delivery while another move is pending, and a reconnect replays that one", async () => {
     const { connect, keys, store } = await setup();

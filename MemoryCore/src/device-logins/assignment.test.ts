@@ -324,6 +324,67 @@ describe("pending moves and delivery ids", () => {
   });
 });
 
+describe("a repeated choice keeps its delivery", () => {
+  it("a repeated assign while a move to y is pending returns the same delivery id, and that id still confirms it", () => {
+    const t = setup();
+    t.add("claude:a@x.com");
+    t.add("claude:b@x.com");
+    t.device("m1");
+    t.using("m1", "claude", "claude:a@x.com");
+    t.store.setExhausted("claude:a@x.com", NOW + HOUR); // the device has to leave a
+    const first = t.assigner.assign("m1", OWNER, "claude");
+    const second = t.assigner.assign("m1", OWNER, "claude");
+    const third = t.assigner.assign("m1", OWNER, "claude");
+    const d1 = first.kind === "use" ? first.deliveryId : undefined;
+    expect(d1).toBeTruthy();
+    expect(second.kind === "use" && second.deliveryId).toBe(d1);
+    expect(third.kind === "use" && third.deliveryId).toBe(d1);
+    expect(t.store.confirmMove("m1", d1!)).toMatchObject({ accountId: "claude:b@x.com" });
+    expect(t.store.getPendingMoves("m1")).toEqual([]);
+  });
+
+  it("a repeated manual move to the same account keeps its delivery id", () => {
+    const t = setup();
+    t.add("claude:a@x.com");
+    t.add("claude:b@x.com");
+    t.device("m1");
+    t.using("m1", "claude", "claude:a@x.com");
+    const one = t.assigner.move("m1", OWNER, "claude", "b@x.com");
+    const two = t.assigner.move("m1", OWNER, "claude", "b@x.com");
+    expect(one.ok && two.ok && two.deliveryId).toBe(one.ok ? one.deliveryId : "x");
+  });
+
+  it("a manual move to the account an automatic move already targets is a new delivery", () => {
+    const t = setup();
+    t.add("claude:a@x.com");
+    t.add("claude:b@x.com");
+    t.device("m1");
+    t.using("m1", "claude", "claude:a@x.com");
+    t.store.setExhausted("claude:a@x.com", NOW + HOUR);
+    const auto = t.assigner.assign("m1", OWNER, "claude"); // automatic, to b
+    const manual = t.assigner.move("m1", OWNER, "claude", "b@x.com"); // the owner now asks for b by hand
+    const autoId = auto.kind === "use" ? auto.deliveryId : "";
+    expect(manual.ok && manual.deliveryId).toBeTruthy();
+    expect(manual.ok && manual.deliveryId).not.toBe(autoId);
+    expect(t.store.getPendingMoves("m1")).toMatchObject([{ accountId: "claude:b@x.com", manual: true }]);
+    expect(t.store.confirmMove("m1", autoId!)).toBeNull(); // the automatic delivery is replaced
+  });
+
+  it("a choice that really changes gets a new delivery id", () => {
+    const t = setup();
+    for (const x of ["a", "b", "c"]) t.add(`claude:${x}@x.com`);
+    t.device("m1");
+    t.using("m1", "claude", "claude:a@x.com");
+    t.store.setExhausted("claude:a@x.com", NOW + HOUR);
+    const toB = t.assigner.assign("m1", OWNER, "claude");
+    t.store.setExhausted("claude:b@x.com", NOW + HOUR); // the pending target ran out too
+    const toC = t.assigner.assign("m1", OWNER, "claude");
+    expect(toB.kind === "use" && toB.account.id).toBe("claude:b@x.com");
+    expect(toC.kind === "use" && toC.account.id).toBe("claude:c@x.com");
+    expect(toC.kind === "use" && toC.deliveryId).not.toBe(toB.kind === "use" ? toB.deliveryId : "");
+  });
+});
+
 describe("quota observed time", () => {
   it("keeps the latest observed time and records it with the state", () => {
     const t = setup();

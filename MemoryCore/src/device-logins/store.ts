@@ -470,10 +470,14 @@ export class DeviceLoginStore {
     return r ? this.toMove(r) : null;
   }
 
-  /** Opens a move. The same account keeps its delivery id (a replay); another account gets a new one. */
+  /**
+   * Opens a move. The same account with the same kind (automatic or manual) keeps its delivery id, so a
+   * repeated request does not invalidate the delivery the device may already be acking. A different
+   * account, or the owner asking by hand for what an automatic move targets, is a new delivery.
+   */
   setPendingMove(deviceId: string, tool: DeviceLoginProvider, accountId: string, manual: boolean, nowMs: number): PendingMove {
     const existing = this.getPendingMove(deviceId, tool);
-    const deliveryId = existing && existing.accountId === accountId ? existing.deliveryId : randomUUID();
+    const deliveryId = existing && existing.accountId === accountId && existing.manual === manual ? existing.deliveryId : randomUUID();
     this.db.prepare(
       `INSERT INTO device_login_moves (device_id, tool, account_id, delivery_id, manual, created_at) VALUES (?,?,?,?,?,?)
        ON CONFLICT(device_id, tool) DO UPDATE SET account_id=excluded.account_id, delivery_id=excluded.delivery_id,
