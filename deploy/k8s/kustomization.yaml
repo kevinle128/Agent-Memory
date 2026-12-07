@@ -27,4 +27,4 @@ images:
   - name: ghcr.io/kevinle128/agent-memory-hub
     newTag: "1383be5"
   - name: ghcr.io/kevinle128/agent-memory-proxy
-    newTag: "1383be5"
+    newTag: "39866da"
