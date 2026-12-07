@@ -1,8 +1,10 @@
 name: Build and deploy
 
-# Each push to master builds the three images and pushes them to GHCR with the short
-# commit as tag. The deploy job then commits that tag to deploy/k8s/kustomization.yaml
-# on master; Argo CD syncs the K3s cluster common-dev from that file. The commit
+# Each push to master builds the images whose sources changed (see
+# .github/scripts/changed-services.sh) and pushes them to GHCR with the short commit as tag.
+# The deploy job then commits that tag, for the built services only, to
+# deploy/k8s/kustomization.yaml on master; Argo CD syncs the K3s cluster common-dev from that
+# file. A service that did not change keeps its tag, so its pod is not restarted. The commit
 # carries [skip ci], so it does not start another run.
 
 on:
@@ -14,6 +16,10 @@ on:
         description: Commit the new image tag to the manifests after the build
         type: boolean
         default: true
+      all:
+        description: Build and deploy all three services, not only the changed ones
+        type: boolean
+        default: false
 
 concurrency:
   group: deploy-master
@@ -24,24 +30,41 @@ permissions:
   packages: write
 
 jobs:
+  changes:
+    name: Find changed services
+    runs-on: ubuntu-latest
+    outputs:
+      services: ${{ steps.detect.outputs.services }}
+      matrix: ${{ steps.detect.outputs.matrix }}
+      any: ${{ steps.detect.outputs.any }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: detect
+        env:
+          FORCE_ALL: ${{ inputs.all || 'false' }}
+        run: |
+          set -euo pipefail
+          matrix="$(OUTPUT=matrix .github/scripts/changed-services.sh "${GITHUB_SHA}")"
+          services="$(jq -c '[.include[].service]' <<<"${matrix}")"
+          {
+            echo "matrix=${matrix}"
+            echo "services=${services}"
+            echo "any=$(jq 'length > 0' <<<"${services}")"
+          } >> "$GITHUB_OUTPUT"
+          echo "Services to build: ${services}"
+
   build:
     name: Build ${{ matrix.service }}
+    needs: changes
+    if: needs.changes.outputs.any == 'true'
     runs-on: ubuntu-latest
     outputs:
       revision: ${{ steps.rev.outputs.revision }}
     strategy:
       fail-fast: true
-      matrix:
-        include:
-          - service: core
-            context: ./MemoryCore
-            dockerfile: ./MemoryCore/Dockerfile
-          - service: hub
-            context: .
-            dockerfile: ./deploy/compose/Hub.Dockerfile
-          - service: proxy
-            context: ./MemoryProxy
-            dockerfile: ./deploy/compose/Proxy.Dockerfile
+      matrix: ${{ fromJSON(needs.changes.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
 
@@ -73,13 +96,14 @@ jobs:
 
   deploy:
     name: Commit image tag
-    needs: build
-    if: github.event_name == 'push' || inputs.deploy
+    needs: [changes, build]
+    if: needs.changes.outputs.any == 'true' && (github.event_name == 'push' || inputs.deploy)
     runs-on: ubuntu-latest
     permissions:
       contents: write
     env:
       REVISION: ${{ needs.build.outputs.revision }}
+      SERVICES: ${{ needs.changes.outputs.services }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -87,8 +111,11 @@ jobs:
       - name: Set the image tag in the manifests
         run: |
           set -euo pipefail
-          sed -i -E "s/^( *newTag: ).*/\1\"${REVISION}\"/" deploy/k8s/kustomization.yaml
-          test "$(grep -c "newTag: \"${REVISION}\"" deploy/k8s/kustomization.yaml)" -eq 3
+          # Each image entry is a "name:" line followed by its "newTag:" line.
+          for svc in $(jq -r '.[]' <<<"${SERVICES}"); do
+            sed -i -E "/name: .*agent-memory-${svc}\$/{n;s/^( *newTag: ).*/\1\"${REVISION}\"/}" deploy/k8s/kustomization.yaml
+            grep -A1 "agent-memory-${svc}\$" deploy/k8s/kustomization.yaml | grep -q "newTag: \"${REVISION}\""
+          done
           if git diff --quiet; then
             echo "tag ${REVISION} is already in the manifests"
             exit 0

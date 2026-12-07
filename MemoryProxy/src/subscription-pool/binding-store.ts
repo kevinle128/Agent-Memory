@@ -1,6 +1,8 @@
 /**
  * Session Binding store: which pool account a client session uses, and the round-robin cursor.
- * Both live in ProxyStorage, so they survive a proxy restart. One proxy replica is supported.
+ * Both live in ProxyStorage, so they survive a proxy restart. The writes are safe for the two pods
+ * of a rolling update on one SQLite file: the bind is put-if-absent, a rebind and the cursor are
+ * single atomic updates.
  *
  * A binding expires two days after the last request of the session. The expiry is checked on
  * read, because the storage sweeper works on its own schedule. Bindings sit in the `nottl`
@@ -10,6 +12,7 @@
 import { createHash } from "node:crypto";
 import type { ProxyStorage } from "../storage/proxy-storage.js";
 import { assertKeySegment } from "../storage/key-utils.js";
+import { mutateJSON } from "../storage/mutate-json.js";
 
 export const BINDING_TTL_MS = 2 * 24 * 3_600_000;
 
@@ -88,11 +91,22 @@ export async function bindSession(
   return { accountId: winner?.account_id ?? accountId, created: false };
 }
 
-/** Point the session at an account and refresh its lifetime. */
+/**
+ * Refresh the lifetime of a binding and keep the account stored now. A touch must not carry the
+ * account the caller read earlier: another pod may have switched the session since.
+ * A binding that is gone is not created again.
+ */
+export async function touchBinding(storage: ProxyStorage, key: string, now: number): Promise<void> {
+  await mutateJSON<SessionBinding>(storage, key, (stored) => (isBinding(stored) ? { ...stored, last_used_at: now } : undefined));
+}
+
+/** Point the session at another account (a switch or a reassignment) and refresh its lifetime. */
 export async function rebindSession(storage: ProxyStorage, key: string, accountId: string, now: number): Promise<void> {
-  const previous = await storage.getJSON<SessionBinding>(key);
-  const created_at = isBinding(previous) ? previous.created_at : now;
-  await storage.putJSON(key, { account_id: accountId, created_at, last_used_at: now } satisfies SessionBinding);
+  await mutateJSON<SessionBinding>(storage, key, (previous) => ({
+    account_id: accountId,
+    created_at: isBinding(previous) ? previous.created_at : now,
+    last_used_at: now,
+  }));
 }
 
 /** Live sessions per account for one instance and provider. Expired bindings are deleted. */
@@ -121,12 +135,20 @@ export async function getCursor(storage: ProxyStorage, spaceId: string, provider
   return stored && Number.isInteger(stored.cursor) && stored.cursor >= 0 ? stored.cursor : 0;
 }
 
-export async function setCursor(
+/**
+ * Move the cursor from the value a request read to the one it picked. If another request or pod
+ * moved it meanwhile, the cursor stays: it never goes back over a newer position.
+ */
+export async function advanceCursor(
   storage: ProxyStorage,
   spaceId: string,
   provider: string,
   groupId: string,
-  cursor: number,
+  from: number,
+  to: number,
 ): Promise<void> {
-  await storage.putJSON(cursorKey(spaceId, provider, groupId), { cursor });
+  await mutateJSON<{ cursor: number }>(storage, cursorKey(spaceId, provider, groupId), (stored) => {
+    const current = stored && Number.isInteger(stored.cursor) && stored.cursor >= 0 ? stored.cursor : 0;
+    return current === from ? { cursor: to } : undefined;
+  });
 }

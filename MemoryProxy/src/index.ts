@@ -9,7 +9,7 @@ if (!process.version.startsWith("v22.")) {
   process.exit(1);
 }
 
-import { attachCodexWebSocket } from "./pipeline/runners/codex-websocket.js";
+import { attachCodexWebSocket, drainCodexWebSockets } from "./pipeline/runners/codex-websocket.js";
 import { serve } from "@hono/node-server";
 import { buildConfig, parseArgv } from "./config.js";
 import { createApp } from "./server.js";
@@ -34,6 +34,7 @@ import { initSystemUsers } from "./systemUser.js";
 import { checkConnectivity } from "./connectivity.js";
 import { initProxyStorage, getEffectiveBackend } from "./storage/factory.js";
 import { flushPendingWrites, pendingWriteCount } from "./tdai/pending-writes.js";
+import { drainServer, resolveDrainMs } from "./shutdown-drain.js";
 import { startHookRecallLogCleanup } from "./db/hook-recall-log.js";
 import { installFetchDefaultHeaderFilter } from "./common/fetch-default-headers.js";
 
@@ -166,12 +167,25 @@ const httpServer = serve(
 attachCodexWebSocket(httpServer as import("node:http").Server, config);
 
 // ── Graceful shutdown ────────────────────────────────────────────────────────
-// L0 flush 顺序放在最前：streaming 场景 recordTdaiTurn 是 fire-and-forget，
-// pod rolling update 收到 SIGTERM 时 event loop 里可能还有 in-flight POST
-// 未落到 tdai kernel。先等它们跑完（10s 兜底），再关闭 langfuse/clickhouse/log。
-// k8s 默认 terminationGracePeriodSeconds=30s，10s 留出充足余量。
+// 1. Drain: stop listening and let in-flight requests (SSE streams included) finish, up to
+//    server.forwardTimeoutMs (the longest a request may run; PROXY_SHUTDOWN_DRAIN_MS overrides).
+//    k8s removes the pod from the Service endpoints before SIGTERM (after the preStop sleep), so no new request arrives during the drain; /health is not
+//    switched to failing because the closed listener already refuses new connections.
+//    The L0 flush below runs after the deadline too, whether the drain finished or was forced.
+// 2. L0 flush: streaming 场景 recordTdaiTurn 是 fire-and-forget，drain 结束后（包括刚结束的
+//    stream 产生的写入）再等 in-flight POST 落到 tdai kernel（10s 兜底），然后关闭 langfuse/clickhouse/log。
+// terminationGracePeriodSeconds in deploy/k8s/proxy.yaml must cover preStop + drain + flush.
+let shuttingDown = false;
 async function gracefulShutdown(signal: "SIGTERM" | "SIGINT"): Promise<void> {
-  log.info("server.shutdown", { signal });
+  if (shuttingDown) return;
+  shuttingDown = true;
+  const drainMs = resolveDrainMs(process.env.PROXY_SHUTDOWN_DRAIN_MS, config.server.forwardTimeoutMs);
+  log.info("server.shutdown", { signal, drainMs });
+  const draining = drainServer(httpServer as import("node:http").Server, drainMs);
+  // Open Codex sockets refuse new turns and close when their turn ends; they would hold the drain otherwise.
+  drainCodexWebSockets();
+  const { forced } = await draining;
+  if (forced) log.warn("server.shutdown.drain_deadline", { drainMs });
   const pending = pendingWriteCount();
   if (pending > 0) {
     log.info("server.shutdown.flush_l0", { pending });

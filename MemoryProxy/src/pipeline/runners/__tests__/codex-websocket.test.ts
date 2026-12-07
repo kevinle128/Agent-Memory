@@ -21,7 +21,9 @@ import {
   installFetch, makeApp, makeConfig, registerPoolTestSession, resetPoolState, useRealSessionTeams,
 } from "../../../subscription-pool/__tests__/test-harness.js";
 import { resetPoolRetryForTests } from "../../../subscription-pool/retry.js";
-import { attachCodexWebSocket, relay, sendableCloseCode } from "../codex-websocket.js";
+import {
+  __resetCodexWebSocketDrainForTests, attachCodexWebSocket, drainCodexWebSockets, relay, sendableCloseCode,
+} from "../codex-websocket.js";
 
 const SPACE = "sp-ws";
 const NOW = Date.now();
@@ -177,6 +179,7 @@ describe("codex WebSocket through the pool", () => {
   }
 
   afterEach(async () => {
+    __resetCodexWebSocketDrainForTests();
     proxy?.close();
     proxy = undefined;
     await provider?.close();
@@ -184,6 +187,60 @@ describe("codex WebSocket through the pool", () => {
     delete process.env.TDAI_PROXY_ACCESS_KEYS_FILE;
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  describe("shutdown", () => {
+    beforeEach(() => boot());
+
+    const closeCode = (ws: WebSocket): Promise<number> => new Promise((resolve) => ws.once("close", (code) => resolve(code)));
+
+    it("closes an idle socket with 1013 so the client reconnects", async () => {
+      const ws = await connect();
+      const closed = closeCode(ws);
+      drainCodexWebSockets();
+      expect(await closed).toBe(1013);
+    });
+
+    it("lets the turn in progress finish, then closes the socket", async () => {
+      let providerWs: WebSocket | undefined;
+      provider!.onCreate = (p) => { providerWs = p; p.send(JSON.stringify({ type: "response.created", response: { id: "resp_x" } })); };
+      const ws = await connect();
+      const seen: string[] = [];
+      ws.on("message", (d) => seen.push(JSON.parse(d.toString()).type));
+      const closed = closeCode(ws);
+      ws.send(FULL);
+      await vi.waitFor(() => expect(seen).toContain("response.created"));
+      drainCodexWebSockets();
+      await new Promise((r) => setTimeout(r, 100));
+      expect(ws.readyState).toBe(WebSocket.OPEN);
+      providerWs!.send(JSON.stringify({ type: "response.completed", response: { id: "resp_x" } }));
+      expect(await closed).toBe(1013);
+      expect(seen).toContain("response.completed"); // the end of the turn reached the client first
+    });
+
+    it("holds back a new turn during shutdown, lets the current one end, then closes with 1013", async () => {
+      let providerWs: WebSocket | undefined;
+      provider!.onCreate = (p) => { providerWs = p; p.send(JSON.stringify({ type: "response.created", response: { id: "resp_x" } })); };
+      const ws = await connect();
+      const seen: string[] = [];
+      ws.on("message", (d) => seen.push(JSON.parse(d.toString()).type));
+      const closed = closeCode(ws);
+      ws.send(FULL);
+      await vi.waitFor(() => expect(provider!.received).toHaveLength(1));
+      drainCodexWebSockets();
+      ws.send(FULL); // a second request while the first still runs
+      await new Promise((r) => setTimeout(r, 100));
+      expect(ws.readyState).toBe(WebSocket.OPEN); // the current turn is not cut
+      providerWs!.send(JSON.stringify({ type: "response.completed", response: { id: "resp_x" } }));
+      expect(await closed).toBe(1013);
+      expect(seen).toEqual(["response.created", "response.completed"]); // no reply to the held request
+      expect(provider!.received).toHaveLength(1); // the second request never reached the provider
+    });
+
+    it("refuses a new upgrade with 503", async () => {
+      drainCodexWebSockets();
+      await expect(connect()).rejects.toMatchObject({ status: 503 });
+    });
   });
 
   describe("handshake and frames", () => {
