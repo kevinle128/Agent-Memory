@@ -268,6 +268,8 @@ export interface UserKeyEntity {
 export interface UserKeyPublic {
   key_id: string;
   user_id: string;
+  /** "device" for a key the device-key issuing path marked; null otherwise. */
+  kind?: "device" | null;
   key_prefix: string;
   name?: string | null;
   status: UserKeyStatus;

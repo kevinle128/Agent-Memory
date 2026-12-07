@@ -192,7 +192,12 @@ export function createMetaFacade(deps: PanelDeps): MetaFacade {
         const data = (await call(
           instanceId,
           'user-key/create',
-          { user_id: userId, name: input.name.slice(0, KEY_NAME_MAX), expires_at: input.expiresAt.toISOString() },
+          {
+            user_id: userId,
+            name: input.name.slice(0, KEY_NAME_MAX),
+            expires_at: input.expiresAt.toISOString(),
+            ...(input.kind ? { kind: input.kind } : {}),
+          },
           true,
         )) as Row | null;
         const keyId = str(data?.key_id);
@@ -209,10 +214,16 @@ export function createMetaFacade(deps: PanelDeps): MetaFacade {
           user_id: str(data.user_id),
           status: str(data.status),
           expires_at: strOrNull(data.expires_at),
+          kind: data.kind === 'device' ? 'device' : null,
         };
       },
       async update(instanceId, keyId, input) {
-        await call(instanceId, 'user-key/update', { key_id: keyId, expires_at: input.expiresAt.toISOString() });
+        await call(instanceId, 'user-key/update', {
+          key_id: keyId,
+          ...(input.expiresAt ? { expires_at: input.expiresAt.toISOString() } : {}),
+          ...(input.expect ? { if_user_id: input.expect.userId, if_expires_at: input.expect.expiresAt } : {}),
+          ...(input.kind ? { kind: input.kind } : {}),
+        });
       },
       async revoke(instanceId, keyId) {
         await call(instanceId, 'user-key/revoke', { key_id: keyId });

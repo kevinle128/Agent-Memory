@@ -60,6 +60,21 @@ describe('key issuer', () => {
     expect(readFileSync(join(dir, 'devices.json'), 'utf8')).not.toContain(issued.userKey);
   });
 
+  it('marks a device key as a device key at Core, and never marks the web key', async () => {
+    const { core, issuer, user, clock } = await setup();
+    await issuer().issueWebKey('default', user.user_id);
+    const first = await issuer().issueDeviceKey('default', user.user_id, { installId: 'install-0001', deviceName: 'laptop', hasKey: false });
+    const creates = core.calls.filter((c) => c.action === 'user-key/create');
+    expect(creates[0]!.body).not.toHaveProperty('kind');
+    expect(creates[1]!.body).toMatchObject({ name: 'paseo:laptop', kind: 'device' });
+
+    // A renewal marks the key again, which also marks a key issued before the marker existed.
+    clock.now = new Date(clock.now.getTime() + DAY);
+    await issuer().issueDeviceKey('default', user.user_id, { installId: 'install-0001', deviceName: 'laptop', hasKey: true });
+    const updates = core.calls.filter((c) => c.action === 'user-key/update' && (c.body as { key_id?: string }).key_id === first.key_id);
+    expect(updates.at(-1)!.body).toMatchObject({ kind: 'device' });
+  });
+
   it('renews the same web key on the next login', async () => {
     const { core, clock, issuer, user, audit } = await setup();
     const first = await issuer().issueWebKey('default', user.user_id);

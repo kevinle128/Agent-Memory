@@ -68,6 +68,8 @@ import type { SeedProgress } from "../core/seed/types.js";
 import { handleV2Route, errorEnvelope, makeRequestId } from "./v2-router.js";
 import type { V2RouterDeps } from "./v2-router.js";
 import { handleV3MetaRoute, V3_PREFIX } from "../metadata/router/v3-meta-router.js";
+import { readDeviceLoginConfig, startDeviceLogins, type DeviceLoginService } from "../device-logins/index.js";
+import { DEVICE_REVOKE_PATH, DeviceGateway } from "../device-logins/gateway-glue.js";
 import { handleV3TaskSourceRoute } from "../metadata/router/v3-task-source-router.js";
 import { handleV3SessionRoute, V3_SESSION_ADD_PATH } from "./v3-session-router.js";
 import { handleInternalMetaRoute, V3_INTERNAL_PREFIX } from "../metadata/router/internal-meta-router.js";
@@ -79,6 +81,7 @@ import {
   MetadataStorePool,
   validateMetadataStartupConfig,
 } from "../metadata/store/factory.js";
+import { resolveSqliteDbPath } from "../metadata/store/db-name.js";
 import {
   maskMemorySystemUserKeyForLog,
   resolveMemorySystemUserConfig,
@@ -360,6 +363,9 @@ export class TdaiGateway {
   private metadataStorePool: MetadataStorePool | null = null;
   /** Subscription pool timers. Null when `SUBSCRIPTION_POOL_ENABLED=false` or before start. */
   private subscriptionPoolScheduler: SubscriptionPoolScheduler | null = null;
+  /** Device login store and channel. Null unless DEVICE_LOGINS_ENABLED is true. */
+  private deviceLogins: DeviceLoginService | null = null;
+  private deviceGateway: DeviceGateway | null = null;
   private analyticsChClientInstance: AnalyticsChClient | null | undefined = undefined; // undefined = not yet initialized
   private analyticsChInitPromise: Promise<void> | null = null;
   private memorySystemUserConfig: MemorySystemUserConfig | undefined;
@@ -823,6 +829,35 @@ export class TdaiGateway {
       });
       this.server!.on("error", reject);
     });
+    await this.startDeviceLoginsIfEnabled();
+  }
+
+  /** Starts the device login service behind its flag. A bad setting stops Core at start. */
+  private async startDeviceLoginsIfEnabled(): Promise<void> {
+    const config = readDeviceLoginConfig();
+    if (!config) return;
+    const metaConfig = validateMetadataStartupConfig(
+      this.config.deployMode, process.env, join(this.config.data.baseDir, "metadata"),
+    );
+    if (metaConfig.backend !== "sqlite") {
+      throw new Error("DEVICE_LOGINS_ENABLED needs the sqlite metadata backend");
+    }
+    const instanceId = this.config.instanceId ?? "default";
+    const dbPath = resolveSqliteDbPath(
+      metaConfig.sqliteBaseDir ?? join(this.config.data.baseDir, "metadata"), instanceId, metaConfig.mongoDbPrefix,
+    );
+    // The metadata store creates the file and its tables first, so both connections see one schema.
+    await this.ensureMetadataStore(instanceId);
+    const service = await startDeviceLogins({ dbPath, config, log: this.logger });
+    this.deviceLogins = service;
+    this.deviceGateway = new DeviceGateway({
+      service,
+      instanceId,
+      checkBearer: (req) => this.verifyAuth(req) === "ok",
+      getMetadataService: (id) => this.ensureMetadataService(id),
+      log: this.logger,
+    });
+    this.deviceGateway.attach(this.server!);
   }
 
   /**
@@ -903,6 +938,9 @@ export class TdaiGateway {
     this.subscriptionPoolScheduler?.stop();
     this.subscriptionPoolScheduler = null;
 
+    await this.deviceLogins?.stop().catch((e) => this.logger.warn(`[device-logins] stop failed: ${(e as Error).message}`));
+    this.deviceLogins = null;
+
     // 优雅关闭 OTel SDK（flush 剩余 Span/Log）
     try {
       await shutdownOTelSDK();
@@ -981,6 +1019,11 @@ export class TdaiGateway {
     }
 
     try {
+      // ── /v1/devices/revoke — device login revocation (only when the feature is on).
+      if (method === "POST" && pathname === DEVICE_REVOKE_PATH && this.deviceGateway) {
+        return await this.deviceGateway.handleRevoke(req, res, await parseJsonBody(req), sendJson);
+      }
+
       // ── /v2/instance/destroy — admin endpoint, gated by the v1-style
       //    Bearer apiKey only (no service-id / per-request envelope).
       //    When `server.apiKey` is unset this is open by default, matching

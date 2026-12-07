@@ -31,6 +31,8 @@ export interface FakeKey {
   status: 'active' | 'revoked';
   expires_at: string | null;
   isDefault: boolean;
+  /** The server-side device marker, set only by the issuing path. */
+  kind?: 'device';
 }
 interface FakeTeam {
   team_id: string;
@@ -180,17 +182,26 @@ export function createFakeCore(options: { now?: () => Date } = {}) {
         // Expired-but-active keys count toward the cap (metadata-service.ts:893-911).
         if (activeKeys(user.user_id).length >= maxActiveKeys()) throw bad('key_limit_exceeded: too many keys');
         const key = newKey(user.user_id, text(body.name), typeof body.expires_at === 'string' ? body.expires_at : null, false);
+        if (body.kind === 'device') key.kind = 'device';
         return { key_id: key.key_id, key_value: key.key_value, expires_at: key.expires_at };
       }
       case 'user-key/get': {
         const key = keys.get(text(body.key_id));
         if (!key) throw missing('user_key_not_found: no such key');
-        return { key_id: key.key_id, user_id: key.user_id, status: key.status, expires_at: key.expires_at, name: key.name };
+        return { key_id: key.key_id, user_id: key.user_id, status: key.status, expires_at: key.expires_at, name: key.name, kind: key.kind ?? null };
       }
       case 'user-key/update': {
         const key = keys.get(text(body.key_id));
         if (!key) throw missing('user_key_not_found: no such key');
+        // Compare-and-set, like Core: the owner, the active status and the expiry must still match.
+        if (body.if_user_id !== undefined) {
+          const expected = body.if_expires_at === undefined ? null : body.if_expires_at;
+          if (key.user_id !== body.if_user_id || key.status !== 'active' || key.expires_at !== expected) {
+            throw bad('user_key_conflict: the key changed');
+          }
+        }
         if (typeof body.expires_at === 'string') key.expires_at = body.expires_at;
+        if (body.kind === 'device') key.kind = 'device';
         return { key_id: key.key_id };
       }
       case 'user-key/revoke': {

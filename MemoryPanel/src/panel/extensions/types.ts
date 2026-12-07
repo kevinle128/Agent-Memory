@@ -129,13 +129,23 @@ export interface MetaFacade {
     create(
       instanceId: string,
       userId: string,
-      input: { name: string; expiresAt: Date },
+      input: { name: string; expiresAt: Date; /** Marks a device key; Core accepts it only from the system user. */ kind?: 'device' },
     ): Promise<{ key_id: string; key_value: string; expires_at: string | null }>;
     get(
       instanceId: string,
       keyId: string,
-    ): Promise<{ key_id: string; user_id: string; status: string; expires_at: string | null } | null>;
-    update(instanceId: string, keyId: string, input: { expiresAt: Date }): Promise<void>;
+    ): Promise<{ key_id: string; user_id: string; status: string; expires_at: string | null; kind: 'device' | null } | null>;
+    /** `expiresAt` is optional so a marker can be set without touching the expiry. */
+    update(
+      instanceId: string,
+      keyId: string,
+      input: {
+        expiresAt?: Date;
+        kind?: 'device';
+        /** Compare-and-set: Core applies the update only if the key still has this owner, is active and has this expiry (null: none). */
+        expect?: { userId: string; expiresAt: string | null };
+      },
+    ): Promise<void>;
     revoke(instanceId: string, keyId: string): Promise<void>;
   };
   sessions: {

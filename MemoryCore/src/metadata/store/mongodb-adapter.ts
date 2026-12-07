@@ -946,6 +946,24 @@ export class MongoMetadataStore implements IMetadataStore {
     return this.getUserKeyById(keyId);
   }
 
+  async updateUserKeyIf(
+    keyId: string,
+    expect: { user_id: string; expires_at: string | null },
+    patch: Partial<Pick<UserKeyEntity, "name" | "expires_at" | "metadata_json">>,
+  ): Promise<UserKeyEntity | null> {
+    const $set: Record<string, unknown> = {};
+    if (patch.name !== undefined) $set.name = patch.name;
+    if (patch.expires_at !== undefined) $set.expires_at = patch.expires_at;
+    if (patch.metadata_json !== undefined) $set.metadata_json = patch.metadata_json;
+    if (Object.keys($set).length === 0) return null;
+    // One filtered update; `expires_at: null` matches a missing or null field.
+    const r = await this.col("meta_user_keys").updateOne(
+      { key_id: keyId, user_id: expect.user_id, status: "active", expires_at: expect.expires_at } as Document,
+      { $set },
+    );
+    return r.matchedCount > 0 ? this.getUserKeyById(keyId) : null;
+  }
+
   async touchUserKeyUsage(keyId: string): Promise<void> {
     await this.col("meta_user_keys").updateOne({ key_id: keyId } as Document, { $set: { last_used_at: nowIso() } });
   }
