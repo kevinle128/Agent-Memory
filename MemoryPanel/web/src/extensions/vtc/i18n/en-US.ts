@@ -6,6 +6,7 @@ export const enUS: Record<string, string> = {
   'accounts.lead':
     'Subscription logins kept for you. Each machine uses one account per tool and moves to another one when the quota runs out. No token is shown here.',
   'accounts.loadFailed': 'The accounts could not be loaded.',
+  'accounts.featureOff': 'Account sharing is turned off on this server. Ask the operator to turn on device logins.',
   'accounts.empty': 'No account has been uploaded yet. Log in to a tool on a machine with the Agent Memory plugin.',
   'accounts.section': 'Accounts',
   'accounts.col.account': 'Account',

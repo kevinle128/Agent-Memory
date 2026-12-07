@@ -144,6 +144,8 @@ export interface DeviceView {
 export interface MetaFacade {
   /** Core's device login routes, called as the system user on behalf of one user. */
   devices: {
+    /** Whether Core has device logins on. False also when Core cannot answer or does not know the route. */
+    status(instanceId: string): Promise<boolean>;
     overview(instanceId: string, userId: string): Promise<{ accounts: DeviceAccountView[]; devices: DeviceView[] }>;
     setAccountEnabled(instanceId: string, userId: string, account: string, enabled: boolean): Promise<void>;
     revoke(instanceId: string, userId: string, deviceId: string): Promise<void>;

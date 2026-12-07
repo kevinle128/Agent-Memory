@@ -45,6 +45,15 @@ describe("device logins flag on", () => {
       delete process.env.DEVICE_LOGIN_KEYS;
     });
 
+    it("answers the status route with enabled=true", async () => {
+      const res = await fetch(`${baseUrl}/v1/devices/status`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${gatewayKey}`, "x-tdai-service-id": "default", "content-type": "application/json" },
+        body: "{}",
+      });
+      expect(await res.json()).toMatchObject({ code: 0, data: { enabled: true } });
+    });
+
     it("serves the device channel path, and no other upgrade path", async () => {
       const auth = { authorization: `Bearer ${gatewayKey}`, "x-tdai-service-id": "default" };
       expect(await upgrade(baseUrl, "/v1/devices/connect", auth)).toBe(401); // no device key

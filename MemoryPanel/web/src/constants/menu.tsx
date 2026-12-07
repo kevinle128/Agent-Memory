@@ -19,7 +19,7 @@ import {
 } from 'tea-icons-react';
 // Relative on purpose: the Panel test suite loads this file and has no '@' alias.
 import { buildCatalog, type CatalogEntry } from '../extensions/catalog';
-import { WEB_EXTENSIONS, useEnabledExtensions } from '../extensions/registry';
+import { WEB_EXTENSIONS, useAdvertisedPages, useEnabledExtensions } from '../extensions/registry';
 import type { ExtPageId, MenuGroupKey } from '../extensions/types';
 
 export type { ExtPageId } from '../extensions/types';
@@ -170,6 +170,7 @@ export interface PageCatalogItem {
 export function usePageCatalog(): PageCatalogItem[] {
   const { t } = useTranslation();
   const enabled = useEnabledExtensions();
+  const advertised = useAdvertisedPages();
   return useMemo(() => {
     const meta = corePageMeta(t);
     const coreItems: PageCatalogItem[] = (Object.keys(meta) as CorePageId[]).map((id) => {
@@ -196,6 +197,7 @@ export function usePageCatalog(): PageCatalogItem[] {
       coreItems.map((item) => item.entry),
       WEB_EXTENSIONS,
       enabled ?? [],
+      advertised,
     );
     const items = [...coreItems];
     for (const entry of entries) {
@@ -216,7 +218,7 @@ export function usePageCatalog(): PageCatalogItem[] {
       });
     }
     return items;
-  }, [t, enabled]);
+  }, [t, enabled, advertised]);
 }
 
 /** 分组图标（工作台 / 可观测 / 组织与权限 / 资产管理） */

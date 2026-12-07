@@ -65,6 +65,8 @@ export function registerDevicesRoutes(api: Hono, deps: DevicesRouteDeps): void {
     });
   }
 
+  route('/devices/status', emptyBody, async () => ({ enabled: await meta.devices.status(deps.instanceId) }));
+
   route('/devices/overview', emptyBody, (_input, userId) => meta.devices.overview(deps.instanceId, userId));
 
   route('/devices/account', accountBody, async (input, userId) => {

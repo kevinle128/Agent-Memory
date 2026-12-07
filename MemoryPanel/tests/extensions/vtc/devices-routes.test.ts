@@ -167,3 +167,21 @@ describe('Panel account page: enable, disable and revoke', () => {
     void headersFor;
   });
 });
+
+describe('Panel account page: feature status', () => {
+  it('reports whether Core has device logins on', async () => {
+    const { core, alice } = seed();
+    const { app } = await buildVtcApp({ core });
+    expect((await post(app, '/devices/status', {}, alice.default_key_value)).body.data).toEqual({ enabled: true });
+    core.setDevicesEnabled(false);
+    expect((await post(app, '/devices/status', {}, alice.default_key_value)).body.data).toEqual({ enabled: false });
+  });
+
+  it('reports off when Core cannot answer, and needs a signed-in user', async () => {
+    const { core, alice } = seed();
+    const { app } = await buildVtcApp({ core });
+    core.setDevicesDown(true);
+    expect((await post(app, '/devices/status', {}, alice.default_key_value)).body.data).toEqual({ enabled: false });
+    expect((await post(app, '/devices/status', {}, null)).status).toBe(401);
+  });
+});

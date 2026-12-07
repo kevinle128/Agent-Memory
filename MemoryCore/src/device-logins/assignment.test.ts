@@ -55,7 +55,9 @@ describe("assign order", () => {
     t.device("m1");
     const r = t.assigner.assign("m1", OWNER, "claude");
     expect(accountOf(r)).toBe("claude:a@x.com");
-    expect(t.store.getAssignments("m1")).toMatchObject([{ tool: "claude", accountId: "claude:a@x.com" }]);
+    expect(t.store.getPendingMoves("m1")).toMatchObject([{ tool: "claude", accountId: "claude:a@x.com", manual: false }]);
+    // The account is "used" only when the device confirms it, not when it is chosen.
+    expect(t.store.getAssignments("m1")).toEqual([]);
   });
 
   it("picks the account most devices use when several are used by others", () => {
@@ -146,7 +148,8 @@ describe("none available", () => {
     t.store.setExhausted("claude:b@x.com", NOW + 2 * HOUR);
     const r = t.assigner.assign("m1", OWNER, "claude");
     expect(r).toEqual({ kind: "none", earliestResetAt: NOW + 2 * HOUR });
-    expect(t.store.getAssignments("m1")).toMatchObject([{ accountId: "claude:a@x.com" }]);
+    expect(t.store.getAssignments("m1")).toMatchObject([{ accountId: "claude:a@x.com" }]); // used, unchanged
+    expect(t.store.getPendingMoves("m1")).toEqual([]);
   });
 
   it("does not flap: after resets the device stays on the account it moved to", () => {
@@ -189,7 +192,7 @@ describe("move by email", () => {
     t.using("m1", "claude", "claude:a@x.com");
     const r = t.assigner.move("m1", OWNER, "claude", "B@X.com");
     expect(r).toMatchObject({ ok: true, account: { id: "claude:b@x.com" } });
-    expect(t.store.getAssignments("m1")).toMatchObject([{ accountId: "claude:b@x.com" }]);
+    expect(t.store.getPendingMoves("m1")).toMatchObject([{ accountId: "claude:b@x.com", manual: true }]);
   });
 
   it("rejects an unknown email, another owner's account and an account of another tool", () => {
@@ -224,18 +227,86 @@ describe("move by email", () => {
   });
 });
 
-describe("use and ack records", () => {
-  it("keeps the delivery open until the device acks that version", () => {
+describe("pending moves and delivery ids", () => {
+  it("opens a move with a delivery id, keeps the id for the same account and issues a new one for another", () => {
     const t = setup();
     t.add("claude:a@x.com");
-    t.device("m1");
-    t.assigner.assign("m1", OWNER, "claude");
-    expect(t.store.getAssignments("m1")[0]).toMatchObject({ ackedVersion: null });
-    t.store.markUseAcked("m1", "claude", "claude:a@x.com", 1);
-    expect(t.store.getAssignments("m1")[0]).toMatchObject({ ackedVersion: 1 });
-    // A move to another account opens a new delivery.
     t.add("claude:b@x.com");
+    t.device("m1");
+    const first = t.assigner.assign("m1", OWNER, "claude");
+    const again = t.assigner.assign("m1", OWNER, "claude");
+    expect(first.kind === "use" && first.deliveryId).toBeTruthy();
+    expect(again.kind === "use" && again.deliveryId).toBe(first.kind === "use" ? first.deliveryId : "");
+    const moved = t.assigner.move("m1", OWNER, "claude", "b@x.com");
+    expect(moved.ok && moved.deliveryId).toBeTruthy();
+    expect(moved.ok && moved.deliveryId).not.toBe(first.kind === "use" ? first.deliveryId : "");
+  });
+
+  it("opens no move for the account the device already uses, and drops an older pending one", () => {
+    const t = setup();
+    t.add("claude:a@x.com");
+    t.add("claude:b@x.com");
+    t.device("m1");
+    t.using("m1", "claude", "claude:a@x.com");
     t.assigner.move("m1", OWNER, "claude", "b@x.com");
-    expect(t.store.getAssignments("m1")[0]).toMatchObject({ accountId: "claude:b@x.com", ackedVersion: null });
+    expect(t.store.getPendingMoves("m1")).toHaveLength(1);
+    const back = t.assigner.move("m1", OWNER, "claude", "a@x.com"); // back to what it already uses
+    expect(back.ok).toBe(true);
+    expect(back.ok && back.deliveryId).toBeUndefined();
+    expect(t.store.getPendingMoves("m1")).toEqual([]);
+  });
+
+  it("confirms a move only with its own delivery id: a stale id changes nothing", () => {
+    const t = setup();
+    for (const x of ["a", "b", "c"]) t.add(`claude:${x}@x.com`);
+    t.device("m1");
+    t.using("m1", "claude", "claude:a@x.com");
+    const d1 = t.assigner.move("m1", OWNER, "claude", "b@x.com");
+    t.assigner.move("m1", OWNER, "claude", "c@x.com");
+    const d3 = t.assigner.move("m1", OWNER, "claude", "b@x.com"); // b again, with a new id
+    const id1 = d1.ok ? d1.deliveryId! : "";
+    const id3 = d3.ok ? d3.deliveryId! : "";
+    expect(id3).not.toBe(id1);
+    expect(t.store.confirmMove("m1", id1)).toBeNull(); // the first delivery of b is stale
+    expect(t.store.getAssignments("m1")).toMatchObject([{ accountId: "claude:a@x.com" }]);
+    expect(t.store.getPendingMoves("m1")).toMatchObject([{ accountId: "claude:b@x.com", deliveryId: id3 }]);
+    expect(t.store.confirmMove("m1", id3)).toMatchObject({ accountId: "claude:b@x.com" });
+    expect(t.store.getAssignments("m1")).toMatchObject([{ accountId: "claude:b@x.com" }]);
+    expect(t.store.getPendingMoves("m1")).toEqual([]);
+  });
+
+  it("answers with the pending target while it is still usable, and chooses again when it is not", () => {
+    const t = setup();
+    t.add("claude:a@x.com");
+    t.add("claude:b@x.com");
+    t.device("m1");
+    t.using("m1", "claude", "claude:a@x.com");
+    t.store.setExhausted("claude:a@x.com", NOW + HOUR); // the device must leave a
+    const first = t.assigner.assign("m1", OWNER, "claude");
+    expect(accountOf(first)).toBe("claude:b@x.com");
+    expect(accountOf(t.assigner.assign("m1", OWNER, "claude"))).toBe("claude:b@x.com");
+    t.store.setEnabled("claude:b@x.com", false, "owner");
+    expect(t.assigner.assign("m1", OWNER, "claude")).toMatchObject({ kind: "none" });
+    expect(t.store.getPendingMoves("m1")).toEqual([]);
+  });
+
+  it("prefers an account other devices use, not one that is only pending for them", () => {
+    const t = setup();
+    t.add("claude:a@x.com");
+    t.add("claude:b@x.com");
+    t.device("m1");
+    t.device("m2");
+    t.using("m1", "claude", "claude:b@x.com"); // in use
+    t.store.setPendingMove("m1", "claude", "claude:a@x.com", false, NOW); // a is only waiting for m1
+    expect(accountOf(t.assigner.assign("m2", OWNER, "claude"))).toBe("claude:b@x.com");
+  });
+});
+
+describe("quota observed time", () => {
+  it("keeps the latest observed time and records it with the state", () => {
+    const t = setup();
+    t.add("claude:a@x.com");
+    t.store.setExhausted("claude:a@x.com", NOW + HOUR, NOW);
+    expect(t.store.getAccount("claude:a@x.com")).toMatchObject({ exhaustedUntilMs: NOW + HOUR, quotaObservedAtMs: NOW });
   });
 });

@@ -26,6 +26,8 @@ export default function AccountsPage() {
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
   const [loading, setLoading] = useState(true);
   const [failed, setFailed] = useState(false);
+  // null while the status is unknown; false shows the "feature off" notice instead of the tables.
+  const [enabled, setEnabled] = useState<boolean | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [revoking, setRevoking] = useState<DeviceInfo | null>(null);
 
@@ -37,6 +39,14 @@ export default function AccountsPage() {
     setLoading(true);
     setFailed(false);
     try {
+      const on = await devicesApi.status();
+      if (seq !== reloadSeq.current) return;
+      setEnabled(on);
+      if (!on) {
+        setAccounts([]);
+        setDevices([]);
+        return;
+      }
       const result = await devicesApi.overview();
       if (seq === reloadSeq.current) {
         setAccounts(result.accounts);
@@ -189,6 +199,11 @@ export default function AccountsPage() {
       <Text theme="weak" parent="p">
         {t('accounts.lead')}
       </Text>
+      {enabled === false && (
+        <Alert type="warning" style={{ marginBottom: 12 }}>
+          {t('accounts.featureOff')}
+        </Alert>
+      )}
       {failed && (
         <Alert type="error" style={{ marginBottom: 12 }}>
           {t('accounts.loadFailed')}
@@ -199,6 +214,8 @@ export default function AccountsPage() {
           {needLogin.map((a) => `${a.label || a.email}: ${t('accounts.needsLogin')}`).join(' · ')}
         </Alert>
       )}
+      {enabled !== false && (
+      <>
       <Card>
         <Card.Body title={t('accounts.section')}>
           <Table
@@ -219,6 +236,8 @@ export default function AccountsPage() {
           />
         </Card.Body>
       </Card>
+      </>
+      )}
       {revoking && (
         <Modal visible caption={t('devices.revoke.title')} size="m" onClose={() => (busy ? undefined : setRevoking(null))}>
           <Modal.Body>

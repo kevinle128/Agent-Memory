@@ -128,7 +128,7 @@ export function createMetaFacade(deps: PanelDeps): MetaFacade {
   async function deviceCall(instanceId: string, action: string, userId: string, body: Record<string, unknown> = {}): Promise<unknown> {
     const envelope = await deps.kernelHttp.postEnvelope(
       `/v1/devices/${action}`,
-      { acting_user_id: userId, ...body },
+      { ...(userId ? { acting_user_id: userId } : {}), ...body },
       toKernelCredentials(context(instanceId), { timeoutMs: deps.config.metadataRemoteTimeoutMs }, {}),
       { logBodies: false },
     );
@@ -139,6 +139,14 @@ export function createMetaFacade(deps: PanelDeps): MetaFacade {
 
   return {
     devices: {
+      async status(instanceId) {
+        try {
+          const data = (await deviceCall(instanceId, 'status', '')) as Row | null;
+          return data?.enabled === true;
+        } catch {
+          return false;
+        }
+      },
       async overview(instanceId, userId) {
         const data = (await deviceCall(instanceId, 'overview', userId)) as Row | null;
         const list = (key: string): Row[] => (Array.isArray(data?.[key]) ? (data![key] as Row[]) : []);

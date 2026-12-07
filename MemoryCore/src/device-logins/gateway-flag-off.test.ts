@@ -25,6 +25,12 @@ describe("device logins flag off", () => {
     expect(r.status).toBe(404);
   });
 
+  it("answers the status route with enabled=false, so the Panel can hide the Accounts page", async () => {
+    const r = await post("/v1/devices/status", {});
+    expect(r.status).toBe(200);
+    expect(r.body).toMatchObject({ code: 0, data: { enabled: false } });
+  });
+
   it("closes a WebSocket upgrade", async () => {
     const status = await new Promise<number>((resolve) => {
       const req = http.request(`${baseUrl}/v1/devices/connect`, {

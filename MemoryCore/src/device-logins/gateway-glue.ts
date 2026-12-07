@@ -117,6 +117,9 @@ export class DeviceGateway {
       if (!auth.ok || !auth.ctx?.userId) return reply(401, "unauthorized", "invalid user key");
       const callerKey = service.store.resolveDeviceKey(userKey, Date.now());
       const isDeviceCaller = !!callerKey?.isDevice && callerKey.userId === auth.ctx.userId;
+      // A device blocked here (its revoke closed the channel, but Core's key may still be live) gets nothing.
+      // The owner's or an admin's key is not a device key, so the revoke can still be retried with it.
+      if (isDeviceCaller && service.store.isRevoked(callerKey!.keyId)) return reply(403, "device_revoked", "this device was revoked");
       // The user whose data this call may touch.
       const acting = str("acting_user_id");
       if (acting && !auth.ctx.isSystemAdmin) return reply(403, "forbidden", "acting_user_id is for system admins");
@@ -138,6 +141,7 @@ export class DeviceGateway {
         if (!target) { reply(404, "device_not_found", "no such device"); return null; }
         if (!target.isDevice) { reply(400, "not_a_device_key", "that key is not a device key"); return null; }
         if (target.userId !== effectiveUser) { reply(403, "forbidden", "not a device of this user"); return null; }
+        if (service.store.isRevoked(deviceId)) { reply(403, "device_revoked", "this device was revoked"); return null; }
         // A device that reaches Core only over HTTP still needs a device row for the owner's overview.
         service.store.upsertDevice(deviceId, target.userId, "", Date.now());
         return { deviceId };
@@ -146,8 +150,8 @@ export class DeviceGateway {
         const t = str("tool");
         return t === "claude" || t === "codex" || t === "agy" ? t : null;
       };
-      const useData = (tool: string, a: { id: string; email: string; version: number }) =>
-        ({ result: "use", tool, account: a.id, email: a.email, version: a.version });
+      const useData = (tool: string, a: { id: string; email: string; version: number }, deliveryId?: string) =>
+        ({ result: "use", tool, account: a.id, email: a.email, version: a.version, delivery_id: deliveryId ?? null });
 
       switch (path) {
         case "current": {
@@ -162,8 +166,8 @@ export class DeviceGateway {
           if (!d) return;
           const r = service.assign(d.deviceId, effectiveUser, tool);
           if (r.kind === "none") return ok({ result: "none", tool, earliest_reset_at: r.earliestResetAt });
-          service.sendUse(d.deviceId, tool, r.account);
-          return ok(useData(tool, r.account));
+          service.sendUse(d.deviceId, tool, r.account, r.deliveryId);
+          return ok(useData(tool, r.account, r.deliveryId));
         }
         case "move": {
           const tool = toolOf();
@@ -173,9 +177,11 @@ export class DeviceGateway {
           if (!d) return;
           const r = service.move(d.deviceId, effectiveUser, tool, email);
           if (!r.ok) return reply(r.reason === "account_not_found" ? 404 : 409, r.reason, "cannot move to that account");
-          service.sendUse(d.deviceId, tool, r.account);
-          return ok(useData(tool, r.account));
+          service.sendUse(d.deviceId, tool, r.account, r.deliveryId);
+          return ok(useData(tool, r.account, r.deliveryId));
         }
+        case "status":
+          return ok({ enabled: true });
         case "overview":
           return ok(service.overview(effectiveUser));
         case "account": {

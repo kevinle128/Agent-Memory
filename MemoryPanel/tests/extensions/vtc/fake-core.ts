@@ -282,10 +282,12 @@ export function createFakeCore(options: { now?: () => Date } = {}) {
   // so a test can prove the Panel drops what the browser must never see.
   const deviceRows = new Map<string, { accounts: Array<Record<string, unknown>>; devices: Array<Record<string, unknown>> }>();
   let devicesDown = false;
+  let devicesEnabled = true;
   function deviceRoute(action: string, body: Record<string, unknown>, userKey: string | undefined) {
     calls.push({ action: `devices/${action}`, body, ...(userKey ? { userKey } : {}) });
     const reply = (code: number, message: string, data: unknown = null) => ({ code, message, request_id: 'req', data });
     if (devicesDown) return reply(503, 'core_unavailable: cannot read the key table');
+    if (action === 'status') return reply(0, 'ok', { enabled: devicesEnabled });
     if (userKey !== FAKE_API_KEY) return reply(403, 'forbidden: acting_user_id is for system admins');
     const acting = text(body.acting_user_id);
     const mine = deviceRows.get(acting) ?? { accounts: [], devices: [] };
@@ -432,6 +434,10 @@ export function createFakeCore(options: { now?: () => Date } = {}) {
     },
     deviceRowsOf(userId: string) {
       return deviceRows.get(userId);
+    },
+    /** Core's DEVICE_LOGINS_ENABLED flag, as its status route reports it. */
+    setDevicesEnabled(enabled: boolean): void {
+      devicesEnabled = enabled;
     },
     /** Makes Core's device routes answer 503. */
     setDevicesDown(down: boolean): void {

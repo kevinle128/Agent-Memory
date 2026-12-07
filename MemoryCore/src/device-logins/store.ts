@@ -4,6 +4,7 @@
  * with AES-256-GCM before they reach a row. Every login has an owner user.
  */
 
+import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
@@ -31,15 +32,25 @@ export interface LoginAccount {
   keyId: string;
   /** The provider said the quota is used up until this time (ms); 0 when it is not exhausted. */
   exhaustedUntilMs: number;
+  /** When the newest quota report was observed (device time of the provider's reply, ms); older reports are ignored. */
+  quotaObservedAtMs: number;
 }
 
-/** The account a device uses for a tool, and whether the device confirmed the last `use` message. */
+/** The account a device really uses for a tool: what it reported, or what it confirmed after a `use`. */
 export interface AssignmentRow {
   deviceId: string;
   tool: DeviceLoginProvider;
   accountId: string;
-  /** Version the device acked for this account, or null while the `use` is not confirmed. */
-  ackedVersion: number | null;
+}
+
+/** A move that was sent to a device and is not confirmed yet. Each delivery has its own id; only that id confirms it. */
+export interface PendingMove {
+  deviceId: string;
+  tool: DeviceLoginProvider;
+  accountId: string;
+  deliveryId: string;
+  /** The owner asked for it (`move`): the replay keeps the manual rule, and a failed replay is reported as a failed move. */
+  manual: boolean;
 }
 
 export interface DeviceRow {
@@ -124,6 +135,7 @@ export class DeviceLoginStore {
         state TEXT NOT NULL DEFAULT 'fresh',
         needs_rotate INTEGER NOT NULL DEFAULT 0,
         exhausted_until INTEGER NOT NULL DEFAULT 0,
+        quota_observed_at INTEGER NOT NULL DEFAULT 0,
         updated_at INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS device_login_pending (
@@ -156,8 +168,16 @@ export class DeviceLoginStore {
         device_id TEXT NOT NULL,
         tool TEXT NOT NULL,
         account_id TEXT NOT NULL,
-        acked_version INTEGER,
         updated_at INTEGER NOT NULL,
+        PRIMARY KEY (device_id, tool)
+      );
+      CREATE TABLE IF NOT EXISTS device_login_moves (
+        device_id TEXT NOT NULL,
+        tool TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        delivery_id TEXT NOT NULL,
+        manual INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
         PRIMARY KEY (device_id, tool)
       );
     `);
@@ -165,6 +185,9 @@ export class DeviceLoginStore {
     const cols = this.db.prepare("PRAGMA table_info(device_login_accounts)").all().map((r) => r.name as string);
     if (!cols.includes("exhausted_until")) {
       this.db.exec("ALTER TABLE device_login_accounts ADD COLUMN exhausted_until INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!cols.includes("quota_observed_at")) {
+      this.db.exec("ALTER TABLE device_login_accounts ADD COLUMN quota_observed_at INTEGER NOT NULL DEFAULT 0");
     }
   }
 
@@ -202,6 +225,7 @@ export class DeviceLoginStore {
       needsRotate: r.needs_rotate === 1,
       keyId: r.key_id as string,
       exhaustedUntilMs: (r.exhausted_until as number | undefined) ?? 0,
+      quotaObservedAtMs: (r.quota_observed_at as number | undefined) ?? 0,
     };
   }
 
@@ -288,9 +312,10 @@ export class DeviceLoginStore {
     this.db.prepare("UPDATE device_login_accounts SET needs_rotate=? WHERE id=?").run(value ? 1 : 0, id);
   }
 
-  /** Records the provider's "quota used up" state until `untilMs`; 0 clears it. */
-  setExhausted(id: string, untilMs: number): void {
-    this.db.prepare("UPDATE device_login_accounts SET exhausted_until=? WHERE id=?").run(untilMs, id);
+  /** Records the provider's "quota used up" state until `untilMs` (0 clears it), and when that was observed. */
+  setExhausted(id: string, untilMs: number, observedAtMs?: number): void {
+    this.db.prepare("UPDATE device_login_accounts SET exhausted_until=?, quota_observed_at=COALESCE(?, quota_observed_at) WHERE id=?")
+      .run(untilMs, observedAtMs ?? null, id);
   }
 
   setEnabled(id: string, enabled: boolean, reason = ""): void {
@@ -409,12 +434,7 @@ export class DeviceLoginStore {
   // ---- assignments: the account a device uses per tool ----
 
   private toAssignment(r: Record<string, unknown>): AssignmentRow {
-    return {
-      deviceId: r.device_id as string,
-      tool: r.tool as DeviceLoginProvider,
-      accountId: r.account_id as string,
-      ackedVersion: (r.acked_version as number | null) ?? null,
-    };
+    return { deviceId: r.device_id as string, tool: r.tool as DeviceLoginProvider, accountId: r.account_id as string };
   }
 
   getAssignments(deviceId: string): AssignmentRow[] {
@@ -422,20 +442,64 @@ export class DeviceLoginStore {
       .all(deviceId).map((r) => this.toAssignment(r));
   }
 
-  /** Records the account a device uses for a tool. A new account opens a delivery (no ack yet); the same account changes nothing. */
+  /** Records the account a device really uses for a tool. The same account changes nothing. */
   setAssignment(deviceId: string, tool: DeviceLoginProvider, accountId: string, nowMs: number): void {
     const existing = this.db.prepare("SELECT account_id FROM device_login_assignments WHERE device_id=? AND tool=?").get(deviceId, tool);
     if (existing?.account_id === accountId) return;
     this.db.prepare(
-      `INSERT INTO device_login_assignments (device_id, tool, account_id, acked_version, updated_at) VALUES (?,?,?,NULL,?)
-       ON CONFLICT(device_id, tool) DO UPDATE SET account_id=excluded.account_id, acked_version=NULL, updated_at=excluded.updated_at`,
+      `INSERT INTO device_login_assignments (device_id, tool, account_id, updated_at) VALUES (?,?,?,?)
+       ON CONFLICT(device_id, tool) DO UPDATE SET account_id=excluded.account_id, updated_at=excluded.updated_at`,
     ).run(deviceId, tool, accountId, nowMs);
   }
 
-  /** The device confirmed it applies this account at this version. */
-  markUseAcked(deviceId: string, tool: DeviceLoginProvider, accountId: string, version: number): void {
-    this.db.prepare("UPDATE device_login_assignments SET acked_version=? WHERE device_id=? AND tool=? AND account_id=?")
-      .run(version, deviceId, tool, accountId);
+  // ---- pending moves: a `use` sent and not confirmed yet ----
+
+  private toMove(r: Record<string, unknown>): PendingMove {
+    return {
+      deviceId: r.device_id as string, tool: r.tool as DeviceLoginProvider, accountId: r.account_id as string,
+      deliveryId: r.delivery_id as string, manual: r.manual === 1,
+    };
+  }
+
+  getPendingMoves(deviceId: string): PendingMove[] {
+    return this.db.prepare("SELECT * FROM device_login_moves WHERE device_id=? ORDER BY tool").all(deviceId).map((r) => this.toMove(r));
+  }
+
+  getPendingMove(deviceId: string, tool: DeviceLoginProvider): PendingMove | null {
+    const r = this.db.prepare("SELECT * FROM device_login_moves WHERE device_id=? AND tool=?").get(deviceId, tool);
+    return r ? this.toMove(r) : null;
+  }
+
+  /** Opens a move. The same account keeps its delivery id (a replay); another account gets a new one. */
+  setPendingMove(deviceId: string, tool: DeviceLoginProvider, accountId: string, manual: boolean, nowMs: number): PendingMove {
+    const existing = this.getPendingMove(deviceId, tool);
+    const deliveryId = existing && existing.accountId === accountId ? existing.deliveryId : randomUUID();
+    this.db.prepare(
+      `INSERT INTO device_login_moves (device_id, tool, account_id, delivery_id, manual, created_at) VALUES (?,?,?,?,?,?)
+       ON CONFLICT(device_id, tool) DO UPDATE SET account_id=excluded.account_id, delivery_id=excluded.delivery_id,
+         manual=excluded.manual, created_at=CASE WHEN device_login_moves.delivery_id = excluded.delivery_id THEN device_login_moves.created_at ELSE excluded.created_at END`,
+    ).run(deviceId, tool, accountId, deliveryId, manual ? 1 : 0, nowMs);
+    return { deviceId, tool, accountId, deliveryId, manual };
+  }
+
+  clearPendingMove(deviceId: string, tool: DeviceLoginProvider): void {
+    this.db.prepare("DELETE FROM device_login_moves WHERE device_id=? AND tool=?").run(deviceId, tool);
+  }
+
+  /**
+   * The device confirmed a delivery. Only the pending move with exactly this delivery id counts: an
+   * older delivery of the same account (X to Y to X) or an ack with no id changes nothing. On a match the
+   * account becomes the one the device uses and the move is closed, in one transaction.
+   */
+  confirmMove(deviceId: string, deliveryId: string, nowMs = Date.now()): PendingMove | null {
+    return this.tx(() => {
+      const r = this.db.prepare("SELECT * FROM device_login_moves WHERE device_id=? AND delivery_id=?").get(deviceId, deliveryId);
+      if (!r) return null;
+      const move = this.toMove(r);
+      this.setAssignment(deviceId, move.tool, move.accountId, nowMs);
+      this.clearPendingMove(deviceId, move.tool);
+      return move;
+    });
   }
 
   /** What the live devices of an owner use, so "an account another device already uses" can be found. */

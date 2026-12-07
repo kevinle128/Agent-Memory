@@ -6,6 +6,7 @@ export const viVN: Record<string, string> = {
   'accounts.lead':
     'Các đăng nhập gói đăng ký được lưu cho bạn. Mỗi máy dùng một tài khoản cho mỗi công cụ và chuyển sang tài khoản khác khi hết hạn mức. Trang này không hiển thị token.',
   'accounts.loadFailed': 'Không tải được danh sách tài khoản.',
+  'accounts.featureOff': 'Tính năng chia sẻ tài khoản đang tắt trên máy chủ này. Hãy nhờ người vận hành bật đăng nhập thiết bị.',
   'accounts.empty': 'Chưa có tài khoản nào được tải lên. Hãy đăng nhập công cụ trên một máy có plugin Agent Memory.',
   'accounts.section': 'Tài khoản',
   'accounts.col.account': 'Tài khoản',

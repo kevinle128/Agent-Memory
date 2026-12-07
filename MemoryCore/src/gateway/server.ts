@@ -1020,6 +1020,11 @@ export class TdaiGateway {
 
     try {
       // ── /v1/devices/* — device login routes: current, assign, move, overview, account, revoke (only when the feature is on).
+      // The Panel asks whether the feature is on, so it can hide the Accounts page when it is off.
+      if (method === "POST" && pathname === `${DEVICE_HTTP_PREFIX}status`) {
+        if (!this.checkAuthForV2(req, res)) return;
+        return sendJson(res, 200, { code: 0, message: "ok", request_id: "", data: { enabled: this.deviceGateway !== null } });
+      }
       if (method === "POST" && pathname.startsWith(DEVICE_HTTP_PREFIX) && this.deviceGateway) {
         return await this.deviceGateway.handleHttp(req, res, await parseJsonBody(req), sendJson);
       }

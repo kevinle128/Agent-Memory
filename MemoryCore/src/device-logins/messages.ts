@@ -42,8 +42,11 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
     reason: z.enum(["invalid_grant", "error"]),
   }),
   z.object({ type: z.literal("refreshing"), lease_id: z.string().min(1) }),
-  /** Acks a `login` push (account, version) or a `use` message (also tool). */
-  z.object({ type: z.literal("ack"), account: accountId.optional(), version, tool: tool.optional() }),
+  /**
+   * Acks a `login` push (account, version) or a `use` message (also tool and the delivery id of that
+   * `use`). Only an ack with the delivery id of the pending move confirms it.
+   */
+  z.object({ type: z.literal("ack"), account: accountId.optional(), version, tool: tool.optional(), delivery_id: z.string().min(1).max(64).optional() }),
   /** The account per tool this device uses. */
   z.object({ type: z.literal("current"), request_id: z.string().max(64).optional() }),
   /** Ask which account to use for a tool. The answer is `use` or `assign-none`. */
@@ -53,6 +56,7 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
   /**
    * What the provider said about the account's quota. `exhausted` needs `reset_at` (ms since epoch);
    * `ok` before the reset time clears the state: the provider's real reply wins over any percentage.
+   * `observed_at` is the device time of that reply (ms): a report older than the newest one is ignored.
    */
   z.object({
     type: z.literal("quota"),
@@ -60,6 +64,7 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
     tool,
     state: z.enum(["exhausted", "ok"]),
     reset_at: z.number().int().positive().optional(),
+    observed_at: z.number().int().positive(),
   }),
 ]);
 export type ClientMessage = z.infer<typeof clientMessageSchema>;
@@ -74,7 +79,7 @@ export type ServerMessage =
   /** The account cannot be handed out; the plugin asks for a new login. */
   | { type: "account-state"; account: string; state: "needs_login" }
   /** Apply this account for the tool. The device answers with `ack` (tool, account, version). */
-  | { type: "use"; tool: "claude" | "codex" | "agy"; account: string; email: string; version: number; request_id?: string }
+  | { type: "use"; tool: "claude" | "codex" | "agy"; account: string; email: string; version: number; delivery_id?: string; request_id?: string }
   /** No account has quota; nothing moved. `earliest_reset_at` is null when the owner has no usable account at all. */
   | { type: "assign-none"; tool: "claude" | "codex" | "agy"; earliest_reset_at: number | null; request_id?: string }
   | { type: "move-rejected"; tool: "claude" | "codex" | "agy"; reason: string; request_id?: string }

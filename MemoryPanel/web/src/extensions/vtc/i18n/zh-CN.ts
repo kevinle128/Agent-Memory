@@ -5,6 +5,7 @@ export const zhCN: Record<string, string> = {
   'accounts.title': '账号',
   'accounts.lead': '为你保存的订阅登录。每台设备对每个工具使用一个账号，额度用完时会切换到另一个账号。此页面不显示任何令牌。',
   'accounts.loadFailed': '无法加载账号列表。',
+  'accounts.featureOff': '此服务器已关闭账号共享功能。请联系管理员开启设备登录。',
   'accounts.empty': '尚未上传任何账号。请在安装了 Agent Memory 插件的设备上登录工具。',
   'accounts.section': '账号',
   'accounts.col.account': '账号',

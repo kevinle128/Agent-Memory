@@ -126,7 +126,7 @@ export class DeviceLoginService {
     this.store.upsertDevice(identity.deviceId, identity.userId, "", now);
     void this.keys.mirrorPresence(identity.deviceId, this.config.heartbeatTimeoutMs).catch(() => {});
     void this.coordinator.reconcile().catch(() => {});
-    this.resendUnackedUse(conn.deviceId);
+    this.resendPendingMoves(conn.deviceId, conn.userId);
 
     ws.on("message", (data) => {
       // A frame from a socket that is no longer the registered one (revoked, replaced) is dropped.
@@ -206,8 +206,8 @@ export class DeviceLoginService {
         // The device holds this version: remember it as a holder of the account.
         if (msg.account && this.owned(msg.account, conn.userId)) {
           this.store.noteHolder(conn.deviceId, msg.account);
-          // An ack that names the tool confirms a `use` message.
-          if (msg.tool) this.store.markUseAcked(conn.deviceId, msg.tool, msg.account, msg.version);
+          // Only the delivery id of the pending move confirms a `use`: a stale ack or one without an id does not.
+          if (msg.tool && msg.delivery_id) this.store.confirmMove(conn.deviceId, msg.delivery_id);
         }
         return;
       case "current":
@@ -216,12 +216,12 @@ export class DeviceLoginService {
       case "assign": {
         const result = this.assign(conn.deviceId, conn.userId, msg.tool);
         if (result.kind === "none") conn.send({ type: "assign-none", tool: msg.tool, earliest_reset_at: result.earliestResetAt, request_id: msg.request_id });
-        else this.sendUse(conn.deviceId, msg.tool, result.account, msg.request_id);
+        else this.sendUse(conn.deviceId, msg.tool, result.account, result.deliveryId, msg.request_id);
         return;
       }
       case "move": {
         const result = this.move(conn.deviceId, conn.userId, msg.tool, msg.email);
-        if (result.ok) this.sendUse(conn.deviceId, msg.tool, result.account, msg.request_id);
+        if (result.ok) this.sendUse(conn.deviceId, msg.tool, result.account, result.deliveryId, msg.request_id);
         else conn.send({ type: "move-rejected", tool: msg.tool, reason: result.reason, request_id: msg.request_id });
         return;
       }
@@ -283,17 +283,36 @@ export class DeviceLoginService {
     return this.assigner.move(deviceId, ownerUserId, tool, email);
   }
 
-  /** Sends `use` to a device if it is online. The stored assignment keeps it open until the device acks. */
-  sendUse(deviceId: string, tool: ToolName, account: LoginAccount, requestId?: string): boolean {
-    return this.registry.send(deviceId, { type: "use", tool, account: account.id, email: account.email, version: account.version, request_id: requestId });
+  /** Sends `use` to a device if it is online. The pending move stays open until the device acks its delivery id. */
+  sendUse(deviceId: string, tool: ToolName, account: LoginAccount, deliveryId?: string, requestId?: string): boolean {
+    return this.registry.send(deviceId, {
+      type: "use", tool, account: account.id, email: account.email, version: account.version, delivery_id: deliveryId, request_id: requestId,
+    });
   }
 
-  /** `use` for every assignment the device has not confirmed, at connect: a move made while it was offline reaches it. */
-  private resendUnackedUse(deviceId: string): void {
-    for (const row of this.store.getAssignments(deviceId)) {
-      if (row.ackedVersion !== null) continue;
-      const account = this.store.getAccount(row.accountId);
-      if (account) this.sendUse(deviceId, row.tool, account);
+  /**
+   * At connect, the moves the device has not confirmed are sent again with the same delivery id, so a
+   * move made while it was offline reaches it. The account is checked first: a manual move to an account
+   * that was disabled or needs a login since is reported as a failed move; an automatic choice that is no
+   * longer usable is chosen again (or answered with none).
+   */
+  private resendPendingMoves(deviceId: string, ownerUserId: string): void {
+    for (const p of this.store.getPendingMoves(deviceId)) {
+      const account = this.store.getAccount(p.accountId);
+      const mine = account && account.ownerUserId === ownerUserId ? account : null;
+      if (p.manual) {
+        const failure = mine ? this.assigner.moveFailure(mine) : "account_not_found";
+        if (failure || !mine) {
+          this.store.clearPendingMove(deviceId, p.tool);
+          this.registry.send(deviceId, { type: "move-rejected", tool: p.tool, reason: failure ?? "account_not_found" });
+        } else this.sendUse(deviceId, p.tool, mine, p.deliveryId);
+      } else if (mine && this.assigner.usable(mine)) {
+        this.sendUse(deviceId, p.tool, mine, p.deliveryId);
+      } else {
+        const r = this.assigner.assign(deviceId, ownerUserId, p.tool);
+        if (r.kind === "use") this.sendUse(deviceId, p.tool, r.account, r.deliveryId);
+        else this.registry.send(deviceId, { type: "assign-none", tool: p.tool, earliest_reset_at: r.earliestResetAt });
+      }
     }
   }
 
@@ -308,15 +327,17 @@ export class DeviceLoginService {
   }
 
   /**
-   * What a device reports in its heartbeat is what it really uses, so it is recorded, unless a `use`
-   * message for that tool is still waiting for its ack (the device has not applied it yet).
+   * What a device reports in its heartbeat is what it really uses, so it is recorded. It is kept apart
+   * from a pending move: a report of the old account leaves the move pending, and a report of the pending
+   * account closes it (the device applied it and its ack was lost).
    */
   private recordReportedUse(conn: DeviceConnection, accounts: Partial<Record<ToolName, string>> | undefined): void {
     if (!accounts) return;
-    const pending = new Set(this.store.getAssignments(conn.deviceId).filter((r) => r.ackedVersion === null).map((r) => r.tool));
     for (const [tool, id] of Object.entries(accounts) as Array<[ToolName, string]>) {
       const a = this.owned(id, conn.userId);
-      if (a && a.provider === tool && !pending.has(tool)) this.store.setAssignment(conn.deviceId, tool, id, Date.now());
+      if (!a || a.provider !== tool) continue;
+      this.store.setAssignment(conn.deviceId, tool, id, Date.now());
+      if (this.store.getPendingMove(conn.deviceId, tool)?.accountId === id) this.store.clearPendingMove(conn.deviceId, tool);
     }
   }
 
@@ -324,19 +345,27 @@ export class DeviceLoginService {
    * The provider's own reply about an account's quota. `exhausted` (with a reset time) records the state
    * and, on the change from usable to exhausted, tells every online device of the owner that uses the
    * account to ask `assign`. `ok` before the reset time clears it. Reports for accounts the owner does
-   * not own, or for another tool, are ignored.
+   * not own, or for another tool, are ignored. A report is also ignored when it is not newer than the
+   * newest one seen: `observed_at` is when the provider answered, so a late report cannot undo a newer one.
    */
-  recordQuota(deviceId: string, ownerUserId: string, msg: { account: string; tool: ToolName; state: "exhausted" | "ok"; reset_at?: number }): void {
+  recordQuota(
+    deviceId: string,
+    ownerUserId: string,
+    msg: { account: string; tool: ToolName; state: "exhausted" | "ok"; reset_at?: number; observed_at: number },
+  ): void {
     const account = this.owned(msg.account, ownerUserId);
     if (!account || account.provider !== msg.tool) return;
     const now = Date.now();
+    // A device clock that runs ahead cannot pin the account against later reports.
+    const observed = Math.min(msg.observed_at, now);
+    if (observed <= account.quotaObservedAtMs) return;
     if (msg.state === "ok") {
-      if (account.exhaustedUntilMs > 0) this.store.setExhausted(account.id, 0);
+      this.store.setExhausted(account.id, 0, observed);
       return;
     }
     if (!msg.reset_at || msg.reset_at <= now) return;
     const wasExhausted = account.exhaustedUntilMs > now;
-    if (account.exhaustedUntilMs !== msg.reset_at) this.store.setExhausted(account.id, msg.reset_at);
+    this.store.setExhausted(account.id, msg.reset_at, observed);
     if (wasExhausted) return;
     const users = new Set([deviceId]);
     for (const r of this.store.listOwnerAssignments(ownerUserId)) if (r.accountId === account.id && r.tool === msg.tool) users.add(r.deviceId);

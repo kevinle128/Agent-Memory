@@ -240,9 +240,10 @@ describe("revocation", () => {
     expect(res.body).toMatchObject({ error: "core_key_not_revoked", channel_blocked: true });
     await a.closed;
     expect(store.isRevoked(keys.a1.key_id)).toBe(true);
-    // The retry, once Core works, succeeds.
+    // The blocked device key itself gets nothing more; the owner retries the revoke, and succeeds once Core works.
     meta.revokeUserKey = real;
-    expect((await revoke(keys.a1.key_value, keys.a1.key_id)).status).toBe(200);
+    expect((await revoke(keys.a1.key_value, keys.a1.key_id)).status).toBe(403);
+    expect((await revoke(keys.aDefault.key_value, keys.a1.key_id)).status).toBe(200);
   });
 
   it("answers 502 and keeps the channel blocked when Core's key state cannot be read after the revoke", async () => {
