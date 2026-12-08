@@ -266,6 +266,9 @@ export class DeviceLoginStore {
       if (!provider) return { ok: false, reason: "provider_required" };
       const check = checkLoginType(provider, input.blob);
       if (!check.ok) return { ok: false, reason: check.reason };
+      // A login whose access token has ended is an old copy (a backup restored, a stale file), not a login to hand
+      // out. Expiry is only a validity check here, never an ordering: a live login is never replaced by a dead one.
+      if (check.accessExpiresAtMs <= input.nowMs) return { ok: false, reason: "stale_login" };
       const currentVersion = current?.version ?? 0;
       if (input.baseVersion !== currentVersion) {
         return { ok: false, reason: "version_conflict", currentVersion };

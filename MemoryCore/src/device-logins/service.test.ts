@@ -176,6 +176,32 @@ describe("device channel", () => {
     expect(await a.waitFor("rejected")).toMatchObject({ reason: "version_conflict" });
   });
 
+  it("refuses an upload whose access token has ended already, with stale_login, and keeps the login it has", async () => {
+    const { connect, keys, service } = await setup();
+    const a = await connect(keys.a1.key_value);
+    a.send(upload(0));
+    await a.waitFor("ack");
+    const before = service.store.readLogin(ID)!;
+    a.send(upload(1, claudeBlob(Date.now() - 60_000, "old-backup")));
+    expect(await a.waitFor("rejected")).toEqual({ type: "rejected", account: ID, reason: "stale_login" });
+    expect(service.store.getAccount(ID)!.version).toBe(1);
+    expect(service.store.readLogin(ID)!.blob).toEqual(before.blob);
+  });
+
+  it("refuses a refresh result whose access token has ended already, with stale_login", async () => {
+    const { connect, keys, service } = await setup();
+    const a = await connect(keys.a1.key_value);
+    a.send(upload(0));
+    await a.waitFor("ack");
+    service.store.setPending(ID, Date.now());
+    await service.coordinator.refreshDue(ID);
+    const cmd = await a.waitFor("refresh-now");
+    if (cmd.type !== "refresh-now") throw new Error("unreachable");
+    a.send({ type: "refresh-done", lease_id: cmd.lease_id, base_version: cmd.version, blob: claudeBlob(Date.now() - 1000, "dead") });
+    expect(await a.waitFor("rejected")).toMatchObject({ account: ID, reason: "stale_login" });
+    expect(service.store.getAccount(ID)!.version).toBe(1);
+  });
+
   it("answers an invalid frame with an error and keeps the channel", async () => {
     const { connect, keys } = await setup();
     const a = await connect(keys.a1.key_value);

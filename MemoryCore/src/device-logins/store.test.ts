@@ -34,6 +34,42 @@ describe("login store", () => {
     expect(store.readLogin(ID)?.blob).toEqual(claudeBlob(NOW + 9 * 3600_000, "b"));
   });
 
+  describe("a login whose access token has ended already", () => {
+    const stale = (store: DeviceLoginStore, blob: Record<string, unknown>, over: { baseVersion?: number; provider?: "claude" | "codex" | "agy" } = {}) =>
+      store.putLogin({ accountId: ID, ownerUserId: USER, baseVersion: over.baseVersion ?? 0, blob, provider: over.provider ?? "claude", deviceId: "dev-1", nowMs: NOW, refreshLeadMs: LEAD });
+
+    it("is refused as stale_login for a new account, which is not created", () => {
+      const store = newStore();
+      expect(stale(store, claudeBlob(NOW - 1))).toEqual({ ok: false, reason: "stale_login" });
+      expect(store.getAccount(ID)).toBeNull();
+    });
+
+    it("is refused for an existing account, which keeps the login it has", () => {
+      const store = newStore();
+      first(store);
+      const before = store.readLogin(ID)!;
+      expect(stale(store, claudeBlob(NOW - 60_000, "old-backup"), { baseVersion: 1 })).toEqual({ ok: false, reason: "stale_login" });
+      expect(store.getAccount(ID)!.version).toBe(1);
+      expect(store.readLogin(ID)!.blob).toEqual(before.blob);
+    });
+
+    it("counts a token that ends right now as ended", () => {
+      expect(stale(newStore(), claudeBlob(NOW))).toEqual({ ok: false, reason: "stale_login" });
+    });
+
+    it("is refused for Codex and Antigravity logins too, whatever the base version", () => {
+      expect(stale(newStore(), codexBlob(NOW - 1000), { provider: "codex" })).toEqual({ ok: false, reason: "stale_login" });
+      expect(stale(newStore(), agyBlob(NOW - 1000), { provider: "agy" })).toEqual({ ok: false, reason: "stale_login" });
+      const store = newStore();
+      first(store);
+      expect(stale(store, claudeBlob(NOW - 1000), { baseVersion: 7 })).toEqual({ ok: false, reason: "stale_login" });
+    });
+
+    it("lets a token that ends later through", () => {
+      expect(stale(newStore(), claudeBlob(NOW + 1)).ok).toBe(true);
+    });
+  });
+
   it("rejects an upload whose base version is not current and reports the current version", () => {
     const store = newStore();
     first(store);
