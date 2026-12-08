@@ -4,8 +4,8 @@
  * A device proves itself with a device key: a Core user key that the device-key issuing path
  * marked server-side (`kind: "device"`, settable only by a system admin). The key's name grants
  * nothing. The device id is the id of that key and the owner is the key's user; neither comes
- * from a header the caller can choose. The caller also sends the gateway Bearer
- * and the instance in `x-tdai-service-id`, like other v3 routes.
+ * from a header the caller can choose. A device sends the device key alone, with no gateway Bearer;
+ * every other caller of the HTTP routes also sends the Bearer. All send the instance in `x-tdai-service-id`.
  *
  * This module does not import `ws`; the service is passed in.
  */
@@ -79,7 +79,8 @@ export class DeviceGateway {
   }
 
   private async upgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer): Promise<void> {
-    if (!this.deps.checkBearer(req)) return reject(socket, 401, "Unauthorized");
+    // The device key alone proves the device: Core is reachable on the tailnet only, and the gateway Bearer is a
+    // secret a device must not hold. The channel is for device keys only, so no other key gets in without it.
     if (header(req, "x-tdai-service-id") !== this.deps.instanceId) return reject(socket, 403, "Forbidden");
     const identity = await this.identify(req);
     if (!identity) return reject(socket, 401, "Unauthorized");
@@ -106,7 +107,6 @@ export class DeviceGateway {
     const { service, instanceId } = this.deps;
     try {
       const path = new URL(req.url ?? "/", "http://localhost").pathname.slice(DEVICE_HTTP_PREFIX.length);
-      if (!this.deps.checkBearer(req)) return reply(401, "unauthorized", "missing or wrong gateway token");
       if (header(req, "x-tdai-service-id") !== instanceId) return reply(403, "wrong_instance", "x-tdai-service-id does not match");
       const input = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
       const str = (k: string): string => (typeof input[k] === "string" ? (input[k] as string) : "");
@@ -117,6 +117,9 @@ export class DeviceGateway {
       if (!auth.ok || !auth.ctx?.userId) return reply(401, "unauthorized", "invalid user key");
       const callerKey = service.store.resolveDeviceKey(userKey, Date.now());
       const isDeviceCaller = !!callerKey?.isDevice && callerKey.userId === auth.ctx.userId;
+      // A device key alone is enough on these routes. Any other caller (the Panel as the system user, the owner's
+      // own key) must also present the gateway Bearer.
+      if (!isDeviceCaller && !this.deps.checkBearer(req)) return reply(401, "unauthorized", "missing or wrong gateway token");
       // A device blocked here (its revoke closed the channel, but Core's key may still be live) gets nothing.
       // The owner's or an admin's key is not a device key, so the revoke can still be retried with it.
       if (isDeviceCaller && service.store.isRevoked(callerKey!.keyId)) return reply(403, "device_revoked", "this device was revoked");

@@ -633,6 +633,26 @@ describe("HTTP routes", () => {
     expect(missing.status).toBe(400);
   });
 
+  it("takes a device key alone on the device routes, with no Bearer or a wrong one", async () => {
+    const { keys, api } = await setup();
+    expect((await api(keys.a1.key_value, "/v1/devices/current", {}, { authorization: "" })).body).toMatchObject({ code: 0 });
+    expect((await api(keys.a1.key_value, "/v1/devices/current", {}, { authorization: "Bearer wrong" })).body).toMatchObject({ code: 0 });
+  });
+
+  it("still needs the Bearer for any key that is not a device key (the Panel and the owner)", async () => {
+    const { keys, api } = await setup();
+    expect((await api(keys.aDefault.key_value, "/v1/devices/overview", {}, { authorization: "" })).status).toBe(401);
+    expect((await api(keys.admin.key_value, "/v1/devices/overview", {}, { authorization: "Bearer wrong" })).status).toBe(401);
+    expect((await api(keys.admin.key_value, "/v1/devices/overview", {})).status).toBe(200);
+    expect((await api(null, "/v1/devices/current", {}, { authorization: "" })).status).toBe(401);
+  });
+
+  it("does not let a device key without a Bearer act for another user or reach an admin route", async () => {
+    const { keys, api } = await setup();
+    const acting = await api(keys.a1.key_value, "/v1/devices/overview", { acting_user_id: "someone" }, { authorization: "" });
+    expect(acting.status).toBe(403);
+  });
+
   it("requires a key, rejects a bad body and an unknown tool", async () => {
     const { keys, api } = await setup();
     expect((await api(null, "/v1/devices/current", {})).status).toBe(401);

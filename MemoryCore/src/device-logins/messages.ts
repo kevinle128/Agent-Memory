@@ -76,7 +76,8 @@ export type ClientMessage = z.infer<typeof clientMessageSchema>;
 /** Core to device. */
 export type ServerMessage =
   | { type: "login"; account: string; version: number; blob: Record<string, unknown> }
-  | { type: "refresh-now"; account: string; version: number; lease_id: string }
+  /** `oauth_client` is sent for an agy account only: the app Google's token call needs. The device uses it once and drops it. */
+  | { type: "refresh-now"; account: string; version: number; lease_id: string; oauth_client?: { client_id: string; client_secret: string } }
   /** The login was stored at this version. The device may drop its journal entry. */
   | { type: "ack"; account: string; version: number }
   | { type: "rejected"; account: string; reason: string; current_version?: number }

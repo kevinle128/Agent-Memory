@@ -7,7 +7,7 @@ import { MemoryRefreshKeys, type RefreshKeys } from "./refresh-keys.js";
 import { DeviceRegistry } from "./registry.js";
 import type { ServerMessage } from "./messages.js";
 import { DeviceLoginStore } from "./store.js";
-import { claudeBlob, testConfig } from "./test-fixtures.js";
+import { agyBlob, claudeBlob, testConfig } from "./test-fixtures.js";
 
 const T0 = 1_800_000_000_000;
 const HOUR = 3600_000;
@@ -26,7 +26,7 @@ interface Harness {
   leaseIdOf(device: string): string;
 }
 
-function harness(over: Parameters<typeof testConfig>[0] = {}, store?: DeviceLoginStore, keysOverride?: RefreshKeys): Harness {
+function harness(over: Parameters<typeof testConfig>[0] = {}, store?: DeviceLoginStore, keysOverride?: RefreshKeys, env?: NodeJS.ProcessEnv): Harness {
   const config = testConfig(over);
   const s = store ?? new DeviceLoginStore(":memory:", config.keyring);
   if (!store) s.init();
@@ -39,7 +39,7 @@ function harness(over: Parameters<typeof testConfig>[0] = {}, store?: DeviceLogi
     return r;
   };
   const coord: RefreshCoordinator = new RefreshCoordinator({
-    store: s, registry, keys, config, storeLogin: put,
+    store: s, registry, keys, config, storeLogin: put, env,
     log: { info: () => {}, warn: () => {} },
   });
   return {
@@ -59,6 +59,13 @@ function harness(over: Parameters<typeof testConfig>[0] = {}, store?: DeviceLogi
 
 const seed = (h: Harness, expiresAt = T0 + 8 * HOUR) => {
   const r = h.store.putLogin({ accountId: ID, ownerUserId: USER, baseVersion: 0, blob: claudeBlob(expiresAt), provider: "claude", email: "a@x.com", deviceId: "seed", nowMs: Date.now(), refreshLeadMs: 600_000 });
+  if (!r.ok) throw new Error(r.reason);
+  return r.account;
+};
+
+const AGY = "agy:g@x.com";
+const seedAgy = (h: Harness) => {
+  const r = h.store.putLogin({ accountId: AGY, ownerUserId: USER, baseVersion: 0, blob: agyBlob(Date.now() + 5 * 60_000), provider: "agy", email: "g@x.com", deviceId: "seed", nowMs: Date.now(), refreshLeadMs: 600_000 });
   if (!r.ok) throw new Error(r.reason);
   return r.account;
 };
@@ -540,3 +547,37 @@ describe("missed Redis events", () => {
     expect(asked(h)).toEqual(["m1"]);
   });
 });
+
+describe("agy refresh needs the OAuth app", () => {
+  const env = { ANTIGRAVITY_OAUTH_CLIENT_ID: "cid-1", ANTIGRAVITY_OAUTH_CLIENT_SECRET: "csecret-1" };
+  const refreshNow = (h: Harness, account: string) =>
+    h.sent.map((x) => x.msg).find((m) => m.type === "refresh-now" && m.account === account) as
+      (ServerMessage & { type: "refresh-now"; oauth_client?: { client_id: string; client_secret: string } }) | undefined;
+
+  it("sends the client id and secret with refresh-now for an agy account only", async () => {
+    const h = harness({}, undefined, undefined, env);
+    h.connect("m1");
+    await h.coord.refreshDue(seedAgy(h).id);
+    expect(refreshNow(h, AGY)?.oauth_client).toEqual({ client_id: "cid-1", client_secret: "csecret-1" });
+  });
+
+  it("does not send them for a Claude account", async () => {
+    const h = harness({}, undefined, undefined, env);
+    h.connect("m1");
+    const account = seed(h, Date.now() + 5 * 60_000);
+    await h.coord.refreshDue(account.id);
+    expect(refreshNow(h, ID)).toBeDefined();
+    expect(refreshNow(h, ID)?.oauth_client).toBeUndefined();
+  });
+
+  it("sends none when Core has no OAuth app configured, and never logs the secret", async () => {
+    const warn: string[] = [];
+    const h = harness({}, undefined, undefined, {});
+    h.connect("m1");
+    await h.coord.refreshDue(seedAgy(h).id);
+    expect(refreshNow(h, AGY)).toBeDefined();
+    expect(refreshNow(h, AGY)?.oauth_client).toBeUndefined();
+    expect(warn.join("")).not.toContain("csecret");
+  });
+});
+

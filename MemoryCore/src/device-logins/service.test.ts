@@ -20,13 +20,26 @@ describe("device authentication", () => {
     expect(store.getDevice("forged-device-id")).toBeNull();
   });
 
-  it("rejects the user's default key, an unknown key, a wrong Bearer and a wrong instance", async () => {
+  it("rejects the user's default key, an unknown key and a wrong instance", async () => {
     const { connect, keys } = await setup();
     await expect(connect(keys.aDefault.key_value)).rejects.toThrow("401");
     await expect(connect(keys.aNamed.key_value)).rejects.toThrow("401");
     await expect(connect("not-a-key")).rejects.toThrow("401");
-    await expect(connect(keys.a1.key_value, { authorization: "Bearer wrong" })).rejects.toThrow("401");
     await expect(connect(keys.a1.key_value, { "x-tdai-service-id": "other" })).rejects.toThrow("403");
+  });
+
+  it("lets a device key open the channel with no Bearer or a wrong one: the device key alone proves the device", async () => {
+    const { connect, keys } = await setup();
+    const none = await connect(keys.a1.key_value, { authorization: "" });
+    none.ws.close();
+    const wrong = await connect(keys.a2.key_value, { authorization: "Bearer wrong" });
+    wrong.ws.close();
+  });
+
+  it("still rejects a key that is not a device key when there is no Bearer", async () => {
+    const { connect, keys } = await setup();
+    await expect(connect(keys.aDefault.key_value, { authorization: "" })).rejects.toThrow("401");
+    await expect(connect(keys.aNamed.key_value, { authorization: "" })).rejects.toThrow("401");
   });
 
   it("answers 400 to an upgrade whose URL does not parse, and keeps running", async () => {

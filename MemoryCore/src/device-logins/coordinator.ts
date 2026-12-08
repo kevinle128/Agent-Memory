@@ -45,6 +45,8 @@ export class RefreshCoordinator {
       /** Stores a refreshed login and distributes it; returns the store result. */
       storeLogin: (input: { accountId: string; ownerUserId: string; baseVersion: number; blob: Record<string, unknown>; deviceId: string }) => PutLoginResult;
       log: { info(msg: string): void; warn(msg: string): void };
+      /** Where the agy OAuth app is read from. Defaults to the process environment. */
+      env?: NodeJS.ProcessEnv;
     },
   ) {
     deps.keys.onExpired((id) => void this.refreshDue(id).catch(() => {}));
@@ -219,7 +221,22 @@ export class RefreshCoordinator {
     store.insertLease(lease);
     this.track(lease);
     store.setState(account.id, "refreshing");
-    registry.send(next, { type: "refresh-now", account: account.id, version: account.version, lease_id: lease.leaseId });
+    registry.send(next, {
+      type: "refresh-now", account: account.id, version: account.version, lease_id: lease.leaseId,
+      ...this.oauthClientFor(account.provider),
+    });
+  }
+
+  /**
+   * Google's token call needs the Antigravity OAuth app, which only Core holds. It goes with the refresh command of an
+   * agy account, for that one call; the device does not keep it. It is never logged.
+   */
+  private oauthClientFor(provider: string): { oauth_client?: { client_id: string; client_secret: string } } {
+    if (provider !== "agy") return {};
+    const source = this.deps.env ?? process.env;
+    const clientId = source.ANTIGRAVITY_OAUTH_CLIENT_ID?.trim();
+    const clientSecret = source.ANTIGRAVITY_OAUTH_CLIENT_SECRET?.trim();
+    return clientId && clientSecret ? { oauth_client: { client_id: clientId, client_secret: clientSecret } } : {};
   }
 
   private onLeaseTimeout(accountId: string, leaseId: string): void {

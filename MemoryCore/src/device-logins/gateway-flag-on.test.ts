@@ -57,7 +57,8 @@ describe("device logins flag on", () => {
     it("serves the device channel path, and no other upgrade path", async () => {
       const auth = { authorization: `Bearer ${gatewayKey}`, "x-tdai-service-id": "default" };
       expect(await upgrade(baseUrl, "/v1/devices/connect", auth)).toBe(401); // no device key
-      expect(await upgrade(baseUrl, "/v1/devices/connect", {})).toBe(401); // no Bearer
+      // The device key alone is enough, so a missing Bearer is not what stops this one: the missing key is.
+      expect(await upgrade(baseUrl, "/v1/devices/connect", { "x-tdai-service-id": "default" })).toBe(401);
       expect(await upgrade(baseUrl, "/elsewhere", auth)).toBe(404);
     });
   });
