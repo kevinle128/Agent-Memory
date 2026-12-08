@@ -59,6 +59,8 @@ export async function setup() {
     a1: await deviceKey(userA, "laptop"),
     a2: await deviceKey(userA, "desktop"),
     b1: await deviceKey(userB, "bob-laptop"),
+    // A device key whose owner is a system admin: it must still act for itself only.
+    adminDevice: await deviceKey(adminId, "admin-laptop"),
     aDefault: (await metaStore.getDefaultUserKey(userA))!,
     bDefault: (await metaStore.getDefaultUserKey(userB))!,
     admin: (await metaStore.getDefaultUserKey(adminId))!,

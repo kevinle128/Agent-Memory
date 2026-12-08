@@ -633,6 +633,58 @@ describe("HTTP routes", () => {
     expect(missing.status).toBe(400);
   });
 
+  describe("a device key acts for its own device only", () => {
+    const noBearer = { authorization: "" };
+
+    it("cannot enable or disable an account, with or without the Bearer", async () => {
+      const { keys, api, store } = await setup();
+      for (const headers of [noBearer, {}]) {
+        const res = await api(keys.a1.key_value, "/v1/devices/account", { account: "claude:a@x.com", enabled: false }, headers);
+        expect(res.status).toBe(403);
+      }
+      expect(store.getAccount("claude:a@x.com")).toBeNull();
+    });
+
+    it("cannot revoke another device of its owner, with or without the Bearer", async () => {
+      const { keys, api, store } = await setup();
+      for (const headers of [noBearer, {}]) {
+        const res = await api(keys.a1.key_value, "/v1/devices/revoke", { device_id: keys.a2.key_id }, headers);
+        expect(res.status).toBe(403);
+      }
+      expect(store.isRevoked(keys.a2.key_id)).toBe(false);
+    });
+
+    it("cannot revoke itself either, and cannot read the owner's overview", async () => {
+      const { keys, api, store } = await setup();
+      expect((await api(keys.a1.key_value, "/v1/devices/revoke", { device_id: keys.a1.key_id }, noBearer)).status).toBe(403);
+      expect(store.isRevoked(keys.a1.key_id)).toBe(false);
+      expect((await api(keys.a1.key_value, "/v1/devices/overview", {}, noBearer)).status).toBe(403);
+    });
+
+    it("is no stronger when its owner is a system admin: another owner's device stays", async () => {
+      const { keys, api, store } = await setup();
+      for (const headers of [noBearer, {}]) {
+        const res = await api(keys.adminDevice.key_value, "/v1/devices/revoke", { device_id: keys.b1.key_id }, headers);
+        expect(res.status).toBe(403);
+      }
+      expect(store.isRevoked(keys.b1.key_id)).toBe(false);
+      expect((await api(keys.adminDevice.key_value, "/v1/devices/overview", { acting_user_id: "x" }, noBearer)).status).toBe(403);
+    });
+
+    it("still does its own current, assign and move", async () => {
+      const { keys, api } = await setup();
+      expect((await api(keys.a1.key_value, "/v1/devices/current", {}, noBearer)).body).toMatchObject({ code: 0 });
+      expect((await api(keys.a1.key_value, "/v1/devices/assign", { tool: "claude" }, noBearer)).status).toBe(200);
+    });
+
+    it("leaves revoke and account to a user key with the Bearer (the Panel path)", async () => {
+      const { keys, api, revoke } = await setup();
+      expect((await api(keys.aDefault.key_value, "/v1/devices/revoke", { device_id: keys.a2.key_id }, noBearer)).status).toBe(401);
+      expect((await revoke(keys.aDefault.key_value, keys.a2.key_id)).status).toBe(200);
+      expect((await api(keys.admin.key_value, "/v1/devices/overview", {})).status).toBe(200);
+    });
+  });
+
   it("takes a device key alone on the device routes, with no Bearer or a wrong one", async () => {
     const { keys, api } = await setup();
     expect((await api(keys.a1.key_value, "/v1/devices/current", {}, { authorization: "" })).body).toMatchObject({ code: 0 });
@@ -680,7 +732,7 @@ describe("a locally blocked device key", () => {
     await addLogin(a, X);
     const real = ctx.meta.revokeUserKey.bind(ctx.meta);
     ctx.meta.revokeUserKey = async () => { throw new Error("core down"); };
-    const res = await ctx.revoke(ctx.keys.a1.key_value, ctx.keys.a1.key_id);
+    const res = await ctx.revoke(ctx.keys.aDefault.key_value, ctx.keys.a1.key_id);
     expect(res.status).toBe(502);
     await a.closed;
     return { ...ctx, restore: () => { ctx.meta.revokeUserKey = real; } };

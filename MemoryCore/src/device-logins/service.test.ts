@@ -226,7 +226,7 @@ describe("revocation", () => {
     a.send(upload(0));
     await a.waitFor("ack");
     const started = Date.now();
-    const res = await revoke(keys.a1.key_value, keys.a1.key_id);
+    const res = await revoke(keys.aDefault.key_value, keys.a1.key_id);
     expect(res).toMatchObject({ status: 200, body: { revoked: true, accounts_to_rotate: [ID] } });
     await a.closed;
     expect(Date.now() - started).toBeLessThan(5000);
@@ -248,7 +248,7 @@ describe("revocation", () => {
     await a.waitFor("ack");
     const real = meta.revokeUserKey.bind(meta);
     meta.revokeUserKey = async () => { throw new Error("core down"); };
-    const res = await revoke(keys.a1.key_value, keys.a1.key_id);
+    const res = await revoke(keys.aDefault.key_value, keys.a1.key_id);
     expect(res.status).toBe(502);
     expect(res.body).toMatchObject({ error: "core_key_not_revoked", channel_blocked: true });
     await a.closed;
@@ -270,7 +270,7 @@ describe("revocation", () => {
       await real(id);
       (store as unknown as { db: { exec(q: string): void } }).db.exec("ALTER TABLE meta_user_keys RENAME TO meta_user_keys_moved");
     };
-    const res = await revoke(keys.a1.key_value, keys.a1.key_id);
+    const res = await revoke(keys.aDefault.key_value, keys.a1.key_id);
     expect(res.status).toBe(502);
     expect(res.body).toMatchObject({ error: "core_key_not_revoked", channel_blocked: true });
     await a.closed;
@@ -280,10 +280,10 @@ describe("revocation", () => {
   it("lets only the key's owner or an admin revoke it", async () => {
     const { connect, keys, revoke } = await setup();
     const a = await connect(keys.a1.key_value);
-    const res = await revoke(keys.b1.key_value, keys.a1.key_id);
+    const res = await revoke(keys.bDefault.key_value, keys.a1.key_id);
     expect(res.status).toBe(403);
     expect(a.ws.readyState).toBe(WebSocket.OPEN);
-    expect((await revoke(keys.a1.key_value, "no-such-key")).status).toBe(404);
+    expect((await revoke(keys.aDefault.key_value, "no-such-key")).status).toBe(404);
   });
 
   it("schedules the rotation when a device is revoked right after a login was pushed to it, before any ack", async () => {
@@ -296,7 +296,7 @@ describe("revocation", () => {
     a1.send(upload(0));
     await a1.waitFor("ack");
     expect(await a2.waitFor("login")).toMatchObject({ account: ID });
-    const res = await revoke(keys.a1.key_value, keys.a2.key_id); // no ack from a2 yet
+    const res = await revoke(keys.aDefault.key_value, keys.a2.key_id); // no ack from a2 yet
     expect(res.body).toMatchObject({ accounts_to_rotate: [ID] });
   });
 
@@ -306,7 +306,7 @@ describe("revocation", () => {
     a1.send(upload(0));
     await a1.waitFor("ack");
     const a2 = await connect(keys.a2.key_value);
-    await revoke(keys.a2.key_value, keys.a1.key_id);
+    await revoke(keys.aDefault.key_value, keys.a1.key_id);
     expect(await a2.waitFor("refresh-now")).toMatchObject({ account: ID });
   });
 
@@ -315,7 +315,7 @@ describe("revocation", () => {
     const a1 = await connect(keys.a1.key_value);
     a1.send({ type: "upload", account: "agy:a@x.com", base_version: 0, provider: "agy", blob: agyBlob(Date.now() + 3600_000) });
     await a1.waitFor("ack");
-    const res = await revoke(keys.a1.key_value, keys.a1.key_id);
+    const res = await revoke(keys.aDefault.key_value, keys.a1.key_id);
     expect(res.body).toMatchObject({ accounts_need_login: ["agy:a@x.com"], accounts_to_rotate: [] });
     expect(store.getAccount("agy:a@x.com")?.state).toBe("needs_login");
   });

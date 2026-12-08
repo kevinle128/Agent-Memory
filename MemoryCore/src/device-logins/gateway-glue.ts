@@ -19,6 +19,9 @@ import type { DeviceIdentity, DeviceLoginService } from "./service.js";
 
 export { DEVICE_HTTP_PREFIX, DEVICE_REVOKE_PATH };
 
+/** The routes a device key may call, each for its own device. */
+const DEVICE_SELF_ROUTES = new Set(["current", "assign", "move"]);
+
 const KEY_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
 export interface DeviceGatewayDeps {
@@ -117,8 +120,10 @@ export class DeviceGateway {
       if (!auth.ok || !auth.ctx?.userId) return reply(401, "unauthorized", "invalid user key");
       const callerKey = service.store.resolveDeviceKey(userKey, Date.now());
       const isDeviceCaller = !!callerKey?.isDevice && callerKey.userId === auth.ctx.userId;
-      // A device key alone is enough on these routes. Any other caller (the Panel as the system user, the owner's
-      // own key) must also present the gateway Bearer.
+      // A device key acts for its own device and nothing more: current, assign and move (and the channel). Enabling or
+      // disabling an account, revoking a device and the overview are for a user key that also presents the gateway
+      // Bearer (the Panel and the owner), whoever owns the device key.
+      if (isDeviceCaller && !DEVICE_SELF_ROUTES.has(path)) return reply(403, "forbidden", "a device key acts for its own device only");
       if (!isDeviceCaller && !this.deps.checkBearer(req)) return reply(401, "unauthorized", "missing or wrong gateway token");
       // A device blocked here (its revoke closed the channel, but Core's key may still be live) gets nothing.
       // The owner's or an admin's key is not a device key, so the revoke can still be retried with it.
