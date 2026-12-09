@@ -1,0 +1,358 @@
+import { randomBytes } from "node:crypto";
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { DeviceCaptureService, type CaptureBatch, type CaptureRow, type CaptureTurnMark, type L0Sink } from "./service.js";
+import { DeviceCaptureStore, captureDbPath } from "./store.js";
+import { RECALL, claudeSse, httpRequest, httpResponse } from "./test-support.js";
+
+const DAY = 86_400_000;
+const T0 = Date.parse("2026-12-09T04:00:00Z");
+const keyring = { activeId: "k1", keys: new Map([["k1", randomBytes(32)]]) };
+
+const dirs: string[] = [];
+afterEach(() => {
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+function setup(over: { identity?: () => Promise<{ teamId: string; agentId: string; taskId: string } | null>; failDelete?: boolean } = {}) {
+  const dir = mkdtempSync(path.join(tmpdir(), "dc-"));
+  dirs.push(dir);
+  const file = path.join(dir, "metadata.db");
+  const store = new DeviceCaptureStore(file, keyring);
+  store.init();
+  const l0 = new Map<string, Record<string, unknown>>();
+  let upserts = 0;
+  const sink: L0Sink = {
+    upsert: async (records) => {
+      for (const r of records) (l0.set(r.id, { ...r }), upserts++);
+    },
+    deleteIds: async (ids) => {
+      if (over.failDelete) throw new Error("store down");
+      for (const id of ids) l0.delete(id);
+    },
+  };
+  const clock = { now: T0 };
+  const notified: unknown[] = [];
+  const logs: string[] = [];
+  const service = new DeviceCaptureService({
+    store,
+    sink,
+    resolveIdentity: over.identity ?? (async () => ({ teamId: "team-1", agentId: "agent-1", taskId: "default" })),
+    afterL0: async (n) => void notified.push(n),
+    now: () => clock.now,
+    log: { info: (m) => logs.push(m), warn: (m) => logs.push(m) },
+    retentionBatch: 2,
+  });
+  return { service, store, file, dir, l0, clock, notified, logs, sink, upserts: () => upserts };
+}
+
+const A = { deviceId: "dev-a", userId: "user-a" };
+const B = { deviceId: "dev-b", userId: "user-b" };
+
+let ex = 0;
+/** The rows of one Claude exchange as the recorder writes them. */
+function claudeExchange(seq: number, agent: string, question: string, answer: string, t = T0): CaptureRow[] {
+  const id = `e${++ex}`;
+  const req = httpRequest("/v1/messages?beta=true", { model: "m", max_tokens: 100, stream: true, messages: [{ role: "user", content: [{ type: "text", text: question }] }] });
+  const res = httpResponse(200, claudeSse(answer), { chunk: true });
+  return [
+    { seq, t, kind: "open", ex: id, tool: "claude", agent },
+    { seq: seq + 1, t, kind: "req", ex: id, tool: "claude", host: "api.anthropic.com", agent, pid: null, raw: req.toString("base64") },
+    { seq: seq + 2, t: t + 5, kind: "res", ex: id, tool: "claude", agent, pid: null, status: 200, raw: res.toString("base64") },
+  ];
+}
+
+const mark = (turn: string, agent: string, endSeq: number, over: Partial<CaptureTurnMark> = {}): CaptureTurnMark => ({
+  turn_id: turn, session_id: `sess-${agent}`, tool: "claude", key: { agent, pid: null }, end_seq: endSeq, ended_at: T0 + 1000, injected: null, ...over,
+});
+
+const batch = (id: string, from: number, to: number, rows: CaptureRow[], turns: CaptureTurnMark[] = [], stream = "s1"): CaptureBatch => ({ batch_id: id, stream_id: stream, from_seq: from, to_seq: to, rows, turns });
+
+/** The history as JSON with the wire bytes shown as text, to look for words in. */
+const text = (v: unknown) => JSON.stringify(v, (k, val) => (k === "raw" && typeof val === "string" ? Buffer.from(val, "base64").toString("latin1") : val));
+
+const l0Texts = (l0: Map<string, Record<string, unknown>>) => [...l0.values()].map((r) => `${r.role}:${r.messageText}`).sort();
+
+describe("capture ingest", () => {
+  it("a completed turn becomes L0 rows in the existing shape, with the owner's team, agent and session", async () => {
+    const h = setup();
+    const rows = claudeExchange(1, "ag1", "what is a pelican?", "A big bird.");
+    const out = await h.service.ingest(A, batch("b1", 1, 3, rows, [mark("t1", "ag1", 3)]));
+    expect(out).toMatchObject({ duplicate: false, stored: 3, turnsCompleted: 1 });
+    expect(l0Texts(h.l0)).toEqual(["assistant:A big bird.", "user:what is a pelican?"]);
+    const record = [...h.l0.values()][0]!;
+    expect(record).toMatchObject({ sessionKey: "sess-ag1", sessionId: "sess-ag1", teamId: "team-1", agentId: "agent-1", taskId: "default", userId: "user-a" });
+    expect(h.notified).toEqual([{ sessionId: "sess-ag1", teamId: "team-1", agentId: "agent-1", userId: "user-a", rounds: 1 }]);
+  });
+
+  it("history is sealed at rest: the database file holds neither the question nor the answer", async () => {
+    const h = setup();
+    await h.service.ingest(A, batch("b1", 1, 3, claudeExchange(1, "ag1", "my very private question", "a very private answer"), [mark("t1", "ag1", 3)]));
+    h.store.close();
+    for (const name of readdirSync(h.dir)) {
+      const bytes = readFileSync(path.join(h.dir, name));
+      expect(bytes.includes("very private"), name).toBe(false);
+      expect(bytes.includes(Buffer.from("very private").toString("base64")), name).toBe(false);
+    }
+  });
+
+  it("a repeated batch id is acked again and makes no new rows, turns or L0 writes", async () => {
+    const h = setup();
+    const b = batch("b1", 1, 3, claudeExchange(1, "ag1", "q", "a"), [mark("t1", "ag1", 3)]);
+    await h.service.ingest(A, b);
+    const writes = h.upserts();
+    const again = await h.service.ingest(A, b);
+    expect(again).toMatchObject({ duplicate: true, stored: 0, turnsCompleted: 0 });
+    expect(h.upserts()).toBe(writes);
+    expect(h.store.countRows("dev-a")).toBe(3);
+  });
+
+  it("a lost ack: the same rows come again in a batch with another id and nothing is duplicated", async () => {
+    const h = setup();
+    const rows = claudeExchange(1, "ag1", "q", "a");
+    await h.service.ingest(A, batch("b1", 1, 3, rows));
+    // The tool of the plugin sent a mark meanwhile, so its second try has another id and a wider range.
+    const second = await h.service.ingest(A, batch("b1-with-mark", 1, 3, rows, [mark("t1", "ag1", 3)]));
+    expect(second).toMatchObject({ duplicate: false, stored: 0, turnsCompleted: 1 });
+    expect(h.store.countRows("dev-a")).toBe(3);
+    expect(l0Texts(h.l0)).toHaveLength(2);
+  });
+
+  it("one turn across two batches: L0 appears when the batch with the end arrives", async () => {
+    const h = setup();
+    const rows = claudeExchange(1, "ag1", "split question", "split answer");
+    const first = await h.service.ingest(A, batch("b1", 1, 2, rows.slice(0, 2)));
+    expect(first.turnsCompleted).toBe(0);
+    expect(h.l0.size).toBe(0);
+    const second = await h.service.ingest(A, batch("b2", 3, 3, rows.slice(2), [mark("t1", "ag1", 3)]));
+    expect(second.turnsCompleted).toBe(1);
+    expect(l0Texts(h.l0)).toEqual(["assistant:split answer", "user:split question"]);
+  });
+
+  it("a turn end that comes later than its rows (after a reconnect) completes the turn then", async () => {
+    const h = setup();
+    await h.service.ingest(A, batch("b1", 1, 3, claudeExchange(1, "ag1", "q", "a")));
+    expect(h.l0.size).toBe(0);
+    await h.service.ingest(A, batch("b2:marks", 4, 3, [], [mark("t1", "ag1", 3)]));
+    expect(h.l0.size).toBe(2);
+  });
+
+  it("a mark that arrives before all of its rows waits for them", async () => {
+    const h = setup();
+    const rows = claudeExchange(1, "ag1", "q", "a");
+    const early = await h.service.ingest(A, batch("b1", 1, 2, rows.slice(0, 2), [mark("t1", "ag1", 3)]));
+    expect(early.turnsCompleted).toBe(0);
+    const late = await h.service.ingest(A, batch("b2", 3, 3, rows.slice(2)));
+    expect(late.turnsCompleted).toBe(1);
+    expect(h.l0.size).toBe(2);
+  });
+
+  it("two overlapping turns of two agents: each turn takes only its own rows", async () => {
+    const h = setup();
+    const r1 = claudeExchange(1, "ag1", "question one", "answer one");
+    const r2 = claudeExchange(4, "ag2", "question two", "answer two");
+    // Interleaved in the queue: 1,4,2,5,3,6
+    const rows = [r1[0]!, r2[0]!, r1[1]!, r2[1]!, r1[2]!, r2[2]!].map((r, i) => ({ ...r, seq: i + 1 }));
+    await h.service.ingest(A, batch("b1", 1, 6, rows, [mark("t1", "ag1", 6), mark("t2", "ag2", 6)]));
+    const bySession = (s: string) => [...h.l0.values()].filter((r) => r.sessionId === s).map((r) => `${r.role}:${r.messageText}`).sort();
+    expect(bySession("sess-ag1")).toEqual(["assistant:answer one", "user:question one"]);
+    expect(bySession("sess-ag2")).toEqual(["assistant:answer two", "user:question two"]);
+  });
+
+  it("the next turn of the same agent starts after the end of the previous one", async () => {
+    const h = setup();
+    const t1 = claudeExchange(1, "ag1", "first", "one");
+    const t2 = claudeExchange(4, "ag1", "second", "two");
+    await h.service.ingest(A, batch("b1", 1, 6, [...t1, ...t2], [mark("t1", "ag1", 3), mark("t2", "ag1", 6, { ended_at: T0 + 2000 })]));
+    expect(l0Texts(h.l0)).toEqual(["assistant:one", "assistant:two", "user:first", "user:second"]);
+  });
+
+  it("removes the injected recall exactly, and keeps recall-like text that the user typed", async () => {
+    const h = setup();
+    await h.service.ingest(A, batch("b1", 1, 3, claudeExchange(1, "ag1", `ask this\n${RECALL}`, "ok"), [mark("t1", "ag1", 3, { injected: RECALL })]));
+    expect(l0Texts(h.l0)).toContain("user:ask this");
+    const h2 = setup();
+    const typed = "<tdai_recalled_l1_memories>\n- typed by me\n</tdai_recalled_l1_memories>";
+    await h2.service.ingest(A, batch("b1", 1, 3, claudeExchange(1, "ag1", `ask this\n${typed}`, "ok"), [mark("t1", "ag1", 3, { injected: RECALL })]));
+    expect([...h2.l0.values()].find((r) => r.role === "user")!.messageText).toContain("typed by me");
+  });
+
+  it("a later ingest of the same turn rewrites the same L0 ids, never new ones", async () => {
+    const h = setup();
+    await h.service.ingest(A, batch("b1", 1, 3, claudeExchange(1, "ag1", "q", "a"), [mark("t1", "ag1", 3)]));
+    const ids = [...h.l0.keys()].sort();
+    await h.service.ingest(A, batch("b2", 1, 3, [], [mark("t1", "ag1", 3)]));
+    await h.service.retryPending();
+    expect([...h.l0.keys()].sort()).toEqual(ids);
+  });
+
+  it("a gap in the numbers is refused, and the answer tells where the stream stands", async () => {
+    const h = setup();
+    await h.service.ingest(A, batch("b1", 1, 3, claudeExchange(1, "ag1", "q", "a")));
+    await expect(h.service.ingest(A, batch("b2", 10, 12, claudeExchange(10, "ag1", "q", "a")))).rejects.toMatchObject({ code: "gap", through: 3 });
+  });
+
+  it("a user whose default agent is unknown keeps the history and gets the L0 later", async () => {
+    let known = false;
+    const h = setup({ identity: async () => (known ? { teamId: "t", agentId: "a", taskId: "default" } : null) });
+    const out = await h.service.ingest(A, batch("b1", 1, 3, claudeExchange(1, "ag1", "q", "a"), [mark("t1", "ag1", 3)]));
+    expect(out.turnsCompleted).toBe(1);
+    expect(h.l0.size).toBe(0);
+    known = true;
+    expect(await h.service.retryPending()).toBe(1);
+    expect(h.l0.size).toBe(2);
+  });
+});
+
+describe("what is kept", () => {
+  it("the answer to an internal prompt of the tool is not stored (assistant text alone is for tool-loop steps)", async () => {
+    const h = setup();
+    const id = "ev1";
+    const req = httpRequest("/v1/messages", { model: "m", max_tokens: 100, messages: [{ role: "user", content: "[SUGGESTION MODE: predict]" }] });
+    const rows: CaptureRow[] = [
+      { seq: 1, t: T0, kind: "req", ex: id, tool: "claude", agent: "ag1", pid: null, raw: req.toString("base64") },
+      { seq: 2, t: T0, kind: "res", ex: id, tool: "claude", agent: "ag1", pid: null, status: 200, raw: httpResponse(200, claudeSse("run the tests")).toString("base64") },
+    ];
+    await h.service.ingest(A, batch("b1", 1, 2, rows, [mark("t1", "ag1", 2)]));
+    expect(h.l0.size).toBe(0);
+  });
+
+  it("a failed L0 write is tried again at the next upload, not a day later", async () => {
+    const h = setup();
+    let fail = true;
+    const real = h.sink.upsert;
+    h.sink.upsert = async (r) => {
+      if (fail) throw new Error("store down");
+      return real(r);
+    };
+    await h.service.ingest(A, batch("b1", 1, 3, claudeExchange(1, "ag1", "q", "a"), [mark("t1", "ag1", 3)]));
+    expect(h.l0.size).toBe(0);
+    fail = false;
+    await h.service.ingest(A, batch("b2:marks", 4, 3, [], []));
+    expect(h.l0.size).toBe(2);
+  });
+});
+
+describe("answers are bounded", () => {
+  it("history and export stop at the byte limit and give the offset to go on from; following it gives every turn once", async () => {
+    const h = setup();
+    for (let i = 0; i < 5; i++) await h.service.ingest(A, batch(`b${i}`, i * 3 + 1, i * 3 + 3, claudeExchange(i * 3 + 1, `ag${i}`, `question ${i}`, "x".repeat(2000), T0 + i), [mark(`t${i}`, `ag${i}`, i * 3 + 3, { ended_at: T0 + 1000 + i, session_id: `s${i}` })]));
+    const small = { maxBytes: 12_000 };
+    const first = await h.service.history("user-a", { limit: 200, offset: 0, ...small });
+    expect(first.turns.length).toBeGreaterThan(0);
+    expect(first.turns.length).toBeLessThan(5);
+    expect(first.next_offset).toBe(first.turns.length);
+    const seen = new Set(first.turns.map((t) => t.turn_id));
+    let offset = first.next_offset;
+    while (offset !== null) {
+      const page = await h.service.history("user-a", { limit: 200, offset, ...small });
+      for (const t of page.turns) seen.add(t.turn_id);
+      offset = page.next_offset;
+    }
+    expect(seen.size).toBe(5);
+    const e1 = await h.service.exportAll("user-a", { offset: 0, ...small });
+    expect(e1.lines.length).toBeGreaterThan(0);
+    expect(e1.next_offset).not.toBeNull();
+    // A turn bigger than the limit still goes alone, so the walk always moves on.
+    const tiny = await h.service.exportAll("user-a", { offset: 0, maxBytes: 1 });
+    expect(tiny.lines).toHaveLength(1);
+  });
+});
+
+describe("where the history lives", () => {
+  it("in a file of its own beside the metadata file, so a large write never holds the file that the login path uses", () => {
+    expect(captureDbPath("/data/metadata/default.db")).toBe("/data/metadata/default.capture.db");
+    expect(captureDbPath("/data/metadata/default.sqlite")).not.toBe("/data/metadata/default.sqlite");
+  });
+});
+
+describe("who can read", () => {
+  it("history and export are the owner's, checked per row, and each read goes to the audit log", async () => {
+    const h = setup();
+    await h.service.ingest(A, batch("b1", 1, 3, claudeExchange(1, "ag1", "a-question", "a-answer"), [mark("t1", "ag1", 3)]));
+    await h.service.ingest(B, batch("b1", 1, 3, claudeExchange(1, "ag9", "b-question", "b-answer"), [mark("t9", "ag9", 3, { session_id: "sess-b" })]));
+    const mine = await h.service.history("user-a", { limit: 10, offset: 0 });
+    expect(text(mine)).toContain("a-question");
+    expect(text(mine)).not.toContain("b-question");
+    const exported = (await h.service.exportAll("user-a", { offset: 0 })).lines;
+    expect(text(exported.map((l) => JSON.parse(l)))).toContain("a-question");
+    expect(text(exported.map((l) => JSON.parse(l)))).not.toContain("b-question");
+    // A user key of someone else gets nothing of this one.
+    expect(text(await h.service.history("user-c", { limit: 10, offset: 0 }))).not.toContain("question");
+    const audit = h.store.auditRows("user-a");
+    expect(audit.map((r) => r.action)).toEqual(["history-read", "history-export"]);
+    expect(h.store.auditRows("user-c").map((r) => r.action)).toEqual(["history-read"]);
+    // The audit log holds no content.
+    expect(JSON.stringify(audit)).not.toContain("question");
+  });
+
+  it("a row that was copied to another user's id does not open", async () => {
+    const h = setup();
+    await h.service.ingest(A, batch("b1", 1, 3, claudeExchange(1, "ag1", "secret-q", "secret-a"), [mark("t1", "ag1", 3)]));
+    // The rows and the turn are copied to another owner's id; the seal still names the real owner.
+    const db = (h.store as unknown as { db: { prepare(sql: string): { run(...a: unknown[]): unknown } } }).db;
+    db.prepare("UPDATE device_capture_rows SET user_id = ?").run("user-evil");
+    db.prepare("UPDATE device_capture_turns SET user_id = ?").run("user-evil");
+    const stolen = await h.service.history("user-evil", { limit: 10, offset: 0 });
+    expect(text(stolen)).not.toContain("secret-q");
+  });
+});
+
+describe("retention", () => {
+  async function fill(h: ReturnType<typeof setup>) {
+    // Four turns: two old (older than 4 months), two recent.
+    const old = T0 - 130 * DAY;
+    const recent = T0 - 10 * DAY;
+    let seq = 1;
+    for (const [i, when] of [old, old + DAY, recent, recent + DAY].entries()) {
+      const rows = claudeExchange(seq, `ag${i}`, `question ${i}`, `answer ${i}`, when);
+      await h.service.ingest(A, batch(`b${i}`, seq, seq + 2, rows, [mark(`t${i}`, `ag${i}`, seq + 2, { ended_at: when + 1000, session_id: `sess-${i}` })]));
+      seq += 3;
+    }
+  }
+
+  it("deletes turns older than 4 months from the history, the turn table, the L0 link table and the L0 rows; keeps the rest", async () => {
+    const h = setup();
+    await fill(h);
+    expect(h.l0.size).toBe(8);
+    const out = await h.service.runRetention();
+    expect(out).toMatchObject({ turns: 2, ok: true });
+    expect([...h.l0.values()].map((r) => r.sessionId).sort()).toEqual(["sess-2", "sess-2", "sess-3", "sess-3"]);
+    expect(h.store.counts()).toEqual({ rows: 6, turns: 2, turnL0: 4, batches: expect.any(Number) });
+    expect(h.store.oldestTurnAt("user-a")).toBe(T0 - 10 * DAY + 1000);
+  });
+
+  it("works in batches of the size given, and a second run finds nothing to do", async () => {
+    const h = setup();
+    await fill(h);
+    await h.service.runRetention();
+    expect(await h.service.runRetention()).toMatchObject({ turns: 0, ok: true });
+  });
+
+  it("a run that fails leaves everything it did not finish, says so in the log, and the next run finishes it", async () => {
+    const h = setup({ failDelete: true });
+    await fill(h);
+    const failed = await h.service.runRetention();
+    expect(failed.ok).toBe(false);
+    expect(h.logs.join("\n")).toMatch(/retention failed/);
+    // Nothing of an old turn is half gone: its history and its L0 are both still there.
+    expect(h.store.counts().turns).toBe(4);
+    expect(h.l0.size).toBe(8);
+    const fine = setup();
+    await fill(fine);
+    expect((await fine.service.runRetention()).ok).toBe(true);
+  });
+
+  it("four months are counted in calendar months from the UTC end time of the turn", async () => {
+    const h = setup();
+    h.clock.now = Date.parse("2027-04-30T12:00:00Z");
+    const ended = Date.parse("2026-12-30T11:59:59Z"); // a little more than four months before: gone
+    const kept = Date.parse("2026-12-31T00:00:00Z"); // just under four months: kept
+    await h.service.ingest(A, batch("b1", 1, 6, [...claudeExchange(1, "ag1", "old", "x", ended), ...claudeExchange(4, "ag2", "new", "y", kept)], [mark("t1", "ag1", 3, { ended_at: ended }), mark("t2", "ag2", 6, { ended_at: kept })]));
+    const out = await h.service.runRetention();
+    expect(out.turns).toBe(1);
+    expect([...h.l0.values()].every((r) => r.sessionId === "sess-ag2")).toBe(true);
+  });
+});

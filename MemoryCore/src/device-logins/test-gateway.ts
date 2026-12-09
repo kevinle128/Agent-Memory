@@ -11,6 +11,8 @@ import path from "node:path";
 import { WebSocket } from "ws";
 import { MetadataService } from "../metadata/service/metadata-service.js";
 import { SqliteMetadataStore } from "../metadata/store/sqlite-adapter.js";
+import { DeviceCaptureService, type L0Row } from "../device-capture/service.js";
+import { DeviceCaptureStore, captureDbPath } from "../device-capture/store.js";
 import { DeviceGateway } from "./gateway-glue.js";
 import type { ServerMessage } from "./messages.js";
 import { MemoryRefreshKeys } from "./refresh-keys.js";
@@ -73,8 +75,20 @@ export async function setup() {
   store.init();
   const service = new DeviceLoginService(store, new MemoryRefreshKeys(), config, { info: () => {}, warn: () => {} });
   await service.start();
+  // The capture history shares the file, as in Core; the L0 sink is a map here.
+  const captureStore = new DeviceCaptureStore(captureDbPath(file), config.keyring);
+  captureStore.init();
+  const l0 = new Map<string, L0Row>();
+  const capture = new DeviceCaptureService({
+    store: captureStore,
+    sink: { upsert: async (rs) => void rs.forEach((r) => l0.set(r.id, r)), deleteIds: async (ids) => void ids.forEach((i) => l0.delete(i)) },
+    resolveIdentity: async () => ({ teamId: "team-1", agentId: "agent-1", taskId: "default" }),
+    now: Date.now,
+    log: { info: () => {}, warn: () => {} },
+  });
   const gateway = new DeviceGateway({
     service,
+    capture,
     instanceId: INSTANCE,
     checkBearer: (req) => req.headers.authorization === BEARER,
     getMetadataService: async () => meta,
@@ -95,6 +109,7 @@ export async function setup() {
   const port = (server.address() as AddressInfo).port;
   cleanup.push(async () => {
     await service.stop();
+    captureStore.close();
     server.closeAllConnections();
     await new Promise((r) => server.close(r));
     await metaStore.close();
@@ -151,7 +166,7 @@ export async function setup() {
     return { status: r.status, body: r.body.code === 0 ? { ...(r.body.data ?? {}) } : { error: code, ...(r.body.data ?? {}) } };
   };
 
-  return { service, store, meta, keys, userA, userB, port, connect, revoke, api };
+  return { service, store, meta, keys, userA, userB, port, connect, revoke, api, capture, captureStore, l0 };
 }
 
 export const upload = (base: number, blob = claudeBlob(Date.now() + 8 * 3600_000)) =>

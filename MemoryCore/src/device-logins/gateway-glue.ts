@@ -12,6 +12,7 @@
 
 import type http from "node:http";
 import type { Duplex } from "node:stream";
+import { CaptureError, type CaptureBatch, type DeviceCaptureService } from "../device-capture/service.js";
 import { authenticateV3, extractUserKeyHeader } from "../metadata/router/auth.js";
 import type { MetadataService } from "../metadata/service/metadata-service.js";
 import { DEVICE_CHANNEL_PATH, DEVICE_HTTP_PREFIX, DEVICE_REVOKE_PATH } from "./constants.js";
@@ -20,12 +21,17 @@ import type { DeviceIdentity, DeviceLoginService } from "./service.js";
 export { DEVICE_HTTP_PREFIX, DEVICE_REVOKE_PATH };
 
 /** The routes a device key may call, each for its own device. */
-const DEVICE_SELF_ROUTES = new Set(["current", "assign", "move"]);
+const DEVICE_SELF_ROUTES = new Set(["current", "assign", "move", "capture"]);
+
+/** Reading the history is the owner's alone: a user key with the gateway token, never a device key and never an admin acting for the owner. */
+const HISTORY_ROUTES = new Set(["history", "export", "history-info"]);
 
 const KEY_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
 export interface DeviceGatewayDeps {
   service: DeviceLoginService;
+  /** The capture history (the recorder's uploads). Without it the capture routes answer 404. */
+  capture?: DeviceCaptureService;
   /** The one instance whose metadata file holds the logins. */
   instanceId: string;
   /** True when the gateway Bearer is right (or auth is off). */
@@ -128,6 +134,7 @@ export class DeviceGateway {
       // A device blocked here (its revoke closed the channel, but Core's key may still be live) gets nothing.
       // The owner's or an admin's key is not a device key, so the revoke can still be retried with it.
       if (isDeviceCaller && service.store.isRevoked(callerKey!.keyId)) return reply(403, "device_revoked", "this device was revoked");
+      if (HISTORY_ROUTES.has(path) && str("acting_user_id")) return reply(403, "forbidden", "history is read by its owner's own key only");
       // The user whose data this call may touch.
       const acting = str("acting_user_id");
       if (acting && !auth.ctx.isSystemAdmin) return reply(403, "forbidden", "acting_user_id is for system admins");
@@ -187,6 +194,31 @@ export class DeviceGateway {
           if (!r.ok) return reply(r.reason === "account_not_found" ? 404 : 409, r.reason, "cannot move to that account");
           service.sendUse(d.deviceId, tool, r.account, r.deliveryId);
           return ok(useData(tool, r.account, r.deliveryId));
+        }
+        case "capture": {
+          if (!this.deps.capture) return reply(404, "not_found", "capture is not enabled");
+          const d = await deviceScoped();
+          if (!d) return;
+          try {
+            const out = await this.deps.capture.ingest({ deviceId: d.deviceId, userId: effectiveUser }, input as unknown as CaptureBatch);
+            return ok({ ack: true, batch_id: String(input.batch_id), duplicate: out.duplicate, stored: out.stored, turns_completed: out.turnsCompleted, through: out.through });
+          } catch (err) {
+            if (err instanceof CaptureError) return err.code === "gap" ? reply(409, "gap", err.message, { through: err.through }) : reply(400, "invalid_param", err.message);
+            throw err;
+          }
+        }
+        case "history": {
+          if (!this.deps.capture) return reply(404, "not_found", "capture is not enabled");
+          const n = (k: string, d0: number) => (typeof input[k] === "number" && Number.isFinite(input[k]) ? (input[k] as number) : d0);
+          return ok(await this.deps.capture.history(auth.ctx.userId, { limit: n("limit", 20), offset: n("offset", 0), sessionId: str("session_id") || undefined, turnId: str("turn_id") || undefined }));
+        }
+        case "export": {
+          if (!this.deps.capture) return reply(404, "not_found", "capture is not enabled");
+          return ok(await this.deps.capture.exportAll(auth.ctx.userId, { offset: typeof input.offset === "number" && Number.isFinite(input.offset) ? (input.offset as number) : 0 }));
+        }
+        case "history-info": {
+          if (!this.deps.capture) return reply(404, "not_found", "capture is not enabled");
+          return ok({ oldest_turn_at: this.deps.capture.oldestTurnAt(auth.ctx.userId) });
         }
         case "status":
           return ok({ enabled: true });
