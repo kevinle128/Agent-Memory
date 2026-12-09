@@ -85,6 +85,16 @@ KNOWLEDGE_SERVICE_URL=http://127.0.0.1:8421
 `LLM_MODE=proxy`（默认）：Wiki 用 Panel 按 `x-tdai-service-id` 推送的 `llm_binding`，本地不必起 Proxy。  
 `LLM_MODE=custom`：在 `.env` 设 `LLM_API_KEY` / `LLM_BASE_URL`（及可选 `LLM_PROTOCOL=anthropic`）。
 
+## 运行测试
+
+```bash
+cd MemoryKnowledge
+pnpm install --ignore-workspace   # 无 lockfile，所以没有 `npm ci`
+pnpm test                         # vitest run
+```
+
+使用 Node 22。`better-sqlite3` 在 Node 24 上没有预编译包，安装会因 `gyp ERR!` 失败。
+
 ## 常用命令
 
 ```bash

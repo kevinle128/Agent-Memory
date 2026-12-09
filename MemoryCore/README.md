@@ -64,6 +64,16 @@ npm install
 npm run build
 ```
 
+### Run the tests
+
+```bash
+cd MemoryCore
+npx -y npm@11 install   # no lockfile, so `npm ci` is not available; skip if already done
+npm test         # vitest run: src/**/*.test.ts and __tests__/**/*.test.ts, excludes *.e2e.test.ts
+```
+
+Install with npm 11 through `npx -y npm@11 install`, which needs no global install (with npm 11 already on the path, plain `npm install` is enough). npm 10 fails on a clean install with `Cannot read properties of null (reading 'edgesOut')`. To run one area, pass a path: `npx vitest run src/core/skill`. The full suite takes more than 8 minutes (120 s test timeout). `npm run test:standalone:*` and `npm run test:e2e:bm25` need a running gateway and are not unit tests.
+
 ### 2. Start the Standalone Gateway
 
 ```bash
