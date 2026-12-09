@@ -35,6 +35,10 @@ export interface L0Row {
   messageText: string;
   recordedAt: string;
   timestamp: number;
+  /** The project of the turn. The three fields are set together and only for a turn that came with git identity. */
+  projectKey?: string;
+  projectHash?: string;
+  projectName?: string;
 }
 
 export interface L0Sink {
@@ -71,6 +75,9 @@ const DAY_MS = 86_400_000;
 /** One answer of history or export stays under this many bytes (the first turn goes whole, however large). */
 const MAX_REPLY_BYTES = 8 * 1024 * 1024;
 
+/** A remote URL or a folder path; longer values are not real. */
+const MAX_GIT_VALUE = 2048;
+
 const isInt = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0;
 
 function validate(b: CaptureBatch): void {
@@ -90,6 +97,7 @@ function validate(b: CaptureBatch): void {
     if (!m || typeof m.turn_id !== "string" || m.turn_id.length > 100 || typeof m.session_id !== "string" || m.session_id.length > 200) bad("mark");
     if (!["claude", "codex", "agy"].includes(m.tool) || !isInt(m.end_seq) || !isInt(m.ended_at) || !m.key || (!m.key.agent && !isInt(m.key.pid))) bad("mark");
     if (m.injected != null && (typeof m.injected !== "string" || m.injected.length > 200_000)) bad("injected");
+    for (const v of [m.git_remote, m.git_toplevel]) if (v != null && (typeof v !== "string" || v.length > MAX_GIT_VALUE)) bad("git identity");
   }
 }
 
@@ -106,12 +114,16 @@ function exchangesOf(rows: CaptureRow[]): ExchangeRaw[] {
   for (const group of groups.values()) {
     const tool = group.find((r) => r.tool)?.tool;
     if (!tool) continue;
-    const x: ExchangeRaw = { tool, c2s: [], s2c: [] };
+    const x: ExchangeRaw = { tool, c2s: [], s2c: [], c2sSeq: [], s2cSeq: [] };
     for (const r of group) {
       if (r.kind === "req" && r.raw) x.req = Buffer.from(r.raw, "base64");
       else if (r.kind === "res" && r.raw && !r.hidden) x.res = Buffer.from(r.raw, "base64");
       else if (r.kind === "ws-open") x.wsOpenRes = r.res ? Buffer.from(r.res, "base64") : undefined;
-      else if (r.kind === "ws-frame" && r.raw && !r.hidden) (r.dir === "c2s" ? x.c2s : x.s2c).push(Buffer.from(r.raw, "base64"));
+      else if (r.kind === "ws-frame" && r.raw && !r.hidden) {
+        const c2s = r.dir === "c2s";
+        (c2s ? x.c2s : x.s2c).push(Buffer.from(r.raw, "base64"));
+        (c2s ? x.c2sSeq : x.s2cSeq)!.push(r.seq);
+      }
     }
     out.push(x);
   }
@@ -179,11 +191,15 @@ export class DeviceCaptureService {
     if (store.isL0Done(turn)) return false;
     const identity = await this.d.resolveIdentity(turn.userId);
     if (!identity) return false;
-    const rows = store.rowsOfTurn(turn, turn.startSeq);
+    const turnRows = store.rowsOfTurn(turn, turn.startSeq);
+    // A socket that began in an earlier turn is read from its upgrade on; only the requests after startSeq give L0 rows.
+    const sockets = [...new Set(turnRows.filter((r) => r.kind === "ws-frame" && r.ex).map((r) => r.ex!))];
+    const earlier = store.rowsOfExchanges(turn, sockets, turn.startSeq);
+    const rows = earlier.length > 0 ? [...earlier, ...turnRows] : turnRows;
     const messages: { role: "user" | "assistant"; content: string }[] = [];
     let human = "";
     for (const x of exchangesOf(rows)) {
-      for (const parsed of await parseExchanges(x, { injected: turn.injected })) {
+      for (const parsed of await parseExchanges(x, { injected: turn.injected, fromSeq: turn.startSeq })) {
         // One human message is one row, however many tool-loop steps repeat it.
         if (parsed.user && parsed.user.content !== human) {
           human = parsed.user.content;
@@ -200,6 +216,7 @@ export class DeviceCaptureService {
           id: l0Id(turn.deviceId, turn.sessionId, turn.turnId, i),
           sessionKey: turn.sessionId, sessionId: turn.sessionId, teamId: identity.teamId, userId: turn.userId, agentId: identity.agentId, taskId: identity.taskId,
           role: m.role, messageText: m.content, recordedAt: new Date(base + i).toISOString(), timestamp: base + i,
+          ...(turn.project ? { projectKey: turn.project.key, projectHash: turn.project.hash, ...(turn.project.name ? { projectName: turn.project.name } : {}) } : {}),
         })),
       );
     }

@@ -17,6 +17,9 @@ export interface ExchangeRaw {
   wsOpenRes?: Buffer;
   c2s: Buffer[];
   s2c: Buffer[];
+  /** Queue number of each frame in `c2s` and `s2c`, when known. Frames of earlier turns come first and feed the deflate context. */
+  c2sSeq?: number[];
+  s2cSeq?: number[];
 }
 
 export interface ParsedExchange {
@@ -117,8 +120,11 @@ const str = (v: unknown): string => (typeof v === "string" ? v : "");
 
 const TAIL = Buffer.from([0, 0, 0xff, 0xff]);
 
-/** The text messages of a run of whole frames in order (unmasks, joins fragments, inflates with one context per direction). */
-async function wsMessages(frames: Buffer[], deflated: boolean): Promise<string[]> {
+/**
+ * The text messages of a run of whole frames in order (unmasks, joins fragments, inflates with one context per direction).
+ * `frame` is the index of the first frame of the message.
+ */
+async function wsMessages(frames: Buffer[], deflated: boolean): Promise<{ text: string; frame: number }[]> {
   const inflater = deflated ? createInflateRaw({ maxOutputLength: MAX_DECOMPRESSED_BYTES }) : null;
   inflater?.on("error", () => undefined);
   const inflate = async (payload: Buffer): Promise<string> => {
@@ -151,11 +157,12 @@ async function wsMessages(frames: Buffer[], deflated: boolean): Promise<string[]
     }
     return Buffer.concat(out).toString("utf8");
   };
-  const messages: string[] = [];
+  const messages: { text: string; frame: number }[] = [];
   let parts: Buffer[] = [];
   let compressed = false;
   let opcode = 0;
-  for (const f of frames) {
+  let first = 0;
+  for (const [index, f] of frames.entries()) {
     if (f.length < 2) continue;
     const fin = !!(f[0]! & 0x80);
     const rsv1 = !!(f[0]! & 0x40);
@@ -177,6 +184,7 @@ async function wsMessages(frames: Buffer[], deflated: boolean): Promise<string[]
       parts = [];
       compressed = rsv1;
       opcode = op;
+      first = index;
     }
     parts.push(payload);
     if (!fin) continue;
@@ -184,7 +192,7 @@ async function wsMessages(frames: Buffer[], deflated: boolean): Promise<string[]
     parts = [];
     if (opcode !== 1) continue;
     try {
-      messages.push(compressed && inflater ? await inflate(whole) : whole.toString("utf8"));
+      messages.push({ text: compressed && inflater ? await inflate(whole) : whole.toString("utf8"), frame: first });
     } catch {
       // a frame that cannot be read is left out
     }
@@ -253,13 +261,20 @@ function codexAnswer(events: Record<string, unknown>[]): string {
   return done || deltas;
 }
 
-/** The replies of one socket, cut where a response ends. */
+/**
+ * The replies of one socket, cut where a response ends. A response that never sent its end event (a lost or hidden
+ * frame) ends where the next one starts, so it cannot shift the pairing of every later request on the socket.
+ */
 function codexResponses(events: Record<string, unknown>[]): Record<string, unknown>[][] {
   const out: Record<string, unknown>[][] = [];
   let current: Record<string, unknown>[] = [];
   for (const e of events) {
+    if (e.type === "response.created" && current.some((prev) => prev.type === "response.created")) {
+      out.push(current);
+      current = [];
+    }
     current.push(e);
-    if (e.type === "response.completed" || e.type === "response.failed" || e.type === "response.incomplete" || e.type === "error") {
+    if (e.type === "response.completed" || e.type === "response.failed" || e.type === "response.incomplete" || e.type === "response.cancelled" || e.type === "response.canceled" || e.type === "error") {
       out.push(current);
       current = [];
     }
@@ -289,14 +304,18 @@ function withToolStep(p: ParsedExchange, input: unknown[]): ParsedExchange {
   return /_output$/.test(str(last.type)) && !p.user ? { ...p, toolStep: true } : p;
 }
 
-async function parseCodex(x: ExchangeRaw, injected: string | null | undefined): Promise<ParsedExchange[]> {
+async function parseCodex(x: ExchangeRaw, injected: string | null | undefined, fromSeq: number): Promise<ParsedExchange[]> {
   if (x.c2s.length > 0) {
     const deflated = /permessage-deflate/i.test(x.wsOpenRes?.toString("latin1") ?? "");
-    const sent = (await wsMessages(x.c2s, deflated)).map(parseJson).filter((m): m is Record<string, unknown> => !!m && m.type === "response.create");
-    const got = codexResponses((await wsMessages(x.s2c, deflated)).map(parseJson).filter((m): m is Record<string, unknown> => !!m));
+    const sent = (await wsMessages(x.c2s, deflated))
+      .map((m) => ({ create: parseJson(m.text), seq: x.c2sSeq?.[m.frame] }))
+      .filter((m): m is { create: Record<string, unknown>; seq: number | undefined } => !!m.create && m.create.type === "response.create");
+    const got = codexResponses((await wsMessages(x.s2c, deflated)).map((m) => parseJson(m.text)).filter((m): m is Record<string, unknown> => !!m));
     // One socket carries many requests (the warm-up, then each step of a tool loop); the n-th reply belongs to the n-th request.
+    // A request of an earlier turn is read (it keeps the count and the deflate context right) but not given back.
     const pairs: ParsedExchange[] = [];
-    sent.forEach((create, i) => {
+    sent.forEach(({ create, seq }, i) => {
+      if (seq !== undefined && seq <= fromSeq) return;
       if (create.generate === false || !Array.isArray(create.input) || create.input.length === 0) return;
       if (codexAuxiliary(undefined, create)) return;
       pairs.push(withToolStep({ user: codexUserMessage(create.input, injected), assistant: codexAnswer(got[i] ?? []) }, create.input as unknown[]));
@@ -352,8 +371,8 @@ function parseAgy(x: ExchangeRaw, injected: string | null | undefined): ParsedEx
  * The L0 pair of one exchange, or null when the exchange is not a model call (a profile call, a ping, an unreadable body).
  * `injected` is the exact recall text the plugin added to the prompt: it comes out before any other cleaning.
  */
-export async function parseExchanges(x: ExchangeRaw, opts: { injected?: string | null } = {}): Promise<ParsedExchange[]> {
-  if (x.tool === "codex") return parseCodex(x, opts.injected);
+export async function parseExchanges(x: ExchangeRaw, opts: { injected?: string | null; fromSeq?: number } = {}): Promise<ParsedExchange[]> {
+  if (x.tool === "codex") return parseCodex(x, opts.injected, opts.fromSeq ?? 0);
   const one = x.tool === "claude" ? parseClaude(x, opts.injected) : parseAgy(x, opts.injected);
   return one ? [one] : [];
 }

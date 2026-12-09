@@ -1,5 +1,5 @@
 /** Builders for the capture tests: what the recorder keeps of an exchange, byte for byte. */
-import { brotliCompressSync, constants, deflateRawSync, gzipSync } from "node:zlib";
+import { brotliCompressSync, constants, createDeflateRaw, deflateRawSync, gzipSync } from "node:zlib";
 
 // ── builders: what the recorder keeps, byte for byte ─────────────────────────────────────────────
 
@@ -60,6 +60,33 @@ export function wsFrames(messages: string[], o: { masked: boolean; deflate: bool
     const mask = Buffer.from([9, 8, 7, 6]);
     return Buffer.concat([head, mask, Buffer.from(payload.map((b, i) => b ^ mask[i % 4]!))]);
   });
+}
+
+/**
+ * Frames of one direction that share a single deflate context (context takeover), as a real Codex socket does:
+ * a later message can point back into an earlier one, so it cannot be read without the frames before it.
+ */
+export async function wsFramesShared(messages: string[], o: { masked: boolean }): Promise<Buffer[]> {
+  const z = createDeflateRaw();
+  const frames: Buffer[] = [];
+  for (const m of messages) {
+    const out: Buffer[] = [];
+    const on = (d: Buffer) => out.push(d);
+    z.on("data", on);
+    z.write(Buffer.from(m));
+    await new Promise<void>((done) => z.flush(constants.Z_SYNC_FLUSH, () => done()));
+    z.off("data", on);
+    const all = Buffer.concat(out);
+    const payload = all.subarray(0, all.length - 4);
+    const len = payload.length;
+    const head = len < 126 ? Buffer.from([0xc1, (o.masked ? 0x80 : 0) | len]) : Buffer.from([0xc1, (o.masked ? 0x80 : 0) | 126, len >> 8, len & 255]);
+    if (!o.masked) frames.push(Buffer.concat([head, payload]));
+    else {
+      const mask = Buffer.from([9, 8, 7, 6]);
+      frames.push(Buffer.concat([head, mask, Buffer.from(payload.map((b, i) => b ^ mask[i % 4]!))]));
+    }
+  }
+  return frames;
 }
 
 export const RECALL = "<tdai_recalled_l1_memories>\n- the user likes tea\n</tdai_recalled_l1_memories>";

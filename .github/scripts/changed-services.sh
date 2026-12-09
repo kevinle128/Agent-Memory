@@ -18,7 +18,7 @@ inputs() {
   case "$1" in
     core) echo "MemoryCore" ;;
     hub) echo "MemoryPanel MemoryKnowledge deploy/compose/Hub.Dockerfile deploy/compose/Hub.Dockerfile.dockerignore deploy/panel-knowledge-combined/start-combined.sh deploy/panel-knowledge-combined/README.md" ;;
-    proxy) echo "MemoryProxy deploy/compose/Proxy.Dockerfile deploy/compose/Proxy.Dockerfile.dockerignore" ;;
+    proxy) echo "MemoryProxy shared deploy/compose/Proxy.Dockerfile deploy/compose/Proxy.Dockerfile.dockerignore" ;;
   esac
 }
 

@@ -1,7 +1,7 @@
 import { gzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import { parseExchange, parseExchanges, type ExchangeRaw } from "./parse.js";
-import { RECALL, claudeSse, httpRequest, httpResponse, sse, wsFrames } from "./test-support.js";
+import { RECALL, claudeSse, httpRequest, httpResponse, sse, wsFrames, wsFramesShared } from "./test-support.js";
 
 
 describe("Claude", () => {
@@ -97,6 +97,37 @@ describe("Codex", () => {
     const s2c = wsFrames([...first, ...second].map((e) => JSON.stringify(e)), { masked: false, deflate: false });
     const pairs = await parseExchanges({ tool: "codex", c2s, s2c, wsOpenRes: Buffer.from("HTTP/1.1 101 x\r\n\r\n") });
     expect(pairs.map((p) => [p.user?.content ?? null, p.assistant])).toEqual([["run ls", "Running it."], ["run ls", "Found a."]]);
+  });
+
+  it("WebSocket: a response that was cancelled ends there, so the next reply is paired with the next request", async () => {
+    const c2s = wsFrames([create([userItem("first question")]), create([userItem("second question")])], { masked: true, deflate: false });
+    const cancelled = [{ type: "response.created", response: { id: "1" } }, { type: "response.output_text.delta", delta: "Par" }, { type: "response.cancelled", response: { id: "1" } }];
+    const s2c = wsFrames([...cancelled, ...answer("Done.")].map((e) => JSON.stringify(e)), { masked: false, deflate: false });
+    const pairs = await parseExchanges({ tool: "codex", c2s, s2c, wsOpenRes: Buffer.from("HTTP/1.1 101 x\r\n\r\n") });
+    expect(pairs.map((p) => [p.user?.content ?? null, p.assistant])).toEqual([["first question", "Par"], ["second question", "Done."]]);
+  });
+
+  it("WebSocket: a response without an end event ends where the next one starts, so later requests keep their own replies", async () => {
+    const c2s = wsFrames([create([userItem("first question")]), create([userItem("second question")]), create([userItem("third question")])], { masked: true, deflate: false });
+    const cut = [{ type: "response.created", response: { id: "1" } }, { type: "response.output_text.delta", delta: "Par" }];
+    const s2c = wsFrames([...cut, ...answer("Two."), ...answer("Three.")].map((e) => JSON.stringify(e)), { masked: false, deflate: false });
+    const pairs = await parseExchanges({ tool: "codex", c2s, s2c, wsOpenRes: Buffer.from("HTTP/1.1 101 x\r\n\r\n") });
+    expect(pairs.map((p) => [p.user?.content ?? null, p.assistant])).toEqual([["first question", "Par"], ["second question", "Two."], ["third question", "Three."]]);
+  });
+
+  it("WebSocket: only the requests after `fromSeq` come out, but all frames before it still feed the deflate context", async () => {
+    const q1 = create([userItem("what is the plan for the quarterly report of the northern region?")]);
+    const q2 = create([userItem("what is the plan for the quarterly report of the northern region?"), userItem("and the southern region?")]);
+    const a1 = answer("The plan is a long document about the northern region quarterly report.");
+    const a2 = answer("The southern region quarterly report plan is similar to the northern region plan.");
+    const c2s = await wsFramesShared([q1, q2], { masked: true });
+    const s2c = await wsFramesShared([...a1, ...a2].map((e) => JSON.stringify(e)), { masked: false });
+    const open = Buffer.from("HTTP/1.1 101 x\r\nsec-websocket-extensions: permessage-deflate\r\n\r\n");
+    const all = await parseExchanges({ tool: "codex", c2s, s2c, wsOpenRes: open });
+    expect(all.map((p) => p.assistant)).toEqual(["The plan is a long document about the northern region quarterly report.", "The southern region quarterly report plan is similar to the northern region plan."]);
+    // The first request is frame 0 of c2s (queue number 10); the second is frame 1 (queue number 20).
+    const late = await parseExchanges({ tool: "codex", c2s, s2c, wsOpenRes: open, c2sSeq: [10, 20], s2cSeq: s2c.map((_, i) => 11 + i) }, { fromSeq: 15 });
+    expect(late.map((p) => [p.user?.content, p.assistant])).toEqual([["and the southern region?", "The southern region quarterly report plan is similar to the northern region plan."]]);
   });
 
   it("WebSocket without compression", async () => {
