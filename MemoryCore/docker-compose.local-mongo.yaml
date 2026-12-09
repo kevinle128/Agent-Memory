@@ -46,8 +46,6 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-      additional_contexts:
-        shared: ../shared
     image: tencentdb-agent-memory:mongo
     ports:
       - "8420:8420"

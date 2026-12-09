@@ -261,13 +261,20 @@ function codexAnswer(events: Record<string, unknown>[]): string {
   return done || deltas;
 }
 
-/** The replies of one socket, cut where a response ends. */
+/**
+ * The replies of one socket, cut where a response ends. A response that never sent its end event (a lost or hidden
+ * frame) ends where the next one starts, so it cannot shift the pairing of every later request on the socket.
+ */
 function codexResponses(events: Record<string, unknown>[]): Record<string, unknown>[][] {
   const out: Record<string, unknown>[][] = [];
   let current: Record<string, unknown>[] = [];
   for (const e of events) {
+    if (e.type === "response.created" && current.some((prev) => prev.type === "response.created")) {
+      out.push(current);
+      current = [];
+    }
     current.push(e);
-    if (e.type === "response.completed" || e.type === "response.failed" || e.type === "response.incomplete" || e.type === "response.cancelled" || e.type === "error") {
+    if (e.type === "response.completed" || e.type === "response.failed" || e.type === "response.incomplete" || e.type === "response.cancelled" || e.type === "response.canceled" || e.type === "error") {
       out.push(current);
       current = [];
     }

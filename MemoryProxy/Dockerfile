@@ -79,7 +79,7 @@ RUN groupadd -r app && useradd -r -g app -u 10001 -m app
 
 # 从 builder 拷贝整个 /app（含 node_modules 里指向 packages/cost-guard 的 file: 软链）
 COPY --from=deps-builder /app /app
-# The shared rule files (shared/): MemoryProxy and MemoryCore both import ../../../shared from src/<dir>.
+# The shared rule files (shared/): MemoryProxy imports ../../../shared from src/<dir>.
 # Build with --build-context shared=./shared (compose and CI set it).
 COPY --from=shared . /shared
 

@@ -107,6 +107,14 @@ describe("Codex", () => {
     expect(pairs.map((p) => [p.user?.content ?? null, p.assistant])).toEqual([["first question", "Par"], ["second question", "Done."]]);
   });
 
+  it("WebSocket: a response without an end event ends where the next one starts, so later requests keep their own replies", async () => {
+    const c2s = wsFrames([create([userItem("first question")]), create([userItem("second question")]), create([userItem("third question")])], { masked: true, deflate: false });
+    const cut = [{ type: "response.created", response: { id: "1" } }, { type: "response.output_text.delta", delta: "Par" }];
+    const s2c = wsFrames([...cut, ...answer("Two."), ...answer("Three.")].map((e) => JSON.stringify(e)), { masked: false, deflate: false });
+    const pairs = await parseExchanges({ tool: "codex", c2s, s2c, wsOpenRes: Buffer.from("HTTP/1.1 101 x\r\n\r\n") });
+    expect(pairs.map((p) => [p.user?.content ?? null, p.assistant])).toEqual([["first question", "Par"], ["second question", "Two."], ["third question", "Three."]]);
+  });
+
   it("WebSocket: only the requests after `fromSeq` come out, but all frames before it still feed the deflate context", async () => {
     const q1 = create([userItem("what is the plan for the quarterly report of the northern region?")]);
     const q2 = create([userItem("what is the plan for the quarterly report of the northern region?"), userItem("and the southern region?")]);

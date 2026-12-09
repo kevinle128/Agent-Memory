@@ -16,7 +16,7 @@ kustomization="${2:-deploy/k8s/kustomization.yaml}"
 # The paths a service's Docker build reads (COPY sources, the Dockerfile and its .dockerignore).
 inputs() {
   case "$1" in
-    core) echo "MemoryCore shared" ;;
+    core) echo "MemoryCore" ;;
     hub) echo "MemoryPanel MemoryKnowledge deploy/compose/Hub.Dockerfile deploy/compose/Hub.Dockerfile.dockerignore deploy/panel-knowledge-combined/start-combined.sh deploy/panel-knowledge-combined/README.md" ;;
     proxy) echo "MemoryProxy shared deploy/compose/Proxy.Dockerfile deploy/compose/Proxy.Dockerfile.dockerignore" ;;
   esac

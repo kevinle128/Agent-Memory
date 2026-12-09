@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { DeviceCaptureService, type CaptureBatch, type CaptureRow, type CaptureTurnMark, type L0Sink } from "./service.js";
 import { DeviceCaptureStore, captureDbPath } from "./store.js";
 import { RECALL, claudeSse, httpRequest, httpResponse, wsFramesShared } from "./test-support.js";
-import { buildProjectIdentity } from "../../../shared/project-identity.js";
+import { buildProjectIdentity } from "./project-identity.js";
 import { DatabaseSync } from "node:sqlite";
 
 const DAY = 86_400_000;
@@ -156,6 +156,8 @@ describe("project of a captured turn", () => {
     const bytes = readFileSync(h.file).toString("latin1");
     expect(bytes).not.toContain("secret");
     expect(bytes).not.toContain("Demo-Repo");
+    // The derived project is sealed too: its key still holds the remote path.
+    expect(bytes).not.toContain("demo-repo");
     await expect(h.service.ingest(A, batch("b2", 4, 6, claudeExchange(4, "ag1", "q two", "a two"), [mark("t2", "ag1", 6, { git_remote: 5 as unknown as string })]))).rejects.toMatchObject({ code: "bad_request" });
     await expect(h.service.ingest(A, batch("b3", 4, 6, claudeExchange(4, "ag1", "q two", "a two"), [mark("t2", "ag1", 6, { git_toplevel: "x".repeat(5000) })]))).rejects.toMatchObject({ code: "bad_request" });
   });
@@ -181,9 +183,24 @@ describe("project of a captured turn", () => {
     }
     const check = new DatabaseSync(file);
     const cols = (check.prepare("PRAGMA table_info(device_capture_turns)").all() as { name: string }[]).map((c) => c.name);
-    expect(cols).toEqual(expect.arrayContaining(["project_key", "project_hash", "project_name"]));
-    expect((check.prepare("SELECT turn_id, project_hash FROM device_capture_turns").all() as unknown[])).toEqual([{ turn_id: "old", project_hash: null }]);
+    expect(cols).toContain("project");
+    expect((check.prepare("SELECT turn_id, project FROM device_capture_turns").all() as unknown[])).toEqual([{ turn_id: "old", project: null }]);
     check.close();
+  });
+
+  it("the rows of earlier sockets are found through the exchange index, not by reading the whole stream", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "dc-"));
+    dirs.push(dir);
+    const file = path.join(dir, "metadata.db");
+    const store = new DeviceCaptureStore(file, keyring);
+    store.init();
+    store.close();
+    const check = new DatabaseSync(file);
+    const plan = check
+      .prepare("EXPLAIN QUERY PLAN SELECT seq, user_id, key_id, sealed FROM device_capture_rows INDEXED BY device_capture_rows_ex WHERE device_id = ? AND stream_id = ? AND seq <= ? AND ex IN (?) AND agent_key = ? ORDER BY seq")
+      .all("d", "s", 10, "x", "a") as { detail: string }[];
+    check.close();
+    expect(plan.map((p) => p.detail).join("\n")).toContain("USING INDEX device_capture_rows_ex (device_id=? AND stream_id=? AND ex=? AND seq<?)");
   });
 });
 

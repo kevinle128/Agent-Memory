@@ -116,7 +116,7 @@ See [migration script documentation](scripts/migrate-v2-to-v3/README.md) for det
 Build from the `MemoryCore/` directory:
 
 ```bash
-docker build --build-context shared=../shared -t memory-core:local .
+docker build -t memory-core:local .
 ```
 
 Run a Standalone container:

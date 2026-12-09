@@ -10,7 +10,7 @@ import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { DeviceLoginKeyring } from "../device-logins/config.js";
 import { openBlob, sealBlob } from "../device-logins/crypto.js";
-import { buildProjectIdentity } from "../../../shared/project-identity.js";
+import { buildProjectIdentity } from "./project-identity.js";
 
 export interface CaptureRow {
   seq: number;
@@ -111,6 +111,7 @@ export class DeviceCaptureStore {
         PRIMARY KEY (device_id, stream_id, seq)
       );
       CREATE INDEX IF NOT EXISTS device_capture_rows_t ON device_capture_rows (t);
+      CREATE INDEX IF NOT EXISTS device_capture_rows_ex ON device_capture_rows (device_id, stream_id, ex, seq) WHERE ex IS NOT NULL;
       CREATE TABLE IF NOT EXISTS device_capture_turns (
         device_id TEXT NOT NULL, stream_id TEXT NOT NULL, turn_id TEXT NOT NULL, user_id TEXT NOT NULL,
         session_id TEXT NOT NULL, tool TEXT NOT NULL, agent_key TEXT, pid INTEGER,
@@ -132,7 +133,7 @@ export class DeviceCaptureStore {
         action TEXT NOT NULL, detail TEXT NOT NULL DEFAULT ''
       );
     `);
-    this.addMissingColumns("device_capture_turns", { project_key: "TEXT", project_hash: "TEXT", project_name: "TEXT" });
+    this.addMissingColumns("device_capture_turns", { project: "BLOB" });
   }
 
   /** Adds the columns a database from an older version lacks. It is safe to run at every start and it keeps all rows. */
@@ -182,13 +183,16 @@ export class DeviceCaptureStore {
         stored += Number(res.changes);
       }
       const insertTurn = this.db.prepare(
-        "INSERT OR IGNORE INTO device_capture_turns (device_id, stream_id, turn_id, user_id, session_id, tool, agent_key, pid, end_seq, ended_at, key_id, injected, project_key, project_hash, project_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR IGNORE INTO device_capture_turns (device_id, stream_id, turn_id, user_id, session_id, tool, agent_key, pid, end_seq, ended_at, key_id, injected, project) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       );
       for (const m of o.marks) {
         const sealed = m.injected ? sealBlob(this.keyring, m.injected, turnAad(o.deviceId, m.turn_id, o.userId)) : null;
-        // Only the derived project is kept: the remote can hold a token in its path, so it is not stored.
-        const project = buildProjectIdentity({ gitRemote: m.git_remote, gitToplevel: m.git_toplevel, deviceId: o.deviceId });
-        insertTurn.run(o.deviceId, o.streamId, m.turn_id, o.userId, m.session_id, m.tool, m.key.agent || null, m.key.pid ?? null, m.end_seq, m.ended_at, sealed?.keyId ?? this.keyring.activeId, sealed?.data ?? null, project.projectKey, project.projectHash, project.projectName);
+        // Only the derived project is kept, and sealed: the key still holds the remote path or the local folder.
+        const p = buildProjectIdentity({ gitRemote: m.git_remote, gitToplevel: m.git_toplevel, deviceId: o.deviceId });
+        const project = p.projectKey && p.projectHash
+          ? sealBlob(this.keyring, JSON.stringify({ key: p.projectKey, hash: p.projectHash, name: p.projectName }), turnAad(o.deviceId, m.turn_id, o.userId))
+          : null;
+        insertTurn.run(o.deviceId, o.streamId, m.turn_id, o.userId, m.session_id, m.tool, m.key.agent || null, m.key.pid ?? null, m.end_seq, m.ended_at, sealed?.keyId ?? this.keyring.activeId, sealed?.data ?? null, project?.data ?? null);
       }
       // The numbers are held up to the first hole.
       let through = this.throughSeq(o.deviceId, o.streamId);
@@ -204,12 +208,14 @@ export class DeviceCaptureStore {
   // ── turns ────────────────────────────────────────────────────────────────────────────────────
 
   private turnOf(r: Record<string, unknown>): TurnRecord {
-    const injected = r.injected ? openBlob(this.keyring, { keyId: String(r.key_id), data: r.injected as Buffer }, turnAad(String(r.device_id), String(r.turn_id), String(r.user_id))) : null;
+    const aad = turnAad(String(r.device_id), String(r.turn_id), String(r.user_id));
+    const injected = r.injected ? openBlob(this.keyring, { keyId: String(r.key_id), data: r.injected as Buffer }, aad) : null;
+    const project = r.project ? (JSON.parse(openBlob(this.keyring, { keyId: String(r.key_id), data: r.project as Buffer }, aad)) as TurnRecord["project"]) : null;
     return {
       deviceId: String(r.device_id), streamId: String(r.stream_id), turnId: String(r.turn_id), userId: String(r.user_id), sessionId: String(r.session_id),
       tool: r.tool as TurnRecord["tool"], agentKey: (r.agent_key as string | null) || null, pid: r.pid === null ? null : Number(r.pid),
       startSeq: Number(r.start_seq), endSeq: Number(r.end_seq), endedAt: Number(r.ended_at), injected,
-      project: r.project_key && r.project_hash ? { key: String(r.project_key), hash: String(r.project_hash), name: (r.project_name as string | null) ?? null } : null,
+      project,
       complete: !!r.complete, l0Done: !!r.l0_done,
     };
   }
@@ -262,7 +268,8 @@ export class DeviceCaptureStore {
     if (exchanges.length === 0 || upToSeq <= 0) return [];
     const marks = exchanges.map(() => "?").join(", ");
     const keyed = t.agentKey ? "agent_key = ?" : "agent_key IS NULL AND pid IS ?";
-    const sql = `SELECT seq, user_id, key_id, sealed FROM device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq <= ? AND ex IN (${marks}) AND ${keyed} ORDER BY seq`;
+    // Without the hint SQLite walks the key's whole stream up to `upToSeq` to skip the ORDER BY sort.
+    const sql = `SELECT seq, user_id, key_id, sealed FROM device_capture_rows INDEXED BY device_capture_rows_ex WHERE device_id = ? AND stream_id = ? AND seq <= ? AND ex IN (${marks}) AND ${keyed} ORDER BY seq`;
     const rows = this.db.prepare(sql).all(t.deviceId, t.streamId, upToSeq, ...exchanges, t.agentKey ? t.agentKey : t.pid) as { seq: number; user_id: string; key_id: string; sealed: Buffer }[];
     return rows.map((r) => JSON.parse(openBlob(this.keyring, { keyId: r.key_id, data: r.sealed }, rowAad(t.deviceId, t.streamId, r.seq, r.user_id))) as CaptureRow);
   }

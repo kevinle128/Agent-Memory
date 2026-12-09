@@ -11,8 +11,10 @@
  *   - not a git folder: null  (no project; no project memory is injected)
  *
  * The key is computed here, in one place, and not on the client. MemoryProxy
- * and MemoryCore both import this file, so a project has one hash everywhere.
- * It has no dependency, because both images copy it as it is.
+ * imports this file; MemoryCore keeps the same file in
+ * src/device-capture/project-identity.ts (its npm package cannot hold ../shared,
+ * and a test keeps the two equal), so a project has one hash everywhere.
+ * It has no dependency, because it is copied as it is.
  */
 
 import { createHash } from "node:crypto";

@@ -167,6 +167,8 @@ build_memory_proxy() {
   info "═══ memory-proxy → ${image}:${VERSION} ═══"
   [[ -f "$src/Dockerfile" ]] || die "缺少 $src/Dockerfile"
   scan "$src" src package.json
+  # shared/ goes into the image as it is (--build-context shared=...), so it is scanned too.
+  scan "$REPO_ROOT" shared
 
   [[ "$KEEP_CTX" == "1" ]] || rm -rf "$ctx"
   mkdir -p "$ctx"
