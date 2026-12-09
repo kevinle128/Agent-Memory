@@ -11,6 +11,23 @@ export const vtcWebExtension: WebExtension = {
   i18n: { 'en-US': enUS, 'zh-CN': zhCN, 'vi-VN': viVN },
   pages: [
     {
+      id: 'ext.vtc.accounts',
+      path: '/ext/vtc/accounts',
+      group: 'organization',
+      // After Pending users (0.5), before Agents (1).
+      order: 0.6,
+      labelKey: 'menu.accounts',
+      descKey: 'menu.accountsDesc',
+      icon: (
+        <svg width={16} height={16} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+          <rect x="3" y="4" width="18" height="12" rx="2" />
+          <path d="M8 20h8M12 16v4" />
+        </svg>
+      ),
+      visibleTo: 'all',
+      Component: lazy(() => import('./pages/AccountsPage')),
+    },
+    {
       id: 'ext.vtc.pending_users',
       path: '/ext/vtc/pending-users',
       group: 'organization',

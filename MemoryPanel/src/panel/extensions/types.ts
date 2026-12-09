@@ -114,7 +114,42 @@ export interface MetaUserDetail extends MetaUserSummary {
   external_id: string;
   status: string;
 }
+/** One stored subscription login as the account page shows it. State only: never a token. */
+export interface DeviceAccountView {
+  account: string;
+  provider: string;
+  label: string;
+  email: string;
+  enabled: boolean;
+  disabled_reason: string;
+  version: number;
+  /** Access token expiry, ms since epoch. */
+  access_expires_at: number;
+  state: string;
+  needs_rotate: boolean;
+  /** The provider's quota is used up until this time (ms); 0 when it is not. */
+  exhausted_until: number;
+  /** True when the state is `needs_login`: a person must log in again on any machine. */
+  needs_login: boolean;
+  devices: Array<{ device_id: string; tool: string }>;
+}
+export interface DeviceView {
+  device_id: string;
+  name: string;
+  os: string;
+  last_seen_at: number;
+  online: boolean;
+  accounts: Record<string, string>;
+}
 export interface MetaFacade {
+  /** Core's device login routes, called as the system user on behalf of one user. */
+  devices: {
+    /** Whether Core has device logins on. False also when Core cannot answer or does not know the route. */
+    status(instanceId: string): Promise<boolean>;
+    overview(instanceId: string, userId: string): Promise<{ accounts: DeviceAccountView[]; devices: DeviceView[] }>;
+    setAccountEnabled(instanceId: string, userId: string, account: string, enabled: boolean): Promise<void>;
+    revoke(instanceId: string, userId: string, deviceId: string): Promise<void>;
+  };
   users: {
     findByExternal(instanceId: string, authProvider: string, externalId: string): Promise<{ user_id: string } | null>;
     create(
@@ -129,13 +164,23 @@ export interface MetaFacade {
     create(
       instanceId: string,
       userId: string,
-      input: { name: string; expiresAt: Date },
+      input: { name: string; expiresAt: Date; /** Marks a device key; Core accepts it only from the system user. */ kind?: 'device' },
     ): Promise<{ key_id: string; key_value: string; expires_at: string | null }>;
     get(
       instanceId: string,
       keyId: string,
-    ): Promise<{ key_id: string; user_id: string; status: string; expires_at: string | null } | null>;
-    update(instanceId: string, keyId: string, input: { expiresAt: Date }): Promise<void>;
+    ): Promise<{ key_id: string; user_id: string; status: string; expires_at: string | null; kind: 'device' | null } | null>;
+    /** `expiresAt` is optional so a marker can be set without touching the expiry. */
+    update(
+      instanceId: string,
+      keyId: string,
+      input: {
+        expiresAt?: Date;
+        kind?: 'device';
+        /** Compare-and-set: Core applies the update only if the key still has this owner, is active and has this expiry (null: none). */
+        expect?: { userId: string; expiresAt: string | null };
+      },
+    ): Promise<void>;
     revoke(instanceId: string, keyId: string): Promise<void>;
   };
   sessions: {

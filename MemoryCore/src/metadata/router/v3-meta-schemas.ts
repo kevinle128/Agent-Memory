@@ -110,6 +110,8 @@ export const userKeyCreateSchema = z.object({
   user_id: z.string().min(1).optional(),
   name: z.string().min(1).max(128).optional(),
   expires_at: z.string().datetime().optional(),
+  /** Marks a device key. Only a system admin (the device-key issuing path) may set it. */
+  kind: z.enum(["device"]).optional(),
 });
 export const userKeyListSchema = z.object({
   user_id: z.string().min(1).optional(),
@@ -120,6 +122,11 @@ export const userKeyUpdateSchema = z.object({
   key_id: nonEmpty,
   name: z.string().min(1).max(128).optional(),
   expires_at: z.string().datetime().nullable().optional(),
+  /** Marks an existing key as a device key. Only a system admin may set it. */
+  kind: z.enum(["device"]).optional(),
+  /** Compare-and-set (system admin only): apply only if the key still has this owner, is active and expires at `if_expires_at` (null: no expiry). */
+  if_user_id: z.string().min(1).optional(),
+  if_expires_at: z.string().datetime().nullable().optional(),
 });
 
 // ── Team ──

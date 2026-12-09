@@ -1209,6 +1209,24 @@ export class SqliteMetadataStore implements IMetadataStore {
     return this.getUserKeyById(keyId);
   }
 
+  updateUserKeyIf(
+    keyId: string,
+    expect: { user_id: string; expires_at: string | null },
+    patch: Partial<Pick<UserKeyEntity, "name" | "expires_at" | "metadata_json">>,
+  ): UserKeyEntity | null {
+    const sets: string[] = [];
+    const params: SQLInputValue[] = [];
+    for (const col of ["name", "expires_at", "metadata_json"] as const) {
+      if (patch[col] !== undefined) { sets.push(`${col} = ?`); params.push(patch[col] as SQLInputValue); }
+    }
+    if (sets.length === 0) return null;
+    // One UPDATE: the check and the write cannot be split by another request. `IS` matches NULL too.
+    const result = this.db.prepare(
+      `UPDATE meta_user_keys SET ${sets.join(", ")} WHERE key_id = ? AND user_id = ? AND status = 'active' AND expires_at IS ?`,
+    ).run(...params, keyId, expect.user_id, expect.expires_at);
+    return Number(result.changes) > 0 ? this.getUserKeyById(keyId) : null;
+  }
+
   touchUserKeyUsage(keyId: string): void {
     this.run("UPDATE meta_user_keys SET last_used_at = ? WHERE key_id = ?", nowIso(), keyId);
   }

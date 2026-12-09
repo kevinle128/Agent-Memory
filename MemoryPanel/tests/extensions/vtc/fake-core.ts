@@ -31,6 +31,8 @@ export interface FakeKey {
   status: 'active' | 'revoked';
   expires_at: string | null;
   isDefault: boolean;
+  /** The server-side device marker, set only by the issuing path. */
+  kind?: 'device';
 }
 interface FakeTeam {
   team_id: string;
@@ -180,17 +182,26 @@ export function createFakeCore(options: { now?: () => Date } = {}) {
         // Expired-but-active keys count toward the cap (metadata-service.ts:893-911).
         if (activeKeys(user.user_id).length >= maxActiveKeys()) throw bad('key_limit_exceeded: too many keys');
         const key = newKey(user.user_id, text(body.name), typeof body.expires_at === 'string' ? body.expires_at : null, false);
+        if (body.kind === 'device') key.kind = 'device';
         return { key_id: key.key_id, key_value: key.key_value, expires_at: key.expires_at };
       }
       case 'user-key/get': {
         const key = keys.get(text(body.key_id));
         if (!key) throw missing('user_key_not_found: no such key');
-        return { key_id: key.key_id, user_id: key.user_id, status: key.status, expires_at: key.expires_at, name: key.name };
+        return { key_id: key.key_id, user_id: key.user_id, status: key.status, expires_at: key.expires_at, name: key.name, kind: key.kind ?? null };
       }
       case 'user-key/update': {
         const key = keys.get(text(body.key_id));
         if (!key) throw missing('user_key_not_found: no such key');
+        // Compare-and-set, like Core: the owner, the active status and the expiry must still match.
+        if (body.if_user_id !== undefined) {
+          const expected = body.if_expires_at === undefined ? null : body.if_expires_at;
+          if (key.user_id !== body.if_user_id || key.status !== 'active' || key.expires_at !== expected) {
+            throw bad('user_key_conflict: the key changed');
+          }
+        }
         if (typeof body.expires_at === 'string') key.expires_at = body.expires_at;
+        if (body.kind === 'device') key.kind = 'device';
         return { key_id: key.key_id };
       }
       case 'user-key/revoke': {
@@ -267,6 +278,41 @@ export function createFakeCore(options: { now?: () => Date } = {}) {
     }
   }
 
+  // The device login routes of Core (/v1/devices/*). Raw rows are kept as given, extra fields included,
+  // so a test can prove the Panel drops what the browser must never see.
+  const deviceRows = new Map<string, { accounts: Array<Record<string, unknown>>; devices: Array<Record<string, unknown>> }>();
+  let devicesDown = false;
+  let devicesEnabled = true;
+  function deviceRoute(action: string, body: Record<string, unknown>, userKey: string | undefined) {
+    calls.push({ action: `devices/${action}`, body, ...(userKey ? { userKey } : {}) });
+    const reply = (code: number, message: string, data: unknown = null) => ({ code, message, request_id: 'req', data });
+    if (devicesDown) return reply(503, 'core_unavailable: cannot read the key table');
+    if (action === 'status') return reply(0, 'ok', { enabled: devicesEnabled });
+    if (userKey !== FAKE_API_KEY) return reply(403, 'forbidden: acting_user_id is for system admins');
+    const acting = text(body.acting_user_id);
+    const mine = deviceRows.get(acting) ?? { accounts: [], devices: [] };
+    if (action === 'overview') return reply(0, 'ok', mine);
+    if (action === 'account') {
+      const account = mine.accounts.find((x) => x.account === body.account);
+      if (!account) {
+        const elsewhere = [...deviceRows.values()].some((r) => r.accounts.some((x) => x.account === body.account));
+        return elsewhere ? reply(403, 'forbidden: not an account of this user') : reply(404, 'account_not_found: no such account');
+      }
+      account.enabled = body.enabled;
+      return reply(0, 'ok', { account: body.account, enabled: body.enabled });
+    }
+    if (action === 'revoke') {
+      const device = mine.devices.find((x) => x.device_id === body.device_id);
+      if (!device) {
+        const elsewhere = [...deviceRows.values()].some((r) => r.devices.some((x) => x.device_id === body.device_id));
+        return elsewhere ? reply(403, 'forbidden: not a device of this user') : reply(404, 'device_not_found: no such device');
+      }
+      mine.devices = mine.devices.filter((x) => x !== device);
+      return reply(0, 'ok', { revoked: true, accounts_to_rotate: [], accounts_need_login: [] });
+    }
+    return reply(404, 'not_found: unknown device route');
+  }
+
   const core = {
     calls,
     /** Makes the next call of `action` fail like an unreachable Core. */
@@ -315,6 +361,7 @@ export function createFakeCore(options: { now?: () => Date } = {}) {
             const all = [...users.values()];
             return { code: 0, message: 'ok', request_id: 'req', data: { items: all.slice(offset, offset + limit), total: all.length } };
           }
+          if (path.startsWith('/v1/devices/')) return deviceRoute(path.slice('/v1/devices/'.length), body, cred.userKey);
           return envelope(path.replace(/^\/v3\/meta\//, ''), body, cred.userKey);
         }),
       } as unknown as PanelDeps['kernelHttp'];
@@ -381,6 +428,21 @@ export function createFakeCore(options: { now?: () => Date } = {}) {
       return [...keys.values()].filter((k) => k.user_id === userId);
     },
     userCount: () => users.size,
+    /** The rows Core's device routes return for a user. Fields are kept as given. */
+    seedDevices(userId: string, rows: { accounts: Array<Record<string, unknown>>; devices: Array<Record<string, unknown>> }): void {
+      deviceRows.set(userId, rows);
+    },
+    deviceRowsOf(userId: string) {
+      return deviceRows.get(userId);
+    },
+    /** Core's DEVICE_LOGINS_ENABLED flag, as its status route reports it. */
+    setDevicesEnabled(enabled: boolean): void {
+      devicesEnabled = enabled;
+    },
+    /** Makes Core's device routes answer 503. */
+    setDevicesDown(down: boolean): void {
+      devicesDown = down;
+    },
     /** Calls that changed Core state. */
     writes(): FakeCall[] {
       return calls.filter((c) => /^(user\/create|user-key\/(create|update|revoke)|team-member\/add|agent\/create)$/.test(c.action));

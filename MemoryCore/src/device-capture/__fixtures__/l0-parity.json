@@ -1,0 +1,485 @@
+{
+  "note": "Outputs of the proxy's own functions (MemoryProxy/src/common/user-query-extractor.ts and tdai/recorder.ts). Both packages test against this file.",
+  "userQuery": [
+    {
+      "input": "plain question",
+      "expected": "plain question"
+    },
+    {
+      "input": "<system-reminder>noise</system-reminder>real question\n\n\n\nsecond line",
+      "expected": "real question\n\nsecond line"
+    },
+    {
+      "input": "<user_query>only this</user_query> and <additional_data>x</additional_data>",
+      "expected": "only this"
+    },
+    {
+      "input": "[SUGGESTION MODE: predict]",
+      "expected": ""
+    },
+    {
+      "input": "Your questions have been answered: \"a\"",
+      "expected": ""
+    },
+    {
+      "input": "Current runtime context. snapshot",
+      "expected": ""
+    },
+    {
+      "input": "(Bash completed with no output)\nthen I typed this",
+      "expected": "then I typed this"
+    },
+    {
+      "input": "---\nname: m\ndescription: d\n---\nafter frontmatter",
+      "expected": "after frontmatter"
+    },
+    {
+      "input": "会话初始化 — pick\nactual text",
+      "expected": "actual text"
+    },
+    {
+      "input": "<paseo-system a>from agent</paseo-system>human words",
+      "expected": "<paseo-system a>from agent</paseo-system>human words"
+    }
+  ],
+  "stripAgent": [
+    {
+      "input": "plain question",
+      "expected": "plain question"
+    },
+    {
+      "input": "<system-reminder>noise</system-reminder>real question\n\n\n\nsecond line",
+      "expected": "<system-reminder>noise</system-reminder>real question\n\n\n\nsecond line"
+    },
+    {
+      "input": "<user_query>only this</user_query> and <additional_data>x</additional_data>",
+      "expected": "<user_query>only this</user_query> and <additional_data>x</additional_data>"
+    },
+    {
+      "input": "[SUGGESTION MODE: predict]",
+      "expected": "[SUGGESTION MODE: predict]"
+    },
+    {
+      "input": "Your questions have been answered: \"a\"",
+      "expected": "Your questions have been answered: \"a\""
+    },
+    {
+      "input": "Current runtime context. snapshot",
+      "expected": "Current runtime context. snapshot"
+    },
+    {
+      "input": "(Bash completed with no output)\nthen I typed this",
+      "expected": "(Bash completed with no output)\nthen I typed this"
+    },
+    {
+      "input": "---\nname: m\ndescription: d\n---\nafter frontmatter",
+      "expected": "---\nname: m\ndescription: d\n---\nafter frontmatter"
+    },
+    {
+      "input": "会话初始化 — pick\nactual text",
+      "expected": "会话初始化 — pick\nactual text"
+    },
+    {
+      "input": "<paseo-system a>from agent</paseo-system>human words",
+      "expected": "human words"
+    }
+  ],
+  "currentTurn": [
+    {
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ],
+      "expected": {
+        "role": "user",
+        "content": "hello"
+      }
+    },
+    {
+      "messages": [
+        {
+          "role": "user",
+          "content": "run ls"
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "t",
+              "name": "Bash",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "t",
+              "content": "a"
+            }
+          ]
+        }
+      ],
+      "expected": null
+    },
+    {
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Base directory for this skill: /x\nbody"
+            },
+            {
+              "type": "text",
+              "text": "my ask"
+            }
+          ]
+        }
+      ],
+      "expected": {
+        "role": "user",
+        "content": "my ask"
+      }
+    },
+    {
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "image",
+              "source": {}
+            },
+            {
+              "type": "text",
+              "text": "describe <system-reminder>r</system-reminder>"
+            }
+          ]
+        }
+      ],
+      "expected": {
+        "role": "user",
+        "content": "describe"
+      }
+    },
+    {
+      "messages": [
+        {
+          "role": "user",
+          "content": "<paseo-system x>task</paseo-system>"
+        }
+      ],
+      "expected": null
+    }
+  ],
+  "codexUser": [
+    {
+      "input": [
+        {
+          "type": "message",
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "hello codex"
+            }
+          ]
+        }
+      ],
+      "expected": {
+        "role": "user",
+        "content": "hello codex"
+      }
+    },
+    {
+      "input": [
+        {
+          "type": "message",
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "<environment_context>cwd</environment_context>"
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "the real question"
+            }
+          ]
+        }
+      ],
+      "expected": {
+        "role": "user",
+        "content": "the real question"
+      }
+    },
+    {
+      "input": [
+        {
+          "type": "message",
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "q"
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "a"
+            }
+          ]
+        }
+      ],
+      "expected": {
+        "role": "user",
+        "content": "q"
+      }
+    },
+    {
+      "input": [
+        {
+          "type": "message",
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "<paseo-system x>task</paseo-system>human part"
+            }
+          ]
+        }
+      ],
+      "expected": {
+        "role": "user",
+        "content": "human part"
+      }
+    },
+    {
+      "input": [
+        {
+          "type": "message",
+          "role": "user",
+          "content": [
+            {
+              "type": "input_image",
+              "image_url": "data:image/png;base64,AAAA"
+            },
+            {
+              "type": "input_text",
+              "text": "describe it"
+            }
+          ]
+        }
+      ],
+      "expected": {
+        "role": "user",
+        "content": "describe it"
+      }
+    },
+    {
+      "input": [
+        {
+          "type": "function_call_output",
+          "call_id": "c",
+          "output": "x"
+        }
+      ],
+      "expected": null
+    },
+    {
+      "input": [
+        {
+          "type": "message",
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "<system-reminder>kept</system-reminder> typed"
+            }
+          ]
+        }
+      ],
+      "expected": {
+        "role": "user",
+        "content": "<system-reminder>kept</system-reminder> typed"
+      }
+    }
+  ],
+  "agyUser": [
+    {
+      "body": {
+        "contents": [
+          {
+            "role": "user",
+            "parts": [
+              {
+                "text": "<USER_REQUEST>\nreal ask\n</USER_REQUEST>\n<ADDITIONAL_METADATA>cwd</ADDITIONAL_METADATA>"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "role": "user",
+        "content": "real ask"
+      }
+    },
+    {
+      "body": {
+        "contents": [
+          {
+            "role": "user",
+            "parts": [
+              {
+                "text": "<USER_REQUEST>typed</USER_REQUEST>"
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "parts": [
+              {
+                "text": "The following is a <SYSTEM_MESSAGE> tasks stopped"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "role": "user",
+        "content": "typed"
+      }
+    },
+    {
+      "body": {
+        "contents": [
+          {
+            "role": "user",
+            "parts": [
+              {
+                "text": "ask"
+              }
+            ]
+          },
+          {
+            "role": "model",
+            "parts": [
+              {
+                "functionCall": {
+                  "name": "ls"
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "parts": [
+              {
+                "functionResponse": {
+                  "name": "ls",
+                  "response": {}
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "body": {
+        "contents": [
+          {
+            "role": "user",
+            "parts": [
+              {
+                "text": "ask"
+              }
+            ]
+          },
+          {
+            "role": "model",
+            "parts": [
+              {
+                "text": "answer"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": null
+    },
+    {
+      "body": {
+        "contents": [
+          {
+            "role": "user",
+            "parts": [
+              {
+                "text": "plain ask"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "role": "user",
+        "content": "plain ask"
+      }
+    },
+    {
+      "body": {
+        "contents": [
+          {
+            "role": "user",
+            "parts": [
+              {
+                "text": "<system-reminder>r</system-reminder> body text"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "role": "user",
+        "content": "body text"
+      }
+    },
+    {
+      "body": {
+        "contents": [
+          {
+            "role": "user",
+            "parts": [
+              {
+                "text": "<paseo-system a>x</paseo-system>human"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "role": "user",
+        "content": "human"
+      }
+    }
+  ]
+}

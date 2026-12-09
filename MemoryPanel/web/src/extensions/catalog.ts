@@ -31,16 +31,24 @@ export function coreVisible(id: string, ctx: MenuVisibilityContext): boolean {
   }
 }
 
-/** Core entries first, then the pages of every enabled extension. A page of an extension that is off never enters. */
+/**
+ * Core entries first, then the pages of every enabled extension. A page of an extension that is off never enters.
+ * `advertised` (extension id to the page ids the server advertises, from GET /api/v1/extensions) hides a page the
+ * server leaves out, for example a page whose backing feature is off. An extension with no entry keeps all its pages.
+ */
 export function buildCatalog(
   core: CatalogEntry[],
   extensions: ExtensionPages[],
   enabledIds: readonly string[],
+  advertised?: Record<string, string[]>,
 ): CatalogEntry[] {
   const entries = [...core];
   for (const extension of extensions) {
     if (!enabledIds.includes(extension.id)) continue;
+    const shown = advertised?.[extension.id];
     for (const page of extension.pages) {
+      // 'ext.<extension>.<page>' is advertised as '<page>'.
+      if (shown && !shown.includes(page.id.split('.').slice(2).join('.'))) continue;
       entries.push({
         id: page.id,
         group: page.group,
@@ -92,6 +100,23 @@ export function pageForPath(entries: CatalogEntry[], pathname: string): string {
     if (matches && (!best || entry.path.length > best.path.length)) best = entry;
   }
   return best?.id ?? 'workbench_board';
+}
+
+/** GET /api/v1/extensions: the page ids each known extension advertises. Extensions that say nothing are left out. */
+export function advertisedPagesFrom(status: number, body: unknown, knownIds: readonly string[]): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  if (status !== 200 || typeof body !== 'object' || body === null) return out;
+  const list = (body as { extensions?: unknown }).extensions;
+  if (!Array.isArray(list)) return out;
+  for (const item of list) {
+    if (typeof item !== 'object' || item === null) continue;
+    const { id, web } = item as { id?: unknown; web?: { pages?: unknown } };
+    if (typeof id !== 'string' || !knownIds.includes(id) || !Array.isArray(web?.pages)) continue;
+    out[id] = (web!.pages as unknown[])
+      .map((page) => (typeof page === 'object' && page !== null ? (page as { id?: unknown }).id : undefined))
+      .filter((pageId): pageId is string => typeof pageId === 'string');
+  }
+  return out;
 }
 
 /** GET /api/v1/extensions: ids of known extensions with status active or degraded. Anything else gives []. */

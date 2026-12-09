@@ -1,0 +1,163 @@
+/**
+ * The clock that says "this login must be refreshed now". Redis key expiry is the
+ * trigger: `refresh:<account>` is set with a TTL and Core listens for the expired event.
+ * The in-process variant keeps the same contract for tests and for a Core without Redis.
+ * Presence mirrors (`device:<id>`) are for the Panel only and never drive a decision.
+ */
+
+export interface RefreshKeys {
+  /** (Re)sets the account's refresh key. It replaces an earlier key of the same account. */
+  arm(accountId: string, ttlMs: number): Promise<void>;
+  disarm(accountId: string): Promise<void>;
+  onExpired(cb: (accountId: string) => void): void;
+  /**
+   * Called when the expired-event subscription is (re)connected. Events sent while it was down
+   * are lost, so the caller reconciles its pending records then.
+   */
+  onReady(cb: () => void): void;
+  /** False when Redis cannot be trusted to send the expired event (the caller adds its own timer). */
+  eventsGuaranteed(): boolean;
+  mirrorPresence(deviceId: string, ttlMs: number): Promise<void>;
+  close(): Promise<void>;
+}
+
+export class MemoryRefreshKeys implements RefreshKeys {
+  private readonly timers = new Map<string, NodeJS.Timeout>();
+  private cb: (accountId: string) => void = () => {};
+
+  async arm(accountId: string, ttlMs: number): Promise<void> {
+    clearTimeout(this.timers.get(accountId));
+    const t = setTimeout(() => {
+      this.timers.delete(accountId);
+      this.cb(accountId);
+    }, ttlMs);
+    t.unref?.();
+    this.timers.set(accountId, t);
+  }
+
+  async disarm(accountId: string): Promise<void> {
+    clearTimeout(this.timers.get(accountId));
+    this.timers.delete(accountId);
+  }
+
+  onExpired(cb: (accountId: string) => void): void {
+    this.cb = cb;
+  }
+
+  onReady(): void {}
+
+  eventsGuaranteed(): boolean {
+    return true;
+  }
+
+  async mirrorPresence(): Promise<void> {}
+
+  async close(): Promise<void> {
+    for (const t of this.timers.values()) clearTimeout(t);
+    this.timers.clear();
+  }
+}
+
+interface RedisLike {
+  set(key: string, value: string, mode: "PX", ttl: number): Promise<unknown>;
+  del(key: string): Promise<unknown>;
+  config(op: "GET", name: string): Promise<string[]>;
+  config(op: "SET", name: string, value: string): Promise<unknown>;
+  duplicate(): RedisLike;
+  psubscribe(pattern: string): Promise<unknown>;
+  on(event: "pmessage", cb: (pattern: string, channel: string, message: string) => void): unknown;
+  on(event: "ready", cb: () => void): unknown;
+  quit(): Promise<unknown>;
+  disconnect(): void;
+}
+
+export class RedisRefreshKeys implements RefreshKeys {
+  private cb: (accountId: string) => void = () => {};
+  private readyCb: () => void = () => {};
+  private subscriber: RedisLike | null = null;
+  private events = false;
+
+  constructor(
+    private readonly client: RedisLike,
+    private readonly prefix: string,
+    private readonly log: { warn(msg: string): void },
+  ) {}
+
+  /** Connects the expired-event subscriber. Call once before the first arm. */
+  async start(): Promise<void> {
+    this.events = await this.enableExpiredEvents();
+    const sub = this.client.duplicate();
+    const keyPrefix = `${this.prefix}refresh:`;
+    sub.on("pmessage", (_pattern, _channel, key) => {
+      if (key.startsWith(keyPrefix)) this.cb(key.slice(keyPrefix.length));
+    });
+    // At every (re)connect the event setting is checked again, then the caller rebuilds its keys.
+    sub.on("ready", () => {
+      void this.enableExpiredEvents().then((ok) => { this.events = ok; }).finally(() => this.readyCb());
+    });
+    await sub.psubscribe("__keyevent@*__:expired");
+    this.subscriber = sub;
+  }
+
+  /** Adds the E and x flags to notify-keyspace-events and keeps every flag already set. */
+  private async enableExpiredEvents(): Promise<boolean> {
+    const has = (current: string): boolean => {
+      const f = new Set(current.split(""));
+      return f.has("E") && (f.has("x") || f.has("A"));
+    };
+    try {
+      const current = (await this.client.config("GET", "notify-keyspace-events"))[1] ?? "";
+      if (has(current)) return true;
+      const flags = new Set(current.split(""));
+      flags.add("E");
+      flags.add("x");
+      await this.client.config("SET", "notify-keyspace-events", [...flags].join(""));
+      return has((await this.client.config("GET", "notify-keyspace-events"))[1] ?? "");
+    } catch {
+      // Managed Redis can forbid CONFIG. The setting must then be made in the Redis config.
+      this.log.warn("device-logins: cannot set notify-keyspace-events; set it to include Ex on the Redis server");
+      return false;
+    }
+  }
+
+  onReady(cb: () => void): void {
+    this.readyCb = cb;
+  }
+
+  eventsGuaranteed(): boolean {
+    return this.events;
+  }
+
+  async arm(accountId: string, ttlMs: number): Promise<void> {
+    await this.client.set(`${this.prefix}refresh:${accountId}`, "1", "PX", Math.max(1, Math.floor(ttlMs)));
+  }
+
+  async disarm(accountId: string): Promise<void> {
+    await this.client.del(`${this.prefix}refresh:${accountId}`);
+  }
+
+  onExpired(cb: (accountId: string) => void): void {
+    this.cb = cb;
+  }
+
+  async mirrorPresence(deviceId: string, ttlMs: number): Promise<void> {
+    await this.client.set(`${this.prefix}device:${deviceId}`, String(Date.now()), "PX", ttlMs);
+  }
+
+  async close(): Promise<void> {
+    this.subscriber?.disconnect();
+    await this.client.quit().catch(() => this.client.disconnect());
+  }
+}
+
+/** Builds the Redis variant from a URL. ioredis is loaded only when a URL is set. */
+export async function createRedisRefreshKeys(
+  url: string,
+  prefix: string,
+  log: { warn(msg: string): void },
+): Promise<RedisRefreshKeys> {
+  const { Redis } = await import("ioredis");
+  const keys = new RedisRefreshKeys(new Redis(url) as unknown as RedisLike, prefix, log);
+  await keys.start();
+  return keys;
+}

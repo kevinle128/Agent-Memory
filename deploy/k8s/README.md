@@ -57,8 +57,9 @@ the other pod; only a real change of account calls `rebindSession`.
 State kept in memory (pending `mem:` confirmations, caches) is not shared; it rebuilds after a restart.
 The Hub is not safe to roll this way (it caches JSON files in memory), so it stays on `Recreate`.
 
-Core stays on `stateBackend: local` in `config/core.yaml`: Core has no Redis integration yet, so it gets no Redis
-settings. Only the `redis` pod and its PVC are deployed. The PVCs carry `Prune=false`, so removing one from Git never deletes data.
+Core stays on `stateBackend: local` in `config/core.yaml`. Core uses Redis only for the device login feature
+(`DEVICE_LOGIN_REDIS_URL`, expiry events of the refresh keys); that feature is off (`DEVICE_LOGINS_ENABLED: "false"`).
+The `redis` pod and its PVC are deployed. The PVCs carry `Prune=false`, so removing one from Git never deletes data.
 
 ## Deploy path
 
@@ -129,12 +130,15 @@ table says otherwise.
 | `TDAI_PROXY_ADMIN_API_KEY` | hub, proxy | `AGENT_MEMORY_TDAI_PROXY_ADMIN_API_KEY` |
 | `PANEL_EXT_VTC_PRIVATE_KEY` | hub | `VTC_SSO_AGENT_MEMORY_PRIVATE_KEY` |
 | `PANEL_EXTENSIONS_SYSTEM_USER_KEY` | hub | `AGENT_MEMORY_SYSTEM_ADMIN_USER_KEY` |
+| `DEVICE_LOGIN_KEYS` (optional while the feature is off) | core | `AGENT_MEMORY_DEVICE_LOGIN_KEYS` |
 | `TDAI_METADATA_DEFAULT_TEAM_NAME` (optional) | core | `AGENT_MEMORY_TDAI_METADATA_DEFAULT_TEAM_NAME` |
 | `PANEL_LANGFUSE_PROJECT_URL` (optional) | hub | `AGENT_MEMORY_PANEL_LANGFUSE_PROJECT_URL` |
 
 Check the Vault entry names against the Komodo Variables before you create the Secret. The proxy init
-container stops with a clear error when one of its four variables is empty. The login encryption key of
-a later phase is added to this Secret under its own key; no manifest reads it yet.
+container stops with a clear error when one of its four variables is empty. `DEVICE_LOGIN_KEYS` is the login
+encryption keyring for device logins, `<id>:<base64 of 32 random bytes>` (several keys separated by commas; the
+first is the active one unless `DEVICE_LOGIN_ACTIVE_KEY_ID` says otherwise). Core refuses to start the feature
+without it. Create it before you set `DEVICE_LOGINS_ENABLED` to `"true"`, and back up `metadata.db*` first.
 
 Create the Secret from a file or from `omb secrets run`, for example:
 
