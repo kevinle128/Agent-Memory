@@ -111,7 +111,7 @@ function containsSessionInitMarker(msg: Record<string, unknown>): boolean {
   return false;
 }
 
-async function fetchTeamsAndAgents(
+export async function fetchTeamsAndAgents(
   userId: string,
   config: SessionInitConfig,
   metadataClient: MetadataClient,

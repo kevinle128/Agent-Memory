@@ -142,6 +142,55 @@ async function loadSession(spaceId: string, agentSource: string, sessionId: stri
   return repo && spaceId ? loadSessionIdsL2(repo, spaceId, sessionId) : null;
 }
 
+export interface L1RecallRun {
+  outcome: RecallOutcome;
+  /** The recall block, set only when the outcome is `injected`. */
+  text?: string;
+  /** Fields for the recall log row. */
+  extra: Partial<RecallLogRow>;
+}
+
+/**
+ * The search and the selection of the recall, after the session, the user and the project are known.
+ * The client hook route and the device route both use it, so the two give the same text.
+ */
+export async function runL1Recall(
+  config: ProxyConfig,
+  input: { ids: SessionIdFields; spaceId: string; agentSource: string; sessionId: string; query: string; projectHash: string; t0: number },
+): Promise<L1RecallRun> {
+  const cfg = config.hookRecall;
+  if (!cfg) return { outcome: "error", extra: { error: "recall is not configured" } };
+  const { ids, projectHash, t0 } = input;
+  const client = buildTdaiClientForRequest(config, ids.space_id || input.spaceId);
+  if (!client) return { outcome: "error", extra: { error: "memory is disabled in the proxy config" } };
+
+  const perAgentLimit = Math.min(cfg.topK * CANDIDATES_PER_TOPK, MAX_CANDIDATES);
+  let hits: L1RecallHit[] | typeof TIMEOUT;
+  try {
+    hits = await withTimeout(
+      (async () => {
+        const ctxs = await resolveMemoryCtxs(config, ids, `${input.agentSource}:${input.sessionId}`);
+        return searchL1InCtxs(client, ctxs, input.query, ids.session_id, ids.task_id, perAgentLimit);
+      })(),
+      // The budget counts from the start of the request: auth and the session lookup use part of it.
+      Math.max(0, cfg.timeoutMs - (Date.now() - t0)),
+    );
+  } catch (err) {
+    return { outcome: "error", extra: { error: err instanceof Error ? err.message : String(err) } };
+  }
+  if (hits === TIMEOUT) return { outcome: "timeout", extra: {} };
+
+  const sel = selectRecallHits(hits, { projectHash, selfAgentId: ids.agent_id, cfg });
+  if (sel.lines.length === 0) return { outcome: "empty", extra: { candidates: sel.candidates } };
+
+  const text = formatL1RecallBlock(sel.lines);
+  return {
+    outcome: "injected",
+    text,
+    extra: { candidates: sel.candidates, injectedText: text, injectedCount: sel.lines.length, tokens: sel.tokens },
+  };
+}
+
 export function createHookRecallHandler(config: ProxyConfig) {
   return async (c: Context): Promise<Response> => {
     const t0 = Date.now();
@@ -225,38 +274,18 @@ export function createHookRecallHandler(config: ProxyConfig) {
     row.teamId = ids.team_id;
     row.agentId = ids.agent_id;
 
-    const projectHash = project.projectHash;
-    if (!projectHash) return finish("no_project", noContent());
+    if (!project.projectHash) return finish("no_project", noContent());
 
-    const client = buildTdaiClientForRequest(config, ids.space_id || spaceId);
-    if (!client) return finish("error", noContent(), { error: "memory is disabled in the proxy config" });
-
-    const sessionIds = ids;
-    const perAgentLimit = Math.min(cfg.topK * CANDIDATES_PER_TOPK, MAX_CANDIDATES);
-    let hits: L1RecallHit[] | typeof TIMEOUT;
-    try {
-      hits = await withTimeout(
-        (async () => {
-          const ctxs = await resolveMemoryCtxs(config, sessionIds, `${agentSource}:${report.sessionId}`);
-          return searchL1InCtxs(client, ctxs, query, sessionIds.session_id, sessionIds.task_id, perAgentLimit);
-        })(),
-        // The budget counts from the start of the request: auth and the session lookup use part of it.
-        Math.max(0, cfg.timeoutMs - (Date.now() - t0)),
-      );
-    } catch (err) {
-      return finish("error", noContent(), { error: err instanceof Error ? err.message : String(err) });
-    }
-    if (hits === TIMEOUT) return finish("timeout", noContent());
-
-    const sel = selectRecallHits(hits, { projectHash, selfAgentId: ids.agent_id, cfg });
-    if (sel.lines.length === 0) return finish("empty", noContent(), { candidates: sel.candidates });
-
-    const text = formatL1RecallBlock(sel.lines);
-    return finish("injected", c.json(report.client === "antigravity" ? antigravityHookOutput(text) : hookOutput(text), 200), {
-      candidates: sel.candidates,
-      injectedText: text,
-      injectedCount: sel.lines.length,
-      tokens: sel.tokens,
+    const run = await runL1Recall(config, {
+      ids,
+      spaceId,
+      agentSource,
+      sessionId: report.sessionId,
+      query,
+      projectHash: project.projectHash,
+      t0,
     });
+    if (run.text === undefined) return finish(run.outcome, noContent(), run.extra);
+    return finish("injected", c.json(report.client === "antigravity" ? antigravityHookOutput(run.text) : hookOutput(run.text), 200), run.extra);
   };
 }
