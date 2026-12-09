@@ -93,6 +93,8 @@ function validate(b: CaptureBatch): void {
   }
 }
 
+const turnKey = (t: TurnRecord) => `${t.deviceId}\u0000${t.turnId}`;
+
 const l0Id = (device: string, session: string, turn: string, index: number) =>
   `l0-${createHash("sha256").update(`${device}\u0000${session}\u0000${turn}\u0000${index}`).digest("hex").slice(0, 40)}`;
 
@@ -118,6 +120,8 @@ function exchangesOf(rows: CaptureRow[]): ExchangeRaw[] {
 
 export class DeviceCaptureService {
   private timer: NodeJS.Timeout | undefined;
+  /** Turns whose L0 is being written now: a second writer (an upload, the retry tick) skips them. */
+  private readonly inFlight = new Set<string>();
 
   constructor(private readonly d: DeviceCaptureDeps) {}
 
@@ -131,24 +135,41 @@ export class DeviceCaptureService {
     if (batch.rows.length > 0 && batch.from_seq > through + 1) throw new CaptureError("gap", "rows are missing before this batch", through);
     const result = store.insertBatch({ deviceId: id, userId: device.userId, streamId: batch.stream_id, batchId: batch.batch_id, fromSeq: batch.from_seq, toSeq: batch.to_seq, rows: batch.rows, marks: batch.turns, now: this.d.now() });
     let completed = 0;
+    const tried = new Set<string>();
     for (const turn of store.readyTurns(id, batch.stream_id, result.through)) {
-      store.markComplete(turn, store.previousEnd(turn));
+      const startSeq = store.previousEnd(turn);
+      store.markComplete(turn, startSeq);
       completed += 1;
-      await this.writeL0({ ...turn, startSeq: store.previousEnd(turn), complete: true }).catch((e: Error) => this.d.log.warn(`device-capture: L0 of a turn failed: ${e.name}`));
+      tried.add(turnKey(turn));
+      await this.writeL0({ ...turn, startSeq, complete: true }).catch((e: Error) => this.d.log.warn(`device-capture: L0 of a turn failed: ${e.name}`));
     }
     // A turn whose L0 could not be written (the store was busy, the owner had no default yet) is tried again with every upload.
-    await this.retryPending().catch(() => 0);
+    await this.retryPending(tried).catch(() => 0);
     return { duplicate: false, stored: result.stored, turnsCompleted: completed, through: result.through };
   }
 
   /** Writes the L0 of complete turns that have none yet. Returns how many turns it finished. */
-  async retryPending(): Promise<number> {
+  async retryPending(skip: ReadonlySet<string> = new Set()): Promise<number> {
     let n = 0;
-    for (const turn of this.d.store.turnsWithoutL0(200)) if (await this.writeL0(turn).catch(() => false)) n += 1;
+    for (const turn of this.d.store.turnsWithoutL0(200)) {
+      if (skip.has(turnKey(turn))) continue;
+      if (await this.writeL0(turn).catch(() => false)) n += 1;
+    }
     return n;
   }
 
   private async writeL0(turn: TurnRecord): Promise<boolean> {
+    const key = turnKey(turn);
+    if (this.inFlight.has(key)) return false;
+    this.inFlight.add(key);
+    try {
+      return await this.writeL0Once(turn);
+    } finally {
+      this.inFlight.delete(key);
+    }
+  }
+
+  private async writeL0Once(turn: TurnRecord): Promise<boolean> {
     const { store, sink } = this.d;
     const identity = await this.d.resolveIdentity(turn.userId);
     if (!identity) return false;

@@ -81,7 +81,8 @@ export class RefreshCoordinator {
     clearTimeout(this.fallbacks.get(accountId));
     this.fallbacks.delete(accountId);
     const account = store.getAccount(accountId);
-    if (!account || !account.enabled) {
+    // An account that needs a new login is never refreshed, so it has no due time either.
+    if (!account || !account.enabled || account.state === "needs_login") {
       if (account) store.clearPending(accountId);
       await keys.disarm(accountId).catch(() => {});
       return;

@@ -301,8 +301,9 @@ export class DeviceLoginStore {
         );
       }
       // The due time belongs to the version just written, so both commit or neither does.
+      // A login that still has to rotate (its device was revoked) stays due now: an upload of the same token must not postpone it.
       if (current && !current.enabled) this.clearPending(input.accountId);
-      else this.setPending(input.accountId, check.accessExpiresAtMs - input.refreshLeadMs);
+      else this.setPending(input.accountId, needsRotate ? input.nowMs : check.accessExpiresAtMs - input.refreshLeadMs);
       return { ok: true, account: this.getAccount(input.accountId)! };
     });
   }
@@ -571,8 +572,11 @@ export class DeviceLoginStore {
       r = this.db.prepare(
         "SELECT key_id, user_id, name, status, metadata_json, expires_at FROM meta_user_keys WHERE key_value = ? AND status = 'active'",
       ).get(keyValue);
-    } catch {
-      return null; // no metadata schema in this file
+    } catch (err) {
+      // Only a file without the metadata schema reads as "no key"; any other query error (a busy file) is thrown,
+      // so a caller never takes a transient failure for a dead or ordinary key.
+      if (/no such table: meta_user_keys/i.test((err as Error).message)) return null;
+      throw err;
     }
     if (!r) return null;
     const exp = r.expires_at as string | null;

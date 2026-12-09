@@ -888,11 +888,14 @@ export class TdaiGateway {
         upsert: async (records) => {
           const target = await l0Store();
           if (!target) throw new Error("L0 store is not ready");
-          for (const r of records) await target.upsertL0(r);
+          if (target.isDegraded?.()) throw new Error("L0 store is degraded");
+          // upsertL0 reports a failure by its result: the turn must then stay pending for a retry.
+          for (const r of records) if (!(await target.upsertL0(r))) throw new Error("L0 write failed");
         },
         deleteIds: async (ids) => {
           const target = await l0Store();
           if (!target) throw new Error("L0 store is not ready");
+          if (target.isDegraded?.()) throw new Error("L0 store is degraded");
           for (const id of ids) await target.deleteL0(id);
         },
       },
@@ -901,6 +904,12 @@ export class TdaiGateway {
         const meta = await this.ensureMetadataService(instanceId);
         const def = await meta.userSessionDefault.get(userId, userId);
         if (!def) return null;
+        // The default is checked when it is set, not when a team or agent changes later: membership and access are read now.
+        const member = await meta.getTeamMember(def.team_id, userId);
+        if (!member || member.status !== "active") return null;
+        const agent = await meta.getAgentById(def.agent_id);
+        if (!agent || agent.team_id !== def.team_id || agent.status !== "active") return null;
+        if (agent.owner_user_id !== userId && agent.visibility !== "team") return null;
         // Recall of this (team, agent) reads the chat-memory asset; the proxy path makes sure it exists before it writes. Idempotent.
         await meta.ensureChatMemoryAsset({ team_id: def.team_id, agent_id: def.agent_id }).catch((e: Error) => this.logger.warn(`device-capture: chat-memory asset failed: ${e.name}`));
         return { teamId: def.team_id, agentId: def.agent_id, taskId: def.task_id };

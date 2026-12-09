@@ -42,13 +42,19 @@ function dechunk(raw: Buffer): Buffer {
   while (i < raw.length) {
     const nl = raw.indexOf("\r\n", i);
     if (nl < 0) break;
-    const size = parseInt(raw.subarray(i, nl).toString("latin1").split(";")[0]!.trim(), 16);
-    if (!Number.isFinite(size) || size === 0) break;
+    const token = raw.subarray(i, nl).toString("latin1").split(";")[0]!.trim();
+    // Only a plain hex size that fits in what is left: a negative or malformed size would loop forever.
+    if (!/^[0-9a-fA-F]{1,8}$/.test(token)) break;
+    const size = parseInt(token, 16);
+    if (size === 0 || nl + 2 + size > raw.length) break;
     parts.push(raw.subarray(nl + 2, nl + 2 + size));
     i = nl + 2 + size + 2;
   }
   return Buffer.concat(parts);
 }
+
+/** Largest body a compressed message may expand to: a small upload must not inflate to gigabytes. */
+const MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024;
 
 /** A raw HTTP/1.1 message with its body unchunked and uncompressed. Null when it cannot be read. */
 function readHttp(raw: Buffer | undefined): HttpMessage | null {
@@ -65,9 +71,9 @@ function readHttp(raw: Buffer | undefined): HttpMessage | null {
   try {
     if (/chunked/i.test(headers["transfer-encoding"] ?? "")) body = dechunk(body);
     const enc = (headers["content-encoding"] ?? "").toLowerCase();
-    if (enc === "gzip") body = gunzipSync(body);
-    else if (enc === "br") body = brotliDecompressSync(body);
-    else if (enc === "deflate") body = inflateSync(body);
+    if (enc === "gzip") body = gunzipSync(body, { maxOutputLength: MAX_DECOMPRESSED_BYTES });
+    else if (enc === "br") body = brotliDecompressSync(body, { maxOutputLength: MAX_DECOMPRESSED_BYTES });
+    else if (enc === "deflate") body = inflateSync(body, { maxOutputLength: MAX_DECOMPRESSED_BYTES });
   } catch {
     return null;
   }
@@ -113,19 +119,35 @@ const TAIL = Buffer.from([0, 0, 0xff, 0xff]);
 
 /** The text messages of a run of whole frames in order (unmasks, joins fragments, inflates with one context per direction). */
 async function wsMessages(frames: Buffer[], deflated: boolean): Promise<string[]> {
-  const inflater = deflated ? createInflateRaw() : null;
+  const inflater = deflated ? createInflateRaw({ maxOutputLength: MAX_DECOMPRESSED_BYTES }) : null;
   inflater?.on("error", () => undefined);
   const inflate = async (payload: Buffer): Promise<string> => {
+    // A stream that failed on an earlier frame is closed: nothing after it can be read.
+    if (inflater!.destroyed) throw new Error("inflater closed");
     const out: Buffer[] = [];
-    const on = (d: Buffer) => out.push(d);
+    let size = 0;
+    let onErr: (e: Error) => void = () => undefined;
+    let onClose: () => void = () => undefined;
+    const on = (d: Buffer) => {
+      size += d.length;
+      if (size > MAX_DECOMPRESSED_BYTES) inflater!.destroy(new Error("message too large"));
+      else out.push(d);
+    };
     inflater!.on("data", on);
     try {
       await new Promise<void>((ok, bad) => {
+        // Bad deflate data errors and destroys the stream without calling the flush callback.
+        onErr = (e: Error) => bad(e);
+        onClose = () => bad(new Error("inflater closed"));
+        inflater!.once("error", onErr);
+        inflater!.once("close", onClose);
         inflater!.write(Buffer.concat([payload, TAIL]), (e) => e && bad(e));
         inflater!.flush(constants.Z_SYNC_FLUSH, () => ok());
       });
     } finally {
       inflater!.off("data", on);
+      inflater!.off("error", onErr);
+      inflater!.off("close", onClose);
     }
     return Buffer.concat(out).toString("utf8");
   };
@@ -142,6 +164,8 @@ async function wsMessages(frames: Buffer[], deflated: boolean): Promise<string[]
     const masked = !!(f[1]! & 0x80);
     let len = f[1]! & 0x7f;
     let off = 2;
+    // A frame too short for its own extended length is left out.
+    if ((len === 126 && f.length < 4) || (len === 127 && f.length < 10)) continue;
     if (len === 126) (len = f.readUInt16BE(2), (off = 4));
     else if (len === 127) (len = Number(f.readBigUInt64BE(2)), (off = 10));
     let payload = f.subarray(off + (masked ? 4 : 0), off + (masked ? 4 : 0) + len);
@@ -187,6 +211,8 @@ function userFrom(messages: unknown[], injected: string | null | undefined): L0M
 function parseClaude(x: ExchangeRaw, injected: string | null | undefined): ParsedExchange | null {
   const req = readHttp(x.req);
   if (!req || !/^POST /.test(req.start) || pathOf(req) !== "/v1/messages") return null;
+  // A subagent's request (its task brief, its tool loop) is not the human's prompt: the proxy skips it too.
+  if (req.headers["x-claude-code-agent-id"]) return null;
   const body = jsonOf(req);
   if (!body || !Array.isArray(body.messages)) return null;
   // The startup ping of Claude Code (one token): not a conversation.
@@ -242,6 +268,21 @@ function codexResponses(events: Record<string, unknown>[]): Record<string, unkno
   return out;
 }
 
+/** Codex thread sources of auxiliary calls (memory consolidation, titles): the proxy's list. */
+const CODEX_AUX_THREAD_SOURCES = new Set(["memory_consolidation", "system", "thread_title"]);
+
+/** True for a Codex auxiliary call, by the memgen header or the thread source (body or `x-codex-turn-metadata`). */
+function codexAuxiliary(headers: Record<string, string> | undefined, body: Record<string, unknown>): boolean {
+  if (headers?.["x-openai-memgen-request"] === "true") return true;
+  const meta = asRecord(body.client_metadata);
+  let source = str(meta.thread_source);
+  if (!source) {
+    const turnMeta = parseJson(headers?.["x-codex-turn-metadata"] ?? str(meta["x-codex-turn-metadata"]));
+    source = str(turnMeta?.thread_source);
+  }
+  return CODEX_AUX_THREAD_SOURCES.has(source);
+}
+
 /** A Codex request that ends with a tool output is a step of a tool loop. */
 function withToolStep(p: ParsedExchange, input: unknown[]): ParsedExchange {
   const last = asRecord(input.at(-1));
@@ -257,6 +298,7 @@ async function parseCodex(x: ExchangeRaw, injected: string | null | undefined): 
     const pairs: ParsedExchange[] = [];
     sent.forEach((create, i) => {
       if (create.generate === false || !Array.isArray(create.input) || create.input.length === 0) return;
+      if (codexAuxiliary(undefined, create)) return;
       pairs.push(withToolStep({ user: codexUserMessage(create.input, injected), assistant: codexAnswer(got[i] ?? []) }, create.input as unknown[]));
     });
     return pairs;
@@ -265,6 +307,7 @@ async function parseCodex(x: ExchangeRaw, injected: string | null | undefined): 
   if (!req || !/^POST /.test(req.start) || pathOf(req) !== "/backend-api/codex/responses") return [];
   const body = jsonOf(req);
   if (!body || !Array.isArray(body.input)) return [];
+  if (codexAuxiliary(req.headers, body)) return [];
   const res = readHttp(x.res);
   return [withToolStep({ user: codexUserMessage(body.input, injected), assistant: res ? codexAnswer(sseEvents(res.body.toString("utf8"))) : "" }, body.input)];
 }

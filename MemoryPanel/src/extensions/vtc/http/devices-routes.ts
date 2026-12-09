@@ -18,14 +18,16 @@ export interface DevicesRouteDeps {
 
 const emptyBody = z.object({});
 const accountBody = z.object({ account: z.string().min(1).max(256), enabled: z.boolean() });
-const revokeBody = z.object({ device_id: z.string().min(1).max(128) });
+const revokeBody = z.object({ device_id: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/) });
 
 function envelope(c: Context, status: number, message: string, data: unknown) {
   return c.json({ code: status === 200 ? 0 : status, message, request_id: c.get('reqId') ?? '', data }, status as 200);
 }
 
 /** What Core says about a refusal, as the page needs it. Anything else is a Core failure. */
-const REFUSALS: Record<string, [403 | 404, string]> = {
+const REFUSALS: Record<string, [400 | 403 | 404, string]> = {
+  invalid_device_id: [400, 'INVALID_PARAM'],
+  not_a_device_key: [400, 'INVALID_PARAM'],
   forbidden: [403, 'FORBIDDEN'],
   account_not_found: [404, 'ACCOUNT_NOT_FOUND'],
   device_not_found: [404, 'DEVICE_NOT_FOUND'],

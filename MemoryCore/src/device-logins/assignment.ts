@@ -64,7 +64,10 @@ export class AccountAssigner {
     const usable = accounts.filter((a) => this.usable(a, nowMs));
 
     const pending = this.store.getPendingMove(deviceId, tool);
-    const target = pending && usable.find((a) => a.id === pending.accountId);
+    // The owner's manual move may target an exhausted account (the provider decides), so it is checked like `move`.
+    const target = pending && (pending.manual
+      ? accounts.find((a) => a.id === pending.accountId && !this.moveFailure(a))
+      : usable.find((a) => a.id === pending.accountId));
     if (target) return { kind: "use", account: target, ...this.decide(deviceId, tool, target, pending.manual) };
 
     const used = this.store.getAssignments(deviceId).find((r) => r.tool === tool);
@@ -93,6 +96,7 @@ export class AccountAssigner {
   /** The manual switch: the email must name an enabled account of the same owner for that tool. */
   move(deviceId: string, ownerUserId: string, tool: DeviceLoginProvider, email: string): MoveResult {
     const wanted = email.trim().toLowerCase();
+    if (!wanted) return { ok: false, reason: "account_not_found" };
     const account = this.store.listAccountsOf(ownerUserId).find((a) => a.provider === tool && a.email === wanted);
     if (!account) return { ok: false, reason: "account_not_found" };
     const failure = this.moveFailure(account);

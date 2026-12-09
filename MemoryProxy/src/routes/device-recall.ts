@@ -39,7 +39,7 @@ export function createDeviceRecallHandler(config: ProxyConfig) {
     const t0 = Date.now();
     const cfg = config.hookRecall;
     const apiKey = extractApiKeyFromContext(c);
-    const spaceId = c.req.header("x-tdai-service-id")?.trim() || config.coreSkill.serviceId;
+    const spaceId = c.req.header("x-tdai-service-id")?.trim() || config.tdai?.serviceId || config.coreSkill.serviceId;
     const verify = await verifyUserKey(apiKey, spaceId);
     const denied = authRejectionResponse(c, { rejected: verify.rejected, unavailable: verify.unavailable, rejectReason: verify.rejectReason }, "hook");
     if (denied) return denied;

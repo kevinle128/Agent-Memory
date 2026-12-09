@@ -394,7 +394,8 @@ export class KeyIssuer {
         const current = this.deps.devices.find(instanceId, coreUserId, row.installId);
         if (!current || current.keyId !== row.keyId || current.loggedOutAt) continue;
         const desiredMs = Math.max(expiresAtMs, nowMs) + this.deps.keyTtlDays * DAY_MS;
-        const coreMs = key.expires_at ? Date.parse(key.expires_at) : Number.NaN;
+        // A Core expiry is kept only on a key already marked as a device key: before that its owner could set it.
+        const coreMs = key.kind === 'device' && key.expires_at ? Date.parse(key.expires_at) : Number.NaN;
         const nextMs = Number.isFinite(coreMs) && coreMs >= desiredMs ? coreMs : desiredMs;
         // Always updated, so a device key issued before the marker existed is marked by its next renewal.
         await this.deps.meta.keys.update(instanceId, row.keyId, { expiresAt: new Date(nextMs), kind: 'device' });

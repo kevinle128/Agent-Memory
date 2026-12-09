@@ -20,15 +20,24 @@ export async function startDeviceLogins(opts: {
   const { DeviceLoginService: Service } = await import("./service.js");
   const store = new DeviceLoginStore(opts.dbPath, config.keyring);
   store.init();
-  let keys: RefreshKeys;
-  if (config.redisUrl) {
-    keys = await createRedisRefreshKeys(config.redisUrl, config.redisPrefix, log);
-  } else {
-    log.warn("device-logins: DEVICE_LOGIN_REDIS_URL is not set; refresh timers run in this process only");
-    keys = new MemoryRefreshKeys();
+  let keys: RefreshKeys | undefined;
+  let service: DeviceLoginService | undefined;
+  try {
+    if (config.redisUrl) {
+      keys = await createRedisRefreshKeys(config.redisUrl, config.redisPrefix, log);
+    } else {
+      log.warn("device-logins: DEVICE_LOGIN_REDIS_URL is not set; refresh timers run in this process only");
+      keys = new MemoryRefreshKeys();
+    }
+    service = new Service(store, keys, config, log);
+    await service.start();
+    log.info("device-logins: started");
+    return service;
+  } catch (err) {
+    // A start that fails leaves nothing open behind it.
+    if (service) await service.stop().catch(() => {});
+    else await keys?.close().catch(() => {});
+    try { store.close(); } catch { /* already closed */ }
+    throw err;
   }
-  const service = new Service(store, keys, config, log);
-  await service.start();
-  log.info("device-logins: started");
-  return service;
 }

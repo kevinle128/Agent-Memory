@@ -670,7 +670,8 @@ main() {
   plugin_ep=$(plugin_endpoint_file)
   # Without proxy settings the hook still asks the plugin for recall; it just sends no report to the proxy.
   conn_die() {
-    [ -n "$plugin_ep" ] || die "$@"
+    # Strict mode (the install check) must fail on bad proxy settings even when the plugin answers recall.
+    [ -n "$plugin_ep" ] && [ "${AGENT_MEMORY_HOOK_STRICT:-}" != "1" ] || die "$@"
     no_proxy=1
   }
 

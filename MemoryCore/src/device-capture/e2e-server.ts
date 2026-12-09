@@ -53,7 +53,7 @@ const capture = new DeviceCaptureService({
   store: captureStore,
   sink: {
     upsert: async (records) => {
-      for (const r of records) await memory.upsertL0(r);
+      for (const r of records) if (!memory.upsertL0(r, undefined)) throw new Error(`upsertL0 failed for ${r.id}`);
     },
     deleteIds: async (ids) => {
       for (const id of ids) await memory.deleteL0(id);

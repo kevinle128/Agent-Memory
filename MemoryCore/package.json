@@ -117,6 +117,7 @@
     "crc-32": "^1.2.2",
     "dayjs": "^1.11.20",
     "fflate": "^0.8.3",
+    "ioredis": "^5.10.1",
     "js-tiktoken": "^1.0.18",
     "js-yaml": "^4.2.0",
     "json5": "^2.2.3",
@@ -135,7 +136,6 @@
     "@opentelemetry/exporter-logs-otlp-grpc": "^0.218.0",
     "@opentelemetry/exporter-trace-otlp-grpc": "^0.218.0",
     "cos-nodejs-sdk-v5": "^3.0.0",
-    "ioredis": "^5.10.1",
     "kafkajs": "^2.2.4",
     "opik": "^1.11.14"
   },

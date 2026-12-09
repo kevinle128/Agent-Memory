@@ -56,6 +56,8 @@ export class DeviceGateway {
   /** Registers the upgrade handler. Any other upgrade path is closed. */
   attach(server: http.Server): void {
     server.on("upgrade", (req, socket, head) => {
+      // The HTTP server dropped its own error listener for this socket: a reset during the async checks must not crash Core.
+      socket.on("error", () => socket.destroy());
       let path: string;
       try {
         path = new URL(req.url ?? "/", "http://localhost").pathname;
@@ -125,7 +127,9 @@ export class DeviceGateway {
       const auth = await authenticateV3(userKey, meta);
       if (!auth.ok || !auth.ctx?.userId) return reply(401, "unauthorized", "invalid user key");
       const callerKey = service.store.resolveDeviceKey(userKey, Date.now());
-      const isDeviceCaller = !!callerKey?.isDevice && callerKey.userId === auth.ctx.userId;
+      // The key must still resolve to the same user; otherwise a device key could pass as an ordinary user key.
+      if (!callerKey || callerKey.userId !== auth.ctx.userId) return reply(401, "unauthorized", "invalid user key");
+      const isDeviceCaller = callerKey.isDevice;
       // A device key acts for its own device and nothing more: current, assign and move (and the channel). Enabling or
       // disabling an account, revoking a device and the overview are for a user key that also presents the gateway
       // Bearer (the Panel and the owner), whoever owns the device key.
@@ -264,7 +268,15 @@ export class DeviceGateway {
     } catch {
       return reply(503, "core_unavailable", "cannot read the key table");
     }
-    if (!target) return reply(404, "device_not_found", "no such device");
+    if (!target) {
+      // The Core key is already gone (pruned, or deleted by an earlier attempt): a known device is still revoked here.
+      const known = service.store.getDevice(deviceId);
+      if (!known || !known.userId) return reply(404, "device_not_found", "no such device");
+      const allowedKnown = ctx.acting ? known.userId === ctx.acting : ctx.isSystemAdmin || known.userId === ctx.userId;
+      if (!allowedKnown) return reply(403, "forbidden", "not a device of this user");
+      const gone = service.revokeDevice(deviceId);
+      return ok({ revoked: true, accounts_to_rotate: gone.rotating, accounts_need_login: gone.needsLogin });
+    }
     const allowed = ctx.acting ? target.userId === ctx.acting : ctx.isSystemAdmin || target.userId === ctx.userId;
     if (!allowed) return reply(403, "forbidden", "not a device of this user");
     if (!target.isDevice) return reply(400, "not_a_device_key", "that key is not a device key");

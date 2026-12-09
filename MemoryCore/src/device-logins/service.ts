@@ -476,7 +476,24 @@ export class DeviceLoginService {
     }
     this.registry.pingAll();
     for (const [deviceId, identity] of [...this.identities]) {
-      if (!(await identity.reverify().catch(() => true))) this.revokeDevice(deviceId);
+      if (await identity.reverify().catch(() => true)) continue;
+      // A key that only expired (and may still be renewed under the same id) closes the channel; only a key that is
+      // gone, inactive, unmarked or moved to another user revokes the device and its logins.
+      let key;
+      try {
+        key = this.store.getKeyRecord(deviceId);
+      } catch {
+        continue; // the key table could not be read: try again at the next sweep
+      }
+      if (!key || key.status !== "active" || !key.isDevice || key.userId !== identity.userId) {
+        this.revokeDevice(deviceId);
+        continue;
+      }
+      const conn = this.registry.get(deviceId)?.conn;
+      if (conn) {
+        this.detach(conn);
+        conn.close(4401, "key expired");
+      }
     }
   }
 }

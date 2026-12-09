@@ -21,16 +21,22 @@ export interface RefreshKeys {
   close(): Promise<void>;
 }
 
+/** Longest delay Node's setTimeout takes; a longer one fires at once. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
 export class MemoryRefreshKeys implements RefreshKeys {
   private readonly timers = new Map<string, NodeJS.Timeout>();
   private cb: (accountId: string) => void = () => {};
 
   async arm(accountId: string, ttlMs: number): Promise<void> {
     clearTimeout(this.timers.get(accountId));
+    const slice = Math.max(1, Math.min(ttlMs, MAX_TIMER_MS));
+    const rest = ttlMs - slice;
     const t = setTimeout(() => {
       this.timers.delete(accountId);
-      this.cb(accountId);
-    }, ttlMs);
+      if (rest > 0) void this.arm(accountId, rest);
+      else this.cb(accountId);
+    }, slice);
     t.unref?.();
     this.timers.set(accountId, t);
   }
@@ -67,6 +73,7 @@ interface RedisLike {
   psubscribe(pattern: string): Promise<unknown>;
   on(event: "pmessage", cb: (pattern: string, channel: string, message: string) => void): unknown;
   on(event: "ready", cb: () => void): unknown;
+  on(event: "error", cb: (err: Error) => void): unknown;
   quit(): Promise<unknown>;
   disconnect(): void;
 }
@@ -87,6 +94,7 @@ export class RedisRefreshKeys implements RefreshKeys {
   async start(): Promise<void> {
     this.events = await this.enableExpiredEvents();
     const sub = this.client.duplicate();
+    sub.on("error", (err) => this.log.warn(`device-logins: redis subscriber error err=${err.message}`));
     const keyPrefix = `${this.prefix}refresh:`;
     sub.on("pmessage", (_pattern, _channel, key) => {
       if (key.startsWith(keyPrefix)) this.cb(key.slice(keyPrefix.length));
@@ -95,8 +103,8 @@ export class RedisRefreshKeys implements RefreshKeys {
     sub.on("ready", () => {
       void this.enableExpiredEvents().then((ok) => { this.events = ok; }).finally(() => this.readyCb());
     });
-    await sub.psubscribe("__keyevent@*__:expired");
     this.subscriber = sub;
+    await sub.psubscribe("__keyevent@*__:expired");
   }
 
   /** Adds the E and x flags to notify-keyspace-events and keeps every flag already set. */
@@ -157,7 +165,22 @@ export async function createRedisRefreshKeys(
   log: { warn(msg: string): void },
 ): Promise<RedisRefreshKeys> {
   const { Redis } = await import("ioredis");
-  const keys = new RedisRefreshKeys(new Redis(url) as unknown as RedisLike, prefix, log);
-  await keys.start();
-  return keys;
+  // Until the first start succeeds a failed connection is final (no endless offline queue), so an
+  // unreachable Redis makes the start fail instead of hanging it. After that, ioredis reconnects.
+  let started = false;
+  const client = new Redis(url, {
+    lazyConnect: true,
+    retryStrategy: (times: number) => (started ? Math.min(times * 200, 2_000) : null),
+  });
+  client.on("error", (err: Error) => log.warn(`device-logins: redis error err=${err.message}`));
+  const keys = new RedisRefreshKeys(client as unknown as RedisLike, prefix, log);
+  try {
+    await client.connect();
+    await keys.start();
+    started = true;
+    return keys;
+  } catch (err) {
+    await keys.close().catch(() => {});
+    throw err;
+  }
 }

@@ -562,6 +562,7 @@ function mapErrorCode(code: string): number {
     case "already_initialized":
     case "last_system_admin":
     case "member_already_exists":
+    case "user_key_conflict":
       return 409;
     case "invalid_credentials":
     case "invalid_password":

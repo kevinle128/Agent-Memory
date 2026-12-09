@@ -34,11 +34,13 @@ export function parseKeyring(raw: string | undefined, activeId: string | undefin
   const keys = new Map<string, Buffer>();
   for (const part of (raw ?? "").split(",").map((s) => s.trim()).filter(Boolean)) {
     const at = part.indexOf(":");
-    const id = at > 0 ? part.slice(0, at) : "";
+    const id = at > 0 ? part.slice(0, at).trim() : "";
     const key = Buffer.from(at > 0 ? part.slice(at + 1) : "", "base64");
     if (!id || key.length !== 32) {
       throw new Error("DEVICE_LOGIN_KEYS must be a comma list of <id>:<base64 of 32 bytes>");
     }
+    // A reused id would silently replace the key that opens every blob sealed under it.
+    if (keys.has(id)) throw new Error(`DEVICE_LOGIN_KEYS contains duplicate key id: ${id}`);
     keys.set(id, key);
   }
   if (keys.size === 0) throw new Error("DEVICE_LOGIN_KEYS is required when DEVICE_LOGINS_ENABLED is true");

@@ -28,8 +28,10 @@ export function sealBlob(keyring: DeviceLoginKeyring, plaintext: string, aad: st
 export function openBlob(keyring: DeviceLoginKeyring, sealed: SealedBlob, aad: string): string {
   const key = keyring.keys.get(sealed.keyId);
   if (!key) throw new Error(`device login key ${sealed.keyId} is not configured`);
+  // A short blob would set a truncated tag, which GCM accepts down to 4 bytes.
+  if (sealed.data.length < IV_LEN + TAG_LEN) throw new Error("device login blob failed to decrypt");
   try {
-    const decipher = createDecipheriv("aes-256-gcm", key, sealed.data.subarray(0, IV_LEN));
+    const decipher = createDecipheriv("aes-256-gcm", key, sealed.data.subarray(0, IV_LEN), { authTagLength: TAG_LEN });
     decipher.setAAD(Buffer.from(aad));
     decipher.setAuthTag(sealed.data.subarray(IV_LEN, IV_LEN + TAG_LEN));
     return Buffer.concat([decipher.update(sealed.data.subarray(IV_LEN + TAG_LEN)), decipher.final()]).toString("utf8");

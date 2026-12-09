@@ -114,6 +114,9 @@ export class DeviceCaptureStore {
         PRIMARY KEY (device_id, turn_id)
       );
       CREATE INDEX IF NOT EXISTS device_capture_turns_ended ON device_capture_turns (ended_at);
+      CREATE INDEX IF NOT EXISTS device_capture_turns_pending_l0 ON device_capture_turns (ended_at) WHERE complete = 1 AND l0_done = 0;
+      CREATE INDEX IF NOT EXISTS device_capture_turns_stream_end ON device_capture_turns (device_id, stream_id, end_seq);
+      CREATE INDEX IF NOT EXISTS device_capture_turns_user_ended ON device_capture_turns (user_id, ended_at);
       CREATE TABLE IF NOT EXISTS device_capture_turn_l0 (
         device_id TEXT NOT NULL, turn_id TEXT NOT NULL, l0_id TEXT NOT NULL,
         PRIMARY KEY (device_id, turn_id, l0_id)
@@ -162,7 +165,7 @@ export class DeviceCaptureStore {
       let stored = 0;
       for (const r of o.rows) {
         const sealed = sealBlob(this.keyring, JSON.stringify(r), rowAad(o.deviceId, o.streamId, r.seq, o.userId));
-        const res = insertRow.run(o.deviceId, o.streamId, r.seq, o.userId, r.kind, r.tool ?? null, r.ex ?? null, r.agent ?? null, r.pid ?? null, r.t, sealed.keyId, sealed.data) as { changes: number | bigint };
+        const res = insertRow.run(o.deviceId, o.streamId, r.seq, o.userId, r.kind, r.tool ?? null, r.ex ?? null, r.agent || null, r.pid ?? null, r.t, sealed.keyId, sealed.data) as { changes: number | bigint };
         stored += Number(res.changes);
       }
       const insertTurn = this.db.prepare(
@@ -170,12 +173,13 @@ export class DeviceCaptureStore {
       );
       for (const m of o.marks) {
         const sealed = m.injected ? sealBlob(this.keyring, m.injected, turnAad(o.deviceId, m.turn_id, o.userId)) : null;
-        insertTurn.run(o.deviceId, o.streamId, m.turn_id, o.userId, m.session_id, m.tool, m.key.agent ?? null, m.key.pid ?? null, m.end_seq, m.ended_at, sealed?.keyId ?? this.keyring.activeId, sealed?.data ?? null);
+        insertTurn.run(o.deviceId, o.streamId, m.turn_id, o.userId, m.session_id, m.tool, m.key.agent || null, m.key.pid ?? null, m.end_seq, m.ended_at, sealed?.keyId ?? this.keyring.activeId, sealed?.data ?? null);
       }
       // The numbers are held up to the first hole.
       let through = this.throughSeq(o.deviceId, o.streamId);
       const has = this.db.prepare("SELECT 1 FROM device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq = ?");
-      while (through < o.toSeq && has.get(o.deviceId, o.streamId, through + 1)) through += 1;
+      // Rows stored after a hole count as soon as the hole is filled, even past this batch's range.
+      while (has.get(o.deviceId, o.streamId, through + 1)) through += 1;
       this.db.prepare("UPDATE device_capture_streams SET through_seq = ? WHERE device_id = ? AND stream_id = ?").run(through, o.deviceId, o.streamId);
       this.db.prepare("INSERT INTO device_capture_batches (device_id, batch_id, stream_id, user_id, from_seq, to_seq, received_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run(o.deviceId, o.batchId, o.streamId, o.userId, o.fromSeq, o.toSeq, o.now);
       return { stored, through };
@@ -188,7 +192,7 @@ export class DeviceCaptureStore {
     const injected = r.injected ? openBlob(this.keyring, { keyId: String(r.key_id), data: r.injected as Buffer }, turnAad(String(r.device_id), String(r.turn_id), String(r.user_id))) : null;
     return {
       deviceId: String(r.device_id), streamId: String(r.stream_id), turnId: String(r.turn_id), userId: String(r.user_id), sessionId: String(r.session_id),
-      tool: r.tool as TurnRecord["tool"], agentKey: (r.agent_key as string | null) ?? null, pid: r.pid === null ? null : Number(r.pid),
+      tool: r.tool as TurnRecord["tool"], agentKey: (r.agent_key as string | null) || null, pid: r.pid === null ? null : Number(r.pid),
       startSeq: Number(r.start_seq), endSeq: Number(r.end_seq), endedAt: Number(r.ended_at), injected, complete: !!r.complete, l0Done: !!r.l0_done,
     };
   }
@@ -200,14 +204,27 @@ export class DeviceCaptureStore {
 
   /** Complete turns whose L0 is not written yet (the owner had no default agent when it was complete). */
   turnsWithoutL0(limit: number): TurnRecord[] {
-    return (this.db.prepare("SELECT * FROM device_capture_turns WHERE complete = 1 AND l0_done = 0 ORDER BY ended_at LIMIT ?").all(limit) as Record<string, unknown>[]).map((r) => this.turnOf(r));
+    // Interleaved by owner: one owner without a default agent must not fill every batch.
+    return (
+      this.db
+        .prepare(
+          `SELECT * FROM (
+             SELECT *, ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY ended_at) AS rn
+             FROM device_capture_turns WHERE complete = 1 AND l0_done = 0
+           ) ORDER BY rn, ended_at LIMIT ?`,
+        )
+        .all(limit) as Record<string, unknown>[]
+    ).map((r) => this.turnOf(r));
   }
 
-  /** The end of the newest earlier turn of the same key: where this turn's rows start. */
+  /**
+   * The end of the newest earlier turn of the same key: where this turn's rows start. A complete turn that ends at the
+   * same number counts as earlier, so a turn that added no rows gets none instead of its predecessor's.
+   */
   previousEnd(t: TurnRecord): number {
     const r = (t.agentKey
-      ? this.db.prepare("SELECT MAX(end_seq) AS m FROM device_capture_turns WHERE device_id = ? AND stream_id = ? AND agent_key = ? AND end_seq < ?").get(t.deviceId, t.streamId, t.agentKey, t.endSeq)
-      : this.db.prepare("SELECT MAX(end_seq) AS m FROM device_capture_turns WHERE device_id = ? AND stream_id = ? AND agent_key IS NULL AND pid IS ? AND end_seq < ?").get(t.deviceId, t.streamId, t.pid, t.endSeq)) as { m: number | null };
+      ? this.db.prepare("SELECT MAX(end_seq) AS m FROM device_capture_turns WHERE device_id = ? AND stream_id = ? AND agent_key = ? AND turn_id != ? AND (end_seq < ? OR (end_seq = ? AND complete = 1))").get(t.deviceId, t.streamId, t.agentKey, t.turnId, t.endSeq, t.endSeq)
+      : this.db.prepare("SELECT MAX(end_seq) AS m FROM device_capture_turns WHERE device_id = ? AND stream_id = ? AND agent_key IS NULL AND pid IS ? AND turn_id != ? AND (end_seq < ? OR (end_seq = ? AND complete = 1))").get(t.deviceId, t.streamId, t.pid, t.turnId, t.endSeq, t.endSeq)) as { m: number | null };
     return r.m ?? 0;
   }
 
@@ -216,7 +233,7 @@ export class DeviceCaptureStore {
     const sql = t.agentKey
       ? "SELECT seq, user_id, key_id, sealed FROM device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq > ? AND seq <= ? AND agent_key = ? ORDER BY seq"
       : "SELECT seq, user_id, key_id, sealed FROM device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq > ? AND seq <= ? AND agent_key IS NULL AND pid IS ? ORDER BY seq";
-    const rows = this.db.prepare(sql).all(t.deviceId, t.streamId, startSeq, t.endSeq, t.agentKey ?? t.pid) as { seq: number; user_id: string; key_id: string; sealed: Buffer }[];
+    const rows = this.db.prepare(sql).all(t.deviceId, t.streamId, startSeq, t.endSeq, t.agentKey ? t.agentKey : t.pid) as { seq: number; user_id: string; key_id: string; sealed: Buffer }[];
     return rows.map((r) => JSON.parse(openBlob(this.keyring, { keyId: r.key_id, data: r.sealed }, rowAad(t.deviceId, t.streamId, r.seq, r.user_id))) as CaptureRow);
   }
 
@@ -293,7 +310,7 @@ export class DeviceCaptureStore {
       const sql = t.agentKey
         ? "DELETE FROM device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq > ? AND seq <= ? AND agent_key = ?"
         : "DELETE FROM device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq > ? AND seq <= ? AND agent_key IS NULL AND pid IS ?";
-      const removed = Number((this.db.prepare(sql).run(t.deviceId, t.streamId, t.startSeq, t.endSeq, t.agentKey ?? t.pid) as { changes: number | bigint }).changes);
+      const removed = Number((this.db.prepare(sql).run(t.deviceId, t.streamId, t.startSeq, t.endSeq, t.agentKey ? t.agentKey : t.pid) as { changes: number | bigint }).changes);
       this.db.prepare("DELETE FROM device_capture_turn_l0 WHERE device_id = ? AND turn_id = ?").run(t.deviceId, t.turnId);
       this.db.prepare("DELETE FROM device_capture_turns WHERE device_id = ? AND turn_id = ?").run(t.deviceId, t.turnId);
       return removed;
