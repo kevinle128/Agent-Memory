@@ -130,6 +130,10 @@ export const VTC_ERROR_CODES = [
   'MODE_REQUIRED',
   'LINK_USER_REQUIRED',
   'CORE_ERROR',
+  'FORBIDDEN',
+  'ACCOUNT_NOT_FOUND',
+  'DEVICE_NOT_FOUND',
+  'RATE_LIMITED',
 ] as const;
 
 export type VtcErrorCode = (typeof VTC_ERROR_CODES)[number];
@@ -138,4 +142,50 @@ export function asVtcErrorCode(value: unknown): VtcErrorCode | null {
   return typeof value === 'string' && (VTC_ERROR_CODES as readonly string[]).includes(value)
     ? (value as VtcErrorCode)
     : null;
+}
+
+// ---- Accounts page ----
+
+/** One stored subscription login with its state. The server sends no token: only these fields. */
+export interface DeviceAccount {
+  account: string;
+  provider: string;
+  label: string;
+  email: string;
+  enabled: boolean;
+  disabled_reason: string;
+  version: number;
+  /** Access token expiry, ms since epoch. */
+  access_expires_at: number;
+  state: string;
+  needs_rotate: boolean;
+  /** The provider's quota is used up until this time (ms since epoch); 0 when it is not. */
+  exhausted_until: number;
+  needs_login: boolean;
+  devices: Array<{ device_id: string; tool: string }>;
+}
+
+export interface DeviceInfo {
+  device_id: string;
+  name: string;
+  os: string;
+  last_seen_at: number;
+  online: boolean;
+  accounts: Record<string, string>;
+}
+
+export type AccountStatus = 'needs_login' | 'disabled' | 'exhausted' | 'refresh_failed' | 'ok';
+
+/** The one status the page shows for an account, most urgent first. An exhausted state ends at its reset time. */
+export function accountStatus(account: DeviceAccount, nowMs: number): AccountStatus {
+  if (account.needs_login || account.state === 'needs_login') return 'needs_login';
+  if (!account.enabled) return 'disabled';
+  if (account.exhausted_until > nowMs) return 'exhausted';
+  if (account.state === 'failed') return 'refresh_failed';
+  return 'ok';
+}
+
+/** 'YYYY-MM-DD HH:mm' in Asia/Saigon for a time in ms since epoch; empty for zero (no time). */
+export function formatEpochSaigon(ms: number): string {
+  return ms > 0 ? formatSaigon(new Date(ms).toISOString()) : '';
 }

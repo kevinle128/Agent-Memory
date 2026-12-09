@@ -118,6 +118,15 @@ export interface IMetadataStore {
   countActiveUserKeys(userId: string): MaybePromise<number>;
   revokeUserKey(keyId: string, options?: { promoteNextDefault?: boolean }): MaybePromise<UserKeyEntity | null>;
   updateUserKey(keyId: string, patch: Partial<Pick<UserKeyEntity, "name" | "expires_at" | "is_default" | "metadata_json">>): MaybePromise<UserKeyEntity | null>;
+  /**
+   * Compare-and-set in one statement: applies `patch` only if the key still has this owner, is active
+   * and its expires_at still equals `expect.expires_at` (null means none). Returns null when it did not apply.
+   */
+  updateUserKeyIf(
+    keyId: string,
+    expect: { user_id: string; expires_at: string | null },
+    patch: Partial<Pick<UserKeyEntity, "name" | "expires_at" | "metadata_json">>,
+  ): MaybePromise<UserKeyEntity | null>;
   touchUserKeyUsage(keyId: string): MaybePromise<void>;
   revokeAllUserKeysForUser(userId: string): MaybePromise<void>;
   getDefaultUserKey(userId: string): MaybePromise<UserKeyEntity | null>;

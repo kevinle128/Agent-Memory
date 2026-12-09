@@ -82,6 +82,7 @@ describe('device keys', () => {
     expect(core.calls.find((c) => c.action === 'user-key/update')!.body).toEqual({
       key_id: first.key_id,
       expires_at: '2026-11-30T02:00:00.000Z',
+      kind: 'device',
     });
     expect(devices.find('default', user.user_id, MAC.installId)).toMatchObject({ deviceName: 'Mac renamed', expiresAt: second.expires_at });
   });

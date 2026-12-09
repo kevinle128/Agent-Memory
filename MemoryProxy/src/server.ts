@@ -193,6 +193,9 @@ export function createApp(config: ProxyConfig): Hono {
     import("./routes/hook-report.js").then(({ createHookReportHandler }) => createHookReportHandler(config)(c)),
   );
   // L1 recall for the hook, the hook manifest for self-update, and the admin view of the recall log.
+  app.post("/v1/devices/recall", (c) =>
+    import("./routes/device-recall.js").then(({ createDeviceRecallHandler }) => createDeviceRecallHandler(config)(c)),
+  );
   app.post("/:agent/:spaceId/v3/hook/recall", (c) =>
     import("./routes/hook-recall.js").then(({ createHookRecallHandler }) => createHookRecallHandler(config)(c)),
   );

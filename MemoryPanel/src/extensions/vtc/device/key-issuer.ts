@@ -43,6 +43,8 @@ export class KeyIssuer {
   private readonly startedAtMs: number;
   // Per user: two logins at once must not each create a key, or one of them would be left untracked.
   private readonly queues = new Map<string, Promise<unknown>>();
+  /** Keys already seen marked at Core, so a sweep does not ask again. */
+  private readonly markedKeys = new Set<string>();
 
   constructor(
     private readonly deps: {
@@ -138,10 +140,11 @@ export class KeyIssuer {
     name: string,
     expiresAt: Date,
     replacingInstallId?: string,
+    kind?: 'device',
   ) {
     await this.prune(instanceId, coreUserId, replacingInstallId);
     try {
-      return await this.deps.meta.keys.create(instanceId, coreUserId, { name, expiresAt });
+      return await this.deps.meta.keys.create(instanceId, coreUserId, { name, expiresAt, ...(kind ? { kind } : {}) });
     } catch (err) {
       if (err instanceof MetaError && err.code === 'key_limit_exceeded') {
         this.deps.audit('vtc.key.limit_exceeded', { core_user_id: coreUserId });
@@ -181,14 +184,15 @@ export class KeyIssuer {
       // the device gets a new key like a reinstall does.
       const live = key?.expires_at == null || Date.parse(key.expires_at) > now.getTime();
       if (key && key.status === 'active' && key.user_id === coreUserId && live) {
-        await meta.keys.update(instanceId, row.keyId, { expiresAt });
+        // The marker is what lets a key open the device login channel; keys issued before it get it here.
+        await meta.keys.update(instanceId, row.keyId, { expiresAt, kind: 'device' });
         const { loggedOutAt: _loggedOut, ...kept } = row;
         await devices.upsert({ ...kept, deviceName: req.deviceName, expiresAt: expiresIso, lastLoginAt: loginIso });
         return { renewed: true as const, key_id: row.keyId, expires_at: expiresIso };
       }
     }
 
-    const created = await this.createKey(instanceId, coreUserId, `paseo:${req.deviceName}`, expiresAt, req.installId);
+    const created = await this.createKey(instanceId, coreUserId, `paseo:${req.deviceName}`, expiresAt, req.installId, 'device');
     // Prune may already have revoked and dropped the old row (it had run out); do not revoke it twice.
     const replaced = row !== null && devices.find(instanceId, coreUserId, req.installId)?.keyId === row.keyId;
     try {
@@ -297,11 +301,62 @@ export class KeyIssuer {
   }
 
   /**
+   * Sets the server-side device marker on every device key this Panel already tracks and Core
+   * does not yet mark (keys issued before the marker existed). Core's channel accepts only marked
+   * keys. A key whose Core expiry is absent or later than the Panel's record gets that record's expiry
+   * in the same update; one that Core shows as expired is skipped, as are the web key, revoked keys and
+   * keys of another user. Counts only are logged.
+   */
+  async backfillDeviceMarkers(instanceId: string): Promise<void> {
+    const { meta, devices, logger } = this.deps;
+    let marked = 0;
+    let failed = 0;
+    let conflicts = 0;
+    const nowMs = this.now().getTime();
+    for (const row of devices.list(instanceId)) {
+      if (row.installId === WEB_INSTALL_ID || row.loggedOutAt || this.markedKeys.has(row.keyId)) continue;
+      // A key that has run out cannot open the channel; its renewal (which marks it) is the way back.
+      if (Date.parse(row.expiresAt) <= nowMs) continue;
+      try {
+        const key = await meta.keys.get(instanceId, row.keyId);
+        if (!key || key.status !== 'active' || key.user_id !== row.coreUserId) continue;
+        if (key.kind !== 'device') {
+          const coreMs = key.expires_at ? Date.parse(key.expires_at) : null;
+          // Core already shows it as run out: it cannot open the channel, and its renewal marks it.
+          if (coreMs !== null && coreMs <= nowMs) continue;
+          // Before markers existed the owner could edit the expiry. A Core expiry that is absent or later
+          // than the Panel's own record is pinned back to that record in the same update.
+          const panelMs = Date.parse(row.expiresAt);
+          const pin = coreMs === null || coreMs > panelMs;
+          // Conditional: if logout (or anything else) changed the key since it was read, Core does nothing.
+          const expect = { userId: row.coreUserId, expiresAt: key.expires_at };
+          await meta.keys.update(
+            instanceId,
+            row.keyId,
+            pin ? { kind: 'device', expiresAt: new Date(panelMs), expect } : { kind: 'device', expect },
+          );
+          marked += 1;
+        }
+        this.markedKeys.add(row.keyId);
+      } catch (err) {
+        // A conflict means the key changed since it was read: skipped now, looked at again next run.
+        if (err instanceof MetaError && err.code === 'user_key_conflict') conflicts += 1;
+        else failed += 1;
+      }
+    }
+    if (marked > 0 || failed > 0 || conflicts > 0) logger.info('vtc device key markers', { marked, failed, conflicts });
+  }
+
+  /**
    * Extends tracked device keys that are about to expire, or have just expired, when the user still
    * has an Agent-Memory session in the five days before that expiry. The same key id is kept.
    * A Core error leaves the row untouched so the next sweep can try again while the window is open.
    */
   async renewDue(instanceId: string): Promise<void> {
+    // Idempotent and cheap after the first pass; a failure is logged and never stops the renewal.
+    await this.backfillDeviceMarkers(instanceId).catch((err: unknown) => {
+      this.deps.logger.warn('vtc device marker backfill failed', { code: err instanceof MetaError ? err.code : 'unexpected' });
+    });
     const nowMs = this.now().getTime();
     const userIds = [
       ...new Set(
@@ -339,11 +394,11 @@ export class KeyIssuer {
         const current = this.deps.devices.find(instanceId, coreUserId, row.installId);
         if (!current || current.keyId !== row.keyId || current.loggedOutAt) continue;
         const desiredMs = Math.max(expiresAtMs, nowMs) + this.deps.keyTtlDays * DAY_MS;
-        const coreMs = key.expires_at ? Date.parse(key.expires_at) : Number.NaN;
+        // A Core expiry is kept only on a key already marked as a device key: before that its owner could set it.
+        const coreMs = key.kind === 'device' && key.expires_at ? Date.parse(key.expires_at) : Number.NaN;
         const nextMs = Number.isFinite(coreMs) && coreMs >= desiredMs ? coreMs : desiredMs;
-        if (!(Number.isFinite(coreMs) && coreMs >= desiredMs)) {
-          await this.deps.meta.keys.update(instanceId, row.keyId, { expiresAt: new Date(nextMs) });
-        }
+        // Always updated, so a device key issued before the marker existed is marked by its next renewal.
+        await this.deps.meta.keys.update(instanceId, row.keyId, { expiresAt: new Date(nextMs), kind: 'device' });
         const { loggedOutAt: _loggedOut, ...kept } = current;
         await this.deps.devices.upsert({ ...kept, expiresAt: new Date(nextMs).toISOString() });
         this.deps.audit('vtc.key.auto_renewed', { key_id: row.keyId });

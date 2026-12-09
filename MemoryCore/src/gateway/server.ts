@@ -68,10 +68,15 @@ import type { SeedProgress } from "../core/seed/types.js";
 import { handleV2Route, errorEnvelope, makeRequestId } from "./v2-router.js";
 import type { V2RouterDeps } from "./v2-router.js";
 import { handleV3MetaRoute, V3_PREFIX } from "../metadata/router/v3-meta-router.js";
+import { readDeviceLoginConfig, startDeviceLogins, type DeviceLoginService } from "../device-logins/index.js";
+import { DeviceCaptureService } from "../device-capture/service.js";
+import { DeviceCaptureStore, captureDbPath } from "../device-capture/store.js";
+import { DEVICE_HTTP_PREFIX, DeviceGateway } from "../device-logins/gateway-glue.js";
 import { handleV3TaskSourceRoute } from "../metadata/router/v3-task-source-router.js";
 import { handleV3SessionRoute, V3_SESSION_ADD_PATH } from "./v3-session-router.js";
 import { handleInternalMetaRoute, V3_INTERNAL_PREFIX } from "../metadata/router/internal-meta-router.js";
 import { MetadataService } from "../metadata/service/metadata-service.js";
+import { DEFAULT_TASK_SENTINEL } from "../metadata/types.js";
 import { ConfigParamService } from "../metadata/service/config-param-service.js";
 import { loadDefaultRegistry } from "../metadata/config/param-registry.js";
 import type { IMetadataStore } from "../metadata/store/interface.js";
@@ -79,6 +84,7 @@ import {
   MetadataStorePool,
   validateMetadataStartupConfig,
 } from "../metadata/store/factory.js";
+import { resolveSqliteDbPath } from "../metadata/store/db-name.js";
 import {
   maskMemorySystemUserKeyForLog,
   resolveMemorySystemUserConfig,
@@ -360,6 +366,12 @@ export class TdaiGateway {
   private metadataStorePool: MetadataStorePool | null = null;
   /** Subscription pool timers. Null when `SUBSCRIPTION_POOL_ENABLED=false` or before start. */
   private subscriptionPoolScheduler: SubscriptionPoolScheduler | null = null;
+  /** Device login store and channel. Null unless DEVICE_LOGINS_ENABLED is true. */
+  private deviceLogins: DeviceLoginService | null = null;
+  private deviceGateway: DeviceGateway | null = null;
+  /** The recorder's uploads: sealed history, L0 and retention. Starts with the device logins. */
+  private deviceCapture: DeviceCaptureService | null = null;
+  private deviceCaptureStore: DeviceCaptureStore | null = null;
   private analyticsChClientInstance: AnalyticsChClient | null | undefined = undefined; // undefined = not yet initialized
   private analyticsChInitPromise: Promise<void> | null = null;
   private memorySystemUserConfig: MemorySystemUserConfig | undefined;
@@ -823,6 +835,99 @@ export class TdaiGateway {
       });
       this.server!.on("error", reject);
     });
+    await this.startDeviceLoginsIfEnabled();
+  }
+
+  /** Starts the device login service behind its flag. A bad setting stops Core at start. */
+  private async startDeviceLoginsIfEnabled(): Promise<void> {
+    const config = readDeviceLoginConfig();
+    if (!config) return;
+    const metaConfig = validateMetadataStartupConfig(
+      this.config.deployMode, process.env, join(this.config.data.baseDir, "metadata"),
+    );
+    if (metaConfig.backend !== "sqlite") {
+      throw new Error("DEVICE_LOGINS_ENABLED needs the sqlite metadata backend");
+    }
+    const instanceId = this.config.instanceId ?? "default";
+    const dbPath = resolveSqliteDbPath(
+      metaConfig.sqliteBaseDir ?? join(this.config.data.baseDir, "metadata"), instanceId, metaConfig.mongoDbPrefix,
+    );
+    // The metadata store creates the file and its tables first, so both connections see one schema.
+    await this.ensureMetadataStore(instanceId);
+    const service = await startDeviceLogins({ dbPath, config, log: this.logger });
+    this.deviceLogins = service;
+    const capture = this.startDeviceCapture(dbPath, config.keyring, instanceId);
+    this.deviceGateway = new DeviceGateway({
+      service,
+      capture,
+      instanceId,
+      checkBearer: (req) => this.verifyAuth(req) === "ok",
+      getMetadataService: (id) => this.ensureMetadataService(id),
+      log: this.logger,
+    });
+    this.deviceGateway.attach(this.server!);
+  }
+
+  /**
+   * The capture history of the devices: it shares the file and the key ring of the device logins. L0 rows go to the store of
+   * the instance (the one the proxy writes to), and the pipeline of L1 extraction is told as after any other L0 write.
+   */
+  private startDeviceCapture(dbPath: string, keyring: import("../device-logins/config.js").DeviceLoginKeyring, instanceId: string): DeviceCaptureService {
+    const store = new DeviceCaptureStore(captureDbPath(dbPath), keyring);
+    store.init();
+    this.deviceCaptureStore = store;
+    const l0Store = async () => {
+      if (this.storePool && this.configProvider) {
+        const { vdbConfig, mongoConfig } = await this.resolveStoreBackendConfigs(instanceId);
+        return (await this.storePool.getStore(instanceId, vdbConfig, mongoConfig)).store;
+      }
+      return this.core.getVectorStore();
+    };
+    const capture = new DeviceCaptureService({
+      store,
+      sink: {
+        upsert: async (records) => {
+          const target = await l0Store();
+          if (!target) throw new Error("L0 store is not ready");
+          if (target.isDegraded?.()) throw new Error("L0 store is degraded");
+          // upsertL0 reports a failure by its result: the turn must then stay pending for a retry.
+          for (const r of records) if (!(await target.upsertL0(r))) throw new Error("L0 write failed");
+        },
+        deleteIds: async (ids) => {
+          const target = await l0Store();
+          if (!target) throw new Error("L0 store is not ready");
+          if (target.isDegraded?.()) throw new Error("L0 store is degraded");
+          for (const id of ids) await target.deleteL0(id);
+        },
+      },
+      // The owner's default team, agent and task: the same rule as the session default of the proxy.
+      resolveIdentity: async (userId) => {
+        const meta = await this.ensureMetadataService(instanceId);
+        const def = await meta.userSessionDefault.get(userId, userId);
+        if (!def) return null;
+        // The default is checked when it is set, not when a team or agent changes later: membership and access are read now.
+        const member = await meta.getTeamMember(def.team_id, userId);
+        if (!member || member.status !== "active") return null;
+        const agent = await meta.getAgentById(def.agent_id);
+        if (!agent || agent.team_id !== def.team_id || agent.status !== "active") return null;
+        if (agent.owner_user_id !== userId && agent.visibility !== "team") return null;
+        if (def.task_id !== DEFAULT_TASK_SENTINEL) {
+          const task = await meta.getTaskById(def.task_id);
+          if (!task || task.team_id !== def.team_id || task.status !== "running") return null;
+        }
+        // Recall of this (team, agent) reads the chat-memory asset; the proxy path makes sure it exists before it writes. Idempotent.
+        await meta.ensureChatMemoryAsset({ team_id: def.team_id, agent_id: def.agent_id }).catch((e: Error) => this.logger.warn(`device-capture: chat-memory asset failed: ${e.name}`));
+        return { teamId: def.team_id, agentId: def.agent_id, taskId: def.task_id };
+      },
+      afterL0: async ({ sessionId, teamId, agentId, rounds }) => {
+        await this.statefulPipelineManager?.notifyConversation(sessionId, [], instanceId, rounds, teamId, agentId);
+      },
+      now: Date.now,
+      log: this.logger,
+    });
+    capture.startRetention();
+    this.deviceCapture = capture;
+    return capture;
   }
 
   /**
@@ -903,6 +1008,17 @@ export class TdaiGateway {
     this.subscriptionPoolScheduler?.stop();
     this.subscriptionPoolScheduler = null;
 
+    this.deviceCapture?.stop();
+    this.deviceCapture = null;
+    try {
+      this.deviceCaptureStore?.close();
+    } catch {
+      // already closed
+    }
+    this.deviceCaptureStore = null;
+    await this.deviceLogins?.stop().catch((e) => this.logger.warn(`[device-logins] stop failed: ${(e as Error).message}`));
+    this.deviceLogins = null;
+
     // 优雅关闭 OTel SDK（flush 剩余 Span/Log）
     try {
       await shutdownOTelSDK();
@@ -981,6 +1097,18 @@ export class TdaiGateway {
     }
 
     try {
+      // ── /v1/devices/* — device login routes: current, assign, move, overview, account, revoke (only when the feature is on).
+      // The Panel asks whether the feature is on, so it can hide the Accounts page when it is off.
+      if (method === "POST" && pathname === `${DEVICE_HTTP_PREFIX}status`) {
+        if (!this.checkAuthForV2(req, res)) return;
+        return sendJson(res, 200, { code: 0, message: "ok", request_id: "", data: { enabled: this.deviceGateway !== null } });
+      }
+      if (method === "POST" && pathname.startsWith(DEVICE_HTTP_PREFIX) && this.deviceGateway) {
+        // An upload of the recorder carries whole requests and replies: it has the larger limit of the session routes.
+        const limit = pathname === `${DEVICE_HTTP_PREFIX}capture` ? SESSION_MAX_BODY_BYTES : MAX_BODY_BYTES;
+        return await this.deviceGateway.handleHttp(req, res, await parseJsonBody(req, limit), sendJson);
+      }
+
       // ── /v2/instance/destroy — admin endpoint, gated by the v1-style
       //    Bearer apiKey only (no service-id / per-request envelope).
       //    When `server.apiKey` is unset this is open by default, matching

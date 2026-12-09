@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from '../../web/node_modules/react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import baseline from './fixtures/web-catalog-baseline.json';
 import {
+  advertisedPagesFrom,
   buildCatalog,
   enabledIdsFrom,
   menuGroups,
@@ -99,6 +100,32 @@ describe('web page catalog', () => {
     const catalog = buildCatalog(fixturePages, [open], ['demo']);
     const ids = menuGroups(catalog, menus.member!.ctx, groupOrder).flatMap((g) => g.ids);
     expect(ids).toContain('ext.demo.pending');
+  });
+
+  it('drops a page the server did not advertise, and keeps all when it says nothing', () => {
+    const open = (id: string, path: string) => ({ id: `ext.demo.${id}` as const, group: 'organization' as const, order: 0.5, path, visibleTo: 'all' as const });
+    const two = { id: 'demo', pages: [open('pending', '/ext/demo/pending'), open('accounts', '/ext/demo/accounts')] };
+    const ids = (advertised?: Record<string, string[]>) =>
+      buildCatalog(fixturePages, [two], ['demo'], advertised).filter((e) => e.extensionId).map((e) => e.id);
+    expect(ids({ demo: ['pending'] })).toEqual(['ext.demo.pending']);
+    expect(ids({ demo: ['pending', 'accounts'] })).toEqual(['ext.demo.pending', 'ext.demo.accounts']);
+    expect(ids({ demo: [] })).toEqual([]);
+    // No information about this extension (or none at all): today's behaviour.
+    expect(ids()).toEqual(['ext.demo.pending', 'ext.demo.accounts']);
+    expect(ids({ other: ['x'] })).toEqual(['ext.demo.pending', 'ext.demo.accounts']);
+  });
+
+  it('reads the advertised pages of the known extensions', () => {
+    const body = { extensions: [
+      { id: 'demo', status: 'active', web: { pages: [{ id: 'pending', visible_to: 'all' }, { id: 'accounts', visible_to: 'all' }] } },
+      { id: 'noinfo', status: 'active' },
+      { id: 'unknown', status: 'active', web: { pages: [{ id: 'x' }] } },
+    ] };
+    expect(advertisedPagesFrom(200, body, ['demo', 'noinfo'])).toEqual({ demo: ['pending', 'accounts'] });
+    expect(advertisedPagesFrom(404, body, ['demo'])).toEqual({});
+    for (const bad of [null, 'x', {}, { extensions: 'x' }, { extensions: [{ id: 'demo', web: { pages: 'x' } }] }]) {
+      expect(advertisedPagesFrom(200, bad, ['demo']), JSON.stringify(bad)).toEqual({});
+    }
   });
 
   it('ignores a known extension that is not enabled', () => {

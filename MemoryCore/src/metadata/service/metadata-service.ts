@@ -179,6 +179,15 @@ const DEFAULT_AGENT_METADATA_JSON = JSON.stringify({
   },
 });
 
+/** The marker a device key carries in metadata_json, or null. */
+function userKeyKind(metadataJson: string | null | undefined): "device" | null {
+  try {
+    return (JSON.parse(metadataJson || "{}") as { kind?: unknown }).kind === "device" ? "device" : null;
+  } catch {
+    return null;
+  }
+}
+
 /** 业务校验错误，带可映射到 HTTP 状态的 code。 */
 export class MetadataError extends Error {
   constructor(
@@ -886,6 +895,7 @@ export class MetadataService {
     return {
       key_id: entity.key_id,
       user_id: entity.user_id,
+      kind: userKeyKind(entity.metadata_json),
       key_prefix: maskUserKey(entity.key_value),
       name: entity.name ?? null,
       status: entity.status,
@@ -897,10 +907,19 @@ export class MetadataService {
     };
   }
 
+  /**
+   * `kind: "device"` marks a device key, the only kind that may open the device login channel.
+   * The marker is server-side (in metadata_json) and only a system admin can set it, so a key's
+   * name never grants anything.
+   */
   async createUserKey(
     userId: string,
-    input: { name?: string | null; expires_at?: string | null },
+    input: { name?: string | null; expires_at?: string | null; kind?: "device" },
+    callerIsSystemAdmin = false,
   ): Promise<UserKeyCreated> {
+    if (input.kind && !callerIsSystemAdmin) {
+      throw new MetadataError("permission_denied", "only a system admin can create a device key");
+    }
     await this.requireUser(userId);
 
     const active = await this.store.countActiveUserKeys(userId);
@@ -913,6 +932,7 @@ export class MetadataService {
       name: input.name,
       expires_at: input.expires_at,
       is_default: false,
+      ...(input.kind ? { metadata_json: JSON.stringify({ kind: input.kind }) } : {}),
     });
     return { ...this.toPublicUserKey(entity), key_value: entity.key_value };
   }
@@ -972,15 +992,42 @@ export class MetadataService {
 
   async updateUserKey(
     keyId: string,
-    patch: { name?: string | null; expires_at?: string | null },
+    patchIn: { name?: string | null; expires_at?: string | null; kind?: "device" },
+    callerIsSystemAdmin = false,
+    /** Compare-and-set condition (system admin only): the update applies only if it still holds. */
+    expect?: { user_id: string; expires_at: string | null },
   ): Promise<UserKeyPublic> {
+    if (patchIn.kind && !callerIsSystemAdmin) {
+      throw new MetadataError("permission_denied", "only a system admin can mark a device key");
+    }
+    if (expect && !callerIsSystemAdmin) {
+      throw new MetadataError("permission_denied", "only a system admin can make a conditional key update");
+    }
+    const { kind, ...patchBase } = patchIn;
     const existing = await this.store.getUserKeyById(keyId);
     if (!existing) throw new MetadataError("user_key_not_found", `user key not found: ${keyId}`);
+    // A device key keeps its channel rights until its expiry; only a system admin may move that expiry.
+    if (userKeyKind(existing.metadata_json) === "device" && !callerIsSystemAdmin && patchBase.expires_at !== undefined) {
+      throw new MetadataError("permission_denied", "only a system admin can change the expiry of a device key");
+    }
     if (!(await this.getUserById(existing.user_id))) {
       throw new MetadataError("user_key_not_found", `user key not found: ${keyId}`);
     }
 
-    const updated = await this.store.updateUserKey(keyId, patch);
+    const patch: Parameters<IMetadataStore["updateUserKey"]>[1] = { ...patchBase };
+    if (kind) {
+      let meta: Record<string, unknown> = {};
+      try { meta = JSON.parse(existing.metadata_json || "{}") as Record<string, unknown>; } catch { /* a damaged value is replaced */ }
+      patch.metadata_json = JSON.stringify({ ...meta, kind });
+    }
+    let updated;
+    if (expect) {
+      const { is_default: _ignored, ...conditional } = patch;
+      updated = await this.store.updateUserKeyIf(keyId, expect, conditional);
+      if (!updated) throw new MetadataError("user_key_conflict", `user key changed since it was read: ${keyId}`);
+    } else {
+      updated = await this.store.updateUserKey(keyId, patch);
+    }
     if (!updated) throw new MetadataError("user_key_not_found", `user key not found: ${keyId}`);
     return this.toPublicUserKey(updated);
   }

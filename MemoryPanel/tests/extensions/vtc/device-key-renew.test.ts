@@ -76,7 +76,7 @@ describe('device key auto-renew', () => {
     expect(Date.parse(after.expires_at!)).toBe(expiresAtMs + 7 * DAY);
     expect(devices.find('default', user.user_id, MAC.installId)!.expiresAt).toBe(after.expires_at);
     expect(mutations(core).map((c) => c.action)).toEqual(['user-key/update']);
-    expect(mutations(core)[0]!.body).toEqual({ key_id: issued.key_id, expires_at: after.expires_at });
+    expect(mutations(core)[0]!.body).toEqual({ key_id: issued.key_id, expires_at: after.expires_at, kind: 'device' });
     expect(audit).toHaveBeenCalledWith('vtc.key.auto_renewed', { key_id: issued.key_id });
     const leaked =
       JSON.stringify(audit.mock.calls) +

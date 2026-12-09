@@ -3,13 +3,16 @@ import {
   approveBody,
   asVtcErrorCode,
   candidatesFromConflictBody,
+  accountStatus,
   canSubmit,
   defaultAccountChoice,
+  formatEpochSaigon,
   formatSaigon,
   isSelectable,
   unselectableReason,
   VTC_ERROR_CODES,
   type Candidate,
+  type DeviceAccount,
   type PendingItem,
 } from '../../../web/src/extensions/vtc/logic';
 import { vtcWebExtension } from '../../../web/src/extensions/vtc/index';
@@ -167,6 +170,18 @@ describe('vtc web extension', () => {
     for (const code of VTC_ERROR_CODES) expect(enUS[`error.${code}`], code).toBeTruthy();
   });
 
+  it('declares the Accounts page for every signed-in user', () => {
+    const page = vtcWebExtension.pages.find((p) => p.id === 'ext.vtc.accounts');
+    expect(page).toBeDefined();
+    expect(page!.path).toBe('/ext/vtc/accounts');
+    expect(page!.visibleTo).toBe('all');
+    expect((page!.Component as unknown as { $$typeof: symbol }).$$typeof).toBe(Symbol.for('react.lazy'));
+    expect(enUS[page!.labelKey]).toBeTruthy();
+    expect(enUS[page!.descKey!]).toBeTruthy();
+    // The text the brief asks for on an account that needs a login.
+    expect(enUS['accounts.needsLogin']).toBe('log in again on any machine');
+  });
+
   it('declares the Pending users page for team admins under Members', () => {
     expect(vtcWebExtension.id).toBe('vtc');
     expect(vtcWebExtension.namespace).toBe('ext-vtc');
@@ -182,5 +197,28 @@ describe('vtc web extension', () => {
     expect((page!.Badge as unknown as { $$typeof: symbol }).$$typeof).toBe(Symbol.for('react.lazy'));
     expect(enUS[page!.labelKey]).toBeTruthy();
     expect(enUS[page!.descKey!]).toBeTruthy();
+  });
+});
+
+describe('account page rules', () => {
+  const NOW = Date.parse('2026-12-07T10:00:00Z');
+  const account = (over: Partial<DeviceAccount> = {}): DeviceAccount => ({
+    account: 'claude:a@x.com', provider: 'claude', label: '', email: 'a@x.com', enabled: true, disabled_reason: '', version: 1,
+    access_expires_at: NOW + 3_600_000, state: 'fresh', needs_rotate: false, exhausted_until: 0, needs_login: false, devices: [], ...over,
+  });
+
+  it('reads the status of an account: needs a login first, then disabled, exhausted, failed refresh, ok', () => {
+    expect(accountStatus(account({ state: 'needs_login', needs_login: true, enabled: false, exhausted_until: NOW + 1 }), NOW)).toBe('needs_login');
+    expect(accountStatus(account({ enabled: false, exhausted_until: NOW + 1000 }), NOW)).toBe('disabled');
+    expect(accountStatus(account({ exhausted_until: NOW + 1000 }), NOW)).toBe('exhausted');
+    expect(accountStatus(account({ exhausted_until: NOW - 1000 }), NOW)).toBe('ok'); // the reset time has passed
+    expect(accountStatus(account({ state: 'failed' }), NOW)).toBe('refresh_failed');
+    expect(accountStatus(account({ state: 'refreshing' }), NOW)).toBe('ok');
+    expect(accountStatus(account(), NOW)).toBe('ok');
+  });
+
+  it('formats an epoch time in Asia/Saigon, and nothing for zero', () => {
+    expect(formatEpochSaigon(0)).toBe('');
+    expect(formatEpochSaigon(Date.parse('2026-11-19T14:40:00Z'))).toBe('2026-11-19 21:40');
   });
 });

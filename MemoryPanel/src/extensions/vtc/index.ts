@@ -9,6 +9,7 @@ import { DeviceStore, type DeviceFile } from './device/device-store.js';
 import { KeyIssuer } from './device/key-issuer.js';
 import { registerAdminRoutes } from './http/admin-routes.js';
 import { registerDeviceApiRoutes, registerDevicePageRoutes } from './http/device-routes.js';
+import { registerDevicesRoutes } from './http/devices-routes.js';
 import { registerPublicUrlRedirect } from './http/public-url-redirect.js';
 import { registerSsoRoutes } from './http/sso-routes.js';
 import { NonceStore } from './sso/nonce-store.js';
@@ -96,7 +97,31 @@ export const vtcExtension: PanelExtension<VtcConfig> = {
       audit: ctx.audit,
       logger: ctx.logger,
     });
-    ctx.web.advertise({ pages: [{ id: 'pending_users', visible_to: 'team_admin' }], loginMethodIds: ['vtc'] });
+    registerDevicesRoutes(ctx.http.api, {
+      instanceId,
+      auth: ctx.auth,
+      meta: ctx.meta,
+      logger: ctx.logger,
+      limiter: ctx.rateLimit('devices', { perMinute: 120 }),
+    });
+    // The Accounts page is advertised only while Core has device logins on (see refreshAdvertised).
+    let accountsAdvertised = false;
+    const advertise = (withAccounts: boolean) => {
+      accountsAdvertised = withAccounts;
+      ctx.web.advertise({
+        pages: [
+          { id: 'pending_users', visible_to: 'team_admin' },
+          ...(withAccounts ? [{ id: 'accounts', visible_to: 'all' as const }] : []),
+        ],
+        loginMethodIds: ['vtc'],
+      });
+    };
+    advertise(false);
+    /** Asks Core whether device logins are on and advertises the page to match. Never throws: a Core that cannot answer means off. */
+    const refreshAdvertised = async () => {
+      const on = await ctx.meta.devices.status(instanceId).catch(() => false);
+      if (on !== accountsAdvertised) advertise(on);
+    };
     // Last, so a failure above leaves no provider registered.
     ctx.auth.registerProvider(provider);
     // Plain http stays local. An https public origin sends browser navigations that arrived
@@ -137,9 +162,11 @@ export const vtcExtension: PanelExtension<VtcConfig> = {
             ctx.logger.warn('vtc claim sweep failed', { code: err instanceof Error ? err.name : 'unexpected' });
           });
           renewDeviceKeys();
+          void refreshAdvertised();
         }, SWEEP_INTERVAL_MS);
         timer.unref();
         renewDeviceKeys();
+        await refreshAdvertised();
       },
       async stop() {
         if (timer) clearInterval(timer);

@@ -145,7 +145,7 @@ const routeTable: Record<string, Handler> = {
     const userId = d.user_id ?? c.userId;
     if (!userId) throw new MetadataError("permission_denied", "user_id required for admin bootstrap");
     s.assertUserScope(userId, c.userId, c.isAdmin, c.isSystemAdmin);
-    return s.createUserKey(userId, { name: d.name, expires_at: d.expires_at });
+    return s.createUserKey(userId, { name: d.name, expires_at: d.expires_at, kind: d.kind }, c.isSystemAdmin);
   }),
   [`${V3_PREFIX}/user-key/list`]: bind(S.userKeyListSchema, async (d, c, s) => {
     const userId = d.user_id ?? c.userId;
@@ -167,8 +167,12 @@ const routeTable: Record<string, Handler> = {
     const entity = await s.rawStore.getUserKeyById(d.key_id);
     if (!entity) throw new MetadataError("user_key_not_found", `user key not found: ${d.key_id}`);
     s.assertUserScope(entity.user_id, c.userId, c.isAdmin, c.isSystemAdmin);
-    const { key_id, ...patch } = d;
-    return s.updateUserKey(key_id, patch);
+    const { key_id, if_user_id, if_expires_at, ...patch } = d;
+    if (if_expires_at !== undefined && if_user_id === undefined) {
+      throw new MetadataError("invalid_request", "if_expires_at needs if_user_id");
+    }
+    const expect = if_user_id !== undefined ? { user_id: if_user_id, expires_at: if_expires_at ?? null } : undefined;
+    return s.updateUserKey(key_id, patch, c.isSystemAdmin, expect);
   }),
 
   // Team
@@ -558,6 +562,7 @@ function mapErrorCode(code: string): number {
     case "already_initialized":
     case "last_system_admin":
     case "member_already_exists":
+    case "user_key_conflict":
       return 409;
     case "invalid_credentials":
     case "invalid_password":

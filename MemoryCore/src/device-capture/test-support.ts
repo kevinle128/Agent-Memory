@@ -1,0 +1,76 @@
+/** Builders for the capture tests: what the recorder keeps of an exchange, byte for byte. */
+import { brotliCompressSync, constants, deflateRawSync, gzipSync } from "node:zlib";
+
+// ── builders: what the recorder keeps, byte for byte ─────────────────────────────────────────────
+
+export const httpRequest = (path: string, body: unknown, extra: Record<string, string> = {}, raw?: Buffer): Buffer => {
+  const payload = raw ?? Buffer.from(JSON.stringify(body));
+  const head = [`POST ${path} HTTP/1.1`, "host: example", `content-length: ${payload.length}`, ...Object.entries(extra).map(([k, v]) => `${k}: ${v}`)];
+  return Buffer.concat([Buffer.from(`${head.join("\r\n")}\r\n\r\n`), payload]);
+};
+
+export const chunked = (body: Buffer, size = 7): Buffer => {
+  const parts: Buffer[] = [];
+  for (let i = 0; i < body.length; i += size) {
+    const piece = body.subarray(i, i + size);
+    parts.push(Buffer.from(`${piece.length.toString(16)}\r\n`), piece, Buffer.from("\r\n"));
+  }
+  parts.push(Buffer.from("0\r\n\r\n"));
+  return Buffer.concat(parts);
+};
+
+export const httpResponse = (status: number, body: string, opts: { encoding?: "gzip" | "br"; chunk?: boolean; type?: string } = {}): Buffer => {
+  let payload: Buffer = Buffer.from(body);
+  if (opts.encoding === "gzip") payload = gzipSync(payload);
+  if (opts.encoding === "br") payload = brotliCompressSync(payload);
+  const headers = [`HTTP/1.1 ${status} OK`, `content-type: ${opts.type ?? "text/event-stream"}`];
+  if (opts.encoding) headers.push(`content-encoding: ${opts.encoding}`);
+  if (opts.chunk) headers.push("transfer-encoding: chunked");
+  else headers.push(`content-length: ${payload.length}`);
+  return Buffer.concat([Buffer.from(`${headers.join("\r\n")}\r\n\r\n`), opts.chunk ? chunked(payload) : payload]);
+};
+
+export const sse = (...events: unknown[]) => events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("");
+
+export const claudeSse = (text: string) =>
+  [
+    `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "m", role: "assistant", content: [] } })}\n\n`,
+    `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } })}\n\n`,
+    `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "secret reasoning" } })}\n\n`,
+    `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 1, content_block: { type: "text", text: "" } })}\n\n`,
+    ...[...text].reduce<string[]>((acc, ch, i) => (i % 5 === 0 ? [...acc, ch] : [...acc.slice(0, -1), acc[acc.length - 1] + ch]), []).map(
+      (piece) => `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 1, delta: { type: "text_delta", text: piece } })}\n\n`,
+    ),
+    `event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`,
+  ].join("");
+
+// WebSocket frames: masked from the tool, deflated with one context per direction, as Codex does.
+export function wsFrames(messages: string[], o: { masked: boolean; deflate: boolean }): Buffer[] {
+  return messages.map((m) => {
+    let payload: Buffer = Buffer.from(m);
+    if (o.deflate) {
+      // One message after the other, each ending in a sync flush: the four tail bytes are left out on the wire.
+      const z = deflateRawSync(payload, { finishFlush: constants.Z_SYNC_FLUSH });
+      payload = z.subarray(0, z.length - 4);
+    }
+    const len = payload.length;
+    const first = 0x81 | (o.deflate ? 0x40 : 0);
+    const head = len < 126 ? Buffer.from([first, (o.masked ? 0x80 : 0) | len]) : Buffer.from([first, (o.masked ? 0x80 : 0) | 126, len >> 8, len & 255]);
+    if (!o.masked) return Buffer.concat([head, payload]);
+    const mask = Buffer.from([9, 8, 7, 6]);
+    return Buffer.concat([head, mask, Buffer.from(payload.map((b, i) => b ^ mask[i % 4]!))]);
+  });
+}
+
+export const RECALL = "<tdai_recalled_l1_memories>\n- the user likes tea\n</tdai_recalled_l1_memories>";
+
+/** The rows of one Claude exchange as the recorder writes them, numbered from `seq`. */
+export function claudeExchangeRows(seq: number, agent: string, question: string, answer: string, t: number, exId = `e${seq}`) {
+  const req = httpRequest("/v1/messages?beta=true", { model: "m", max_tokens: 100, stream: true, messages: [{ role: "user", content: [{ type: "text", text: question }] }] });
+  const res = httpResponse(200, claudeSse(answer), { chunk: true });
+  return [
+    { seq, t, kind: "open", ex: exId, tool: "claude" as const, agent, pid: null },
+    { seq: seq + 1, t, kind: "req", ex: exId, tool: "claude" as const, host: "api.anthropic.com", agent, pid: null, raw: req.toString("base64") },
+    { seq: seq + 2, t: t + 5, kind: "res", ex: exId, tool: "claude" as const, agent, pid: null, status: 200, raw: res.toString("base64") },
+  ];
+}
