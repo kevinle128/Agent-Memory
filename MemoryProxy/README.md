@@ -443,9 +443,14 @@ MemoryProxy/
 ## Running tests
 
 ```bash
+cd MemoryProxy
+npm ci                # package-lock.json is present; use Node 22 (see below)
 npm test              # vitest run (unit + integration by default)
 npm run test:watch
+npm run typecheck     # tsc --noEmit
 ```
+
+Use Node 22. `better-sqlite3` is an optional dependency with no prebuilt binary for Node 24, so on Node 24 the install skips it and the SQLite storage tests fail with `Cannot find module 'better-sqlite3'`.
 
 `__tests__/` live under each submodule: `session/__tests__` (session flow), `skill/__tests__` (archival trigger, version pin), `storage/__tests__` (backend contracts), `db/__tests__` (repo consistency), etc. `docs/` also provides several end-to-end runbooks (`e2e-runbook.md` / `e2e-full-coverage-runbook.md`, ...) for verifying the memory pipeline against a real MemoryCore + Redis + storage backend.
 

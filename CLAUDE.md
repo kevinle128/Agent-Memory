@@ -42,3 +42,12 @@ This project is indexed by GitNexus as **Agent-Memory** (38036 symbols, 94120 re
 | Index, status, clean, wiki CLI commands | `.claude/skills/gitnexus-cli/SKILL.md` |
 
 <!-- gitnexus:end -->
+
+## Build and test
+
+Before you build or test a package, read that package's `README.md` and run its install and test steps. Do not use commands from memory: Node and npm versions and the lockfile rules differ between packages.
+
+- [MemoryCore](MemoryCore/README.md)
+- [MemoryProxy](MemoryProxy/README.md)
+- [MemoryPanel](MemoryPanel/README.md)
+- [MemoryKnowledge](MemoryKnowledge/README.md)

@@ -88,6 +88,17 @@ npm run dev
 
 浏览器访问 `http://127.0.0.1:5173`。开发服务器默认将 `/api/v1` 和 `/health` 转发到本地 Control。
 
+## 运行测试
+
+```bash
+cd MemoryPanel
+npm ci                # 后端依赖（存在 package-lock.json）
+(cd web && npm ci)    # 前端依赖；tests/ 中的前端用例会引用 web/node_modules/react
+npm test              # vitest run
+```
+
+没有执行 `cd web && npm ci` 时，`tests/extensions/`、`tests/skills/`、`tests/useResizable.test.ts` 会因找不到 `react` 而失败。`test:panel:e2e` 和 `test:knowledge:e2e` 需要运行中的服务，不属于单元测试。
+
 ## 常用命令
 
 | 命令 | 说明 |
