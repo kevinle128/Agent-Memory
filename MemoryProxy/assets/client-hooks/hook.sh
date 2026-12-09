@@ -62,7 +62,7 @@ set -u
 exec 3>&2 4>&1 2>/dev/null 1>/dev/null
 
 CLIENT="${1:-claude-code}"
-HOOK_VERSION="4"
+HOOK_VERSION="5"
 HOME_DIR="${HOME:-}"
 AM_DIR="$HOME_DIR/.agent-memory"
 DEVICE_FILE="$AM_DIR/device.json"
@@ -570,6 +570,42 @@ recall() {
   EMITTED=1
 }
 
+# The plugin's loopback endpoint file (port and token), or nothing when the plugin is not installed.
+# Paseo's Agent-Memory plugin writes it into its data directory.
+plugin_endpoint_file() {
+  local dir="${PASEO_AGENT_MEMORY_DATA_DIR:-${PASEO_HOME:-$HOME_DIR/.paseo}/plugin-data/paseo-agent-memory}"
+  [ -f "$dir/sub-endpoint" ] && printf '%s' "$dir/sub-endpoint"
+}
+
+# Ask the plugin for recall: post the recall body $2 to the plugin endpoint file $1. Print the answer on the
+# original stdout only when it is one hook JSON object of the right shape. Any other answer, an error or the
+# time limit prints nothing.
+plugin_recall() {
+  local port token resp code out
+  port=$(sed -n 's/^port=//p' "$1" | head -n 1)
+  token=$(sed -n 's/^token=//p' "$1" | head -n 1)
+  [ -n "$port" ] && [ -n "$token" ] || return 0
+  # The token and the prompt go to curl on stdin, so neither shows in the process list.
+  resp=$(printf '%s' "$2" \
+    | curl -s -w '\n%{http_code}' --connect-timeout 1 --max-time 2 \
+        -K <(printf 'header = "x-pam-token: %s"\nheader = "Content-Type: application/json"\n' "$token") \
+        -X POST --data-binary @- "http://127.0.0.1:$port/recall/hook") || return 0
+  code=${resp##*$'\n'}
+  out=${resp%$'\n'*}
+  [ "$code" = "200" ] || return 0
+  if [ "$CLIENT" = "antigravity" ]; then
+    case "$out" in *$'\n'*) return 0 ;; esac
+    printf '%s' "$out" | json_is_array '["injectSteps"]' || return 0
+  else
+    case "$out" in
+      '{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"'*'"}}') ;;
+      *) return 0 ;;
+    esac
+  fi
+  printf '%s\n' "$out" >&4
+  EMITTED=1
+}
+
 # Print the sha256 of file $1 in lower-case hex, or nothing.
 sha256_of() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -623,9 +659,15 @@ self_update() {
 
 main() {
   local input="" base token session cwd event device top remote name body prompt
-  local auth_header="authorization" conn
+  local auth_header="authorization" conn plugin_ep no_proxy=0
 
   detect_json_tool
+  plugin_ep=$(plugin_endpoint_file)
+  # Without proxy settings the hook still asks the plugin for recall; it just sends no report to the proxy.
+  conn_die() {
+    [ -n "$plugin_ep" ] || die "$@"
+    no_proxy=1
+  }
 
   if [ ! -t 0 ]; then
     input=$(cat)
@@ -652,7 +694,7 @@ main() {
     base=$(printf '%s\n' "$conn" | sed -n 1p)
     token=$(printf '%s\n' "$conn" | sed -n 2p)
     auth_header="x-tdai-user-key"
-    [ -n "$base" ] && [ -n "$token" ] || die "no AntiGravity gateway URL found (AGY_LLM_GATEWAY_URL or $AGY_URL_FILE)"
+    [ -n "$base" ] && [ -n "$token" ] || conn_die "no AntiGravity gateway URL found (AGY_LLM_GATEWAY_URL or $AGY_URL_FILE)"
   elif [ "$CLIENT" = "codex" ]; then
     # Connection settings: the active model provider in the Codex config. The
     # token goes only to a Codex route of the proxy, never to another provider.
@@ -661,8 +703,8 @@ main() {
     auth_header=$(printf '%s\n' "$conn" | sed -n 2p)
     token=$(printf '%s\n' "$conn" | sed -n 3p)
     base=$(codex_route "$base")
-    [ -n "$base" ] || die "the active Codex provider is not an Agent-Memory route"
-    [ -n "$token" ] || die "no token found in $CODEX_CONFIG"
+    [ -n "$base" ] || conn_die "the active Codex provider is not an Agent-Memory route"
+    [ -n "$token" ] || conn_die "no token found in $CODEX_CONFIG"
   else
     # Connection settings: the environment first, then settings.json.
     base="${ANTHROPIC_BASE_URL:-}"
@@ -672,7 +714,7 @@ main() {
       [ -n "$token" ] || token=$(json_get '["env","ANTHROPIC_AUTH_TOKEN"]' < "$SETTINGS_FILE")
       [ -n "$token" ] || token=$(json_get '["env","ANTHROPIC_API_KEY"]' < "$SETTINGS_FILE")
     fi
-    [ -n "$base" ] && [ -n "$token" ] || die "no ANTHROPIC_BASE_URL or token found"
+    [ -n "$base" ] && [ -n "$token" ] || conn_die "no ANTHROPIC_BASE_URL or token found"
   fi
   [ -n "$session" ] || die "no session_id on stdin"
 
@@ -727,18 +769,31 @@ main() {
     prompt=$(printf '%s' "$input" | json_get '["lastUserInput"]' | head -c 8000)
   fi
 
-  if [ -n "$prompt" ]; then
+  # Codex has no recall on the proxy; it gets recall only through the plugin.
+  if [ "$CLIENT" = "codex" ] && [ "$event" = "UserPromptSubmit" ] && [ -n "$plugin_ep" ] \
+    && [ "${AGENT_MEMORY_RECALL:-}" != "0" ]; then
+    prompt=$(printf '%s' "$input" | json_get '["prompt"]' | head -c 8000)
+  fi
+
+  if [ -n "$prompt" ] && [ -n "$plugin_ep" ]; then
+    # The plugin does the recall. The old proxy recall is used only when the plugin is not installed.
+    if [ "$no_proxy" = "0" ]; then send_report "$base" "$body" & fi
+    export AM_PROMPT="$prompt"
+    plugin_recall "$plugin_ep" "$(build_report)"
+    unset AM_PROMPT
+    wait
+  elif [ -n "$prompt" ]; then
     # The report and the recall do not depend on each other: run them at the same time.
     send_report "$base" "$body" &
     export AM_PROMPT="$prompt"
     recall "$base" "$(build_report)"
     unset AM_PROMPT
     wait
-  else
+  elif [ "$no_proxy" = "0" ]; then
     send_report "$base" "$body"
   fi
 
-  if [ "$event" = "SessionStart" ]; then
+  if [ "$event" = "SessionStart" ] && [ "$no_proxy" = "0" ]; then
     self_update "$base"
   fi
 }
