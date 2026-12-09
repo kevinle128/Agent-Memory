@@ -1,4 +1,5 @@
 import type { TdaiIdentity } from "./types.js";
+import { PROJECT_NAME_BAD_RE } from "../../../shared/project-identity.js";
 
 interface SessionInfoLike {
   session_id?: unknown;
@@ -60,10 +61,7 @@ function pickString(value: unknown): string | undefined {
 }
 
 const PROJECT_NAME_MAX = 200;
-// eslint-disable-next-line no-control-regex -- control chars are the point of the check
-// C0/C1 controls, Unicode line separators, bidi overrides, and angle brackets
-// can break the prompt line or the tag, so they are rejected.
-export const PROJECT_NAME_BAD_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069<>]/;
+export { PROJECT_NAME_BAD_RE };
 
 /**
  * Project name of the request, as the runner put it into `custom.projectName`.

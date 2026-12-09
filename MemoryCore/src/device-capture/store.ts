@@ -10,6 +10,7 @@ import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { DeviceLoginKeyring } from "../device-logins/config.js";
 import { openBlob, sealBlob } from "../device-logins/crypto.js";
+import { buildProjectIdentity } from "../../../shared/project-identity.js";
 
 export interface CaptureRow {
   seq: number;
@@ -45,6 +46,9 @@ export interface CaptureTurnMark {
   ended_at: number;
   /** The exact recall text that the plugin added to the prompt of this turn. */
   injected?: string | null;
+  /** Git remote and toplevel of the folder the tool ran in. Core turns them into the project of the turn; it never stores them. */
+  git_remote?: string | null;
+  git_toplevel?: string | null;
 }
 
 export interface TurnRecord {
@@ -60,6 +64,8 @@ export interface TurnRecord {
   endSeq: number;
   endedAt: number;
   injected: string | null;
+  /** The project of the turn, or null for a turn without git identity. */
+  project: { key: string; hash: string; name: string | null } | null;
   complete: boolean;
   l0Done: boolean;
 }
@@ -126,6 +132,13 @@ export class DeviceCaptureStore {
         action TEXT NOT NULL, detail TEXT NOT NULL DEFAULT ''
       );
     `);
+    this.addMissingColumns("device_capture_turns", { project_key: "TEXT", project_hash: "TEXT", project_name: "TEXT" });
+  }
+
+  /** Adds the columns a database from an older version lacks. It is safe to run at every start and it keeps all rows. */
+  private addMissingColumns(table: string, columns: Record<string, string>): void {
+    const have = new Set((this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((c) => c.name));
+    for (const [name, type] of Object.entries(columns)) if (!have.has(name)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
   }
 
   close(): void {
@@ -169,11 +182,13 @@ export class DeviceCaptureStore {
         stored += Number(res.changes);
       }
       const insertTurn = this.db.prepare(
-        "INSERT OR IGNORE INTO device_capture_turns (device_id, stream_id, turn_id, user_id, session_id, tool, agent_key, pid, end_seq, ended_at, key_id, injected) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR IGNORE INTO device_capture_turns (device_id, stream_id, turn_id, user_id, session_id, tool, agent_key, pid, end_seq, ended_at, key_id, injected, project_key, project_hash, project_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       );
       for (const m of o.marks) {
         const sealed = m.injected ? sealBlob(this.keyring, m.injected, turnAad(o.deviceId, m.turn_id, o.userId)) : null;
-        insertTurn.run(o.deviceId, o.streamId, m.turn_id, o.userId, m.session_id, m.tool, m.key.agent || null, m.key.pid ?? null, m.end_seq, m.ended_at, sealed?.keyId ?? this.keyring.activeId, sealed?.data ?? null);
+        // Only the derived project is kept: the remote can hold a token in its path, so it is not stored.
+        const project = buildProjectIdentity({ gitRemote: m.git_remote, gitToplevel: m.git_toplevel, deviceId: o.deviceId });
+        insertTurn.run(o.deviceId, o.streamId, m.turn_id, o.userId, m.session_id, m.tool, m.key.agent || null, m.key.pid ?? null, m.end_seq, m.ended_at, sealed?.keyId ?? this.keyring.activeId, sealed?.data ?? null, project.projectKey, project.projectHash, project.projectName);
       }
       // The numbers are held up to the first hole.
       let through = this.throughSeq(o.deviceId, o.streamId);
@@ -193,7 +208,9 @@ export class DeviceCaptureStore {
     return {
       deviceId: String(r.device_id), streamId: String(r.stream_id), turnId: String(r.turn_id), userId: String(r.user_id), sessionId: String(r.session_id),
       tool: r.tool as TurnRecord["tool"], agentKey: (r.agent_key as string | null) || null, pid: r.pid === null ? null : Number(r.pid),
-      startSeq: Number(r.start_seq), endSeq: Number(r.end_seq), endedAt: Number(r.ended_at), injected, complete: !!r.complete, l0Done: !!r.l0_done,
+      startSeq: Number(r.start_seq), endSeq: Number(r.end_seq), endedAt: Number(r.ended_at), injected,
+      project: r.project_key && r.project_hash ? { key: String(r.project_key), hash: String(r.project_hash), name: (r.project_name as string | null) ?? null } : null,
+      complete: !!r.complete, l0Done: !!r.l0_done,
     };
   }
 
@@ -234,6 +251,19 @@ export class DeviceCaptureStore {
       ? "SELECT seq, user_id, key_id, sealed FROM device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq > ? AND seq <= ? AND agent_key = ? ORDER BY seq"
       : "SELECT seq, user_id, key_id, sealed FROM device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq > ? AND seq <= ? AND agent_key IS NULL AND pid IS ? ORDER BY seq";
     const rows = this.db.prepare(sql).all(t.deviceId, t.streamId, startSeq, t.endSeq, t.agentKey ? t.agentKey : t.pid) as { seq: number; user_id: string; key_id: string; sealed: Buffer }[];
+    return rows.map((r) => JSON.parse(openBlob(this.keyring, { keyId: r.key_id, data: r.sealed }, rowAad(t.deviceId, t.streamId, r.seq, r.user_id))) as CaptureRow);
+  }
+
+  /**
+   * The rows of the given exchanges (sockets) of a turn's key up to `upToSeq`, opened, in order. A socket that lives over
+   * several turns needs its upgrade and its first frames to be read again: the deflate context runs from the first frame.
+   */
+  rowsOfExchanges(t: TurnRecord, exchanges: string[], upToSeq: number): CaptureRow[] {
+    if (exchanges.length === 0 || upToSeq <= 0) return [];
+    const marks = exchanges.map(() => "?").join(", ");
+    const keyed = t.agentKey ? "agent_key = ?" : "agent_key IS NULL AND pid IS ?";
+    const sql = `SELECT seq, user_id, key_id, sealed FROM device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq <= ? AND ex IN (${marks}) AND ${keyed} ORDER BY seq`;
+    const rows = this.db.prepare(sql).all(t.deviceId, t.streamId, upToSeq, ...exchanges, t.agentKey ? t.agentKey : t.pid) as { seq: number; user_id: string; key_id: string; sealed: Buffer }[];
     return rows.map((r) => JSON.parse(openBlob(this.keyring, { keyId: r.key_id, data: r.sealed }, rowAad(t.deviceId, t.streamId, r.seq, r.user_id))) as CaptureRow);
   }
 

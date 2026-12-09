@@ -135,6 +135,9 @@ WORKDIR /app
 
 # Copy app from builder stage
 COPY --from=deps-builder /build /app
+# The shared rule files (shared/): MemoryProxy and MemoryCore both import ../../../shared from src/<dir>.
+# Build with --build-context shared=./shared (compose and CI set it).
+COPY --from=shared . /shared
 
 # Data directory (mountable as PVC in K8s)
 RUN mkdir -p /data/tdai-memory /data/config

@@ -14,6 +14,8 @@ services:
     image: ${MEMORY_CORE_IMAGE:-agent-memory/core:${MEMORY_BUILD_REVISION:-local}}
     build:
       context: ./MemoryCore
+      additional_contexts:
+        shared: ./shared
       labels:
         org.opencontainers.image.revision: ${MEMORY_BUILD_REVISION:-local}
     ports:
@@ -131,6 +133,8 @@ services:
     build:
       context: ./MemoryProxy
       dockerfile: ../deploy/compose/Proxy.Dockerfile
+      additional_contexts:
+        shared: ./shared
       labels:
         org.opencontainers.image.revision: ${MEMORY_BUILD_REVISION:-local}
     depends_on:

@@ -391,7 +391,7 @@ The image runs TypeScript directly via tsx, uses `tini` as PID 1, runs as a non-
 Build in the `MemoryProxy/` directory:
 
 ```bash
-DOCKER_BUILDKIT=1 docker build -t memory-proxy:local .
+DOCKER_BUILDKIT=1 docker build --build-context shared=../shared -t memory-proxy:local .
 ```
 
 Run the container (config provided by mounting `/data/config.yaml`; sqlite storage persisted to `/data/tdai-memory-proxy`):

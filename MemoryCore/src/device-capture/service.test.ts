@@ -5,7 +5,9 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { DeviceCaptureService, type CaptureBatch, type CaptureRow, type CaptureTurnMark, type L0Sink } from "./service.js";
 import { DeviceCaptureStore, captureDbPath } from "./store.js";
-import { RECALL, claudeSse, httpRequest, httpResponse } from "./test-support.js";
+import { RECALL, claudeSse, httpRequest, httpResponse, wsFramesShared } from "./test-support.js";
+import { buildProjectIdentity } from "../../../shared/project-identity.js";
+import { DatabaseSync } from "node:sqlite";
 
 const DAY = 86_400_000;
 const T0 = Date.parse("2026-12-09T04:00:00Z");
@@ -74,6 +76,116 @@ const batch = (id: string, from: number, to: number, rows: CaptureRow[], turns: 
 const text = (v: unknown) => JSON.stringify(v, (k, val) => (k === "raw" && typeof val === "string" ? Buffer.from(val, "base64").toString("latin1") : val));
 
 const l0Texts = (l0: Map<string, Record<string, unknown>>) => [...l0.values()].map((r) => `${r.role}:${r.messageText}`).sort();
+
+describe("one Codex socket over several turns", () => {
+  const userItem = (text: string) => ({ type: "message", role: "user", content: [{ type: "input_text", text }] });
+  const create = (...items: unknown[]) => JSON.stringify({ type: "response.create", model: "gpt", input: items });
+  const answer = (text: string) => [
+    { type: "response.created", response: { id: "r" } },
+    { type: "response.output_item.done", item: { type: "message", role: "assistant", content: [{ type: "output_text", text }] } },
+    { type: "response.completed", response: { id: "r" } },
+  ];
+  const frameRow = (seq: number, dir: "c2s" | "s2c", raw: Buffer): CaptureRow => ({ seq, t: T0 + seq, kind: "ws-frame", ex: "sock", tool: "codex", agent: "ag1", pid: null, dir, raw: raw.toString("base64") });
+
+  it("the second turn is read with the deflate context of the first, and holds only its own question and answer", async () => {
+    const h = setup();
+    const first = "what is the plan for the quarterly report of the northern region?";
+    const c2s = await wsFramesShared([create(userItem(first)), create(userItem(first), userItem("and the southern region?"))], { masked: true });
+    const s2c = await wsFramesShared([...answer("The northern region quarterly report plan is a long document."), ...answer("The southern region quarterly report plan is like the northern region plan.")].map((e) => JSON.stringify(e)), { masked: false });
+    const rows: CaptureRow[] = [
+      { seq: 1, t: T0, kind: "open", ex: "sock", tool: "codex", agent: "ag1" },
+      { seq: 2, t: T0, kind: "ws-open", ex: "sock", tool: "codex", agent: "ag1", pid: null, req: "", res: Buffer.from("HTTP/1.1 101 x\r\nsec-websocket-extensions: permessage-deflate\r\n\r\n").toString("base64") },
+      frameRow(3, "c2s", c2s[0]!), ...s2c.slice(0, 3).map((f, i) => frameRow(4 + i, "s2c", f)),
+      frameRow(7, "c2s", c2s[1]!), ...s2c.slice(3).map((f, i) => frameRow(8 + i, "s2c", f)),
+    ];
+    const codexMark = (turn: string, end: number) => mark(turn, "ag1", end, { tool: "codex" });
+    // Turn 1 arrives and finishes alone; turn 2 comes in a later batch, so its rows hold neither the upgrade nor the first frames.
+    await h.service.ingest(A, batch("b1", 1, 6, rows.slice(0, 6), [codexMark("t1", 6)]));
+    await h.service.ingest(A, batch("b2", 7, 10, rows.slice(6), [codexMark("t2", 10)]));
+    expect(l0Texts(h.l0)).toEqual([
+      `assistant:The northern region quarterly report plan is a long document.`,
+      `assistant:The southern region quarterly report plan is like the northern region plan.`,
+      `user:${first}`,
+      `user:and the southern region?`,
+    ].sort());
+    // Nothing of turn 1 is written a second time under turn 2.
+    expect(h.l0.size).toBe(4);
+  });
+});
+
+describe("project of a captured turn", () => {
+  const REMOTE = "https://user:secret@gitlab.example.com/Team/Demo-Repo.git";
+  const ids = (h: ReturnType<typeof setup>) => [...h.l0.values()].map((r) => ({ key: r.projectKey, hash: r.projectHash, name: r.projectName }));
+
+  it("every L0 row of a turn with a git remote has the project key, hash and name the proxy recall filters on", async () => {
+    const h = setup();
+    const rows = claudeExchange(1, "ag1", "what is a pelican?", "A big bird.");
+    await h.service.ingest(A, batch("b1", 1, 3, rows, [mark("t1", "ag1", 3, { git_remote: REMOTE, git_toplevel: "/work/demo" })]));
+    const want = buildProjectIdentity({ gitRemote: REMOTE, gitToplevel: "/work/demo", deviceId: A.deviceId });
+    expect(want.projectHash).toMatch(/^[0-9a-f]{16}$/);
+    expect(ids(h)).toEqual([
+      { key: "git:gitlab.example.com/team/demo-repo", hash: want.projectHash, name: "team/demo-repo" },
+      { key: "git:gitlab.example.com/team/demo-repo", hash: want.projectHash, name: "team/demo-repo" },
+    ]);
+  });
+
+  it("a turn with only a toplevel gets the local key of its device; two devices get two projects", async () => {
+    const h = setup();
+    await h.service.ingest(A, batch("b1", 1, 3, claudeExchange(1, "ag1", "q one", "a one"), [mark("t1", "ag1", 3, { git_toplevel: "/work/demo" })]));
+    const a = ids(h)[0]!;
+    expect(a).toEqual({ key: "local:dev-a:/work/demo", hash: buildProjectIdentity({ gitToplevel: "/work/demo", deviceId: "dev-a" }).projectHash, name: "demo" });
+    const h2 = setup();
+    await h2.service.ingest(B, batch("b2", 1, 3, claudeExchange(1, "ag1", "q one", "a one"), [mark("t1", "ag1", 3, { git_toplevel: "/work/demo" })]));
+    expect(ids(h2)[0]!.hash).not.toBe(a.hash);
+  });
+
+  it("a turn without git identity, or from an old plugin, gets no project fields at all", async () => {
+    const h = setup();
+    await h.service.ingest(A, batch("b1", 1, 3, claudeExchange(1, "ag1", "q one", "a one"), [mark("t1", "ag1", 3)]));
+    for (const r of h.l0.values()) {
+      expect(r).not.toHaveProperty("projectKey");
+      expect(r).not.toHaveProperty("projectHash");
+      expect(r).not.toHaveProperty("projectName");
+    }
+    expect(h.l0.size).toBe(2);
+  });
+
+  it("the history file does not hold the raw remote, and a mark with a bad identity value is refused", async () => {
+    const h = setup();
+    await h.service.ingest(A, batch("b1", 1, 3, claudeExchange(1, "ag1", "q one", "a one"), [mark("t1", "ag1", 3, { git_remote: REMOTE })]));
+    const bytes = readFileSync(h.file).toString("latin1");
+    expect(bytes).not.toContain("secret");
+    expect(bytes).not.toContain("Demo-Repo");
+    await expect(h.service.ingest(A, batch("b2", 4, 6, claudeExchange(4, "ag1", "q two", "a two"), [mark("t2", "ag1", 6, { git_remote: 5 as unknown as string })]))).rejects.toMatchObject({ code: "bad_request" });
+    await expect(h.service.ingest(A, batch("b3", 4, 6, claudeExchange(4, "ag1", "q two", "a two"), [mark("t2", "ag1", 6, { git_toplevel: "x".repeat(5000) })]))).rejects.toMatchObject({ code: "bad_request" });
+  });
+
+  it("a database made before the project columns is upgraded in place, twice, and keeps its turns", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "dc-"));
+    dirs.push(dir);
+    const file = path.join(dir, "metadata.db");
+    const old = new DatabaseSync(file);
+    old.exec(`CREATE TABLE device_capture_turns (
+        device_id TEXT NOT NULL, stream_id TEXT NOT NULL, turn_id TEXT NOT NULL, user_id TEXT NOT NULL,
+        session_id TEXT NOT NULL, tool TEXT NOT NULL, agent_key TEXT, pid INTEGER,
+        start_seq INTEGER NOT NULL DEFAULT 0, end_seq INTEGER NOT NULL, ended_at INTEGER NOT NULL,
+        key_id TEXT NOT NULL, injected BLOB,
+        complete INTEGER NOT NULL DEFAULT 0, l0_done INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (device_id, turn_id));
+      INSERT INTO device_capture_turns (device_id, stream_id, turn_id, user_id, session_id, tool, end_seq, ended_at, key_id) VALUES ('dev-a','s1','old','user-a','sess','claude',3,1,'k1');`);
+    old.close();
+    for (let i = 0; i < 2; i++) {
+      const store = new DeviceCaptureStore(file, keyring);
+      store.init();
+      store.close();
+    }
+    const check = new DatabaseSync(file);
+    const cols = (check.prepare("PRAGMA table_info(device_capture_turns)").all() as { name: string }[]).map((c) => c.name);
+    expect(cols).toEqual(expect.arrayContaining(["project_key", "project_hash", "project_name"]));
+    expect((check.prepare("SELECT turn_id, project_hash FROM device_capture_turns").all() as unknown[])).toEqual([{ turn_id: "old", project_hash: null }]);
+    check.close();
+  });
+});
 
 describe("capture ingest", () => {
   it("a completed turn becomes L0 rows in the existing shape, with the owner's team, agent and session", async () => {

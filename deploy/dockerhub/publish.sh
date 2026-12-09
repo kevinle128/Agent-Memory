@@ -93,6 +93,7 @@ build_image() {
       --builder "$BUILDER" \
       --platform "$LOAD_PLATFORM" \
       --build-arg "APT_MIRROR=$APT_MIRROR" \
+      --build-context "shared=$REPO_ROOT/shared" \
       -t "${image}:${VERSION}" \
       --load \
       "$ctx"
@@ -109,6 +110,7 @@ build_image() {
     --builder "$BUILDER" \
     --platform "$PLATFORMS" \
     --build-arg "APT_MIRROR=$APT_MIRROR" \
+    --build-context "shared=$REPO_ROOT/shared" \
     "${tags[@]}" \
     --push \
     "$ctx"
