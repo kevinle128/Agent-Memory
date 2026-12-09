@@ -204,6 +204,27 @@ describe("capture ingest", () => {
     expect(await h.service.retryPending()).toBe(1);
     expect(h.l0.size).toBe(2);
   });
+
+  it("overlapping writers finish each turn once and never re-pick a turn an upload is working on", async () => {
+    let known = false;
+    const h = setup({ identity: async () => (known ? (await new Promise((r) => setTimeout(r, 5)), { teamId: "t", agentId: "a", taskId: "default" }) : null) });
+    const rows = [...claudeExchange(1, "ag1", "q1", "a1"), ...claudeExchange(4, "ag1", "q2", "a2")];
+    await h.service.ingest(A, batch("b1", 1, 6, rows, [mark("t1", "ag1", 3), mark("t2", "ag1", 6)]));
+    known = true;
+    // Two retry passes that both read the same pending turns: each turn is written and announced once.
+    const done = await Promise.all([h.service.retryPending(), h.service.retryPending()]);
+    expect(done[0] + done[1]).toBe(2);
+    expect(h.notified).toHaveLength(2);
+    // An upload that completes two turns marks both before its first await: a concurrent upload finds none ready.
+    const h2 = setup({ identity: async () => (await new Promise((r) => setTimeout(r, 5)), { teamId: "t", agentId: "a", taskId: "default" }) });
+    const first = h2.service.ingest(A, batch("b1", 1, 6, rows, [mark("t1", "ag1", 3), mark("t2", "ag1", 6)]));
+    const second = h2.service.ingest(A, batch("b2", 7, 6, [], [mark("t2", "ag1", 6)]));
+    const [o1, o2] = await Promise.all([first, second]);
+    expect(o1.turnsCompleted + o2.turnsCompleted).toBe(2);
+    expect(h2.notified).toHaveLength(2);
+    const t2 = h2.store.turnsOf(A.userId, 10, 0, { turnId: "t2" })[0]!;
+    expect(h2.store.rowsOfTurn(t2, t2.startSeq)).toHaveLength(3);
+  });
 });
 
 describe("what is kept", () => {

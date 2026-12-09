@@ -134,15 +134,19 @@ export class DeviceCaptureService {
     const through = store.throughSeq(id, batch.stream_id);
     if (batch.rows.length > 0 && batch.from_seq > through + 1) throw new CaptureError("gap", "rows are missing before this batch", through);
     const result = store.insertBatch({ deviceId: id, userId: device.userId, streamId: batch.stream_id, batchId: batch.batch_id, fromSeq: batch.from_seq, toSeq: batch.to_seq, rows: batch.rows, marks: batch.turns, now: this.d.now() });
-    let completed = 0;
-    const tried = new Set<string>();
-    for (const turn of store.readyTurns(id, batch.stream_id, result.through)) {
+    // Every ready turn is marked complete before the first await: a concurrent upload or retry tick must not pick
+    // the same turns again and recompute their start from a half-finished state.
+    const ready = store.readyTurns(id, batch.stream_id, result.through).map((turn) => {
       const startSeq = store.previousEnd(turn);
       store.markComplete(turn, startSeq);
-      completed += 1;
+      return { ...turn, startSeq, complete: true };
+    });
+    const tried = new Set<string>();
+    for (const turn of ready) {
       tried.add(turnKey(turn));
-      await this.writeL0({ ...turn, startSeq, complete: true }).catch((e: Error) => this.d.log.warn(`device-capture: L0 of a turn failed: ${e.name}`));
+      await this.writeL0(turn).catch((e: Error) => this.d.log.warn(`device-capture: L0 of a turn failed: ${e.name}`));
     }
+    const completed = ready.length;
     // A turn whose L0 could not be written (the store was busy, the owner had no default yet) is tried again with every upload.
     await this.retryPending(tried).catch(() => 0);
     return { duplicate: false, stored: result.stored, turnsCompleted: completed, through: result.through };
@@ -171,6 +175,8 @@ export class DeviceCaptureService {
 
   private async writeL0Once(turn: TurnRecord): Promise<boolean> {
     const { store, sink } = this.d;
+    // Another caller may have finished this turn since the list was read.
+    if (store.isL0Done(turn)) return false;
     const identity = await this.d.resolveIdentity(turn.userId);
     if (!identity) return false;
     const rows = store.rowsOfTurn(turn, turn.startSeq);

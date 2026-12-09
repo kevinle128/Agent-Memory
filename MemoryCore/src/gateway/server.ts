@@ -76,6 +76,7 @@ import { handleV3TaskSourceRoute } from "../metadata/router/v3-task-source-route
 import { handleV3SessionRoute, V3_SESSION_ADD_PATH } from "./v3-session-router.js";
 import { handleInternalMetaRoute, V3_INTERNAL_PREFIX } from "../metadata/router/internal-meta-router.js";
 import { MetadataService } from "../metadata/service/metadata-service.js";
+import { DEFAULT_TASK_SENTINEL } from "../metadata/types.js";
 import { ConfigParamService } from "../metadata/service/config-param-service.js";
 import { loadDefaultRegistry } from "../metadata/config/param-registry.js";
 import type { IMetadataStore } from "../metadata/store/interface.js";
@@ -910,6 +911,10 @@ export class TdaiGateway {
         const agent = await meta.getAgentById(def.agent_id);
         if (!agent || agent.team_id !== def.team_id || agent.status !== "active") return null;
         if (agent.owner_user_id !== userId && agent.visibility !== "team") return null;
+        if (def.task_id !== DEFAULT_TASK_SENTINEL) {
+          const task = await meta.getTaskById(def.task_id);
+          if (!task || task.team_id !== def.team_id || task.status !== "running") return null;
+        }
         // Recall of this (team, agent) reads the chat-memory asset; the proxy path makes sure it exists before it writes. Idempotent.
         await meta.ensureChatMemoryAsset({ team_id: def.team_id, agent_id: def.agent_id }).catch((e: Error) => this.logger.warn(`device-capture: chat-memory asset failed: ${e.name}`));
         return { teamId: def.team_id, agentId: def.agent_id, taskId: def.task_id };

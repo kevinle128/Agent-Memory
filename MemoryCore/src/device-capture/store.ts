@@ -241,6 +241,12 @@ export class DeviceCaptureStore {
     this.db.prepare("UPDATE device_capture_turns SET complete = 1, start_seq = ? WHERE device_id = ? AND turn_id = ?").run(startSeq, t.deviceId, t.turnId);
   }
 
+  /** True when the L0 of the turn is written. */
+  isL0Done(t: TurnRecord): boolean {
+    const r = this.db.prepare("SELECT l0_done FROM device_capture_turns WHERE device_id = ? AND turn_id = ?").get(t.deviceId, t.turnId) as { l0_done: number } | undefined;
+    return !!r?.l0_done;
+  }
+
   setL0(t: TurnRecord, ids: string[]): void {
     this.tx(() => {
       const ins = this.db.prepare("INSERT OR IGNORE INTO device_capture_turn_l0 (device_id, turn_id, l0_id) VALUES (?, ?, ?)");
