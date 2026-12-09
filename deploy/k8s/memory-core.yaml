@@ -78,7 +78,7 @@ spec:
             # Secret key DEVICE_LOGIN_KEYS ("<id>:<base64 of 32 bytes>"); Core does not start without it.
             # The key ref is optional, so Core can run with the flag off and no key. Core needs the
             # sqlite metadata backend and a single replica for this feature.
-            - { name: DEVICE_LOGINS_ENABLED, value: "true" }
+            - { name: DEVICE_LOGINS_ENABLED, value: "false" }
             - name: DEVICE_LOGIN_KEYS
               valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: DEVICE_LOGIN_KEYS, optional: true } }
             # The in-cluster Redis (its `notify-keyspace-events Ex` setting is in redis.yaml).
