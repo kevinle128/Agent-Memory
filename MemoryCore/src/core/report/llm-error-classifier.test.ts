@@ -1,7 +1,7 @@
-import { APICallError, RetryError } from "ai";
+import { APICallError, NoOutputGeneratedError, RetryError } from "ai";
 import { describe, expect, it } from "vitest";
 
-import { classifyLlmError, classifyLlmReply, parseRetryAfterMs, redactSecrets } from "./llm-error-classifier.js";
+import { classifyLlmError, classifyLlmReply, parseDurationMs, parseRetryAfterMs, redactSecrets } from "./llm-error-classifier.js";
 
 const api = (statusCode: number, body: unknown, headers: Record<string, string> = {}, message = "Provider error") =>
   new APICallError({
@@ -84,6 +84,27 @@ describe("classifyLlmError by provider response", () => {
     const errors = [api(429, openai("requests", "rate_limit_exceeded", "slow down")), api(429, openai("requests", "rate_limit_exceeded", "slow down")), api(429, openai("requests", "rate_limit_exceeded", "slow down"))];
     const retry = new RetryError({ message: "Failed after 3 attempts. Last error: slow down", reason: "maxRetriesExceeded", errors });
     expect(classify(retry)).toMatchObject({ kind: "rate_limit", sdkAttempts: 3, httpStatus: 429 });
+  });
+
+  it("unwraps NoOutputGeneratedError with an attached stream error cause", () => {
+    const inner = api(503, { error: { message: "Unavailable (reset after 1h)" } });
+    const retry = new RetryError({ message: "Failed after 3 attempts", reason: "maxRetriesExceeded", errors: [inner, inner, inner] });
+    const streamErr = new NoOutputGeneratedError();
+    Object.defineProperty(streamErr, "cause", { value: retry, configurable: true, writable: true });
+    expect(classify(streamErr)).toMatchObject({
+      kind: "overloaded",
+      httpStatus: 503,
+      sdkAttempts: 3,
+      responseExcerpt: expect.stringContaining("reset after 1h"),
+    });
+  });
+
+  it("parses spaced, full-word, and day durations without misreading months", () => {
+    expect(parseDurationMs("30 s")).toBe(30_000);
+    expect(parseDurationMs("60 seconds")).toBe(60_000);
+    expect(parseDurationMs("2d 5h 10m")).toBe(2 * 86_400_000 + 5 * 3_600_000 + 10 * 60_000);
+    expect(parseDurationMs("6m0s")).toBe(360_000);
+    expect(parseDurationMs("2 months")).toBe(0);
   });
 });
 

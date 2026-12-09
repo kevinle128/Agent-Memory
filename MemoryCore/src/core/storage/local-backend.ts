@@ -5,7 +5,8 @@
  * Maps object keys to local file paths under a configurable root directory.
  */
 
-import { readFile, writeFile, mkdir, readdir, unlink, stat, rm, appendFile } from "node:fs/promises";
+import { readFile, writeFile, mkdir, readdir, unlink, stat, rm, appendFile, rename } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join, dirname, sep, resolve } from "node:path";
 import type {
@@ -27,6 +28,12 @@ export interface LocalStorageBackendOptions {
   /** Logger instance. */
   logger?: StorageLogger;
 }
+
+/**
+ * Name of a temp file of putObject (`<name>.tmp.<8 hex>`). Listings skip it:
+ * it is not a key, and it can stay after a crash during a write.
+ */
+const TEMP_WRITE_NAME = /\.tmp\.[0-9a-f]{8}$/;
 
 export class LocalStorageBackend implements IStorageBackend {
   readonly type = "local" as const;
@@ -93,7 +100,17 @@ export class LocalStorageBackend implements IStorageBackend {
     await mkdir(dirname(filePath), { recursive: true });
 
     const buf = typeof content === "string" ? Buffer.from(content, "utf-8") : content;
-    await writeFile(filePath, buf);
+    // Write a temp file and rename it into place. A plain writeFile truncates
+    // the target first, so a concurrent reader (for example the unlocked
+    // checkpoint read) can get an empty or partial file.
+    const tmp = `${filePath}.tmp.${randomBytes(4).toString("hex")}`;
+    try {
+      await writeFile(tmp, buf);
+      await rename(tmp, filePath);
+    } catch (err) {
+      await unlink(tmp).catch(() => {});
+      throw err;
+    }
 
     // Store metadata as a sidecar .meta.json file if metadata is provided
     if (opts?.contentType || (opts?.metadata && Object.keys(opts.metadata).length > 0)) {
@@ -269,7 +286,7 @@ export class LocalStorageBackend implements IStorageBackend {
     }
 
     for (const item of items) {
-      if (item.endsWith(".meta.json")) continue;
+      if (item.endsWith(".meta.json") || TEMP_WRITE_NAME.test(item)) continue;
       if (!item.startsWith(namePrefix)) continue;
 
       try {
@@ -305,7 +322,7 @@ export class LocalStorageBackend implements IStorageBackend {
 
     for (const item of items) {
       if (entries.length >= limit) break;
-      if (item.endsWith(".meta.json")) continue;
+      if (item.endsWith(".meta.json") || TEMP_WRITE_NAME.test(item)) continue;
 
       const fullPath = join(dirPath, item);
       const itemKey = `${dirKey}${item}`;
