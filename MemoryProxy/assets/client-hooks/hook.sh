@@ -574,7 +574,12 @@ recall() {
 # Paseo's Agent-Memory plugin writes it into its data directory.
 plugin_endpoint_file() {
   local dir="${PASEO_AGENT_MEMORY_DATA_DIR:-${PASEO_HOME:-$HOME_DIR/.paseo}/plugin-data/paseo-agent-memory}"
-  [ -f "$dir/sub-endpoint" ] && printf '%s' "$dir/sub-endpoint"
+  local file="$dir/sub-endpoint" port
+  [ -f "$file" ] || return 0
+  # A file left behind by a plugin that is gone points at a port nobody listens on: that is "no plugin".
+  port=$(sed -n 's/^port=//p' "$file" | head -n 1)
+  [ -n "$port" ] && (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null || return 0
+  printf '%s' "$file"
 }
 
 # Ask the plugin for recall: post the recall body $2 to the plugin endpoint file $1. Print the answer on the
@@ -774,6 +779,9 @@ main() {
     && [ "${AGENT_MEMORY_RECALL:-}" != "0" ]; then
     prompt=$(printf '%s' "$input" | json_get '["prompt"]' | head -c 8000)
   fi
+
+  # A slash prompt is a command for the tool, not a question for memory.
+  case "${prompt#"${prompt%%[![:space:]]*}"}" in /*) prompt="" ;; esac
 
   if [ -n "$prompt" ] && [ -n "$plugin_ep" ]; then
     # The plugin does the recall. The old proxy recall is used only when the plugin is not installed.

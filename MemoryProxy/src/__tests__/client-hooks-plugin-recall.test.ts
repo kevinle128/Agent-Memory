@@ -156,7 +156,7 @@ describe("hook.sh with the plugin endpoint", () => {
     }
   });
 
-  it("prints nothing for a 204, a wrong shape, or a plugin that is down, and never falls back to the proxy", async () => {
+  it("prints nothing for a 204, a wrong shape, or a plugin that is down, and never falls back to the proxy while the plugin answers", async () => {
     for (const answer of [{ status: 204 }, { status: 200, body: "{}" }, { status: 200, body: AGY_LINE }]) {
       const plugin = await pluginEndpoint(answer);
       try {
@@ -165,8 +165,6 @@ describe("hook.sh with the plugin endpoint", () => {
         await plugin.close();
       }
     }
-    // The endpoint file stays, the plugin is gone.
-    expect(await run(env(), [], prompt)).toEqual({ code: 0, stdout: "" });
     expect(recallUrls()).toEqual([]);
   });
 
@@ -178,6 +176,24 @@ describe("hook.sh with the plugin endpoint", () => {
     } finally {
       await plugin.close();
     }
+  });
+
+  it.each(["/review", "  /sub claude"])("asks nobody for recall on the slash prompt %j", async (slash) => {
+    const plugin = await pluginEndpoint({ status: 200, body: CLAUDE_LINE });
+    try {
+      expect(await run(env(), [], { ...prompt, prompt: slash })).toEqual({ code: 0, stdout: "" });
+      expect(plugin.requests).toEqual([]);
+      expect(recallUrls()).toEqual([]);
+    } finally {
+      await plugin.close();
+    }
+  });
+
+  it("treats a plugin port that refuses the connection as absent and uses the proxy path", async () => {
+    const plugin = await pluginEndpoint({ status: 200, body: CLAUDE_LINE });
+    await plugin.close();
+    expect(await run(env(), [], prompt)).toEqual({ code: 0, stdout: "" });
+    expect(recallUrls()).toEqual(["/claude-code/default/v3/hook/recall"]);
   });
 
   it("uses the proxy recall when the plugin has no endpoint file", async () => {
