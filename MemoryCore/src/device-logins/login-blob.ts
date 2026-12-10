@@ -87,11 +87,32 @@ const CLAUDE_SUBSCRIPTION_TYPES: Record<string, string> = {
 /** The Claude Code scopes of a subscription login: what the pool asks for at login and refresh. */
 const CLAUDE_SCOPES: readonly string[] = CLAUDE_OAUTH.SCOPE.split(" ");
 
+/**
+ * The plan fields a login of this Client Type carries, as the blob holds them. Empty when the pool knows no
+ * plan, or when the Client Type shows none (Codex reads its plan from the token claims). The pool compares
+ * this to tell when a login that Devices hold is out of date: a plan change that does not change these fields
+ * changes no blob.
+ */
+export function planBlobFields(tool: DeviceLoginProvider, plan: SubscriptionAccountPlan | null): Record<string, string> {
+  switch (tool) {
+    case "claude": {
+      const subscriptionType = CLAUDE_SUBSCRIPTION_TYPES[plan?.type ?? ""];
+      return {
+        ...(subscriptionType ? { subscriptionType } : {}),
+        ...(plan?.rate_limit_tier ? { rateLimitTier: plan.rate_limit_tier } : {}),
+      };
+    }
+    case "agy":
+      return plan?.type ? { user_tier: plan.type } : {};
+    case "codex":
+      return {};
+  }
+}
+
 /** The login blob for one Client Type, without a refresh token. */
 export function buildLoginBlob(src: PoolLoginSource, nowMs: number): Obj {
   switch (src.tool) {
     case "claude": {
-      const subscriptionType = CLAUDE_SUBSCRIPTION_TYPES[src.plan?.type ?? ""];
       return {
         claudeAiOauth: {
           accessToken: src.accessToken,
@@ -99,8 +120,7 @@ export function buildLoginBlob(src: PoolLoginSource, nowMs: number): Obj {
           expiresAt: src.expiresAtMs ?? nowMs + 30 * 60_000,
           scopes: [...CLAUDE_SCOPES],
           // Claude Code names the account plan in its header from these two; a missing value shows "Claude API".
-          ...(subscriptionType ? { subscriptionType } : {}),
-          ...(src.plan?.rate_limit_tier ? { rateLimitTier: src.plan.rate_limit_tier } : {}),
+          ...planBlobFields("claude", src.plan),
         },
       };
     }
@@ -129,7 +149,7 @@ export function buildLoginBlob(src: PoolLoginSource, nowMs: number): Obj {
         auth_method: "consumer",
         ...(src.email ? { id_token_email: src.email } : {}),
         ...(src.projectId ? { project: src.projectId } : {}),
-        ...(src.plan?.type ? { user_tier: src.plan.type } : {}),
+        ...planBlobFields("agy", src.plan),
       };
     }
   }
