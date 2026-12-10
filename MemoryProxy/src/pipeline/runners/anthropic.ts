@@ -56,6 +56,7 @@ import { inspectAndRecord } from "../../identity.js";
 import { writeFailedReportRaw } from "../../clickhouse.js";
 import { verifyUserKey } from "../../auth.js";
 import { openPoolRequest, applyPoolAuth } from "../../subscription-pool/pool-request.js";
+import { poolRefusalResponse } from "../../subscription-pool/pool-refusal.js";
 import { sendRawUpstream, type RawHeaders } from "../../subscription-pool/raw-upstream.js";
 import { readClientRawHeaders } from "./codex.js";
 import {
@@ -1219,6 +1220,11 @@ export async function runAnthropicPipeline(
     }
   }
   let skipCreditReport = overrideResult.skipCreditReport;
+  // The pool is refused before any account is picked or any upstream call is made.
+  if (convResolution.kind === "pool") {
+    const refused = poolRefusalResponse(config, { format: "anthropic", userId: earlyVerify.userId, client: "claude-code" });
+    if (refused) return refused;
+  }
   // A Claude subscription pool swaps only the bearer. The client's own headers and body stay.
   const poolRequest = convResolution.kind === "pool"
     ? openPoolRequest({

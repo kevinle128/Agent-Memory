@@ -54,6 +54,9 @@ spec:
               valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: LANGFUSE_PUBLIC_KEY } }
             - name: LANGFUSE_SECRET_KEY
               valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: LANGFUSE_SECRET_KEY } }
+            # "true" stops the proxy from serving requests from the subscription pool (403).
+            - name: POOL_VIA_PROXY_DISABLED
+              value: "false"
           volumeMounts:
             - name: template
               mountPath: /template

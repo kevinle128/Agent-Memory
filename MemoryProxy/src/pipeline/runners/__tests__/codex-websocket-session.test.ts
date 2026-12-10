@@ -438,6 +438,13 @@ describe("codex WebSocket session init", () => {
     await expect(connect({ "session-id": "" })).rejects.toMatchObject({ status: 426 });
   });
 
+  it("refuses the upgrade with 403 when the proxy no longer serves the pool, before the provider is reached", async () => {
+    config.subscriptionPool = { promptCacheTtl: "default", poolViaProxyDisabled: true };
+    await expect(connect()).rejects.toMatchObject({ status: 403 });
+    expect(provider.upgrades).toBe(0);
+    expect(provider.handshakes).toBe(0);
+  });
+
   it("keeps 426 where HTTP refuses too: the upstream is not a pool", async () => {
     __primeCacheForTests(SPACE, [
       { group_id: "d", group_type: "default", name: "default", agents: ["codex"], enabled: true, mode: "official", base_url: "", api_key: "", model_id: "" },

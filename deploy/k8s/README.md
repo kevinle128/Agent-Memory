@@ -109,6 +109,24 @@ Service.
   nothing and `iptables-save | grep CNI-HOSTPORT | grep 8096` prints nothing; a `curl` to the public IP of
   the node on port 8096 is refused.
 
+## Proxy setting `POOL_VIA_PROXY_DISABLED`
+
+`POOL_VIA_PROXY_DISABLED` is a string, `"true"` or `"false"`; the default is `"false"`. The init container of the
+proxy sets it in `proxy.yaml` (`render-config`), and `config/render.js` writes it to `subscriptionPool.poolViaProxyDisabled`
+of the rendered `/rendered/config.yaml`. The proxy also reads the environment variable when the YAML key is absent.
+A value other than `"true"` or `"false"` stops the start.
+
+- `"false"`: the proxy serves requests from the subscription pool (Claude Code, Codex, Antigravity) as before.
+- `"true"`: the proxy refuses such a request with 403, before it picks a pool account or calls the provider. The body
+  has the error shape of the client (Anthropic `permission_error`; OpenAI/Codex `permission_error` with code
+  `plugin_update_required`; Google `PERMISSION_DENIED`) and tells the user to update the Agent Memory plugin in Paseo.
+  A Codex WebSocket upgrade gets the same 403. The proxy logs one line per user and client each minute.
+- Not affected: requests that do not use the pool (own API key or model provider), `/v1/devices/recall`, memory,
+  health, admin and Panel routes, hook reports.
+
+Change the value to `"true"` only after the plugin version that pushes the pool logins to the Devices is released.
+Rollback: set it back to `"false"` and let Argo CD sync; the proxy pod restarts.
+
 ## Secret `agent-memory-secrets`
 
 Create it by hand from the OMB Vault (`omb secrets`); never commit a value. Each key is the compose
