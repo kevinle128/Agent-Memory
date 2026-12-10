@@ -25,27 +25,27 @@ const claimsOf = (token: string): Record<string, any> => JSON.parse(Buffer.from(
 
 describe("the login a device receives", () => {
   it("carries no refresh token for any Client Type", () => {
-    const claude = buildLoginBlob({ tool: "claude", accessToken: "at", expiresAtMs: NOW, providerAccountId: "p", projectId: null, email: "a@x.com" }, NOW) as any;
+    const claude = buildLoginBlob({ tool: "claude", accessToken: "at", expiresAtMs: NOW, providerAccountId: "p", projectId: null, email: "a@x.com", plan: null }, NOW) as any;
     expect(claude.claudeAiOauth).toMatchObject({ accessToken: "at", refreshToken: "", expiresAt: NOW });
-    const codex = buildLoginBlob({ tool: "codex", accessToken: jwt({ exp: 1 }), expiresAtMs: NOW, providerAccountId: "acc-1", projectId: null, email: "a@x.com" }, NOW) as any;
+    const codex = buildLoginBlob({ tool: "codex", accessToken: jwt({ exp: 1 }), expiresAtMs: NOW, providerAccountId: "acc-1", projectId: null, email: "a@x.com", plan: null }, NOW) as any;
     expect(codex.tokens.refresh_token).toBe("");
     expect(codex.tokens.account_id).toBe("acc-1");
-    const agy = buildLoginBlob({ tool: "agy", accessToken: "ya29.x", expiresAtMs: NOW + 3600_000, providerAccountId: "p", projectId: "proj-1", email: "a@x.com" }, NOW) as any;
+    const agy = buildLoginBlob({ tool: "agy", accessToken: "ya29.x", expiresAtMs: NOW + 3600_000, providerAccountId: "p", projectId: "proj-1", email: "a@x.com", plan: null }, NOW) as any;
     expect(agy.token.refresh_token).toBe("");
     expect(agy).toMatchObject({ auth_method: "consumer", id_token_email: "a@x.com", project: "proj-1" });
   });
 
   it("gets a Codex id token built from the claims of the access token, with the email as a fallback", () => {
     const access = jwt({ exp: 2_000_000_000, "https://api.openai.com/auth": { chatgpt_plan_type: "plus" }, "https://api.openai.com/profile": { email: "claim@x.com" } });
-    const blob = buildLoginBlob({ tool: "codex", accessToken: access, expiresAtMs: NOW, providerAccountId: "acc", projectId: null, email: "row@x.com" }, NOW) as any;
+    const blob = buildLoginBlob({ tool: "codex", accessToken: access, expiresAtMs: NOW, providerAccountId: "acc", projectId: null, email: "row@x.com", plan: null }, NOW) as any;
     const claims = claimsOf(blob.tokens.id_token);
     expect(claims).toMatchObject({ email: "claim@x.com", exp: 2_000_000_000, "https://api.openai.com/auth": { chatgpt_plan_type: "plus" } });
-    const plain = buildLoginBlob({ tool: "codex", accessToken: "not-a-jwt", expiresAtMs: NOW, providerAccountId: "acc", projectId: null, email: "row@x.com" }, NOW) as any;
+    const plain = buildLoginBlob({ tool: "codex", accessToken: "not-a-jwt", expiresAtMs: NOW, providerAccountId: "acc", projectId: null, email: "row@x.com", plan: null }, NOW) as any;
     expect(claimsOf(plain.tokens.id_token).email).toBe("row@x.com");
   });
 
   it("falls back to a short life when the pool does not know the expiry", () => {
-    const claude = buildLoginBlob({ tool: "claude", accessToken: "at", expiresAtMs: null, providerAccountId: "", projectId: null, email: "" }, NOW) as any;
+    const claude = buildLoginBlob({ tool: "claude", accessToken: "at", expiresAtMs: null, providerAccountId: "", projectId: null, email: "", plan: null }, NOW) as any;
     expect(claude.claudeAiOauth.expiresAt).toBe(NOW + 30 * 60_000);
   });
 });

@@ -298,6 +298,15 @@ export function runSubscriptionAccountContract(
       expect(cleared.reset_credits).toBeNull();
     });
 
+    it("stores the plan and keeps it through a patch without one", async () => {
+      const { account } = await store.upsertSubscriptionAccountByProviderId(accountInput(groupId));
+      expect(account.plan).toBeNull();
+      const plan = { type: "claude_pro", rate_limit_tier: "default_claude_pro" };
+      expect((await store.updateSubscriptionAccount(account.account_id, { plan })).plan).toEqual(plan);
+      expect((await store.updateSubscriptionAccount(account.account_id, { usage: { windows: [] } })).plan).toEqual(plan);
+      expect((await store.getSubscriptionAccount(account.account_id))?.plan).toEqual(plan);
+    });
+
     it("throws version_mismatch when the expected version is stale", async () => {
       const { account } = await store.upsertSubscriptionAccountByProviderId(accountInput(groupId));
       await store.updateSubscriptionAccount(account.account_id, { usage_fail_count: 1 }, account.version);

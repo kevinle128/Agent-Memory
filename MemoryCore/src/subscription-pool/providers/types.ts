@@ -1,4 +1,4 @@
-import type { SubscriptionProvider, SubscriptionQuotaWindow, SubscriptionResetCredits } from "../../metadata/types.js";
+import type { SubscriptionAccountPlan, SubscriptionProvider, SubscriptionQuotaWindow, SubscriptionResetCredits } from "../../metadata/types.js";
 
 export interface ExchangedSubscriptionTokens {
   accessToken: string;
@@ -38,6 +38,8 @@ export interface SubscriptionUsageReading {
   resetCredits: SubscriptionResetCredits | null;
   /** Refreshed e-mail and plan label when the usage check also read the account tier. */
   accountLabel?: string;
+  /** Plan values the provider sent. Absent when the provider gave none or the read failed; the stored plan then stays. */
+  plan?: SubscriptionAccountPlan;
   /** Non-null when the account plan cannot serve in this pool; null or absent when eligible. */
   planError?: string | null;
 }

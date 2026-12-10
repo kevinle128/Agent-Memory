@@ -147,6 +147,17 @@ export function parseAntigravityTier(raw: unknown): AntigravityTierInfo {
   return { label: null, isUltra: null };
 }
 
+/** Raw id of the subscription tier of a `loadCodeAssist` payload, chosen like `parseAntigravityTier`; null when none. */
+export function parseAntigravityTierId(raw: unknown): string | null {
+  const body = asRecord(raw);
+  const g1 = typeof body.g1Tier === "string" ? { id: body.g1Tier } : asRecord(body.g1Tier);
+  for (const tier of [asRecord(body.paidTier), g1, asRecord(body.currentTier)]) {
+    const id = typeof tier.id === "string" ? tier.id.trim() : "";
+    if (id && !UNSPECIFIED_TIER_RE.test(id)) return id;
+  }
+  return null;
+}
+
 function antigravityAccountLabel(email: string, planLabel: string | null): string {
   const cleanEmail = email.trim();
   return planLabel ? `${cleanEmail} (${planLabel})` : cleanEmail;
@@ -468,12 +479,14 @@ export function createAntigravityAdapter(
       ]);
       const grouped = summary ? parseAntigravityQuotaSummary(summary, models) : [];
       const tier = assist ? parseAntigravityTier(assist) : { label: null, isUltra: null };
+      const tierId = assist ? parseAntigravityTierId(assist) : null;
       const planError = evaluateAntigravityPlan(tier, models);
       const planLabel = tier.label ?? (planError === null && hasUsableUltraModel(models) ? "Ultra" : null);
       return {
         windows: grouped.length > 0 ? grouped : parseAntigravityUsage(models),
         resetCredits: null,
         accountLabel: providerAccountId && planLabel ? antigravityAccountLabel(providerAccountId, planLabel) : undefined,
+        ...(tierId ? { plan: { type: tierId, rate_limit_tier: null } } : {}),
         planError,
       };
     },

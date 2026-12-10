@@ -12,7 +12,8 @@
  */
 
 import type { DatabaseSync } from "node:sqlite";
-import type { SubscriptionAccountUsage } from "../metadata/types.js";
+import type { SubscriptionAccountPlan, SubscriptionAccountUsage } from "../metadata/types.js";
+import { parseStoredPlan } from "../metadata/store/account-plan-codec.js";
 import { accountUsagePct } from "../subscription-pool/pool-usage.js";
 import { tokenFingerprint } from "../subscription-pool/token-fingerprint.js";
 import { buildLoginBlob, toolOfPoolProvider, type DeviceLoginProvider } from "./login-blob.js";
@@ -62,6 +63,16 @@ function emailOf(label: string, providerAccountId: string): string {
   const token = label.split(/\s+/).find((t) => t.includes("@"));
   if (token) return token.toLowerCase();
   return providerAccountId.includes("@") ? providerAccountId.toLowerCase() : "";
+}
+
+/** The plan of the pool row; null when none is stored or the stored JSON is damaged. */
+function storedPlanOf(r: Row): SubscriptionAccountPlan | null {
+  if (r.plan_json == null) return null;
+  try {
+    return parseStoredPlan(JSON.parse(String(r.plan_json)));
+  } catch {
+    return null;
+  }
 }
 
 export class PoolAccounts {
@@ -204,6 +215,7 @@ export class PoolAccounts {
       providerAccountId: String(r.provider_account_id ?? ""),
       projectId: r.project_id == null ? null : String(r.project_id),
       email: account.email,
+      plan: storedPlanOf(r),
     }, nowMs);
     return { account, blob };
   }

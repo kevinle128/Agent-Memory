@@ -10,6 +10,7 @@ import {
   parseAntigravityQuotaSummary,
   parseAntigravityTier,
   parseAntigravityUsage,
+  parseAntigravityTierId,
 } from "./antigravity.js";
 import { SubscriptionProviderError, type SubscriptionFetch } from "./types.js";
 
@@ -403,5 +404,23 @@ describe("parseAntigravityQuotaSummary", () => {
   it("returns no window for a payload without groups", () => {
     expect(parseAntigravityQuotaSummary({}, models, NOW)).toEqual([]);
     expect(parseAntigravityQuotaSummary(null, models, NOW)).toEqual([]);
+  });
+});
+
+describe("parseAntigravityTierId", () => {
+  it("takes the raw tier id with the paid tier first and ignores an unspecified tier", () => {
+    expect(parseAntigravityTierId({ paidTier: { id: "g1-ultra-tier" }, currentTier: { id: "standard-tier" } })).toBe("g1-ultra-tier");
+    expect(parseAntigravityTierId({ paidTier: { id: "TIER_UNSPECIFIED" }, currentTier: { id: "free-tier" } })).toBe("free-tier");
+    expect(parseAntigravityTierId({ g1Tier: "g1-pro-tier" })).toBe("g1-pro-tier");
+    expect(parseAntigravityTierId({})).toBeNull();
+  });
+});
+
+describe("parseAntigravityTierId", () => {
+  it("takes the raw tier id with the paid tier first and ignores an unspecified tier", () => {
+    expect(parseAntigravityTierId({ paidTier: { id: "g1-ultra-tier" }, currentTier: { id: "standard-tier" } })).toBe("g1-ultra-tier");
+    expect(parseAntigravityTierId({ paidTier: { id: "TIER_UNSPECIFIED" }, currentTier: { id: "free-tier" } })).toBe("free-tier");
+    expect(parseAntigravityTierId({ g1Tier: "g1-pro-tier" })).toBe("g1-pro-tier");
+    expect(parseAntigravityTierId({})).toBeNull();
   });
 });

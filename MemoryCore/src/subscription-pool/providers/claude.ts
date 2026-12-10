@@ -1,4 +1,4 @@
-import type { SubscriptionQuotaWindow, SubscriptionResetCredit, SubscriptionResetCredits } from "../../metadata/types.js";
+import type { SubscriptionAccountPlan, SubscriptionQuotaWindow, SubscriptionResetCredit, SubscriptionResetCredits } from "../../metadata/types.js";
 import {
   byExpiry,
   parseResetTime,
@@ -204,6 +204,14 @@ function apiHeaders(accessToken: string): Record<string, string> {
   };
 }
 
+/** Plan values of a `/api/oauth/profile` body; null when the body has none. */
+export function parseClaudePlan(body: unknown): SubscriptionAccountPlan | null {
+  const organization = asRecord(asRecord(body).organization);
+  const type = firstText(organization.organization_type);
+  const rateLimitTier = firstText(organization.rate_limit_tier);
+  return type || rateLimitTier ? { type, rate_limit_tier: rateLimitTier } : null;
+}
+
 export function createClaudeAdapter(fetchImpl: SubscriptionFetch = fetch): SubscriptionProviderAdapter {
   async function profileOf(accessToken: string): Promise<{ providerAccountId: string; accountLabel: string }> {
     const response = await fetchImpl(PROFILE_URL, {
@@ -221,6 +229,16 @@ export function createClaudeAdapter(fetchImpl: SubscriptionFetch = fetch): Subsc
       providerAccountId: String(account.uuid ?? ""),
       accountLabel: labelOf(String(account.email ?? account.display_name ?? ""), String(organization.organization_type ?? "")),
     };
+  }
+
+  /** The plan is a side reading: a failed profile call must not fail the usage check, so the stored plan stays. */
+  async function planOf(accessToken: string): Promise<SubscriptionAccountPlan | null> {
+    try {
+      const response = await fetchImpl(PROFILE_URL, { headers: apiHeaders(accessToken), signal: AbortSignal.timeout(10_000) });
+      return response.ok ? parseClaudePlan(await response.json()) : null;
+    } catch {
+      return null;
+    }
   }
 
   return {
@@ -256,7 +274,8 @@ export function createClaudeAdapter(fetchImpl: SubscriptionFetch = fetch): Subsc
       });
       if (!response.ok) throw await readProviderError(response);
       const body = await response.json();
-      return { windows: parseClaudeUsage(body), resetCredits: parseClaudeResetCredits(body) };
+      const plan = await planOf(accessToken);
+      return { windows: parseClaudeUsage(body), resetCredits: parseClaudeResetCredits(body), ...(plan ? { plan } : {}) };
     },
     async fetchModels(accessToken: string) {
       const models = new Map<string, SourceModelReading>();
