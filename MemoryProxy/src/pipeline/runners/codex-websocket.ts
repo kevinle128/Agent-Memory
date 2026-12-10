@@ -29,6 +29,7 @@ import { extractBearerToken } from "../../opik.js";
 import { extractSpaceIdFromPath } from "../../credit-reporter.js";
 import { joinUrl } from "../../guard-adapter.js";
 import { openPoolRequest, type PoolAuth, type PoolRequest } from "../../subscription-pool/pool-request.js";
+import { checkPoolRefusal, type PoolRefusal } from "../../subscription-pool/pool-refusal.js";
 import { buildPassThroughHeaders, decodeContentEncoding, type RawHeaders } from "../../subscription-pool/raw-upstream.js";
 import { immediateTeamError, resolveRequestTeam, teamIdOf } from "../../subscription-pool/pool-team.js";
 import { stageInstanceUpstreamResponses, isInstanceUpstreamBlocked } from "../stages/instance-upstream-responses.js";
@@ -87,6 +88,15 @@ function refuse(socket: Duplex, status: number, text: string, headers: Record<st
   if (body) lines.push("content-type: application/json");
   for (const [k, v] of Object.entries(headers)) lines.push(`${k}: ${v}`);
   socket.end(`${lines.join("\r\n")}\r\n\r\n${body}`);
+}
+
+/** The pool refusal as the answer of the failed upgrade: the client shows the JSON body. */
+function refusePool(socket: Duplex, refusal: PoolRefusal): void {
+  if (socket.destroyed) return;
+  const body = JSON.stringify(refusal.body);
+  socket.end(
+    `HTTP/1.1 ${refusal.status} Forbidden\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: ${Buffer.byteLength(body)}\r\n\r\n${body}`,
+  );
 }
 
 /** A close code that may be sent in a close frame; null when the frame must carry none. */
@@ -418,6 +428,9 @@ async function handleUpgrade(
       ready = recovered?.status === "initialized";
       if (state.closed) return;
     }
+    // The pool is refused before any account is picked or any upstream call is made.
+    const poolRefusal = checkPoolRefusal(config, { format: "openai", userId, client: agent });
+    if (poolRefusal) return refusePool(socket, poolRefusal);
     if (ready) {
       const pool = openPoolRequest({
         config, spaceId, row: resolved.pool.row, clientHeaders: new Headers(Object.entries(client.lower)),

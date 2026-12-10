@@ -23,6 +23,7 @@ import { log } from "../../report/log.js";
 import { verifyUserKey } from "../../auth.js";
 import { authRejectionResponse, stageAuth } from "../stages/auth.js";
 import { openPoolRequest, applyPoolAuth, type PoolRequest } from "../../subscription-pool/pool-request.js";
+import { poolRefusalResponse } from "../../subscription-pool/pool-refusal.js";
 import {
   immediateTeamError, resolveRequestTeam, sessionStateAgent, teamErrorResponse, teamIdOf,
 } from "../../subscription-pool/pool-team.js";
@@ -172,6 +173,12 @@ export async function runUtilityPipeline(c: Context, config: ProxyConfig): Promi
       // Subscription pool: use the account the session is bound to, else any eligible account.
       // An auxiliary call never creates or moves a binding.
       const provider = entry.protocol === "anthropic" ? "claude" as const : "codex" as const;
+      const refused = poolRefusalResponse(config, {
+        format: entry.protocol === "anthropic" ? "anthropic" : "openai",
+        userId,
+        client: agentFromPath ?? provider,
+      });
+      if (refused) return refused;
       poolRequest = openPoolRequest({
         config,
         spaceId,

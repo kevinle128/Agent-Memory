@@ -1004,3 +1004,43 @@ describe("antigravity slow upstream keepalive and catalog suffix fallback", () =
     expect(dataLines.map((d) => d.candidates[0].content.parts[0].text)).toEqual(["po", "ng"]);
   });
 });
+
+describe("antigravity pool refusal", () => {
+  const refusing = () => {
+    const config = configured();
+    config.subscriptionPool = { promptCacheTtl: "default", poolViaProxyDisabled: true };
+    return createApp(config);
+  };
+
+  it("answers 403 in the Google error shape and makes no upstream call", async () => {
+    prime([acct("a")]);
+    const { upstreamCalls, coreCalls } = installFetch(() => sse());
+    const res = await refusing().request(streamPath(), {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(agyBody()),
+    });
+    expect(res.status).toBe(403);
+    const body = await res.json() as { error: { code: number; status: string; message: string } };
+    expect(body.error).toMatchObject({ code: 403, status: "PERMISSION_DENIED" });
+    expect(body.error.message).toContain("Update the Agent Memory plugin in Paseo");
+    expect(upstreamCalls).toHaveLength(0);
+    expect(coreCalls).toHaveLength(0);
+    expect(logs.join("\n")).not.toContain(KEY);
+  });
+
+  it("refuses the model list that needs a pool account", async () => {
+    prime([acct("a")]);
+    const { upstreamCalls } = installFetch(() => jsonResponse({ models: {} }));
+    const res = await refusing().request(`/antigravity/${SPACE}/${KEY}/v1beta/models`);
+    expect(res.status).toBe(403);
+    expect(upstreamCalls).toHaveLength(0);
+  });
+
+  it("serves the same request when the setting is off", async () => {
+    prime([acct("a")]);
+    const { upstreamCalls } = installFetch(() => sse());
+    const res = await post(streamPath(), agyBody());
+    await res.text();
+    expect(res.status).toBe(200);
+    expect(upstreamCalls).toHaveLength(1);
+  });
+});

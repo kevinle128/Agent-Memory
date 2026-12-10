@@ -49,6 +49,7 @@ import { runAntigravityHookGate } from "../../session/antigravity/hook-gate.js";
 import { isAgySystemNotice, userRequestText } from "../../session/antigravity/user-request.js";
 import { contentsToMessages, sessionInitResponse, stripSessionInitTurns } from "../../session/antigravity/session-init-text.js";
 import { ANTIGRAVITY_BASE_URL, openPoolRequest, type PoolAuth } from "../../subscription-pool/pool-request.js";
+import { poolRefusalResponse } from "../../subscription-pool/pool-refusal.js";
 import { buildTdaiClientForRequest } from "../../tdai/client.js";
 import { deriveTdaiIdentity } from "../../tdai/identity.js";
 import { stripAgentMessages, recordTdaiTurn } from "../../tdai/recorder.js";
@@ -530,6 +531,8 @@ export async function runAntigravityModels(c: Context, config: ProxyConfig): Pro
 
     let models = modelsFromRow(row);
     if (!models) {
+      const refused = poolRefusalResponse(config, { format: "google", userId: auth.userId, client: AGENT });
+      if (refused) return refused;
       const pool = openPoolRequest({
         config, spaceId: route.spaceId, row, provider: "antigravity", clientHeaders: new Headers(),
         body: null, userKey: route.accessKey, bindSession: false, signal: c.req.raw.signal,
@@ -707,6 +710,9 @@ export async function runAntigravityPipeline(c: Context, config: ProxyConfig): P
     const resolvedModel = upstreamModelFor(route.model, body, catalogIds);
 
     // ── Pool account, Cloud Code call ──
+    // The pool is refused before any account is picked or any upstream call is made.
+    const refused = poolRefusalResponse(config, { format: "google", userId, client: AGENT });
+    if (refused) return refused;
     const pool = openPoolRequest({
       config, spaceId, row, provider: "antigravity",
       // Empty headers: agy sends none, and a stray client login must never reach the fallback.

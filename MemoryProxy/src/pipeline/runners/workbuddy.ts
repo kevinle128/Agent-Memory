@@ -47,6 +47,7 @@ import { verifyUserKey } from "../../auth.js";
 import { authRejectionResponse, stageAuth, extractApiKeyFromContext } from "../stages/auth.js";
 import { stageParseBody } from "../stages/parse-body.js";
 import { openPoolRequest, applyPoolAuth } from "../../subscription-pool/pool-request.js";
+import { poolRefusalResponse } from "../../subscription-pool/pool-refusal.js";
 import {
   immediateTeamError, resolveRequestTeam, settleRequestTeam, teamErrorResponse, teamIdOf,
 } from "../../subscription-pool/pool-team.js";
@@ -503,6 +504,11 @@ async function forwardToUpstream(
   });
   if (isInstanceUpstreamBlocked(_upstreamResolve)) {
     return c.json(_upstreamResolve.errorBody, 400);
+  }
+  // The pool is refused before any account is picked or any upstream call is made.
+  if (_upstreamResolve.pool) {
+    const refused = poolRefusalResponse(config, { format: "openai", userId: keyId, client: "workbuddy" });
+    if (refused) return refused;
   }
   // Subscription pool (a source request only): the account, its credentials and the retry on a
   // limit come from the pool. The ChatGPT backend needs `store: false`.

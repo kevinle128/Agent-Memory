@@ -579,6 +579,11 @@ export interface SubscriptionPoolConfig {
    * ephemeral breakpoint that has no ttl (see `applyPromptCacheTtl`).
    */
   promptCacheTtl: "default" | "1h";
+  /**
+   * When true, a request that a subscription pool account would serve is refused with 403 before
+   * any account is picked. The Devices use the pool logins directly. Absent or false = serve it.
+   */
+  poolViaProxyDisabled?: boolean;
 }
 
 /**
@@ -1199,7 +1204,7 @@ export interface RawYamlConfig {
   coreSkill?: Partial<CoreSkillConfig>;
   instanceUpstream?: Partial<InstanceUpstreamConfig>;
   modelSources?: Partial<ModelSourcesConfig>;
-  subscriptionPool?: { promptCacheTtl?: unknown };
+  subscriptionPool?: { promptCacheTtl?: unknown; poolViaProxyDisabled?: unknown };
   hookRecall?: Record<string, unknown>;
   knowledge?: Partial<KnowledgeConfig>;
   skillRuntime?: {

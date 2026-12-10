@@ -1060,8 +1060,13 @@ modelSources:
 #   "1h": add ttl "1h" to each ephemeral cache_control without a ttl. A request with an
 #         explicit ttl "5m" stays unchanged. No breakpoint is added. API-key and custom
 #         upstreams, OpenAI and Codex do not change. Any other value stops the start.
+# poolViaProxyDisabled: "true" refuses, with 403, every request that a subscription pool account
+#   would serve (Claude Code, Codex, Antigravity) before an account is picked. The message tells the
+#   user to update the Agent Memory plugin. Default "false". The environment variable
+#   POOL_VIA_PROXY_DISABLED is used when this key is absent. Any other value stops the start.
 # subscriptionPool:
 #   promptCacheTtl: "1h"
+#   poolViaProxyDisabled: "false"
 
 # ── Client hook L1 recall ────────────────────────────────────────────────────
 # The Claude Code hook (UserPromptSubmit) calls POST /<agent>/<space>/v3/hook/recall.
