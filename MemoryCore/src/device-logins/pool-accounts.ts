@@ -1,0 +1,229 @@
+/**
+ * The Subscription Accounts of a Team's pool, as the device logins see them. Reads are synchronous
+ * on the metadata SQLite file (the same way the store reads `meta_user_keys`); every write goes
+ * through the metadata service (see pool-port.ts), which holds the account lock and tells the
+ * scheduler and the proxy.
+ *
+ * Two small tables of this module keep what the pool row cannot say:
+ * - the login version a Device sees. The pool row version moves on every usage and quota write, so
+ *   it cannot be the wire version. This one moves only when the token pair changes (a refresh or
+ *   a new login by an admin), found by a fingerprint of the tokens (a hash, never a token).
+ * - when the newest quota report of a Device was observed, to order reports of several Devices.
+ */
+
+import type { DatabaseSync } from "node:sqlite";
+import type { SubscriptionAccountUsage } from "../metadata/types.js";
+import { accountUsagePct } from "../subscription-pool/pool-usage.js";
+import { tokenFingerprint } from "../subscription-pool/token-fingerprint.js";
+import { buildLoginBlob, toolOfPoolProvider, type DeviceLoginProvider } from "./login-blob.js";
+
+export type RefreshState = "fresh" | "refreshing" | "failed" | "needs_login";
+
+export interface LoginAccount {
+  /** The pool account id. */
+  id: string;
+  teamId: string;
+  provider: DeviceLoginProvider;
+  label: string;
+  email: string;
+  /** The admin switch is on and the pool row can serve (active or exhausted). */
+  enabled: boolean;
+  disabledReason: string;
+  /** The version a Device sees; it moves only when the token pair changes. */
+  version: number;
+  /** Epoch ms; 0 when the pool does not know the expiry. */
+  accessExpiresAtMs: number;
+  state: RefreshState;
+  /** Epoch ms from the pool row; 0 when none. With `statusExhausted` it tells the Exhausted state (see `accountExhausted`). */
+  exhaustedUntilMs: number;
+  statusExhausted: boolean;
+  /** The measure the proxy ranks by (see pool-usage.ts). */
+  usage: SubscriptionAccountUsage;
+  thresholdPct: number;
+  /** The newest quota report of a Device, observed at this time (ms). */
+  quotaObservedAtMs: number;
+}
+
+/** The pool rule: with an `exhausted_until` the account is Exhausted until then; without one, the status says. */
+export function accountExhausted(a: Pick<LoginAccount, "exhaustedUntilMs" | "statusExhausted">, nowMs: number): boolean {
+  return a.exhaustedUntilMs > 0 ? nowMs < a.exhaustedUntilMs : a.statusExhausted;
+}
+
+export function accountUsage(a: Pick<LoginAccount, "usage">, nowMs: number): number {
+  return accountUsagePct(a, nowMs, "");
+}
+
+type Row = Record<string, unknown>;
+
+const num = (v: unknown): number => (typeof v === "number" ? v : 0);
+
+/** First token of the label that looks like an address; the pool label is "email plan" or "email (plan)". */
+function emailOf(label: string, providerAccountId: string): string {
+  const token = label.split(/\s+/).find((t) => t.includes("@"));
+  if (token) return token.toLowerCase();
+  return providerAccountId.includes("@") ? providerAccountId.toLowerCase() : "";
+}
+
+export class PoolAccounts {
+  /** `refreshing` and `failed` are about the running round only; `needs_login` comes from the pool row. */
+  private readonly roundState = new Map<string, RefreshState>();
+
+  constructor(private readonly db: DatabaseSync) {}
+
+  init(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS device_login_versions (
+        account_id TEXT PRIMARY KEY,
+        version INTEGER NOT NULL,
+        fingerprint TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS device_login_quota (
+        account_id TEXT PRIMARY KEY,
+        observed_at INTEGER NOT NULL
+      );
+    `);
+  }
+
+  /** The version of the login in the row, moved when the token pair changed since the last read. */
+  private versionOf(accountId: string, fingerprint: string): number {
+    const read = () => this.db.prepare("SELECT version, fingerprint FROM device_login_versions WHERE account_id=?").get(accountId);
+    let r = read();
+    if (!r) {
+      this.db.prepare("INSERT OR IGNORE INTO device_login_versions (account_id, version, fingerprint) VALUES (?,?,?)").run(accountId, 1, fingerprint);
+      r = read();
+    }
+    if (r && r.fingerprint !== fingerprint) {
+      this.db.prepare("UPDATE device_login_versions SET version=version+1, fingerprint=? WHERE account_id=? AND fingerprint=?")
+        .run(fingerprint, accountId, r.fingerprint as string);
+      r = read();
+    }
+    return num(r?.version) || 1;
+  }
+
+  private toAccount(r: Row, teamId: string): LoginAccount | null {
+    const tool = toolOfPoolProvider(String(r.provider));
+    if (!tool) return null;
+    const id = String(r.account_id);
+    const status = String(r.status);
+    const label = String(r.account_label ?? "");
+    const providerAccountId = String(r.provider_account_id ?? "");
+    let usage: SubscriptionAccountUsage = { windows: [] };
+    try {
+      const parsed = JSON.parse(String(r.usage_json ?? "{}")) as Partial<SubscriptionAccountUsage>;
+      if (Array.isArray(parsed.windows)) usage = { windows: parsed.windows };
+    } catch { /* an unreadable usage reads as no usage, like the proxy view */ }
+    const observed = this.db.prepare("SELECT observed_at FROM device_login_quota WHERE account_id=?").get(id);
+    const serving = status === "active" || status === "exhausted" || status === "auth_error";
+    const needsLogin = status === "auth_error";
+    return {
+      id,
+      teamId,
+      provider: tool,
+      label: String(r.display_name ?? ""),
+      email: emailOf(label, providerAccountId),
+      enabled: Number(r.enabled) === 1 && serving,
+      disabledReason: status === "disabled" ? "disabled" : status === "plan_error" ? String(r.last_error ?? "plan_error") : "",
+      version: this.versionOf(id, tokenFingerprint(String(r.access_token ?? ""), String(r.refresh_token ?? ""))),
+      accessExpiresAtMs: typeof r.token_expires_at === "number" ? r.token_expires_at : 0,
+      state: needsLogin ? "needs_login" : (this.roundState.get(id) ?? "fresh"),
+      exhaustedUntilMs: typeof r.exhausted_until === "number" ? r.exhausted_until : 0,
+      statusExhausted: status === "exhausted",
+      usage,
+      thresholdPct: typeof r.threshold_pct === "number" ? r.threshold_pct : 100,
+      quotaObservedAtMs: num(observed?.observed_at),
+    };
+  }
+
+  private static readonly ACCOUNT_SQL = `
+    SELECT a.*, g.team_id AS pool_team_id FROM meta_upstream_subscription_account a
+    JOIN meta_instance_upstream_config g ON g.group_id = a.group_id
+    WHERE g.mode = 'subscription_pool' AND g.group_type = 'custom' AND g.enabled = 1`;
+
+  getAccount(id: string): LoginAccount | null {
+    const r = this.db.prepare(`${PoolAccounts.ACCOUNT_SQL} AND a.account_id = ?`).get(id);
+    return r ? this.toAccount(r, String(r.pool_team_id)) : null;
+  }
+
+  /** Every account of every enabled pool of the instance. */
+  listAccounts(): LoginAccount[] {
+    return this.db.prepare(`${PoolAccounts.ACCOUNT_SQL} ORDER BY a.created_at, a.account_id`).all()
+      .map((r) => this.toAccount(r, String(r.pool_team_id))).filter((a): a is LoginAccount => a !== null);
+  }
+
+  listTeamAccounts(teamId: string): LoginAccount[] {
+    return this.db.prepare(`${PoolAccounts.ACCOUNT_SQL} AND g.team_id = ? ORDER BY a.created_at, a.account_id`).all(teamId)
+      .map((r) => this.toAccount(r, teamId)).filter((a): a is LoginAccount => a !== null);
+  }
+
+  /**
+   * The Team whose pool serves a Member: the first active membership (oldest first) whose team has an
+   * enabled pool. A Member is in one Team, so this is that Team.
+   */
+  teamOf(userId: string): string | null {
+    const teams = this.db.prepare(
+      "SELECT team_id FROM meta_team_members WHERE user_id = ? AND status = 'active' ORDER BY joined_at, team_id",
+    ).all(userId).map((r) => String(r.team_id));
+    for (const teamId of teams) {
+      const pool = this.db.prepare(
+        "SELECT 1 AS x FROM meta_instance_upstream_config WHERE mode = 'subscription_pool' AND group_type = 'custom' AND enabled = 1 AND team_id = ? LIMIT 1",
+      ).get(teamId);
+      if (pool) return teamId;
+    }
+    return null;
+  }
+
+  /** The accounts of the pool that serves the Member. */
+  listAccountsOf(userId: string): LoginAccount[] {
+    const teamId = this.teamOf(userId);
+    return teamId ? this.listTeamAccounts(teamId) : [];
+  }
+
+  /** The Member belongs to the account's Team (the pool serves the Member). */
+  serves(userId: string, account: LoginAccount): boolean {
+    return this.teamOf(userId) === account.teamId;
+  }
+
+  /** The Account Switch permission: a system admin, or an active admin of the account's pool Team. */
+  canSwitchAccounts(userId: string, teamId: string): boolean {
+    const user = this.db.prepare("SELECT user_type FROM meta_users WHERE user_id = ?").get(userId);
+    if (user?.user_type === "system_admin") return true;
+    const member = this.db.prepare("SELECT role, status FROM meta_team_members WHERE team_id = ? AND user_id = ?").get(teamId, userId);
+    return member?.role === "admin" && member?.status === "active";
+  }
+
+  /** The login as the Client Type stores it, without a refresh token, and its version. */
+  readLogin(id: string, nowMs: number): { account: LoginAccount; blob: Record<string, unknown> } | null {
+    const r = this.db.prepare(`${PoolAccounts.ACCOUNT_SQL} AND a.account_id = ?`).get(id);
+    if (!r) return null;
+    const account = this.toAccount(r, String(r.pool_team_id));
+    if (!account || !String(r.access_token ?? "")) return null;
+    const blob = buildLoginBlob({
+      tool: account.provider,
+      accessToken: String(r.access_token),
+      expiresAtMs: account.accessExpiresAtMs || null,
+      providerAccountId: String(r.provider_account_id ?? ""),
+      projectId: r.project_id == null ? null : String(r.project_id),
+      email: account.email,
+    }, nowMs);
+    return { account, blob };
+  }
+
+  /** The refresh token and the fingerprint of the pair, for one `refresh-now`. The token is never logged. */
+  readRefreshSecret(id: string): { refreshToken: string; fingerprint: string } | null {
+    const r = this.db.prepare("SELECT access_token, refresh_token FROM meta_upstream_subscription_account WHERE account_id = ?").get(id);
+    if (!r) return null;
+    return { refreshToken: String(r.refresh_token ?? ""), fingerprint: tokenFingerprint(String(r.access_token ?? ""), String(r.refresh_token ?? "")) };
+  }
+
+  /** `refreshing` and `failed` live for the running round only. */
+  setRoundState(id: string, state: RefreshState): void {
+    if (state === "fresh") this.roundState.delete(id);
+    else this.roundState.set(id, state);
+  }
+
+  setQuotaObserved(accountId: string, observedAtMs: number): void {
+    this.db.prepare(
+      "INSERT INTO device_login_quota (account_id, observed_at) VALUES (?,?) ON CONFLICT(account_id) DO UPDATE SET observed_at=excluded.observed_at",
+    ).run(accountId, observedAtMs);
+  }
+}

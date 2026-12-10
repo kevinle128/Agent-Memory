@@ -15,6 +15,17 @@ _Avoid_: user account, account
 The kind of coding agent client that sends requests through the proxy, such as `claude-code` or `codex`.
 _Avoid_: agent (in pool context), agent source
 
+**Device**:
+One install of the Agent-Memory plugin on a computer of a Member, identified by its Device ID. It holds the logins of the Client Types installed there.
+
+**Device ID**:
+The id the plugin creates once per install. It stays the same when the Member logs in again and the Device Key changes; only a new install makes a new Device ID.
+_Avoid_: key id, machine id
+
+**Device Key**:
+The key a Device uses to authenticate to Memory Core. It expires and is replaced on each login; it is not the identity of the Device.
+_Avoid_: machine, client, host
+
 **Agent**:
 A team-defined worker in Memory Hub (for example Builder or Reviewer) that has its own memory and asset loadout.
 _Avoid_: client, client type
@@ -30,12 +41,20 @@ _Avoid_: active team, current team
 ### Subscription pool
 
 **Subscription Account**:
-One paid Claude or ChatGPT subscription login that the proxy uses on behalf of Members.
+One paid Claude or ChatGPT subscription login that the proxy uses, or that Memory Core pushes to a Device, on behalf of Members.
 _Avoid_: account (alone), provider key, API key
 
 **Subscription Pool**:
 The set of Subscription Accounts of one Team that serves one Client Type in one Memory instance. A Team sees and uses only its own pools. A Team without a pool uses the normal upstream of the Client Type.
 _Avoid_: account pool, key pool
+
+**Credential Push**:
+Memory Core sends the login of a Subscription Account from the Team's Subscription Pool to a Device, so the Client Type on that Device sends its requests to the provider itself instead of through the proxy.
+_Avoid_: sync, distribution, assignment
+
+**Device Binding**:
+The link, kept by Memory Core, between one Member, one of the Member's Devices and the Subscription Account whose login Core pushes to that Device for one Client Type. The Device only holds the login; Core decides and remembers which Subscription Account each Device uses. A Device has at most one Device Binding per Client Type. One Subscription Account can be in many Device Bindings at once, of several Members. A Device Binding keeps its Subscription Account until that account is Exhausted or an admin makes an Account Switch; reaching the Threshold only stops new Device Bindings on it. A new Device Binding, and a Device Binding that moves off an Exhausted account, takes the not-Exhausted Subscription Account of the pool with the lowest usage (the highest used percentage over its Quota Windows).
+_Avoid_: assignment, device account, sticky account
 
 **Session Binding**:
 The link between one client session and the Subscription Account that serves it.
@@ -58,7 +77,7 @@ The used percentage of a Quota Window at which a Subscription Account stops gett
 _Avoid_: limit, cap
 
 **Exhausted**:
-The state of a Subscription Account that the provider rejected with a usage-limit error, until the reset time of the Quota Window.
+The state of a Subscription Account that the provider rejected with a usage-limit error, until the reset time of the Quota Window. The state is shared: a usage-limit error seen on a Device or through the proxy makes the Subscription Account Exhausted for both, and every Device Binding and Session Binding on it moves.
 _Avoid_: blocked, banned
 
 **Release**:

@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: superseded by 0004
 ---
 
 # Subscription Accounts are rotated in the proxy; Memory Core owns their tokens and schedules work with in-memory timers

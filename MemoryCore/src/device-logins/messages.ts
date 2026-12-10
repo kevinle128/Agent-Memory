@@ -9,6 +9,8 @@ const accountId = z.string().min(1).max(256);
 const version = z.number().int().min(0);
 const blob = z.record(z.string(), z.unknown());
 const tool = z.enum(["claude", "codex", "agy"]);
+/** Live CLI processes per Client Type that sent a provider request. */
+const sessionCounts = z.partialRecord(tool, z.number().int().min(0).max(100_000));
 
 /** Device to Core. */
 export const clientMessageSchema = z.discriminatedUnion("type", [
@@ -21,14 +23,22 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
     device_now: z.number().int().positive().optional(),
     /** Per tool, the delivery id of the last `use` the device applied. Only this closes a pending move through a heartbeat. */
     applied_deliveries: z.partialRecord(tool, z.string().min(1).max(64)).optional(),
+    /** The Client Types installed on the device. Missing: nothing is pushed to it. */
+    tools: z.array(tool).max(3).optional(),
+    /** Live CLI processes per Client Type. The same counts ride on every heartbeat. */
+    sessions: sessionCounts.optional(),
   }),
+  /** Sent at once when a session count goes from none to some or back to none. */
+  z.object({ type: z.literal("sessions"), counts: sessionCounts }),
+  /** The pushed access token is expired and a request is held. Core answers `refresh-now` or `login`. */
+  z.object({ type: z.literal("need-refresh"), account: accountId, tool }),
   z.object({ type: z.literal("sync"), versions: z.record(accountId, version) }),
+  /** Removed: the CLIs cannot refresh any more. Core answers it with `error` `upload_removed`. */
   z.object({
     type: z.literal("upload"),
-    account: accountId,
-    base_version: version,
-    blob,
-    /** Needed only for the first login of a new account (base_version 0). */
+    account: accountId.optional(),
+    base_version: version.optional(),
+    blob: blob.optional(),
     provider: tool.optional(),
     email: z.string().max(320).optional(),
     label: z.string().max(128).optional(),
@@ -75,9 +85,13 @@ export type ClientMessage = z.infer<typeof clientMessageSchema>;
 
 /** Core to device. */
 export type ServerMessage =
+  /** `blob` never holds a refresh token (the field is absent or an empty string). */
   | { type: "login"; account: string; version: number; blob: Record<string, unknown> }
-  /** `oauth_client` is sent for an agy account only: the app Google's token call needs. The device uses it once and drops it. */
-  | { type: "refresh-now"; account: string; version: number; lease_id: string; oauth_client?: { client_id: string; client_secret: string } }
+  /**
+   * Only the device Core picked gets this, for one refresh, in memory. `refresh_token` is never logged and never
+   * written to disk by the device. `oauth_client` is sent for an agy account only: the app Google's token call needs.
+   */
+  | { type: "refresh-now"; account: string; version: number; lease_id: string; refresh_token: string; oauth_client?: { client_id: string; client_secret: string } }
   /** The login was stored at this version. The device may drop its journal entry. */
   | { type: "ack"; account: string; version: number }
   | { type: "rejected"; account: string; reason: string; current_version?: number }
@@ -87,6 +101,7 @@ export type ServerMessage =
   | { type: "use"; tool: "claude" | "codex" | "agy"; account: string; email: string; version: number; delivery_id?: string; request_id?: string }
   /** No account has quota; nothing moved. `earliest_reset_at` is null when the owner has no usable account at all. */
   | { type: "assign-none"; tool: "claude" | "codex" | "agy"; earliest_reset_at: number | null; request_id?: string }
+  /** `reason` is `no_permission` when the caller is neither a system admin nor an admin of the account's pool Team. */
   | { type: "move-rejected"; tool: "claude" | "codex" | "agy"; reason: string; request_id?: string }
   | { type: "current-result"; accounts: Partial<Record<"claude" | "codex" | "agy", { account: string; email: string; version: number }>>; request_id?: string }
   /** The account this device uses is exhausted: ask `assign`. */

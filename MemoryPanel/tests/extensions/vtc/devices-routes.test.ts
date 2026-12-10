@@ -54,8 +54,8 @@ function seed() {
   core.seedAdmin();
   const alice = core.seedUser({ username: 'alice' });
   const bob = core.seedUser({ username: 'bob' });
-  core.seedDevices(alice.user_id, rowsFor('claude:a@x.com', 'key-alice-1'));
-  core.seedDevices(bob.user_id, rowsFor('claude:bob@x.com', 'key-bob-1'));
+  core.seedDevices(alice.user_id, rowsFor('claude:a@x.com', 'dev_0a1b2c3d4e5f60718293a4b5c6d7e8f9'));
+  core.seedDevices(bob.user_id, rowsFor('claude:bob@x.com', 'dev_f9e8d7c6b5a49382716f5e4d3c2b1a09'));
   return { core, alice, bob };
 }
 
@@ -71,12 +71,12 @@ describe('Panel account page: overview', () => {
     expect(accounts.map((a: { account: string }) => a.account)).toEqual(['claude:a@x.com', 'claude:a@x.com-2']);
     expect(accounts[0]).toMatchObject({
       provider: 'claude', label: 'Work', email: 'a@x.com', enabled: true, version: 3, state: 'fresh',
-      exhausted_until: 0, needs_login: false, devices: [{ device_id: 'key-alice-1', tool: 'claude' }],
+      exhausted_until: 0, needs_login: false, devices: [{ device_id: 'dev_0a1b2c3d4e5f60718293a4b5c6d7e8f9', tool: 'claude' }],
     });
     expect(accounts[0].access_expires_at).toBeGreaterThan(NOW);
     expect(accounts[1]).toMatchObject({ enabled: false, state: 'needs_login', needs_login: true });
     expect(accounts[1].exhausted_until).toBeGreaterThan(NOW);
-    expect(devices).toEqual([{ device_id: 'key-alice-1', name: 'laptop', os: 'darwin', last_seen_at: NOW, online: true, accounts: { claude: 'claude:a@x.com' } }]);
+    expect(devices).toEqual([{ device_id: 'dev_0a1b2c3d4e5f60718293a4b5c6d7e8f9', name: 'laptop', os: 'darwin', last_seen_at: NOW, online: true, accounts: { claude: 'claude:a@x.com' } }]);
     // Core is asked as the system user, for this user only.
     const call = coreCalls(core, 'devices/overview')[0]!;
     expect(call.body).toEqual({ acting_user_id: alice.user_id });
@@ -103,7 +103,7 @@ describe('Panel account page: overview', () => {
     const { app } = await buildVtcApp({ core });
     const reply = await post(app, '/devices/overview', {}, bob.default_key_value);
     expect(reply.body.data.accounts.map((a: { account: string }) => a.account)).toEqual(['claude:bob@x.com', 'claude:bob@x.com-2']);
-    expect(JSON.stringify(reply.body)).not.toContain('key-alice-1');
+    expect(JSON.stringify(reply.body)).not.toContain('dev_0a1b2c3d4e5f60718293a4b5c6d7e8f9');
   });
 
   it('requires a signed-in user', async () => {
@@ -125,34 +125,27 @@ describe('Panel account page: overview', () => {
   });
 });
 
-describe('Panel account page: enable, disable and revoke', () => {
-  it("enables and disables the owner's own account", async () => {
+describe('Panel account page: revoke', () => {
+  it('has no account route: enable and disable live in the pool screen, and Core is not called', async () => {
     const { core, alice } = seed();
     const { app } = await buildVtcApp({ core });
-    const off = await post(app, '/devices/account', { account: 'claude:a@x.com', enabled: false }, alice.default_key_value);
-    expect(off).toMatchObject({ status: 200, body: { code: 0, data: { account: 'claude:a@x.com', enabled: false } } });
-    expect(coreCalls(core, 'devices/account')[0]!.body).toEqual({ acting_user_id: alice.user_id, account: 'claude:a@x.com', enabled: false });
-    const on = await post(app, '/devices/account', { account: 'claude:a@x.com', enabled: true }, alice.default_key_value);
-    expect(on.status).toBe(200);
-  });
-
-  it("refuses another user's account and a missing one, and a bad body", async () => {
-    const { core, alice } = seed();
-    const { app } = await buildVtcApp({ core });
-    expect((await post(app, '/devices/account', { account: 'claude:bob@x.com', enabled: false }, alice.default_key_value)).status).toBe(403);
-    expect((await post(app, '/devices/account', { account: 'claude:none@x.com', enabled: false }, alice.default_key_value)).status).toBe(404);
-    expect((await post(app, '/devices/account', { account: 'claude:a@x.com' }, alice.default_key_value)).status).toBe(400);
-    expect((await post(app, '/devices/account', { enabled: true }, alice.default_key_value)).status).toBe(400);
+    const res = await app.request('/api/v1/ext/vtc/devices/account', {
+      method: 'POST',
+      headers: { 'X-Tdai-Service-Id': 'default', 'content-type': 'application/json', 'X-Tdai-User-Key': alice.default_key_value },
+      body: JSON.stringify({ account: 'claude:a@x.com', enabled: false }),
+    });
+    expect(res.status).toBe(404);
+    expect(coreCalls(core, 'devices/account')).toHaveLength(0);
   });
 
   it("revokes the owner's own device, and refuses another user's", async () => {
     const { core, alice } = seed();
     const { app } = await buildVtcApp({ core });
-    const mine = await post(app, '/devices/revoke', { device_id: 'key-alice-1' }, alice.default_key_value);
+    const mine = await post(app, '/devices/revoke', { device_id: 'dev_0a1b2c3d4e5f60718293a4b5c6d7e8f9' }, alice.default_key_value);
     expect(mine).toMatchObject({ status: 200, body: { code: 0, data: { revoked: true } } });
-    expect(coreCalls(core, 'devices/revoke')[0]!.body).toEqual({ acting_user_id: alice.user_id, device_id: 'key-alice-1' });
+    expect(coreCalls(core, 'devices/revoke')[0]!.body).toEqual({ acting_user_id: alice.user_id, device_id: 'dev_0a1b2c3d4e5f60718293a4b5c6d7e8f9' });
     expect(core.deviceRowsOf(alice.user_id)!.devices).toEqual([]);
-    expect((await post(app, '/devices/revoke', { device_id: 'key-bob-1' }, alice.default_key_value)).status).toBe(403);
+    expect((await post(app, '/devices/revoke', { device_id: 'dev_f9e8d7c6b5a49382716f5e4d3c2b1a09' }, alice.default_key_value)).status).toBe(403);
     expect((await post(app, '/devices/revoke', { device_id: 'nope' }, alice.default_key_value)).status).toBe(404);
     expect((await post(app, '/devices/revoke', {}, alice.default_key_value)).status).toBe(400);
   });
@@ -160,7 +153,7 @@ describe('Panel account page: enable, disable and revoke', () => {
   it('requires a signed-in user for every route', async () => {
     const { core } = seed();
     const { app } = await buildVtcApp({ core });
-    for (const path of ['/devices/account', '/devices/revoke']) {
+    for (const path of ['/devices/overview', '/devices/revoke']) {
       expect((await post(app, path, { account: 'x', enabled: true, device_id: 'x' }, null)).status, path).toBe(401);
     }
     expect(core.calls.filter((c) => c.action.startsWith('devices/'))).toHaveLength(0);

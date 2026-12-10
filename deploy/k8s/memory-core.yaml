@@ -74,8 +74,9 @@ spec:
               valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: ANTIGRAVITY_OAUTH_CLIENT_ID } }
             - name: ANTIGRAVITY_OAUTH_CLIENT_SECRET
               valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: ANTIGRAVITY_OAUTH_CLIENT_SECRET } }
-            # Device logins (stored subscription logins, device channel, refresh coordinator). Needs the
-            # Secret key DEVICE_LOGIN_KEYS ("<id>:<base64 of 32 bytes>"); Core does not start without it.
+            # Device logins (Credential Push: pool logins sent to Devices, device channel, refresh orchestration;
+            # while the flag is on, only Devices refresh pool tokens and Core's own refreshers stand still).
+            # Needs the Secret key DEVICE_LOGIN_KEYS ("<id>:<base64 of 32 bytes>"); Core does not start without it.
             # The key ref is optional, so Core can run with the flag off and no key. Core needs the
             # sqlite metadata backend and a single replica for this feature.
             - { name: DEVICE_LOGINS_ENABLED, value: "false" }

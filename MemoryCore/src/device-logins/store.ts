@@ -1,7 +1,8 @@
 /**
- * Login store on the Core metadata SQLite file. It opens its own connection and owns
- * five tables, so the shared metadata adapter stays unchanged. Logins are sealed
- * with AES-256-GCM before they reach a row. Every login has an owner user.
+ * State of the device logins on the Core metadata SQLite file: devices, the account each device is
+ * bound to, moves not confirmed yet, refresh leases and due times. It opens its own connection, so
+ * the shared metadata adapter stays unchanged. The logins themselves are the Team pool accounts
+ * (see pool-accounts.ts); this store holds none.
  */
 
 import { randomUUID } from "node:crypto";
@@ -9,32 +10,10 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
 import type { DatabaseSync } from "node:sqlite";
-import type { DeviceLoginKeyring } from "./config.js";
-import { blobAad, openBlob, sealBlob } from "./crypto.js";
-import { checkLoginType, REFRESH_TOKEN_ROTATES, type DeviceLoginProvider } from "./login-type-check.js";
+import type { DeviceLoginProvider } from "./login-blob.js";
+import { PoolAccounts, type LoginAccount, type RefreshState } from "./pool-accounts.js";
 
-export type RefreshState = "fresh" | "refreshing" | "failed" | "needs_login";
-
-export interface LoginAccount {
-  id: string;
-  ownerUserId: string;
-  provider: DeviceLoginProvider;
-  label: string;
-  email: string;
-  enabled: boolean;
-  disabledReason: string;
-  version: number;
-  accessExpiresAtMs: number;
-  lastRefreshDevice: string;
-  state: RefreshState;
-  /** The refresh token lineage may be known to a revoked device. */
-  needsRotate: boolean;
-  keyId: string;
-  /** The provider said the quota is used up until this time (ms); 0 when it is not exhausted. */
-  exhaustedUntilMs: number;
-  /** When the newest quota report was observed (device time of the provider's reply, ms); older reports are ignored. */
-  quotaObservedAtMs: number;
-}
+export type { LoginAccount, RefreshState };
 
 /** The account a device really uses for a tool: what it reported, or what it confirmed after a `use`. */
 export interface AssignmentRow {
@@ -49,14 +28,20 @@ export interface PendingMove {
   tool: DeviceLoginProvider;
   accountId: string;
   deliveryId: string;
-  /** The owner asked for it (`move`): the replay keeps the manual rule, and a failed replay is reported as a failed move. */
+  /** An admin asked for it (`move`): the replay keeps the manual rule, and a failed replay is reported as a failed move. */
   manual: boolean;
 }
 
 export interface DeviceRow {
   deviceId: string;
   userId: string;
+  installId: string;
+  /** The Device Key of the newest connect. It only authenticates; it is not the identity. */
+  keyId: string;
   os: string;
+  name: string;
+  /** The Client Types installed on the device, from its last heartbeat. */
+  tools: DeviceLoginProvider[];
   lastSeenAt: number;
   revokedAt: number | null;
 }
@@ -73,25 +58,6 @@ export interface LeaseRow {
   tried: string[];
 }
 
-export type PutLoginResult =
-  | { ok: true; account: LoginAccount }
-  | { ok: false; reason: string; currentVersion?: number };
-
-export interface PutLoginInput {
-  accountId: string;
-  ownerUserId: string;
-  baseVersion: number;
-  blob: Record<string, unknown>;
-  /** Needed when the account does not exist yet. */
-  provider?: DeviceLoginProvider;
-  email?: string;
-  label?: string;
-  deviceId: string;
-  nowMs: number;
-  /** The refresh due time is committed with the version: access expiry minus this lead. */
-  refreshLeadMs: number;
-}
-
 export interface DeviceKeyRecord {
   keyId: string;
   userId: string;
@@ -106,38 +72,18 @@ const nodeRequire = createRequire(import.meta.url);
 
 export class DeviceLoginStore {
   private db!: DatabaseSync;
+  /** The pool accounts the logins come from. Set by `init`. */
+  pool!: PoolAccounts;
 
-  constructor(
-    private readonly dbPath: string,
-    private readonly keyring: DeviceLoginKeyring,
-  ) {}
+  constructor(private readonly dbPath: string) {}
 
   init(): void {
     const { DatabaseSync: Db } = nodeRequire("node:sqlite") as typeof import("node:sqlite");
     if (this.dbPath !== ":memory:") mkdirSync(path.dirname(this.dbPath), { recursive: true });
     this.db = new Db(this.dbPath);
     this.db.exec("PRAGMA busy_timeout = 5000");
+    this.migrateToInstallIdentity();
     this.db.exec(`
-      CREATE TABLE IF NOT EXISTS device_login_accounts (
-        id TEXT PRIMARY KEY,
-        owner_user_id TEXT NOT NULL,
-        provider TEXT NOT NULL,
-        label TEXT NOT NULL DEFAULT '',
-        email TEXT NOT NULL DEFAULT '',
-        enabled INTEGER NOT NULL DEFAULT 1,
-        disabled_reason TEXT NOT NULL DEFAULT '',
-        key_id TEXT NOT NULL,
-        blob BLOB NOT NULL,
-        version INTEGER NOT NULL,
-        access_expires_at INTEGER NOT NULL,
-        refresh_hash TEXT NOT NULL,
-        last_refresh_device TEXT NOT NULL DEFAULT '',
-        state TEXT NOT NULL DEFAULT 'fresh',
-        needs_rotate INTEGER NOT NULL DEFAULT 0,
-        exhausted_until INTEGER NOT NULL DEFAULT 0,
-        quota_observed_at INTEGER NOT NULL DEFAULT 0,
-        updated_at INTEGER NOT NULL
-      );
       CREATE TABLE IF NOT EXISTS device_login_pending (
         account_id TEXT PRIMARY KEY,
         due_at INTEGER NOT NULL
@@ -145,14 +91,14 @@ export class DeviceLoginStore {
       CREATE TABLE IF NOT EXISTS device_login_devices (
         device_id TEXT PRIMARY KEY,
         user_id TEXT NOT NULL,
+        install_id TEXT NOT NULL,
+        key_id TEXT NOT NULL DEFAULT '',
         os TEXT NOT NULL DEFAULT '',
+        name TEXT NOT NULL DEFAULT '',
+        tools TEXT NOT NULL DEFAULT '[]',
         last_seen_at INTEGER NOT NULL,
-        revoked_at INTEGER
-      );
-      CREATE TABLE IF NOT EXISTS device_login_holders (
-        device_id TEXT NOT NULL,
-        account_id TEXT NOT NULL,
-        PRIMARY KEY (device_id, account_id)
+        revoked_at INTEGER,
+        revoked_key_id TEXT NOT NULL DEFAULT ''
       );
       CREATE TABLE IF NOT EXISTS device_login_leases (
         lease_id TEXT PRIMARY KEY,
@@ -181,13 +127,28 @@ export class DeviceLoginStore {
         PRIMARY KEY (device_id, tool)
       );
     `);
-    // A database made before the quota state existed gets the column here.
-    const cols = this.db.prepare("PRAGMA table_info(device_login_accounts)").all().map((r) => r.name as string);
-    if (!cols.includes("exhausted_until")) {
-      this.db.exec("ALTER TABLE device_login_accounts ADD COLUMN exhausted_until INTEGER NOT NULL DEFAULT 0");
-    }
-    if (!cols.includes("quota_observed_at")) {
-      this.db.exec("ALTER TABLE device_login_accounts ADD COLUMN quota_observed_at INTEGER NOT NULL DEFAULT 0");
+    this.pool = new PoolAccounts(this.db);
+    this.pool.init();
+  }
+
+  /**
+   * The logins are the Team pool accounts now, and a device is identified by its install id instead of
+   * the id of its Device Key. The separate login store is dropped, and so are the rows keyed by a key id
+   * (devices, bindings, moves, leases): a device creates them again at its next connect.
+   */
+  private migrateToInstallIdentity(): void {
+    const hadLoginStore = this.db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'device_login_accounts'").get();
+    this.db.exec("DROP TABLE IF EXISTS device_login_accounts; DROP TABLE IF EXISTS device_login_holders;");
+    // The due times of the old logins name accounts that are not in the pool; they would be walked at every pass for ever.
+    if (hadLoginStore) this.db.exec("DROP TABLE IF EXISTS device_login_pending;");
+    const cols = this.db.prepare("PRAGMA table_info(device_login_devices)").all().map((r) => r.name as string);
+    if (cols.length > 0 && !cols.includes("install_id")) {
+      this.db.exec(`
+        DROP TABLE device_login_devices;
+        DROP TABLE IF EXISTS device_login_assignments;
+        DROP TABLE IF EXISTS device_login_moves;
+        DROP TABLE IF EXISTS device_login_leases;
+      `);
     }
   }
 
@@ -207,124 +168,28 @@ export class DeviceLoginStore {
     }
   }
 
-  // ---- accounts ----
-
-  private toAccount(r: Record<string, unknown>): LoginAccount {
-    return {
-      id: r.id as string,
-      ownerUserId: r.owner_user_id as string,
-      provider: r.provider as DeviceLoginProvider,
-      label: r.label as string,
-      email: r.email as string,
-      enabled: r.enabled === 1,
-      disabledReason: r.disabled_reason as string,
-      version: r.version as number,
-      accessExpiresAtMs: r.access_expires_at as number,
-      lastRefreshDevice: r.last_refresh_device as string,
-      state: r.state as RefreshState,
-      needsRotate: r.needs_rotate === 1,
-      keyId: r.key_id as string,
-      exhaustedUntilMs: (r.exhausted_until as number | undefined) ?? 0,
-      quotaObservedAtMs: (r.quota_observed_at as number | undefined) ?? 0,
-    };
-  }
+  // ---- accounts: the Team pool ----
 
   getAccount(id: string): LoginAccount | null {
-    const r = this.db.prepare("SELECT * FROM device_login_accounts WHERE id = ?").get(id);
-    return r ? this.toAccount(r) : null;
+    return this.pool.getAccount(id);
   }
 
   listAccounts(): LoginAccount[] {
-    return this.db.prepare("SELECT * FROM device_login_accounts ORDER BY id").all().map((r) => this.toAccount(r));
+    return this.pool.listAccounts();
   }
 
-  /** The accounts of one owner, by id. */
-  listAccountsOf(ownerUserId: string): LoginAccount[] {
-    return this.db.prepare("SELECT * FROM device_login_accounts WHERE owner_user_id = ? ORDER BY id")
-      .all(ownerUserId).map((r) => this.toAccount(r));
+  /** The accounts of the pool that serves this Member. */
+  listAccountsOf(userId: string): LoginAccount[] {
+    return this.pool.listAccountsOf(userId);
   }
 
-  /** The decrypted login of the current version. */
-  readLogin(id: string): { account: LoginAccount; blob: Record<string, unknown> } | null {
-    const r = this.db.prepare("SELECT * FROM device_login_accounts WHERE id = ?").get(id);
-    if (!r) return null;
-    const account = this.toAccount(r);
-    const text = openBlob(this.keyring, { keyId: account.keyId, data: Buffer.from(r.blob as Uint8Array) }, blobAad(id, account.version));
-    return { account, blob: JSON.parse(text) as Record<string, unknown> };
-  }
-
-  /**
-   * Stores a login when `baseVersion` is the current version (0 for a new account) and the
-   * caller owns the account. The check and the write are one transaction, so two uploads
-   * never both win. Only the fields the type check allows are stored.
-   */
-  putLogin(input: PutLoginInput): PutLoginResult {
-    return this.tx((): PutLoginResult => {
-      const current = this.getAccount(input.accountId);
-      if (current && current.ownerUserId !== input.ownerUserId) return { ok: false, reason: "account_not_owned" };
-      const provider = current?.provider ?? input.provider;
-      if (!provider) return { ok: false, reason: "provider_required" };
-      const check = checkLoginType(provider, input.blob);
-      if (!check.ok) return { ok: false, reason: check.reason };
-      // A login whose access token has ended is an old copy (a backup restored, a stale file), not a login to hand
-      // out. Expiry is only a validity check here, never an ordering: a live login is never replaced by a dead one.
-      if (check.accessExpiresAtMs <= input.nowMs) return { ok: false, reason: "stale_login" };
-      const currentVersion = current?.version ?? 0;
-      if (input.baseVersion !== currentVersion) {
-        return { ok: false, reason: "version_conflict", currentVersion };
-      }
-      // A refresh token that does not rotate (Google) stays valid for a revoked device, so only a
-      // login with a different refresh token (a new login) ends the "rotate" state.
-      const prevHash = current
-        ? (this.db.prepare("SELECT refresh_hash FROM device_login_accounts WHERE id=?").get(input.accountId)!.refresh_hash as string)
-        : "";
-      const sameLineage = prevHash === check.refreshHash;
-      if (current?.needsRotate && !REFRESH_TOKEN_ROTATES[provider] && sameLineage) {
-        return { ok: false, reason: "needs_new_login" };
-      }
-      const needsRotate = current?.needsRotate && sameLineage ? 1 : 0;
-      const version = currentVersion + 1;
-      const sealed = sealBlob(this.keyring, JSON.stringify(check.login), blobAad(input.accountId, version));
-      if (current) {
-        this.db.prepare(
-          `UPDATE device_login_accounts SET key_id=?, blob=?, version=?, access_expires_at=?, refresh_hash=?,
-             last_refresh_device=?, state='fresh', needs_rotate=?, updated_at=? WHERE id=?`,
-        ).run(sealed.keyId, sealed.data, version, check.accessExpiresAtMs, check.refreshHash, input.deviceId, needsRotate, input.nowMs, input.accountId);
-      } else {
-        this.db.prepare(
-          `INSERT INTO device_login_accounts
-             (id, owner_user_id, provider, label, email, key_id, blob, version, access_expires_at, refresh_hash, last_refresh_device, updated_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-        ).run(
-          input.accountId, input.ownerUserId, provider, input.label ?? "", (input.email ?? "").toLowerCase(),
-          sealed.keyId, sealed.data, version, check.accessExpiresAtMs, check.refreshHash, input.deviceId, input.nowMs,
-        );
-      }
-      // The due time belongs to the version just written, so both commit or neither does.
-      // A login that still has to rotate (its device was revoked) stays due now: an upload of the same token must not postpone it.
-      if (current && !current.enabled) this.clearPending(input.accountId);
-      else this.setPending(input.accountId, needsRotate ? input.nowMs : check.accessExpiresAtMs - input.refreshLeadMs);
-      return { ok: true, account: this.getAccount(input.accountId)! };
-    });
+  /** The login of the current version, without a refresh token. */
+  readLogin(id: string, nowMs = Date.now()): { account: LoginAccount; blob: Record<string, unknown> } | null {
+    return this.pool.readLogin(id, nowMs);
   }
 
   setState(id: string, state: RefreshState): void {
-    this.db.prepare("UPDATE device_login_accounts SET state=? WHERE id=?").run(state, id);
-  }
-
-  setNeedsRotate(id: string, value: boolean): void {
-    this.db.prepare("UPDATE device_login_accounts SET needs_rotate=? WHERE id=?").run(value ? 1 : 0, id);
-  }
-
-  /** Records the provider's "quota used up" state until `untilMs` (0 clears it), and when that was observed. */
-  setExhausted(id: string, untilMs: number, observedAtMs?: number): void {
-    this.db.prepare("UPDATE device_login_accounts SET exhausted_until=?, quota_observed_at=COALESCE(?, quota_observed_at) WHERE id=?")
-      .run(untilMs, observedAtMs ?? null, id);
-  }
-
-  setEnabled(id: string, enabled: boolean, reason = ""): void {
-    this.db.prepare("UPDATE device_login_accounts SET enabled=?, disabled_reason=? WHERE id=?")
-      .run(enabled ? 1 : 0, enabled ? "" : reason, id);
+    this.pool.setRoundState(id, state);
   }
 
   // ---- pending refresh records ----
@@ -402,40 +267,56 @@ export class DeviceLoginStore {
 
   // ---- devices ----
 
-  upsertDevice(deviceId: string, userId: string, os: string, nowMs: number): void {
+  private toDevice(r: Record<string, unknown>): DeviceRow {
+    let tools: DeviceLoginProvider[] = [];
+    try {
+      const parsed: unknown = JSON.parse((r.tools as string) || "[]");
+      if (Array.isArray(parsed)) tools = parsed.filter((t): t is DeviceLoginProvider => t === "claude" || t === "codex" || t === "agy");
+    } catch { /* an unreadable list reads as none */ }
+    return {
+      deviceId: r.device_id as string, userId: r.user_id as string, installId: r.install_id as string, keyId: r.key_id as string,
+      os: r.os as string, name: r.name as string, tools, lastSeenAt: r.last_seen_at as number, revokedAt: (r.revoked_at as number | null) ?? null,
+    };
+  }
+
+  /**
+   * Notes a device at connect or HTTP call. A device that was revoked and now connects with another
+   * Device Key logged in again, so the revoke ends; the same key stays revoked (see `isRevoked`).
+   */
+  upsertDevice(d: { deviceId: string; userId: string; installId: string; keyId: string; os?: string; name?: string }, nowMs: number): void {
     this.db.prepare(
-      `INSERT INTO device_login_devices (device_id, user_id, os, last_seen_at) VALUES (?,?,?,?)
-       ON CONFLICT(device_id) DO UPDATE SET user_id=excluded.user_id,
-         os=CASE WHEN excluded.os='' THEN os ELSE excluded.os END, last_seen_at=excluded.last_seen_at`,
-    ).run(deviceId, userId, os, nowMs);
+      `INSERT INTO device_login_devices (device_id, user_id, install_id, key_id, os, name, last_seen_at) VALUES (?,?,?,?,?,?,?)
+       ON CONFLICT(device_id) DO UPDATE SET user_id=excluded.user_id, install_id=excluded.install_id,
+         revoked_at=CASE WHEN device_login_devices.revoked_at IS NOT NULL AND device_login_devices.revoked_key_id != excluded.key_id THEN NULL ELSE device_login_devices.revoked_at END,
+         key_id=excluded.key_id,
+         os=CASE WHEN excluded.os='' THEN device_login_devices.os ELSE excluded.os END,
+         name=CASE WHEN excluded.name='' THEN device_login_devices.name ELSE excluded.name END,
+         last_seen_at=excluded.last_seen_at`,
+    ).run(d.deviceId, d.userId, d.installId, d.keyId, d.os ?? "", d.name ?? "", nowMs);
   }
 
   getDevice(deviceId: string): DeviceRow | null {
     const r = this.db.prepare("SELECT * FROM device_login_devices WHERE device_id=?").get(deviceId);
-    return r
-      ? { deviceId: r.device_id as string, userId: r.user_id as string, os: r.os as string,
-          lastSeenAt: r.last_seen_at as number, revokedAt: (r.revoked_at as number | null) ?? null }
-      : null;
+    return r ? this.toDevice(r) : null;
   }
 
-  isRevoked(deviceId: string): boolean {
-    return this.getDevice(deviceId)?.revokedAt != null;
+  /** True while the device is revoked and `keyId` is the key that was revoked. A new key (a new login) is not blocked. */
+  isRevoked(deviceId: string, keyId: string): boolean {
+    const r = this.db.prepare("SELECT revoked_at, revoked_key_id FROM device_login_devices WHERE device_id=?").get(deviceId);
+    return !!r && r.revoked_at != null && r.revoked_key_id === keyId;
   }
 
-  noteHolder(deviceId: string, accountId: string): void {
-    this.db.prepare("INSERT OR IGNORE INTO device_login_holders (device_id, account_id) VALUES (?,?)").run(deviceId, accountId);
+  setDeviceTools(deviceId: string, tools: DeviceLoginProvider[]): void {
+    this.db.prepare("UPDATE device_login_devices SET tools=? WHERE device_id=?").run(JSON.stringify([...new Set(tools)].sort()), deviceId);
   }
 
   /** The live (not revoked) devices of an owner. */
   listDevicesOf(ownerUserId: string): DeviceRow[] {
     return this.db.prepare("SELECT * FROM device_login_devices WHERE user_id = ? AND revoked_at IS NULL ORDER BY device_id")
-      .all(ownerUserId).map((r) => ({
-        deviceId: r.device_id as string, userId: r.user_id as string, os: r.os as string,
-        lastSeenAt: r.last_seen_at as number, revokedAt: null,
-      }));
+      .all(ownerUserId).map((r) => this.toDevice(r));
   }
 
-  // ---- assignments: the account a device uses per tool ----
+  // ---- assignments: the account a device uses per tool (the Device Binding) ----
 
   private toAssignment(r: Record<string, unknown>): AssignmentRow {
     return { deviceId: r.device_id as string, tool: r.tool as DeviceLoginProvider, accountId: r.account_id as string };
@@ -444,6 +325,14 @@ export class DeviceLoginStore {
   getAssignments(deviceId: string): AssignmentRow[] {
     return this.db.prepare("SELECT * FROM device_login_assignments WHERE device_id = ? ORDER BY tool")
       .all(deviceId).map((r) => this.toAssignment(r));
+  }
+
+  /** The devices bound to an account (any tool) with the tool of each binding. */
+  assignmentsOfAccount(accountId: string): AssignmentRow[] {
+    return this.db.prepare(
+      `SELECT a.* FROM device_login_assignments a JOIN device_login_devices d ON d.device_id = a.device_id
+       WHERE a.account_id = ? AND d.revoked_at IS NULL ORDER BY a.device_id, a.tool`,
+    ).all(accountId).map((r) => this.toAssignment(r));
   }
 
   /** Records the account a device really uses for a tool. The same account changes nothing. */
@@ -474,10 +363,15 @@ export class DeviceLoginStore {
     return r ? this.toMove(r) : null;
   }
 
+  /** The moves that target an account and are not confirmed: those devices will hold its login next. */
+  pendingMovesOfAccount(accountId: string): PendingMove[] {
+    return this.db.prepare("SELECT * FROM device_login_moves WHERE account_id=? ORDER BY device_id, tool").all(accountId).map((r) => this.toMove(r));
+  }
+
   /**
    * Opens a move. The same account with the same kind (automatic or manual) keeps its delivery id, so a
    * repeated request does not invalidate the delivery the device may already be acking. A different
-   * account, or the owner asking by hand for what an automatic move targets, is a new delivery.
+   * account, or an admin asking by hand for what an automatic move targets, is a new delivery.
    */
   setPendingMove(deviceId: string, tool: DeviceLoginProvider, accountId: string, manual: boolean, nowMs: number): PendingMove {
     const existing = this.getPendingMove(deviceId, tool);
@@ -510,7 +404,7 @@ export class DeviceLoginStore {
     });
   }
 
-  /** What the live devices of an owner use, so "an account another device already uses" can be found. */
+  /** What the live devices of an owner use. */
   listOwnerAssignments(ownerUserId: string): AssignmentRow[] {
     return this.db.prepare(
       `SELECT a.* FROM device_login_assignments a JOIN device_login_devices d ON d.device_id = a.device_id
@@ -518,40 +412,22 @@ export class DeviceLoginStore {
     ).all(ownerUserId).map((r) => this.toAssignment(r));
   }
 
-  isHolder(deviceId: string, accountId: string): boolean {
-    return !!this.db.prepare("SELECT 1 AS x FROM device_login_holders WHERE device_id=? AND account_id=?").get(deviceId, accountId);
+  /** How many live devices of the whole instance are bound to each account. */
+  bindingCounts(): Map<string, number> {
+    const counts = new Map<string, number>();
+    for (const r of this.db.prepare(
+      `SELECT a.account_id AS account_id, COUNT(*) AS n FROM device_login_assignments a JOIN device_login_devices d ON d.device_id = a.device_id
+       WHERE d.revoked_at IS NULL GROUP BY a.account_id`,
+    ).all()) counts.set(r.account_id as string, r.n as number);
+    return counts;
   }
 
   /**
-   * Revokes a device in one transaction: the device is marked revoked, and every account it held
-   * either needs a rotation (Claude and Codex: the next refresh rotates the tokens, due now) or,
-   * when the provider does not rotate its refresh token (Google), needs a new login.
+   * Revokes a device. Its refresh lease is the caller's to hand over. No refresh token ever stays on a
+   * device, so there is nothing to rotate: the logins it held are access tokens that end by themselves.
    */
-  revokeDevice(deviceId: string, nowMs: number): { rotating: string[]; needsLogin: string[] } {
-    return this.tx(() => {
-      this.db.prepare(
-        `INSERT INTO device_login_devices (device_id, user_id, last_seen_at, revoked_at) VALUES (?, '', ?, ?)
-         ON CONFLICT(device_id) DO UPDATE SET revoked_at=excluded.revoked_at`,
-      ).run(deviceId, nowMs, nowMs);
-      const held = this.db.prepare("SELECT account_id FROM device_login_holders WHERE device_id=?")
-        .all(deviceId).map((r) => r.account_id as string);
-      const rotating: string[] = [];
-      const needsLogin: string[] = [];
-      for (const id of held) {
-        const account = this.getAccount(id);
-        if (!account) continue;
-        this.setNeedsRotate(id, true);
-        if (REFRESH_TOKEN_ROTATES[account.provider]) {
-          this.setPending(id, nowMs);
-          rotating.push(id);
-        } else {
-          this.setState(id, "needs_login");
-          this.clearPending(id);
-          needsLogin.push(id);
-        }
-      }
-      return { rotating, needsLogin };
-    });
+  revokeDevice(deviceId: string, nowMs: number): void {
+    this.db.prepare("UPDATE device_login_devices SET revoked_at=?, revoked_key_id=key_id WHERE device_id=?").run(nowMs, deviceId);
   }
 
   // ---- device keys (issued by the device-key flow, kept in the Core key table) ----

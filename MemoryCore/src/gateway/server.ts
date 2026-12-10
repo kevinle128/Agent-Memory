@@ -68,7 +68,7 @@ import type { SeedProgress } from "../core/seed/types.js";
 import { handleV2Route, errorEnvelope, makeRequestId } from "./v2-router.js";
 import type { V2RouterDeps } from "./v2-router.js";
 import { handleV3MetaRoute, V3_PREFIX } from "../metadata/router/v3-meta-router.js";
-import { readDeviceLoginConfig, startDeviceLogins, type DeviceLoginService } from "../device-logins/index.js";
+import { deviceLoginsFlagOn, poolPortOf, readDeviceLoginConfig, startDeviceLogins, type DeviceLoginService } from "../device-logins/index.js";
 import { DeviceCaptureService } from "../device-capture/service.js";
 import { DeviceCaptureStore, captureDbPath } from "../device-capture/store.js";
 import { DEVICE_HTTP_PREFIX, DeviceGateway } from "../device-logins/gateway-glue.js";
@@ -550,6 +550,8 @@ export class TdaiGateway {
       rawSvc.setSubscriptionPoolHooks({
         onAccountChanged: (changedInstanceId, change) => this.subscriptionPoolScheduler?.syncAccount(changedInstanceId, change),
         codexClientVersion: readSubscriptionPoolConfig().codexClientVersion,
+        // The device logins serve one instance (see startDeviceLoginsIfEnabled); only its pool tokens are refreshed by Devices.
+        devicesRefreshTokens: deviceLoginsFlagOn() && instanceId === (this.config.instanceId ?? "default"),
         // Detached: the first model list call must not delay the save that created the source.
         onSourceAttached: (groupId) => {
           void apiRequestStorage.exit(() => rawSvc.refreshSourceModels({ group_id: groupId })).catch((err) => {
@@ -854,7 +856,8 @@ export class TdaiGateway {
     );
     // The metadata store creates the file and its tables first, so both connections see one schema.
     await this.ensureMetadataStore(instanceId);
-    const service = await startDeviceLogins({ dbPath, config, log: this.logger });
+    const meta = await this.ensureMetadataService(instanceId);
+    const service = await startDeviceLogins({ dbPath, config, pool: poolPortOf(meta), log: this.logger });
     this.deviceLogins = service;
     const capture = this.startDeviceCapture(dbPath, config.keyring, instanceId);
     this.deviceGateway = new DeviceGateway({

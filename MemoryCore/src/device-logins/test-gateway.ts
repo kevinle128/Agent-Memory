@@ -1,9 +1,14 @@
 /**
- * Shared set-up for the device channel tests: a real metadata store with real users and keys, the
- * gateway glue, an HTTP server with the upgrade, and a WebSocket client.
+ * Shared set-up for the device channel tests: a real metadata store with real users, teams, pools and
+ * keys, the gateway glue, an HTTP server with the upgrade, and a WebSocket client.
+ *
+ * Alice is the admin of team A and Carol a plain member of it; Bob is the admin of team B. Each team has a
+ * pool of every provider. `seedLogin` adds a pool account to the team of a client.
  */
 
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -13,23 +18,38 @@ import { MetadataService } from "../metadata/service/metadata-service.js";
 import { SqliteMetadataStore } from "../metadata/store/sqlite-adapter.js";
 import { DeviceCaptureService, type L0Row } from "../device-capture/service.js";
 import { DeviceCaptureStore, captureDbPath } from "../device-capture/store.js";
+import type { DeviceLoginConfig } from "./config.js";
 import { DeviceGateway } from "./gateway-glue.js";
+import { deviceIdOf } from "./identity.js";
 import type { ServerMessage } from "./messages.js";
-import { MemoryRefreshKeys } from "./refresh-keys.js";
+import { poolPortOf, type PoolPort } from "./pool-port.js";
+import { MemoryRefreshKeys, type RefreshKeys } from "./refresh-keys.js";
 import { DeviceLoginService } from "./service.js";
 import { DeviceLoginStore } from "./store.js";
-import { claudeBlob, testConfig } from "./test-fixtures.js";
+import { testConfig } from "./test-fixtures.js";
 
 export const INSTANCE = "default";
 export const BEARER = "Bearer gateway-secret";
 export const ID = "claude:a@x.com";
 
+const POOL_AGENTS = [
+  { agent_source: "claude-code", protocol: "anthropic", display_name: "Claude Code" },
+  { agent_source: "codex", protocol: "openai-responses", display_name: "Codex" },
+] as const;
+
+const POOL_PROVIDER = { claude: "claude", codex: "codex", agy: "antigravity" } as const;
+
+/** The install id the test client sends for a user key: one install per key unless a test names another. */
+export const installOf = (userKey: string): string => `inst-${createHash("sha1").update(userKey).digest("hex").slice(0, 12)}`;
+
 export interface Client {
+  userId: string;
+  deviceId: string;
   ws: WebSocket;
   frames: ServerMessage[];
   send(m: unknown): void;
   waitFor(type: string): Promise<ServerMessage>;
-  closed: Promise<{ code: number }>;
+  closed: Promise<{ code: number; reason: string }>;
 }
 
 let cleanup: Array<() => Promise<void> | void> = [];
@@ -39,7 +59,7 @@ export async function runCleanup(): Promise<void> {
   cleanup = [];
 }
 
-export async function setup() {
+export async function setup(opts: { pool?: (real: PoolPort) => PoolPort; keys?: RefreshKeys; config?: Partial<DeviceLoginConfig> } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), "dl-gw-"));
   const file = path.join(dir, "metadata.db");
   const metaStore = new SqliteMetadataStore(file);
@@ -53,6 +73,17 @@ export async function setup() {
   const adminId = await mkUser("root", "system_admin");
   const userA = await mkUser("alice");
   const userB = await mkUser("bob");
+  const userC = await mkUser("carol");
+  // Team A: alice (admin) and carol (member). Team B: bob (admin). Each team has a pool of every provider.
+  const teamOf: Record<string, string> = {};
+  for (const [name, owner, members] of [["team-a", userA, [[userA, "admin"], [userC, "member"]]], ["team-b", userB, [[userB, "admin"]]]] as const) {
+    const team = await metaStore.createTeam({ name, owner_user_id: owner });
+    teamOf[name] = team.team_id;
+    for (const [user, role] of members) await metaStore.addTeamMember({ team_id: team.team_id, user_id: user, role });
+    for (const provider of ["claude", "codex", "antigravity"] as const) await meta.enableSubscriptionPool(team.team_id, provider, [...POOL_AGENTS]);
+  }
+  const poolGroup = async (teamId: string, provider: string) =>
+    (await metaStore.listInstanceUpstreamGroups({ mode: "subscription_pool", team_id: teamId }, [])).find((g) => g.name === `${provider} subscription pool`)!.group_id;
   // Only the issuing path marks a key as a device key; the caller there is a system admin.
   const deviceKey = (userId: string, name: string) =>
     (meta as unknown as { createUserKey(u: string, i: object, admin?: boolean): ReturnType<MetadataService["createUserKey"]> })
@@ -61,6 +92,7 @@ export async function setup() {
     a1: await deviceKey(userA, "laptop"),
     a2: await deviceKey(userA, "desktop"),
     b1: await deviceKey(userB, "bob-laptop"),
+    c1: await deviceKey(userC, "carol-laptop"),
     // A device key whose owner is a system admin: it must still act for itself only.
     adminDevice: await deviceKey(adminId, "admin-laptop"),
     aDefault: (await metaStore.getDefaultUserKey(userA))!,
@@ -70,10 +102,11 @@ export async function setup() {
     aNamed: await meta.createUserKey(userA, { name: "paseo:evil" }),
   };
 
-  const config = testConfig();
-  const store = new DeviceLoginStore(file, config.keyring);
+  const config = testConfig(opts.config);
+  const store = new DeviceLoginStore(file);
   store.init();
-  const service = new DeviceLoginService(store, new MemoryRefreshKeys(), config, { info: () => {}, warn: () => {} });
+  const realPool = poolPortOf(meta);
+  const service = new DeviceLoginService(store, opts.keys ?? new MemoryRefreshKeys(), config, { info: () => {}, warn: () => {} }, opts.pool ? opts.pool(realPool) : realPool);
   await service.start();
   // The capture history shares the file, as in Core; the L0 sink is a map here.
   const captureStore = new DeviceCaptureStore(captureDbPath(file), config.keyring);
@@ -116,9 +149,13 @@ export async function setup() {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  const connect = (userKey: string, headers: Record<string, string> = {}) => new Promise<Client>((resolve, reject) => {
+  /**
+   * Opens the channel. The client sends a heartbeat with every Client Type installed, unless `tools` says
+   * otherwise (`null`: no heartbeat at all). The install id is the key's own unless a header names another.
+   */
+  const connect = (userKey: string, headers: Record<string, string> = {}, o: { tools?: string[] | null } = {}) => new Promise<Client>((resolve, reject) => {
     const ws = new WebSocket(`ws://127.0.0.1:${port}/v1/devices/connect`, {
-      headers: { authorization: BEARER, "x-tdai-service-id": INSTANCE, "x-tdai-user-key": userKey, ...headers },
+      headers: { authorization: BEARER, "x-tdai-service-id": INSTANCE, "x-tdai-user-key": userKey, "x-tdai-install-id": installOf(userKey), ...headers },
     });
     const frames: ServerMessage[] = [];
     const waiters: Array<{ type: string; fn: (m: ServerMessage) => void }> = [];
@@ -128,19 +165,26 @@ export async function setup() {
       if (w >= 0) waiters.splice(w, 1)[0]!.fn(m);
       else frames.push(m);
     });
-    const closed = new Promise<{ code: number }>((r) => ws.on("close", (code) => r({ code })));
+    const closed = new Promise<{ code: number; reason: string }>((r) => ws.on("close", (code, reason) => r({ code, reason: reason.toString() })));
     ws.on("error", reject);
     ws.on("unexpected-response", (_req, res) => reject(new Error(`status ${res.statusCode}`)));
-    ws.on("open", () => resolve({
-      ws, frames, closed,
-      send: (m) => ws.send(JSON.stringify(m)),
-      waitFor: (type) => new Promise((res, rej) => {
-        const hit = frames.findIndex((f) => f.type === type);
-        if (hit >= 0) return res(frames.splice(hit, 1)[0]!);
-        const t = setTimeout(() => rej(new Error(`no ${type}`)), 3000);
-        waiters.push({ type, fn: (m) => { clearTimeout(t); res(m); } });
-      }),
-    }));
+    ws.on("open", () => {
+      const record = store.resolveDeviceKey(userKey, Date.now());
+      const install = headers["x-tdai-install-id"] ?? installOf(userKey);
+      const client: Client = {
+        userId: record?.userId ?? "", deviceId: record ? deviceIdOf(record.userId, install) : "",
+        ws, frames, closed,
+        send: (m) => ws.send(JSON.stringify(m)),
+        waitFor: (type) => new Promise((res, rej) => {
+          const hit = frames.findIndex((f) => f.type === type);
+          if (hit >= 0) return res(frames.splice(hit, 1)[0]!);
+          const t = setTimeout(() => rej(new Error(`no ${type}`)), 3000);
+          waiters.push({ type, fn: (m) => { clearTimeout(t); res(m); } });
+        }),
+      };
+      if (o.tools !== null) client.send({ type: "heartbeat", tools: o.tools ?? ["claude", "codex", "agy"] });
+      resolve(client);
+    });
   });
 
   /** POST to a device HTTP route; the answer is the standard envelope {code, message, data}. */
@@ -150,7 +194,10 @@ export async function setup() {
       const h: Record<string, string | number> = {
         authorization: BEARER, "x-tdai-service-id": INSTANCE, "content-type": "application/json", "content-length": Buffer.byteLength(json), ...headers,
       };
-      if (userKey) h["x-tdai-user-key"] = userKey;
+      if (userKey) {
+        h["x-tdai-user-key"] = userKey;
+        if (!("x-tdai-install-id" in h)) h["x-tdai-install-id"] = installOf(userKey);
+      }
       const req = http.request({ host: "127.0.0.1", port, path: route, method: "POST", headers: h }, (res) => {
         let raw = "";
         res.on("data", (c) => { raw += c; });
@@ -166,10 +213,52 @@ export async function setup() {
     return { status: r.status, body: r.body.code === 0 ? { ...(r.body.data ?? {}) } : { error: code, ...(r.body.data ?? {}) } };
   };
 
-  return { service, store, meta, keys, userA, userB, port, connect, revoke, api, capture, captureStore, l0 };
-}
+  // A second connection writes pool rows the way the pool itself would, with ids the tests choose.
+  const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
+  const raw = new DatabaseSync(file);
+  raw.exec("PRAGMA busy_timeout = 5000");
+  cleanup.push(() => raw.close());
+  const teams = { a: teamOf["team-a"]!, b: teamOf["team-b"]! };
+  type Seed = {
+    expiresAt?: number; status?: string; enabled?: boolean; exhaustedUntil?: number | null; windows?: unknown[]; thresholdPct?: number;
+    access?: string; refresh?: string; label?: string; projectId?: string;
+  };
+  /**
+   * Adds a pool account of the team of `who` (a client, a user id or "a"/"b"). The id names the tool: `claude:x@x.com`
+   * is an account with the email x@x.com. The pool is read again at once, so its refresh is armed.
+   */
+  const seedLogin = async (who: Client | string, id: string, tool: "claude" | "codex" | "agy" = "claude", over: Seed = {}) => {
+    const userId = typeof who === "string" ? who : who.userId;
+    const teamId = who === "a" || who === "b" ? teams[who] : [userA, userC].includes(userId) ? teams.a : teams.b;
+    const email = id.includes(":") ? id.split(":")[1]! : id;
+    const now = new Date().toISOString();
+    raw.prepare(
+      `INSERT INTO meta_upstream_subscription_account
+        (account_id, group_id, provider, display_name, account_label, enabled, status, access_token, refresh_token, token_expires_at,
+         provider_account_id, project_id, usage_json, exhausted_until, threshold_pct, version, created_at, updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)`,
+    ).run(
+      id, await poolGroup(teamId, POOL_PROVIDER[tool]), POOL_PROVIDER[tool], id, over.label ?? `${email} Max`, over.enabled === false ? 0 : 1, over.status ?? "active",
+      over.access ?? `at-${id}`, over.refresh ?? `rt-${id}`, over.expiresAt ?? Date.now() + 8 * 3600_000, `pa-${id}`, over.projectId ?? null,
+      JSON.stringify({ windows: over.windows ?? [] }), over.exhaustedUntil ?? null, over.thresholdPct ?? 95, now, now,
+    );
+    await service.syncPool();
+  };
+  /** Changes columns of a pool row, like a usage check, a proxy report or an admin would. */
+  const setAccount = (id: string, patch: Record<string, string | number | null>) => {
+    const cols = Object.keys(patch);
+    raw.prepare(`UPDATE meta_upstream_subscription_account SET ${cols.map((c) => `${c} = ?`).join(", ")}, version = version + 1 WHERE account_id = ?`)
+      .run(...cols.map((c) => patch[c]!), id);
+  };
+  const account = (id: string) => raw.prepare("SELECT * FROM meta_upstream_subscription_account WHERE account_id = ?").get(id) as Record<string, unknown> | undefined;
+  /** The Device id of a user key's own install. */
+  const dev = (userKey: string): string => {
+    const record = store.resolveDeviceKey(userKey, Date.now());
+    return deviceIdOf(record!.userId, installOf(userKey));
+  };
+  const devices = { a1: dev(keys.a1.key_value), a2: dev(keys.a2.key_value), b1: dev(keys.b1.key_value), c1: dev(keys.c1.key_value), admin: dev(keys.adminDevice.key_value) };
 
-export const upload = (base: number, blob = claudeBlob(Date.now() + 8 * 3600_000)) =>
-  ({ type: "upload", account: ID, base_version: base, blob, provider: "claude", email: "a@x.com" });
+  return { service, store, meta, file, config, keys, userA, userB, userC, teams, devices, port, connect, revoke, api, capture, captureStore, l0, seedLogin, setAccount, account, dev, raw };
+}
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));

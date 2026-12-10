@@ -1,12 +1,13 @@
 /**
  * In-memory registry of the devices connected to this Core: device id -> socket handle,
- * last heartbeat and the account in use per tool. Presence is a hint; commands go only
- * to a device that has a socket here.
+ * last heartbeat, the account in use per tool, the installed Client Types and the count of live CLI
+ * processes per Client Type. Presence is a hint; commands go only to a device that has a socket here.
  */
 
 import type { ServerMessage } from "./messages.js";
 
 export type ToolName = "claude" | "codex" | "agy";
+export type SessionCounts = Partial<Record<ToolName, number>>;
 
 export interface DeviceConnection {
   deviceId: string;
@@ -25,6 +26,12 @@ interface Entry {
   /** Core time minus device time (ms), smoothed over the heartbeats; null until the device sent its clock. */
   clockOffsetMs: number | null;
   accounts: Partial<Record<ToolName, string>>;
+  /** Installed Client Types from the newest heartbeat; empty until the first one. */
+  tools: ToolName[];
+  /** Live CLI processes per Client Type that sent a provider request. */
+  sessions: SessionCounts;
+  /** When the session counts last changed or a heartbeat showed a live session (ms). */
+  activeAtMs: number;
 }
 
 export class DeviceRegistry {
@@ -37,6 +44,7 @@ export class DeviceRegistry {
     const old = this.entries.get(conn.deviceId);
     this.entries.set(conn.deviceId, {
       conn, os: old?.os ?? "", lastSeenMs: nowMs, clockOffsetMs: old?.clockOffsetMs ?? null, accounts: old?.accounts ?? {},
+      tools: old?.tools ?? [], sessions: old?.sessions ?? {}, activeAtMs: old?.activeAtMs ?? 0,
     });
     return old && old.conn !== conn ? old.conn : null;
   }
@@ -49,12 +57,49 @@ export class DeviceRegistry {
     return true;
   }
 
-  heartbeat(deviceId: string, nowMs: number, update?: { os?: string; accounts?: Partial<Record<ToolName, string>> }): void {
+  heartbeat(
+    deviceId: string,
+    nowMs: number,
+    update?: { os?: string; accounts?: Partial<Record<ToolName, string>>; tools?: ToolName[]; sessions?: SessionCounts },
+  ): void {
     const e = this.entries.get(deviceId);
     if (!e) return;
     e.lastSeenMs = nowMs;
     if (update?.os) e.os = update.os;
     if (update?.accounts) e.accounts = { ...update.accounts };
+    if (update?.tools) e.tools = [...update.tools];
+    if (update?.sessions) this.setSessions(deviceId, update.sessions, nowMs);
+  }
+
+  /**
+   * Sets the live CLI process counts. Returns the Client Types that went from no session to a session,
+   * so the caller can ask a refresh that was waiting for one.
+   */
+  setSessions(deviceId: string, counts: SessionCounts, nowMs: number): ToolName[] {
+    const e = this.entries.get(deviceId);
+    if (!e) return [];
+    const started = (["claude", "codex", "agy"] as ToolName[]).filter((t) => (counts[t] ?? 0) > 0 && (e.sessions[t] ?? 0) === 0);
+    const changed = (["claude", "codex", "agy"] as ToolName[]).some((t) => (counts[t] ?? 0) !== (e.sessions[t] ?? 0));
+    e.sessions = { ...counts };
+    if (changed || Object.values(counts).some((n) => (n ?? 0) > 0)) e.activeAtMs = nowMs;
+    return started;
+  }
+
+  /** Installed Client Types the device reported; empty when it sent none (nothing is pushed then). */
+  toolsOf(deviceId: string): ToolName[] {
+    return this.entries.get(deviceId)?.tools ?? [];
+  }
+
+  /**
+   * Of these devices, the online ones that have a live session of `tool`, the most recently active first.
+   * A device leaves the list when its socket closes, because its entry is removed.
+   */
+  withSession(deviceIds: Iterable<string>, tool: ToolName, nowMs: number): string[] {
+    return [...new Set(deviceIds)]
+      .map((id) => ({ id, e: this.entries.get(id) }))
+      .filter((x): x is { id: string; e: Entry } => !!x.e && nowMs - x.e.lastSeenMs <= this.heartbeatTimeoutMs && (x.e.sessions[tool] ?? 0) > 0)
+      .sort((a, b) => b.e.activeAtMs - a.e.activeAtMs || a.id.localeCompare(b.id))
+      .map((x) => x.id);
   }
 
   /**
@@ -89,13 +134,6 @@ export class DeviceRegistry {
       .filter(([, e]) => nowMs - e.lastSeenMs <= this.heartbeatTimeoutMs)
       .map(([deviceId, e]) => ({ deviceId, userId: e.conn.userId, lastSeenMs: e.lastSeenMs, accounts: e.accounts }))
       .sort((a, b) => b.lastSeenMs - a.lastSeenMs);
-  }
-
-  /** Ids of the owner's online devices that use the account for some tool. */
-  usersOf(accountId: string, ownerUserId: string, nowMs: number): string[] {
-    return this.online(nowMs)
-      .filter((d) => d.userId === ownerUserId && Object.values(d.accounts).includes(accountId))
-      .map((d) => d.deviceId);
   }
 
   /** Devices whose last heartbeat is too old: the channel is dead even if the socket is open. */

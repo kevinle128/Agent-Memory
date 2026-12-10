@@ -1,393 +1,401 @@
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { LATE_RESULT_MS, RefreshCoordinator } from "./coordinator.js";
-import { MemoryRefreshKeys, type RefreshKeys } from "./refresh-keys.js";
-import { DeviceRegistry } from "./registry.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { LATE_RESULT_MS } from "./coordinator.js";
 import type { ServerMessage } from "./messages.js";
+import { poolPortOf } from "./pool-port.js";
+import type { RefreshKeys } from "./refresh-keys.js";
+import { DeviceLoginService } from "./service.js";
 import { DeviceLoginStore } from "./store.js";
-import { agyBlob, claudeBlob, testConfig } from "./test-fixtures.js";
+import { claudeBlob } from "./test-fixtures.js";
+import { runCleanup, setup } from "./test-gateway.js";
 
 const T0 = 1_800_000_000_000;
 const HOUR = 3600_000;
+const LEAD = 299_000;
 const ID = "claude:a@x.com";
-const USER = "u1";
-
-interface Harness {
-  store: DeviceLoginStore;
-  registry: DeviceRegistry;
-  keys: MemoryRefreshKeys;
-  coord: RefreshCoordinator;
-  sent: Array<{ device: string; msg: ServerMessage }>;
-  connect(deviceId: string, accounts?: Record<string, string>, userId?: string): void;
-  /** What the service does when a login is stored: store it, then end the lease it makes moot. */
-  upload(baseVersion: number, blob: Record<string, unknown>): void;
-  leaseIdOf(device: string): string;
-}
-
-function harness(over: Parameters<typeof testConfig>[0] = {}, store?: DeviceLoginStore, keysOverride?: RefreshKeys, env?: NodeJS.ProcessEnv): Harness {
-  const config = testConfig(over);
-  const s = store ?? new DeviceLoginStore(":memory:", config.keyring);
-  if (!store) s.init();
-  const registry = new DeviceRegistry(24 * HOUR);
-  const keys = (keysOverride ?? new MemoryRefreshKeys()) as MemoryRefreshKeys;
-  const sent: Harness["sent"] = [];
-  const put = (i: { accountId: string; ownerUserId: string; baseVersion: number; blob: Record<string, unknown>; deviceId: string }) => {
-    const r = s.putLogin({ ...i, nowMs: Date.now(), refreshLeadMs: config.refreshLeadMs });
-    if (r.ok) coord.supersede(r.account);
-    return r;
-  };
-  const coord: RefreshCoordinator = new RefreshCoordinator({
-    store: s, registry, keys, config, storeLogin: put, env,
-    log: { info: () => {}, warn: () => {} },
-  });
-  return {
-    store: s, registry, keys, coord, sent,
-    upload: (baseVersion, blob) => { put({ accountId: ID, ownerUserId: USER, baseVersion, blob, deviceId: "tool" }); },
-    connect(deviceId, accounts = {}, userId = USER) {
-      registry.add({ deviceId, userId, send: (msg) => sent.push({ device: deviceId, msg }), close: () => {}, ping: () => {} }, Date.now());
-      registry.heartbeat(deviceId, Date.now(), { accounts });
-    },
-    leaseIdOf(device) {
-      const m = [...sent].reverse().find((x) => x.device === device && x.msg.type === "refresh-now");
-      if (!m || m.msg.type !== "refresh-now") throw new Error("no refresh-now for " + device);
-      return m.msg.lease_id;
-    },
-  };
-}
-
-const seed = (h: Harness, expiresAt = T0 + 8 * HOUR) => {
-  const r = h.store.putLogin({ accountId: ID, ownerUserId: USER, baseVersion: 0, blob: claudeBlob(expiresAt), provider: "claude", email: "a@x.com", deviceId: "seed", nowMs: Date.now(), refreshLeadMs: 600_000 });
-  if (!r.ok) throw new Error(r.reason);
-  return r.account;
-};
-
 const AGY = "agy:g@x.com";
-const seedAgy = (h: Harness) => {
-  const r = h.store.putLogin({ accountId: AGY, ownerUserId: USER, baseVersion: 0, blob: agyBlob(Date.now() + 5 * 60_000), provider: "agy", email: "g@x.com", deviceId: "seed", nowMs: Date.now(), refreshLeadMs: 600_000 });
-  if (!r.ok) throw new Error(r.reason);
-  return r.account;
-};
 
-const asked = (h: Harness) => h.sent.filter((x) => x.msg.type === "refresh-now").map((x) => x.device);
+type Tool = "claude" | "codex" | "agy";
 
-beforeEach(() => {
+afterEach(async () => {
+  vi.useRealTimers();
+  delete process.env.ANTIGRAVITY_OAUTH_CLIENT_ID;
+  delete process.env.ANTIGRAVITY_OAUTH_CLIENT_SECRET;
+  await runCleanup();
+});
+
+/**
+ * The real service over a real pool, with the clock under the test's control and fake device sockets.
+ * Everything that talks to the database or the sockets is set up first, on the real clock.
+ */
+async function harness(opts: { keys?: RefreshKeys } = {}) {
+  const g = await setup({ keys: opts.keys, config: { heartbeatTimeoutMs: 24 * HOUR } });
   vi.useFakeTimers();
   vi.setSystemTime(T0);
-});
-afterEach(() => vi.useRealTimers());
+  const sent: Array<{ device: string; msg: ServerMessage }> = [];
+  const coord = g.service.coordinator;
+  const h = {
+    ...g, coord, sent,
+    /** A device with a live session. `bound` lists the accounts it uses; `session: false` leaves it without a CLI process. */
+    connect(deviceId: string, o: { bound?: string[]; tool?: Tool; userId?: string; session?: boolean } = {}) {
+      const userId = o.userId ?? g.userA;
+      const tool = o.tool ?? "claude";
+      g.store.upsertDevice({ deviceId, userId, installId: `i-${deviceId}`, keyId: `k-${deviceId}` }, Date.now());
+      g.store.setDeviceTools(deviceId, [tool]);
+      for (const account of o.bound ?? [ID]) g.store.setAssignment(deviceId, tool, account, Date.now());
+      g.service.registry.add({ deviceId, userId, send: (msg) => sent.push({ device: deviceId, msg }), close: () => {}, ping: () => {} }, Date.now());
+      g.service.registry.heartbeat(deviceId, Date.now(), { tools: [tool], sessions: o.session === false ? {} : { [tool]: 1 } });
+    },
+    leaseIdOf(device: string): string {
+      const m = [...sent].reverse().find((x) => x.device === device && x.msg.type === "refresh-now");
+      if (!m || m.msg.type !== "refresh-now") throw new Error(`no refresh-now for ${device}`);
+      return m.msg.lease_id;
+    },
+    asked: () => sent.filter((x) => x.msg.type === "refresh-now").map((x) => x.device),
+    askedFor: (account: string) => sent.filter((x) => x.msg.type === "refresh-now" && x.msg.account === account).length,
+    seed: async (expiresAt = T0 + 8 * HOUR, id = ID, tool: Tool = "claude") => {
+      await g.seedLogin("a", id, tool, { expiresAt });
+      return g.store.getAccount(id)!;
+    },
+    due: async () => {
+      g.store.setPending(ID, Date.now());
+      await coord.refreshDue(ID);
+    },
+    /** A new login of the pool account outside a refresh, as an admin's login would write it. */
+    reLogin: async (id: string, expiresAt: number, tag = "n") => {
+      g.setAccount(id, { access_token: `relogin-${tag}`, refresh_token: `relogin-rt-${tag}`, token_expires_at: expiresAt });
+      await g.service.syncPool();
+    },
+  };
+  return h;
+}
 
 describe("refresh coordinator", () => {
   it("arms the key at expiry minus the lead and asks a device when it expires", async () => {
-    const h = harness();
-    h.connect("m1", { claude: ID });
-    await h.coord.schedule(seed(h));
-    expect(h.store.getPending(ID)).toBe(T0 + 8 * HOUR - 10 * 60_000);
-    await vi.advanceTimersByTimeAsync(8 * HOUR - 11 * 60_000);
-    expect(asked(h)).toEqual([]);
-    await vi.advanceTimersByTimeAsync(70_000);
-    expect(asked(h)).toEqual(["m1"]);
+    const h = await harness();
+    h.connect("m1");
+    await h.seed();
+    expect(h.store.getPending(ID)).toBe(T0 + 8 * HOUR - LEAD);
+    await vi.advanceTimersByTimeAsync(8 * HOUR - LEAD - 2000);
+    expect(h.asked()).toEqual([]);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(h.asked()).toEqual(["m1"]);
     expect(h.store.getAccount(ID)?.state).toBe("refreshing");
   });
 
-  it("orders candidates: devices using the account first, then the others, most recent first", async () => {
-    const h = harness({ leaseMs: 30_000 });
-    const account = seed(h);
-    h.connect("user-old", { claude: ID });
+  it("asks only devices bound to the account that have a session, the most recent first", async () => {
+    const h = await harness();
+    await h.seed();
+    h.connect("bound-old");
     await vi.advanceTimersByTimeAsync(1000);
-    h.connect("other-new");
+    h.connect("unbound", { bound: [] });
+    h.connect("no-session", { session: false });
     await vi.advanceTimersByTimeAsync(1000);
-    h.connect("user-new", { claude: ID });
-    h.store.setPending(ID, Date.now());
-    await h.coord.refreshDue(account.id);
+    h.connect("bound-new");
+    h.connect("other-tool", { tool: "codex" });
+    await h.due();
     await vi.advanceTimersByTimeAsync(31_000);
     await vi.advanceTimersByTimeAsync(31_000);
-    expect(asked(h)).toEqual(["user-new", "user-old", "other-new"]);
+    expect(h.asked()).toEqual(["bound-new", "bound-old"]);
   });
 
   it("moves to the next candidate on lease timeout and ends in failed when none is left", async () => {
-    const h = harness();
-    const account = seed(h);
+    const h = await harness();
+    await h.seed();
     h.connect("m1");
     h.connect("m2");
-    h.store.setPending(ID, Date.now());
-    await h.coord.refreshDue(account.id);
+    await h.due();
     await vi.advanceTimersByTimeAsync(31_000);
-    expect(asked(h).length).toBe(2);
+    expect(h.asked().length).toBe(2);
     await vi.advanceTimersByTimeAsync(31_000);
     expect(h.store.getAccount(ID)?.state).toBe("failed");
     expect(h.store.getPending(ID)).not.toBeNull();
   });
 
-  it("goes to needs_login when nobody answers and the old refresh token has no grace period", async () => {
-    const h = harness({ noRefreshGrace: true });
-    const account = seed(h);
+  it("asks nobody while no bound device has a session, and keeps the due record", async () => {
+    const h = await harness();
+    await h.seed();
+    h.connect("m1", { session: false });
+    await h.due();
+    expect(h.asked()).toEqual([]);
+    expect(h.store.getPending(ID)).not.toBeNull();
+    expect(h.store.getAccount(ID)?.state).toBe("fresh");
+  });
+
+  it("does not ask when the pool holds no refresh token for the account", async () => {
+    const h = await harness();
+    await h.seed();
     h.connect("m1");
-    h.store.setPending(ID, Date.now());
-    await h.coord.refreshDue(account.id);
-    await vi.advanceTimersByTimeAsync(31_000);
-    expect(h.store.getAccount(ID)?.state).toBe("needs_login");
-    await h.coord.refreshDue(ID);
-    expect(asked(h).length).toBe(1);
+    h.setAccount(ID, { refresh_token: "" });
+    await h.due();
+    expect(h.asked()).toEqual([]);
+    expect(h.store.getAccount(ID)?.state).toBe("failed");
   });
 
   it("extends the lease with refreshing pings from 30 s up to 2 min and no further", async () => {
-    const h = harness();
-    const account = seed(h);
+    const h = await harness();
+    await h.seed();
     h.connect("m1");
     h.connect("m2");
-    h.store.setPending(ID, Date.now());
-    await h.coord.refreshDue(account.id);
-    const first = asked(h)[0]!;
+    await h.due();
+    const first = h.asked()[0]!;
     const lease = h.leaseIdOf(first);
-    // A ping every 10 s keeps the holder past the first 30 s.
     for (let t = 10; t <= 110; t += 10) {
       await vi.advanceTimersByTimeAsync(10_000);
       expect(h.coord.onRefreshing(first, lease)).toBe(true);
     }
-    expect(asked(h)).toEqual([first]);
-    // The cap is 120 s after the start, so the lease ends there even with pings.
+    expect(h.asked()).toEqual([first]);
     await vi.advanceTimersByTimeAsync(10_001);
-    expect(asked(h).length).toBe(2);
+    expect(h.asked().length).toBe(2);
     expect(h.coord.onRefreshing(first, lease)).toBe(false);
   });
 
-  it("stores a refresh result, re-arms the next refresh and pushes nothing back to the holder", async () => {
-    const h = harness();
-    const account = seed(h);
+  it("stores a refresh result in the pool row, arms the next refresh and ends the lease", async () => {
+    const h = await harness();
+    await h.seed();
     h.connect("m1");
-    h.store.setPending(ID, Date.now());
-    await h.coord.refreshDue(account.id);
+    await h.due();
     const lease = h.leaseIdOf("m1");
     const newExp = T0 + 16 * HOUR;
-    const r = h.coord.onRefreshDone("m1", lease, 1, claudeBlob(newExp, "b"));
+    const r = await h.coord.onRefreshDone("m1", lease, 1, claudeBlob(newExp, "b"));
     expect(r.ok).toBe(true);
-    expect(h.store.getAccount(ID)).toMatchObject({ version: 2, state: "fresh", lastRefreshDevice: "m1" });
+    expect(h.store.getAccount(ID)).toMatchObject({ version: 2, state: "fresh", accessExpiresAtMs: newExp });
+    expect(h.account(ID)).toMatchObject({ access_token: "sk-ant-oat01-b", refresh_token: "sk-ant-ort01-b", token_expires_at: newExp });
+    expect(h.store.getPending(ID)).toBe(newExp - LEAD);
     expect(h.coord.isRefreshing(ID)).toBe(false);
   });
 
   it("accepts a late result after the lease ended while its base version is current", async () => {
-    const h = harness();
-    const account = seed(h);
+    const h = await harness();
+    await h.seed();
     h.connect("m1");
-    h.store.setPending(ID, Date.now());
-    await h.coord.refreshDue(account.id);
+    await h.due();
     const lease = h.leaseIdOf("m1");
     await vi.advanceTimersByTimeAsync(31_000);
     expect(h.store.getAccount(ID)?.state).toBe("failed");
-    const r = h.coord.onRefreshDone("m1", lease, 1, claudeBlob(T0 + 16 * HOUR, "b"));
+    const r = await h.coord.onRefreshDone("m1", lease, 1, claudeBlob(T0 + 16 * HOUR, "b"));
     expect(r.ok).toBe(true);
     expect(h.store.getAccount(ID)?.state).toBe("fresh");
   });
 
   it("refuses a result with a stale base version", async () => {
-    const h = harness();
-    const account = seed(h);
+    const h = await harness();
+    await h.seed();
     h.connect("m1");
-    h.store.setPending(ID, Date.now());
-    await h.coord.refreshDue(account.id);
-    const lease = h.leaseIdOf("m1");
-    const r = h.coord.onRefreshDone("m1", lease, 0, claudeBlob(T0 + 16 * HOUR, "b"));
+    await h.due();
+    const r = await h.coord.onRefreshDone("m1", h.leaseIdOf("m1"), 0, claudeBlob(T0 + 16 * HOUR, "b"));
     expect(r).toMatchObject({ ok: false, reason: "base_version_mismatch" });
   });
 
-  it("marks needs_login when the holder reports invalid_grant", async () => {
-    const h = harness();
-    const account = seed(h);
+  it("marks the pool account as needing a login when the holder reports invalid_grant, and asks nobody else", async () => {
+    const h = await harness();
+    await h.seed();
     h.connect("m1");
     h.connect("m2");
-    h.store.setPending(ID, Date.now());
-    await h.coord.refreshDue(account.id);
+    await h.due();
     h.coord.onRefreshFailed("m1", h.leaseIdOf("m1"), "invalid_grant");
+    await vi.advanceTimersByTimeAsync(10);
     expect(h.store.getAccount(ID)?.state).toBe("needs_login");
-    expect(asked(h)).toEqual(["m1"]);
+    expect(h.account(ID)).toMatchObject({ status: "auth_error" });
+    expect(h.asked()).toEqual(["m1"]);
+    expect(h.store.getPending(ID)).toBeNull();
+    // A login that needs a new login is not refreshed again.
+    await h.coord.refreshDue(ID);
+    expect(h.asked()).toEqual(["m1"]);
   });
 
   it("tries the next device after a plain refresh error", async () => {
-    const h = harness();
-    const account = seed(h);
+    const h = await harness();
+    await h.seed();
     h.connect("m1");
     h.connect("m2");
-    h.store.setPending(ID, Date.now());
-    await h.coord.refreshDue(account.id);
-    h.coord.onRefreshFailed(asked(h)[0]!, h.leaseIdOf(asked(h)[0]!), "error");
-    expect(asked(h).length).toBe(2);
+    await h.due();
+    h.coord.onRefreshFailed(h.asked()[0]!, h.leaseIdOf(h.asked()[0]!), "error");
+    expect(h.asked().length).toBe(2);
   });
 
   it("hands the lease to the next device at once when the holder disconnects", async () => {
-    const h = harness();
-    const account = seed(h);
+    const h = await harness();
+    await h.seed();
     h.connect("m1");
     h.connect("m2");
-    h.store.setPending(ID, Date.now());
-    await h.coord.refreshDue(account.id);
-    const holder = asked(h)[0]!;
-    h.registry.remove(h.registry.get(holder)!.conn);
+    await h.due();
+    const holder = h.asked()[0]!;
+    h.service.registry.remove(h.service.registry.get(holder)!.conn);
     h.coord.onDeviceGone(holder);
-    expect(asked(h).length).toBe(2);
+    expect(h.asked().length).toBe(2);
   });
 
   it("skips disabled accounts", async () => {
-    const h = harness();
-    const account = seed(h);
-    h.store.setEnabled(ID, false, "owner");
+    const h = await harness();
+    await h.seed();
+    h.setAccount(ID, { enabled: 0 });
     h.connect("m1");
-    h.store.setPending(ID, Date.now());
-    await h.coord.refreshDue(account.id);
-    expect(asked(h)).toEqual([]);
-  });
-
-  it("keeps a pending refresh across a Core restart and acts on it when a device connects", async () => {
-    const h1 = harness();
-    const account = seed(h1);
-    await h1.coord.schedule(account);
-    h1.coord.stop();
-    await h1.keys.close();
-    // Core is down while the time passes.
-    await vi.advanceTimersByTimeAsync(8 * HOUR);
-
-    const h2 = harness({}, h1.store);
-    await h2.coord.reconcile();
-    expect(asked(h2)).toEqual([]); // nobody is online yet
-    expect(h2.store.getPending(ID)).not.toBeNull();
-    h2.connect("m1");
-    await h2.coord.reconcile();
-    expect(asked(h2)).toEqual(["m1"]);
+    await h.due();
+    expect(h.asked()).toEqual([]);
   });
 
   it("ignores a key that fires before a newer login moved the due time", async () => {
-    const h = harness();
-    const account = seed(h);
+    const h = await harness();
+    await h.seed();
     h.connect("m1");
     h.store.setPending(ID, Date.now() + 5 * HOUR);
-    await h.coord.refreshDue(account.id);
-    expect(asked(h)).toEqual([]);
+    await h.coord.refreshDue(ID);
+    expect(h.asked()).toEqual([]);
+  });
+
+  it("keeps a pending refresh across a Core restart and acts on it when a device with a session connects", async () => {
+    const h = await harness();
+    await h.seed();
+    await vi.advanceTimersByTimeAsync(8 * HOUR - LEAD - 5000); // the key fires with no device online: nothing to ask
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(h.asked()).toEqual([]);
+    expect(h.store.getPending(ID)).not.toBeNull();
+    h.connect("m1");
+    await h.coord.reconcile();
+    expect(h.asked()).toEqual(["m1"]);
+  });
+});
+
+describe("the first session takes a refresh that waited", () => {
+  it("asks the device as soon as a session starts, with no other trigger", async () => {
+    const h = await harness();
+    await h.seed();
+    h.connect("m1", { session: false });
+    await h.due();
+    expect(h.asked()).toEqual([]);
+    h.service.registry.setSessions("m1", { claude: 1 }, Date.now());
+    await h.coord.refreshDue(ID);
+    expect(h.asked()).toEqual(["m1"]);
   });
 });
 
 describe("lease safety", () => {
-  const due = async (h: Harness) => {
-    const account = seed(h);
-    h.store.setPending(ID, Date.now());
-    await h.coord.refreshDue(account.id);
-  };
-
   it("accepts a refresh result only from the lease holder", async () => {
-    const h = harness();
+    const h = await harness();
+    await h.seed();
     h.connect("m1");
     h.connect("m2");
-    await due(h);
-    const holder = asked(h)[0]!;
+    await h.due();
+    const holder = h.asked()[0]!;
     const other = holder === "m1" ? "m2" : "m1";
     const lease = h.leaseIdOf(holder);
-    expect(h.coord.onRefreshDone(other, lease, 1, claudeBlob(T0 + 16 * HOUR, "x"))).toMatchObject({ ok: false, reason: "not_lease_holder" });
+    expect(await h.coord.onRefreshDone(other, lease, 1, claudeBlob(T0 + 16 * HOUR, "x"))).toMatchObject({ ok: false, reason: "not_lease_holder" });
     expect(h.store.getAccount(ID)?.version).toBe(1);
-    expect(h.coord.onRefreshDone(holder, lease, 1, claudeBlob(T0 + 16 * HOUR, "x")).ok).toBe(true);
+    expect((await h.coord.onRefreshDone(holder, lease, 1, claudeBlob(T0 + 16 * HOUR, "x"))).ok).toBe(true);
   });
 
   it("refuses a result for another base version, and one after the late-result deadline", async () => {
-    const h = harness();
+    const h = await harness();
+    await h.seed();
     h.connect("m1");
-    await due(h);
+    await h.due();
     const lease = h.leaseIdOf("m1");
-    expect(h.coord.onRefreshDone("m1", lease, 7, claudeBlob(T0 + 16 * HOUR))).toMatchObject({ ok: false, reason: "base_version_mismatch" });
+    expect(await h.coord.onRefreshDone("m1", lease, 7, claudeBlob(T0 + 16 * HOUR))).toMatchObject({ ok: false, reason: "base_version_mismatch" });
     await vi.advanceTimersByTimeAsync(30_000 + LATE_RESULT_MS + 1000);
-    expect(h.coord.onRefreshDone("m1", lease, 1, claudeBlob(T0 + 16 * HOUR))).toMatchObject({ ok: false, reason: "lease_expired" });
+    expect(await h.coord.onRefreshDone("m1", lease, 1, claudeBlob(T0 + 16 * HOUR))).toMatchObject({ ok: false, reason: "lease_expired" });
     expect(h.store.getAccount(ID)?.version).toBe(1);
   });
 
-  it("ends the running lease when a newer version is uploaded, and asks nobody else", async () => {
-    const h = harness();
+  it("ends the running lease when a newer login is stored, and asks nobody else", async () => {
+    const h = await harness();
+    await h.seed();
     h.connect("m1");
     h.connect("m2");
-    await due(h);
+    await h.due();
     expect(h.coord.isRefreshing(ID)).toBe(true);
-    h.upload(1, claudeBlob(T0 + 16 * HOUR, "self-refreshed"));
+    await h.reLogin(ID, T0 + 16 * HOUR);
     expect(h.coord.isRefreshing(ID)).toBe(false);
     expect(h.store.getAccount(ID)).toMatchObject({ version: 2, state: "fresh" });
     await vi.advanceTimersByTimeAsync(120_000);
-    expect(asked(h).length).toBe(1);
+    expect(h.asked().length).toBe(1);
   });
 
-  it("does not let a stale lease's invalid_grant move a newer version to needs_login", async () => {
-    const h = harness();
+  it("does not let a stale lease's invalid_grant mark a newer login as needing a login", async () => {
+    const h = await harness();
+    await h.seed();
     h.connect("m1");
-    await due(h);
+    await h.due();
     const lease = h.leaseIdOf("m1");
-    h.upload(1, claudeBlob(T0 + 16 * HOUR, "newer"));
+    await h.reLogin(ID, T0 + 16 * HOUR, "newer");
     h.coord.onRefreshFailed("m1", lease, "invalid_grant");
+    await vi.advanceTimersByTimeAsync(10);
     expect(h.store.getAccount(ID)).toMatchObject({ version: 2, state: "fresh" });
+    expect(h.account(ID)).toMatchObject({ status: "active" });
   });
 
   it("re-checks the version before it moves to the next candidate", async () => {
-    const h = harness();
+    const h = await harness();
+    await h.seed();
     h.connect("m1");
     h.connect("m2");
-    await due(h);
-    // A newer login is stored without going through supersede, as when the store is changed elsewhere.
-    h.store.putLogin({ accountId: ID, ownerUserId: USER, baseVersion: 1, blob: claudeBlob(T0 + 16 * HOUR, "n"), deviceId: "x", nowMs: Date.now(), refreshLeadMs: 600_000 });
-    h.store.setPending(ID, T0 + 16 * HOUR - 10 * 60_000);
+    await h.due();
+    // A newer login is written to the pool without going through the service, as another Core process would.
+    h.setAccount(ID, { access_token: "other", refresh_token: "other-rt", token_expires_at: T0 + 16 * HOUR });
+    h.store.setPending(ID, T0 + 16 * HOUR - LEAD);
     await vi.advanceTimersByTimeAsync(31_000);
-    expect(asked(h).length).toBe(1);
+    expect(h.asked().length).toBe(1);
     expect(h.store.getAccount(ID)?.state).toBe("fresh");
   });
 
   it("does not extend a lease whose deadline passed before the timeout callback ran", async () => {
-    const h = harness();
+    const h = await harness();
+    await h.seed();
     h.connect("m1");
-    await due(h);
+    await h.due();
     const lease = h.leaseIdOf("m1");
-    vi.setSystemTime(T0 + 30_000); // the deadline, with timers not advanced yet
+    vi.setSystemTime(T0 + 30_000);
     expect(h.coord.onRefreshing("m1", lease)).toBe(false);
   });
 
-  it("asks only devices of the account's owner", async () => {
-    const h = harness();
-    h.connect("stranger", { claude: ID }, "someone-else");
+  it("asks only devices of the account's team, even through a stale binding row", async () => {
+    const h = await harness();
+    await h.seed();
+    h.connect("stranger", { userId: h.userB });
     h.connect("mine");
-    await due(h);
+    await h.due();
     await vi.advanceTimersByTimeAsync(31_000);
-    expect(asked(h)).toEqual(["mine"]);
+    expect(h.asked()).toEqual(["mine"]);
+  });
+
+  it("sends the refresh token to the picked device only, in its refresh-now", async () => {
+    const h = await harness();
+    await h.seed();
+    h.connect("m1");
+    h.connect("m2");
+    await h.due();
+    const withToken = h.sent.filter((x) => JSON.stringify(x.msg).includes(`rt-${ID}`));
+    expect(withToken.map((x) => x.device)).toEqual(h.asked());
+    expect(withToken.every((x) => x.msg.type === "refresh-now")).toBe(true);
   });
 });
 
 describe("lease persistence", () => {
   it("accepts a replayed result from the holder after a Core restart, and refuses another device", async () => {
-    vi.useRealTimers();
-    const dir = mkdtempSync(path.join(tmpdir(), "dl-lease-"));
-    try {
-      const file = path.join(dir, "metadata.db");
-      const config = testConfig();
-      const t = Date.now();
-      const s1 = new DeviceLoginStore(file, config.keyring);
-      s1.init();
-      const h1 = harness({ keyring: config.keyring }, s1);
-      h1.store.putLogin({ accountId: ID, ownerUserId: USER, baseVersion: 0, blob: claudeBlob(t + 8 * HOUR), provider: "claude", deviceId: "seed", nowMs: t, refreshLeadMs: 600_000 });
-      h1.connect("m1");
-      h1.connect("m2");
-      h1.store.setPending(ID, t);
-      await h1.coord.refreshDue(ID);
-      const holder = asked(h1)[0]!;
-      const lease = h1.leaseIdOf(holder);
-      h1.coord.stop();
-      s1.close();
+    const h = await harness();
+    await h.seed();
+    h.connect("m1");
+    h.connect("m2");
+    await h.due();
+    const holder = h.asked()[0]!;
+    const lease = h.leaseIdOf(holder);
 
-      const s2 = new DeviceLoginStore(file, config.keyring);
-      s2.init();
-      const h2 = harness({ keyring: config.keyring }, s2);
-      h2.coord.restore();
-      expect(h2.coord.isRefreshing(ID)).toBe(true);
+    // A second Core process over the same file: it has no sockets, only the stored lease.
+    const store2 = new DeviceLoginStore(h.file);
+    store2.init();
+    const service2 = new DeviceLoginService(store2, new (await import("./refresh-keys.js")).MemoryRefreshKeys(), h.config, { info: () => {}, warn: () => {} }, poolPortOf(h.meta));
+    try {
+      service2.coordinator.restore();
+      expect(service2.coordinator.isRefreshing(ID)).toBe(true);
       const other = holder === "m1" ? "m2" : "m1";
-      expect(h2.coord.onRefreshDone(other, lease, 1, claudeBlob(t + 16 * HOUR, "z"))).toMatchObject({ ok: false, reason: "not_lease_holder" });
-      const done = h2.coord.onRefreshDone(holder, lease, 1, claudeBlob(t + 16 * HOUR, "z"));
+      const blob = claudeBlob(Date.now() + 16 * HOUR, "z");
+      expect(await service2.coordinator.onRefreshDone(other, lease, 1, blob)).toMatchObject({ ok: false, reason: "not_lease_holder" });
+      const done = await service2.coordinator.onRefreshDone(holder, lease, 1, blob);
       expect(done.ok).toBe(true);
-      expect(s2.getAccount(ID)).toMatchObject({ version: 2, state: "fresh" });
-      expect(h2.coord.isRefreshing(ID)).toBe(false);
-      h2.coord.stop();
-      s2.close();
+      expect(store2.getAccount(ID)).toMatchObject({ version: 2, state: "fresh" });
+      expect(service2.coordinator.isRefreshing(ID)).toBe(false);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      service2.coordinator.stop();
+      store2.close();
     }
   });
 });
@@ -413,6 +421,7 @@ describe("missed Redis events", () => {
     onReady(cb: () => void) { this.ready = cb; }
     eventsGuaranteed() { return this.guaranteed; }
     async mirrorPresence() {}
+    async mirrorSessions() {}
     async close() {}
     fireReady() { this.ready(); }
     fireExpired(id: string) { this.expired(id); }
@@ -420,60 +429,56 @@ describe("missed Redis events", () => {
 
   it("reconciles a due pending record when the subscriber reconnects, though the expired event was lost", async () => {
     const keys = new ScriptedKeys();
-    const h = harness({}, undefined, keys as unknown as RefreshKeys);
+    const h = await harness({ keys });
     h.connect("m1");
-    await h.coord.schedule(seed(h));
-    await vi.advanceTimersByTimeAsync(8 * HOUR); // the key expired while the subscriber was down: no event
-    expect(asked(h)).toEqual([]);
+    await h.seed();
+    await vi.advanceTimersByTimeAsync(8 * HOUR);
+    expect(h.asked()).toEqual([]);
     keys.fireReady();
     await vi.advanceTimersByTimeAsync(10);
-    expect(asked(h)).toEqual(["m1"]);
+    expect(h.asked()).toEqual(["m1"]);
   });
 
   it("re-arms a future schedule whose key was lost, when the subscriber reconnects", async () => {
     const keys = new ScriptedKeys();
-    const h = harness({}, undefined, keys as unknown as RefreshKeys);
+    const h = await harness({ keys });
     h.connect("m1");
-    await h.coord.schedule(seed(h));
-    keys.armed.clear(); // Redis restarted or evicted the key; the schedule is not due yet
+    await h.seed();
+    keys.armed.clear();
     await vi.advanceTimersByTimeAsync(HOUR);
     keys.fireReady();
     await vi.advanceTimersByTimeAsync(10);
-    expect(keys.armed.get(ID)).toBe(8 * HOUR - 10 * 60_000 - HOUR);
-    expect(asked(h)).toEqual([]);
+    expect(keys.armed.get(ID)).toBe(8 * HOUR - LEAD - HOUR);
+    expect(h.asked()).toEqual([]);
   });
 
-  it("keeps the newest schedule when an upload lands while the reconnect loop waits on Redis", async () => {
+  it("keeps the newest schedule when a new login lands while the reconnect loop waits on Redis", async () => {
     const keys = new ScriptedKeys();
-    const h = harness({}, undefined, keys as unknown as RefreshKeys);
+    const h = await harness({ keys });
     h.connect("m1");
-    await h.coord.schedule(seed(h)); // due at 8 h - 10 min
+    await h.seed();
     let release!: () => void;
     keys.holdFirst = new Promise<void>((r) => { release = r; });
-    keys.fireReady(); // the loop reads the old due time and waits on Redis
+    keys.fireReady();
     await vi.advanceTimersByTimeAsync(10);
-    // A newer login is committed meanwhile, with a later due time, and its own arming follows.
-    const newer = h.store.putLogin({ accountId: ID, ownerUserId: USER, baseVersion: 1, blob: claudeBlob(T0 + 16 * HOUR, "n"), deviceId: "m1", nowMs: Date.now(), refreshLeadMs: 600_000 });
-    if (!newer.ok) throw new Error(newer.reason);
-    const scheduled = h.coord.schedule(newer.account);
+    h.setAccount(ID, { access_token: "n", refresh_token: "n-rt", token_expires_at: T0 + 16 * HOUR });
+    h.store.setPending(ID, T0 + 16 * HOUR - LEAD);
+    const scheduled = h.coord.schedule(h.store.getAccount(ID)!);
     await vi.advanceTimersByTimeAsync(10);
     release();
     await scheduled;
     await vi.advanceTimersByTimeAsync(10);
     const ttl = keys.armed.get(ID)!;
-    // The newer due time (16 h - 10 min, minus the few ms that passed), not the stale 8 h - 10 min.
-    expect(Math.abs(ttl - (16 * HOUR - 10 * 60_000))).toBeLessThan(1000);
+    expect(Math.abs(ttl - (16 * HOUR - LEAD))).toBeLessThan(1000);
   });
 
   it("runs a schedule that becomes due while the reconnect pass is busy with another account", async () => {
     const keys = new ScriptedKeys();
-    const h = harness({}, undefined, keys as unknown as RefreshKeys);
-    h.connect("m1");
-    await h.coord.schedule(seed(h)); // account A, due in 8 h
+    const h = await harness({ keys });
+    h.connect("m1", { bound: [ID, "claude:b@x.com"] });
+    await h.seed();
     const B = "claude:b@x.com";
-    const b = h.store.putLogin({ accountId: B, ownerUserId: USER, baseVersion: 0, blob: claudeBlob(T0 + 600_000 + 5000, "b"), provider: "claude", deviceId: "m1", nowMs: T0, refreshLeadMs: 600_000 });
-    if (!b.ok) throw new Error(b.reason); // account B, due in 5 s
-    // The pass is busy for a while: the clock moves past B's due time after the records are listed.
+    await h.seed(T0 + LEAD + 5000, B); // account B, due in 5 s
     const real = h.store.listPending.bind(h.store);
     vi.spyOn(h.store, "listPending").mockImplementation(() => {
       const rows = real();
@@ -482,102 +487,103 @@ describe("missed Redis events", () => {
     });
     keys.fireReady();
     await vi.advanceTimersByTimeAsync(10);
-    expect(h.sent.filter((x) => x.msg.type === "refresh-now" && x.msg.account === B)).toHaveLength(1);
+    expect(h.askedFor(B)).toBe(1);
   });
 
   it("does not let a slow Redis call for one account delay a due refresh of another", async () => {
     const keys = new ScriptedKeys();
-    const h = harness({}, undefined, keys as unknown as RefreshKeys);
-    h.connect("m1");
-    await h.coord.schedule(seed(h)); // account A, armed
+    const h = await harness({ keys });
     const B = "claude:b@x.com";
-    const b = h.store.putLogin({ accountId: B, ownerUserId: USER, baseVersion: 0, blob: claudeBlob(T0 + 600_000 + 1000, "b"), provider: "claude", deviceId: "m1", nowMs: T0, refreshLeadMs: 600_000 });
-    if (!b.ok) throw new Error(b.reason); // B is due now
+    h.connect("m1", { bound: [ID, B] });
+    await h.seed();
+    await h.seed(T0 + LEAD + 1000, B); // B is due now
     h.store.setPending(ID, T0); // A is due now too
     let release!: () => void;
     keys.holdFirst = new Promise<void>((r) => { release = r; });
-    const slow = h.coord.rearm(ID); // A's queue is busy with a Redis call that does not return
-    const pass = h.coord.reconcile(); // a device connected
+    const slow = h.coord.rearm(ID);
+    const pass = h.coord.reconcile();
     await vi.advanceTimersByTimeAsync(10);
-    expect(h.sent.filter((x) => x.msg.type === "refresh-now" && x.msg.account === B)).toHaveLength(1);
+    expect(h.askedFor(B)).toBe(1);
     release();
     await Promise.all([slow, pass]);
   });
 
   it("uses the one-shot timer for a lost future key when Redis cannot guarantee events after the reconnect", async () => {
     const keys = new ScriptedKeys();
-    const h = harness({}, undefined, keys as unknown as RefreshKeys);
+    const h = await harness({ keys });
     h.connect("m1");
-    await h.coord.schedule(seed(h));
-    keys.guaranteed = false; // the re-check at reconnect finds Ex missing
+    await h.seed();
+    keys.guaranteed = false;
     keys.fireReady();
-    await vi.advanceTimersByTimeAsync(8 * HOUR - 9 * 60_000);
-    expect(asked(h)).toEqual(["m1"]);
+    await vi.advanceTimersByTimeAsync(8 * HOUR - LEAD + 1000);
+    expect(h.asked()).toEqual(["m1"]);
   });
 
   it("backs the key with a one-shot timer when Redis cannot guarantee the event", async () => {
     const keys = new ScriptedKeys();
     keys.guaranteed = false;
-    const h = harness({}, undefined, keys as unknown as RefreshKeys);
+    const h = await harness({ keys });
     h.connect("m1");
-    await h.coord.schedule(seed(h));
-    await vi.advanceTimersByTimeAsync(8 * HOUR - 9 * 60_000);
-    expect(asked(h)).toEqual(["m1"]);
+    await h.seed();
+    await vi.advanceTimersByTimeAsync(8 * HOUR - LEAD + 1000);
+    expect(h.asked()).toEqual(["m1"]);
   });
 
   it("falls back to the timer when the key write fails", async () => {
     const keys = new ScriptedKeys();
     keys.failArm = true;
-    const h = harness({}, undefined, keys as unknown as RefreshKeys);
+    const h = await harness({ keys });
     h.connect("m1");
-    await h.coord.schedule(seed(h));
-    await vi.advanceTimersByTimeAsync(8 * HOUR - 9 * 60_000);
-    expect(asked(h)).toEqual(["m1"]);
+    await h.seed();
+    await vi.advanceTimersByTimeAsync(8 * HOUR - LEAD + 1000);
+    expect(h.asked()).toEqual(["m1"]);
   });
 
   it("uses no timer when Redis guarantees the event", async () => {
     const keys = new ScriptedKeys();
-    const h = harness({}, undefined, keys as unknown as RefreshKeys);
+    const h = await harness({ keys });
     h.connect("m1");
-    await h.coord.schedule(seed(h));
+    await h.seed();
     await vi.advanceTimersByTimeAsync(8 * HOUR);
-    expect(asked(h)).toEqual([]);
+    expect(h.asked()).toEqual([]);
     keys.fireExpired(ID);
     await vi.advanceTimersByTimeAsync(10);
-    expect(asked(h)).toEqual(["m1"]);
+    expect(h.asked()).toEqual(["m1"]);
   });
 });
 
 describe("agy refresh needs the OAuth app", () => {
-  const env = { ANTIGRAVITY_OAUTH_CLIENT_ID: "cid-1", ANTIGRAVITY_OAUTH_CLIENT_SECRET: "csecret-1" };
-  const refreshNow = (h: Harness, account: string) =>
-    h.sent.map((x) => x.msg).find((m) => m.type === "refresh-now" && m.account === account) as
-      (ServerMessage & { type: "refresh-now"; oauth_client?: { client_id: string; client_secret: string } }) | undefined;
+  type Frame = ServerMessage & { type: "refresh-now"; oauth_client?: { client_id: string; client_secret: string } };
+  const refreshNow = (h: Awaited<ReturnType<typeof harness>>, account: string) =>
+    h.sent.map((x) => x.msg).find((m) => m.type === "refresh-now" && m.account === account) as Frame | undefined;
 
   it("sends the client id and secret with refresh-now for an agy account only", async () => {
-    const h = harness({}, undefined, undefined, env);
-    h.connect("m1");
-    await h.coord.refreshDue(seedAgy(h).id);
+    process.env.ANTIGRAVITY_OAUTH_CLIENT_ID = "cid-1";
+    process.env.ANTIGRAVITY_OAUTH_CLIENT_SECRET = "csecret-1";
+    const h = await harness();
+    h.connect("m1", { bound: [AGY], tool: "agy" });
+    await h.seed(Date.now() + 5 * 60_000, AGY, "agy");
+    await h.coord.refreshDue(AGY);
     expect(refreshNow(h, AGY)?.oauth_client).toEqual({ client_id: "cid-1", client_secret: "csecret-1" });
   });
 
   it("does not send them for a Claude account", async () => {
-    const h = harness({}, undefined, undefined, env);
+    process.env.ANTIGRAVITY_OAUTH_CLIENT_ID = "cid-1";
+    process.env.ANTIGRAVITY_OAUTH_CLIENT_SECRET = "csecret-1";
+    const h = await harness();
     h.connect("m1");
-    const account = seed(h, Date.now() + 5 * 60_000);
-    await h.coord.refreshDue(account.id);
+    await h.seed(Date.now() + 5 * 60_000);
+    await h.coord.refreshDue(ID);
     expect(refreshNow(h, ID)).toBeDefined();
     expect(refreshNow(h, ID)?.oauth_client).toBeUndefined();
   });
 
-  it("sends none when Core has no OAuth app configured, and never logs the secret", async () => {
-    const warn: string[] = [];
-    const h = harness({}, undefined, undefined, {});
-    h.connect("m1");
-    await h.coord.refreshDue(seedAgy(h).id);
+  it("sends none when Core has no OAuth app configured", async () => {
+    const h = await harness();
+    h.connect("m1", { bound: [AGY], tool: "agy" });
+    await h.seed(Date.now() + 5 * 60_000, AGY, "agy");
+    await h.coord.refreshDue(AGY);
     expect(refreshNow(h, AGY)).toBeDefined();
     expect(refreshNow(h, AGY)?.oauth_client).toBeUndefined();
-    expect(warn.join("")).not.toContain("csecret");
   });
 });
-

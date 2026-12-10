@@ -292,15 +292,6 @@ export function createFakeCore(options: { now?: () => Date } = {}) {
     const acting = text(body.acting_user_id);
     const mine = deviceRows.get(acting) ?? { accounts: [], devices: [] };
     if (action === 'overview') return reply(0, 'ok', mine);
-    if (action === 'account') {
-      const account = mine.accounts.find((x) => x.account === body.account);
-      if (!account) {
-        const elsewhere = [...deviceRows.values()].some((r) => r.accounts.some((x) => x.account === body.account));
-        return elsewhere ? reply(403, 'forbidden: not an account of this user') : reply(404, 'account_not_found: no such account');
-      }
-      account.enabled = body.enabled;
-      return reply(0, 'ok', { account: body.account, enabled: body.enabled });
-    }
     if (action === 'revoke') {
       const device = mine.devices.find((x) => x.device_id === body.device_id);
       if (!device) {

@@ -3,9 +3,10 @@
  *
  * A device proves itself with a device key: a Core user key that the device-key issuing path
  * marked server-side (`kind: "device"`, settable only by a system admin). The key's name grants
- * nothing. The device id is the id of that key and the owner is the key's user; neither comes
- * from a header the caller can choose. A device sends the device key alone, with no gateway Bearer;
- * every other caller of the HTTP routes also sends the Bearer. All send the instance in `x-tdai-service-id`.
+ * nothing. The owner is the key's user. The device is the install of the plugin: it sends its install id in
+ * `x-tdai-install-id` and its id is derived from the owner and that value (see identity.ts), so a new
+ * device key after a new login keeps the same device. A device sends the device key alone, with no gateway
+ * Bearer; every other caller of the HTTP routes also sends the Bearer. All send the instance in `x-tdai-service-id`.
  *
  * This module does not import `ws`; the service is passed in.
  */
@@ -16,6 +17,7 @@ import { CaptureError, type CaptureBatch, type DeviceCaptureService } from "../d
 import { authenticateV3, extractUserKeyHeader } from "../metadata/router/auth.js";
 import type { MetadataService } from "../metadata/service/metadata-service.js";
 import { DEVICE_CHANNEL_PATH, DEVICE_HTTP_PREFIX, DEVICE_REVOKE_PATH } from "./constants.js";
+import { deviceIdOf, INSTALL_ID_PATTERN } from "./identity.js";
 import type { DeviceIdentity, DeviceLoginService } from "./service.js";
 
 export { DEVICE_HTTP_PREFIX, DEVICE_REVOKE_PATH };
@@ -28,11 +30,14 @@ const HISTORY_ROUTES = new Set(["history", "export", "history-info"]);
 
 const KEY_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
+/** Close code of a connect without a usable install id. */
+const CLOSE_INSTALL_ID = 4400;
+
 export interface DeviceGatewayDeps {
   service: DeviceLoginService;
   /** The capture history (the recorder's uploads). Without it the capture routes answer 404. */
   capture?: DeviceCaptureService;
-  /** The one instance whose metadata file holds the logins. */
+  /** The one instance whose metadata file holds the pool and the device state. */
   instanceId: string;
   /** True when the gateway Bearer is right (or auth is off). */
   checkBearer(req: http.IncomingMessage): boolean;
@@ -73,19 +78,27 @@ export class DeviceGateway {
   }
 
   /** The device identity of a request, or null. The key must be a live device key of an existing user. */
-  private async identify(req: http.IncomingMessage): Promise<DeviceIdentity | null> {
+  private async identify(req: http.IncomingMessage): Promise<{ identity: DeviceIdentity | null; installId: string }> {
     const { service, instanceId } = this.deps;
     const userKey = extractUserKeyHeader(req.headers);
     const meta = await this.deps.getMetadataService(instanceId);
     const auth = await authenticateV3(userKey, meta);
-    if (!auth.ok || !auth.ctx?.userId) return null;
+    if (!auth.ok || !auth.ctx?.userId) return { identity: null, installId: "" };
     const record = service.store.resolveDeviceKey(userKey, Date.now());
-    if (!record || record.userId !== auth.ctx.userId || !record.isDevice) return null;
+    if (!record || record.userId !== auth.ctx.userId || !record.isDevice) return { identity: null, installId: "" };
+    const installId = header(req, "x-tdai-install-id");
+    if (!INSTALL_ID_PATTERN.test(installId)) return { identity: null, installId };
     return {
-      deviceId: record.keyId,
-      userId: record.userId,
-      reverify: async () =>
-        (await authenticateV3(userKey, meta)).ok && service.store.resolveDeviceKey(userKey, Date.now())?.keyId === record.keyId,
+      installId,
+      identity: {
+        deviceId: deviceIdOf(record.userId, installId),
+        userId: record.userId,
+        installId,
+        keyId: record.keyId,
+        keyName: record.name,
+        reverify: async () =>
+          (await authenticateV3(userKey, meta)).ok && service.store.resolveDeviceKey(userKey, Date.now())?.keyId === record.keyId,
+      },
     };
   }
 
@@ -93,13 +106,29 @@ export class DeviceGateway {
     // The device key alone proves the device: Core is reachable on the tailnet only, and the gateway Bearer is a
     // secret a device must not hold. The channel is for device keys only, so no other key gets in without it.
     if (header(req, "x-tdai-service-id") !== this.deps.instanceId) return reject(socket, 403, "Forbidden");
-    const identity = await this.identify(req);
-    if (!identity) return reject(socket, 401, "Unauthorized");
+    const { identity, installId } = await this.identify(req);
+    if (!identity) {
+      // A device key with a missing or malformed install id gets a close reason it can read: an HTTP error carries none.
+      // The key itself is checked first, so a caller without a device key learns nothing.
+      if (await this.hasDeviceKey(req)) {
+        return this.deps.service.closeUpgrade(req, socket, head, CLOSE_INSTALL_ID, installId ? "invalid_install_id" : "install_id_required");
+      }
+      return reject(socket, 401, "Unauthorized");
+    }
     this.deps.service.handleUpgrade(req, socket, head, identity);
   }
 
+  private async hasDeviceKey(req: http.IncomingMessage): Promise<boolean> {
+    const { service, instanceId } = this.deps;
+    const userKey = extractUserKeyHeader(req.headers);
+    const auth = await authenticateV3(userKey, await this.deps.getMetadataService(instanceId));
+    if (!auth.ok || !auth.ctx?.userId) return false;
+    const record = service.store.resolveDeviceKey(userKey, Date.now());
+    return !!record && record.userId === auth.ctx.userId && record.isDevice;
+  }
+
   /**
-   * The HTTP routes under /v1/devices/ (all POST): current, assign, move, overview, account, revoke.
+   * The HTTP routes under /v1/devices/ (all POST): current, assign, move, capture, overview, revoke.
    * Every answer is the standard envelope {code, message, data}; an error reads "<error_code>: <text>".
    *
    * The caller is a device (its device key: the device is the key) or a user key. A user key must name
@@ -130,14 +159,11 @@ export class DeviceGateway {
       // The key must still resolve to the same user; otherwise a device key could pass as an ordinary user key.
       if (!callerKey || callerKey.userId !== auth.ctx.userId) return reply(401, "unauthorized", "invalid user key");
       const isDeviceCaller = callerKey.isDevice;
-      // A device key acts for its own device and nothing more: current, assign and move (and the channel). Enabling or
-      // disabling an account, revoking a device and the overview are for a user key that also presents the gateway
-      // Bearer (the Panel and the owner), whoever owns the device key.
+      // A device key acts for its own device and nothing more: current, assign, move and capture (and the channel).
+      // Revoking a device and the overview are for a user key that also presents the gateway Bearer (the Panel
+      // and the owner), whoever owns the device key.
       if (isDeviceCaller && !DEVICE_SELF_ROUTES.has(path)) return reply(403, "forbidden", "a device key acts for its own device only");
       if (!isDeviceCaller && !this.deps.checkBearer(req)) return reply(401, "unauthorized", "missing or wrong gateway token");
-      // A device blocked here (its revoke closed the channel, but Core's key may still be live) gets nothing.
-      // The owner's or an admin's key is not a device key, so the revoke can still be retried with it.
-      if (isDeviceCaller && service.store.isRevoked(callerKey!.keyId)) return reply(403, "device_revoked", "this device was revoked");
       if (HISTORY_ROUTES.has(path) && str("acting_user_id")) return reply(403, "forbidden", "history is read by its owner's own key only");
       // The user whose data this call may touch.
       const acting = str("acting_user_id");
@@ -147,23 +173,27 @@ export class DeviceGateway {
       // The device a device-scoped call is about, checked against the effective user.
       const deviceScoped = async (): Promise<{ deviceId: string } | null> => {
         const named = str("device");
-        let deviceId = "";
         if (isDeviceCaller) {
-          if (named && named !== callerKey!.keyId) { reply(403, "forbidden", "a device key acts for its own device only"); return null; }
-          deviceId = callerKey!.keyId;
-        } else {
-          if (!named) { reply(400, "invalid_param", "device is required"); return null; }
-          deviceId = named;
+          // The id of a device is derived from its owner and its install id; a device key acts for its own device only.
+          if (callerKey!.userId !== effectiveUser) { reply(403, "forbidden", "a device key acts for its own device only"); return null; }
+          const installId = header(req, "x-tdai-install-id");
+          if (!installId) { reply(400, "install_id_required", "x-tdai-install-id is required"); return null; }
+          if (!INSTALL_ID_PATTERN.test(installId)) { reply(400, "invalid_install_id", "bad install id"); return null; }
+          const deviceId = deviceIdOf(callerKey!.userId, installId);
+          if (named && named !== deviceId) { reply(403, "forbidden", "a device key acts for its own device only"); return null; }
+          // A device blocked here (its revoke closed the channel, but Core's key may still be live) gets nothing.
+          if (service.store.isRevoked(deviceId, callerKey!.keyId)) { reply(403, "device_revoked", "this device was revoked"); return null; }
+          // A device that reaches Core only over HTTP still needs a device row for the owner's overview.
+          service.store.upsertDevice({ deviceId, userId: callerKey!.userId, installId, keyId: callerKey!.keyId, name: callerKey!.name.replace(/^paseo:/, "") }, Date.now());
+          return { deviceId };
         }
-        if (!KEY_ID.test(deviceId)) { reply(400, "invalid_device_id", "bad device id"); return null; }
-        const target = service.store.getKeyRecord(deviceId);
+        if (!named) { reply(400, "invalid_param", "device is required"); return null; }
+        if (!KEY_ID.test(named)) { reply(400, "invalid_device_id", "bad device id"); return null; }
+        const target = service.store.getDevice(named);
         if (!target) { reply(404, "device_not_found", "no such device"); return null; }
-        if (!target.isDevice) { reply(400, "not_a_device_key", "that key is not a device key"); return null; }
         if (target.userId !== effectiveUser) { reply(403, "forbidden", "not a device of this user"); return null; }
-        if (service.store.isRevoked(deviceId)) { reply(403, "device_revoked", "this device was revoked"); return null; }
-        // A device that reaches Core only over HTTP still needs a device row for the owner's overview.
-        service.store.upsertDevice(deviceId, target.userId, "", Date.now());
-        return { deviceId };
+        if (target.revokedAt !== null) { reply(403, "device_revoked", "this device was revoked"); return null; }
+        return { deviceId: named };
       };
       const toolOf = (): "claude" | "codex" | "agy" | null => {
         const t = str("tool");
@@ -195,7 +225,7 @@ export class DeviceGateway {
           const d = await deviceScoped();
           if (!d) return;
           const r = service.move(d.deviceId, effectiveUser, tool, email);
-          if (!r.ok) return reply(r.reason === "account_not_found" ? 404 : 409, r.reason, "cannot move to that account");
+          if (!r.ok) return reply(r.reason === "account_not_found" ? 404 : r.reason === "no_permission" ? 403 : 409, r.reason, "cannot move to that account");
           service.sendUse(d.deviceId, tool, r.account, r.deliveryId);
           return ok(useData(tool, r.account, r.deliveryId));
         }
@@ -228,15 +258,6 @@ export class DeviceGateway {
           return ok({ enabled: true });
         case "overview":
           return ok(service.overview(effectiveUser));
-        case "account": {
-          const accountId = str("account");
-          if (!accountId || typeof input.enabled !== "boolean") return reply(400, "invalid_param", "account and enabled are required");
-          const existing = service.store.getAccount(accountId);
-          if (!existing) return reply(404, "account_not_found", "no such account");
-          if (existing.ownerUserId !== effectiveUser) return reply(403, "forbidden", "not an account of this user");
-          service.setAccountEnabled(effectiveUser, accountId, input.enabled, str("reason").slice(0, 200));
-          return ok({ account: accountId, enabled: input.enabled });
-        }
         case "revoke":
           return await this.revoke(reply, ok, { meta, str, effectiveUser, acting, isSystemAdmin: auth.ctx.isSystemAdmin, userId: auth.ctx.userId });
         default:
@@ -249,10 +270,10 @@ export class DeviceGateway {
   }
 
   /**
-   * Revokes a device (the id of its device key). The key's owner or a system admin may call it; with
-   * acting_user_id even an admin may revoke only that user's devices. The channel closes and the
-   * device is blocked first; then the Core key is revoked. Success is reported only when Core
-   * confirms the key is revoked.
+   * Revokes a device (the `device_id` of the overview). The device's owner or a system admin may call it; with
+   * acting_user_id even an admin may revoke only that user's devices. The channel closes and the device is
+   * blocked for its Device Key first; then that Core key is revoked. Success is reported only when Core
+   * confirms the key is revoked. A new login of the same install gets a new key and connects again.
    */
   private async revoke(
     reply: (status: number, code: string, text: string, data?: unknown) => void,
@@ -262,37 +283,35 @@ export class DeviceGateway {
     const { service } = this.deps;
     const deviceId = ctx.str("device_id");
     if (!KEY_ID.test(deviceId)) return reply(400, "invalid_device_id", "bad device id");
+    const device = service.store.getDevice(deviceId);
+    if (!device || !device.userId) return reply(404, "device_not_found", "no such device");
+    const allowed = ctx.acting ? device.userId === ctx.acting : ctx.isSystemAdmin || device.userId === ctx.userId;
+    if (!allowed) return reply(403, "forbidden", "not a device of this user");
+    service.revokeDevice(deviceId);
+    // No refresh token stays on a device, so no account needs a rotation; the fields stay for older Panel pages.
+    const answer = { revoked: true, accounts_to_rotate: [] as string[], accounts_need_login: [] as string[] };
+    if (!device.keyId) return ok(answer);
     let target;
     try {
-      target = service.store.getKeyRecord(deviceId);
+      target = service.store.getKeyRecord(device.keyId);
     } catch {
       return reply(503, "core_unavailable", "cannot read the key table");
     }
-    if (!target) {
-      // The Core key is already gone (pruned, or deleted by an earlier attempt): a known device is still revoked here.
-      const known = service.store.getDevice(deviceId);
-      if (!known || !known.userId) return reply(404, "device_not_found", "no such device");
-      const allowedKnown = ctx.acting ? known.userId === ctx.acting : ctx.isSystemAdmin || known.userId === ctx.userId;
-      if (!allowedKnown) return reply(403, "forbidden", "not a device of this user");
-      const gone = service.revokeDevice(deviceId);
-      return ok({ revoked: true, accounts_to_rotate: gone.rotating, accounts_need_login: gone.needsLogin });
-    }
-    const allowed = ctx.acting ? target.userId === ctx.acting : ctx.isSystemAdmin || target.userId === ctx.userId;
-    if (!allowed) return reply(403, "forbidden", "not a device of this user");
-    if (!target.isDevice) return reply(400, "not_a_device_key", "that key is not a device key");
-    const result = service.revokeDevice(deviceId);
+    // The Core key is already gone (pruned, or deleted by an earlier attempt): the device is revoked here already.
+    if (!target) return ok(answer);
+    if (target.userId !== device.userId || !target.isDevice) return ok(answer);
     // The key is what proves the device, so it goes too, and the answer rests on Core's own state.
-    await ctx.meta.revokeUserKey(deviceId).catch(() => {});
+    await ctx.meta.revokeUserKey(device.keyId).catch(() => {});
     // Core deletes a revoked key, so "confirmed" is: the key is gone or no longer active.
     let confirmed = false;
     try {
-      const after = service.store.getKeyRecord(deviceId);
+      const after = service.store.getKeyRecord(device.keyId);
       confirmed = after === null || after.status !== "active";
     } catch {
       confirmed = false; // the key state could not be read: not confirmed
     }
     // The channel stays blocked either way; on a failure the caller retries the revoke.
     if (!confirmed) return reply(502, "core_key_not_revoked", "the Core key could not be confirmed revoked", { channel_blocked: true });
-    ok({ revoked: true, accounts_to_rotate: result.rotating, accounts_need_login: result.needsLogin });
+    ok(answer);
   }
 }

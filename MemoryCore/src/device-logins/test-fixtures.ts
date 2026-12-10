@@ -7,11 +7,10 @@ export const testConfig = (over: Partial<DeviceLoginConfig> = {}): DeviceLoginCo
   enabled: true,
   keyring: { activeId: "k1", keys: new Map([["k1", randomBytes(32)]]) },
   redisPrefix: "test:dl:",
-  refreshLeadMs: 10 * 60_000,
+  refreshLeadMs: 299_000,
   leaseMs: 30_000,
   leaseMaxMs: 120_000,
   heartbeatTimeoutMs: 45_000,
-  noRefreshGrace: false,
   ...over,
 });
 
