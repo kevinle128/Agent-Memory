@@ -58,7 +58,7 @@ State kept in memory (pending `mem:` confirmations, caches) is not shared; it re
 The Hub is not safe to roll this way (it caches JSON files in memory), so it stays on `Recreate`.
 
 Core stays on `stateBackend: local` in `config/core.yaml`. Core uses Redis only for the device login feature
-(`DEVICE_LOGIN_REDIS_URL`, expiry events of the refresh keys); that feature is off (`DEVICE_LOGINS_ENABLED: "false"`).
+(`DEVICE_LOGIN_REDIS_URL`, expiry events of the refresh keys); that feature is on (`DEVICE_LOGINS_ENABLED: "true"`).
 When it is on, Core pushes the pool logins to Devices and only Devices refresh the pool tokens (see ADR 0004).
 The `redis` pod and its PVC are deployed. The PVCs carry `Prune=false`, so removing one from Git never deletes data.
 
