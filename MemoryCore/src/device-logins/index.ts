@@ -1,10 +1,12 @@
 import type { DeviceLoginConfig } from "./config.js";
 import { createRedisRefreshKeys, MemoryRefreshKeys, type RefreshKeys } from "./refresh-keys.js";
+import type { PoolPort } from "./pool-port.js";
 import type { DeviceLoginService } from "./service.js";
 import { DeviceLoginStore } from "./store.js";
 
-export { readDeviceLoginConfig } from "./config.js";
+export { deviceLoginsFlagOn, readDeviceLoginConfig } from "./config.js";
 export type { DeviceIdentity, DeviceLoginService } from "./service.js";
+export { poolPortOf } from "./pool-port.js";
 
 /**
  * Builds and starts the service on the metadata SQLite file. The service module (and `ws`)
@@ -14,11 +16,13 @@ export type { DeviceIdentity, DeviceLoginService } from "./service.js";
 export async function startDeviceLogins(opts: {
   dbPath: string;
   config: DeviceLoginConfig;
+  /** What the logins write to the pool (see pool-port.ts). */
+  pool: PoolPort;
   log: { info(msg: string): void; warn(msg: string): void };
 }): Promise<DeviceLoginService> {
   const { config, log } = opts;
   const { DeviceLoginService: Service } = await import("./service.js");
-  const store = new DeviceLoginStore(opts.dbPath, config.keyring);
+  const store = new DeviceLoginStore(opts.dbPath);
   store.init();
   let keys: RefreshKeys | undefined;
   let service: DeviceLoginService | undefined;
@@ -29,7 +33,7 @@ export async function startDeviceLogins(opts: {
       log.warn("device-logins: DEVICE_LOGIN_REDIS_URL is not set; refresh timers run in this process only");
       keys = new MemoryRefreshKeys();
     }
-    service = new Service(store, keys, config, log);
+    service = new Service(store, keys, config, log, opts.pool);
     await service.start();
     log.info("device-logins: started");
     return service;

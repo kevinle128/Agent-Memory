@@ -1,23 +1,27 @@
 /**
- * Which account a device uses for a tool. The choice is sticky: a device keeps its account while that
- * account has quota. It moves when the account is exhausted, disabled or needs a login, or when the
- * owner asks for another one by email. The provider's own reply decides whether an account is
- * exhausted (see service.recordQuota), not a usage percentage.
+ * Which Subscription Account a Device uses for a Client Type (the Device Binding).
+ *
+ * A Device Binding is sticky: it keeps its account until that account is Exhausted, disabled or
+ * needs a login, or until an admin makes an Account Switch. The Threshold is ignored for a bound
+ * Device; it only keeps a new Device Binding off an account that is full. A new Device Binding, and
+ * one that moves off an Exhausted account, takes the not-Exhausted account of the pool with the
+ * lowest usage (the highest used percentage over its Quota Windows, the same measure as the proxy).
  *
  * What a device really uses (`getAssignments`) is kept apart from a move that was sent and is not
  * confirmed yet (`getPendingMoves`, one delivery id per move).
  */
 
-import type { DeviceLoginProvider } from "./login-type-check.js";
+import type { DeviceLoginProvider } from "./login-blob.js";
+import { accountExhausted, accountUsage } from "./pool-accounts.js";
 import type { DeviceLoginStore, LoginAccount } from "./store.js";
 
 export type AssignResult =
   /** `deliveryId` is set when the device must move; the device confirms with it. Absent when it already uses the account. */
   | { kind: "use"; account: LoginAccount; deliveryId?: string }
-  /** No account has quota; the earliest reset time among the owner's usable-but-exhausted accounts. */
+  /** No account has quota; the earliest reset time among the pool's usable-but-exhausted accounts. */
   | { kind: "none"; earliestResetAt: number | null };
 
-export type MoveFailure = "account_not_found" | "account_disabled" | "account_needs_login";
+export type MoveFailure = "account_not_found" | "account_disabled" | "account_needs_login" | "no_permission";
 
 export type MoveResult =
   | { ok: true; account: LoginAccount; deliveryId?: string }
@@ -29,12 +33,12 @@ export class AccountAssigner {
     private readonly now: () => number = Date.now,
   ) {}
 
-  /** An account an automatic choice may hand out: enabled, with a working login, and not exhausted. */
+  /** An account an automatic choice may hand out: enabled, with a working login, and not Exhausted. */
   usable(a: LoginAccount, nowMs = this.now()): boolean {
-    return a.enabled && a.state !== "needs_login" && a.exhaustedUntilMs <= nowMs;
+    return a.enabled && a.state !== "needs_login" && !accountExhausted(a, nowMs);
   }
 
-  /** Why the owner may not move to this account, or null. An exhausted account is allowed: the provider decides. */
+  /** Why an admin may not move to this account, or null. An Exhausted account is allowed: the provider decides. */
   moveFailure(a: LoginAccount): MoveFailure | null {
     if (!a.enabled) return "account_disabled";
     if (a.state === "needs_login") return "account_needs_login";
@@ -53,10 +57,24 @@ export class AccountAssigner {
   }
 
   /**
+   * The account for a new Device Binding: not Exhausted, below its Threshold first, then the lowest
+   * usage, then the fewest bound devices, then the id. When every usable account is at its Threshold the
+   * lowest one still serves: a Device is never left without an account while one has quota.
+   */
+  private lowestUsage(usable: LoginAccount[], nowMs: number): LoginAccount {
+    const bound = this.store.bindingCounts();
+    const rank = (a: LoginAccount) => ({ full: accountUsage(a, nowMs) >= a.thresholdPct ? 1 : 0, pct: accountUsage(a, nowMs), n: bound.get(a.id) ?? 0 });
+    return [...usable].sort((x, y) => {
+      const rx = rank(x);
+      const ry = rank(y);
+      return rx.full - ry.full || rx.pct - ry.pct || rx.n - ry.n || x.id.localeCompare(y.id);
+    })[0]!;
+  }
+
+  /**
    * In order: the move already pending for this device if its target is still usable; the device's
-   * current account if it still has quota; an account another device of the same owner uses (the one
-   * most devices use); any other usable account of the owner. With none, nothing moves and the
-   * earliest reset time is returned.
+   * current account while it is enabled and not Exhausted (the Threshold does not move a bound device); the
+   * pool's lowest-usage account. With none, nothing moves and the earliest reset time is returned.
    */
   assign(deviceId: string, ownerUserId: string, tool: DeviceLoginProvider): AssignResult {
     const nowMs = this.now();
@@ -64,7 +82,7 @@ export class AccountAssigner {
     const usable = accounts.filter((a) => this.usable(a, nowMs));
 
     const pending = this.store.getPendingMove(deviceId, tool);
-    // The owner's manual move may target an exhausted account (the provider decides), so it is checked like `move`.
+    // An admin's move may target an Exhausted account (the provider decides), so it is checked like `move`.
     const target = pending && (pending.manual
       ? accounts.find((a) => a.id === pending.accountId && !this.moveFailure(a))
       : usable.find((a) => a.id === pending.accountId));
@@ -75,30 +93,28 @@ export class AccountAssigner {
     if (keep) return { kind: "use", account: keep, ...this.decide(deviceId, tool, keep, false) };
 
     if (usable.length > 0) {
-      const counts = new Map<string, number>();
-      for (const r of this.store.listOwnerAssignments(ownerUserId)) {
-        if (r.tool === tool && r.deviceId !== deviceId) counts.set(r.accountId, (counts.get(r.accountId) ?? 0) + 1);
-      }
-      const byUse = usable.filter((a) => counts.has(a.id)).sort((x, y) => counts.get(y.id)! - counts.get(x.id)! || x.id.localeCompare(y.id));
-      const fresh = (a: LoginAccount) => (a.state === "fresh" ? 0 : 1);
-      const chosen = byUse[0] ?? [...usable].sort((x, y) => fresh(x) - fresh(y) || x.id.localeCompare(y.id))[0]!;
+      const chosen = this.lowestUsage(usable, nowMs);
       return { kind: "use", account: chosen, ...this.decide(deviceId, tool, chosen, false) };
     }
 
     // Nothing usable: a pending automatic move has no valid target any more.
     if (pending) this.store.clearPendingMove(deviceId, tool);
     const resets = accounts
-      .filter((a) => a.enabled && a.state !== "needs_login" && a.exhaustedUntilMs > nowMs)
+      .filter((a) => a.enabled && a.state !== "needs_login" && accountExhausted(a, nowMs) && a.exhaustedUntilMs > nowMs)
       .map((a) => a.exhaustedUntilMs);
     return { kind: "none", earliestResetAt: resets.length > 0 ? Math.min(...resets) : null };
   }
 
-  /** The manual switch: the email must name an enabled account of the same owner for that tool. */
-  move(deviceId: string, ownerUserId: string, tool: DeviceLoginProvider, email: string): MoveResult {
+  /**
+   * The Account Switch: the email must name an enabled account of the Member's pool for that tool, and the
+   * caller must be a system admin or an admin of the account's pool Team (the proxy's rule).
+   */
+  move(deviceId: string, userId: string, tool: DeviceLoginProvider, email: string): MoveResult {
     const wanted = email.trim().toLowerCase();
     if (!wanted) return { ok: false, reason: "account_not_found" };
-    const account = this.store.listAccountsOf(ownerUserId).find((a) => a.provider === tool && a.email === wanted);
+    const account = this.store.listAccountsOf(userId).find((a) => a.provider === tool && a.email === wanted);
     if (!account) return { ok: false, reason: "account_not_found" };
+    if (!this.store.pool.canSwitchAccounts(userId, account.teamId)) return { ok: false, reason: "no_permission" };
     const failure = this.moveFailure(account);
     if (failure) return { ok: false, reason: failure };
     return { ok: true, account, ...this.decide(deviceId, tool, account, true) };

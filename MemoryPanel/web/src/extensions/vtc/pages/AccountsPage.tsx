@@ -71,19 +71,6 @@ export default function AccountsPage() {
     return a ? a.label || a.email : account;
   };
 
-  async function toggle(account: DeviceAccount) {
-    setBusy(account.account);
-    try {
-      await devicesApi.setEnabled(account.account, !account.enabled);
-      tea.notify.success(t(account.enabled ? 'accounts.disable.done' : 'accounts.enable.done'));
-    } catch (err) {
-      reportError(t, err);
-    } finally {
-      setBusy(null);
-      await reload();
-    }
-  }
-
   async function revoke(device: DeviceInfo) {
     setBusy(device.device_id);
     try {
@@ -149,16 +136,6 @@ export default function AccountsPage() {
             <div key={`${d.device_id}-${d.tool}`}>{devices.find((x) => x.device_id === d.device_id)?.name || d.device_id}</div>
           ))
         ),
-    },
-    {
-      key: 'actions',
-      header: t('accounts.col.actions'),
-      width: 110,
-      render: (a: DeviceAccount) => (
-        <Button type="link" disabled={busy === a.account} onClick={() => void toggle(a)}>
-          {t(a.enabled ? 'accounts.disable' : 'accounts.enable')}
-        </Button>
-      ),
     },
   ];
 

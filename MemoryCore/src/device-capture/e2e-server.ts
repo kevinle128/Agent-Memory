@@ -14,6 +14,7 @@ import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { VectorStore } from "../core/store/sqlite/memory-store.js";
 import { DeviceGateway } from "../device-logins/gateway-glue.js";
+import { poolPortOf } from "../device-logins/pool-port.js";
 import { MemoryRefreshKeys } from "../device-logins/refresh-keys.js";
 import { DeviceLoginService } from "../device-logins/service.js";
 import { DeviceLoginStore } from "../device-logins/store.js";
@@ -38,9 +39,9 @@ const deviceKey = await (meta as unknown as { createUserKey(u: string, i: object
 const ownerKey = (await metaStore.getDefaultUserKey(user.user_id))!;
 
 const config = testConfig({ keyring: { activeId: "k1", keys: new Map([["k1", randomBytes(32)]]) } });
-const loginStore = new DeviceLoginStore(metaFile, config.keyring);
+const loginStore = new DeviceLoginStore(metaFile);
 loginStore.init();
-const logins = new DeviceLoginService(loginStore, new MemoryRefreshKeys(), config, { info: () => {}, warn: () => {} });
+const logins = new DeviceLoginService(loginStore, new MemoryRefreshKeys(), config, { info: () => {}, warn: () => {} }, poolPortOf(meta));
 await logins.start();
 
 const memory = new VectorStore(path.join(work, "memory.db"), 0);

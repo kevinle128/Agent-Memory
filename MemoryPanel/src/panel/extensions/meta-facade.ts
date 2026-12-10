@@ -180,9 +180,6 @@ export function createMetaFacade(deps: PanelDeps): MetaFacade {
         });
         return { accounts, devices };
       },
-      async setAccountEnabled(instanceId, userId, account, enabled) {
-        await deviceCall(instanceId, 'account', userId, { account, enabled });
-      },
       async revoke(instanceId, userId, deviceId) {
         await deviceCall(instanceId, 'revoke', userId, { device_id: deviceId });
       },

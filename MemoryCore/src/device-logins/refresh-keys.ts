@@ -18,6 +18,12 @@ export interface RefreshKeys {
   /** False when Redis cannot be trusted to send the expired event (the caller adds its own timer). */
   eventsGuaranteed(): boolean;
   mirrorPresence(deviceId: string, ttlMs: number): Promise<void>;
+  /**
+   * Keeps the Devices bound to an account that have a live session, most recent first, next to the refresh
+   * key. An empty list removes it. This Core also holds the list in memory (commands go only to a device with a
+   * socket here), so the copy is for other readers and never drives a decision.
+   */
+  mirrorSessions(accountId: string, deviceIds: string[], ttlMs: number): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -57,6 +63,13 @@ export class MemoryRefreshKeys implements RefreshKeys {
   }
 
   async mirrorPresence(): Promise<void> {}
+
+  readonly sessionLists = new Map<string, string[]>();
+
+  async mirrorSessions(accountId: string, deviceIds: string[]): Promise<void> {
+    if (deviceIds.length === 0) this.sessionLists.delete(accountId);
+    else this.sessionLists.set(accountId, [...deviceIds]);
+  }
 
   async close(): Promise<void> {
     for (const t of this.timers.values()) clearTimeout(t);
@@ -150,6 +163,12 @@ export class RedisRefreshKeys implements RefreshKeys {
 
   async mirrorPresence(deviceId: string, ttlMs: number): Promise<void> {
     await this.client.set(`${this.prefix}device:${deviceId}`, String(Date.now()), "PX", ttlMs);
+  }
+
+  async mirrorSessions(accountId: string, deviceIds: string[], ttlMs: number): Promise<void> {
+    const key = `${this.prefix}sessions:${accountId}`;
+    if (deviceIds.length === 0) await this.client.del(key);
+    else await this.client.set(key, JSON.stringify(deviceIds), "PX", Math.max(1, Math.floor(ttlMs)));
   }
 
   async close(): Promise<void> {

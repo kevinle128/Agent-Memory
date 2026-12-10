@@ -9,7 +9,11 @@
  *   4. nothing (`null`), and the caller falls back to the client's own login or a 429.
  */
 
-import { windowAppliesToModel, type PoolAccount, type PoolQuotaWindow } from "./types.js";
+import { accountUsagePct, applicableWindows, windowUsage } from "../../../shared/pool-usage.js";
+import type { PoolAccount } from "./types.js";
+
+/** The measure is shared with Memory Core (shared/pool-usage.ts). */
+export { accountUsagePct };
 
 /** A window at this usage has no quota left. */
 const QUOTA_REACHED_PCT = 100;
@@ -21,26 +25,6 @@ export interface Selection {
   kind: SelectionKind;
   /** Cursor value to store after a round-robin pick. Unchanged for the other kinds. */
   nextCursor: number;
-}
-
-/** A window whose reset time has passed counts as reset, whatever percentage was stored. */
-function windowUsage(window: PoolQuotaWindow, now: number): number {
-  if (window.resets_at !== null && window.resets_at <= now) return 0;
-  return window.used_pct;
-}
-
-/** Windows that limit a request for `requestedModel`: the shared ones and the model's own. */
-function applicableWindows(account: PoolAccount, requestedModel: string): PoolQuotaWindow[] {
-  return account.usage.windows.filter((window) => windowAppliesToModel(window, requestedModel));
-}
-
-/** Highest usage over the windows that apply to the request. 0 when the account has no window. */
-export function accountUsagePct(account: PoolAccount, now: number, requestedModel: string): number {
-  let max = 0;
-  for (const window of applicableWindows(account, requestedModel)) {
-    max = Math.max(max, windowUsage(window, now));
-  }
-  return max;
 }
 
 /**

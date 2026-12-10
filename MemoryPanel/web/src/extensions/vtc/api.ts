@@ -57,9 +57,6 @@ export const devicesApi = {
   /** Whether Core has device logins on. When it is off the page shows a notice instead of an error. */
   status: async (): Promise<boolean> => (await call<{ enabled: boolean }>('status', {}, `${EXT}/devices`)).enabled === true,
   overview: () => call<{ accounts: DeviceAccount[]; devices: DeviceInfo[] }>('overview', {}, `${EXT}/devices`),
-  setEnabled: async (account: string, enabled: boolean): Promise<void> => {
-    await call('account', { account, enabled }, `${EXT}/devices`);
-  },
   revoke: async (deviceId: string): Promise<void> => {
     await call('revoke', { device_id: deviceId }, `${EXT}/devices`);
   },

@@ -17,7 +17,6 @@ export interface DevicesRouteDeps {
 }
 
 const emptyBody = z.object({});
-const accountBody = z.object({ account: z.string().min(1).max(256), enabled: z.boolean() });
 const revokeBody = z.object({ device_id: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/) });
 
 function envelope(c: Context, status: number, message: string, data: unknown) {
@@ -29,13 +28,12 @@ const REFUSALS: Record<string, [400 | 403 | 404, string]> = {
   invalid_device_id: [400, 'INVALID_PARAM'],
   not_a_device_key: [400, 'INVALID_PARAM'],
   forbidden: [403, 'FORBIDDEN'],
-  account_not_found: [404, 'ACCOUNT_NOT_FOUND'],
   device_not_found: [404, 'DEVICE_NOT_FOUND'],
 };
 
 /**
- * The account page of the signed-in owner: stored logins with their state and the devices that use
- * them, enable and disable, and revoke of a device. Core is asked as the system user on behalf of the
+ * The account page of the signed-in owner: the pool logins with their state and the devices that use
+ * them, and revoke of a device. Enable and disable of an account is done in the pool screen. Core is asked as the system user on behalf of the
  * signed-in user, so Core checks ownership. Every route is POST. Nothing here ever carries a token.
  */
 export function registerDevicesRoutes(api: Hono, deps: DevicesRouteDeps): void {
@@ -70,11 +68,6 @@ export function registerDevicesRoutes(api: Hono, deps: DevicesRouteDeps): void {
   route('/devices/status', emptyBody, async () => ({ enabled: await meta.devices.status(deps.instanceId) }));
 
   route('/devices/overview', emptyBody, (_input, userId) => meta.devices.overview(deps.instanceId, userId));
-
-  route('/devices/account', accountBody, async (input, userId) => {
-    await meta.devices.setAccountEnabled(deps.instanceId, userId, input.account, input.enabled);
-    return { account: input.account, enabled: input.enabled };
-  });
 
   route('/devices/revoke', revokeBody, async (input, userId) => {
     await meta.devices.revoke(deps.instanceId, userId, input.device_id);

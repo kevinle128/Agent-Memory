@@ -1,23 +1,31 @@
 /**
- * Refresh coordinator. Per account: fresh -> refreshing{device, lease} -> fresh | failed,
+ * Refresh coordinator. Per pool account: fresh -> refreshing{device, lease} -> fresh | failed,
  * plus needs_login. Only the lease holder may call the provider; Core never does.
  *
- * - Trigger: the Redis key `refresh:<account>` expires (see refresh-keys.ts), or a pending
- *   record is found overdue at Core start, at a device connect or when the Redis subscriber
+ * - Trigger: the Redis key `refresh:<account>` expires (see refresh-keys.ts) at `expiry - lead`, or a
+ *   pending record is found overdue at Core start, at a device connect or when the Redis subscriber
  *   reconnects. There is no periodic sweep. When Redis cannot guarantee the event, a one-shot
  *   in-process timer per pending record backs it up.
- * - Candidates: online devices of the account's owner that use the account (most recent first),
- *   then the owner's other online devices. A lease timeout moves to the next candidate.
+ * - Candidates: the online Devices bound to the account that have a live session of its Client Type,
+ *   most recently active first. With none, nothing happens: the first `need-refresh` of a Device (or the
+ *   first session that starts) takes the refresh. A lease timeout or a disconnect moves to the next
+ *   candidate.
  * - A lease is stored in SQLite (holder, base version, deadline), so a refresh result that a
- *   device replays from its journal after a Core restart is still accepted.
+ *   device replays after a Core restart or after its lease ran out is still accepted.
  * - A `refreshing` ping extends the lease by leaseMs, never past leaseMaxMs in total.
+ * - The refresh token goes only in the `refresh-now` message of the picked Device, for one refresh.
  */
 
 import { randomUUID } from "node:crypto";
 import type { DeviceLoginConfig } from "./config.js";
 import type { RefreshKeys } from "./refresh-keys.js";
 import type { DeviceRegistry } from "./registry.js";
-import type { DeviceLoginStore, LeaseRow, LoginAccount, PutLoginResult } from "./store.js";
+import type { DeviceLoginStore, LeaseRow, LoginAccount } from "./store.js";
+
+/** What storing a refreshed login answered; `accountId` names the account of the lease when it is known. */
+export type RefreshStoreResult =
+  | { ok: true; account: LoginAccount }
+  | { ok: false; reason: string; currentVersion?: number };
 
 interface Attempt {
   lease: LeaseRow;
@@ -41,9 +49,11 @@ export class RefreshCoordinator {
       store: DeviceLoginStore;
       registry: DeviceRegistry;
       keys: RefreshKeys;
-      config: Pick<DeviceLoginConfig, "refreshLeadMs" | "leaseMs" | "leaseMaxMs" | "noRefreshGrace">;
-      /** Stores a refreshed login and distributes it; returns the store result. */
-      storeLogin: (input: { accountId: string; ownerUserId: string; baseVersion: number; blob: Record<string, unknown>; deviceId: string }) => PutLoginResult;
+      config: Pick<DeviceLoginConfig, "refreshLeadMs" | "leaseMs" | "leaseMaxMs">;
+      /** Stores a refreshed login in the pool and distributes it; returns the store result. */
+      storeLogin: (input: { accountId: string; baseVersion: number; blob: Record<string, unknown>; deviceId: string }) => Promise<RefreshStoreResult>;
+      /** The provider refused the refresh token of the account: it needs a new login. */
+      markNeedsLogin: (accountId: string) => Promise<void>;
       log: { info(msg: string): void; warn(msg: string): void };
       /** Where the agy OAuth app is read from. Defaults to the process environment. */
       env?: NodeJS.ProcessEnv;
@@ -84,6 +94,12 @@ export class RefreshCoordinator {
     // An account that needs a new login is never refreshed, so it has no due time either.
     if (!account || !account.enabled || account.state === "needs_login") {
       if (account) store.clearPending(accountId);
+      await keys.disarm(accountId).catch(() => {});
+      return;
+    }
+    // The pool does not know when the token ends: there is no time to refresh at.
+    if (account.accessExpiresAtMs <= 0) {
+      store.clearPending(accountId);
       await keys.disarm(accountId).catch(() => {});
       return;
     }
@@ -176,14 +192,13 @@ export class RefreshCoordinator {
     if (account) this.begin(account, new Set());
   }
 
+  /** Bound Devices with a live session of the account's Client Type, most recent first, minus those already asked. */
   private candidates(account: LoginAccount, tried: Set<string>): string[] {
-    const now = Date.now();
-    const users = new Set(this.deps.registry.usersOf(account.id, account.ownerUserId, now));
-    const online = this.deps.registry.online(now)
-      .filter((d) => d.userId === account.ownerUserId && !tried.has(d.deviceId))
-      .map((d) => d.deviceId);
-    // online() is sorted by recency; users go first, keeping that order.
-    return [...online.filter((id) => users.has(id)), ...online.filter((id) => !users.has(id))];
+    const { store } = this.deps;
+    // A Device of a Member outside the account's Team never gets the refresh token, even through a stale binding row.
+    const bound = store.assignmentsOfAccount(account.id).filter((r) => r.tool === account.provider).map((r) => r.deviceId)
+      .filter((id) => { const d = store.getDevice(id); return !!d && store.pool.serves(d.userId, account); });
+    return this.deps.registry.withSession(bound, account.provider, Date.now()).filter((id) => !tried.has(id));
   }
 
   private track(lease: LeaseRow): void {
@@ -196,36 +211,62 @@ export class RefreshCoordinator {
   /**
    * Starts a refresh round with the next candidate. The account, its state and its due time are
    * read again here, so a lease that ended for another reason never moves a newer login on.
+   * `force` names the Device that asked for the refresh itself (`need-refresh`): the due time is not
+   * checked then, because the token it holds has already ended.
    */
-  private begin(fromAccount: LoginAccount, tried: Set<string>): void {
-    const { store, registry, config } = this.deps;
+  private begin(fromAccount: LoginAccount, tried: Set<string>, force?: string): void {
+    const { store } = this.deps;
     const account = store.getAccount(fromAccount.id);
     if (!account || !account.enabled || account.state === "needs_login") return;
-    const due = store.getPending(account.id);
-    // A key can fire a few ms early, so allow one second.
-    if (due === null || due - 1000 > Date.now()) {
-      if (account.state === "refreshing") store.setState(account.id, "fresh");
+    if (!force) {
+      const due = store.getPending(account.id);
+      // A key can fire a few ms early, so allow one second.
+      if (due === null || due - 1000 > Date.now()) {
+        if (account.state === "refreshing") store.setState(account.id, "fresh");
+        return;
+      }
+    }
+    const next = force ?? this.candidates(account, tried)[0];
+    if (!next) {
+      // No Device with a live session is left (or all were tried): the pending record stays, and the next
+      // `need-refresh` or the next session start takes the refresh.
+      if (tried.size > 0) store.setState(account.id, "failed");
+      else if (account.state === "refreshing") store.setState(account.id, "fresh");
       return;
     }
-    const next = this.candidates(account, tried)[0];
-    if (!next) {
-      // Nobody online (or everyone tried): the pending record stays until the next connect.
-      if (tried.size > 0) store.setState(account.id, config.noRefreshGrace ? "needs_login" : "failed");
+    const secret = store.pool.readRefreshSecret(account.id);
+    if (!secret?.refreshToken) {
+      // Nothing to refresh with: the pool account needs a new login.
+      store.setState(account.id, "failed");
       return;
     }
     tried.add(next);
     const now = Date.now();
     const lease: LeaseRow = {
       leaseId: randomUUID(), accountId: account.id, deviceId: next, baseVersion: account.version,
-      startedMs: now, leaseUntilMs: now + config.leaseMs, endedMs: null, tried: [...tried],
+      startedMs: now, leaseUntilMs: now + this.deps.config.leaseMs, endedMs: null, tried: [...tried],
     };
     store.insertLease(lease);
     this.track(lease);
     store.setState(account.id, "refreshing");
-    registry.send(next, {
+    this.deps.registry.send(next, {
       type: "refresh-now", account: account.id, version: account.version, lease_id: lease.leaseId,
+      refresh_token: secret.refreshToken,
       ...this.oauthClientFor(account.provider),
     });
+  }
+
+  /**
+   * A Device says its pushed token ended and a request is held. When no lease is running for the account it
+   * takes the refresh; otherwise the running lease's result reaches it with the new login. The check and the
+   * lease are one synchronous step, so two Devices never both start a refresh.
+   */
+  requestRefresh(accountId: string, deviceId: string): "started" | "busy" | "none" {
+    if (this.attempts.has(accountId)) return "busy";
+    const account = this.deps.store.getAccount(accountId);
+    if (!account) return "none";
+    this.begin(account, new Set(), deviceId);
+    return this.attempts.has(accountId) ? "started" : "none";
   }
 
   /**
@@ -265,6 +306,8 @@ export class RefreshCoordinator {
   supersede(account: LoginAccount): void {
     const attempt = this.attempts.get(account.id);
     if (attempt && attempt.lease.baseVersion < account.version) this.endAttempt(attempt);
+    // The round of the old login is over, whatever state it left behind.
+    if (!attempt || attempt.lease.baseVersion < account.version) this.deps.store.setState(account.id, "fresh");
   }
 
   /** `refreshing` ping from the lease holder. Returns false when the lease is not current or already ran out. */
@@ -286,9 +329,11 @@ export class RefreshCoordinator {
 
   /**
    * `refresh-done`. Accepted only from the lease holder, for the lease's base version, and
-   * before the late-result deadline (also after a restart, from the stored lease).
+   * before the late-result deadline (also after a restart, from the stored lease). A result whose
+   * lease ended is still accepted while the stored login has the same version: a Device that lost its
+   * link after the provider rotated the tokens must not lose them.
    */
-  onRefreshDone(deviceId: string, leaseId: string, baseVersion: number, blob: Record<string, unknown>): PutLoginResult & { accountId?: string } {
+  async onRefreshDone(deviceId: string, leaseId: string, baseVersion: number, blob: Record<string, unknown>): Promise<RefreshStoreResult & { accountId?: string }> {
     const { store } = this.deps;
     const lease = store.getLease(leaseId);
     if (!lease) return { ok: false, reason: "unknown_lease" };
@@ -297,7 +342,7 @@ export class RefreshCoordinator {
     if (Date.now() > lease.leaseUntilMs + LATE_RESULT_MS) return { ok: false, reason: "lease_expired", accountId: lease.accountId };
     const account = store.getAccount(lease.accountId);
     if (!account) return { ok: false, reason: "unknown_lease" };
-    const result = this.deps.storeLogin({ accountId: account.id, ownerUserId: account.ownerUserId, baseVersion, blob, deviceId });
+    const result = await this.deps.storeLogin({ accountId: account.id, baseVersion, blob, deviceId });
     if (result.ok) {
       const attempt = this.attempts.get(account.id);
       if (attempt && attempt.lease.leaseId === leaseId) this.endAttempt(attempt);
@@ -306,7 +351,11 @@ export class RefreshCoordinator {
     return { ...result, accountId: lease.accountId };
   }
 
-  /** `refresh-failed` from the holder. A stale lease changes nothing. */
+  /**
+   * `refresh-failed` from the holder. A stale lease changes nothing. `invalid_grant` marks the pool account
+   * as needing a new login; the token pair stays as it is, so the login version does not move and a late
+   * result of an earlier lease can still be stored.
+   */
   onRefreshFailed(deviceId: string, leaseId: string, reason: "invalid_grant" | "error"): void {
     const attempt = this.attemptOf(leaseId);
     if (!attempt || attempt.lease.deviceId !== deviceId) return;
@@ -316,8 +365,9 @@ export class RefreshCoordinator {
     // A newer login arrived while the holder worked: its refresh token is the old one, so its failure says nothing.
     if (!account || account.version !== attempt.lease.baseVersion) return;
     if (reason === "invalid_grant") {
-      store.setState(account.id, "needs_login");
       store.clearPending(account.id);
+      void this.deps.markNeedsLogin(account.id).catch((err) =>
+        this.deps.log.warn(`device-logins: marking the account for a new login failed err=${(err as Error).message}`));
       return;
     }
     this.begin(account, new Set(attempt.lease.tried));

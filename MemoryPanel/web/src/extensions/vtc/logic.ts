@@ -131,7 +131,6 @@ export const VTC_ERROR_CODES = [
   'LINK_USER_REQUIRED',
   'CORE_ERROR',
   'FORBIDDEN',
-  'ACCOUNT_NOT_FOUND',
   'DEVICE_NOT_FOUND',
   'RATE_LIMITED',
 ] as const;

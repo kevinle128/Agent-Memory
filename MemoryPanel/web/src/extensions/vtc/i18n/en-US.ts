@@ -15,7 +15,6 @@ export const enUS: Record<string, string> = {
   'accounts.col.expires': 'Access token expires',
   'accounts.col.status': 'State',
   'accounts.col.devices': 'Used by',
-  'accounts.col.actions': 'Actions',
   'accounts.status.ok': 'Ready',
   'accounts.status.disabled': 'Disabled',
   'accounts.status.exhausted': 'No quota until {{time}}',
@@ -23,10 +22,6 @@ export const enUS: Record<string, string> = {
   'accounts.status.needs_login': 'Needs a login',
   'accounts.needsLogin': 'log in again on any machine',
   'accounts.devicesNone': 'No machine',
-  'accounts.enable': 'Enable',
-  'accounts.disable': 'Disable',
-  'accounts.enable.done': 'The account is enabled.',
-  'accounts.disable.done': 'The account is disabled.',
 
   'devices.section': 'Machines',
   'devices.empty': 'No machine has connected yet.',
@@ -47,7 +42,6 @@ export const enUS: Record<string, string> = {
   'devices.cancel': 'Cancel',
 
   'error.FORBIDDEN': 'This belongs to another user.',
-  'error.ACCOUNT_NOT_FOUND': 'The account no longer exists. The list was refreshed.',
   'error.DEVICE_NOT_FOUND': 'The machine no longer exists. The list was refreshed.',
   'error.RATE_LIMITED': 'Too many requests. Try again in a moment.',
 

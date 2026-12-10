@@ -1,270 +1,233 @@
 import { mkdtempSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { parseKeyring, readDeviceLoginConfig } from "./config.js";
-import { checkLoginType } from "./login-type-check.js";
-import { agyBlob, claudeBlob, codexBlob, testConfig } from "./test-fixtures.js";
+import { deviceIdOf } from "./identity.js";
+import { buildLoginBlob, readRefreshedLogin } from "./login-blob.js";
 import { DeviceLoginStore } from "./store.js";
+import { agyBlob, claudeBlob, codexBlob } from "./test-fixtures.js";
+import { runCleanup, setup } from "./test-gateway.js";
 
 const NOW = 1_800_000_000_000;
-const USER = "user-1";
-const ID = "claude:a@x.com";
-const LEAD = 10 * 60_000;
+const X = "claude:a@x.com";
 
 const dirs: string[] = [];
-afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
+afterEach(async () => {
+  await runCleanup();
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
 
-function newStore(): DeviceLoginStore {
-  const store = new DeviceLoginStore(":memory:", testConfig().keyring);
-  store.init();
-  return store;
-}
+const jwt = (payload: Record<string, unknown>): string =>
+  `${Buffer.from("{}").toString("base64url")}.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.sig`;
+const claimsOf = (token: string): Record<string, any> => JSON.parse(Buffer.from(token.split(".")[1]!, "base64url").toString("utf8"));
 
-const first = (store: DeviceLoginStore, blob = claudeBlob(NOW + 8 * 3600_000)) =>
-  store.putLogin({ accountId: ID, ownerUserId: USER, baseVersion: 0, blob, provider: "claude", email: "A@x.com", deviceId: "dev-1", nowMs: NOW, refreshLeadMs: LEAD });
-
-describe("login store", () => {
-  it("stores the first login as version 1 and bumps the version on each update", () => {
-    const store = newStore();
-    const r1 = first(store);
-    expect(r1.ok && r1.account.version).toBe(1);
-    const r2 = store.putLogin({ accountId: ID, ownerUserId: USER, baseVersion: 1, blob: claudeBlob(NOW + 9 * 3600_000, "b"), deviceId: "dev-2", nowMs: NOW, refreshLeadMs: LEAD });
-    expect(r2.ok && r2.account.version).toBe(2);
-    expect(store.readLogin(ID)?.blob).toEqual(claudeBlob(NOW + 9 * 3600_000, "b"));
+describe("the login a device receives", () => {
+  it("carries no refresh token for any Client Type", () => {
+    const claude = buildLoginBlob({ tool: "claude", accessToken: "at", expiresAtMs: NOW, providerAccountId: "p", projectId: null, email: "a@x.com" }, NOW) as any;
+    expect(claude.claudeAiOauth).toMatchObject({ accessToken: "at", refreshToken: "", expiresAt: NOW });
+    const codex = buildLoginBlob({ tool: "codex", accessToken: jwt({ exp: 1 }), expiresAtMs: NOW, providerAccountId: "acc-1", projectId: null, email: "a@x.com" }, NOW) as any;
+    expect(codex.tokens.refresh_token).toBe("");
+    expect(codex.tokens.account_id).toBe("acc-1");
+    const agy = buildLoginBlob({ tool: "agy", accessToken: "ya29.x", expiresAtMs: NOW + 3600_000, providerAccountId: "p", projectId: "proj-1", email: "a@x.com" }, NOW) as any;
+    expect(agy.token.refresh_token).toBe("");
+    expect(agy).toMatchObject({ auth_method: "consumer", id_token_email: "a@x.com", project: "proj-1" });
   });
 
-  describe("a login whose access token has ended already", () => {
-    const stale = (store: DeviceLoginStore, blob: Record<string, unknown>, over: { baseVersion?: number; provider?: "claude" | "codex" | "agy" } = {}) =>
-      store.putLogin({ accountId: ID, ownerUserId: USER, baseVersion: over.baseVersion ?? 0, blob, provider: over.provider ?? "claude", deviceId: "dev-1", nowMs: NOW, refreshLeadMs: LEAD });
-
-    it("is refused as stale_login for a new account, which is not created", () => {
-      const store = newStore();
-      expect(stale(store, claudeBlob(NOW - 1))).toEqual({ ok: false, reason: "stale_login" });
-      expect(store.getAccount(ID)).toBeNull();
-    });
-
-    it("is refused for an existing account, which keeps the login it has", () => {
-      const store = newStore();
-      first(store);
-      const before = store.readLogin(ID)!;
-      expect(stale(store, claudeBlob(NOW - 60_000, "old-backup"), { baseVersion: 1 })).toEqual({ ok: false, reason: "stale_login" });
-      expect(store.getAccount(ID)!.version).toBe(1);
-      expect(store.readLogin(ID)!.blob).toEqual(before.blob);
-    });
-
-    it("counts a token that ends right now as ended", () => {
-      expect(stale(newStore(), claudeBlob(NOW))).toEqual({ ok: false, reason: "stale_login" });
-    });
-
-    it("is refused for Codex and Antigravity logins too, whatever the base version", () => {
-      expect(stale(newStore(), codexBlob(NOW - 1000), { provider: "codex" })).toEqual({ ok: false, reason: "stale_login" });
-      expect(stale(newStore(), agyBlob(NOW - 1000), { provider: "agy" })).toEqual({ ok: false, reason: "stale_login" });
-      const store = newStore();
-      first(store);
-      expect(stale(store, claudeBlob(NOW - 1000), { baseVersion: 7 })).toEqual({ ok: false, reason: "stale_login" });
-    });
-
-    it("lets a token that ends later through", () => {
-      expect(stale(newStore(), claudeBlob(NOW + 1)).ok).toBe(true);
-    });
+  it("gets a Codex id token built from the claims of the access token, with the email as a fallback", () => {
+    const access = jwt({ exp: 2_000_000_000, "https://api.openai.com/auth": { chatgpt_plan_type: "plus" }, "https://api.openai.com/profile": { email: "claim@x.com" } });
+    const blob = buildLoginBlob({ tool: "codex", accessToken: access, expiresAtMs: NOW, providerAccountId: "acc", projectId: null, email: "row@x.com" }, NOW) as any;
+    const claims = claimsOf(blob.tokens.id_token);
+    expect(claims).toMatchObject({ email: "claim@x.com", exp: 2_000_000_000, "https://api.openai.com/auth": { chatgpt_plan_type: "plus" } });
+    const plain = buildLoginBlob({ tool: "codex", accessToken: "not-a-jwt", expiresAtMs: NOW, providerAccountId: "acc", projectId: null, email: "row@x.com" }, NOW) as any;
+    expect(claimsOf(plain.tokens.id_token).email).toBe("row@x.com");
   });
 
-  it("rejects an upload whose base version is not current and reports the current version", () => {
-    const store = newStore();
-    first(store);
-    const r = store.putLogin({ accountId: ID, ownerUserId: USER, baseVersion: 0, blob: claudeBlob(NOW + 1), deviceId: "dev-2", nowMs: NOW, refreshLeadMs: LEAD });
-    expect(r).toEqual({ ok: false, reason: "version_conflict", currentVersion: 1 });
-    expect(store.getAccount(ID)?.version).toBe(1);
-  });
-
-  it("does not let another user overwrite or learn about an account", () => {
-    const store = newStore();
-    first(store);
-    const r = store.putLogin({ accountId: ID, ownerUserId: "other", baseVersion: 1, blob: claudeBlob(NOW + 1, "evil"), deviceId: "x", nowMs: NOW, refreshLeadMs: LEAD });
-    expect(r).toEqual({ ok: false, reason: "account_not_owned" });
-    expect(store.getAccount(ID)?.version).toBe(1);
-  });
-
-  it("keeps only ciphertext in the row", () => {
-    const store = newStore();
-    first(store);
-    const raw = (store as unknown as { db: { prepare(s: string): { get(): { blob: Uint8Array } } } })
-      .db.prepare("SELECT blob FROM device_login_accounts").get().blob;
-    expect(Buffer.from(raw).toString("latin1")).not.toContain("sk-ant-oat01");
-  });
-
-  it("does not open a blob moved to another version", () => {
-    const store = newStore();
-    first(store);
-    const db = (store as unknown as { db: { exec(s: string): void } }).db;
-    db.exec("UPDATE device_login_accounts SET version = 5");
-    expect(() => store.readLogin(ID)).toThrow("failed to decrypt");
-  });
-
-  it("rejects a new account without a provider", () => {
-    const r = newStore().putLogin({ accountId: "x", ownerUserId: USER, baseVersion: 0, blob: claudeBlob(NOW), deviceId: "d", nowMs: NOW, refreshLeadMs: LEAD });
-    expect(r).toEqual({ ok: false, reason: "provider_required" });
-  });
-
-  it("stores only the allowed fields of a login", () => {
-    const store = newStore();
-    const blob: Record<string, any> = { ...claudeBlob(NOW + 1000), mcpOAuth: { server: { token: "mcp-secret" } }, other: "x" };
-    (blob.claudeAiOauth as Record<string, unknown>).rateLimitTier = "x";
-    first(store, blob);
-    expect(store.readLogin(ID)?.blob).toEqual(claudeBlob(NOW + 1000));
+  it("falls back to a short life when the pool does not know the expiry", () => {
+    const claude = buildLoginBlob({ tool: "claude", accessToken: "at", expiresAtMs: null, providerAccountId: "", projectId: null, email: "" }, NOW) as any;
+    expect(claude.claudeAiOauth.expiresAt).toBe(NOW + 30 * 60_000);
   });
 });
 
-describe("a stored version and its refresh due time", () => {
-  it("are committed together: the due time is access expiry minus the lead", () => {
-    const store = newStore();
-    const r = first(store, claudeBlob(NOW + 8 * 3600_000));
-    expect(r.ok).toBe(true);
-    expect(store.getPending(ID)).toBe(NOW + 8 * 3600_000 - LEAD);
-    const r2 = store.putLogin({ accountId: ID, ownerUserId: USER, baseVersion: 1, blob: claudeBlob(NOW + 16 * 3600_000, "b"), deviceId: "d", nowMs: NOW, refreshLeadMs: LEAD });
-    expect(r2.ok).toBe(true);
-    expect(store.getPending(ID)).toBe(NOW + 16 * 3600_000 - LEAD);
-  });
-
-  it("do not half-commit: a failure while writing the due time leaves the old version, also after a reopen", () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "dl-commit-"));
-    dirs.push(dir);
-    const file = path.join(dir, "metadata.db");
-    const keyring = testConfig().keyring;
-    const s1 = new DeviceLoginStore(file, keyring);
-    s1.init();
-    first(s1);
-    const oldDue = s1.getPending(ID);
-    (s1 as unknown as { db: { exec(q: string): void } }).db.exec("DROP TABLE device_login_pending"); // the due write now fails
-    expect(() => s1.putLogin({ accountId: ID, ownerUserId: USER, baseVersion: 1, blob: claudeBlob(NOW + 16 * 3600_000, "b"), deviceId: "d", nowMs: NOW, refreshLeadMs: LEAD })).toThrow();
-    s1.close();
-    const s2 = new DeviceLoginStore(file, keyring);
-    s2.init();
-    expect(s2.getAccount(ID)?.version).toBe(1);
-    expect(s2.readLogin(ID)?.blob).toEqual(claudeBlob(NOW + 8 * 3600_000));
-    expect(oldDue).toBe(NOW + 8 * 3600_000 - LEAD);
-    s2.close();
-  });
-
-  it("keep a disabled account without a due time", () => {
-    const store = newStore();
-    first(store);
-    store.setEnabled(ID, false, "owner");
-    store.putLogin({ accountId: ID, ownerUserId: USER, baseVersion: 1, blob: claudeBlob(NOW + 16 * 3600_000, "b"), deviceId: "d", nowMs: NOW, refreshLeadMs: LEAD });
-    expect(store.getPending(ID)).toBeNull();
-  });
-});
-
-describe("revocation", () => {
-  const put = (store: DeviceLoginStore, id: string, provider: "claude" | "agy", blob: Record<string, unknown>) =>
-    store.putLogin({ accountId: id, ownerUserId: USER, baseVersion: 0, blob, provider, deviceId: "dev-1", nowMs: NOW, refreshLeadMs: LEAD });
-
-  it("queues a rotation for Claude and Codex accounts and marks the device revoked", () => {
-    const store = newStore();
-    first(store);
-    store.noteHolder("dev-1", ID);
-    expect(store.revokeDevice("dev-1", NOW)).toEqual({ rotating: [ID], needsLogin: [] });
-    expect(store.getAccount(ID)).toMatchObject({ needsRotate: true, state: "fresh" });
-    expect(store.getPending(ID)).toBe(NOW);
-    expect(store.isRevoked("dev-1")).toBe(true);
-  });
-
-  it("puts a Google account in needs_login, because its refresh token does not rotate", () => {
-    const store = newStore();
-    put(store, "agy:a", "agy", agyBlob(NOW + 3600_000));
-    store.noteHolder("dev-1", "agy:a");
-    expect(store.revokeDevice("dev-1", NOW)).toEqual({ rotating: [], needsLogin: ["agy:a"] });
-    expect(store.getAccount("agy:a")?.state).toBe("needs_login");
-    expect(store.getPending("agy:a")).toBeNull();
-  });
-
-  it("does not clear needs_login on an upload that carries the same Google refresh token", () => {
-    const store = newStore();
-    put(store, "agy:a", "agy", agyBlob(NOW + 3600_000));
-    store.noteHolder("dev-1", "agy:a");
-    store.revokeDevice("dev-1", NOW);
-    const same = store.putLogin({ accountId: "agy:a", ownerUserId: USER, baseVersion: 1, blob: agyBlob(NOW + 7200_000), deviceId: "dev-2", nowMs: NOW, refreshLeadMs: LEAD });
-    expect(same).toEqual({ ok: false, reason: "needs_new_login" });
-    expect(store.getAccount("agy:a")?.state).toBe("needs_login");
-    // A real new login has a new refresh token.
-    const fresh = agyBlob(NOW + 7200_000);
-    (fresh.token as Record<string, unknown>).refresh_token = "1//new-login";
-    const ok = store.putLogin({ accountId: "agy:a", ownerUserId: USER, baseVersion: 1, blob: fresh, deviceId: "dev-2", nowMs: NOW, refreshLeadMs: LEAD });
-    expect(ok.ok && ok.account).toMatchObject({ state: "fresh", needsRotate: false });
-  });
-
-  it("writes the revoked flag, the rotation flag and the due time together, and they survive a reopen", () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "dl-store-"));
-    dirs.push(dir);
-    const file = path.join(dir, "metadata.db");
-    const keyring = testConfig().keyring;
-    const s1 = new DeviceLoginStore(file, keyring);
-    s1.init();
-    first(s1);
-    s1.noteHolder("dev-1", ID);
-    s1.revokeDevice("dev-1", NOW);
-    s1.close();
-    const s2 = new DeviceLoginStore(file, keyring);
-    s2.init();
-    expect(s2.isRevoked("dev-1")).toBe(true);
-    expect(s2.getAccount(ID)?.needsRotate).toBe(true);
-    expect(s2.getPending(ID)).toBe(NOW);
-    s2.close();
-  });
-
-  it("leaves everything unchanged when the transaction fails", () => {
-    const store = newStore();
-    first(store);
-    store.noteHolder("dev-1", ID);
-    const db = (store as unknown as { db: { exec(s: string): void } }).db;
-    db.exec("DROP TABLE device_login_pending"); // the pending write inside the transaction now fails
-    expect(() => store.revokeDevice("dev-1", NOW)).toThrow();
-    expect(store.isRevoked("dev-1")).toBe(false);
-    expect(store.getAccount(ID)?.needsRotate).toBe(false);
-  });
-});
-
-describe("login type check", () => {
-  it("accepts the three subscription login shapes and reads their expiry", () => {
-    expect(checkLoginType("claude", claudeBlob(NOW))).toMatchObject({ ok: true, accessExpiresAtMs: NOW });
-    expect(checkLoginType("codex", codexBlob(NOW))).toMatchObject({ ok: true, accessExpiresAtMs: NOW });
-    expect(checkLoginType("agy", agyBlob(NOW))).toMatchObject({ ok: true, accessExpiresAtMs: NOW });
+describe("the login a device sends back after a refresh", () => {
+  it("is read for the three subscription shapes, with the expiry and the new refresh token", () => {
+    expect(readRefreshedLogin("claude", claudeBlob(NOW, "n"))).toEqual({ ok: true, accessToken: "sk-ant-oat01-n", refreshToken: "sk-ant-ort01-n", expiresAtMs: NOW });
+    expect(readRefreshedLogin("codex", codexBlob(NOW))).toMatchObject({ ok: true, refreshToken: "rt", expiresAtMs: NOW });
+    expect(readRefreshedLogin("agy", agyBlob(NOW))).toMatchObject({ ok: true, accessToken: "ya29.fake", refreshToken: "1//fake", expiresAtMs: NOW });
   });
 
   it("rejects API keys, including extra API key fields", () => {
     const apiKey = { claudeAiOauth: { accessToken: "sk-ant-api03-xyz", refreshToken: "r", expiresAt: NOW } };
-    expect(checkLoginType("claude", apiKey)).toEqual({ ok: false, reason: "claude_api_key_rejected" });
-    expect(checkLoginType("claude", { apiKey: "sk-ant-api03-xyz" })).toMatchObject({ ok: false });
-    expect(checkLoginType("claude", { ...claudeBlob(NOW), ANTHROPIC_API_KEY: "sk-ant-api03-x" })).toEqual({ ok: false, reason: "claude_api_key_rejected" });
-    expect(checkLoginType("codex", { ...codexBlob(NOW), OPENAI_API_KEY: "sk-proj-1" })).toEqual({ ok: false, reason: "codex_api_key_rejected" });
-    expect(checkLoginType("codex", { OPENAI_API_KEY: null, auth_mode: "apikey", tokens: {} })).toMatchObject({ ok: false });
+    expect(readRefreshedLogin("claude", apiKey)).toEqual({ ok: false, reason: "claude_api_key_rejected" });
+    expect(readRefreshedLogin("claude", { apiKey: "sk-ant-api03-xyz" })).toMatchObject({ ok: false });
+    expect(readRefreshedLogin("claude", { ...claudeBlob(NOW), ANTHROPIC_API_KEY: "sk-ant-api03-x" })).toEqual({ ok: false, reason: "claude_api_key_rejected" });
+    expect(readRefreshedLogin("codex", { ...codexBlob(NOW), OPENAI_API_KEY: "sk-proj-1" })).toEqual({ ok: false, reason: "codex_api_key_rejected" });
+    expect(readRefreshedLogin("codex", { OPENAI_API_KEY: null, auth_mode: "apikey", tokens: {} })).toMatchObject({ ok: false });
     const googleKey = { auth_method: "consumer", token: { access_token: "AIzaSyFake", refresh_token: "r", expiry: new Date(NOW).toISOString() } };
-    expect(checkLoginType("agy", googleKey)).toEqual({ ok: false, reason: "agy_api_key_rejected" });
-    expect(checkLoginType("agy", { ...agyBlob(NOW), GEMINI_API_KEY: "k" })).toEqual({ ok: false, reason: "agy_api_key_rejected" });
+    expect(readRefreshedLogin("agy", googleKey)).toEqual({ ok: false, reason: "agy_api_key_rejected" });
+    expect(readRefreshedLogin("agy", { ...agyBlob(NOW), GEMINI_API_KEY: "k" })).toEqual({ ok: false, reason: "agy_api_key_rejected" });
   });
 
-  it("keeps exactly the fields of each provider and drops the rest", () => {
-    const codex = checkLoginType("codex", { ...codexBlob(NOW), last_refresh: "2026-12-07T00:00:00Z", extra: 1 });
-    expect(codex.ok && Object.keys(codex.login).sort()).toEqual(["OPENAI_API_KEY", "last_refresh", "tokens"]);
-    const agy = checkLoginType("agy", { ...agyBlob(NOW), writer_id: "w", project: "p-1", junk: 1 });
-    expect(agy.ok && Object.keys(agy.login).sort()).toEqual(["auth_method", "id_token_email", "project", "token"]);
-    const claude = checkLoginType("claude", { ...claudeBlob(NOW), mcpOAuth: { a: 1 } });
-    expect(claude.ok && Object.keys(claude.login)).toEqual(["claudeAiOauth"]);
+  it("rejects a login without an expiry or without tokens", () => {
+    expect(readRefreshedLogin("claude", { claudeAiOauth: { accessToken: "t", refreshToken: "r" } })).toEqual({ ok: false, reason: "claude_expiry_missing" });
+    const noAccess = codexBlob(NOW);
+    delete (noAccess.tokens as Record<string, unknown>).access_token;
+    expect(readRefreshedLogin("codex", noAccess)).toEqual({ ok: false, reason: "codex_tokens_missing" });
+    expect(readRefreshedLogin("agy", { auth_method: "consumer", token: { access_token: "ya29", expiry: "nope" } })).toEqual({ ok: false, reason: "agy_expiry_missing" });
+    expect(readRefreshedLogin("claude", "x")).toEqual({ ok: false, reason: "blob_not_object" });
   });
 
-  it("requires the Codex id token and account id", () => {
-    const blob = codexBlob(NOW);
-    delete (blob.tokens as Record<string, unknown>).id_token;
-    expect(checkLoginType("codex", blob)).toEqual({ ok: false, reason: "codex_tokens_missing" });
+  it("keeps an empty refresh token empty, so the stored one stays (Google)", () => {
+    const blob = agyBlob(NOW) as { token: Record<string, unknown> };
+    blob.token.refresh_token = "";
+    expect(readRefreshedLogin("agy", blob)).toMatchObject({ ok: true, refreshToken: "" });
+  });
+});
+
+describe("the pool as the account source", () => {
+  it("moves the login version only when the token pair changes", async () => {
+    const { seedLogin, store, setAccount } = await setup();
+    await seedLogin("a", X);
+    expect(store.getAccount(X)!.version).toBe(1);
+    setAccount(X, { usage_json: "{}" });
+    setAccount(X, { status: "exhausted", exhausted_until: NOW });
+    expect(store.getAccount(X)!.version).toBe(1);
+    setAccount(X, { refresh_token: "other" });
+    expect(store.getAccount(X)!.version).toBe(2);
+    setAccount(X, { access_token: "other" });
+    expect(store.getAccount(X)!.version).toBe(3);
   });
 
-  it("is applied on upload", () => {
-    const r = newStore().putLogin({
-      accountId: "claude:k", ownerUserId: USER, baseVersion: 0, provider: "claude", deviceId: "d", nowMs: NOW, refreshLeadMs: LEAD,
-      blob: { claudeAiOauth: { accessToken: "sk-ant-api03-xyz", refreshToken: "r", expiresAt: NOW } },
-    });
-    expect(r).toEqual({ ok: false, reason: "claude_api_key_rejected" });
+  it("reads a login without the refresh token, and the refresh secret only through the secret read", async () => {
+    const { seedLogin, store } = await setup();
+    await seedLogin("a", X);
+    const login = store.readLogin(X)!;
+    expect(JSON.stringify(login)).not.toContain(`rt-${X}`);
+    expect(store.pool.readRefreshSecret(X)).toMatchObject({ refreshToken: `rt-${X}` });
+    expect(store.pool.readRefreshSecret("missing")).toBeNull();
+  });
+
+  it("shows only the accounts of the pool that serves the Member", async () => {
+    const { seedLogin, store, userA, userB, userC } = await setup();
+    await seedLogin("a", X);
+    await seedLogin("b", "claude:b@x.com");
+    expect(store.listAccountsOf(userA).map((a) => a.id)).toEqual([X]);
+    expect(store.listAccountsOf(userC).map((a) => a.id)).toEqual([X]);
+    expect(store.listAccountsOf(userB).map((a) => a.id)).toEqual(["claude:b@x.com"]);
+    expect(store.pool.serves(userB, store.getAccount(X)!)).toBe(false);
+  });
+
+  it("maps pool status to enabled, needs_login and the shared exhaustion", async () => {
+    const { seedLogin, store } = await setup();
+    await seedLogin("a", "claude:ok@x.com");
+    await seedLogin("a", "claude:off@x.com", "claude", { enabled: false });
+    await seedLogin("a", "claude:dead@x.com", "claude", { status: "auth_error" });
+    await seedLogin("a", "claude:full@x.com", "claude", { status: "exhausted", exhaustedUntil: Date.now() + 3600_000 });
+    await seedLogin("a", "claude:plan@x.com", "claude", { status: "plan_error" });
+    expect(store.getAccount("claude:ok@x.com")).toMatchObject({ enabled: true, state: "fresh", statusExhausted: false });
+    expect(store.getAccount("claude:off@x.com")!.enabled).toBe(false);
+    expect(store.getAccount("claude:dead@x.com")).toMatchObject({ enabled: true, state: "needs_login" });
+    expect(store.getAccount("claude:full@x.com")).toMatchObject({ enabled: true, statusExhausted: true });
+    expect(store.getAccount("claude:plan@x.com")!.enabled).toBe(false);
+  });
+
+  it("allows Account Switch to a system admin and to an admin of the account's Team only", async () => {
+    const { store, teams, userA, userB, userC, keys } = await setup();
+    const admin = store.resolveDeviceKey(keys.adminDevice.key_value, Date.now())!.userId;
+    expect(store.pool.canSwitchAccounts(admin, teams.b)).toBe(true);
+    expect(store.pool.canSwitchAccounts(userA, teams.a)).toBe(true);
+    expect(store.pool.canSwitchAccounts(userA, teams.b)).toBe(false);
+    expect(store.pool.canSwitchAccounts(userC, teams.a)).toBe(false);
+    expect(store.pool.canSwitchAccounts(userB, teams.a)).toBe(false);
+  });
+});
+
+describe("devices", () => {
+  it("derives the id from the user and the install, the same on every connect and different per user", () => {
+    expect(deviceIdOf("u1", "i1")).toBe(deviceIdOf("u1", "i1"));
+    expect(deviceIdOf("u1", "i1")).not.toBe(deviceIdOf("u2", "i1"));
+    expect(deviceIdOf("u1", "i1")).not.toBe(deviceIdOf("u1", "i2"));
+    expect(deviceIdOf("u1", "i1")).toMatch(/^dev_[0-9a-f]{32}$/);
+    // The separator keeps ("ab","c") apart from ("a","bc").
+    expect(deviceIdOf("ab", "c")).not.toBe(deviceIdOf("a", "bc"));
+  });
+
+  it("ends a revoke when the device connects with another key, and not with the revoked one", () => {
+    const store = new DeviceLoginStore(":memory:");
+    store.init();
+    store.upsertDevice({ deviceId: "d", userId: "u", installId: "i", keyId: "k1" }, NOW);
+    store.revokeDevice("d", NOW);
+    expect(store.isRevoked("d", "k1")).toBe(true);
+    store.upsertDevice({ deviceId: "d", userId: "u", installId: "i", keyId: "k1" }, NOW + 1);
+    expect(store.isRevoked("d", "k1")).toBe(true);
+    store.upsertDevice({ deviceId: "d", userId: "u", installId: "i", keyId: "k2" }, NOW + 2);
+    expect(store.isRevoked("d", "k1")).toBe(false);
+    expect(store.getDevice("d")).toMatchObject({ revokedAt: null, keyId: "k2" });
+    store.close();
+  });
+
+  it("keeps the installed Client Types sorted and without repeats", () => {
+    const store = new DeviceLoginStore(":memory:");
+    store.init();
+    store.upsertDevice({ deviceId: "d", userId: "u", installId: "i", keyId: "k" }, NOW);
+    store.setDeviceTools("d", ["codex", "claude", "codex"]);
+    expect(store.getDevice("d")!.tools).toEqual(["claude", "codex"]);
+    store.close();
+  });
+});
+
+describe("a due time and a lease", () => {
+  it("are kept per account and listed when due", () => {
+    const store = new DeviceLoginStore(":memory:");
+    store.init();
+    store.setPending("a", NOW);
+    store.setPending("b", NOW + 10);
+    store.setPending("a", NOW + 5);
+    expect(store.getPending("a")).toBe(NOW + 5);
+    expect(store.duePending(NOW + 7)).toEqual(["a"]);
+    store.clearPending("a");
+    expect(store.getPending("a")).toBeNull();
+    expect(store.listPending()).toEqual([{ accountId: "b", dueAtMs: NOW + 10 }]);
+    store.close();
+  });
+});
+
+describe("the old login store", () => {
+  it("is dropped at start, together with the rows keyed by a device key id", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "dl-old-"));
+    dirs.push(dir);
+    const file = path.join(dir, "metadata.db");
+    const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
+    const old = new DatabaseSync(file);
+    old.exec(`
+      CREATE TABLE device_login_accounts (account_id TEXT PRIMARY KEY, blob BLOB);
+      CREATE TABLE device_login_holders (device_id TEXT, account_id TEXT);
+      CREATE TABLE device_login_pending (account_id TEXT PRIMARY KEY, due_at INTEGER NOT NULL);
+      INSERT INTO device_login_pending VALUES ('claude:old@x.com', 1);
+      CREATE TABLE device_login_devices (device_id TEXT PRIMARY KEY, owner_user_id TEXT, last_seen_at INTEGER);
+      CREATE TABLE device_login_assignments (device_id TEXT, tool TEXT, account_id TEXT, updated_at INTEGER, PRIMARY KEY (device_id, tool));
+      INSERT INTO device_login_devices VALUES ('key-id-1', 'u', 1);
+      INSERT INTO device_login_assignments VALUES ('key-id-1', 'claude', 'x', 1);
+    `);
+    old.close();
+    const store = new DeviceLoginStore(file);
+    store.init();
+    const check = new DatabaseSync(file);
+    const tables = check.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'device_login_%'").all().map((r) => String(r.name));
+    check.close();
+    expect(tables).not.toContain("device_login_accounts");
+    expect(tables).not.toContain("device_login_holders");
+    expect(store.getPending("claude:old@x.com")).toBeNull();
+    expect(store.getDevice("key-id-1")).toBeNull();
+    expect(store.getAssignments("key-id-1")).toEqual([]);
+    // A second start keeps the new rows.
+    store.upsertDevice({ deviceId: "d", userId: "u", installId: "i", keyId: "k" }, NOW);
+    store.close();
+    const again = new DeviceLoginStore(file);
+    again.init();
+    expect(again.getDevice("d")).not.toBeNull();
+    again.close();
   });
 });
 

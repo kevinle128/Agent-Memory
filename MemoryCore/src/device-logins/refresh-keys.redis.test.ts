@@ -5,11 +5,8 @@
 
 import { execFileSync } from "node:child_process";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { RefreshCoordinator } from "./coordinator.js";
 import { createRedisRefreshKeys, type RedisRefreshKeys } from "./refresh-keys.js";
-import { DeviceRegistry } from "./registry.js";
-import { DeviceLoginStore } from "./store.js";
-import { claudeBlob, testConfig } from "./test-fixtures.js";
+import { runCleanup, setup } from "./test-gateway.js";
 
 const IMAGE = process.env.TEST_REDIS_IMAGE ?? "redis:6.2-alpine";
 const NAME = `dl-redis-test-${process.pid}`;
@@ -94,32 +91,29 @@ describe.skipIf(!dockerOk)("refresh keys on a real Redis", () => {
   });
 
   it("rebuilds a lost future schedule at reconnect: the key is deleted before it is due and the refresh still fires on time", async () => {
-    const config = testConfig({ refreshLeadMs: 500 });
-    const store = new DeviceLoginStore(":memory:", config.keyring);
-    store.init();
     const keys = await open();
-    const registry = new DeviceRegistry(60_000);
+    const g = await setup({ keys, config: { refreshLeadMs: 500 } });
     const sent: string[] = [];
-    const coord = new RefreshCoordinator({
-      store, registry, keys, config,
-      storeLogin: (i) => store.putLogin({ ...i, nowMs: Date.now(), refreshLeadMs: config.refreshLeadMs }),
-      log: { info: () => {}, warn: () => {} },
-    });
-    registry.add({ deviceId: "m1", userId: "u1", send: (m) => sent.push(m.type), close: () => {}, ping: () => {} }, Date.now());
-    const put = store.putLogin({
-      accountId: "claude:a@x.com", ownerUserId: "u1", baseVersion: 0, provider: "claude", deviceId: "seed",
-      blob: claudeBlob(Date.now() + 4000), nowMs: Date.now(), refreshLeadMs: config.refreshLeadMs,
-    });
-    if (!put.ok) throw new Error(put.reason);
-    await coord.schedule(put.account); // due in about 3.5 s
+    g.store.upsertDevice({ deviceId: "m1", userId: g.userA, installId: "i-m1", keyId: "k-m1" }, Date.now());
+    g.store.setAssignment("m1", "claude", "claude:a@x.com", Date.now());
+    g.service.registry.add({ deviceId: "m1", userId: g.userA, send: (m) => sent.push(m.type), close: () => {}, ping: () => {} }, Date.now());
+    g.service.registry.heartbeat("m1", Date.now(), { tools: ["claude"], sessions: { claude: 1 } });
+    await g.seedLogin("a", "claude:a@x.com", "claude", { expiresAt: Date.now() + 4000 }); // due in about 3.5 s
     docker("exec", NAME, "redis-cli", "del", "test:dl:refresh:claude:a@x.com");
     docker("exec", NAME, "redis-cli", "client", "kill", "type", "pubsub"); // the subscriber reconnects and the coordinator re-arms
-    const due = store.getPending("claude:a@x.com")!;
+    const due = g.store.getPending("claude:a@x.com")!;
     await new Promise((r) => setTimeout(r, Math.max(0, due - Date.now()) + 1500));
     expect(sent).toContain("refresh-now");
-    coord.stop();
-    store.close();
+    await runCleanup();
   }, 30_000);
+
+  it("keeps the list of devices with a session next to the refresh key, and removes it when the list is empty", async () => {
+    const keys = await open();
+    await keys.mirrorSessions("acc-1", ["d1", "d2"], 60_000);
+    expect(docker("exec", NAME, "redis-cli", "get", "test:dl:sessions:acc-1")).toBe('["d1","d2"]');
+    await keys.mirrorSessions("acc-1", [], 60_000);
+    expect(docker("exec", NAME, "redis-cli", "exists", "test:dl:sessions:acc-1")).toBe("0");
+  });
 
   it("keeps the notify flags that were already set", async () => {
     docker("exec", NAME, "redis-cli", "config", "set", "notify-keyspace-events", "K$");

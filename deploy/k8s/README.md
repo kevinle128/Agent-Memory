@@ -59,6 +59,7 @@ The Hub is not safe to roll this way (it caches JSON files in memory), so it sta
 
 Core stays on `stateBackend: local` in `config/core.yaml`. Core uses Redis only for the device login feature
 (`DEVICE_LOGIN_REDIS_URL`, expiry events of the refresh keys); that feature is off (`DEVICE_LOGINS_ENABLED: "false"`).
+When it is on, Core pushes the pool logins to Devices and only Devices refresh the pool tokens (see ADR 0004).
 The `redis` pod and its PVC are deployed. The PVCs carry `Prune=false`, so removing one from Git never deletes data.
 
 ## Deploy path
@@ -135,8 +136,8 @@ table says otherwise.
 | `PANEL_LANGFUSE_PROJECT_URL` (optional) | hub | `AGENT_MEMORY_PANEL_LANGFUSE_PROJECT_URL` |
 
 Check the Vault entry names against the Komodo Variables before you create the Secret. The proxy init
-container stops with a clear error when one of its four variables is empty. `DEVICE_LOGIN_KEYS` is the login
-encryption keyring for device logins, `<id>:<base64 of 32 random bytes>` (several keys separated by commas; the
+container stops with a clear error when one of its four variables is empty. `DEVICE_LOGIN_KEYS` is the
+encryption keyring of the device feature (the capture history of the Devices), `<id>:<base64 of 32 random bytes>` (several keys separated by commas; the
 first is the active one unless `DEVICE_LOGIN_ACTIVE_KEY_ID` says otherwise). Core refuses to start the feature
 without it. Create it before you set `DEVICE_LOGINS_ENABLED` to `"true"`, and back up `metadata.db*` first.
 

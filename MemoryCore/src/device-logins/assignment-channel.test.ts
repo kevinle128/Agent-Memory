@@ -5,7 +5,6 @@
 
 import { afterEach, describe, expect, it } from "vitest";
 import type { ServerMessage } from "./messages.js";
-import { agyBlob, claudeBlob, codexBlob } from "./test-fixtures.js";
 import { runCleanup, setup, sleep, type Client } from "./test-gateway.js";
 
 afterEach(runCleanup);
@@ -13,14 +12,6 @@ afterEach(runCleanup);
 const X = "claude:x@x.com";
 const Y = "claude:y@x.com";
 const HOUR = 3_600_000;
-
-/** A device uploads a dummy login for a new account and waits for the ack. */
-async function addLogin(c: Client, id: string, provider: "claude" | "codex" | "agy" = "claude"): Promise<void> {
-  const email = id.split(":")[1]!;
-  const blob = provider === "claude" ? claudeBlob(Date.now() + 8 * HOUR, id) : provider === "codex" ? codexBlob(Date.now() + 8 * HOUR) : agyBlob(Date.now() + 8 * HOUR);
-  c.send({ type: "upload", account: id, base_version: 0, provider, email, blob });
-  await c.waitFor("ack");
-}
 
 /** The first frame of one of these types; polled, so a type that never comes does not leave a rejected waiter behind. */
 async function waitAny(c: Client, types: string[], ms = 3000): Promise<ServerMessage> {
@@ -61,13 +52,17 @@ const noFrame = async (c: Client, type: string, ms = 250) => {
 };
 
 describe("assign over the channel", () => {
-  it("answers with a use message, sticky across calls, and prefers an account another device uses", async () => {
-    const { connect, keys } = await setup();
+  it("answers with a use message, sticky across calls, and gives a new binding the account with the lowest usage", async () => {
+    const { connect, keys, seedLogin, setAccount } = await setup();
     const a = await connect(keys.a1.key_value);
     const b = await connect(keys.a2.key_value);
-    await addLogin(a, X); // unused, first alphabetically
-    await addLogin(a, Y);
-    await useAccount(a, "y@x.com");
+    await seedLogin(a, X);
+    await seedLogin(a, Y);
+    const used = (pct: number) => JSON.stringify({ windows: [{ used_pct: pct, resets_at: null, observed_at: 1, source: "t" }] });
+    setAccount(X, { usage_json: used(60) });
+    setAccount(Y, { usage_json: used(20) });
+    await useAccount(a, "x@x.com"); // a stays on x, the one it uses
+    expect(await assign(a)).toMatchObject({ type: "use", account: X });
     const got = await assign(b);
     expect(got).toMatchObject({ type: "use", tool: "claude", account: Y, request_id: "r1" });
     await apply(b, got);
@@ -75,35 +70,35 @@ describe("assign over the channel", () => {
   });
 
   it("answers per tool and never hands out another owner's account", async () => {
-    const { connect, keys } = await setup();
+    const { connect, keys, seedLogin } = await setup();
     const bob = await connect(keys.b1.key_value);
-    await addLogin(bob, "claude:bob@x.com");
+    await seedLogin(bob, "claude:bob@x.com");
     const a = await connect(keys.a1.key_value);
     expect(await assign(a)).toMatchObject({ type: "assign-none", tool: "claude", earliest_reset_at: null });
-    await addLogin(a, "codex:c@x.com", "codex");
+    await seedLogin(a, "codex:c@x.com", "codex");
     expect(await assign(a, "codex")).toMatchObject({ type: "use", account: "codex:c@x.com" });
   });
 });
 
 describe("use and ack", () => {
   it("gives each move its own delivery id; the ack confirms it, and the device then uses the account", async () => {
-    const { connect, keys, store } = await setup();
+    const { connect, keys, store, seedLogin, devices } = await setup();
     const a = await connect(keys.a1.key_value);
-    await addLogin(a, X);
+    await seedLogin(a, X);
     const use = await assign(a);
     expect(use).toMatchObject({ account: X });
     expect(use.type === "use" && use.delivery_id).toBeTruthy();
-    expect(store.getAssignments(keys.a1.key_id)).toEqual([]); // chosen, not yet used
-    expect(store.getPendingMoves(keys.a1.key_id)).toMatchObject([{ accountId: X }]);
+    expect(store.getAssignments(devices.a1)).toEqual([]); // chosen, not yet used
+    expect(store.getPendingMoves(devices.a1)).toMatchObject([{ accountId: X }]);
     await apply(a, use);
-    expect(store.getAssignments(keys.a1.key_id)).toMatchObject([{ tool: "claude", accountId: X }]);
-    expect(store.getPendingMoves(keys.a1.key_id)).toEqual([]);
+    expect(store.getAssignments(devices.a1)).toMatchObject([{ tool: "claude", accountId: X }]);
+    expect(store.getPendingMoves(devices.a1)).toEqual([]);
   });
 
   it("replays an unconfirmed use with the same delivery id at reconnect, and not a confirmed one", async () => {
-    const { connect, keys } = await setup();
+    const { connect, keys, seedLogin } = await setup();
     const a = await connect(keys.a1.key_value);
-    await addLogin(a, X);
+    await seedLogin(a, X);
     const use = await assign(a);
     a.ws.close();
     await a.closed;
@@ -119,11 +114,11 @@ describe("use and ack", () => {
   });
 
   it("ignores an ack that carries no delivery id or an old one: X to Y to X does not confirm the newer move", async () => {
-    const { connect, keys, store } = await setup();
+    const { connect, keys, store, seedLogin, devices } = await setup();
     const a = await connect(keys.a1.key_value);
-    await addLogin(a, X);
-    await addLogin(a, Y);
-    await addLogin(a, "claude:w@x.com");
+    await seedLogin(a, X);
+    await seedLogin(a, Y);
+    await seedLogin(a, "claude:w@x.com");
     await useAccount(a, "w@x.com"); // the device uses w
     const toX1 = await move(a, "x@x.com");
     await move(a, "y@x.com");
@@ -134,10 +129,10 @@ describe("use and ack", () => {
     a.send({ type: "ack", tool: "claude", account: X, version: toX1.version, delivery_id: toX1.delivery_id });
     a.send({ type: "ack", tool: "claude", account: X, version: toX1.version });
     await sleep(150);
-    expect(store.getAssignments(keys.a1.key_id)).toMatchObject([{ accountId: "claude:w@x.com" }]);
-    expect(store.getPendingMoves(keys.a1.key_id)).toMatchObject([{ accountId: X, deliveryId: toX2.delivery_id }]);
+    expect(store.getAssignments(devices.a1)).toMatchObject([{ accountId: "claude:w@x.com" }]);
+    expect(store.getPendingMoves(devices.a1)).toMatchObject([{ accountId: X, deliveryId: toX2.delivery_id }]);
     await apply(a, toX2);
-    expect(store.getAssignments(keys.a1.key_id)).toMatchObject([{ accountId: X }]);
+    expect(store.getAssignments(devices.a1)).toMatchObject([{ accountId: X }]);
   });
 });
 
@@ -145,8 +140,8 @@ describe("replay checks the account is still usable", () => {
   async function pendingWhileOffline(manualEmail?: string) {
     const ctx = await setup();
     const a = await ctx.connect(ctx.keys.a1.key_value);
-    await addLogin(a, X);
-    await addLogin(a, Y);
+    await ctx.seedLogin(a, X);
+    await ctx.seedLogin(a, Y);
     a.ws.close();
     await a.closed;
     // The device is offline: the move is stored over HTTP and waits.
@@ -160,7 +155,7 @@ describe("replay checks the account is still usable", () => {
   it("an automatic choice that became disabled is chosen again", async () => {
     const t = await pendingWhileOffline();
     expect(t.pendingAccount).toBe(X);
-    t.store.setEnabled(X, false, "owner");
+    t.setAccount(X, { enabled: 0 });
     const again = await t.connect(t.keys.a1.key_value);
     const use = await waitAny(again, ["use", "assign-none"]);
     expect(use).toMatchObject({ type: "use", account: Y });
@@ -169,29 +164,29 @@ describe("replay checks the account is still usable", () => {
 
   it("an automatic choice that needs a login, with nothing else usable, answers none", async () => {
     const t = await pendingWhileOffline();
-    t.store.setState(X, "needs_login");
-    t.store.setState(Y, "needs_login");
+    t.setAccount(X, { status: "auth_error" });
+    t.setAccount(Y, { status: "auth_error" });
     const again = await t.connect(t.keys.a1.key_value);
     expect(await waitAny(again, ["use", "assign-none"])).toMatchObject({ type: "assign-none", tool: "claude" });
-    expect(t.store.getPendingMoves(t.keys.a1.key_id)).toEqual([]);
+    expect(t.store.getPendingMoves(t.devices.a1)).toEqual([]);
   });
 
   it("a manual move to an account that was disabled or needs a login is reported as failed", async () => {
     const t = await pendingWhileOffline("y@x.com");
-    t.store.setEnabled(Y, false, "owner");
+    t.setAccount(Y, { enabled: 0 });
     const again = await t.connect(t.keys.a1.key_value);
     expect(await waitAny(again, ["use", "move-rejected"])).toMatchObject({ type: "move-rejected", tool: "claude", reason: "account_disabled" });
-    expect(t.store.getPendingMoves(t.keys.a1.key_id)).toEqual([]);
+    expect(t.store.getPendingMoves(t.devices.a1)).toEqual([]);
 
     const u = await pendingWhileOffline("x@x.com");
-    u.store.setState(X, "needs_login");
+    u.setAccount(X, { status: "auth_error" });
     const second = await u.connect(u.keys.a1.key_value);
     expect(await waitAny(second, ["use", "move-rejected"])).toMatchObject({ type: "move-rejected", reason: "account_needs_login" });
   });
 
   it("a manual move to an account that ran out of quota is still delivered: the provider decides", async () => {
     const t = await pendingWhileOffline("y@x.com");
-    t.store.setExhausted(Y, Date.now() + HOUR, Date.now());
+    t.setAccount(Y, { status: "exhausted", exhausted_until: Date.now() + HOUR });
     const again = await t.connect(t.keys.a1.key_value);
     expect(await waitAny(again, ["use", "move-rejected"])).toMatchObject({ type: "use", account: Y });
   });
@@ -199,9 +194,9 @@ describe("replay checks the account is still usable", () => {
 
 describe("current", () => {
   it("returns the account per tool the device uses, also after a reconnect", async () => {
-    const { connect, keys } = await setup();
+    const { connect, keys, seedLogin } = await setup();
     const a = await connect(keys.a1.key_value);
-    await addLogin(a, X);
+    await seedLogin(a, X);
     await apply(a, await assign(a));
     a.send({ type: "current", request_id: "c1" });
     expect(await a.waitFor("current-result")).toMatchObject({ request_id: "c1", accounts: { claude: { account: X, version: 1 } } });
@@ -215,48 +210,48 @@ describe("current", () => {
 
 describe("heartbeat reports what the device uses", () => {
   it("records the reported account without opening a pending move, and keeps following later reports", async () => {
-    const { connect, keys, store } = await setup();
+    const { connect, keys, store, seedLogin, devices } = await setup();
     const a = await connect(keys.a1.key_value);
-    await addLogin(a, X);
-    await addLogin(a, Y);
+    await seedLogin(a, X);
+    await seedLogin(a, Y);
     a.send({ type: "heartbeat", accounts: { claude: Y } });
     await sleep(100);
-    expect(store.getAssignments(keys.a1.key_id)).toMatchObject([{ tool: "claude", accountId: Y }]);
-    expect(store.getPendingMoves(keys.a1.key_id)).toEqual([]);
+    expect(store.getAssignments(devices.a1)).toMatchObject([{ tool: "claude", accountId: Y }]);
+    expect(store.getPendingMoves(devices.a1)).toEqual([]);
     a.send({ type: "heartbeat", accounts: { claude: X } }); // a later report is not ignored
     await sleep(100);
-    expect(store.getAssignments(keys.a1.key_id)).toMatchObject([{ accountId: X }]);
-    expect(store.getPendingMoves(keys.a1.key_id)).toEqual([]);
+    expect(store.getAssignments(devices.a1)).toMatchObject([{ accountId: X }]);
+    expect(store.getPendingMoves(devices.a1)).toEqual([]);
   });
 
   it("a heartbeat closes a pending move only with the delivery id the device applied, not by the account it reports", async () => {
-    const { connect, keys, store } = await setup();
+    const { connect, keys, store, seedLogin, devices } = await setup();
     const a = await connect(keys.a1.key_value);
-    await addLogin(a, X);
-    await addLogin(a, Y);
+    await seedLogin(a, X);
+    await seedLogin(a, Y);
     a.send({ type: "heartbeat", accounts: { claude: X } });
     await sleep(80);
     const toY = await move(a, "y@x.com");
     if (toY.type !== "use") throw new Error("not use");
     a.send({ type: "heartbeat", accounts: { claude: X } }); // still on x
     await sleep(80);
-    expect(store.getPendingMoves(keys.a1.key_id)).toMatchObject([{ accountId: Y }]);
-    expect(store.getAssignments(keys.a1.key_id)).toMatchObject([{ accountId: X }]);
+    expect(store.getPendingMoves(devices.a1)).toMatchObject([{ accountId: Y }]);
+    expect(store.getAssignments(devices.a1)).toMatchObject([{ accountId: X }]);
     a.send({ type: "heartbeat", accounts: { claude: Y } }); // reports y, but names no delivery
     await sleep(80);
-    expect(store.getAssignments(keys.a1.key_id)).toMatchObject([{ accountId: Y }]); // in use follows the report
-    expect(store.getPendingMoves(keys.a1.key_id)).toMatchObject([{ accountId: Y, deliveryId: toY.delivery_id }]); // the move stays open
+    expect(store.getAssignments(devices.a1)).toMatchObject([{ accountId: Y }]); // in use follows the report
+    expect(store.getPendingMoves(devices.a1)).toMatchObject([{ accountId: Y, deliveryId: toY.delivery_id }]); // the move stays open
     a.send({ type: "heartbeat", accounts: { claude: Y }, applied_deliveries: { claude: toY.delivery_id } }); // applied, ack lost
     await sleep(80);
-    expect(store.getPendingMoves(keys.a1.key_id)).toEqual([]);
+    expect(store.getPendingMoves(devices.a1)).toEqual([]);
   });
 
   it("a late heartbeat from an earlier move to x does not close the final move to x", async () => {
-    const { connect, keys, store } = await setup();
+    const { connect, keys, store, seedLogin, devices } = await setup();
     const a = await connect(keys.a1.key_value);
-    await addLogin(a, X);
-    await addLogin(a, Y);
-    await addLogin(a, "claude:w@x.com");
+    await seedLogin(a, X);
+    await seedLogin(a, Y);
+    await seedLogin(a, "claude:w@x.com");
     a.send({ type: "heartbeat", accounts: { claude: "claude:w@x.com" } });
     await sleep(80);
     const d1 = await move(a, "x@x.com");
@@ -267,18 +262,18 @@ describe("heartbeat reports what the device uses", () => {
     // The device applied the first move to x long ago; this heartbeat is old news.
     a.send({ type: "heartbeat", accounts: { claude: X }, applied_deliveries: { claude: d1.delivery_id } });
     await sleep(100);
-    expect(store.getPendingMoves(keys.a1.key_id)).toMatchObject([{ accountId: X, deliveryId: d3.delivery_id }]);
+    expect(store.getPendingMoves(devices.a1)).toMatchObject([{ accountId: X, deliveryId: d3.delivery_id }]);
     a.send({ type: "heartbeat", accounts: { claude: X }, applied_deliveries: { claude: d3.delivery_id } });
     await sleep(100);
-    expect(store.getPendingMoves(keys.a1.key_id)).toEqual([]);
+    expect(store.getPendingMoves(devices.a1)).toEqual([]);
   });
 
   it("a device still on x with a move to y pending is told when x is exhausted", async () => {
-    const { connect, keys } = await setup();
+    const { connect, keys, seedLogin } = await setup();
     const a1 = await connect(keys.a1.key_value);
     const a2 = await connect(keys.a2.key_value);
-    await addLogin(a1, X);
-    await addLogin(a1, Y);
+    await seedLogin(a1, X);
+    await seedLogin(a1, Y);
     a2.send({ type: "heartbeat", accounts: { claude: X } });
     await sleep(80);
     await move(a2, "y@x.com"); // pending, not applied
@@ -289,12 +284,12 @@ describe("heartbeat reports what the device uses", () => {
 
 describe("a repeated assign while a move is pending", () => {
   it("keeps the delivery id, the ack of that id closes the move, and a reconnect replays the same id", async () => {
-    const { connect, keys, store } = await setup();
+    const { connect, keys, store, seedLogin, devices, setAccount } = await setup();
     const a = await connect(keys.a1.key_value);
-    await addLogin(a, X);
-    await addLogin(a, Y);
+    await seedLogin(a, X);
+    await seedLogin(a, Y);
     await useAccount(a, "x@x.com");
-    store.setExhausted(X, Date.now() + HOUR, Date.now()); // the device has to leave x
+    setAccount(X, { status: "exhausted", exhausted_until: Date.now() + HOUR }); // the device has to leave x
     const d1 = await assign(a);
     const d1again = await assign(a);
     const d1third = await assign(a);
@@ -308,32 +303,32 @@ describe("a repeated assign while a move is pending", () => {
     const replay = await waitAny(again, ["use"]);
     expect(replay.type === "use" && replay.delivery_id).toBe(d1.delivery_id);
     await apply(again, d1); // the ack of the first delivery id still counts
-    expect(store.getAssignments(keys.a1.key_id)).toMatchObject([{ accountId: Y }]);
-    expect(store.getPendingMoves(keys.a1.key_id)).toEqual([]);
+    expect(store.getAssignments(devices.a1)).toMatchObject([{ accountId: Y }]);
+    expect(store.getPendingMoves(devices.a1)).toEqual([]);
   });
 
   it("applied_deliveries with the first id closes it too, after repeated assigns", async () => {
-    const { connect, keys, store } = await setup();
+    const { connect, keys, store, seedLogin, devices, setAccount } = await setup();
     const a = await connect(keys.a1.key_value);
-    await addLogin(a, X);
-    await addLogin(a, Y);
+    await seedLogin(a, X);
+    await seedLogin(a, Y);
     await useAccount(a, "x@x.com");
-    store.setExhausted(X, Date.now() + HOUR, Date.now());
+    setAccount(X, { status: "exhausted", exhausted_until: Date.now() + HOUR });
     const d1 = await assign(a);
     await assign(a);
     if (d1.type !== "use") throw new Error("not use");
     a.send({ type: "heartbeat", accounts: { claude: Y }, applied_deliveries: { claude: d1.delivery_id } });
     await sleep(150);
-    expect(store.getPendingMoves(keys.a1.key_id)).toEqual([]);
+    expect(store.getPendingMoves(devices.a1)).toEqual([]);
   });
 
   it("an owner's manual move to the account an automatic move targets gets its own id; x to y to x still works", async () => {
-    const { connect, keys, store } = await setup();
+    const { connect, keys, store, seedLogin, devices, setAccount } = await setup();
     const a = await connect(keys.a1.key_value);
-    await addLogin(a, X);
-    await addLogin(a, Y);
+    await seedLogin(a, X);
+    await seedLogin(a, Y);
     await useAccount(a, "x@x.com");
-    store.setExhausted(X, Date.now() + HOUR, Date.now());
+    setAccount(X, { status: "exhausted", exhausted_until: Date.now() + HOUR });
     const auto = await assign(a); // automatic, to y
     const manual = await move(a, "y@x.com"); // by hand, to the same y
     if (auto.type !== "use" || manual.type !== "use") throw new Error("not use");
@@ -341,11 +336,11 @@ describe("a repeated assign while a move is pending", () => {
     // The old automatic id no longer confirms anything; the manual one does.
     a.send({ type: "ack", tool: "claude", account: Y, version: auto.version, delivery_id: auto.delivery_id });
     await sleep(100);
-    expect(store.getPendingMoves(keys.a1.key_id)).toMatchObject([{ deliveryId: manual.delivery_id, manual: true }]);
+    expect(store.getPendingMoves(devices.a1)).toMatchObject([{ deliveryId: manual.delivery_id, manual: true }]);
     await apply(a, manual);
-    expect(store.getAssignments(keys.a1.key_id)).toMatchObject([{ accountId: Y }]);
+    expect(store.getAssignments(devices.a1)).toMatchObject([{ accountId: Y }]);
     // and back to x, then y again: each change is its own delivery
-    store.setExhausted(X, 0, Date.now());
+    setAccount(X, { status: "active", exhausted_until: null });
     const backX = await move(a, "x@x.com");
     const toY = await move(a, "y@x.com");
     if (backX.type !== "use" || toY.type !== "use") throw new Error("not use");
@@ -355,10 +350,10 @@ describe("a repeated assign while a move is pending", () => {
 
 describe("a move back to the recorded account", () => {
   it("is its own delivery while another move is pending, and a reconnect replays that one", async () => {
-    const { connect, keys, store } = await setup();
+    const { connect, keys, store, seedLogin, devices } = await setup();
     const a = await connect(keys.a1.key_value);
-    await addLogin(a, X);
-    await addLogin(a, Y);
+    await seedLogin(a, X);
+    await seedLogin(a, Y);
     await useAccount(a, "x@x.com"); // x is recorded as in use
     const toY = await move(a, "y@x.com"); // the device applies y, but its ack is lost
     const backX = await move(a, "x@x.com");
@@ -371,7 +366,7 @@ describe("a move back to the recorded account", () => {
     const again = await connect(keys.a1.key_value);
     const replay = await waitAny(again, ["use"]);
     expect(replay).toMatchObject({ account: X, delivery_id: backX.delivery_id });
-    expect(store.getPendingMoves(keys.a1.key_id)).toMatchObject([{ accountId: X, deliveryId: backX.delivery_id }]);
+    expect(store.getPendingMoves(devices.a1)).toMatchObject([{ accountId: X, deliveryId: backX.delivery_id }]);
   });
 });
 
@@ -384,7 +379,7 @@ describe("device clock skew", () => {
     const ctx = await setup();
     const ahead = await ctx.connect(ctx.keys.a1.key_value);
     const behind = await ctx.connect(ctx.keys.a2.key_value);
-    for (const id of accounts) await addLogin(ahead, id);
+    for (const id of accounts) await ctx.seedLogin(ahead, id);
     ahead.send({ type: "heartbeat", device_now: Date.now() + HOURS });
     behind.send({ type: "heartbeat", device_now: Date.now() - HOURS });
     await sleep(150);
@@ -433,9 +428,9 @@ describe("device clock skew", () => {
   });
 
   it("a device that never sent its clock is read as Core time", async () => {
-    const { connect, keys, store } = await setup();
+    const { connect, keys, store, seedLogin } = await setup();
     const a = await connect(keys.a1.key_value);
-    await addLogin(a, X);
+    await seedLogin(a, X);
     a.send({ type: "quota", account: X, tool: "claude", state: "exhausted", reset_at: Date.now() + HOUR, observed_at: Date.now() - 1000 });
     await sleep(100);
     expect(store.getAccount(X)!.quotaObservedAtMs).toBeGreaterThan(Date.now() - 5000);
@@ -444,16 +439,34 @@ describe("device clock skew", () => {
 
 describe("move", () => {
   it("moves by email, and rejects what is not an enabled account of the owner for that tool", async () => {
-    const { connect, keys, store } = await setup();
+    const { connect, keys, store, seedLogin, setAccount } = await setup();
     const a = await connect(keys.a1.key_value);
     const bob = await connect(keys.b1.key_value);
-    await addLogin(a, X);
-    await addLogin(a, Y);
-    await addLogin(bob, "claude:bob@x.com");
+    await seedLogin(a, X);
+    await seedLogin(a, Y);
+    await seedLogin(bob, "claude:bob@x.com");
     expect(await move(a, "x@x.com")).toMatchObject({ type: "use", account: X });
     expect(await move(a, "bob@x.com")).toMatchObject({ type: "move-rejected", tool: "claude", reason: "account_not_found" });
-    store.setEnabled(Y, false, "owner");
+    setAccount(Y, { enabled: 0 });
     expect(await move(a, "y@x.com")).toMatchObject({ reason: "account_disabled" });
+  });
+});
+
+describe("the Account Switch permission", () => {
+  it("lets a plain member of the team be assigned an account but not choose one: move is refused with no_permission", async () => {
+    const { connect, keys, seedLogin, api, store, devices } = await setup();
+    const a = await connect(keys.a1.key_value);
+    await seedLogin(a, X);
+    await seedLogin(a, Y);
+    const carol = await connect(keys.c1.key_value);
+    expect(await assign(carol)).toMatchObject({ type: "use", tool: "claude" });
+    expect(await move(carol, "y@x.com")).toMatchObject({ type: "move-rejected", tool: "claude", reason: "no_permission" });
+    const http = await api(keys.c1.key_value, "/v1/devices/move", { tool: "claude", email: "y@x.com" });
+    expect(http.status).toBe(403);
+    expect(http.body.message).toMatch(/^no_permission/);
+    // The team's admin and a system admin acting for a member's device can.
+    expect(await move(a, "y@x.com")).toMatchObject({ type: "use", account: Y });
+    expect(store.getPendingMoves(devices.c1).every((m) => !m.manual)).toBe(true);
   });
 });
 
@@ -462,15 +475,15 @@ describe("quota", () => {
     ({ type: "quota", account, tool: "claude", state: "exhausted", reset_at: resetAt, observed_at: observedAt });
 
   it("tells every online device of the owner that uses the exhausted account, which then ask assign and move", async () => {
-    const { connect, keys, store } = await setup();
+    const { connect, keys, store, seedLogin } = await setup();
     const a1 = await connect(keys.a1.key_value);
     const a2 = await connect(keys.a2.key_value);
     const bob = await connect(keys.b1.key_value);
-    await addLogin(a1, X);
-    await addLogin(a1, Y);
+    await seedLogin(a1, X);
+    await seedLogin(a1, Y);
     await useAccount(a1, "x@x.com");
     await useAccount(a2, "x@x.com");
-    await addLogin(bob, "claude:bob@x.com");
+    await seedLogin(bob, "claude:bob@x.com");
     await apply(bob, await assign(bob));
 
     const resetAt = Date.now() + 2 * HOUR;
@@ -485,10 +498,10 @@ describe("quota", () => {
   });
 
   it("notifies once per exhaustion, not on every repeat report", async () => {
-    const { connect, keys } = await setup();
+    const { connect, keys, seedLogin } = await setup();
     const a1 = await connect(keys.a1.key_value);
     const a2 = await connect(keys.a2.key_value);
-    await addLogin(a1, X);
+    await seedLogin(a1, X);
     await useAccount(a1, "x@x.com");
     await useAccount(a2, "x@x.com");
     const resetAt = Date.now() + HOUR;
@@ -499,9 +512,9 @@ describe("quota", () => {
   });
 
   it("clears the exhausted state when the provider says ok before the reset time", async () => {
-    const { connect, keys, store } = await setup();
+    const { connect, keys, store, seedLogin } = await setup();
     const a = await connect(keys.a1.key_value);
-    await addLogin(a, X);
+    await seedLogin(a, X);
     await useAccount(a, "x@x.com");
     const t0 = Date.now() - 10_000;
     a.send(exhausted(X, Date.now() + 5 * HOUR, t0));
@@ -514,10 +527,10 @@ describe("quota", () => {
   });
 
   it("answers none with the earliest reset time and does not move or flap", async () => {
-    const { connect, keys, store } = await setup();
+    const { connect, keys, store, seedLogin, devices } = await setup();
     const a = await connect(keys.a1.key_value);
-    await addLogin(a, X);
-    await addLogin(a, Y);
+    await seedLogin(a, X);
+    await seedLogin(a, Y);
     await useAccount(a, "x@x.com");
     const early = Date.now() + HOUR;
     const late = Date.now() + 4 * HOUR;
@@ -526,15 +539,15 @@ describe("quota", () => {
     await sleep(150);
     expect(await assign(a)).toMatchObject({ type: "assign-none", tool: "claude", earliest_reset_at: early });
     expect(await assign(a)).toMatchObject({ type: "assign-none", earliest_reset_at: early });
-    expect(store.getAssignments(keys.a1.key_id)).toMatchObject([{ accountId: X }]);
+    expect(store.getAssignments(devices.a1)).toMatchObject([{ accountId: X }]);
   });
 
   it("ignores a quota report for an account the owner does not own, for another tool, or with no reset time", async () => {
-    const { connect, keys, store } = await setup();
+    const { connect, keys, store, seedLogin } = await setup();
     const a = await connect(keys.a1.key_value);
     const bob = await connect(keys.b1.key_value);
-    await addLogin(bob, "claude:bob@x.com");
-    await addLogin(a, X);
+    await seedLogin(bob, "claude:bob@x.com");
+    await seedLogin(a, X);
     a.send(exhausted("claude:bob@x.com", Date.now() + HOUR));
     a.send({ type: "quota", account: X, tool: "codex", state: "exhausted", reset_at: Date.now() + HOUR, observed_at: Date.now() });
     a.send({ type: "quota", account: X, tool: "claude", state: "exhausted", observed_at: Date.now() }); // no reset time
@@ -544,17 +557,17 @@ describe("quota", () => {
   });
 
   it("needs the time the provider replied: a report without observed_at is refused", async () => {
-    const { connect, keys } = await setup();
+    const { connect, keys, seedLogin } = await setup();
     const a = await connect(keys.a1.key_value);
-    await addLogin(a, X);
+    await seedLogin(a, X);
     a.send({ type: "quota", account: X, tool: "claude", state: "ok" });
     expect(await a.waitFor("error")).toEqual({ type: "error", reason: "invalid_message" });
   });
 
   it("ignores a late report that is older than the one it follows", async () => {
-    const { connect, keys, store } = await setup();
+    const { connect, keys, store, seedLogin } = await setup();
     const a = await connect(keys.a1.key_value);
-    await addLogin(a, X);
+    await seedLogin(a, X);
     const t = Date.now() - 20_000; // the provider replied some seconds ago
     const reset = Date.now() + 3 * HOUR;
     a.send(exhausted(X, reset, t)); // newest so far
@@ -574,9 +587,9 @@ describe("quota", () => {
   });
 
   it("does not trust a device clock that is far ahead", async () => {
-    const { connect, keys, store } = await setup();
+    const { connect, keys, store, seedLogin } = await setup();
     const a = await connect(keys.a1.key_value);
-    await addLogin(a, X);
+    await seedLogin(a, X);
     a.send(exhausted(X, Date.now() + HOUR, Date.now() + 10 * 365 * 24 * HOUR)); // ten years ahead
     await sleep(100);
     expect(store.getAccount(X)!.quotaObservedAtMs).toBeLessThan(Date.now() + HOUR);
@@ -589,10 +602,10 @@ describe("quota", () => {
 
 describe("HTTP routes", () => {
   it("assign, current and move by the device key; the use message is delivered over the channel", async () => {
-    const { connect, keys, api } = await setup();
+    const { connect, keys, api, seedLogin, devices } = await setup();
     const a = await connect(keys.a1.key_value);
-    await addLogin(a, X);
-    await addLogin(a, Y);
+    await seedLogin(a, X);
+    await seedLogin(a, Y);
     const asg = await api(keys.a1.key_value, "/v1/devices/assign", { tool: "claude" });
     expect(asg.body).toMatchObject({ code: 0, data: { result: "use", tool: "claude", account: X, email: "x@x.com", version: 1 } });
     expect(asg.body.data.delivery_id).toBeTruthy();
@@ -610,24 +623,37 @@ describe("HTTP routes", () => {
   });
 
   it("works for an offline device: the choice is stored and delivered when it connects", async () => {
-    const { connect, keys, api } = await setup();
+    const { connect, keys, api, seedLogin } = await setup();
     const a = await connect(keys.a1.key_value);
-    await addLogin(a, X);
-    a.ws.close();
-    await a.closed;
-    const asg = await api(keys.a2.key_value, "/v1/devices/assign", { tool: "claude" }); // a different device, offline
+    await seedLogin(a, X);
+    const b = await connect(keys.a2.key_value); // the device has been seen once, so its Client Types are known
+    b.ws.close();
+    await b.closed;
+    const asg = await api(keys.a2.key_value, "/v1/devices/assign", { tool: "claude" });
     expect(asg.body.data).toMatchObject({ result: "use", account: X });
-    const b = await connect(keys.a2.key_value);
-    expect(await waitAny(b, ["use"])).toMatchObject({ account: X });
+    const again = await connect(keys.a2.key_value);
+    expect(await waitAny(again, ["use"])).toMatchObject({ account: X });
+  });
+
+  it("answers none for a device that has not reported the Client Type as installed", async () => {
+    const { connect, keys, api, seedLogin } = await setup();
+    const a = await connect(keys.a1.key_value, {}, { tools: ["codex"] });
+    await seedLogin(a, X);
+    expect((await api(keys.a1.key_value, "/v1/devices/assign", { tool: "claude" })).body.data).toMatchObject({ result: "none" });
+    a.send({ type: "assign", tool: "claude" });
+    expect(await waitAny(a, ["use", "assign-none"])).toMatchObject({ type: "assign-none", tool: "claude" });
+    a.send({ type: "heartbeat", tools: ["codex", "claude"] });
+    await sleep(50);
+    expect((await api(keys.a1.key_value, "/v1/devices/assign", { tool: "claude" })).body.data).toMatchObject({ result: "use", account: X });
   });
 
   it("lets the owner act for a device with `device`, and refuses another user's device", async () => {
-    const { keys, api, connect } = await setup();
+    const { keys, api, connect, seedLogin, devices } = await setup();
     const a = await connect(keys.a1.key_value);
-    await addLogin(a, X);
-    const ok = await api(keys.aDefault.key_value, "/v1/devices/assign", { device: keys.a1.key_id, tool: "claude" });
+    await seedLogin(a, X);
+    const ok = await api(keys.aDefault.key_value, "/v1/devices/assign", { device: devices.a1, tool: "claude" });
     expect(ok.body).toMatchObject({ code: 0, data: { result: "use", account: X } });
-    const foreign = await api(keys.bDefault.key_value, "/v1/devices/assign", { device: keys.a1.key_id, tool: "claude" });
+    const foreign = await api(keys.bDefault.key_value, "/v1/devices/assign", { device: devices.a1, tool: "claude" });
     expect(foreign.status).toBe(403);
     const missing = await api(keys.aDefault.key_value, "/v1/devices/assign", { tool: "claude" });
     expect(missing.status).toBe(400);
@@ -637,7 +663,7 @@ describe("HTTP routes", () => {
     const noBearer = { authorization: "" };
 
     it("cannot enable or disable an account, with or without the Bearer", async () => {
-      const { keys, api, store } = await setup();
+      const { keys, api, store, devices } = await setup();
       for (const headers of [noBearer, {}]) {
         const res = await api(keys.a1.key_value, "/v1/devices/account", { account: "claude:a@x.com", enabled: false }, headers);
         expect(res.status).toBe(403);
@@ -646,53 +672,54 @@ describe("HTTP routes", () => {
     });
 
     it("cannot revoke another device of its owner, with or without the Bearer", async () => {
-      const { keys, api, store } = await setup();
+      const { keys, api, store, devices } = await setup();
       for (const headers of [noBearer, {}]) {
-        const res = await api(keys.a1.key_value, "/v1/devices/revoke", { device_id: keys.a2.key_id }, headers);
+        const res = await api(keys.a1.key_value, "/v1/devices/revoke", { device_id: devices.a2 }, headers);
         expect(res.status).toBe(403);
       }
-      expect(store.isRevoked(keys.a2.key_id)).toBe(false);
+      expect(store.isRevoked(devices.a2, keys.a2.key_id)).toBe(false);
     });
 
     it("cannot revoke itself either, and cannot read the owner's overview", async () => {
-      const { keys, api, store } = await setup();
-      expect((await api(keys.a1.key_value, "/v1/devices/revoke", { device_id: keys.a1.key_id }, noBearer)).status).toBe(403);
-      expect(store.isRevoked(keys.a1.key_id)).toBe(false);
+      const { keys, api, store, devices } = await setup();
+      expect((await api(keys.a1.key_value, "/v1/devices/revoke", { device_id: devices.a1 }, noBearer)).status).toBe(403);
+      expect(store.isRevoked(devices.a1, keys.a1.key_id)).toBe(false);
       expect((await api(keys.a1.key_value, "/v1/devices/overview", {}, noBearer)).status).toBe(403);
     });
 
     it("is no stronger when its owner is a system admin: another owner's device stays", async () => {
-      const { keys, api, store } = await setup();
+      const { keys, api, store, devices } = await setup();
       for (const headers of [noBearer, {}]) {
-        const res = await api(keys.adminDevice.key_value, "/v1/devices/revoke", { device_id: keys.b1.key_id }, headers);
+        const res = await api(keys.adminDevice.key_value, "/v1/devices/revoke", { device_id: devices.b1 }, headers);
         expect(res.status).toBe(403);
       }
-      expect(store.isRevoked(keys.b1.key_id)).toBe(false);
+      expect(store.isRevoked(devices.b1, keys.b1.key_id)).toBe(false);
       expect((await api(keys.adminDevice.key_value, "/v1/devices/overview", { acting_user_id: "x" }, noBearer)).status).toBe(403);
     });
 
     it("still does its own current, assign and move", async () => {
-      const { keys, api } = await setup();
+      const { keys, api, devices } = await setup();
       expect((await api(keys.a1.key_value, "/v1/devices/current", {}, noBearer)).body).toMatchObject({ code: 0 });
       expect((await api(keys.a1.key_value, "/v1/devices/assign", { tool: "claude" }, noBearer)).status).toBe(200);
     });
 
     it("leaves revoke and account to a user key with the Bearer (the Panel path)", async () => {
-      const { keys, api, revoke } = await setup();
-      expect((await api(keys.aDefault.key_value, "/v1/devices/revoke", { device_id: keys.a2.key_id }, noBearer)).status).toBe(401);
-      expect((await revoke(keys.aDefault.key_value, keys.a2.key_id)).status).toBe(200);
+      const { keys, api, revoke, devices, connect } = await setup();
+      await connect(keys.a2.key_value);
+      expect((await api(keys.aDefault.key_value, "/v1/devices/revoke", { device_id: devices.a2 }, noBearer)).status).toBe(401);
+      expect((await revoke(keys.aDefault.key_value, devices.a2)).status).toBe(200);
       expect((await api(keys.admin.key_value, "/v1/devices/overview", {})).status).toBe(200);
     });
   });
 
   it("takes a device key alone on the device routes, with no Bearer or a wrong one", async () => {
-    const { keys, api } = await setup();
+    const { keys, api, devices } = await setup();
     expect((await api(keys.a1.key_value, "/v1/devices/current", {}, { authorization: "" })).body).toMatchObject({ code: 0 });
     expect((await api(keys.a1.key_value, "/v1/devices/current", {}, { authorization: "Bearer wrong" })).body).toMatchObject({ code: 0 });
   });
 
   it("still needs the Bearer for any key that is not a device key (the Panel and the owner)", async () => {
-    const { keys, api } = await setup();
+    const { keys, api, devices } = await setup();
     expect((await api(keys.aDefault.key_value, "/v1/devices/overview", {}, { authorization: "" })).status).toBe(401);
     expect((await api(keys.admin.key_value, "/v1/devices/overview", {}, { authorization: "Bearer wrong" })).status).toBe(401);
     expect((await api(keys.admin.key_value, "/v1/devices/overview", {})).status).toBe(200);
@@ -700,13 +727,13 @@ describe("HTTP routes", () => {
   });
 
   it("does not let a device key without a Bearer act for another user or reach an admin route", async () => {
-    const { keys, api } = await setup();
+    const { keys, api, devices } = await setup();
     const acting = await api(keys.a1.key_value, "/v1/devices/overview", { acting_user_id: "someone" }, { authorization: "" });
     expect(acting.status).toBe(403);
   });
 
   it("requires a key, rejects a bad body and an unknown tool", async () => {
-    const { keys, api } = await setup();
+    const { keys, api, devices } = await setup();
     expect((await api(null, "/v1/devices/current", {})).status).toBe(401);
     expect((await api("not-a-key", "/v1/devices/current", {})).status).toBe(401);
     expect((await api(keys.a1.key_value, "/v1/devices/assign", { tool: "gemini" })).status).toBe(400);
@@ -714,12 +741,12 @@ describe("HTTP routes", () => {
   });
 
   it("lets the Panel (a system admin) act for a user with acting_user_id, and only for that user's devices", async () => {
-    const { keys, api, userA, userB, connect } = await setup();
+    const { keys, api, userA, userB, connect, seedLogin, devices } = await setup();
     const a = await connect(keys.a1.key_value);
-    await addLogin(a, X);
-    const ok = await api(keys.admin.key_value, "/v1/devices/assign", { device: keys.a1.key_id, tool: "claude", acting_user_id: userA });
+    await seedLogin(a, X);
+    const ok = await api(keys.admin.key_value, "/v1/devices/assign", { device: devices.a1, tool: "claude", acting_user_id: userA });
     expect(ok.body.code).toBe(0);
-    const wrong = await api(keys.admin.key_value, "/v1/devices/assign", { device: keys.a1.key_id, tool: "claude", acting_user_id: userB });
+    const wrong = await api(keys.admin.key_value, "/v1/devices/assign", { device: devices.a1, tool: "claude", acting_user_id: userB });
     expect(wrong.status).toBe(403);
   });
 });
@@ -729,10 +756,10 @@ describe("a locally blocked device key", () => {
   async function blocked() {
     const ctx = await setup();
     const a = await ctx.connect(ctx.keys.a1.key_value);
-    await addLogin(a, X);
+    await ctx.seedLogin(a, X);
     const real = ctx.meta.revokeUserKey.bind(ctx.meta);
     ctx.meta.revokeUserKey = async () => { throw new Error("core down"); };
-    const res = await ctx.revoke(ctx.keys.aDefault.key_value, ctx.keys.a1.key_id);
+    const res = await ctx.revoke(ctx.keys.aDefault.key_value, ctx.devices.a1);
     expect(res.status).toBe(502);
     await a.closed;
     return { ...ctx, restore: () => { ctx.meta.revokeUserKey = real; } };
@@ -745,18 +772,18 @@ describe("a locally blocked device key", () => {
       expect(res.status, route).toBe(403);
       expect(res.body.message, route).toMatch(/^device_revoked/);
     }
-    expect(t.store.getPendingMoves(t.keys.a1.key_id)).toEqual([]);
+    expect(t.store.getPendingMoves(t.devices.a1)).toEqual([]);
   });
 
   it("is refused even when the owner's key names it, but the owner and an admin can still retry the revoke", async () => {
     const t = await blocked();
     for (const route of ["current", "assign", "move"]) {
-      const res = await t.api(t.keys.aDefault.key_value, `/v1/devices/${route}`, { device: t.keys.a1.key_id, tool: "claude", email: "x@x.com" });
+      const res = await t.api(t.keys.aDefault.key_value, `/v1/devices/${route}`, { device: t.devices.a1, tool: "claude", email: "x@x.com" });
       expect(res.status, route).toBe(403);
       expect(res.body.message, route).toMatch(/^device_revoked/);
     }
     t.restore();
-    const retry = await t.revoke(t.keys.aDefault.key_value, t.keys.a1.key_id);
+    const retry = await t.revoke(t.keys.aDefault.key_value, t.devices.a1);
     expect(retry.status).toBe(200);
     // The key is gone now, so the device key is refused at authentication.
     expect((await t.api(t.keys.a1.key_value, "/v1/devices/current", {})).status).toBe(401);
@@ -765,19 +792,19 @@ describe("a locally blocked device key", () => {
   it("an admin retry also works", async () => {
     const t = await blocked();
     t.restore();
-    expect((await t.revoke(t.keys.admin.key_value, t.keys.a1.key_id)).status).toBe(200);
+    expect((await t.revoke(t.keys.admin.key_value, t.devices.a1)).status).toBe(200);
   });
 });
 
 describe("overview and account control", () => {
   it("lists the owner's accounts with their devices and each device with its accounts, and no token", async () => {
-    const { connect, keys, api, userA } = await setup();
+    const { connect, keys, api, userA, seedLogin, devices } = await setup();
     const a1 = await connect(keys.a1.key_value);
     const a2 = await connect(keys.a2.key_value);
     const bob = await connect(keys.b1.key_value);
-    await addLogin(a1, X);
-    await addLogin(a1, Y);
-    await addLogin(bob, "claude:bob@x.com");
+    await seedLogin(a1, X);
+    await seedLogin(a1, Y);
+    await seedLogin(bob, "claude:bob@x.com");
     await apply(a1, await assign(a1));
     a2.send({ type: "heartbeat", os: "linux", accounts: { claude: Y } });
     await sleep(100);
@@ -788,9 +815,9 @@ describe("overview and account control", () => {
     const x = data.accounts.find((v: { account: string }) => v.account === X);
     expect(x).toMatchObject({ provider: "claude", email: "x@x.com", enabled: true, version: 1, state: "fresh", exhausted_until: 0 });
     expect(x.access_expires_at).toBeGreaterThan(Date.now());
-    expect(x.devices).toEqual([{ device_id: keys.a1.key_id, tool: "claude" }]);
-    expect(data.devices.map((d: { device_id: string }) => d.device_id).sort()).toEqual([keys.a1.key_id, keys.a2.key_id].sort());
-    const d2 = data.devices.find((d: { device_id: string }) => d.device_id === keys.a2.key_id);
+    expect(x.devices).toEqual([{ device_id: devices.a1, tool: "claude" }]);
+    expect(data.devices.map((d: { device_id: string }) => d.device_id).sort()).toEqual([devices.a1, devices.a2].sort());
+    const d2 = data.devices.find((d: { device_id: string }) => d.device_id === devices.a2);
     expect(d2).toMatchObject({ name: "desktop", os: "linux", online: true, accounts: { claude: Y } });
     expect(typeof d2.last_seen_at).toBe("number");
     const text = JSON.stringify(res.body);
@@ -799,61 +826,50 @@ describe("overview and account control", () => {
   });
 
   it("shows the exhausted time and the needs-login state", async () => {
-    const { connect, keys, api, store } = await setup();
+    const { connect, keys, api, store, seedLogin, devices, setAccount } = await setup();
     const a = await connect(keys.a1.key_value);
-    await addLogin(a, X);
-    await addLogin(a, Y);
+    await seedLogin(a, X);
+    await seedLogin(a, Y);
     const reset = Date.now() + HOUR;
     a.send({ type: "quota", account: X, tool: "claude", state: "exhausted", reset_at: reset, observed_at: Date.now() });
-    store.setState(Y, "needs_login");
+    setAccount(Y, { status: "auth_error" });
     await sleep(100);
     const data = (await api(keys.aDefault.key_value, "/v1/devices/overview", {})).body.data;
     expect(data.accounts.find((v: { account: string }) => v.account === X).exhausted_until).toBe(reset);
     expect(data.accounts.find((v: { account: string }) => v.account === Y).state).toBe("needs_login");
   });
 
-  it("enables and disables an account; a disabled account is never assigned and stops refreshing", async () => {
-    const { connect, keys, api, store } = await setup();
+  it("has no account route: an account is switched on and off in the pool, and a disabled one is never assigned and stops refreshing", async () => {
+    const { connect, keys, api, store, service, seedLogin, setAccount } = await setup();
     const a = await connect(keys.a1.key_value);
-    await addLogin(a, X);
+    await seedLogin(a, X);
     expect(store.getPending(X)).not.toBeNull();
-    const off = await api(keys.aDefault.key_value, "/v1/devices/account", { account: X, enabled: false, reason: "owner" });
-    expect(off.body.code).toBe(0);
-    expect(store.getAccount(X)).toMatchObject({ enabled: false, disabledReason: "owner" });
+    expect((await api(keys.aDefault.key_value, "/v1/devices/account", { account: X, enabled: false })).status).toBe(404);
+    setAccount(X, { enabled: 0 });
+    await service.syncPool();
+    expect(store.getAccount(X)).toMatchObject({ enabled: false });
     await sleep(100);
-    expect(store.getPending(X)).toBeNull();
     expect(await assign(a)).toMatchObject({ type: "assign-none" });
-    const on = await api(keys.aDefault.key_value, "/v1/devices/account", { account: X, enabled: true });
-    expect(on.body.code).toBe(0);
-    await sleep(100);
+    setAccount(X, { enabled: 1 });
+    await service.syncPool();
     expect(store.getPending(X)).not.toBeNull();
     expect(await assign(a)).toMatchObject({ type: "use", account: X });
   });
 
-  it("refuses another user's account and a missing one", async () => {
-    const { connect, keys, api } = await setup();
-    const a = await connect(keys.a1.key_value);
-    await addLogin(a, X);
-    expect((await api(keys.bDefault.key_value, "/v1/devices/account", { account: X, enabled: false })).status).toBe(403);
-    expect((await api(keys.aDefault.key_value, "/v1/devices/account", { account: "claude:none@x.com", enabled: false })).status).toBe(404);
-  });
-
   it("serves the Panel: a system admin with acting_user_id sees only that user's data", async () => {
-    const { connect, keys, api, userA, userB } = await setup();
+    const { connect, keys, api, userA, userB, seedLogin, devices } = await setup();
     const a = await connect(keys.a1.key_value);
-    await addLogin(a, X);
+    await seedLogin(a, X);
     const forA = await api(keys.admin.key_value, "/v1/devices/overview", { acting_user_id: userA });
     expect(forA.body.data.accounts.map((v: { account: string }) => v.account)).toEqual([X]);
     const forB = await api(keys.admin.key_value, "/v1/devices/overview", { acting_user_id: userB });
     expect(forB.body.data.accounts).toEqual([]);
-    const toggle = await api(keys.admin.key_value, "/v1/devices/account", { account: X, enabled: false, acting_user_id: userB });
-    expect(toggle.status).toBe(403);
-    const rev = await api(keys.admin.key_value, "/v1/devices/revoke", { device_id: keys.a1.key_id, acting_user_id: userB });
+    const rev = await api(keys.admin.key_value, "/v1/devices/revoke", { device_id: devices.a1, acting_user_id: userB });
     expect(rev.status).toBe(403);
   });
 
   it("reports that the feature is on", async () => {
-    const { keys, api } = await setup();
+    const { keys, api, devices } = await setup();
     const res = await api(keys.aDefault.key_value, "/v1/devices/status", {});
     expect(res.body).toMatchObject({ code: 0, data: { enabled: true } });
   });

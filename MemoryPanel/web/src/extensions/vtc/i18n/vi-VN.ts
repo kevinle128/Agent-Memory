@@ -15,7 +15,6 @@ export const viVN: Record<string, string> = {
   'accounts.col.expires': 'Access token hết hạn',
   'accounts.col.status': 'Trạng thái',
   'accounts.col.devices': 'Đang dùng bởi',
-  'accounts.col.actions': 'Thao tác',
   'accounts.status.ok': 'Sẵn sàng',
   'accounts.status.disabled': 'Đã tắt',
   'accounts.status.exhausted': 'Hết hạn mức đến {{time}}',
@@ -23,10 +22,6 @@ export const viVN: Record<string, string> = {
   'accounts.status.needs_login': 'Cần đăng nhập',
   'accounts.needsLogin': 'đăng nhập lại trên bất kỳ máy nào',
   'accounts.devicesNone': 'Không có máy',
-  'accounts.enable': 'Bật',
-  'accounts.disable': 'Tắt',
-  'accounts.enable.done': 'Đã bật tài khoản.',
-  'accounts.disable.done': 'Đã tắt tài khoản.',
 
   'devices.section': 'Máy',
   'devices.empty': 'Chưa có máy nào kết nối.',
@@ -47,7 +42,6 @@ export const viVN: Record<string, string> = {
   'devices.cancel': 'Hủy',
 
   'error.FORBIDDEN': 'Mục này thuộc về người dùng khác.',
-  'error.ACCOUNT_NOT_FOUND': 'Tài khoản không còn tồn tại. Danh sách đã được tải lại.',
   'error.DEVICE_NOT_FOUND': 'Máy không còn tồn tại. Danh sách đã được tải lại.',
   'error.RATE_LIMITED': 'Quá nhiều yêu cầu. Hãy thử lại sau giây lát.',
 

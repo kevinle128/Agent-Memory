@@ -16,16 +16,17 @@ export interface DeviceLoginConfig {
   redisUrl?: string;
   /** Prefix of every Redis key the feature writes. */
   redisPrefix: string;
-  /** How long before access-token expiry the refresh key expires. */
+  /**
+   * How long before access-token expiry the refresh key expires. The Claude CLI with a refresh token would
+   * refresh in the last 5 minutes before expiry, so the Device refreshes just before that window.
+   */
   refreshLeadMs: number;
-  /** First lease on a refresh command. */
+  /** A Device must answer a refresh command (`refreshing` or `refresh-done`) within this time, or the next one is asked. */
   leaseMs: number;
   /** Longest lease, including `refreshing` pings. */
   leaseMaxMs: number;
   /** A device with no heartbeat for this long is offline. */
   heartbeatTimeoutMs: number;
-  /** When true, no candidate answering within its lease moves the account to needs_login. */
-  noRefreshGrace: boolean;
 }
 
 const TRUE = new Set(["1", "true", "yes", "on"]);
@@ -49,9 +50,14 @@ export function parseKeyring(raw: string | undefined, activeId: string | undefin
   return { activeId: active, keys };
 }
 
+/** True when DEVICE_LOGINS_ENABLED is on. Reads the flag only; it never throws. */
+export function deviceLoginsFlagOn(env: NodeJS.ProcessEnv = process.env): boolean {
+  return TRUE.has((env.DEVICE_LOGINS_ENABLED ?? "").toLowerCase());
+}
+
 /** Returns null when the feature is off. Throws when it is on without a usable key. */
 export function readDeviceLoginConfig(env: NodeJS.ProcessEnv = process.env): DeviceLoginConfig | null {
-  if (!TRUE.has((env.DEVICE_LOGINS_ENABLED ?? "").toLowerCase())) return null;
+  if (!deviceLoginsFlagOn(env)) return null;
   const ms = (name: string, fallback: number): number => {
     const n = Number(env[name]);
     return Number.isFinite(n) && n > 0 ? n : fallback;
@@ -61,10 +67,9 @@ export function readDeviceLoginConfig(env: NodeJS.ProcessEnv = process.env): Dev
     keyring: parseKeyring(env.DEVICE_LOGIN_KEYS, env.DEVICE_LOGIN_ACTIVE_KEY_ID),
     redisUrl: env.DEVICE_LOGIN_REDIS_URL?.trim() || undefined,
     redisPrefix: env.DEVICE_LOGIN_REDIS_PREFIX?.trim() || "am:dl:",
-    refreshLeadMs: ms("DEVICE_LOGIN_REFRESH_LEAD_MS", 10 * 60_000),
+    refreshLeadMs: ms("DEVICE_LOGIN_REFRESH_LEAD_MS", 299_000),
     leaseMs: ms("DEVICE_LOGIN_LEASE_MS", 30_000),
     leaseMaxMs: ms("DEVICE_LOGIN_LEASE_MAX_MS", 120_000),
     heartbeatTimeoutMs: ms("DEVICE_LOGIN_HEARTBEAT_TIMEOUT_MS", 45_000),
-    noRefreshGrace: TRUE.has((env.DEVICE_LOGIN_NO_REFRESH_GRACE ?? "").toLowerCase()),
   };
 }

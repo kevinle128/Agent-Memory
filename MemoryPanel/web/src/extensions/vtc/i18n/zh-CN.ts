@@ -14,7 +14,6 @@ export const zhCN: Record<string, string> = {
   'accounts.col.expires': '访问令牌到期时间',
   'accounts.col.status': '状态',
   'accounts.col.devices': '使用设备',
-  'accounts.col.actions': '操作',
   'accounts.status.ok': '就绪',
   'accounts.status.disabled': '已停用',
   'accounts.status.exhausted': '额度用尽，至 {{time}}',
@@ -22,10 +21,6 @@ export const zhCN: Record<string, string> = {
   'accounts.status.needs_login': '需要登录',
   'accounts.needsLogin': '请在任意设备上重新登录',
   'accounts.devicesNone': '无设备',
-  'accounts.enable': '启用',
-  'accounts.disable': '停用',
-  'accounts.enable.done': '账号已启用。',
-  'accounts.disable.done': '账号已停用。',
 
   'devices.section': '设备',
   'devices.empty': '尚无设备连接。',
@@ -45,7 +40,6 @@ export const zhCN: Record<string, string> = {
   'devices.cancel': '取消',
 
   'error.FORBIDDEN': '该项属于其他用户。',
-  'error.ACCOUNT_NOT_FOUND': '该账号已不存在，列表已刷新。',
   'error.DEVICE_NOT_FOUND': '该设备已不存在，列表已刷新。',
   'error.RATE_LIMITED': '请求过多，请稍后再试。',
 

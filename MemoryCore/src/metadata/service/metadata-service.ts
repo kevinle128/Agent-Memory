@@ -134,11 +134,14 @@ import {
 } from "../../subscription-pool/model-catalog.js";
 import {
   nextRetryDelayMs,
+  REFRESH_FAILED,
   refreshAccountTokens,
+  RELOGIN_NEEDED,
   withAccountLock,
   type RefreshOptions,
   type RefreshResult,
 } from "../../subscription-pool/token-refresher.js";
+import { tokenFingerprint } from "../../subscription-pool/token-fingerprint.js";
 import { checkAccountUsage, type UsageCheckResult } from "../../subscription-pool/usage-check.js";
 import {
   DEFAULT_GROUP_NAME,
@@ -235,6 +238,12 @@ export interface SubscriptionPoolHooks {
   sourceFetch?: SubscriptionFetch;
   /** `client_version` of the ChatGPT model list call. */
   codexClientVersion?: string;
+  /**
+   * True while Devices refresh the pool tokens (device logins are on for this instance). Core then never calls
+   * the provider's token endpoint itself: a second refresher would use a refresh token a Device already
+   * rotated and log the account out.
+   */
+  devicesRefreshTokens?: boolean;
 }
 
 /** Usage check failures that get a fast retry (after 1, 5 and 15 minutes). */
@@ -2805,6 +2814,67 @@ export class MetadataService {
     return { account_id: updated.account_id, exhausted_until: updated.exhausted_until, status: updated.status };
   }
 
+  /**
+   * A Device refreshed the login of a pool account and Core stores the result. `heldFingerprint` is the
+   * fingerprint of the token pair the refresh started from: when another login replaced it meanwhile (an
+   * admin logged the account in again) nothing is written, so a newer login is never overwritten by an
+   * older lineage. Other writes (usage, quota) move the row version but not the tokens, so a version
+   * mismatch is retried while the fingerprint still holds. Like a refresh in Core, a stored pair ends an
+   * `auth_error`, and a refresh token the provider did not return keeps the stored one.
+   */
+  async storeDeviceRefreshedTokens(
+    accountId: string,
+    next: { access_token: string; refresh_token: string; token_expires_at: number },
+    heldFingerprint: string,
+  ): Promise<{ ok: true } | { ok: false; reason: "account_not_found" | "login_changed" }> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const outcome = await withAccountLock(accountId, async (): Promise<{ ok: true; account: SubscriptionAccountEntity } | { ok: false; reason: "account_not_found" | "login_changed" | "retry" }> => {
+        const current = await this.store.getSubscriptionAccount(accountId);
+        if (!current) return { ok: false, reason: "account_not_found" };
+        if (tokenFingerprint(current.access_token, current.refresh_token) !== heldFingerprint) return { ok: false, reason: "login_changed" };
+        try {
+          const account = await this.store.updateSubscriptionAccount(accountId, {
+            access_token: next.access_token,
+            refresh_token: next.refresh_token || undefined,
+            token_expires_at: next.token_expires_at,
+            status: current.status === "auth_error" ? "active" : undefined,
+            refresh_fail_count: 0,
+            last_error: current.last_error === REFRESH_FAILED || current.last_error === RELOGIN_NEEDED ? null : undefined,
+          }, current.version);
+          return { ok: true, account };
+        } catch (e) {
+          if (e instanceof SubscriptionAccountWriteConflictError && e.reason === "version_mismatch") return { ok: false, reason: "retry" };
+          throw this.translateSubscriptionConflict(e);
+        }
+      });
+      if (outcome.ok) {
+        await this.notifySubscriptionAccount({ accountId, account: outcome.account });
+        return { ok: true };
+      }
+      if (outcome.reason !== "retry") return { ok: false, reason: outcome.reason };
+    }
+    throw new MetadataError("version_mismatch", `subscription account ${accountId} kept changing while its tokens were stored`);
+  }
+
+  /** The provider refused the refresh token a Device used: the account needs a new login. Tokens stay as they are. */
+  async markSubscriptionAccountNeedsLogin(accountId: string): Promise<void> {
+    const updated = await withAccountLock(accountId, async () => {
+      await this.requireSubscriptionAccount(accountId);
+      return this.store.updateSubscriptionAccount(accountId, { status: "auth_error", last_error: RELOGIN_NEEDED });
+    });
+    await this.notifySubscriptionAccount({ accountId, account: updated });
+  }
+
+  /** A Device saw the provider answer normally before the reset time: the account is not Exhausted. */
+  async clearSubscriptionAccountExhaustion(accountId: string): Promise<void> {
+    const updated = await withAccountLock(accountId, async () => {
+      const current = await this.requireSubscriptionAccount(accountId);
+      if (current.exhausted_until === null && current.status !== "exhausted") return null;
+      return this.store.updateSubscriptionAccount(accountId, { status: current.status === "exhausted" ? "active" : undefined, exhausted_until: null });
+    });
+    if (updated) await this.notifySubscriptionAccount({ accountId, account: updated });
+  }
+
   /** A provider whose login client comes from the environment fails with a clear message when it is missing. */
   private assertSubscriptionLoginConfigured(provider: SubscriptionProvider): void {
     if (provider !== "antigravity") return;
@@ -3004,6 +3074,11 @@ export class MetadataService {
   /** Token refresh used by the route and the scheduler. Tells the scheduler the result. */
   async runSubscriptionTokenRefresh(accountId: string, options: RefreshOptions = {}): Promise<RefreshResult> {
     const current = await this.requireSubscriptionAccount(accountId);
+    // The one gate of every Core path that would rotate pool tokens (scheduler, usage check, proxy 401,
+    // reset-credit redeem, model list reads). Callers then use the stored access token as it is.
+    if (this.subscriptionPoolHooks.devicesRefreshTokens) {
+      return { account: current, refreshed: false, failed: false, retryAt: null };
+    }
     const adapter = this.subscriptionAdapter(current.provider);
     let result: RefreshResult;
     try {
