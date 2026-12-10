@@ -15,9 +15,12 @@ Devices refresh tokens; Memory Core never refreshes a pool account itself while 
 orchestrates refresh: one Device at a time holds a refresh lease bound to the login version, uploads the
 new login, and Core writes it to the pool row and pushes it to the other Devices that hold it. This keeps
 the rule of ADR 0001 that two refreshers must never race, with the Device as the refresher instead of Core.
-The logins that Core pushes carry no refresh token, so no Client Type refreshes on its own. Core picks a
-Device that has a live session of the Client Type and sends the refresh token to that Device only, in the
-refresh command, for one refresh.
+The logins that Core pushes carry no refresh token, so no Client Type refreshes on its own. Core picks an
+online Device of a Member the account's Team serves and sends the refresh token to that Device only, in the
+refresh command, for one refresh. It prefers a Device bound to the account with a live session of the Client
+Type, then another bound Device, then any other online Device of the Team, bound or not. A Device that does
+not hold the account gets its login first (access token only, kept in the plugin state). It runs the
+refresh with the refresh token in memory and never writes that login to its own Client Type store.
 
 A usage-limit error seen on a Device makes the Subscription Account Exhausted for the whole pool, and
 every Device Binding on it moves. The Device resends the request that hit the limit, so the running turn
@@ -42,8 +45,9 @@ Device Bindings.
 
 - A Device receives the refresh token of a Subscription Account only in the refresh command that picks it,
   and does not keep it. The logins on Devices carry an access token only and end by themselves.
-- A Subscription Account that no online Device with a live session holds is not kept fresh; the proxy fails
-  on it until a Device takes it. Accepted until the proxy is removed.
+- A Subscription Account is kept fresh while any Device of its Team is online, whether or not that Device is
+  bound to it. With no Team Device online it is not kept fresh, and the proxy fails on it until a Device
+  connects and takes the overdue refresh.
 - A login already on a Device for that Client Type is replaced without a backup; log out removes the pool
   login.
 - Codex logins need an `id_token` the pool does not store; Core builds an unsigned one from the access token

@@ -6,10 +6,12 @@
  *   pending record is found overdue at Core start, at a device connect or when the Redis subscriber
  *   reconnects. There is no periodic sweep. When Redis cannot guarantee the event, a one-shot
  *   in-process timer per pending record backs it up.
- * - Candidates: the online Devices bound to the account that have a live session of its Client Type,
- *   most recently active first. With none, nothing happens: the first `need-refresh` of a Device (or the
- *   first session that starts) takes the refresh. A lease timeout or a disconnect moves to the next
- *   candidate.
+ * - Candidates, most preferred first: the online Devices bound to the account that have a live session of its
+ *   Client Type (most recently active first), then the other online bound Devices, then any other online Device
+ *   of a Member the account's Team pool serves, bound or not. A Device outside the Team is never a candidate.
+ *   With no online Device at all, nothing happens: the pending record stays, and the next Device connect, the
+ *   first `need-refresh` or the first session that starts takes the refresh. A lease timeout or a disconnect
+ *   moves to the next candidate, across the three groups.
  * - A lease is stored in SQLite (holder, base version, deadline), so a refresh result that a
  *   device replays after a Core restart or after its lease ran out is still accepted.
  * - A `refreshing` ping extends the lease by leaseMs, never past leaseMaxMs in total.
@@ -54,6 +56,8 @@ export class RefreshCoordinator {
       storeLogin: (input: { accountId: string; baseVersion: number; blob: Record<string, unknown>; deviceId: string }) => Promise<RefreshStoreResult>;
       /** The provider refused the refresh token of the account: it needs a new login. */
       markNeedsLogin: (accountId: string) => Promise<void>;
+      /** Gives a picked Device the login of the account when it does not hold it yet, before its `refresh-now`. */
+      prepareDevice: (deviceId: string, account: LoginAccount) => void;
       log: { info(msg: string): void; warn(msg: string): void };
       /** Where the agy OAuth app is read from. Defaults to the process environment. */
       env?: NodeJS.ProcessEnv;
@@ -192,13 +196,21 @@ export class RefreshCoordinator {
     if (account) this.begin(account, new Set());
   }
 
-  /** Bound Devices with a live session of the account's Client Type, most recent first, minus those already asked. */
+  /**
+   * Online Devices that may refresh the account, minus those already asked: bound Devices with a live session
+   * (most recent first), then the other bound Devices, then every other online Device of a Member the Team serves.
+   * A Device of a Member outside the account's Team never gets the refresh token, even through a stale binding row.
+   */
   private candidates(account: LoginAccount, tried: Set<string>): string[] {
-    const { store } = this.deps;
-    // A Device of a Member outside the account's Team never gets the refresh token, even through a stale binding row.
-    const bound = store.assignmentsOfAccount(account.id).filter((r) => r.tool === account.provider).map((r) => r.deviceId)
-      .filter((id) => { const d = store.getDevice(id); return !!d && store.pool.serves(d.userId, account); });
-    return this.deps.registry.withSession(bound, account.provider, Date.now()).filter((id) => !tried.has(id));
+    const { store, registry } = this.deps;
+    const now = Date.now();
+    const team = registry.online(now).filter((d) => store.pool.serves(d.userId, account)).map((d) => d.deviceId);
+    const boundSet = new Set(store.assignmentsOfAccount(account.id).filter((r) => r.tool === account.provider).map((r) => r.deviceId));
+    // `team` is ordered by the last heartbeat, newest first, so the two lower groups keep that order.
+    const bound = team.filter((id) => boundSet.has(id));
+    const withSession = registry.withSession(bound, account.provider, now);
+    const others = team.filter((id) => !boundSet.has(id));
+    return [...new Set([...withSession, ...bound, ...others])].filter((id) => !tried.has(id));
   }
 
   private track(lease: LeaseRow): void {
@@ -228,8 +240,8 @@ export class RefreshCoordinator {
     }
     const next = force ?? this.candidates(account, tried)[0];
     if (!next) {
-      // No Device with a live session is left (or all were tried): the pending record stays, and the next
-      // `need-refresh` or the next session start takes the refresh.
+      // No online Device of the Team is left (or all were tried): the pending record stays, and the next Device
+      // connect, `need-refresh` or session start takes the refresh.
       if (tried.size > 0) store.setState(account.id, "failed");
       else if (account.state === "refreshing") store.setState(account.id, "fresh");
       return;
@@ -249,6 +261,7 @@ export class RefreshCoordinator {
     store.insertLease(lease);
     this.track(lease);
     store.setState(account.id, "refreshing");
+    this.deps.prepareDevice(next, account);
     this.deps.registry.send(next, {
       type: "refresh-now", account: account.id, version: account.version, lease_id: lease.leaseId,
       refresh_token: secret.refreshToken,
