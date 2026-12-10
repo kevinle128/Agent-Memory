@@ -937,6 +937,17 @@ export interface SubscriptionResetCredits {
   credits: SubscriptionResetCredit[];
 }
 
+/**
+ * Plan values of the provider, kept as the provider sent them. The device login (see
+ * `device-logins/login-blob.ts`) maps them into the store of each client, so a client shows the
+ * plan of the account. `type` is the Claude `organization_type` or the Antigravity tier id;
+ * `rate_limit_tier` is the Claude rate limit tier. Never invented: absent when the provider sent none.
+ */
+export interface SubscriptionAccountPlan {
+  type: string | null;
+  rate_limit_tier: string | null;
+}
+
 export interface SubscriptionAccountEntity {
   /** `sacc-<random>`. */
   account_id: string;
@@ -963,6 +974,8 @@ export interface SubscriptionAccountEntity {
    * proxy, which rewrites `usage`, never drops them. Null when never read or the provider gave none.
    */
   reset_credits: SubscriptionResetCredits | null;
+  /** Plan from the last usage check. Null when never read or the provider gave none. */
+  plan: SubscriptionAccountPlan | null;
   /** Epoch milliseconds of the last usage change. */
   usage_updated_at: number | null;
   /** Epoch milliseconds. The account counts as Exhausted while `now < exhausted_until`. */
@@ -1058,6 +1071,8 @@ export interface UpdateSubscriptionAccountPatch {
   token_expires_at?: number | null;
   usage?: SubscriptionAccountUsage;
   reset_credits?: SubscriptionResetCredits | null;
+  /** Replaces the stored plan when set; absent keeps it. */
+  plan?: SubscriptionAccountPlan;
   usage_updated_at?: number | null;
   exhausted_until?: number | null;
   usage_fail_count?: number;

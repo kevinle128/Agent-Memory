@@ -46,6 +46,17 @@ describe("checkAccountUsage", () => {
     expect(result.account.usage.windows).toEqual([group]);
   });
 
+  it("stores the plan of the reading and keeps it when a later reading has none", async () => {
+    const account = await fx.addAccount();
+    const plan = { type: "claude_max", rate_limit_tier: "default_claude_max_20x" };
+
+    const stored = await checkAccountUsage(fx.store, account.account_id, fakeAdapter({ fetchUsage: async () => ({ ...usageReading([]), plan }) }), 95, NOW);
+    expect(stored.account.plan).toEqual(plan);
+
+    const kept = await checkAccountUsage(fx.store, account.account_id, fakeAdapter({ fetchUsage: async () => usageReading([]) }), 95, NOW);
+    expect(kept.account.plan).toEqual(plan);
+  });
+
   it("stores the reset credits of the reading and clears them when the provider gives none", async () => {
     const account = await fx.addAccount();
     const resetCredits = {

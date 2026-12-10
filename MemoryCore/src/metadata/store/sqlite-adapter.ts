@@ -91,6 +91,7 @@ import type {
 import { DEFAULT_PAGINATION } from "../pagination.js";
 import { buildChatMemoryAssetId } from "../utils/chat-memory-asset.js";
 import { DuplicateUserKeyError } from "./interface.js";
+import { parseStoredPlan } from "./account-plan-codec.js";
 import { parseStoredResetCredits } from "./reset-credits-codec.js";
 import {
   DEFAULT_ACCOUNT_THRESHOLD_PCT,
@@ -224,6 +225,7 @@ function subscriptionAccountTableDdl(table: string): string {
     project_id TEXT,
     usage_json TEXT NOT NULL DEFAULT '{"windows":[]}',
     reset_credits_json TEXT,
+    plan_json TEXT,
     usage_updated_at INTEGER,
     exhausted_until INTEGER,
     usage_fail_count INTEGER NOT NULL DEFAULT 0,
@@ -719,6 +721,14 @@ export class SqliteMetadataStore implements IMetadataStore {
     );
     if (hasResetCreditsColumn.length === 0) {
       this.db.exec("ALTER TABLE meta_upstream_subscription_account ADD COLUMN reset_credits_json TEXT");
+    }
+
+    // An account table from an earlier build has no plan column.
+    const hasPlanColumn = this.all<{ name: string }>(
+      "SELECT name FROM pragma_table_info('meta_upstream_subscription_account') WHERE name = 'plan_json'",
+    );
+    if (hasPlanColumn.length === 0) {
+      this.db.exec("ALTER TABLE meta_upstream_subscription_account ADD COLUMN plan_json TEXT");
     }
 
     // An account table from an earlier build has no threshold column. Each existing account gets
@@ -3348,6 +3358,7 @@ export class SqliteMetadataStore implements IMetadataStore {
       setColumn("token_expires_at", patch.token_expires_at);
       setColumn("usage_json", patch.usage === undefined ? undefined : JSON.stringify(patch.usage));
       setColumn("reset_credits_json", patch.reset_credits === undefined ? undefined : patch.reset_credits === null ? null : JSON.stringify(patch.reset_credits));
+      setColumn("plan_json", patch.plan === undefined ? undefined : JSON.stringify(patch.plan));
       setColumn("usage_updated_at", patch.usage_updated_at);
       setColumn("exhausted_until", patch.exhausted_until);
       setColumn("usage_fail_count", patch.usage_fail_count);
@@ -3426,6 +3437,12 @@ export class SqliteMetadataStore implements IMetadataStore {
     } catch {
       /* keep null when the stored JSON is damaged */
     }
+    let plan: SubscriptionAccountEntity["plan"] = null;
+    try {
+      plan = r.plan_json == null ? null : parseStoredPlan(JSON.parse(String(r.plan_json)));
+    } catch {
+      /* keep null when the stored JSON is damaged */
+    }
     const nullableNumber = (v: unknown): number | null => (v == null ? null : Number(v));
     return {
       account_id: String(r.account_id),
@@ -3442,6 +3459,7 @@ export class SqliteMetadataStore implements IMetadataStore {
       project_id: r.project_id == null ? null : String(r.project_id),
       usage,
       reset_credits: resetCredits,
+      plan,
       usage_updated_at: nullableNumber(r.usage_updated_at),
       exhausted_until: nullableNumber(r.exhausted_until),
       usage_fail_count: Number(r.usage_fail_count ?? 0),

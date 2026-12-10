@@ -7,6 +7,9 @@
  * gets the refresh token, in a `refresh-now` message, for one refresh.
  */
 
+import type { SubscriptionAccountPlan } from "../metadata/types.js";
+import { CLAUDE_OAUTH } from "../subscription-pool/providers/claude.js";
+
 export type DeviceLoginProvider = "claude" | "codex" | "agy";
 
 export const DEVICE_LOGIN_PROVIDERS: readonly DeviceLoginProvider[] = ["claude", "codex", "agy"];
@@ -47,12 +50,15 @@ const b64 = (value: unknown): string => Buffer.from(JSON.stringify(value)).toStr
  * claims and does not check the signature, so an unsigned token built from the claims of the access
  * token is accepted.
  */
-function codexIdToken(accessToken: string, email: string): string {
+function codexIdToken(accessToken: string, email: string, providerAccountId: string): string {
   const claims = jwtClaims(accessToken);
   const profile = isObj(claims["https://api.openai.com/profile"]) ? (claims["https://api.openai.com/profile"] as Obj) : {};
+  const auth = isObj(claims["https://api.openai.com/auth"]) ? (claims["https://api.openai.com/auth"] as Obj) : {};
   const payload = {
     email: str(profile.email) || email,
-    "https://api.openai.com/auth": isObj(claims["https://api.openai.com/auth"]) ? claims["https://api.openai.com/auth"] : {},
+    // The Codex CLI reads the plan, the user and the workspace from this claim. The access token has
+    // them; the pool account id only fills the workspace when the token has none.
+    "https://api.openai.com/auth": !str(auth.chatgpt_account_id) && providerAccountId ? { ...auth, chatgpt_account_id: providerAccountId } : auth,
     exp: typeof claims.exp === "number" ? claims.exp : undefined,
   };
   return `${b64({ alg: "none", typ: "JWT" })}.${b64(payload)}.x`;
@@ -66,20 +72,38 @@ export interface PoolLoginSource {
   providerAccountId: string;
   projectId: string | null;
   email: string;
+  /** Plan values the pool read from the provider; null when it read none. */
+  plan: SubscriptionAccountPlan | null;
 }
+
+/** The plan names Claude Code maps from `organization_type`; any other value gives no plan, as in Claude Code. */
+const CLAUDE_SUBSCRIPTION_TYPES: Record<string, string> = {
+  claude_max: "max",
+  claude_pro: "pro",
+  claude_enterprise: "enterprise",
+  claude_team: "team",
+};
+
+/** The Claude Code scopes of a subscription login: what the pool asks for at login and refresh. */
+const CLAUDE_SCOPES: readonly string[] = CLAUDE_OAUTH.SCOPE.split(" ");
 
 /** The login blob for one Client Type, without a refresh token. */
 export function buildLoginBlob(src: PoolLoginSource, nowMs: number): Obj {
   switch (src.tool) {
-    case "claude":
+    case "claude": {
+      const subscriptionType = CLAUDE_SUBSCRIPTION_TYPES[src.plan?.type ?? ""];
       return {
         claudeAiOauth: {
           accessToken: src.accessToken,
           refreshToken: "",
           expiresAt: src.expiresAtMs ?? nowMs + 30 * 60_000,
-          scopes: ["user:inference", "user:profile"],
+          scopes: [...CLAUDE_SCOPES],
+          // Claude Code names the account plan in its header from these two; a missing value shows "Claude API".
+          ...(subscriptionType ? { subscriptionType } : {}),
+          ...(src.plan?.rate_limit_tier ? { rateLimitTier: src.plan.rate_limit_tier } : {}),
         },
       };
+    }
     case "codex":
       return {
         OPENAI_API_KEY: null,
@@ -87,7 +111,7 @@ export function buildLoginBlob(src: PoolLoginSource, nowMs: number): Obj {
         tokens: {
           access_token: src.accessToken,
           refresh_token: "",
-          id_token: codexIdToken(src.accessToken, src.email),
+          id_token: codexIdToken(src.accessToken, src.email, src.providerAccountId),
           account_id: src.providerAccountId,
         },
         last_refresh: new Date(nowMs).toISOString(),
@@ -105,6 +129,7 @@ export function buildLoginBlob(src: PoolLoginSource, nowMs: number): Obj {
         auth_method: "consumer",
         ...(src.email ? { id_token_email: src.email } : {}),
         ...(src.projectId ? { project: src.projectId } : {}),
+        ...(src.plan?.type ? { user_tier: src.plan.type } : {}),
       };
     }
   }

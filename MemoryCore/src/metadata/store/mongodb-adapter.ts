@@ -94,6 +94,7 @@ import {
 import { DEFAULT_PAGINATION } from "../pagination.js";
 import { buildChatMemoryAssetId } from "../utils/chat-memory-asset.js";
 import { DuplicateUserKeyError } from "./interface.js";
+import { parseStoredPlan } from "./account-plan-codec.js";
 import { parseStoredResetCredits } from "./reset-credits-codec.js";
 import {
   DEFAULT_ACCOUNT_THRESHOLD_PCT,
@@ -2729,6 +2730,7 @@ export class MongoMetadataStore implements IMetadataStore {
         project_id: input.project_id ?? null,
         usage: { windows: [] },
         reset_credits: null,
+        plan: null,
         usage_updated_at: null,
         exhausted_until: null,
         usage_fail_count: 0,
@@ -2791,7 +2793,7 @@ export class MongoMetadataStore implements IMetadataStore {
       const setDoc: Document = { updated_at: nowIso() };
       const fields: Array<keyof UpdateSubscriptionAccountPatch> = [
         "display_name", "account_label", "enabled", "status", "access_token", "refresh_token",
-        "token_expires_at", "usage", "reset_credits", "usage_updated_at", "exhausted_until", "usage_fail_count",
+        "token_expires_at", "usage", "reset_credits", "plan", "usage_updated_at", "exhausted_until", "usage_fail_count",
         "refresh_fail_count", "last_error", "active_sessions", "threshold_pct",
       ];
       for (const field of fields) {
@@ -2858,6 +2860,7 @@ export class MongoMetadataStore implements IMetadataStore {
       project_id: doc.project_id == null ? null : String(doc.project_id),
       usage,
       reset_credits: parseStoredResetCredits(doc.reset_credits),
+      plan: parseStoredPlan(doc.plan),
       usage_updated_at: nullableNumber(doc.usage_updated_at),
       exhausted_until: nullableNumber(doc.exhausted_until),
       usage_fail_count: Number(doc.usage_fail_count ?? 0),

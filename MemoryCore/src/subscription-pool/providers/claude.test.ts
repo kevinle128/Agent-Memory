@@ -221,9 +221,33 @@ describe("claude adapter", () => {
 
     const reading = await adapter.fetchUsage("access-1", "unused");
 
-    expect(calls).toHaveLength(1);
+    expect(calls.filter((call) => call.url === USAGE_URL)).toHaveLength(1);
     expect(reading.windows).toHaveLength(1);
     expect(reading.resetCredits).toMatchObject({ available: 0, note: "no_grant", credits: [] });
+  });
+
+  it("reads the plan and the rate limit tier from the profile with the usage", async () => {
+    const adapter = createClaudeAdapter(fetchByUrl({
+      [USAGE_URL]: { status: 200, body: { five_hour: { utilization: 5, resets_at: 1_800_000_000 } } },
+      [PROFILE_URL]: { status: 200, body: { organization: { organization_type: "claude_max", rate_limit_tier: "default_claude_max_20x" } } },
+    }));
+    const reading = await adapter.fetchUsage("access-1", "unused");
+    expect(reading.plan).toEqual({ type: "claude_max", rate_limit_tier: "default_claude_max_20x" });
+  });
+
+  it("keeps the usage reading and gives no plan when the profile call fails or has no plan", async () => {
+    const usage = { status: 200, body: { five_hour: { utilization: 5, resets_at: 1_800_000_000 } } };
+    const failing = createClaudeAdapter(fetchByUrl({ [USAGE_URL]: usage, [PROFILE_URL]: { status: 500, body: {} } }));
+    const empty = createClaudeAdapter(fetchByUrl({ [USAGE_URL]: usage, [PROFILE_URL]: { status: 200, body: { organization: { uuid: "o" } } } }));
+    const thrown = createClaudeAdapter(async (url) => {
+      if (url === PROFILE_URL) throw new Error("network down");
+      return new Response(JSON.stringify(usage.body), { status: 200 });
+    });
+    for (const adapter of [failing, empty, thrown]) {
+      const reading = await adapter.fetchUsage("access-1", "unused");
+      expect(reading.windows).toHaveLength(1);
+      expect(reading).not.toHaveProperty("plan");
+    }
   });
 
   it("redeems through the organization route found in the profile", async () => {

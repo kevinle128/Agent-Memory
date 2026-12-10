@@ -2,6 +2,7 @@ import type { IMetadataStore } from "../metadata/store/interface.js";
 import {
   SubscriptionAccountWriteConflictError,
   type SubscriptionAccountEntity,
+  type SubscriptionAccountPlan,
   type SubscriptionQuotaWindow,
   type SubscriptionResetCredits,
   type UpdateSubscriptionAccountPatch,
@@ -50,12 +51,14 @@ export async function checkAccountUsage(
   let resetCredits: SubscriptionResetCredits | null = null;
   let accountLabel: string | undefined;
   let planError: string | null | undefined;
+  let plan: SubscriptionAccountPlan | undefined;
   try {
     const usage = await adapter.fetchUsage(before.access_token, before.provider_account_id, { projectId: before.project_id });
     reading = withNextCheck(usage.windows, thresholdPct, now);
     resetCredits = usage.resetCredits;
     accountLabel = usage.accountLabel;
     planError = usage.planError;
+    plan = usage.plan;
   } catch {
     reading = null;
   }
@@ -91,6 +94,7 @@ export async function checkAccountUsage(
     ));
     const patch: UpdateSubscriptionAccountPatch = {
       account_label: accountLabel || undefined,
+      plan,
       usage: { windows },
       // A check without a credit reading clears the old one, so the Panel never shows a stale count.
       reset_credits: resetCredits,
