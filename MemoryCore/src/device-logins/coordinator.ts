@@ -20,6 +20,7 @@
 
 import { randomUUID } from "node:crypto";
 import type { DeviceLoginConfig } from "./config.js";
+import { sameTokenPair } from "./pool-accounts.js";
 import type { RefreshKeys } from "./refresh-keys.js";
 import type { DeviceRegistry } from "./registry.js";
 import type { DeviceLoginStore, LeaseRow, LoginAccount } from "./store.js";
@@ -158,7 +159,7 @@ export class RefreshCoordinator {
     const { store } = this.deps;
     for (const lease of store.openLeases()) {
       const account = store.getAccount(lease.accountId);
-      if (!account || account.version !== lease.baseVersion) {
+      if (!account || !sameTokenPair(account, lease.baseVersion)) {
         store.endLease(lease.leaseId, Date.now());
         continue;
       }
@@ -318,9 +319,12 @@ export class RefreshCoordinator {
   /** A newer login was stored for the account (an upload or a result): the running lease is moot. */
   supersede(account: LoginAccount): void {
     const attempt = this.attempts.get(account.id);
-    if (attempt && attempt.lease.baseVersion < account.version) this.endAttempt(attempt);
+    // Only a new token pair makes the lease moot; a version that moved for another reason (the plan fields of the
+    // login) holds the same tokens, and the holder's result is still a result for them.
+    const moot = !attempt || attempt.lease.baseVersion < account.tokenVersion;
+    if (attempt && moot) this.endAttempt(attempt);
     // The round of the old login is over, whatever state it left behind.
-    if (!attempt || attempt.lease.baseVersion < account.version) this.deps.store.setState(account.id, "fresh");
+    if (moot) this.deps.store.setState(account.id, "fresh");
   }
 
   /** `refreshing` ping from the lease holder. Returns false when the lease is not current or already ran out. */
@@ -376,7 +380,7 @@ export class RefreshCoordinator {
     this.endAttempt(attempt);
     const account = store.getAccount(attempt.lease.accountId);
     // A newer login arrived while the holder worked: its refresh token is the old one, so its failure says nothing.
-    if (!account || account.version !== attempt.lease.baseVersion) return;
+    if (!account || !sameTokenPair(account, attempt.lease.baseVersion)) return;
     if (reason === "invalid_grant") {
       store.clearPending(account.id);
       void this.deps.markNeedsLogin(account.id).catch((err) =>

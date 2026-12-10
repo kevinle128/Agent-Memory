@@ -6,8 +6,11 @@
  *
  * Two small tables of this module keep what the pool row cannot say:
  * - the login version a Device sees. The pool row version moves on every usage and quota write, so
- *   it cannot be the wire version. This one moves only when the token pair changes (a refresh or
- *   a new login by an admin), found by a fingerprint of the tokens (a hash, never a token).
+ *   it cannot be the wire version. This one moves when the token pair changes (a refresh or a new login
+ *   by an admin), found by a fingerprint of the tokens (a hash, never a token), and when the plan fields
+ *   of the login blob change, so a Device accepts the new blob as newer. `tokenVersion` is the version at
+ *   which the current token pair first appeared: every version from there on holds the same tokens, so
+ *   a refresh that started from any of them is still a refresh of the stored login.
  * - when the newest quota report of a Device was observed, to order reports of several Devices.
  */
 
@@ -16,7 +19,7 @@ import type { SubscriptionAccountPlan, SubscriptionAccountUsage } from "../metad
 import { parseStoredPlan } from "../metadata/store/account-plan-codec.js";
 import { accountUsagePct } from "../subscription-pool/pool-usage.js";
 import { tokenFingerprint } from "../subscription-pool/token-fingerprint.js";
-import { buildLoginBlob, toolOfPoolProvider, type DeviceLoginProvider } from "./login-blob.js";
+import { buildLoginBlob, planBlobFields, toolOfPoolProvider, type DeviceLoginProvider } from "./login-blob.js";
 
 export type RefreshState = "fresh" | "refreshing" | "failed" | "needs_login";
 
@@ -30,8 +33,10 @@ export interface LoginAccount {
   /** The admin switch is on and the pool row can serve (active or exhausted). */
   enabled: boolean;
   disabledReason: string;
-  /** The version a Device sees; it moves only when the token pair changes. */
+  /** The version a Device sees; it moves when the token pair or the plan fields of the login change. */
   version: number;
+  /** The first version that holds the current token pair. A refresh from a version in `tokenVersion..version` is current. */
+  tokenVersion: number;
   /** Epoch ms; 0 when the pool does not know the expiry. */
   accessExpiresAtMs: number;
   state: RefreshState;
@@ -48,6 +53,11 @@ export interface LoginAccount {
 /** The pool rule: with an `exhausted_until` the account is Exhausted until then; without one, the status says. */
 export function accountExhausted(a: Pick<LoginAccount, "exhaustedUntilMs" | "statusExhausted">, nowMs: number): boolean {
   return a.exhaustedUntilMs > 0 ? nowMs < a.exhaustedUntilMs : a.statusExhausted;
+}
+
+/** The stored login still holds the token pair that version `base` held: no refresh or new login came in between. */
+export function sameTokenPair(a: Pick<LoginAccount, "version" | "tokenVersion">, base: number): boolean {
+  return base >= a.tokenVersion && base <= a.version;
 }
 
 export function accountUsage(a: Pick<LoginAccount, "usage">, nowMs: number): number {
@@ -86,29 +96,55 @@ export class PoolAccounts {
       CREATE TABLE IF NOT EXISTS device_login_versions (
         account_id TEXT PRIMARY KEY,
         version INTEGER NOT NULL,
-        fingerprint TEXT NOT NULL
+        fingerprint TEXT NOT NULL,
+        plan_fields TEXT,
+        token_version INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS device_login_quota (
         account_id TEXT PRIMARY KEY,
         observed_at INTEGER NOT NULL
       );
     `);
+    // A table made before the plan travelled in the login has neither column. A row that predates them has
+    // `plan_fields` NULL (read as "not recorded yet") and `token_version` 0 (read as the row's own version).
+    const columns = new Set(this.db.prepare("PRAGMA table_info(device_login_versions)").all().map((c) => String(c.name)));
+    if (!columns.has("plan_fields")) this.db.exec("ALTER TABLE device_login_versions ADD COLUMN plan_fields TEXT");
+    if (!columns.has("token_version")) this.db.exec("ALTER TABLE device_login_versions ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0");
+    this.db.exec("UPDATE device_login_versions SET token_version = version WHERE token_version = 0");
   }
 
-  /** The version of the login in the row, moved when the token pair changed since the last read. */
-  private versionOf(accountId: string, fingerprint: string): number {
-    const read = () => this.db.prepare("SELECT version, fingerprint FROM device_login_versions WHERE account_id=?").get(accountId);
+  /**
+   * The version of the login in the row and the version that first held its token pair. It moves when the token
+   * pair changed since the last read (`tokenVersion` moves with it) or when the plan fields of the blob changed
+   * (`tokenVersion` stays, so a refresh that began before the change is still current). A row that has no record
+   * of the plan fields yet takes the current ones without a move when there are none, because the blob built so
+   * far had none either; with a plan it moves once, so Devices that hold the older blob get the plan.
+   */
+  private versionOf(accountId: string, fingerprint: string, planFields: string): { version: number; tokenVersion: number } {
+    const read = () => this.db.prepare("SELECT version, fingerprint, plan_fields, token_version FROM device_login_versions WHERE account_id=?").get(accountId);
     let r = read();
     if (!r) {
-      this.db.prepare("INSERT OR IGNORE INTO device_login_versions (account_id, version, fingerprint) VALUES (?,?,?)").run(accountId, 1, fingerprint);
+      this.db.prepare("INSERT OR IGNORE INTO device_login_versions (account_id, version, fingerprint, plan_fields, token_version) VALUES (?,?,?,?,?)")
+        .run(accountId, 1, fingerprint, planFields, 1);
       r = read();
     }
-    if (r && r.fingerprint !== fingerprint) {
-      this.db.prepare("UPDATE device_login_versions SET version=version+1, fingerprint=? WHERE account_id=? AND fingerprint=?")
-        .run(fingerprint, accountId, r.fingerprint as string);
-      r = read();
+    if (r) {
+      const tokenChanged = r.fingerprint !== fingerprint;
+      const planChanged = r.plan_fields === null ? planFields !== "" : r.plan_fields !== planFields;
+      if (tokenChanged || planChanged) {
+        // Compared on the version read, so two writers never move it twice for one change.
+        this.db.prepare(
+          `UPDATE device_login_versions SET version = version + 1, fingerprint = ?, plan_fields = ?,
+             token_version = CASE WHEN ? THEN version + 1 ELSE token_version END
+           WHERE account_id = ? AND version = ?`,
+        ).run(fingerprint, planFields, tokenChanged ? 1 : 0, accountId, r.version as number);
+        r = read();
+      } else if (r.plan_fields === null) {
+        this.db.prepare("UPDATE device_login_versions SET plan_fields = ? WHERE account_id = ? AND plan_fields IS NULL").run(planFields, accountId);
+      }
     }
-    return num(r?.version) || 1;
+    const version = num(r?.version) || 1;
+    return { version, tokenVersion: num(r?.token_version) || version };
   }
 
   private toAccount(r: Row, teamId: string): LoginAccount | null {
@@ -124,6 +160,13 @@ export class PoolAccounts {
       if (Array.isArray(parsed.windows)) usage = { windows: parsed.windows };
     } catch { /* an unreadable usage reads as no usage, like the proxy view */ }
     const observed = this.db.prepare("SELECT observed_at FROM device_login_quota WHERE account_id=?").get(id);
+    const plan = storedPlanOf(r);
+    const planFields = planBlobFields(tool, plan);
+    const { version, tokenVersion } = this.versionOf(
+      id,
+      tokenFingerprint(String(r.access_token ?? ""), String(r.refresh_token ?? "")),
+      Object.keys(planFields).length > 0 ? JSON.stringify(planFields) : "",
+    );
     const serving = status === "active" || status === "exhausted" || status === "auth_error";
     const needsLogin = status === "auth_error";
     return {
@@ -134,7 +177,8 @@ export class PoolAccounts {
       email: emailOf(label, providerAccountId),
       enabled: Number(r.enabled) === 1 && serving,
       disabledReason: status === "disabled" ? "disabled" : status === "plan_error" ? String(r.last_error ?? "plan_error") : "",
-      version: this.versionOf(id, tokenFingerprint(String(r.access_token ?? ""), String(r.refresh_token ?? ""))),
+      version,
+      tokenVersion,
       accessExpiresAtMs: typeof r.token_expires_at === "number" ? r.token_expires_at : 0,
       state: needsLogin ? "needs_login" : (this.roundState.get(id) ?? "fresh"),
       exhaustedUntilMs: typeof r.exhausted_until === "number" ? r.exhausted_until : 0,

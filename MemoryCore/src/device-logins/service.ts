@@ -18,7 +18,7 @@ import type { DeviceLoginConfig } from "./config.js";
 import { RefreshCoordinator, type RefreshStoreResult } from "./coordinator.js";
 import { readRefreshedLogin } from "./login-blob.js";
 import { clientMessageSchema, type ClientMessage, type ServerMessage } from "./messages.js";
-import { accountExhausted } from "./pool-accounts.js";
+import { accountExhausted, sameTokenPair } from "./pool-accounts.js";
 import type { PoolPort } from "./pool-port.js";
 import { DeviceRegistry, type DeviceConnection, type SessionCounts, type ToolName } from "./registry.js";
 import type { RefreshKeys } from "./refresh-keys.js";
@@ -120,8 +120,10 @@ export class DeviceLoginService {
 
   /**
    * Compares the pool with what was seen before. A login that changed outside a Device refresh (an admin
-   * logged the account in again) gets a new due time and goes to the Devices that hold it; an account without
-   * a due time gets one; an account that left the pool is dropped.
+   * logged the account in again) gets a new due time and goes to the Devices that hold it. A login whose version
+   * moved with the same tokens (the plan fields of the blob changed) goes to the Devices that hold it and changes
+   * nothing else: the due time and a running lease stay. An account without a due time gets one; an account that
+   * left the pool is dropped.
    */
   async syncPool(): Promise<void> {
     const accounts = this.store.listAccounts();
@@ -129,14 +131,26 @@ export class DeviceLoginService {
     for (const account of accounts) {
       seen.add(account.id);
       const known = this.knownVersions.get(account.id);
-      this.knownVersions.set(account.id, account.version);
       if (known !== undefined && known !== account.version) {
-        this.coordinator.supersede(account);
-        this.armFor(account);
-        await this.coordinator.schedule(account);
-        this.pushLogin(account);
+        if (account.tokenVersion > known) {
+          this.knownVersions.set(account.id, account.version);
+          this.coordinator.supersede(account);
+          this.armFor(account);
+          await this.coordinator.schedule(account);
+          this.pushLogin(account);
+          continue;
+        }
+        // The holder of a running lease must not get a login now: its refresh result may still be on its way to
+        // Core, and a login of a newer version makes the plugin drop a result it has not seen acked. The version
+        // stays unseen, so the next pass pushes if the lease ended without a result; a result that is stored
+        // pushes the current login to the other Devices at once (see storeLogin).
+        if (this.coordinator.isRefreshing(account.id)) continue;
+        this.knownVersions.set(account.id, account.version);
+        // An account that needs a new login holds no usable token; its Devices are told so when they ask.
+        if (account.state !== "needs_login") this.pushLogin(account);
         continue;
       }
+      this.knownVersions.set(account.id, account.version);
       if (this.store.getPending(account.id) === null) {
         // Only an account that can be refreshed gets a due time; the others are checked again when they change.
         if (account.enabled && account.state !== "needs_login" && account.accessExpiresAtMs > 0) {
@@ -416,7 +430,7 @@ export class DeviceLoginService {
   private async storeLogin(input: { accountId: string; baseVersion: number; blob: Record<string, unknown>; deviceId: string }): Promise<RefreshStoreResult> {
     const account = this.store.getAccount(input.accountId);
     if (!account) return { ok: false, reason: "unknown_account" };
-    if (input.baseVersion !== account.version) return { ok: false, reason: "version_conflict", currentVersion: account.version };
+    if (!sameTokenPair(account, input.baseVersion)) return { ok: false, reason: "version_conflict", currentVersion: account.version };
     const parsed = readRefreshedLogin(account.provider, input.blob);
     if (!parsed.ok) return { ok: false, reason: parsed.reason };
     // A login whose access token has ended is an old copy, not a login to hand out.
