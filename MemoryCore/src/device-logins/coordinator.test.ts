@@ -82,20 +82,74 @@ describe("refresh coordinator", () => {
     expect(h.store.getAccount(ID)?.state).toBe("refreshing");
   });
 
-  it("asks only devices bound to the account that have a session, the most recent first", async () => {
+  it("asks bound devices with a session first, then the other bound ones, then unbound devices of the team", async () => {
     const h = await harness();
     await h.seed();
     h.connect("bound-old");
     await vi.advanceTimersByTimeAsync(1000);
     h.connect("unbound", { bound: [] });
+    await vi.advanceTimersByTimeAsync(1000);
     h.connect("no-session", { session: false });
     await vi.advanceTimersByTimeAsync(1000);
     h.connect("bound-new");
+    await vi.advanceTimersByTimeAsync(1000);
     h.connect("other-tool", { tool: "codex" });
+    await vi.advanceTimersByTimeAsync(1000);
+    h.connect("outsider", { userId: h.userB, bound: [] });
     await h.due();
+    for (let i = 0; i < 5; i++) await vi.advanceTimersByTimeAsync(31_000);
+    expect(h.asked()).toEqual(["bound-new", "bound-old", "no-session", "other-tool", "unbound"]);
+    expect(h.store.getAccount(ID)?.state).toBe("failed");
+  });
+
+  it("asks an online device of the team that is not bound to the account when no bound device is online", async () => {
+    const h = await harness();
+    await h.seed();
+    h.connect("unbound", { bound: [], session: false });
+    await h.due();
+    expect(h.asked()).toEqual(["unbound"]);
+    expect(h.store.getAccount(ID)?.state).toBe("refreshing");
+    // The device has no copy of the login yet: it gets one, then the command.
+    const kinds = h.sent.filter((x) => x.device === "unbound").map((x) => x.msg.type);
+    expect(kinds.indexOf("login")).toBeGreaterThanOrEqual(0);
+    expect(kinds.indexOf("login")).toBeLessThan(kinds.indexOf("refresh-now"));
+  });
+
+  it("sends no extra login to a bound device that already holds the account", async () => {
+    const h = await harness();
+    await h.seed();
+    h.connect("m1");
+    await h.due();
+    expect(h.sent.filter((x) => x.device === "m1").map((x) => x.msg.type)).toEqual(["refresh-now"]);
+  });
+
+  it("asks a bound device with a session before an unbound one, and the unbound one after its lease runs out", async () => {
+    const h = await harness();
+    await h.seed();
+    h.connect("unbound", { bound: [] });
+    h.connect("bound");
+    await h.due();
+    expect(h.asked()).toEqual(["bound"]);
     await vi.advanceTimersByTimeAsync(31_000);
-    await vi.advanceTimersByTimeAsync(31_000);
-    expect(h.asked()).toEqual(["bound-new", "bound-old"]);
+    expect(h.asked()).toEqual(["bound", "unbound"]);
+  });
+
+  it("never asks a device of a Member outside the team, bound or not", async () => {
+    const h = await harness();
+    await h.seed();
+    h.connect("stranger", { userId: h.userB, bound: [] });
+    await h.due();
+    expect(h.asked()).toEqual([]);
+    expect(h.store.getPending(ID)).not.toBeNull();
+  });
+
+  it("does not ask a device that is offline", async () => {
+    const h = await harness();
+    await h.seed();
+    h.connect("gone", { bound: [] });
+    h.service.registry.remove(h.service.registry.get("gone")!.conn);
+    await h.due();
+    expect(h.asked()).toEqual([]);
   });
 
   it("moves to the next candidate on lease timeout and ends in failed when none is left", async () => {
@@ -111,10 +165,9 @@ describe("refresh coordinator", () => {
     expect(h.store.getPending(ID)).not.toBeNull();
   });
 
-  it("asks nobody while no bound device has a session, and keeps the due record", async () => {
+  it("asks nobody while no device is online, and keeps the due record", async () => {
     const h = await harness();
     await h.seed();
-    h.connect("m1", { session: false });
     await h.due();
     expect(h.asked()).toEqual([]);
     expect(h.store.getPending(ID)).not.toBeNull();
@@ -254,18 +307,30 @@ describe("refresh coordinator", () => {
     await h.coord.reconcile();
     expect(h.asked()).toEqual(["m1"]);
   });
+
+  it("acts on an overdue record when a team device that is not bound to the account connects", async () => {
+    const h = await harness();
+    await h.seed();
+    await vi.advanceTimersByTimeAsync(8 * HOUR - LEAD - 5000);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(h.asked()).toEqual([]);
+    h.connect("unbound", { bound: [], session: false });
+    await h.coord.reconcile();
+    expect(h.asked()).toEqual(["unbound"]);
+  });
 });
 
-describe("the first session takes a refresh that waited", () => {
-  it("asks the device as soon as a session starts, with no other trigger", async () => {
+describe("a session start retries a refresh that failed", () => {
+  it("asks the device again as soon as a session starts, with no other trigger", async () => {
     const h = await harness();
     await h.seed();
     h.connect("m1", { session: false });
     await h.due();
-    expect(h.asked()).toEqual([]);
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(h.store.getAccount(ID)?.state).toBe("failed");
     h.service.registry.setSessions("m1", { claude: 1 }, Date.now());
     await h.coord.refreshDue(ID);
-    expect(h.asked()).toEqual(["m1"]);
+    expect(h.asked()).toEqual(["m1", "m1"]);
   });
 });
 

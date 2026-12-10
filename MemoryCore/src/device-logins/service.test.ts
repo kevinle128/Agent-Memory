@@ -302,31 +302,51 @@ describe("device channel", () => {
     again.ws.close();
   });
 
-  it("asks nobody while no bound Device has a session, and asks the first Device whose session starts", async () => {
+  it("asks a bound Device without a session when no other Device is online", async () => {
     const { connect, keys, service, seedLogin, store, devices } = await setup();
     const a = await connect(keys.a1.key_value);
     await seedLogin(a, X);
     store.setAssignment(devices.a1, "claude", X, Date.now());
     service.store.setPending(X, Date.now());
     await service.coordinator.refreshDue(X);
-    await sleep(100);
-    expect(a.frames.filter((f) => f.type === "refresh-now")).toEqual([]);
-    expect(service.store.getPending(X)).not.toBeNull();
-    a.send({ type: "sessions", counts: { claude: 1 } });
     expect(refreshNow(await a.waitFor("refresh-now")).account).toBe(X);
   });
 
-  it("does not ask a Device whose session is for another Client Type", async () => {
+  it("asks the Device whose session is for the Client Type before one whose session is for another", async () => {
     const { connect, keys, service, seedLogin, store, devices } = await setup();
-    const a = await connect(keys.a1.key_value);
-    await seedLogin(a, X);
+    const a1 = await connect(keys.a1.key_value);
+    const a2 = await connect(keys.a2.key_value);
+    await seedLogin(a1, X);
     store.setAssignment(devices.a1, "claude", X, Date.now());
-    a.send({ type: "sessions", counts: { codex: 2 } });
+    store.setAssignment(devices.a2, "claude", X, Date.now());
+    a1.send({ type: "sessions", counts: { codex: 2 } });
+    a2.send({ type: "sessions", counts: { claude: 1 } });
     await sleep(60);
     service.store.setPending(X, Date.now());
     await service.coordinator.refreshDue(X);
+    expect(refreshNow(await a2.waitFor("refresh-now")).account).toBe(X);
     await sleep(100);
-    expect(a.frames.filter((f) => f.type === "refresh-now")).toEqual([]);
+    expect(a1.frames.filter((f) => f.type === "refresh-now")).toEqual([]);
+  });
+
+  it("takes an ended pool token through a Member's Device that is not bound to the account, when it connects", async () => {
+    const { connect, keys, service, seedLogin, store, userA } = await setup();
+    // The token ended while no Device was online.
+    await seedLogin(userA, X, "claude", { expiresAt: Date.now() - 1000 });
+    await sleep(60);
+    expect(store.getAccount(X)?.state).toBe("fresh");
+    // Another Member of the Team, no binding to X: its connect finds the overdue record.
+    const c = await connect(keys.c1.key_value);
+    expect(store.assignmentsOfAccount(X)).toEqual([]);
+    const login = await c.waitFor("login");
+    expect(login).toMatchObject({ account: X });
+    const cmd = refreshNow(await c.waitFor("refresh-now"));
+    expect(cmd.account).toBe(X);
+    expect(service.coordinator.isRefreshing(X)).toBe(true);
+    c.send({ type: "refresh-done", lease_id: cmd.lease_id, base_version: cmd.version, blob: claudeBlob(Date.now() + 8 * HOUR, "n") });
+    await sleep(100);
+    expect(store.getAccount(X)).toMatchObject({ version: 2, state: "fresh" });
+    expect(store.assignmentsOfAccount(X)).toEqual([]);
   });
 
   it("takes the session counts of a heartbeat too, and drops a Device whose count went back to none", async () => {
@@ -366,13 +386,14 @@ describe("need-refresh", () => {
 
   it("starts one refresh only: a second Device asking while a lease runs gets nothing, and the result reaches it as a login", async () => {
     const { connect, keys, seedLogin, store, devices } = await setup();
+    // The first Device is the only one online when the ended token falls due, so it takes the refresh.
     const a1 = await connect(keys.a1.key_value);
-    const a2 = await connect(keys.a2.key_value);
     await seedLogin(a1, X, "claude", { expiresAt: Date.now() - 1000 });
     store.setAssignment(devices.a1, "claude", X, Date.now());
-    store.setAssignment(devices.a2, "claude", X, Date.now());
     a1.send({ type: "need-refresh", account: X, tool: "claude" });
     const cmd = refreshNow(await a1.waitFor("refresh-now"));
+    const a2 = await connect(keys.a2.key_value);
+    store.setAssignment(devices.a2, "claude", X, Date.now());
     a2.send({ type: "need-refresh", account: X, tool: "claude" });
     await sleep(100);
     expect(a2.frames.filter((f) => f.type === "refresh-now")).toEqual([]);

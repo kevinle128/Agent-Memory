@@ -94,6 +94,8 @@ export class DeviceLoginService {
       config,
       storeLogin: (input) => this.storeLogin(input),
       markNeedsLogin: (accountId) => this.pool.markNeedsLogin(accountId),
+      // A Device that does not hold the account has no copy of its login to refresh: it gets one before the command.
+      prepareDevice: (deviceId, account) => { if (!this.holds(deviceId, account)) this.pushLoginTo(deviceId, account); },
       log,
     });
   }
