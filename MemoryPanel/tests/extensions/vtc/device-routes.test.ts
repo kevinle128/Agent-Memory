@@ -436,6 +436,173 @@ describe('device routes', () => {
     expect(retried.status).toBe(200);
   });
 
+  describe('key login', () => {
+    const KEY_LOGIN = { install_id: 'install-key-0001', device_name: 'Intern laptop' };
+
+    /** A Core account made by an admin: no VTC subject, no link, no email. */
+    function seedLocal() {
+      const core = createFakeCore();
+      core.seedAdmin();
+      const team = core.seedTeam('Team A');
+      const user = core.seedUser({ username: 'intern', auth_provider: 'local' });
+      core.addMember(team.team_id, user.user_id, 'member');
+      return { core, team, user };
+    }
+
+    it('gives a local account the same grant as an approved device code', async () => {
+      const { core, team, user } = seedLocal();
+      const { app } = await buildVtcApp({ core });
+      const reply = await post(app, 'key-login', { ...KEY_LOGIN, user_key: user.default_key_value });
+      expect(reply.status).toBe(200);
+      expect(reply.headers.get('cache-control')).toBe('no-store');
+      expect(reply.body).toMatchObject({
+        status: 'approved',
+        renewed: false,
+        expires_at: '2026-11-27T03:00:00.000Z',
+        user: { user_id: user.user_id, display_name: 'intern' },
+        teams: [{ team_id: team.team_id, name: 'Team A', role: 'member' }],
+      });
+      // The device gets its own key, never the personal key that was pasted.
+      expect(reply.body.user_key).toMatch(/^sk-mem-test-/);
+      expect(reply.body.user_key).not.toBe(user.default_key_value);
+      expect(JSON.stringify(reply.body)).not.toContain(user.default_key_value);
+      expect(core.keysOf(user.user_id).find((k) => k.key_id === reply.body.key_id)).toMatchObject({
+        name: 'paseo:Intern laptop',
+        status: 'active',
+      });
+
+      // Same logout path as an SSO device: the device key logs the device out.
+      expect(await post(app, 'logout', { install_id: KEY_LOGIN.install_id }, { 'X-Tdai-User-Key': reply.body.user_key })).toMatchObject({
+        status: 200,
+      });
+    });
+
+    it('also works for an account that has a VTC subject, with the same fields as the SSO grant', async () => {
+      const { core, user } = seedCore();
+      const { app } = await buildVtcApp({ core });
+      const reply = await post(app, 'key-login', { ...KEY_LOGIN, user_key: user.default_key_value });
+      expect(reply.body).toMatchObject({ status: 'approved', user: { user_id: user.user_id, display_name: 'one' } });
+      expect(Object.keys(reply.body).sort()).toEqual(
+        Object.keys((await connect(app, { ...START, install_id: 'install-sso-0001' })).body).sort(),
+      );
+    });
+
+    it('replaces the key of the same device and revokes the old one', async () => {
+      const { core, user } = seedLocal();
+      const { app } = await buildVtcApp({ core });
+      const first = await post(app, 'key-login', { ...KEY_LOGIN, user_key: user.default_key_value });
+      const second = await post(app, 'key-login', { ...KEY_LOGIN, user_key: user.default_key_value });
+      expect(second.body.key_id).not.toBe(first.body.key_id);
+      expect(core.keysOf(user.user_id).find((k) => k.key_id === first.body.key_id)?.status).toBe('revoked');
+    });
+
+    it('answers every bad key with the same 401', async () => {
+      const { core, user } = seedLocal();
+      const { app } = await buildVtcApp({ core });
+      const expected = { status: 401, body: { error: 'invalid_key' } };
+      expect(await post(app, 'key-login', { ...KEY_LOGIN, user_key: 'sk-mem-does-not-exist' })).toMatchObject(expected);
+      expect(await post(app, 'key-login', { ...KEY_LOGIN, user_key: 'short' })).toMatchObject(expected);
+      expect(await post(app, 'key-login', { ...KEY_LOGIN, user_key: 'has a space inside' })).toMatchObject(expected);
+      expect(core.keysOf(user.user_id)).toHaveLength(1);
+    });
+
+    it('validates the request body', async () => {
+      const { core, user } = seedLocal();
+      const { app } = await buildVtcApp({ core });
+      const key = user.default_key_value;
+      expect((await post(app, 'key-login', { ...KEY_LOGIN })).status).toBe(400);
+      expect((await post(app, 'key-login', { ...KEY_LOGIN, user_key: 42 })).status).toBe(400);
+      expect((await post(app, 'key-login', { install_id: 'short', device_name: 'x', user_key: key })).status).toBe(400);
+      expect((await post(app, 'key-login', { install_id: 'panel-web', device_name: 'x', user_key: key })).status).toBe(400);
+      expect((await post(app, 'key-login', { ...KEY_LOGIN, device_name: '  ', user_key: key })).status).toBe(400);
+      expect((await post(app, 'key-login', 'not json')).status).toBe(400);
+    });
+
+    it('refuses a device key, so a stolen device login cannot be cloned', async () => {
+      const { core, user } = seedLocal();
+      const { app } = await buildVtcApp({ core });
+      const first = await post(app, 'key-login', { ...KEY_LOGIN, user_key: user.default_key_value });
+      const clone = await post(app, 'key-login', { install_id: 'install-key-0002', device_name: 'Clone', user_key: first.body.user_key });
+      expect(clone).toMatchObject({ status: 401, body: { error: 'invalid_key' } });
+      expect(core.keysOf(user.user_id).filter((k) => k.name === 'paseo:Clone')).toHaveLength(0);
+    });
+
+    it('refuses a system admin key, without minting a device key', async () => {
+      const { core } = seedLocal();
+      const admin = core.seedUser({ username: 'root', user_type: 'system_admin' });
+      const { app } = await buildVtcApp({ core });
+      const expected = { status: 401, body: { error: 'invalid_key' } };
+      expect(await post(app, 'key-login', { ...KEY_LOGIN, user_key: FAKE_API_KEY })).toMatchObject(expected);
+      expect(await post(app, 'key-login', { ...KEY_LOGIN, user_key: admin.default_key_value })).toMatchObject(expected);
+      expect(core.calls.filter((c) => c.action === 'user-key/create')).toHaveLength(0);
+    });
+
+    it('answers 401, not 503, for a key whose user Core cannot read', async () => {
+      const { core } = seedLocal();
+      const { app } = await buildVtcApp({ core });
+      expect(await post(app, 'key-login', { ...KEY_LOGIN, user_key: core.seedOrphanKey() })).toMatchObject({
+        status: 401,
+        body: { error: 'invalid_key' },
+      });
+    });
+
+    it('rate limits key login', async () => {
+      const { core } = seedLocal();
+      const { app } = await buildVtcApp({ core });
+      for (let i = 0; i < 10; i += 1) {
+        expect((await post(app, 'key-login', { ...KEY_LOGIN, user_key: 'sk-mem-does-not-exist' })).status).toBe(401);
+      }
+      expect(await post(app, 'key-login', { ...KEY_LOGIN, user_key: 'sk-mem-does-not-exist' })).toMatchObject({
+        status: 429,
+        body: { error: 'slow_down' },
+      });
+    });
+
+    it('reports the key limit and answers 503 when Core fails, without minting a key', async () => {
+      const { core, user } = seedLocal();
+      core.addKeys(user.user_id, 19);
+      const { app } = await buildVtcApp({ core });
+      expect(await post(app, 'key-login', { ...KEY_LOGIN, user_key: user.default_key_value })).toMatchObject({
+        status: 409,
+        body: { error: 'key_limit_exceeded' },
+      });
+      const other = seedLocal();
+      const second = await buildVtcApp({ core: other.core });
+      other.core.failNext('auth/verify');
+      expect(await post(second.app, 'key-login', { ...KEY_LOGIN, user_key: other.user.default_key_value })).toMatchObject({
+        status: 503,
+        body: { error: 'temporarily_unavailable' },
+      });
+      expect(other.core.keysOf(other.user.user_id)).toHaveLength(1);
+    });
+
+    it('audits the login and never logs or stores the pasted key', async () => {
+      const { core, user } = seedLocal();
+      const { app, logs, dataDir } = await buildVtcApp({ core });
+      const ok = await post(app, 'key-login', { ...KEY_LOGIN, user_key: user.default_key_value });
+      await post(app, 'key-login', { ...KEY_LOGIN, user_key: 'sk-mem-does-not-exist' });
+      core.failNext('auth/verify');
+      await post(app, 'key-login', { ...KEY_LOGIN, user_key: 'sk-mem-fails-at-core' });
+
+      const text = JSON.stringify(logs);
+      expect(text).toContain('vtc.login.succeeded');
+      expect(text).toContain('user_key');
+      for (const secret of [user.default_key_value, ok.body.user_key, 'sk-mem-does-not-exist', 'sk-mem-fails-at-core']) {
+        expect(text).not.toContain(secret);
+      }
+      const files = ['devices', 'claims', 'pending', 'links']
+        .map((name) => {
+          try {
+            return readFileSync(join(dataDir, 'vtc', `${name}.json`), 'utf8');
+          } catch {
+            return '';
+          }
+        })
+        .join('\n');
+      for (const secret of [user.default_key_value, ok.body.user_key]) expect(files).not.toContain(secret);
+    });
+  });
+
   it('reports the key limit with a clear error', async () => {
     const { core, user } = seedCore();
     core.addKeys(user.user_id, 19);

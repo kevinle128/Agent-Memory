@@ -63,6 +63,14 @@ export class KeyIssuer {
     this.startedAtMs = this.now().getTime();
   }
 
+  /** True when this value is the key of a tracked device, so it must not be used to mint a second device key. */
+  isDeviceKey(instanceId: string, userKey: string): boolean {
+    const digest = keyDigest(userKey);
+    return this.deps.devices
+      .list(instanceId)
+      .some((row) => row.keyHash !== undefined && sameDigest(row.keyHash, digest));
+  }
+
   /** One tracked Core key per user for Panel web sessions, renewed at each web login. */
   issueWebKey(instanceId: string, coreUserId: string): Promise<{ userKey: string; keyId: string; expiresAt: string }> {
     return this.serialized(instanceId, coreUserId, () => this.issueWebKeyNow(instanceId, coreUserId));

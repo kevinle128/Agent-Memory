@@ -86,6 +86,7 @@ export const vtcExtension: PanelExtension<VtcConfig> = {
         token: ctx.rateLimit('device-token', { perMinute: 60 }),
         claim: ctx.rateLimit('device-claim', { perMinute: 10 }),
         logout: ctx.rateLimit('device-logout', { perMinute: 10 }),
+        keyLogin: ctx.rateLimit('device-key-login', { perMinute: 10 }),
       },
     });
     registerAdminRoutes(ctx.http.api, {
