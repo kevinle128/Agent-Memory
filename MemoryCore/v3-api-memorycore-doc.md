@@ -1095,16 +1095,18 @@ upsert 知识明细（幂等）。
 
 **TeamEntity 响应**：`{ team_id, name, description?, owner_user_id, status, created_at, updated_at, metadata_json }`。
 
-### 3.7.4 Team-Member（4）
+### 3.7.4 Team-Member（5）
 
 | 接口 | 说明 |
 |---|---|
 | `POST /team-member/add` | 加成员 |
 | `POST /team-member/remove` | 移除成员 |
+| `POST /team-member/update-role` | 改成员角色（admin ↔ member） |
 | `POST /team-member/list` | 成员列表 |
 | `POST /team-member/get` | 单查成员 |
 
 **add 请求体**：`team_id`、`user_id`、`role?`(admin/member/reviewer)、`status?`。
+**update-role 请求体**：`team_id`、`user_id`、`role`（`admin` 或 `member`）。调用者须是团队的 active admin 或 System Admin（System Admin 不必是成员）。成功返回该 TeamMember。`403 permission_denied`：团队创建者（"cannot change team owner role"）、调用者自己（"cannot change your own role"）、调用者无权；`404 member_not_found`：目标不是该团队的 active 成员；未知 `role` 返回 `400`。
 **list 请求体**：`team_id` + 分页。
 
 **TeamMemberView 响应**：`{ id, team_id, user_id, role, joined_at, status, username }`（username 为 JOIN 所得）。
@@ -1309,8 +1311,9 @@ InstanceUpstreamConfig v2 的 §6.D 接口：Proxy 拉该实例全量组配置�
 
 A Subscription Pool belongs to one team: one pool row (with `team_id`) per team and provider (`claude`, `codex`, `antigravity`), with its accounts. Every call except `settings/update` names the team (`team_id`, required). Rules:
 
-- View (`status`): an active member of the team, or System Admin.
+- View (`status`, `account/oauth-start`): an active member of the team, or System Admin. `account/oauth-complete` has the same check; see "Only me" below.
 - Manage (all other calls): an admin of the team, or System Admin.
+- "Only me" account: `owner_user_id` is set. Any active member may add one. `account/oauth-complete` forces `only_me` when the caller is not an admin of the team and not System Admin. Only the owner and System Admin see or manage an owned account; a team admin or another member gets `404 account_not_found` for it, and `status` leaves it out. `status` returns the shared accounts and the caller's own accounts; System Admin gets every account. Each account row has `owner_user_id` (null for shared; the caller's id on its own account; for System Admin the id of the owner) and `owner_name` (the owner's username, only for System Admin, else null). `check-all` checks every account but counts only the accounts the caller sees. The internal list for the proxy leaves owned accounts out.
 - A caller who fails the check for an account id or pool group id gets `404 account_not_found` / `404 POOL_NOT_FOUND`, the same answer as for an id that does not exist. A team call for a team the caller is not in gets `403 permission_denied`. A System Admin naming an unknown team gets `404 team_not_found`; a blank team gets `400 team_required`.
 - Public responses never include `access_token` or `refresh_token`.
 - Each account has its own `threshold_pct` (integer 50-100, else `400 INVALID_THRESHOLD`). The usage check, the reset-check timer and the Proxy use the value of the account.
@@ -1322,9 +1325,9 @@ A Subscription Pool belongs to one team: one pool row (with `team_id`) per team 
 | `disable` | `team_id`, `provider` | manage | Switch the team pool off. `409 SOURCE_IN_USE` (`detail.clients`) while a client uses it; clear the clients with `clients/update` first. `409 POOL_NOT_ENABLED` when it is off |
 | `clients/update` | `team_id`, `provider`, `agents[]` | manage | Set the clients of the team pool. A single-source client goes to `agents`, a multi-source client to `source_agents`; the client keeps its place in its instance group. `409 SOURCE_DISABLED` when the pool is off and `agents` is not empty; `400 SOURCE_FORMAT_MISMATCH`; `400 INVALID_AGENTS` |
 | `settings/update` | `threshold_pct` 50-100 | System Admin | Start value (config param `subscription_pool.threshold_pct`) for new accounts. It never changes an existing account |
-| `account/oauth-start` | `team_id`, `provider` | manage | `{ state, authorize_url, expires_at }`. The state is bound to the team and the caller |
-| `account/oauth-complete` | `team_id`, `provider`, `state`, `code?` or `redirect_url?`, `display_name?`, `threshold_pct?` | manage | Masked account plus `created`. A state of another team or caller gives `400 INVALID_OAUTH_STATE`. A new account takes `threshold_pct` from the request, else the start value; a login of an existing account keeps its value. The first account creates the pool row switched off |
-| `account/update` | `account_id`, `display_name?`, `enabled?`, `status?`, `threshold_pct?`, `expected_version?` | manage, by account | Masked account |
+| `account/oauth-start` | `team_id`, `provider` | view | `{ state, authorize_url, expires_at }`. The state is bound to the team and the caller |
+| `account/oauth-complete` | `team_id`, `provider`, `state`, `code?` or `redirect_url?`, `display_name?`, `threshold_pct?`, `only_me?` | view, then `only_me` is forced for a caller who is not an admin or System Admin | Masked account plus `created`. A new account has `owner_user_id` = caller when `only_me` holds; a re-login keeps the owner. A re-login of a provider account that another user owns gives `404 account_not_found`; a member re-login of a shared account gives `403 permission_denied`. A state of another team or caller gives `400 INVALID_OAUTH_STATE`. A new account takes `threshold_pct` from the request, else the start value; a login of an existing account keeps its value. The first account creates the pool row switched off |
+| `account/update` | `account_id`, `display_name?`, `enabled?`, `status?`, `threshold_pct?`, `only_me?`, `expected_version?` | manage, by account (owner or System Admin for an owned account) | Masked account. `only_me: true` on a shared account and `only_me: false` on an owned account need an admin of the team or System Admin (`403 permission_denied` otherwise); true makes the caller the owner, false makes the account shared |
 | `account/delete` | `account_id` | manage, by account | `{ deleted }` |
 | `account/check-usage` | `account_id` | manage, by account | Masked account after a usage API call |
 | `account/redeem-reset-credit` | `account_id`, `credit_id`, `request_id` | manage, by account | Redeem result and masked account |

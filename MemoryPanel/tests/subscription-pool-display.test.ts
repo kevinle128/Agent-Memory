@@ -4,6 +4,11 @@ import {
   describeThresholds,
   isValidThreshold,
   poolPermissions,
+  onlyMeBox,
+  isOnlyMeAccount,
+  onlyMeBadge,
+  canManageAccount,
+  canToggleOnlyMe,
   POOL_SOURCE_NAMES,
   addAccountKeyPrefix,
   supportsResetCredits,
@@ -377,9 +382,9 @@ describe('team pool permissions', () => {
   });
 
   it('a team admin edits an account threshold; the start threshold control is for a global admin only', () => {
-    expect(poolPermissions({ isGlobalAdmin: false, teamRole: 'admin' })).toEqual({ canManage: true, canSetStartThreshold: false });
-    expect(poolPermissions({ isGlobalAdmin: false, teamRole: 'member' })).toEqual({ canManage: false, canSetStartThreshold: false });
-    expect(poolPermissions({ isGlobalAdmin: true, teamRole: null })).toEqual({ canManage: true, canSetStartThreshold: true });
+    expect(poolPermissions({ isGlobalAdmin: false, teamRole: 'admin' })).toEqual({ canManage: true, canAddAccount: true, canSetStartThreshold: false });
+    expect(poolPermissions({ isGlobalAdmin: false, teamRole: 'member' })).toEqual({ canManage: false, canAddAccount: true, canSetStartThreshold: false });
+    expect(poolPermissions({ isGlobalAdmin: true, teamRole: null })).toEqual({ canManage: true, canAddAccount: true, canSetStartThreshold: true });
   });
 });
 
@@ -443,5 +448,52 @@ describe('quota groups (AntiGravity)', () => {
     expect(remainingPct(7.02)).toBe(93);
     expect(remainingPct(100)).toBe(0);
     expect(remainingPct(120)).toBe(0);
+  });
+});
+
+describe('"Only me" accounts', () => {
+  it('lets every member who can view the pool add an account', () => {
+    expect(poolPermissions({ isGlobalAdmin: false, teamRole: 'member' }).canAddAccount).toBe(true);
+    expect(poolPermissions({ isGlobalAdmin: false, teamRole: 'reviewer' }).canAddAccount).toBe(true);
+    expect(poolPermissions({ isGlobalAdmin: false, teamRole: 'admin' }).canAddAccount).toBe(true);
+    expect(poolPermissions({ isGlobalAdmin: true, teamRole: null }).canAddAccount).toBe(true);
+    expect(poolPermissions({ isGlobalAdmin: false, teamRole: null }).canAddAccount).toBe(false);
+  });
+
+  it('ticks and locks the box for a plain member, and leaves it off and free for a manager', () => {
+    expect(onlyMeBox(false)).toEqual({ checked: true, locked: true });
+    expect(onlyMeBox(true)).toEqual({ checked: false, locked: false });
+  });
+
+  it('marks an account with an owner as "Only me"', () => {
+    expect(isOnlyMeAccount({ owner_user_id: 'usr-1' })).toBe(true);
+    expect(isOnlyMeAccount({ owner_user_id: null })).toBe(false);
+    expect(isOnlyMeAccount({})).toBe(false);
+  });
+
+  it('shows "Only me" on the own account and the owner name on the account of another user', () => {
+    expect(onlyMeBadge({ owner_user_id: 'usr-1', owner_name: 'kevin' }, 'usr-1')).toEqual({ kind: 'me' });
+    expect(onlyMeBadge({ owner_user_id: 'usr-9', owner_name: 'minh.nguyen' }, 'usr-1')).toEqual({ kind: 'other', name: 'minh.nguyen' });
+    expect(onlyMeBadge({ owner_user_id: 'usr-9', owner_name: null }, 'usr-1')).toEqual({ kind: 'other', name: 'usr-9' });
+    expect(onlyMeBadge({ owner_user_id: null, owner_name: null }, 'usr-1')).toBeNull();
+  });
+
+  it('lets a non-manager manage only the account that the user owns', () => {
+    expect(canManageAccount({ owner_user_id: 'usr-1' }, false, 'usr-1')).toBe(true);
+    expect(canManageAccount({ owner_user_id: 'usr-9' }, false, 'usr-1')).toBe(false);
+    expect(canManageAccount({ owner_user_id: null }, false, 'usr-1')).toBe(false);
+  });
+
+  it('lets a System Admin manage the owned account of another user', () => {
+    expect(canManageAccount({ owner_user_id: 'usr-9' }, true, 'usr-1')).toBe(true);
+    expect(canManageAccount({ owner_user_id: null }, true, 'usr-1')).toBe(true);
+  });
+
+  it('offers the only-me switch to a manager for shared and own accounts, never for the account of another user', () => {
+    expect(canToggleOnlyMe({ owner_user_id: null }, true, 'usr-1')).toBe(true);
+    expect(canToggleOnlyMe({ owner_user_id: 'usr-1' }, true, 'usr-1')).toBe(true);
+    expect(canToggleOnlyMe({ owner_user_id: 'usr-9' }, true, 'usr-1')).toBe(false);
+    expect(canToggleOnlyMe({ owner_user_id: 'usr-1' }, false, 'usr-1')).toBe(false);
+    expect(canToggleOnlyMe({ owner_user_id: null }, false, 'usr-1')).toBe(false);
   });
 });

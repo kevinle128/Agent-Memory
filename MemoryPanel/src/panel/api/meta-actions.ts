@@ -40,6 +40,7 @@ export const META_ACTIONS = [
   'team/list',
   'team-member/add',
   'team-member/remove',
+  'team-member/update-role',
   'team-member/list',
   'team-member/get',
   'agent/create',

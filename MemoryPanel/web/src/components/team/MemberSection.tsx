@@ -11,6 +11,7 @@ import { isTeamAdmin, invalidateBackendCache, type Team } from '@/services';
 import { membersApi, usersApi } from '@/lib/teamApi';
 import { tea } from '@/lib/tea-bridge';
 import { canRemoveMember } from './types';
+import { canChangeMemberRole, SELECTABLE_MEMBER_ROLES, type SelectableMemberRole } from '@/lib/team-member-role';
 
 // =================== Members section ===================
 
@@ -26,6 +27,7 @@ export function MemberSection({
   isAdmin: boolean;
 }) {
   const [removing, setRemoving] = useState<string | null>(null);
+  const [changingRole, setChangingRole] = useState<string | null>(null);
   const { t } = useTranslation();
   // 只有全局 admin 或 team admin/owner 才能添加成员；普通成员无此入口。
   const canAddMember = _globalAdmin || isTeamAdmin(team, currentUser);
@@ -45,6 +47,26 @@ export function MemberSection({
       tea.notify.error(err);
     } finally {
       setRemoving(null);
+    }
+  }
+
+  async function handleChangeRole(userId: string, displayName: string, role: SelectableMemberRole) {
+    const promote = role === 'admin';
+    const ok = await tea.confirm({
+      message: t(promote ? 'member.role.promote.confirm' : 'member.role.demote.confirm', { name: displayName, team: team.name }),
+      description: t(promote ? 'member.role.promote.desc' : 'member.role.demote.desc', { name: displayName, team: team.name }),
+      okText: t(promote ? 'member.role.promote.ok' : 'member.role.demote.ok'),
+    });
+    if (!ok) return;
+    setChangingRole(userId);
+    try {
+      await membersApi.updateRole(team.team_id, userId, role);
+      invalidateBackendCache();
+      tea.notify.success(t(promote ? 'member.role.promote.done' : 'member.role.demote.done', { name: displayName }));
+    } catch (err) {
+      tea.notify.error(err);
+    } finally {
+      setChangingRole(null);
     }
   }
 
@@ -70,6 +92,13 @@ export function MemberSection({
         {team.members.map((m) => {
           const isOwner = team.owner_user_id === m.user_id;
           const canRemove = canRemoveMember(team, m.user_id, currentUser, _globalAdmin);
+          const canChangeRole = canChangeMemberRole({
+            viewerCanManage: canAddMember,
+            targetUserId: m.user_id,
+            viewerUserId: currentUser,
+            creatorUserId: team.owner_user_id,
+            targetRole: m.role,
+          });
           return (
             <MemberCard
               key={m.user_id}
@@ -81,6 +110,9 @@ export function MemberSection({
               canRemove={canRemove}
               removing={removing === m.user_id}
               onRemove={() => void handleRemove(m.user_id)}
+              canChangeRole={canChangeRole}
+              changingRole={changingRole === m.user_id}
+              onChangeRole={(next) => void handleChangeRole(m.user_id, m.username?.trim() || m.user_id, next)}
             />
           );
         })}
@@ -98,6 +130,9 @@ function MemberCard({
   canRemove,
   removing,
   onRemove,
+  canChangeRole,
+  changingRole,
+  onChangeRole,
 }: {
   user_id: string;
   username?: string;
@@ -107,6 +142,9 @@ function MemberCard({
   canRemove: boolean;
   removing: boolean;
   onRemove: () => void;
+  canChangeRole: boolean;
+  changingRole: boolean;
+  onChangeRole: (role: SelectableMemberRole) => void;
 }) {
   const displayName = username?.trim() || user_id;
   const hasUsername = !!username?.trim();
@@ -128,8 +166,23 @@ function MemberCard({
           </div>
         )}
         <div className="_memory-member-role">
-          {role}
-          {isOwner ? t('member.role.creator') : ''}
+          {canChangeRole ? (
+            <Select
+              size="s"
+              appearance="button"
+              value={role}
+              disabled={changingRole}
+              onChange={(value) => {
+                if (value !== role) onChangeRole(value as SelectableMemberRole);
+              }}
+              options={SELECTABLE_MEMBER_ROLES.map((r) => ({ value: r, text: r }))}
+            />
+          ) : (
+            <>
+              {role}
+              {isOwner ? t('member.role.creator') : ''}
+            </>
+          )}
         </div>
       </div>
       <div className="_memory-member-actions">

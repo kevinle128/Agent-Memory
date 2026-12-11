@@ -11,7 +11,7 @@ import { useAuthStore } from '@/stores/auth';
 import { isGlobalAdmin, roleInTeam, useTeams, type Team } from '@/services';
 import { tea } from '@/lib/tea-bridge';
 import { subscriptionPoolApi, type PoolProvider, type SubscriptionAccount } from '@/lib/api/subscription-pool';
-import { accountState, classifyRedeemOutcome, poolPermissions } from '@/lib/subscription-pool-display';
+import { accountState, canManageAccount, classifyRedeemOutcome, isOnlyMeAccount, poolPermissions } from '@/lib/subscription-pool-display';
 import { countAvailable, countEnabled } from '@/lib/model-source';
 import { sourceInUseOf } from '@/lib/source-error';
 import type { SourceInUse } from '@/lib/client-sources';
@@ -86,7 +86,7 @@ function SubscriptionPoolContent({ team }: { team: Team }) {
   const { t } = useTranslation();
   const { auth } = useAuthStore();
   const teamId = team.team_id;
-  const { canManage, canSetStartThreshold } = poolPermissions({
+  const { canManage, canAddAccount, canSetStartThreshold } = poolPermissions({
     isGlobalAdmin: !!auth && isGlobalAdmin(auth.user, auth.isAdmin),
     teamRole: auth ? roleInTeam(team, auth.user_id) : null,
   });
@@ -265,6 +265,25 @@ function SubscriptionPoolContent({ team }: { team: Team }) {
     }
   }
 
+  /** Moves an account between "Only me" and shared. The change hides or shows it for the team, so it asks first. */
+  async function toggleOnlyMe(account: SubscriptionAccount) {
+    const makeOnlyMe = !isOnlyMeAccount(account);
+    const ok = await tea.confirm({
+      message: t(makeOnlyMe ? 'subscriptionPool.onlyMe.confirmOn' : 'subscriptionPool.onlyMe.confirmOff', { name: account.display_name }),
+      description: t(makeOnlyMe ? 'subscriptionPool.onlyMe.confirmOnDesc' : 'subscriptionPool.onlyMe.confirmOffDesc'),
+    });
+    if (!ok) return;
+    await withBusy(account.account_id, async () => {
+      await subscriptionPoolApi.updateAccount({
+        account_id: account.account_id,
+        only_me: makeOnlyMe,
+        expected_version: account.version,
+      });
+      tea.notify.success(t(makeOnlyMe ? 'subscriptionPool.toast.madeOnlyMe' : 'subscriptionPool.toast.madeShared', { name: account.display_name }));
+      await refresh();
+    });
+  }
+
   const toggleEnabled = (account: SubscriptionAccount) =>
     withBusy(account.account_id, async () => {
       const enable = !account.enabled;
@@ -378,7 +397,7 @@ function SubscriptionPoolContent({ team }: { team: Team }) {
                       {pool?.source ? `${countEnabled(pool.source.source_models)}/${countAvailable(pool.source.source_models)}` : '–'}
                     </span>
                   </Button>
-                  {!readOnly && (
+                  {canAddAccount && (
                     <Button type="primary" onClick={() => setAdding({})}>
                       {t('subscriptionPool.accounts.add')}
                     </Button>
@@ -388,6 +407,7 @@ function SubscriptionPoolContent({ team }: { team: Team }) {
             >
               <AccountTable
                 readOnly={readOnly}
+                currentUserId={auth?.user_id ?? ''}
                 accounts={accounts}
                 poolEnabled={poolEnabled === true}
                 now={now}
@@ -399,6 +419,7 @@ function SubscriptionPoolContent({ team }: { team: Team }) {
                 onDelete={setDeleting}
                 onRelogin={(a) => setAdding({ reloginName: a.display_name })}
                 onShowCredits={(a) => setCreditsAccountId(a.account_id)}
+                onToggleOnlyMe={(a) => void toggleOnlyMe(a)}
                 emptyText={t(`subscriptionPool.accounts.empty.${provider}`)}
               />
               {accounts.length > 0 && (
@@ -441,10 +462,11 @@ function SubscriptionPoolContent({ team }: { team: Team }) {
         />
       )}
       {inUse && <SourceInUseModal inUse={inUse} action="pool" onClose={() => setInUse(null)} />}
-      {!readOnly && adding && (
+      {canAddAccount && adding && (
         <AddAccountDialog
           teamId={teamId}
           provider={provider}
+          canManage={canManage}
           startThresholdPct={defaultThresholdPct}
           reloginName={adding.reloginName}
           onClose={() => setAdding(null)}
@@ -459,13 +481,13 @@ function SubscriptionPoolContent({ team }: { team: Team }) {
         <ResetCreditsDialog
           account={creditsAccount}
           now={now}
-          canRedeem={!readOnly}
+          canRedeem={canManageAccount(creditsAccount, canManage, auth?.user_id ?? '')}
           busyCreditId={redeemingCreditId}
           onRedeem={(creditId, requestId) => redeemCredit(creditsAccount, creditId, requestId)}
           onClose={() => setCreditsAccountId(null)}
         />
       )}
-      {!readOnly && deleting && (
+      {deleting && canManageAccount(deleting, canManage, auth?.user_id ?? '') && (
         <DeleteAccountDialog
           accountName={deleting.display_name}
           busy={deletingBusy}

@@ -46,6 +46,8 @@ export interface LoginAccount {
   /** The measure the proxy ranks by (see pool-usage.ts). */
   usage: SubscriptionAccountUsage;
   thresholdPct: number;
+  /** The user who owns an "Only me" account, or null for a shared account of the Team. Only the owner is served by it. */
+  ownerUserId: string | null;
   /** The newest quota report of a Device, observed at this time (ms). */
   quotaObservedAtMs: number;
 }
@@ -53,6 +55,11 @@ export interface LoginAccount {
 /** The pool rule: with an `exhausted_until` the account is Exhausted until then; without one, the status says. */
 export function accountExhausted(a: Pick<LoginAccount, "exhaustedUntilMs" | "statusExhausted">, nowMs: number): boolean {
   return a.exhaustedUntilMs > 0 ? nowMs < a.exhaustedUntilMs : a.statusExhausted;
+}
+
+/** True when the account is an "Only me" account of a user other than `userId`. */
+export function ownedByOtherUser(a: Pick<LoginAccount, "ownerUserId">, userId: string): boolean {
+  return a.ownerUserId !== null && a.ownerUserId !== userId;
 }
 
 /** The stored login still holds the token pair that version `base` held: no refresh or new login came in between. */
@@ -185,6 +192,7 @@ export class PoolAccounts {
       statusExhausted: status === "exhausted",
       usage,
       thresholdPct: typeof r.threshold_pct === "number" ? r.threshold_pct : 100,
+      ownerUserId: r.owner_user_id == null ? null : String(r.owner_user_id),
       quotaObservedAtMs: num(observed?.observed_at),
     };
   }
@@ -227,15 +235,19 @@ export class PoolAccounts {
     return null;
   }
 
-  /** The accounts of the pool that serves the Member. */
+  /** The accounts of the pool that serves the Member: the shared ones and the Member's own "Only me" accounts. */
   listAccountsOf(userId: string): LoginAccount[] {
     const teamId = this.teamOf(userId);
-    return teamId ? this.listTeamAccounts(teamId) : [];
+    return teamId ? this.listTeamAccounts(teamId).filter((a) => ownedByOtherUser(a, userId) === false) : [];
   }
 
-  /** The Member belongs to the account's Team (the pool serves the Member). */
+  /**
+   * The pool serves the Member with this account: the Member belongs to the account's Team, and the account is
+   * shared or the Member's own. Selection, login push and refresh candidates all ask this, so an "Only me" account
+   * never goes to another Member, not even to an admin of the Team or the System Admin.
+   */
   serves(userId: string, account: LoginAccount): boolean {
-    return this.teamOf(userId) === account.teamId;
+    return !ownedByOtherUser(account, userId) && this.teamOf(userId) === account.teamId;
   }
 
   /** The Account Switch permission: a system admin, or an active admin of the account's pool Team. */

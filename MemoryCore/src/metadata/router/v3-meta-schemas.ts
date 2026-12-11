@@ -160,6 +160,7 @@ export const teamMemberAddSchema = z.object({
   status: memberStatus.optional(),
 });
 export const teamMemberRemoveSchema = z.object({ team_id: nonEmpty, user_id: nonEmpty });
+export const teamMemberUpdateRoleSchema = z.object({ team_id: nonEmpty, user_id: nonEmpty, role: z.enum(["admin", "member"]) });
 export const teamMemberListSchema = z.object({ team_id: nonEmpty }).merge(paginationInputSchema);
 export const teamMemberGetSchema = z.object({ team_id: nonEmpty, user_id: nonEmpty });
 
@@ -507,6 +508,7 @@ export const subscriptionPoolAccountUpdateSchema = z.object({
   display_name: z.string().min(1).optional(), enabled: z.boolean().optional(),
   status: z.enum(["active", "exhausted", "auth_error", "plan_error", "disabled"]).optional(),
   threshold_pct: subscriptionThresholdPct.optional(),
+  only_me: z.boolean().optional(),
 });
 export const subscriptionPoolAccountDeleteSchema = z.object({ account_id: z.string().min(1) });
 export const subscriptionPoolAccountsListSchema = z.object({}).catchall(z.unknown());
@@ -525,6 +527,7 @@ export const subscriptionPoolOAuthCompleteSchema = z.object({
   redirect_url: z.string().min(1).optional(),
   display_name: z.string().min(1).optional(),
   threshold_pct: subscriptionThresholdPct.optional(),
+  only_me: z.boolean().optional(),
 });
 export const subscriptionPoolAccountCheckSchema = z.object({ account_id: z.string().min(1) });
 export const subscriptionPoolAccountRedeemResetCreditSchema = z.object({
@@ -688,6 +691,7 @@ export const V3_SCHEMAS = {
   "/v3/meta/team/list": teamListSchema,
   "/v3/meta/team-member/add": teamMemberAddSchema,
   "/v3/meta/team-member/remove": teamMemberRemoveSchema,
+  "/v3/meta/team-member/update-role": teamMemberUpdateRoleSchema,
   "/v3/meta/team-member/list": teamMemberListSchema,
   "/v3/meta/team-member/get": teamMemberGetSchema,
   "/v3/meta/agent/create": agentCreateSchema,

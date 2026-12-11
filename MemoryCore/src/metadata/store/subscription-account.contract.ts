@@ -386,5 +386,30 @@ export function runSubscriptionAccountContract(
       expect(other.threshold_pct).toBe(70);
       expect((await store.listSubscriptionAccounts(groupId))[0]!.threshold_pct).toBe(70);
     });
+
+    it("has no owner by default, keeps the owner of a new account through a re-login, and changes it through an update", async () => {
+      const shared = (await store.upsertSubscriptionAccountByProviderId(accountInput(groupId))).account;
+      expect(shared.owner_user_id).toBeNull();
+
+      const owned = (await store.upsertSubscriptionAccountByProviderId(
+        accountInput(groupId, { provider_account_id: "provider-owned", display_name: "Owned", owner_user_id: "usr-owner" }),
+      )).account;
+      expect(owned.owner_user_id).toBe("usr-owner");
+
+      // A new login never changes the owner, whatever the input says.
+      const relogin = await store.upsertSubscriptionAccountByProviderId(
+        accountInput(groupId, { provider_account_id: "provider-owned", display_name: "Owned", access_token: "access-token-2", owner_user_id: "usr-other" }),
+      );
+      expect(relogin.created).toBe(false);
+      expect(relogin.account.owner_user_id).toBe("usr-owner");
+
+      const other = await store.updateSubscriptionAccount(owned.account_id, { display_name: "Renamed" });
+      expect(other.owner_user_id).toBe("usr-owner");
+      const shared2 = await store.updateSubscriptionAccount(owned.account_id, { owner_user_id: null });
+      expect(shared2.owner_user_id).toBeNull();
+      const owned2 = await store.updateSubscriptionAccount(shared.account_id, { owner_user_id: "usr-owner" });
+      expect(owned2.owner_user_id).toBe("usr-owner");
+      expect((await store.getSubscriptionAccount(shared.account_id))!.owner_user_id).toBe("usr-owner");
+    });
   });
 }

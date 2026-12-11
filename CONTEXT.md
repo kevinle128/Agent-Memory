@@ -56,6 +56,10 @@ _Avoid_: sync, distribution, assignment
 The link, kept by Memory Core, between one Member, one of the Member's Devices and the Subscription Account whose login Core pushes to that Device for one Client Type. The Device only holds the login; Core decides and remembers which Subscription Account each Device uses. A Device has at most one Device Binding per Client Type. One Subscription Account can be in many Device Bindings at once, of several Members. A Device Binding keeps its Subscription Account until that account is Exhausted or an admin makes an Account Switch; reaching the Threshold only stops new Device Bindings on it. A new Device Binding, and a Device Binding that moves off an Exhausted account, takes the not-Exhausted Subscription Account of the pool with the lowest usage (the highest used percentage over its Quota Windows).
 _Avoid_: assignment, device account, sticky account
 
+**Only me account**:
+A Subscription Account that serves only the Member who added it (its owner). The owner sees and manages it; other Members and team admins do not see it, and no Device of another user gets it or its refresh token. The System Admin sees and manages it but does not get it on its own Devices. For the owner, an Only me account comes before every shared account of the pool, and a Member who is not an admin can add only Only me accounts. A running session keeps its account; the owner's idle Device moves to the Only me account at the next session. When the owner leaves the Team, Core deletes the owner's Only me accounts of that Team.
+_Avoid_: private account, personal account
+
 **Session Binding**:
 The link between one client session and the Subscription Account that serves it.
 _Avoid_: sticky session, assignment

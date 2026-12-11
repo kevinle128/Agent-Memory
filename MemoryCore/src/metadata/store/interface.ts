@@ -145,6 +145,8 @@ export interface IMetadataStore {
   // ── TeamMember ──
   addTeamMember(input: AddTeamMemberInput): MaybePromise<TeamMemberEntity>;
   removeTeamMember(teamId: string, userId: string): MaybePromise<void>;
+  /** Sets the role of an active member. Returns null when the user is not an active member of the team. */
+  updateTeamMemberRole(teamId: string, userId: string, role: TeamRole): MaybePromise<TeamMemberEntity | null>;
   listTeamMembers(teamId: string, pagination?: PaginationParams | null): MaybePromise<ListPage<TeamMemberEntity>>;
   getTeamMember(teamId: string, userId: string): MaybePromise<TeamMemberEntity | null>;
   listTeamMembersWithProfile(

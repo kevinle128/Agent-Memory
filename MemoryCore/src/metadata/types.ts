@@ -993,6 +993,12 @@ export interface SubscriptionAccountEntity {
    * An integer from 50 to 100. Each account has its own value.
    */
   threshold_pct: number;
+  /**
+   * The user who added the account as "Only me". Null means a shared account of the team. An owned
+   * account is read and changed by its owner and the System Admin only. Selection, login push and the proxy
+   * serve it to its owner alone.
+   */
+  owner_user_id: string | null;
   /** Optimistic lock. Each write adds 1. */
   version: number;
   created_at: string;
@@ -1049,6 +1055,11 @@ export interface UpsertSubscriptionAccountInput {
    * value. Absent gives 95. The caller checks the range.
    */
   threshold_pct?: number;
+  /**
+   * Owner of a new account ("Only me"). Ignored when the account exists, so a new login never
+   * changes the owner. Absent or null gives a shared account.
+   */
+  owner_user_id?: string | null;
 }
 
 export interface UpsertSubscriptionAccountResult {
@@ -1081,6 +1092,8 @@ export interface UpdateSubscriptionAccountPatch {
   active_sessions?: number;
   /** The caller checks the range (integer from 50 to 100). */
   threshold_pct?: number;
+  /** A user id makes the account "Only me" for that user; null makes it shared. Absent keeps the owner. */
+  owner_user_id?: string | null;
 }
 
 /** Write conflict of a subscription account. The store throws it so it does not depend on the service layer. */

@@ -12,6 +12,8 @@ import i18n from '@/i18n';
 import type { SubscriptionAccount } from '@/lib/api/subscription-pool';
 import {
   accountState,
+  canManageAccount,
+  canToggleOnlyMe,
   describeCreditExpiry,
   describeWindow,
   formatClock,
@@ -24,6 +26,7 @@ import {
   windowColumns,
   latestObservation,
   nearestExpiringCredit,
+  onlyMeBadge,
   quotaGroupColumns,
   remainingPct,
   supportsResetCredits,
@@ -34,7 +37,10 @@ import {
 } from '@/lib/subscription-pool-display';
 
 interface Props {
+  /** True for a viewer who is not a team admin or System Admin. Such a viewer manages only the "Only me" accounts. */
   readOnly: boolean;
+  /** User id of the signed-in user. It tells the own "Only me" accounts from those of other users. */
+  currentUserId: string;
   accounts: SubscriptionAccount[];
   poolEnabled: boolean;
   now: number;
@@ -48,6 +54,8 @@ interface Props {
   onDelete: (account: SubscriptionAccount) => void;
   onRelogin: (account: SubscriptionAccount) => void;
   onShowCredits: (account: SubscriptionAccount) => void;
+  /** Switch one account between "Only me" and shared. Called only for a manager. */
+  onToggleOnlyMe: (account: SubscriptionAccount) => void;
   emptyText: React.ReactNode;
 }
 
@@ -207,6 +215,7 @@ function sourceLabel(source: string, t: (key: string) => string): string {
 
 export function AccountTable({
   readOnly,
+  currentUserId,
   accounts,
   poolEnabled,
   now,
@@ -218,10 +227,12 @@ export function AccountTable({
   onDelete,
   onRelogin,
   onShowCredits,
+  onToggleOnlyMe,
   emptyText,
 }: Props) {
   const { t } = useTranslation();
 
+  const canManage = !readOnly;
   const stateOf = (account: SubscriptionAccount) =>
     accountState(account, { now, threshold: account.threshold_pct, poolEnabled });
 
@@ -264,6 +275,15 @@ export function AccountTable({
           render: (account: SubscriptionAccount) => (
             <div className="_memory-pool-account">
               <b>{account.display_name}</b>
+              {(() => {
+                const badge = onlyMeBadge(account, currentUserId);
+                if (!badge) return null;
+                return (
+                  <Tag theme="primary" style={{ marginLeft: 6 }}>
+                    {badge.kind === 'me' ? t('subscriptionPool.badge.onlyMe') : t('subscriptionPool.badge.onlyOwner', { name: badge.name })}
+                  </Tag>
+                );
+              })()}
               <Text theme="weak" parent="div" className="_memory-pool-small _memory-pool-account-id" title={account.account_id}>
                 {account.account_id}
               </Text>
@@ -310,7 +330,7 @@ export function AccountTable({
           render: (account: SubscriptionAccount) => (
             <ThresholdCell
               account={account}
-              editable={!readOnly}
+              editable={canManageAccount(account, canManage, currentUserId)}
               busy={busyIds.has(account.account_id)}
               onSave={(value) => onSaveThreshold(account, value)}
             />
@@ -449,6 +469,7 @@ export function AccountTable({
           render: (account: SubscriptionAccount) => {
             const busy = busyIds.has(account.account_id);
             const state = stateOf(account);
+            if (!canManageAccount(account, canManage, currentUserId)) return <Text theme="weak">—</Text>;
             return (
               <div className="_memory-pool-actions">
                 {state === 'auth_error' ? (
@@ -465,6 +486,11 @@ export function AccountTable({
                     </Button>
                   </>
                 )}
+                {canToggleOnlyMe(account, canManage, currentUserId) && (
+                  <Button type="link" disabled={busy} onClick={() => onToggleOnlyMe(account)}>
+                    {account.owner_user_id ? t('subscriptionPool.action.makeShared') : t('subscriptionPool.action.makeOnlyMe')}
+                  </Button>
+                )}
                 <Button type="error" disabled={busy} onClick={() => onDelete(account)}>
                   {t('subscriptionPool.action.delete')}
                 </Button>
@@ -472,7 +498,7 @@ export function AccountTable({
             );
           },
         },
-      ].filter((column) => !readOnly || column.key !== 'actions')}
+      ].filter((column) => column.key !== 'actions' || accounts.some((a) => canManageAccount(a, canManage, currentUserId)))}
     />
   );
 }

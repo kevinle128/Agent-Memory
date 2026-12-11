@@ -57,6 +57,10 @@ export const membersApi = {
   add: (teamId: string, data: { user_id: string; role: 'admin' | 'member' | 'reviewer' }) =>
     metaPost<TeamMember>('team-member/add', { team_id: teamId, user_id: data.user_id, role: data.role }),
 
+  /** Change the role of a member. Team admin or System Admin; Core refuses the team creator and the caller's own role. */
+  updateRole: (teamId: string, userId: string, role: 'admin' | 'member') =>
+    metaPost<TeamMember>('team-member/update-role', { team_id: teamId, user_id: userId, role }),
+
   /** 移除成员 */
   remove: async (teamId: string, userId: string) => {
     await metaPost<{ ok: boolean }>('team-member/remove', { team_id: teamId, user_id: userId });

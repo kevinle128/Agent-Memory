@@ -7,6 +7,12 @@
  * one that moves off an Exhausted account, takes the not-Exhausted account of the pool with the
  * lowest usage (the highest used percentage over its Quota Windows, the same measure as the proxy).
  *
+ * An "Only me" account is served to its owner alone. For its owner it comes before every shared account:
+ * the owner's Devices pick an own usable account first (the Threshold does not skip it), and only when none
+ * is usable the shared accounts. A running session keeps its account; `preferOwn` moves an idle Device (no
+ * live session of the tool) from a shared account to the owner's account. A choice made by hand stays until
+ * its account runs out.
+ *
  * What a device really uses (`getAssignments`) is kept apart from a move that was sent and is not
  * confirmed yet (`getPendingMoves`, one delivery id per move).
  */
@@ -31,6 +37,8 @@ export class AccountAssigner {
   constructor(
     private readonly store: DeviceLoginStore,
     private readonly now: () => number = Date.now,
+    /** True while the Device has a live session of the Client Type. Without it no Device counts as busy. */
+    private readonly hasLiveSession: (deviceId: string, tool: DeviceLoginProvider) => boolean = () => false,
   ) {}
 
   /** An account an automatic choice may hand out: enabled, with a working login, and not Exhausted. */
@@ -52,16 +60,26 @@ export class AccountAssigner {
    */
   private decide(deviceId: string, tool: DeviceLoginProvider, chosen: LoginAccount, manual: boolean): { deliveryId?: string } {
     const used = this.store.getAssignments(deviceId).find((r) => r.tool === tool);
-    if (!this.store.getPendingMove(deviceId, tool) && used?.accountId === chosen.id) return {};
+    if (!this.store.getPendingMove(deviceId, tool) && used?.accountId === chosen.id) {
+      // An Account Switch to the account the Device already uses still marks the choice as made by hand.
+      if (manual && !used.manual) this.store.setAssignment(deviceId, tool, chosen.id, this.now(), true);
+      return {};
+    }
     return { deliveryId: this.store.setPendingMove(deviceId, tool, chosen.id, manual, this.now()).deliveryId };
   }
 
   /**
-   * The account for a new Device Binding: not Exhausted, below its Threshold first, then the lowest
-   * usage, then the fewest bound devices, then the id. When every usable account is at its Threshold the
-   * lowest one still serves: a Device is never left without an account while one has quota.
+   * The account for a new Device Binding: the owner's own usable accounts first, else the shared ones. Inside
+   * a group: not Exhausted, below its Threshold first, then the lowest usage, then the fewest bound devices,
+   * then the id. When every usable account of the group is at its Threshold the lowest one still serves: a
+   * Device is never left without an account while one has quota.
    */
-  private lowestUsage(usable: LoginAccount[], nowMs: number): LoginAccount {
+  private lowestUsage(usable: LoginAccount[], nowMs: number, userId: string): LoginAccount {
+    const own = usable.filter((a) => a.ownerUserId === userId);
+    return this.lowestUsageOf(own.length > 0 ? own : usable, nowMs);
+  }
+
+  private lowestUsageOf(usable: LoginAccount[], nowMs: number): LoginAccount {
     const bound = this.store.bindingCounts();
     const rank = (a: LoginAccount) => ({ full: accountUsage(a, nowMs) >= a.thresholdPct ? 1 : 0, pct: accountUsage(a, nowMs), n: bound.get(a.id) ?? 0 });
     return [...usable].sort((x, y) => {
@@ -93,7 +111,7 @@ export class AccountAssigner {
     if (keep) return { kind: "use", account: keep, ...this.decide(deviceId, tool, keep, false) };
 
     if (usable.length > 0) {
-      const chosen = this.lowestUsage(usable, nowMs);
+      const chosen = this.lowestUsage(usable, nowMs, ownerUserId);
       return { kind: "use", account: chosen, ...this.decide(deviceId, tool, chosen, false) };
     }
 
@@ -103,6 +121,26 @@ export class AccountAssigner {
       .filter((a) => a.enabled && a.state !== "needs_login" && accountExhausted(a, nowMs) && a.exhaustedUntilMs > nowMs)
       .map((a) => a.exhaustedUntilMs);
     return { kind: "none", earliestResetAt: resets.length > 0 ? Math.min(...resets) : null };
+  }
+
+  /**
+   * The owner's Device is idle (no live session of the tool) on an account that is not the owner's: move it to
+   * the owner's best usable "Only me" account. Nothing moves when the Device is on an own account already, when
+   * its account was chosen by hand, when a move is pending, when a session is running, or when no own account
+   * is usable. A running session keeps its account.
+   */
+  preferOwn(deviceId: string, userId: string, tool: DeviceLoginProvider): AssignResult | null {
+    const nowMs = this.now();
+    const used = this.store.getAssignments(deviceId).find((r) => r.tool === tool);
+    if (!used || used.manual || this.store.getPendingMove(deviceId, tool)) return null;
+    const own = this.store.listAccountsOf(userId).filter((a) => a.provider === tool && a.ownerUserId === userId && this.usable(a, nowMs));
+    if (own.length === 0 || own.some((a) => a.id === used.accountId)) return null;
+    // A Device bound to an account that left the pool is the business of `assign`, not of this preference.
+    const current = this.store.getAccount(used.accountId);
+    if (!current || current.ownerUserId === userId) return null;
+    if (this.hasLiveSession(deviceId, tool)) return null;
+    const chosen = this.lowestUsageOf(own, nowMs);
+    return { kind: "use", account: chosen, ...this.decide(deviceId, tool, chosen, false) };
   }
 
   /**

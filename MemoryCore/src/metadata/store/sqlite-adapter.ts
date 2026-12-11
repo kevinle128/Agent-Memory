@@ -45,6 +45,7 @@ import type {
   CreateUserKeyInput,
   CreateTeamInput,
   AddTeamMemberInput,
+  TeamRole,
   CreateAgentInput,
   CreateTaskInput,
   CreateAssetInput,
@@ -233,6 +234,7 @@ function subscriptionAccountTableDdl(table: string): string {
     last_error TEXT,
     active_sessions INTEGER NOT NULL DEFAULT 0,
     threshold_pct INTEGER NOT NULL DEFAULT ${DEFAULT_ACCOUNT_THRESHOLD_PCT} CHECK (threshold_pct BETWEEN 50 AND 100),
+    owner_user_id TEXT,
     version INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -745,6 +747,15 @@ export class SqliteMetadataStore implements IMetadataStore {
         );
         this.run("UPDATE meta_upstream_subscription_account SET threshold_pct = ?", this.storedGlobalThresholdPct());
       });
+    }
+
+    // An account table from an earlier build has no owner column. Null means a shared account, which is
+    // what every existing account is. This runs before the provider rebuild, which copies columns by name.
+    const hasOwnerColumn = this.all<{ name: string }>(
+      "SELECT name FROM pragma_table_info('meta_upstream_subscription_account') WHERE name = 'owner_user_id'",
+    );
+    if (hasOwnerColumn.length === 0) {
+      this.db.exec("ALTER TABLE meta_upstream_subscription_account ADD COLUMN owner_user_id TEXT");
     }
 
     this.migrateSubscriptionAccountProviders();
@@ -1374,6 +1385,17 @@ export class SqliteMetadataStore implements IMetadataStore {
 
   removeTeamMember(teamId: string, userId: string): void {
     this.run("DELETE FROM meta_team_members WHERE team_id = ? AND user_id = ?", teamId, userId);
+  }
+
+  updateTeamMemberRole(teamId: string, userId: string, role: TeamRole): TeamMemberEntity | null {
+    this.run(
+      "UPDATE meta_team_members SET role = ? WHERE team_id = ? AND user_id = ? AND status = 'active'",
+      role,
+      teamId,
+      userId,
+    );
+    const member = this.getTeamMember(teamId, userId);
+    return member?.status === "active" ? member : null;
   }
 
   listTeamMembers(teamId: string, pagination?: PaginationParams | null): ListPage<TeamMemberEntity> {
@@ -3291,8 +3313,8 @@ export class SqliteMetadataStore implements IMetadataStore {
         `INSERT INTO meta_upstream_subscription_account
           (account_id, group_id, provider, display_name, account_label, enabled, status,
            access_token, refresh_token, token_expires_at, provider_account_id, project_id,
-           usage_json, last_error, threshold_pct, version, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+           usage_json, last_error, threshold_pct, owner_user_id, version, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
         accountId,
         input.group_id,
         input.provider,
@@ -3307,6 +3329,7 @@ export class SqliteMetadataStore implements IMetadataStore {
         JSON.stringify({ windows: [] }),
         input.plan_error ?? null,
         input.threshold_pct ?? DEFAULT_ACCOUNT_THRESHOLD_PCT,
+        input.owner_user_id ?? null,
         now,
         now,
       );
@@ -3366,6 +3389,7 @@ export class SqliteMetadataStore implements IMetadataStore {
       setColumn("last_error", patch.last_error);
       setColumn("active_sessions", patch.active_sessions);
       setColumn("threshold_pct", patch.threshold_pct);
+      setColumn("owner_user_id", patch.owner_user_id);
 
       this.run(
         `UPDATE meta_upstream_subscription_account
@@ -3467,6 +3491,7 @@ export class SqliteMetadataStore implements IMetadataStore {
       last_error: r.last_error == null ? null : String(r.last_error),
       active_sessions: Number(r.active_sessions ?? 0),
       threshold_pct: r.threshold_pct == null ? DEFAULT_ACCOUNT_THRESHOLD_PCT : Number(r.threshold_pct),
+      owner_user_id: r.owner_user_id == null ? null : String(r.owner_user_id),
       version: Number(r.version ?? 1),
       created_at: String(r.created_at),
       updated_at: String(r.updated_at),

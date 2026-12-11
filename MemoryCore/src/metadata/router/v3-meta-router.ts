@@ -199,6 +199,10 @@ const routeTable: Record<string, Handler> = {
     await s.removeTeamMemberForCaller(d.team_id, d.user_id, c);
     return OK;
   }),
+  [`${V3_PREFIX}/team-member/update-role`]: bind(S.teamMemberUpdateRoleSchema, async (d, c, s) => {
+    await requireEntity(s, EntityType.User, d.user_id);
+    return s.updateTeamMemberRoleForCaller(d.team_id, d.user_id, d.role, c);
+  }),
   [`${V3_PREFIX}/team-member/list`]: bind(S.teamMemberListSchema, (d, c, s) =>
     s.listTeamMembersForCaller(d.team_id, c, resolvePagination(d)),
   ),
@@ -485,7 +489,7 @@ const routeTable: Record<string, Handler> = {
   // manages. An account or pool id of a team the caller cannot use answers "not found".
   [`${V3_PREFIX}/subscription-pool/status`]: bind(S.subscriptionPoolStatusSchema, async (d, c, s) => {
     await s.assertCanViewTeamPool(c, d.team_id);
-    return s.getSubscriptionPoolStatus(d.team_id, d.provider);
+    return s.getSubscriptionPoolStatus(d.team_id, d.provider, c);
   }),
   [`${V3_PREFIX}/subscription-pool/enable`]: bind(S.subscriptionPoolEnableSchema, async (d, c, s, _reqId, deps) => {
     await s.assertCanManageTeamPool(c, d.team_id);
@@ -505,16 +509,19 @@ const routeTable: Record<string, Handler> = {
     return s.updateSubscriptionPoolSettings(d.threshold_pct);
   }),
   [`${V3_PREFIX}/subscription-pool/account/oauth-start`]: bind(S.subscriptionPoolOAuthStartSchema, async (d, c, s) => {
-    await s.assertCanManageTeamPool(c, d.team_id);
+    // Any active member may add an account; the server forces "Only me" for a caller who may not share.
+    await s.assertCanViewTeamPool(c, d.team_id);
     return s.startSubscriptionOAuth(d.team_id, d.provider, requireCallerUserId(c));
   }),
   [`${V3_PREFIX}/subscription-pool/account/oauth-complete`]: bind(S.subscriptionPoolOAuthCompleteSchema, async (d, c, s) => {
-    await s.assertCanManageTeamPool(c, d.team_id);
-    return s.completeSubscriptionOAuth(d, requireCallerUserId(c));
+    await s.assertCanViewTeamPool(c, d.team_id);
+    const { only_me, ...input } = d;
+    return s.completeSubscriptionOAuth(input, requireCallerUserId(c), await s.resolveOnlyMe(c, d.team_id, only_me), c);
   }),
   [`${V3_PREFIX}/subscription-pool/account/update`]: bind(S.subscriptionPoolAccountUpdateSchema, async (d, c, s) => {
-    await s.requireTeamPoolAccount(c, d.account_id, "manage");
-    return s.updateSubscriptionAccount(d.account_id, { display_name: d.display_name, enabled: d.enabled, status: d.status, threshold_pct: d.threshold_pct }, d.expected_version);
+    const account = await s.requireTeamPoolAccount(c, d.account_id, "manage");
+    const owner_user_id = await s.resolveOwnerChange(c, account, d.only_me);
+    return s.updateSubscriptionAccount(d.account_id, { display_name: d.display_name, enabled: d.enabled, status: d.status, threshold_pct: d.threshold_pct, owner_user_id }, d.expected_version, c);
   }),
   [`${V3_PREFIX}/subscription-pool/account/delete`]: bind(S.subscriptionPoolAccountDeleteSchema, async (d, c, s) => {
     await s.requireTeamPoolAccount(c, d.account_id, "manage");
@@ -522,11 +529,11 @@ const routeTable: Record<string, Handler> = {
   }),
   [`${V3_PREFIX}/subscription-pool/account/check-usage`]: bind(S.subscriptionPoolAccountCheckSchema, async (d, c, s) => {
     await s.requireTeamPoolAccount(c, d.account_id, "manage");
-    return s.checkSubscriptionAccountUsage(d.account_id);
+    return s.checkSubscriptionAccountUsage(d.account_id, c);
   }),
   [`${V3_PREFIX}/subscription-pool/account/redeem-reset-credit`]: bind(S.subscriptionPoolAccountRedeemResetCreditSchema, async (d, c, s) => {
     await s.requireTeamPoolAccount(c, d.account_id, "manage");
-    return s.redeemSubscriptionResetCredit(d.account_id, d.credit_id, d.request_id);
+    return s.redeemSubscriptionResetCredit(d.account_id, d.credit_id, d.request_id, c);
   }),
   [`${V3_PREFIX}/subscription-pool/check-all`]: bind(S.subscriptionPoolCheckAllSchema, async (d, c, s) => {
     if (d.team_id === undefined) {
@@ -534,7 +541,7 @@ const routeTable: Record<string, Handler> = {
     } else {
       await s.assertCanManageTeamPool(c, d.team_id);
     }
-    return s.checkAllSubscriptionAccountUsage(d.team_id);
+    return s.checkAllSubscriptionAccountUsage(d.team_id, c);
   }),
 };
 

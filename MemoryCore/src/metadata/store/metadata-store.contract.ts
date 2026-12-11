@@ -172,6 +172,22 @@ export function runMetadataStoreContract(
         expect(remaining.map((m) => m.user_id)).not.toContain(member.user_id);
       });
 
+      it("updateTeamMemberRole changes the role of an active member only", async () => {
+        const owner = await store.createUser(uniqueUserInput());
+        const member = await store.createUser(uniqueUserInput());
+        const gone = await store.createUser(uniqueUserInput());
+        const team = await store.createTeam(teamInput(owner.user_id));
+        await store.addTeamMember({ team_id: team.team_id, user_id: member.user_id, role: "member" });
+        await store.addTeamMember({ team_id: team.team_id, user_id: gone.user_id, role: "member", status: "removed" });
+
+        expect(await store.updateTeamMemberRole(team.team_id, member.user_id, "admin")).toMatchObject({ user_id: member.user_id, role: "admin", status: "active" });
+        expect((await store.getTeamMember(team.team_id, member.user_id))?.role).toBe("admin");
+        expect(await store.updateTeamMemberRole(team.team_id, member.user_id, "member")).toMatchObject({ role: "member" });
+        expect(await store.updateTeamMemberRole(team.team_id, gone.user_id, "admin")).toBeNull();
+        expect((await store.getTeamMember(team.team_id, gone.user_id))?.role).toBe("member");
+        expect(await store.updateTeamMemberRole(team.team_id, "no-such-user", "admin")).toBeNull();
+      });
+
       it("listTeamMembersWithProfile / getTeamMemberWithProfile JOIN username", async () => {
         const owner = await store.createUser(uniqueUserInput({ username: "owner_user" }));
         const member = await store.createUser(uniqueUserInput({ username: "member_user" }));

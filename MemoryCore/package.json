@@ -77,6 +77,11 @@
     "!src/**/*.test.ts",
     "!src/**/*.spec.ts",
     "!src/**/__tests__/",
+    "!src/**/__contract__/",
+    "!src/**/*.contract.ts",
+    "!src/**/*-fixture.ts",
+    "!src/**/test-support.ts",
+    "!src/**/test-gateway.ts",
     "!hermes-plugin/**/__pycache__/**",
     "!hermes-plugin/**/*.pyc"
   ],

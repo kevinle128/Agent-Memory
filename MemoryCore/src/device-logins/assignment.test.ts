@@ -15,8 +15,8 @@ async function build() {
   const clock = { now: Date.now() };
   const assigner = new AccountAssigner(g.store, () => clock.now);
   const OWNER = g.userA; // an admin of the team
-  const add = async (id: string, over: { tool?: Tool; windows?: unknown[]; threshold?: number; enabled?: boolean; status?: string } = {}) =>
-    g.seedLogin("a", id, over.tool ?? "claude", { windows: over.windows, thresholdPct: over.threshold, enabled: over.enabled, status: over.status });
+  const add = async (id: string, over: { tool?: Tool; windows?: unknown[]; threshold?: number; enabled?: boolean; status?: string; owner?: string } = {}) =>
+    g.seedLogin("a", id, over.tool ?? "claude", { windows: over.windows, thresholdPct: over.threshold, enabled: over.enabled, status: over.status, ownerUserId: over.owner });
   const device = (id: string, userId = OWNER) => g.store.upsertDevice({ deviceId: id, userId, installId: `i-${id}`, keyId: `k-${id}` }, clock.now);
   const using = (deviceId: string, tool: Tool, account: string) => g.store.setAssignment(deviceId, tool, account, clock.now);
   const exhaust = (id: string, untilMs: number) => g.setAccount(id, { status: "exhausted", exhausted_until: untilMs });
@@ -439,5 +439,118 @@ describe("a repeated choice keeps its delivery", () => {
     expect(toB.kind === "use" && toB.account.id).toBe("claude:b@x.com");
     expect(toC.kind === "use" && toC.account.id).toBe("claude:c@x.com");
     expect(toC.kind === "use" && toC.deliveryId).not.toBe(toB.kind === "use" ? toB.deliveryId : "");
+  });
+});
+
+describe("an Only me account", () => {
+  /** The owner is the member of the team; another member and the admin of the team are other users. */
+  async function ownedPool(busy: Set<string> = new Set()) {
+    const t = await build();
+    const own = new AccountAssigner(t.store, () => t.clock.now, (deviceId) => busy.has(deviceId));
+    return { ...t, own, ME: t.userC };
+  }
+
+  it("is picked before a shared account for a new binding, also above its threshold and with more usage", async () => {
+    const t = await ownedPool();
+    await t.add("claude:shared@x.com", { windows: win(5) });
+    await t.add("claude:mine@x.com", { windows: win(99), threshold: 95, owner: t.ME });
+    t.device("m1", t.ME);
+    expect(accountOf(t.own.assign("m1", t.ME, "claude"))).toBe("claude:mine@x.com");
+  });
+
+  it("gives the shared account when every own account is Exhausted, disabled or needs a login", async () => {
+    const t = await ownedPool();
+    await t.add("claude:shared@x.com", { windows: win(50) });
+    await t.add("claude:exhausted@x.com", { owner: t.ME });
+    await t.add("claude:disabled@x.com", { owner: t.ME, enabled: false });
+    await t.add("claude:login@x.com", { owner: t.ME, status: "auth_error" });
+    t.exhaust("claude:exhausted@x.com", t.clock.now + HOUR);
+    t.device("m1", t.ME);
+    expect(accountOf(t.own.assign("m1", t.ME, "claude"))).toBe("claude:shared@x.com");
+  });
+
+  it("is never given to another member of the team, nor to the admin of the team", async () => {
+    const t = await ownedPool();
+    await t.add("claude:shared@x.com", { windows: win(80) });
+    await t.add("claude:mine@x.com", { windows: win(1), owner: t.ME });
+    t.device("m1", t.OWNER);
+    expect(accountOf(t.own.assign("m1", t.OWNER, "claude"))).toBe("claude:shared@x.com");
+    expect(t.store.listAccountsOf(t.OWNER).map((a) => a.id)).toEqual(["claude:shared@x.com"]);
+    expect(t.own.move("m1", t.OWNER, "claude", "mine@x.com")).toEqual({ ok: false, reason: "account_not_found" });
+  });
+
+  it("moves an idle Device from a shared account to the own account", async () => {
+    const t = await ownedPool();
+    await t.add("claude:shared@x.com");
+    await t.add("claude:mine@x.com", { owner: t.ME });
+    t.device("m1", t.ME);
+    t.using("m1", "claude", "claude:shared@x.com");
+    const r = t.own.preferOwn("m1", t.ME, "claude");
+    expect(r).toMatchObject({ kind: "use", account: { id: "claude:mine@x.com" } });
+    expect(t.store.getPendingMove("m1", "claude")).toMatchObject({ accountId: "claude:mine@x.com", manual: false });
+  });
+
+  it("does not move a Device that has a live session; it moves after the session count drops to zero", async () => {
+    const busy = new Set(["m1"]);
+    const t = await ownedPool(busy);
+    await t.add("claude:shared@x.com");
+    await t.add("claude:mine@x.com", { owner: t.ME });
+    t.device("m1", t.ME);
+    t.using("m1", "claude", "claude:shared@x.com");
+    expect(t.own.preferOwn("m1", t.ME, "claude")).toBeNull();
+    expect(t.store.getPendingMove("m1", "claude")).toBeNull();
+    busy.delete("m1");
+    expect(t.own.preferOwn("m1", t.ME, "claude")).toMatchObject({ kind: "use", account: { id: "claude:mine@x.com" } });
+  });
+
+  it("keeps a manual switch until that account is Exhausted", async () => {
+    const t = await ownedPool();
+    await t.add("claude:shared@x.com");
+    await t.add("claude:other@x.com");
+    await t.add("claude:mine@x.com", { owner: t.ME });
+    t.device("m1", t.OWNER);
+    t.using("m1", "claude", "claude:other@x.com");
+    const moved = t.own.move("m1", t.OWNER, "claude", "shared@x.com");
+    expect(moved.ok).toBe(true);
+    t.store.confirmMove("m1", moved.ok ? moved.deliveryId! : "");
+    expect(t.store.getAssignments("m1")[0]).toMatchObject({ accountId: "claude:shared@x.com", manual: true });
+    // The mark is on the binding, so the owner's preference leaves a manual choice alone.
+    t.device("m2", t.ME);
+    t.using("m2", "claude", "claude:other@x.com");
+    const manual = t.own.move("m2", t.ME, "claude", "other@x.com");
+    expect(manual).toEqual({ ok: false, reason: "no_permission" }); // a plain member has no Account Switch right
+    t.store.setAssignment("m2", "claude", "claude:shared@x.com", t.clock.now, true);
+    expect(t.own.preferOwn("m2", t.ME, "claude")).toBeNull();
+    t.exhaust("claude:shared@x.com", t.clock.now + HOUR);
+    const next = t.own.assign("m2", t.ME, "claude");
+    expect(accountOf(next)).toBe("claude:mine@x.com");
+    t.store.confirmMove("m2", next.kind === "use" ? next.deliveryId! : "");
+    expect(t.store.getAssignments("m2")[0]).toMatchObject({ accountId: "claude:mine@x.com", manual: false });
+  });
+
+  it("an automatic move clears the manual mark, and an Account Switch to the account in use sets it", async () => {
+    const t = await ownedPool();
+    await t.add("claude:a@x.com");
+    await t.add("claude:b@x.com");
+    t.device("m1", t.OWNER);
+    t.using("m1", "claude", "claude:a@x.com");
+    expect(t.own.move("m1", t.OWNER, "claude", "a@x.com")).toMatchObject({ ok: true });
+    expect(t.store.getAssignments("m1")[0]!.manual).toBe(true);
+    t.exhaust("claude:a@x.com", t.clock.now + HOUR);
+    const next = t.own.assign("m1", t.OWNER, "claude");
+    t.store.confirmMove("m1", next.kind === "use" ? next.deliveryId! : "");
+    expect(t.store.getAssignments("m1")[0]).toMatchObject({ accountId: "claude:b@x.com", manual: false });
+  });
+
+  it("leaves a Device alone when no own account is usable, and when it is on the own account already", async () => {
+    const t = await ownedPool();
+    await t.add("claude:shared@x.com");
+    await t.add("claude:mine@x.com", { owner: t.ME, enabled: false });
+    t.device("m1", t.ME);
+    t.using("m1", "claude", "claude:shared@x.com");
+    expect(t.own.preferOwn("m1", t.ME, "claude")).toBeNull();
+    t.setAccount("claude:mine@x.com", { enabled: 1 });
+    t.using("m1", "claude", "claude:mine@x.com");
+    expect(t.own.preferOwn("m1", t.ME, "claude")).toBeNull();
   });
 });

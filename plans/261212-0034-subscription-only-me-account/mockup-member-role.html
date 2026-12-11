@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>Mockup — Đổi quyền member (Team → Members)</title>
+<style>
+  :root { --border:#e3e6eb; --brand:#006eff; --brand-l:#eaf3ff; --warn-bg:#fff4e5; --warn:#d46b08; --t1:#16181a; --t3:#8a9099; --bg:#f4f5f7; --ok:#0abf5b; --danger:#e54545; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; color:var(--t1); background:var(--bg); padding:24px; }
+  h1 { font-size:18px; margin:0 0 4px; }
+  .lead { color:#555; margin:0 0 20px; }
+  .scene { margin:0 0 28px; }
+  .scene h2 { font-size:14px; margin:0 0 8px; }
+  .scene h2 span { display:inline-block; background:#16181a; color:#fff; border-radius:3px; padding:0 6px; margin-right:6px; font-size:12px; }
+  .note { background:#fffbe6; border:1px solid #ffe58f; border-radius:4px; padding:8px 12px; margin:8px 0 0; color:#614700; }
+  .card { background:#fff; border:1px solid var(--border); border-radius:4px; padding:16px; }
+  .hdr { display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:12px; }
+  .title { font-weight:600; font-size:14px; }
+  .tag { display:inline-block; border:1px solid var(--border); border-radius:3px; font-size:11px; padding:0 6px; margin-left:6px; color:#555; }
+  .sub { color:var(--t3); font-size:12px; }
+  .btn { border:1px solid var(--border); background:#fff; border-radius:3px; padding:4px 12px; cursor:pointer; font-size:12px; }
+  .btn.primary { background:var(--brand); border-color:var(--brand); color:#fff; }
+  .grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:8px; }
+  .m { display:flex; gap:8px; align-items:flex-start; border:1px solid var(--border); border-radius:4px; padding:8px 12px; background:#fff; position:relative; }
+  .m.hl { border-color:var(--brand); box-shadow:0 0 0 2px var(--brand-l); }
+  .av { width:28px; height:28px; border-radius:50%; display:grid; place-items:center; font-size:12px; font-weight:700; background:var(--brand-l); color:var(--brand); flex-shrink:0; }
+  .av.owner { background:var(--warn-bg); color:var(--warn); }
+  .info { flex:1; min-width:0; }
+  .id { font-weight:600; }
+  .me { color:var(--t3); font-weight:400; }
+  .uid { font-size:10px; color:var(--t3); }
+  .role { font-size:12px; color:var(--t3); }
+  .x { border:0; background:none; color:var(--t3); cursor:pointer; font-size:14px; line-height:1; }
+  .sel { display:inline-flex; align-items:center; gap:4px; border:1px solid var(--border); border-radius:3px; padding:0 6px; font-size:12px; color:var(--t1); background:#fff; cursor:pointer; }
+  .sel.new { border-color:var(--brand); color:var(--brand); }
+  .dd { position:absolute; left:48px; top:62px; z-index:2; background:#fff; border:1px solid var(--border); border-radius:4px; box-shadow:0 4px 12px rgba(0,0,0,.12); min-width:150px; }
+  .dd div { padding:6px 12px; }
+  .dd .on { background:var(--brand-l); color:var(--brand); }
+  .dd .hint { font-size:11px; color:var(--t3); padding-top:0; }
+  .callout { position:absolute; right:-6px; top:-10px; background:var(--danger); color:#fff; border-radius:10px; font-size:11px; padding:0 7px; }
+  .mask { background:rgba(0,0,0,.35); border-radius:4px; padding:40px; display:flex; justify-content:center; }
+  .modal { background:#fff; border-radius:4px; width:460px; box-shadow:0 8px 24px rgba(0,0,0,.2); }
+  .modal .h { padding:16px 20px 4px; font-weight:600; font-size:15px; }
+  .modal .b { padding:4px 20px 12px; color:#444; }
+  .modal ul { margin:6px 0; padding-left:18px; }
+  .modal .f { padding:12px 20px 16px; display:flex; gap:8px; }
+  .toast { display:inline-block; background:#fff; border-left:3px solid var(--ok); box-shadow:0 2px 8px rgba(0,0,0,.15); padding:8px 14px; border-radius:3px; }
+  table { border-collapse:collapse; width:100%; background:#fff; }
+  td, th { border:1px solid var(--border); padding:6px 10px; text-align:left; vertical-align:top; }
+  th { background:#fafafa; }
+  .two { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+</style>
+</head>
+<body>
+<h1>Mockup: đổi quyền member ↔ admin trong Team</h1>
+<p class="lead">Vị trí: Panel → Team → mục <b>Members</b> (component <code>MemberSection.tsx</code>). Giao diện Panel đang dùng tiếng Anh/Trung, nên nhãn giữ tiếng Anh; chú thích màu vàng là tiếng Việt.</p>
+
+<div class="scene">
+  <h2><span>1</span>Admin của team (hoặc System Admin) xem danh sách member</h2>
+  <div class="card">
+    <div class="hdr">
+      <div><div class="title">Members (5)<span class="tag">team-vtc-dev</span></div><div class="sub">Members of VTC Dev</div></div>
+      <button class="btn">＋ Add Member</button>
+    </div>
+    <div class="grid">
+      <div class="m"><div class="av owner">KL</div><div class="info"><div class="id">kevin.le</div><div class="uid">usr-001</div><div class="role">admin · Creator</div></div></div>
+      <div class="m"><div class="av">DA</div><div class="info"><div class="id">dale <span class="me">(you)</span></div><div class="uid">usr-002</div><div class="role">admin</div></div></div>
+      <div class="m hl"><span class="callout">mới</span><div class="av">MN</div><div class="info"><div class="id">minh.nguyen</div><div class="uid">usr-003</div><div class="sel">member ▾</div></div><button class="x">✕</button>
+        <div class="dd"><div class="on">member ✓</div><div>admin</div><div class="hint">Admin quản lý member, pool và account dùng chung</div></div>
+      </div>
+      <div class="m"><div class="av">HC</div><div class="info"><div class="id">hoa.cao</div><div class="uid">usr-004</div><div class="sel">admin ▾</div></div><button class="x">✕</button></div>
+      <div class="m"><div class="av">TP</div><div class="info"><div class="id">tuan.pham</div><div class="uid">usr-005</div><div class="sel">member ▾</div></div><button class="x">✕</button></div>
+    </div>
+  </div>
+  <div class="note">
+    • Dòng role của mỗi member đổi thành một ô chọn nhỏ <b>member ▾ / admin ▾</b>. Chọn giá trị khác thì mở hộp xác nhận (cảnh 2).<br>
+    • <b>Người tạo team</b> (Creator) và <b>chính mình</b> (you) vẫn hiện role dạng chữ, không đổi được. Backend đã chặn hạ quyền người tạo team; tự hạ quyền mình thì có thể làm team không còn admin.<br>
+    • Không thêm cột hay trang mới. Nút ✕ (xoá member) giữ nguyên.
+  </div>
+</div>
+
+<div class="scene">
+  <h2><span>2</span>Hộp xác nhận khi đổi quyền</h2>
+  <div class="two">
+    <div class="mask"><div class="modal">
+      <div class="h">Make minh.nguyen an admin of VTC Dev?</div>
+      <div class="b">An admin of the team can:
+        <ul><li>add and remove members, and change their role</li><li>turn the subscription pool on or off</li><li>add shared accounts for the team</li><li>switch the account of a device (Account Switch)</li></ul>
+      </div>
+      <div class="f"><button class="btn primary">Make admin</button><button class="btn">Cancel</button></div>
+    </div></div>
+    <div class="mask"><div class="modal">
+      <div class="h">Change hoa.cao to member?</div>
+      <div class="b">hoa.cao can no longer manage members, the pool or shared accounts of VTC Dev. Their own “Only me” accounts stay theirs.</div>
+      <div class="f"><button class="btn primary">Change to member</button><button class="btn">Cancel</button></div>
+    </div></div>
+  </div>
+  <div class="note">Nâng quyền (trái) và hạ quyền (phải) đều cần xác nhận. Sau khi bấm, thẻ member cập nhật và hiện thông báo:</div>
+  <p><span class="toast">✓ minh.nguyen is now an admin</span></p>
+</div>
+
+<div class="scene">
+  <h2><span>3</span>Member thường xem cùng danh sách</h2>
+  <div class="card">
+    <div class="hdr"><div><div class="title">Members (5)<span class="tag">team-vtc-dev</span></div><div class="sub">Members of VTC Dev</div></div></div>
+    <div class="grid">
+      <div class="m"><div class="av owner">KL</div><div class="info"><div class="id">kevin.le</div><div class="role">admin · Creator</div></div></div>
+      <div class="m"><div class="av">DA</div><div class="info"><div class="id">dale</div><div class="role">admin</div></div></div>
+      <div class="m"><div class="av">MN</div><div class="info"><div class="id">minh.nguyen <span class="me">(you)</span></div><div class="role">member</div></div></div>
+      <div class="m"><div class="av">HC</div><div class="info"><div class="id">hoa.cao</div><div class="role">admin</div></div></div>
+    </div>
+  </div>
+  <div class="note">Giống hệt hôm nay: role chỉ là chữ, không có nút Add Member, không có ✕.</div>
+</div>
+
+<div class="scene">
+  <h2><span>4</span>Quy tắc</h2>
+  <table>
+    <tr><th>Ai đổi được quyền</th><td>Admin của team và System Admin, giống quyền quản lý pool (<code>assertCanManageTeamPool</code>). Lưu ý: Add/Remove Member hôm nay dùng <code>assertCallerIsTeamAdmin</code>, nên System Admin không phải member của team bị 403, dù Panel vẫn hiện nút. Route đổi quyền sẽ cho System Admin qua.</td></tr>
+    <tr><th>Không đổi được</th><td>Người tạo team (luôn là admin). Chính mình.</td></tr>
+    <tr><th>Giá trị</th><td>member ↔ admin. (Role <code>reviewer</code> có trong code nhưng ô chọn không đưa ra; member đang là reviewer vẫn hiện đúng.)</td></tr>
+    <tr><th>Backend</th><td>Route mới <code>/v3/meta/team-member/update-role</code> { team_id, user_id, role }. Không dùng lại <code>team-member/add</code>, vì route đó chặn chính mình và báo <code>member_already_exists</code> khi role không đổi.</td></tr>
+    <tr><th>Hiệu lực</th><td>Proxy và device-logins đọc role từ Core mỗi lần kiểm tra; Proxy giữ cache quyền Account Switch tối đa 5 phút (<code>account-switch-access.ts</code>), nên quyền mới có thể chậm tối đa 5 phút ở Proxy.</td></tr>
+  </table>
+</div>
+</body>
+</html>
