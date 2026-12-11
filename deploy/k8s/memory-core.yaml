@@ -42,11 +42,6 @@ spec:
               containerPort: 8420
               hostPort: 8420
               hostIP: 100.88.18.71
-            # Private-network binding: the reverse proxy on the Rancher host (10.66.10.19) reaches Core
-            # over the private network. The node firewall allows only that host on this port.
-            - containerPort: 8420
-              hostPort: 8420
-              hostIP: 10.66.10.49
           env:
             - { name: TDAI_DEPLOY_MODE, value: standalone }
             - { name: STORE_MODE, value: sqlite }
@@ -127,6 +122,10 @@ kind: Service
 metadata:
   name: memory-core
 spec:
+  # The reverse proxy on the Rancher host (10.66.10.19) reaches Core over the private network.
+  # A Service externalIP is used because a second hostPort entry with the same containerPort is
+  # merged away by the patch (ports merge on containerPort). The node firewall allows only that host.
+  externalIPs: [10.66.10.49]
   selector:
     app: memory-core
   ports:
