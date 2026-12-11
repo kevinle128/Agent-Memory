@@ -14,7 +14,9 @@ All Deployments use `replicas: 1`. `memory-core`, `memory-hub` and `redis` use `
 Hub publish their node ports with `hostPort` entries and `hostIP: 100.88.18.71`. The Services `memory-hub`,
 `memory-core` and `proxy` list `10.66.10.49` (the private IP of the node) in `externalIPs`, so the reverse proxy on the Rancher host (10.66.10.19) can reach them over
 the private network. The node firewall allows only 10.66.10.19 on 8125, 8420 and 8096 on that network.
-`tailscale serve` (`:8126 -> 8125`, `:8097 -> 8096`) is unchanged.
+`tailscale serve` (`:8126 -> 8125`, `:8097 -> 8096`) is unchanged. The public address `https://am.vtczone.vn`
+(Cloudflare, then that nginx) serves the Panel and the Proxy on one origin; the tailnet addresses
+`https://vtc.taildae6a9.ts.net:8126` (Panel) and `:8097` (Proxy) still work on the tailnet.
 
 The `proxy` has no `hostPort`: with a `hostPort`, readiness does not gate traffic and two pods cannot hold the
 same port, so a rolling update is impossible. Its Service `proxy` carries `externalIPs: [100.88.18.71]`, so
@@ -107,7 +109,8 @@ Service.
   (`argocd app set agent-memory --sync-policy automated --auto-prune --self-heal`). Every later rollout drains.
 - Checks after it: `$K rollout status deploy/proxy`; `$K get svc proxy -o jsonpath='{.spec.externalIPs}'` prints
   `["100.88.18.71"]`; `curl -fsS http://100.88.18.71:8096/health` and
-  `curl -fsS https://vtc.taildae6a9.ts.net:8097/health` answer; on the node `ss -ltnp | grep :8096` prints
+  `curl -fsS https://am.vtczone.vn/health` (public) and `curl -fsS https://vtc.taildae6a9.ts.net:8097/health`
+  (tailnet) answer; on the node `ss -ltnp | grep :8096` prints
   nothing and `iptables-save | grep CNI-HOSTPORT | grep 8096` prints nothing; a `curl` to the public IP of
   the node on port 8096 is refused.
 
@@ -238,8 +241,11 @@ Steps of the script, in order:
 - Hub to Core and proxy to Core: the Panel loads teams; a proxy request with a user key passes auth.
 - Redis: the pod is Ready; `$K exec deploy/redis -- redis-cli config get appendonly` says `yes` and
   `redis-cli config get notify-keyspace-events` says `Ex`.
-- The device WebSocket through the published HTTPS address `https://vtc.taildae6a9.ts.net:8097`.
-- Panel login with VTC SSO at `https://vtc.taildae6a9.ts.net:8126`; `GET /api/v1/extensions` lists `vtc` as `active`.
+- The device WebSocket through the public HTTPS address `https://am.vtczone.vn` (the tailnet address
+  `https://vtc.taildae6a9.ts.net:8097` still works).
+- Panel login with VTC SSO at `https://am.vtczone.vn`; `GET /api/v1/extensions` lists `vtc` as `active`. A browser
+  page request on the tailnet address `https://vtc.taildae6a9.ts.net:8126` redirects to the public address;
+  `/api/*` and `/health` on it do not redirect.
 - One user logs in with a key and sees the teams; the pool accounts are listed.
 - A merge to `master` changes the tags in `kustomization.yaml` and the pods run the new tag within about 5 minutes.
 

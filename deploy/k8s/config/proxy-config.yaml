@@ -64,7 +64,7 @@ modelSources:
   enabled: true
 injection:
   enabled: true
-  externalGatewayUrl: https://vtc.taildae6a9.ts.net:8097
+  externalGatewayUrl: https://am.vtczone.vn
   injectors:
     - skill
     - tdai-memory
