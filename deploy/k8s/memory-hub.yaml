@@ -63,7 +63,7 @@ spec:
             - { name: REMOTE_INSTANCE_URL, value: "http://memory-core.agent-memory.svc:8420" }
             - name: REMOTE_INSTANCE_KEY
               valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: MEMORY_CORE_GATEWAY_API_KEY } }
-            - { name: REMOTE_INSTANCE_PROXY_URL, value: "https://vtc.taildae6a9.ts.net:8097" }
+            - { name: REMOTE_INSTANCE_PROXY_URL, value: "https://am.vtczone.vn" }
             - { name: LLM_MODE, value: custom }
             - { name: LLM_PROTOCOL, value: openai }
             - name: LLM_BASE_URL
@@ -88,7 +88,7 @@ spec:
             - { name: PANEL_EXT_VTC_SERVICE_ID, value: "566618" }
             - name: PANEL_EXT_VTC_PRIVATE_KEY
               valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: PANEL_EXT_VTC_PRIVATE_KEY } }
-            - { name: PANEL_EXT_VTC_PUBLIC_BASE_URL, value: "https://vtc.taildae6a9.ts.net:8126" }
+            - { name: PANEL_EXT_VTC_PUBLIC_BASE_URL, value: "https://am.vtczone.vn" }
             - { name: PANEL_EXT_VTC_SUCCESS_STATE, value: "1" }
           # Compose healthcheck: both /health endpoints, 60 s start period, 10 retries.
           startupProbe:
