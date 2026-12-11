@@ -127,6 +127,21 @@ A value other than `"true"` or `"false"` stops the start.
 Change the value to `"true"` only after the plugin version that pushes the pool logins to the Devices is released.
 Rollback: set it back to `"false"` and let Argo CD sync; the proxy pod restarts.
 
+## Proxy setting `MODEL_API_DISABLED`
+
+`MODEL_API_DISABLED` is a string, `"true"` or `"false"`; the default is `"false"`. It is set in `proxy.yaml`
+(`render-config`) like `POOL_VIA_PROXY_DISABLED`, and `config/render.js` writes it to `modelApiDisabled` of the rendered
+`/rendered/config.yaml`. The template needs the variable: the init container stops when it is missing. The proxy also reads
+the environment variable when the YAML key is absent. A value other than `"true"` or `"false"` stops the start.
+
+- `"false"`: the proxy forwards model requests as before.
+- `"true"`: the proxy refuses every model request with 403 (pool or own credential, HTTP and the Codex WebSocket, the
+  AntiGravity model list, `/direct/*` and the catch-all), before the identity lookup and any upstream call. The body tells the
+  user to update the Agent Memory plugin in Paseo. One log line per user and client each minute.
+- Not affected: `/v1/devices/recall`, `/<agent>/<spaceId>/v3/hook/*`, `/setup/*`, health, bridges, admin and Panel routes.
+
+Rollback: set it back to `"false"` and let Argo CD sync; the proxy pod restarts.
+
 ## Secret `agent-memory-secrets`
 
 Create it by hand from the OMB Vault (`omb secrets`); never commit a value. Each key is the compose

@@ -54,6 +54,7 @@ storage:
 subscriptionPool:
   promptCacheTtl: "1h"
   poolViaProxyDisabled: ${POOL_VIA_PROXY_DISABLED}
+modelApiDisabled: ${MODEL_API_DISABLED}
 hookRecall:
   enabled: true
   allowAgentIds: ["agt-f0bzvpye01"]

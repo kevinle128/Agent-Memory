@@ -105,7 +105,7 @@ function agentFromPath(path: string): string {
 }
 
 /** True when `<source>/<model>` listing applies to this request's agent. */
-function usesSourceListing(config: ProxyConfig, agent: string): boolean {
+export function usesSourceListing(config: ProxyConfig, agent: string): boolean {
   if (config.modelSources?.enabled !== true) return false;
   if (!isMultiSourceAgent(agent)) return false;
   const allowed = config.modelSources.agents;

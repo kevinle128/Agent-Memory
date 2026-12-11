@@ -445,6 +445,29 @@ describe("codex WebSocket session init", () => {
     expect(provider.handshakes).toBe(0);
   });
 
+  it("refuses the upgrade with 403 and the model API body when the model API is off, before any lookup", async () => {
+    config.modelApiDisabled = true;
+    const fetchSpy = vi.fn(async () => new Response("{}", { status: 500 }));
+    vi.stubGlobal("fetch", fetchSpy);
+    // Neither a missing session id (426) nor a missing key (401) is checked first.
+    const refused = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const socket = new WebSocket(`ws://127.0.0.1:${proxyPort}/codex/${SPACE}/responses`);
+      ws = socket;
+      socket.once("error", reject);
+      socket.once("unexpected-response", (_req, res) => {
+        let body = "";
+        res.on("data", (chunk) => { body += String(chunk); });
+        res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
+      });
+    });
+    expect(refused.status).toBe(403);
+    expect(JSON.parse(refused.body).error).toMatchObject({ type: "permission_error", code: "plugin_update_required" });
+    expect(refused.body).toContain("the proxy no longer serves model requests");
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(provider.upgrades).toBe(0);
+    expect(provider.handshakes).toBe(0);
+  });
+
   it("keeps 426 where HTTP refuses too: the upstream is not a pool", async () => {
     __primeCacheForTests(SPACE, [
       { group_id: "d", group_type: "default", name: "default", agents: ["codex"], enabled: true, mode: "official", base_url: "", api_key: "", model_id: "" },

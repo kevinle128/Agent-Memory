@@ -29,6 +29,7 @@ import { extractBearerToken } from "../../opik.js";
 import { extractSpaceIdFromPath } from "../../credit-reporter.js";
 import { joinUrl } from "../../guard-adapter.js";
 import { openPoolRequest, type PoolAuth, type PoolRequest } from "../../subscription-pool/pool-request.js";
+import { checkModelApiUpgrade } from "../../model-api-refusal.js";
 import { checkPoolRefusal, type PoolRefusal } from "../../subscription-pool/pool-refusal.js";
 import { buildPassThroughHeaders, decodeContentEncoding, type RawHeaders } from "../../subscription-pool/raw-upstream.js";
 import { immediateTeamError, resolveRequestTeam, teamIdOf } from "../../subscription-pool/pool-team.js";
@@ -347,6 +348,9 @@ export function attachCodexWebSocket(server: Server, config: ProxyConfig, option
       refuse(socket, 503, "Shutting down", { "retry-after": "1" });
       return;
     }
+    // Before the access key check, the identity lookup and any upstream call.
+    const modelApiRefusal = checkModelApiUpgrade(config, path, req.headers);
+    if (modelApiRefusal) return refusePool(socket, modelApiRefusal);
     void handleUpgrade(wss, app, views, config, options, checkAccessKey, req, socket, head, state).catch((err: unknown) => {
       console.error(`${TAG} upgrade failed: ${err instanceof Error ? err.message : "unknown"}`);
       if (!socket.destroyed) refuse(socket, 502, "Upstream request failed");

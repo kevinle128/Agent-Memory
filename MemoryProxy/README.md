@@ -330,6 +330,29 @@ Codex appears only as an agent-name routing boundary on an already-running proxy
 | `GET`  | `/health` | runtime health check (includes `storage.effective`) |
 | `GET`  | `/whoami` | API Key → keyId (plain text, handy with curl) |
 
+### Switching the model API off (`modelApiDisabled`)
+
+With `modelApiDisabled: "true"` (or the environment variable `MODEL_API_DISABLED=true` when the YAML key is absent) the proxy
+forwards no request to a model provider, neither from a pool account nor with the credential of a user. Any other value than
+`"true"` or `"false"` stops the start; the default is `"false"`. The Devices call the providers directly.
+
+A refused request gets `403` before the identity lookup, the hooks, the memory and skill injection and any upstream call.
+The body has the error shape of the client: Anthropic `permission_error`; OpenAI and Codex `permission_error` with code
+`plugin_update_required`; Google `PERMISSION_DENIED`. The message tells the user to update the Agent Memory plugin in Paseo
+(Plugins → Agent Memory → Update) and restart the tool. The proxy writes one `[model-api-refusal]` line per user and client each
+minute, with the method and path (the AntiGravity path is cut, it holds the key).
+
+Refused: `POST` `/v1/messages`, `/v1/messages/count_tokens`, `/v1/embeddings`, `/v1/completions`, `/v1/moderations`, and the same
+paths under `/<agent>/<spaceId>/`, `/proxy/<spaceId>/` and `/dsh/<spaceId>/`; `/<agent>/<spaceId>/v1/chat/completions` and
+`/chat/completions`; every `responses`, `responses/compact`, `memories/trace_summarize` and `realtime/calls` path of `codex`,
+`workbuddy`, `proxy` and the multi-source agents, with the `cost-guard` and `analyse` marker variants; the Codex WebSocket upgrade
+(`GET /codex/<spaceId>/responses`); AntiGravity `GET .../v1/models`, `GET .../v1beta/models` and `POST .../v1beta/models/*`;
+`/direct/*` with any method; any other `POST` path (the chat catch-all).
+
+Not refused: `/health`, `/whoami`, `/setup/*`, `/v1/devices/recall`, `/<agent>/<spaceId>/v3/hook/*`, `/skill-bridge/*`,
+`/memory-bridge/*`, `/subscription-bridge/*`, `/v3/session/*`, `/v3/instance/proxy-destroy`, `/v3/admin/*`, the retired `/pi/*`
+answer, and the model lists that the proxy builds itself (`GET /<agent>/<spaceId>/v1/models[/<model>]`, the hermes probe).
+
 ## Configuration
 
 See the fully-commented [`config.example.yaml`](./config.example.yaml). Precedence: **CLI args > YAML config file > built-in defaults**.
@@ -344,6 +367,7 @@ Config sections at a glance:
 | `redis` | default backend for session / injection / Skill state (used when `storage.enabled` is off) |
 | `storage` | unified storage abstraction (`cos` / `sqlite` / `fs` / `memory`); `cos` preferred for multi-node |
 | `auth` | `x-tdai-user-key` → `user_id` validation (calls MemoryCore `/v3/meta/auth/verify`) |
+| `modelApiDisabled` | `"true"` refuses every model request with 403 (see "Switching the model API off") |
 | `admin` | shared secret for ops endpoints (e.g. `/v3/instance/proxy-destroy`) |
 | `systemUsers` | internal service accounts; short-circuit passthrough on match |
 | `injection` | master switch and injector list (`skill` / `knowledge` / `tdai-memory`) |
@@ -366,6 +390,7 @@ Config sections at a glance:
 TDAI_MEMORY_SYSTEM_USER_ID   # user_id of the memory internal service account
 TDAI_MEMORY_SYSTEM_USER_KEY  # apiKey of the memory internal service account (ops reference only)
 TDAI_PROXY_ADMIN_API_KEY     # shared secret for ops endpoint auth
+MODEL_API_DISABLED           # "true" refuses every model request (used when modelApiDisabled is absent)
 PROXY_DB_PATH                # sqlite backend db path (used when storage.sqlite.dbPath is empty)
 ```
 

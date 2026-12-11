@@ -11,7 +11,7 @@ import { runCodexPipeline, RESPONSES_SOURCE_AGENTS, runCodexPipeline as handleCo
 import { handleAgentRouteMoved } from "./routes/agent-route-moved.js";
 import { runWorkbuddyPipeline } from "./pipeline/runners/workbuddy.js";
 import { runAntigravityModels, runAntigravityPipeline } from "./pipeline/runners/antigravity.js";
-import { handleHermesShow, handleModels, handleSourceModel } from "./modelsHandler.js";
+import { handleHermesShow, handleModels, handleSourceModel, usesSourceListing } from "./modelsHandler.js";
 import { apiKeyToKeyId, extractBearerToken } from "./opik.js";
 import { createSkillBridgeHandler } from "./skill/skill-bridge.js";
 import { createMemoryBridgeHandler } from "./memory/memory-bridge.js";
@@ -19,6 +19,7 @@ import { createSubscriptionBridgeHandler } from "./subscription-pool/subscriptio
 import { createInstanceDestroyHandler } from "./routes/instance-destroy.js";
 import { createRateLimitHandlers } from "./routes/rate-limits.js";
 import { createModelAliasHandler } from "./routes/model-aliases.js";
+import { modelApiGuard } from "./model-api-refusal.js";
 import { hasAnalyseMarker, hasCostGuardMarker } from "./routes/whitelist.js";
 import { tryActivateStorage, tryActivateRedis } from "./injection/index.js";
 import { getEffectiveBackend } from "./storage/factory.js";
@@ -143,6 +144,8 @@ export function createApp(config: ProxyConfig): Hono {
   // 完全绕开 cost-guard / auth / model alias / thinking sanitize；
   // 但保留 opik trace/span 上报与 jsonl usage 落表（仅对 Anthropic messages
   // 与 OpenAI chat/completions 生效）。详见 directHandler.ts 头部注释。
+  // With modelApiDisabled the passthrough is refused too: it calls the provider with any method.
+  app.use("/direct/*", modelApiGuard(config));
   app.all("/direct/*", (c) => handleDirectPassthrough(c, config));
 
 // Skill bridge: LLM curls land here, proxy injects auth + identity, forwards to core.
@@ -224,6 +227,16 @@ export function createApp(config: ProxyConfig): Hono {
       createSessionForceArchiveHandler(config)(c),
     );
   });
+
+  // ── Model API switch ─────────────────────────────────────────────────────
+  // Every route above is not a model route (hooks, setup, devices, bridges, admin, health). Every
+  // route below sends a prompt to a provider, and so does the catch-all `POST /*` at the end. With
+  // modelApiDisabled the guard answers 403 here, before the identity lookup, the injection and
+  // any upstream call. The local answers (model list, hermes probe) pass: they call no provider.
+  // The Codex WebSocket upgrade is not an app route; `attachCodexWebSocket` checks it itself.
+  app.use("*", modelApiGuard(config, (method, path) => (
+    method === "POST" && /^\/hermes\/[^/]+\/api\/show$/.test(path) && usesSourceListing(config, "hermes")
+  )));
 
   // ── Whitelisted primary endpoints ────────────────────────────────────────
   app.post("/v1/messages", (c) => handleAnthropicMessages(c, config));
