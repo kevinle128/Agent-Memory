@@ -11,9 +11,8 @@ The cluster, Argo CD and Rancher are described in the operator repo `docs/blr-k3
 | `redis` (AOF on, `notify-keyspace-events Ex`) | none | `redis:6379` | `redis-data` 1 Gi at `/data` |
 
 All Deployments use `replicas: 1`. `memory-core`, `memory-hub` and `redis` use `strategy: Recreate`; Core and the
-Hub publish their node ports with `hostPort` entries and `hostIP: 100.88.18.71`. Panel (8125) and Core (8420)
-have a second `hostPort` entry with `hostIP: 10.66.10.49` (the private IP of the node), and the Service `proxy`
-lists the same address in `externalIPs`, so the reverse proxy on the Rancher host (10.66.10.19) can reach them over
+Hub publish their node ports with `hostPort` entries and `hostIP: 100.88.18.71`. The Services `memory-hub`,
+`memory-core` and `proxy` list `10.66.10.49` (the private IP of the node) in `externalIPs`, so the reverse proxy on the Rancher host (10.66.10.19) can reach them over
 the private network. The node firewall allows only 10.66.10.19 on 8125, 8420 and 8096 on that network.
 `tailscale serve` (`:8126 -> 8125`, `:8097 -> 8096`) is unchanged.
 
