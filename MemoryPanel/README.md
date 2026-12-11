@@ -150,3 +150,8 @@ Control 的公开入口统一位于 `/api/v1`：
 - Knowledge API：`docs/api/knowledge-panel-api.md`
 - Chat Memory API：`docs/api/chat-memory.md`
 - Docker：`docker/README.md`
+
+## 免登录路由的鉴权
+
+- `POST /api/v1/auth/user-key/login` 与 `/preview`：只有 `system_admin` 账号的 key 能登录；其他 key（含不存在的 key）返回 403 `USER_KEY_ADMIN_ONLY`，不会用 key 自动建号。两个路由共用每客户端每分钟 30 次的限流（超出返回 429）。`PANEL_AUTH_MODE` 不含 `user_key` 时返回 403 `USER_KEY_LOGIN_DISABLED`。
+- `POST /api/v1/knowledge/status-callback`：需要 `Authorization: Bearer <KNOWLEDGE_AUTH_TOKEN>`，与 Knowledge Service 的 `KNOWLEDGE_SERVICE_KEY` 是同一个值（`deploy/k8s/memory-hub.yaml` 与 `compose.yaml` 已把两者指向同一个 Secret）。`KNOWLEDGE_AUTH_TOKEN` 为空时拒绝全部回调。

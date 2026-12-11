@@ -67,6 +67,8 @@ const USER_KEY_MAX_LENGTH = 256;
 // 控制字符转义（会触发 no-control-regex）；覆盖面也更全（含 U+0080–U+009F）。
 const USER_KEY_PATTERN = /^[^\s\p{Cc}]+$/u;
 
+const SYSTEM_ADMIN_USER_TYPE = 'system_admin';
+
 function assertUsableUserKey(key: string): string {
   const trimmed = key.trim();
   if (!trimmed) {
@@ -407,14 +409,11 @@ export class PanelAuthService {
   }
 
   /**
-   * 预览：用户自填的 user_key 在系统内是否已有对应账号。
+   * Preview for a key login: does this key belong to a system admin account.
    *
-   * 与 previewPendingWoaLogin 同构，服务于「兼容用户自持 key」的登录：
-   * - key 已存在 → 返回账号信息（user_id/username），用户确认后**登录**它；
-   * - key 不存在 → 用户确认后用这把 key **新建**账号并登录。
-   *
-   * 两步确认是为了防误绑：先让用户看清"这把 key 属于谁"，再决定登录还是新建，
-   * 而不是在登录请求里默默替他建号。
+   * Only admin keys may sign in by key, so a key of any other account is reported as
+   * "not found". That way this endpoint does not tell an anonymous caller which
+   * ordinary keys exist.
    */
   async previewUserKeyLogin(input: {
     instanceId: string;
@@ -427,14 +426,17 @@ export class PanelAuthService {
     display_name?: string;
     user_type?: string;
   }> {
+    this.assertUserKeyLoginEnabled();
     const key = assertUsableUserKey(input.userKey);
     const entry = this.requireInstance(input.instanceId);
-    // 预览是"只读探测"，用实例 admin key 作为网关 Bearer（无用户凭据可用）；
-    // auth/verify 只按 body 里的 user_key 判定，不读取调用方身份。
+    // The preview is a read-only probe: the instance admin key is the gateway Bearer
+    // (no user credential exists yet), and auth/verify judges only the key in the body.
     const context = this.context(entry, entry.api_key, input.requestId);
     const verified = await this.metaKernel.invoke('auth/verify', { user_key: key }, context);
-    const data = verified?.data as { valid?: boolean } | null;
-    if (verified?.code !== 0 || data?.valid !== true) return { exists: false };
+    const data = verified?.data as { valid?: boolean; user?: SessionUser } | null;
+    if (verified?.code !== 0 || data?.valid !== true || data.user?.user_type !== SYSTEM_ADMIN_USER_TYPE) {
+      return { exists: false };
+    }
 
     const { user } = this.readVerifiedUser(verified);
     return {
@@ -447,58 +449,35 @@ export class PanelAuthService {
   }
 
   /**
-   * 用用户自填的 user_key 登录；key 不存在时新建账号（首次登录即注册）。
+   * Signs in with a key. Only a key of a system admin account is accepted.
    *
-   * 调用方需先经 previewUserKeyLogin 让用户确认归属（两步确认），
-   * 本方法只负责执行。
+   * This route has no prior authentication, so it must never create an account: a
+   * caller who picks any key would otherwise get a valid Core user. An unknown key
+   * and a key of a non-admin account both give the same 403, so the response does
+   * not show which keys exist.
    */
   async loginWithUserKey(input: {
     instanceId: string;
     userKey: string;
-    username?: string;
     requestId?: string;
-  }): Promise<{ user_id: string; user: SessionUser; created: boolean }> {
+  }): Promise<{ user_id: string; user: SessionUser }> {
+    this.assertUserKeyLoginEnabled();
     const key = assertUsableUserKey(input.userKey);
     const entry = this.requireInstance(input.instanceId);
     const context = this.context(entry, entry.api_key, input.requestId);
 
-    // 已存在 → 直接登录，不建号。
     const probe = await this.metaKernel.invoke('auth/verify', { user_key: key }, context);
-    const probeData = probe?.data as { valid?: boolean } | null;
-    if (probe?.code === 0 && probeData?.valid === true) {
-      const { user_id, user } = this.readVerifiedUser(probe);
-      return { user_id, user, created: false };
+    const data = probe?.data as { valid?: boolean; user?: SessionUser } | null;
+    if (probe?.code !== 0 || data?.valid !== true || data.user?.user_type !== SYSTEM_ADMIN_USER_TYPE) {
+      throw new PanelAuthError('USER_KEY_ADMIN_ONLY', 'only admin accounts can sign in with a key', 403);
     }
-
-    // 不存在 → 用这把 key 建号。
-    // user/create-with-key 是 admin 级接口（core 侧 assertCanManageUsers），
-    // 用实例 api_key 作为 user_key 调用（见 §12.3：单一 admin 凭证来源）。
-    const username = input.username?.trim() || this.usernameFromKey(key);
-    const created = await this.metaKernel.invoke(
-      'user/create-with-key',
-      { username, user_key: key },
-      context,
-    );
-    if (!created || created.code !== 0) {
-      // 409 duplicate_user_key：并发下别人抢先建了同 key 账号，退化为登录。
-      if (created?.code === 409) {
-        const { user_id, user } = await this.verifyCoreUser(input.instanceId, key, input.requestId);
-        return { user_id, user, created: false };
-      }
-      throw new PanelAuthError(
-        'USER_CREATE_FAILED',
-        created?.message || 'failed to create user with the provided key',
-        502,
-      );
-    }
-    const { user_id, user } = await this.verifyCoreUser(input.instanceId, key, input.requestId);
-    return { user_id, user, created: true };
+    return this.readVerifiedUser(probe);
   }
 
-  /** 建号时的默认 username：截取 key 的可读片段，避免一长串密钥直接当展示名。 */
-  private usernameFromKey(key: string): string {
-    const tail = key.length > 12 ? key.slice(-12) : key;
-    return `user-${tail}`;
+  private assertUserKeyLoginEnabled(): void {
+    if (!this.config.userKeyEnabled) {
+      throw new PanelAuthError('USER_KEY_LOGIN_DISABLED', 'key sign-in is disabled', 403);
+    }
   }
 
   /**

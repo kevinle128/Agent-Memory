@@ -25,7 +25,7 @@
 | `x-tdai-user-key` | 是* | 当前用户 key，用于内核侧 `auth/verify` 反查 caller 身份 |
 | `x-request-id` | 否 | 透传到响应信封 `request_id`，用于日志关联 |
 
-> `*` 例外：`POST /meta/auth/verify`（免 user-key，因为它本身就是验 key 的）；`POST /knowledge/status-callback`（S2S 回调，无浏览器 header）；`GET /health`、`GET /meta/instances`（无鉴权）。
+> `*` 例外：`POST /meta/auth/verify`（免 user-key，因为它本身就是验 key 的）；`POST /knowledge/status-callback`（S2S 回调，无浏览器 header，改用 `Authorization: Bearer <KNOWLEDGE_SERVICE_KEY>`）；`GET /health`、`GET /meta/instances`（无鉴权）。
 
 ### 1.3 响应信封
 
@@ -1137,7 +1137,7 @@ Code-Graph 代码探索。
 
 ### POST /knowledge/status-callback
 
-KS → Panel 的 S2S 状态回调（ingest/sync 完成或进度更新）。**无鉴权**（S2S，无浏览器 header）。
+KS → Panel 的 S2S 状态回调（ingest/sync 完成或进度更新）。**鉴权**：`Authorization: Bearer <KNOWLEDGE_SERVICE_KEY>`（Panel 用 `KNOWLEDGE_AUTH_TOKEN`，值与 KS 的 `KNOWLEDGE_SERVICE_KEY` 相同；缺失或错误返回 401，Panel 侧未配置该值时拒绝全部回调）。KS 自动携带，无需额外配置。
 
 **请求体**（两种形态）：
 

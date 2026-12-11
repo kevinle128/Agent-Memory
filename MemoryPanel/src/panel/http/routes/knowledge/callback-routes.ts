@@ -14,7 +14,13 @@
  * → 取 KS 详情 → POST /v3/knowledge/create。
  *
  * 不挂 validatePanelMetaHeaders（S2S，无浏览器 session header）。
+ *
+ * Auth: the body becomes Core knowledge text that the Proxy injects into prompts, so the
+ * caller must send `Authorization: Bearer <KNOWLEDGE_SERVICE_KEY>`. The Panel holds the same
+ * secret as KNOWLEDGE_AUTH_TOKEN (the token it uses to call the Knowledge Service), so no
+ * extra secret exists. An empty token refuses every callback (fail closed).
  */
+import { timingSafeEqual } from 'node:crypto';
 import type { Hono } from 'hono';
 import type { PanelDeps } from '../../../panel-deps.js';
 import type { KernelCredentials, MetaCallContext } from '../../../kernel/types.js';
@@ -52,6 +58,20 @@ async function safeJson(c: { req: { text: () => Promise<string> } }): Promise<Ca
   } catch {
     return {};
   }
+}
+
+/** Constant-time check of `Authorization: Bearer <token>` against the shared secret. */
+export function isAuthorizedCallback(authHeader: string | undefined, expected: string): boolean {
+  if (!expected || !authHeader) return false;
+  const m = /^Bearer\s+(\S+)\s*$/i.exec(authHeader);
+  if (!m) return false;
+  const got = Buffer.from(m[1] ?? '', 'utf8');
+  const want = Buffer.from(expected, 'utf8');
+  if (got.length !== want.length) {
+    timingSafeEqual(want, want);
+    return false;
+  }
+  return timingSafeEqual(got, want);
 }
 
 function isProgressPhase(p: unknown): p is 'extracting' | 'merging' | 'indexing' {
@@ -115,6 +135,10 @@ export function registerKnowledgeCallbackRoutes(api: Hono, deps: PanelDeps): voi
   const log = deps.logger;
 
   api.post('/knowledge/status-callback', async (c) => {
+    if (!isAuthorizedCallback(c.req.header('authorization'), deps.config.knowledge.authToken)) {
+      log.warn('[knowledge-callback] rejected: missing or wrong service key');
+      return c.json({ code: 401, message: 'unauthorized', request_id: '', data: null }, 401);
+    }
     const body = await safeJson(c);
 
     // ── ingest 细粒度进度（非终态）──

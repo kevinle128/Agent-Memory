@@ -2,6 +2,7 @@ import type { Context, Hono, Next } from 'hono';
 import type { PanelDeps } from '../../panel-deps.js';
 import { buildExpiredSessionCookie, buildSessionCookie, buildTransientCookie, readCookie } from '../../auth/cookies.js';
 import { PanelAuthError } from '../../auth/service.js';
+import { createRateLimiter } from '../../extensions/rate-limit.js';
 
 const INSTANCE_QUERY = 'instance_id';
 const RETURN_QUERY = 'return_to';
@@ -126,14 +127,15 @@ export function registerAuthRoutes(api: Hono, deps: PanelDeps): void {
     });
   });
 
-  // ── user_key 登录（兼容用户自持 key）─────────────────────────────────
-  //
-  // 与 WOA 流程并列的一对端点，但**不依赖 pending Cookie**：用户直接填自己的 key，
-  // 系统内没有就用它建号（首次登录即注册）。两步确认（预览 → 确认）防误绑。
-  //
-  // 走 Panel 而非前端直连 core：建号需要实例 admin 凭据，前端拿不到，
-  // 且 auth/verify 是只读探测，无法建号。
+  // Key sign-in is for admin accounts only and never creates an account (see
+  // PanelAuthService.loginWithUserKey). The routes have no prior authentication, so one
+  // limiter guards both against guessing keys; the SSO routes use the same limiter type.
+  const keyLoginLimiter = createRateLimiter(30);
+  const tooManyKeyAttempts = (c: Context) =>
+    c.json({ code: 429, message: 'RATE_LIMITED', request_id: c.get('reqId') ?? '', data: null }, 429);
+
   api.post('/auth/user-key/preview', async (c: Context) => {
+    if (!keyLoginLimiter.allow(c)) return tooManyKeyAttempts(c);
     try {
       const body = await c.req.json().catch(() => ({})) as {
         instance_id?: unknown;
@@ -153,18 +155,17 @@ export function registerAuthRoutes(api: Hono, deps: PanelDeps): void {
   });
 
   api.post('/auth/user-key/login', async (c: Context) => {
+    if (!keyLoginLimiter.allow(c)) return tooManyKeyAttempts(c);
     try {
       const body = await c.req.json().catch(() => ({})) as {
         instance_id?: unknown;
         user_key?: unknown;
-        username?: unknown;
       };
       const instanceId = typeof body.instance_id === 'string' ? body.instance_id : '';
       if (!instanceId) return c.json({ code: 400, message: 'MISSING_INSTANCE_ID', data: null }, 400);
       const result = await deps.auth.loginWithUserKey({
         instanceId,
         userKey: typeof body.user_key === 'string' ? body.user_key : '',
-        username: typeof body.username === 'string' ? body.username : undefined,
         requestId: c.get('reqId'),
       });
       return c.json({
@@ -172,7 +173,6 @@ export function registerAuthRoutes(api: Hono, deps: PanelDeps): void {
         instance_id: instanceId,
         user_id: result.user_id,
         user: result.user,
-        created: result.created,
       });
     } catch (err) {
       return handleAuthError(c, err);

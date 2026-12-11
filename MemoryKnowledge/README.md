@@ -82,6 +82,8 @@ KNOWLEDGE_SERVICE_URL=http://127.0.0.1:8421
 | Panel `KNOWLEDGE_SERVICE_URL` | Panel → 调 KS 管理 API | 不要 |
 | `TMC_CALLBACK_URL` | KS → 回调 Panel | 不要（只填根） |
 
+回调带 `Authorization: Bearer <KNOWLEDGE_SERVICE_KEY>`；Panel 用 `KNOWLEDGE_AUTH_TOKEN`（须与之相同）校验，不一致或为空则回调返回 401。
+
 `LLM_MODE=proxy`（默认）：Wiki 用 Panel 按 `x-tdai-service-id` 推送的 `llm_binding`，本地不必起 Proxy。  
 `LLM_MODE=custom`：在 `.env` 设 `LLM_API_KEY` / `LLM_BASE_URL`（及可选 `LLM_PROTOCOL=anthropic`）。
 
