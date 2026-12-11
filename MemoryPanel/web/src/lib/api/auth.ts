@@ -33,12 +33,8 @@ export interface AuthMethod {
 }
 
 /**
- * user_key 登录（兼容用户自持 key）。
- *
- * 与 WOA 流程的两步确认同构：先 preview 看清"这把 key 属于谁"，再 login 确认。
- * 系统内没有这把 key 时，login 会用它新建账号（首次登录即注册）。
- *
- * 走 Panel 而非前端直连 core：建号需要实例 admin 凭据，前端拿不到。
+ * Key sign-in through the Panel. Only an admin account's key is accepted; any other key
+ * gets 403 USER_KEY_ADMIN_ONLY, and the Panel never creates an account from a key.
  */
 export const userKeyLoginApi = {
   preview: (instanceId: string, userKey: string) =>
@@ -52,17 +48,15 @@ export const userKeyLoginApi = {
       instance_id: instanceId,
       user_key: userKey,
     }),
-  login: (instanceId: string, userKey: string, username?: string) =>
+  login: (instanceId: string, userKey: string) =>
     request<{
       authenticated: boolean;
       instance_id: string;
       user_id: string;
       user?: PublicUser;
-      created: boolean;
     }>('POST', '/api/v1/auth/user-key/login', {
       instance_id: instanceId,
       user_key: userKey,
-      username,
     }),
 };
 

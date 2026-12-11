@@ -41,6 +41,17 @@ export interface IngestProgressCallback {
   run_id?: string;
 }
 
+/**
+ * The Panel accepts a callback only with the shared service key (its KNOWLEDGE_AUTH_TOKEN equals
+ * this service's KNOWLEDGE_SERVICE_KEY). Read at call time, same variable as config.auth.serviceKey.
+ */
+function callbackHeaders(): Record<string, string> {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  const key = process.env.KNOWLEDGE_SERVICE_KEY;
+  if (key) headers.Authorization = `Bearer ${key}`;
+  return headers;
+}
+
 export interface CallbackConfig {
   tmcCallbackUrl: string;
 }
@@ -64,7 +75,7 @@ export async function callbackTMC(
     try {
       const resp = await fetch(url, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: callbackHeaders(),
         body,
         signal: AbortSignal.timeout(5000),
       });
@@ -92,7 +103,7 @@ export function sendProgressCallback(tmcCallbackUrl: string, payload: IngestProg
   const url = `${tmcCallbackUrl.replace(/\/$/, "")}/api/v1/knowledge/status-callback`;
   void fetch(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: callbackHeaders(),
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(5000),
   }).catch((err) => {

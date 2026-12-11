@@ -249,3 +249,8 @@ Steps of the script, in order:
    and while the Service exists with no endpoints kube-proxy rejects traffic to `100.88.18.71:8096`. Wait a few
    seconds after the delete for kube-proxy to remove that rule before you start the Komodo stack.
 3. Start the Komodo stack `agent-memory` with its original volumes. Check that only one stack answers on each port.
+
+## Panel callback and key sign-in auth
+
+- `POST /api/v1/knowledge/status-callback` needs `Authorization: Bearer <KNOWLEDGE_SERVICE_KEY>`. `memory-hub.yaml` already sets `KNOWLEDGE_SERVICE_KEY` and `KNOWLEDGE_AUTH_TOKEN` from the same Secret key (`KNOWLEDGE_SERVICE_KEY`), so no new Secret or env is needed. If the Secret value is empty, the Panel refuses every callback. A callback that was in flight during a rollout and came from an old Knowledge process without the header gets 401; the sender retries once and then logs the failure, and the next ingest or sync sends a new callback.
+- `POST /api/v1/auth/user-key/login` and `/preview` accept only the key of an admin account and never create a user.
