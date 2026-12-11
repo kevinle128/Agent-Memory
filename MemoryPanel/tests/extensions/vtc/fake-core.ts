@@ -216,7 +216,13 @@ export function createFakeCore(options: { now?: () => Date } = {}) {
         // An expired or revoked key is not valid (sqlite-adapter.ts:841-847).
         const key = [...keys.values()].find((k) => k.key_value === text(body.user_key));
         if (!key || !isLive(key)) return { valid: false };
-        return { valid: true, user: publicUser(requireUser(key.user_id)) };
+        // Core's auth/verify answers the public user only: no email, no status. A key whose user does not exist
+        // (the memory system key) still verifies, as it does in Core, but the user cannot be read afterwards.
+        const owner = users.get(key.user_id);
+        return {
+          valid: true,
+          user: { user_id: key.user_id, user_type: owner?.user_type ?? 'normal', username: owner?.username ?? 'memory-system', created_at: owner?.created_at ?? now().toISOString() },
+        };
       }
       case 'team/get': {
         const team = teams.get(text(body.team_id));
@@ -379,6 +385,10 @@ export function createFakeCore(options: { now?: () => Date } = {}) {
       const user = addUser(input);
       const key = newKey(user.user_id, 'default', null, true);
       return { user_id: user.user_id, default_key_value: key.key_value };
+    },
+    /** A live key whose user Core cannot read, like the memory system key. Returns the key value. */
+    seedOrphanKey(): string {
+      return newKey('usr-orphan', 'system', null, false).key_value;
     },
     addMember(teamId: string, userId: string, role = 'member', status = 'active'): void {
       members.push({ team_id: teamId, user_id: userId, role, status });

@@ -27,7 +27,7 @@ export interface DeviceApiDeps {
   meta: MetaFacade;
   audit: ExtensionContext<VtcConfig>['audit'];
   logger: ExtensionLogger;
-  limiters: { start: RateLimiter; token: RateLimiter; claim: RateLimiter; logout: RateLimiter };
+  limiters: { start: RateLimiter; token: RateLimiter; claim: RateLimiter; logout: RateLimiter; keyLogin: RateLimiter };
 }
 
 export const DEVICE_CONFIRM_COOKIE = 'tdai_ext_vtc_device_confirm';
@@ -56,6 +56,10 @@ const startBody = z.object({
 const tokenBody = z.object({ device_code: z.string().min(1).max(256) });
 const claimBody = z.object({ install_id: installId, claim_token: z.string().min(1).max(256) });
 const logoutBody = z.object({ install_id: installId });
+const keyLoginBody = z.object({ install_id: installId, device_name: deviceName, user_key: z.string().min(1).max(1024) });
+
+// The same shape rule as the Panel key sign-in: 8 to 256 characters, no whitespace or control characters.
+const USER_KEY_PATTERN = /^[^\s\p{Cc}]{8,256}$/u;
 
 function errorCodeOf(err: unknown): string {
   return err instanceof MetaError ? err.code : 'unexpected';
@@ -107,7 +111,7 @@ export function registerDeviceApiRoutes(api: Hono, deps: DeviceApiDeps): void {
   /** Issues or renews the device key and builds the success answer; every failure is answered here. */
   async function approved(
     c: Context,
-    input: { coreUserId: string; vtcUserId: string; email: string; request: DeviceRequest },
+    input: { coreUserId: string; vtcUserId?: string; email: string; request: DeviceRequest },
   ): Promise<Response> {
     let profile: Profile;
     try {
@@ -127,7 +131,8 @@ export function registerDeviceApiRoutes(api: Hono, deps: DeviceApiDeps): void {
     audit('vtc.login.succeeded', {
       flow: 'device',
       core_user_id: input.coreUserId,
-      vtc_user_id: input.vtcUserId,
+      // A key login has no VTC subject; it is told apart by the missing id and this marker.
+      ...(input.vtcUserId === undefined ? { login_method: 'user_key' } : { vtc_user_id: input.vtcUserId }),
       renewed: issued.renewed,
     });
     return reply(c, 200, {
@@ -198,6 +203,42 @@ export function registerDeviceApiRoutes(api: Hono, deps: DeviceApiDeps): void {
     if (response.status === 503) flow.release(result.ticket);
     else flow.complete(result.ticket);
     return response;
+  });
+
+  /**
+   * Login with a personal Core user_key, for people who have no VTC account. The key is checked once against
+   * Core and dropped; the device gets the same key and answer as an approved device code. Every key that
+   * fails the check gets the same 401, so the answer does not show which keys exist.
+   */
+  api.post('/device/key-login', async (c) => {
+    if (!limiters.keyLogin.allow(c)) return fail(c, 429, 'slow_down');
+    const body = await readBody(c, keyLoginBody);
+    if (!body) return fail(c, 400, 'invalid_request');
+    const userKey = body.user_key.trim();
+    if (!USER_KEY_PATTERN.test(userKey)) return fail(c, 401, 'invalid_key');
+    let user;
+    try {
+      user = await meta.auth.verify(instanceId, userKey);
+    } catch (err) {
+      logger.error('vtc key login verify failed', { code: errorCodeOf(err) });
+      return unavailable(c);
+    }
+    if (!user) return fail(c, 401, 'invalid_key');
+    // A device key only proves the device it was issued to; accepting it would clone a stolen device login.
+    if (keys.isDeviceKey(instanceId, userKey)) return fail(c, 401, 'invalid_key');
+    // Core's key check returns no email or status. A key whose user Core cannot read (the memory system key)
+    // is not a person's key.
+    try {
+      if (!(await meta.users.get(instanceId, user.user_id))) return fail(c, 401, 'invalid_key');
+    } catch (err) {
+      logger.error('vtc key login user failed', { code: errorCodeOf(err) });
+      return unavailable(c);
+    }
+    return approved(c, {
+      coreUserId: user.user_id,
+      email: '',
+      request: { installId: body.install_id, deviceName: body.device_name, hasKey: false },
+    });
   });
 
   api.post('/device/claim', async (c) => {
