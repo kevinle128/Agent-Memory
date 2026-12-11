@@ -224,6 +224,8 @@ export function registerDeviceApiRoutes(api: Hono, deps: DeviceApiDeps): void {
       return unavailable(c);
     }
     if (!user) return fail(c, 401, 'invalid_key');
+    // A system admin key (the instance or extension system key) is a control-plane credential, not a person's.
+    if (user.user_type === 'system_admin') return fail(c, 401, 'invalid_key');
     // A device key only proves the device it was issued to; accepting it would clone a stolen device login.
     if (keys.isDeviceKey(instanceId, userKey)) return fail(c, 401, 'invalid_key');
     // Core's key check returns no email or status. A key whose user Core cannot read (the memory system key)

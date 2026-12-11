@@ -527,6 +527,16 @@ describe('device routes', () => {
       expect(core.keysOf(user.user_id).filter((k) => k.name === 'paseo:Clone')).toHaveLength(0);
     });
 
+    it('refuses a system admin key, without minting a device key', async () => {
+      const { core } = seedLocal();
+      const admin = core.seedUser({ username: 'root', user_type: 'system_admin' });
+      const { app } = await buildVtcApp({ core });
+      const expected = { status: 401, body: { error: 'invalid_key' } };
+      expect(await post(app, 'key-login', { ...KEY_LOGIN, user_key: FAKE_API_KEY })).toMatchObject(expected);
+      expect(await post(app, 'key-login', { ...KEY_LOGIN, user_key: admin.default_key_value })).toMatchObject(expected);
+      expect(core.calls.filter((c) => c.action === 'user-key/create')).toHaveLength(0);
+    });
+
     it('answers 401, not 503, for a key whose user Core cannot read', async () => {
       const { core } = seedLocal();
       const { app } = await buildVtcApp({ core });
