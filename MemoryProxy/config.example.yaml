@@ -1068,6 +1068,18 @@ modelSources:
 #   promptCacheTtl: "1h"
 #   poolViaProxyDisabled: "false"
 
+# ── Model API switch ─────────────────────────────────────────────────────────
+# modelApiDisabled: "true" refuses, with 403, every request that would reach a model provider
+#   (a pool account or the credential of a user): Anthropic messages and count_tokens, chat
+#   completions, responses (HTTP and the Codex WebSocket), AntiGravity generate and model list,
+#   WorkBuddy, the utility endpoints, /direct/* and the catch-all POST. The refusal comes before the
+#   identity lookup, the hooks, the injection and any upstream call. The message tells the user to
+#   update the Agent Memory plugin. Routes that call no provider keep working: /health, /setup/*,
+#   /v1/devices/recall, /<agent>/<space>/v3/hook/*, the bridges and the admin routes.
+#   Default "false". The environment variable MODEL_API_DISABLED is used when this key is absent.
+#   Any other value stops the start.
+# modelApiDisabled: "false"
+
 # ── Client hook L1 recall ────────────────────────────────────────────────────
 # The Claude Code hook (UserPromptSubmit) calls POST /<agent>/<space>/v3/hook/recall.
 # The proxy answers with L1 memories of the session project as additionalContext.

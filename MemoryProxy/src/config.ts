@@ -404,6 +404,14 @@ function parsePoolViaProxyDisabled(raw: unknown): boolean {
   throw new Error(`[config] subscriptionPool.poolViaProxyDisabled must be "true" or "false", got ${JSON.stringify(raw)}`);
 }
 
+/** Missing = false. Accepts a boolean or the strings "true" and "false" (the environment variable form); anything else stops the start. */
+function parseModelApiDisabled(raw: unknown): boolean {
+  if (raw === undefined || raw === null || raw === "") return false;
+  if (raw === true || raw === "true") return true;
+  if (raw === false || raw === "false") return false;
+  throw new Error(`[config] modelApiDisabled must be "true" or "false", got ${JSON.stringify(raw)}`);
+}
+
 /** Missing = "default". Any other value than "default" or "1h" stops the start, so a typo does not silently keep the old TTL. */
 function parsePromptCacheTtl(raw: unknown): SubscriptionPoolConfig["promptCacheTtl"] {
   if (raw === undefined || raw === null) return "default";
@@ -696,6 +704,8 @@ export function buildConfig(overrides: CliOverrides = {}): ProxyConfig {
         yaml.subscriptionPool?.poolViaProxyDisabled ?? process.env.POOL_VIA_PROXY_DISABLED,
       ),
     },
+    // The YAML key wins; MODEL_API_DISABLED is the fallback when the YAML does not set it.
+    modelApiDisabled: parseModelApiDisabled(yaml.modelApiDisabled ?? process.env.MODEL_API_DISABLED),
     hookRecall: parseHookRecall(yaml.hookRecall),
     knowledge: {
       enabled: yaml.knowledge?.enabled ?? DEFAULT_CONFIG.knowledge.enabled,

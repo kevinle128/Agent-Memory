@@ -57,6 +57,9 @@ spec:
             # "true" stops the proxy from serving requests from the subscription pool (403).
             - name: POOL_VIA_PROXY_DISABLED
               value: "true"
+            # "true" stops the proxy from forwarding any model request to a provider (403).
+            - name: MODEL_API_DISABLED
+              value: "true"
           volumeMounts:
             - name: template
               mountPath: /template

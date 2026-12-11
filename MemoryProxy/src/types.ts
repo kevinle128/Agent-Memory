@@ -677,6 +677,12 @@ export interface ProxyConfig {
   modelSources?: ModelSourcesConfig;
   /** Subscription Pool request options. Absent = defaults. */
   subscriptionPool?: SubscriptionPoolConfig;
+  /**
+   * When true, every request that would reach a model provider is refused with 403 before any
+   * work (pool account or own credential). Memory, hook, setup, health and admin routes stay.
+   * Absent or false = serve model requests.
+   */
+  modelApiDisabled?: boolean;
   /** L1 recall for the client hook. Absent = disabled. */
   hookRecall?: HookRecallConfig;
   knowledge: KnowledgeConfig;
@@ -1205,6 +1211,7 @@ export interface RawYamlConfig {
   instanceUpstream?: Partial<InstanceUpstreamConfig>;
   modelSources?: Partial<ModelSourcesConfig>;
   subscriptionPool?: { promptCacheTtl?: unknown; poolViaProxyDisabled?: unknown };
+  modelApiDisabled?: unknown;
   hookRecall?: Record<string, unknown>;
   knowledge?: Partial<KnowledgeConfig>;
   skillRuntime?: {
