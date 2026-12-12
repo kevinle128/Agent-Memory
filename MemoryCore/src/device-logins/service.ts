@@ -176,7 +176,9 @@ export class DeviceLoginService {
       this.movedOff.delete(id);
       this.store.clearPending(id);
       await this.keys.disarm(id).catch(() => {});
+      this.moveBindingsOff(id);
     }
+    for (const account of accounts) this.moveBindingsOff(account.id);
   }
 
   /** Commits the due time of a login: its expiry minus the lead. A login with no known expiry has none. */
@@ -530,6 +532,52 @@ export class DeviceLoginService {
     }
   }
 
+  /** Why a binding to this account must move: the pool does not hold or serve it, or it cannot be used. Exhausted is no reason: its own pass moves it. */
+  private unservedReason(accountId: string, userId: string): "removed" | "unserved" | "disabled" | "needs_login" | null {
+    const a = this.store.getAccount(accountId);
+    if (!a) return "removed";
+    if (!this.store.pool.serves(userId, a)) return "unserved";
+    if (!a.enabled) return "disabled";
+    return a.state === "needs_login" ? "needs_login" : null;
+  }
+
+  /**
+   * The device has a move for the tool whose target is still valid: that move is on its way and needs no new `use`.
+   * A manual move may go to an Exhausted account; an automatic one needs a usable target, as in `assign`.
+   */
+  private hasValidPendingMove(deviceId: string, userId: string, tool: ToolName): boolean {
+    const pending = this.store.getPendingMove(deviceId, tool);
+    const target = pending && this.served(pending.accountId, userId);
+    if (!pending || !target) return false;
+    return pending.manual ? this.assigner.moveFailure(target) === null : this.assigner.usable(target);
+  }
+
+  /** Moves every online device bound to the account off it when the account can no longer serve that device. */
+  private moveBindingsOff(accountId: string): void {
+    const now = Date.now();
+    for (const row of this.store.assignmentsOfAccount(accountId)) {
+      if (!this.registry.isOnline(row.deviceId, now) || !this.toolsOf(row.deviceId).includes(row.tool)) continue;
+      const userId = this.store.getDevice(row.deviceId)?.userId;
+      const reason = userId === undefined ? null : this.unservedReason(accountId, userId);
+      if (userId !== undefined && reason) this.moveOffUnserved(row.deviceId, userId, row.tool, accountId, reason);
+    }
+  }
+
+  /**
+   * Gives a device another account of its pool in place of one that cannot be used. The check and the send have
+   * no await between them, so this cannot interleave with the other passes that move a device.
+   */
+  private moveOffUnserved(deviceId: string, userId: string, tool: ToolName, oldAccountId: string, reason: string): void {
+    if (this.hasValidPendingMove(deviceId, userId, tool)) return;
+    const next = this.assigner.assign(deviceId, userId, tool);
+    if (next.kind === "use") this.sendUse(deviceId, tool, next.account, next.deliveryId);
+    else {
+      this.store.clearAssignment(deviceId, tool);
+      this.registry.send(deviceId, { type: "assign-none", tool, earliest_reset_at: next.earliestResetAt });
+    }
+    this.log.info(`device-logins: moved device=${deviceId} tool=${tool} off account=${oldAccountId} reason=${reason} to=${next.kind === "use" ? next.account.id : "none"}`);
+  }
+
   /**
    * Moves an idle Device of an owner to the owner's "Only me" account, for the given Client Types (all installed
    * ones when none are named). Never moves a Device whose session count Core has not seen since the connect.
@@ -563,6 +611,8 @@ export class DeviceLoginService {
         const device = this.store.getDevice(row.deviceId);
         if (!device || device.userId === account.ownerUserId) continue;
         if (!this.registry.isOnline(row.deviceId, Date.now()) || !this.toolsOf(row.deviceId).includes(row.tool)) continue;
+        // A move off this account is already on its way: sending it again would be a second `use` for one move.
+        if (this.hasValidPendingMove(row.deviceId, device.userId, row.tool)) continue;
         const next = this.assigner.assign(row.deviceId, device.userId, row.tool);
         if (next.kind === "use") this.sendUse(row.deviceId, row.tool, next.account, next.deliveryId);
         else this.store.clearAssignment(row.deviceId, row.tool);
@@ -599,6 +649,11 @@ export class DeviceLoginService {
     for (const [tool, id] of Object.entries(accounts ?? {}) as Array<[ToolName, string]>) {
       const a = this.served(id, conn.userId);
       if (a && a.provider === tool) this.store.setAssignment(conn.deviceId, tool, id, Date.now());
+      // The device keeps a login nobody refreshes while its account is gone or unusable, so it is moved at once.
+      const reason = this.unservedReason(id, conn.userId);
+      if (reason && this.toolsOf(conn.deviceId).includes(tool) && (!a || a.provider === tool)) {
+        this.moveOffUnserved(conn.deviceId, conn.userId, tool, id, reason);
+      }
     }
     for (const deliveryId of Object.values(applied ?? {})) this.store.confirmMove(conn.deviceId, deliveryId);
   }

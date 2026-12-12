@@ -243,6 +243,7 @@ export class RefreshCoordinator {
     if (!next) {
       // No online Device of the Team is left (or all were tried): the pending record stays, and the next Device
       // connect, `need-refresh` or session start takes the refresh.
+      if (tried.size === 0) this.deps.log.warn(`device-logins: refresh due account=${account.id} has no online device of its Team`);
       if (tried.size > 0) store.setState(account.id, "failed");
       else if (account.state === "refreshing") store.setState(account.id, "fresh");
       return;
