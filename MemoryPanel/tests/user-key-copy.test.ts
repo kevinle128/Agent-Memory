@@ -7,6 +7,10 @@ vi.mock('../web/src/lib/api/base', () => ({
   metaListAll: vi.fn(),
   dedupeInFlight: vi.fn(),
 }));
+const fallbackCopy = vi.fn(async (_text: string) => true);
+vi.mock('../web/src/pages/ChatMemoryPage/utils/memory-utils', () => ({
+  copyToClipboard: (text: string) => fallbackCopy(text),
+}));
 
 const { canCopyMemberKey, copyUserKeyToClipboard, hasValidUserKey } = await import('../web/src/lib/user-key-copy');
 
@@ -32,24 +36,65 @@ describe('valid key check', () => {
 });
 
 describe('copy call', () => {
-  const writeText = vi.fn(async (_text: string) => {});
+  class FakeClipboardItem {
+    constructor(readonly items: Record<string, Promise<Blob>>) {}
+  }
+  let written: FakeClipboardItem[] = [];
+  const write = vi.fn(async (items: FakeClipboardItem[]) => {
+    // A real browser awaits the item data; a rejected reveal fails the write.
+    for (const item of items) await item.items['text/plain'];
+    written = items;
+  });
   beforeEach(() => {
-    metaPost.mockClear();
-    writeText.mockClear();
-    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    metaPost.mockReset();
+    write.mockClear();
+    fallbackCopy.mockClear();
+    written = [];
+    vi.unstubAllGlobals();
   });
 
-  it('asks Core to reveal the key and writes the full value to the clipboard', async () => {
-    metaPost.mockResolvedValueOnce({ key_id: 'k1', key_value: 'sk-full-value' });
-    await copyUserKeyToClipboard('usr-1');
+  function secureContext() {
+    vi.stubGlobal('window', { isSecureContext: true });
+    vi.stubGlobal('navigator', { clipboard: { write } });
+    vi.stubGlobal('ClipboardItem', FakeClipboardItem);
+  }
+
+  it('starts the clipboard write before the reveal answers, then writes the full value', async () => {
+    secureContext();
+    let answer!: (v: unknown) => void;
+    metaPost.mockReturnValueOnce(new Promise((r) => { answer = r; }));
+    const done = copyUserKeyToClipboard('usr-1');
+    // The write is already started synchronously, inside the click.
+    expect(write).toHaveBeenCalledTimes(1);
+    answer({ key_id: 'k1', key_value: 'sk-full-value' });
+    await expect(done).resolves.toBe(true);
     expect(metaPost).toHaveBeenCalledWith('user-key/reveal', { user_id: 'usr-1' });
-    expect(writeText).toHaveBeenCalledWith('sk-full-value');
+    expect(await (await written[0]!.items['text/plain']).text()).toBe('sk-full-value');
+    expect(fallbackCopy).not.toHaveBeenCalled();
   });
 
-  it('does not touch the clipboard when Core refuses', async () => {
+  it('uses the off-screen fallback on a plain HTTP Panel with no Clipboard API', async () => {
+    vi.stubGlobal('window', { isSecureContext: false });
+    vi.stubGlobal('navigator', {});
+    metaPost.mockResolvedValueOnce({ key_id: 'k1', key_value: 'sk-full-value' });
+    await expect(copyUserKeyToClipboard('usr-1')).resolves.toBe(true);
+    expect(fallbackCopy).toHaveBeenCalledWith('sk-full-value');
+  });
+
+  it('reports a failed copy when the browser refuses the fallback', async () => {
+    vi.stubGlobal('window', { isSecureContext: false });
+    vi.stubGlobal('navigator', {});
+    metaPost.mockResolvedValueOnce({ key_id: 'k1', key_value: 'sk-full-value' });
+    fallbackCopy.mockResolvedValueOnce(false);
+    await expect(copyUserKeyToClipboard('usr-1')).resolves.toBe(false);
+  });
+
+  it('does not copy anything when Core refuses', async () => {
+    secureContext();
     metaPost.mockRejectedValueOnce(new Error('permission_denied'));
     await expect(copyUserKeyToClipboard('usr-1')).rejects.toThrow('permission_denied');
-    expect(writeText).not.toHaveBeenCalled();
+    expect(written).toEqual([]);
+    expect(fallbackCopy).not.toHaveBeenCalled();
   });
 
   it('is an allowed Panel meta action', () => {

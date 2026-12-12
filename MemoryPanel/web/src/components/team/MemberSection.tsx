@@ -75,8 +75,8 @@ export function MemberSection({
 
   async function handleCopyKey(userId: string, displayName: string) {
     try {
-      await copyUserKeyToClipboard(userId);
-      tea.notify.success(t('member.copyKey.done', { name: displayName }));
+      if (await copyUserKeyToClipboard(userId)) tea.notify.success(t('member.copyKey.done', { name: displayName }));
+      else tea.notify.error(t('member.copyKey.failed'));
     } catch (err) {
       tea.notify.error(err);
     }

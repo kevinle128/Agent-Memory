@@ -1193,6 +1193,7 @@ export const enUS = {
   'member.copyKey': '📋 Copy API key',
   'member.copyKey.none': 'No active API key',
   'member.copyKey.done': 'API key of {{name}} copied',
+  'member.copyKey.failed': 'The browser did not allow copying to the clipboard',
   'member.role.creator': ' · Creator',
   'member.me': ' (you)',
   'member.role.promote.confirm': 'Make {{name}} an admin of {{team}}?',

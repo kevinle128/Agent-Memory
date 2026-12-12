@@ -3,6 +3,8 @@ import type http from "node:http";
 import { SqliteMetadataStore } from "../store/sqlite-adapter.js";
 import { MetadataService } from "../service/metadata-service.js";
 import { handleV3MetaRoute } from "./v3-meta-router.js";
+import { initApiTraceConfig, resetApiTraceConfigForTests } from "../../api-trace/api-log-config.js";
+import { setStdoutWriterForTests } from "../../api-trace/api-trace-stdout.js";
 
 interface Reply {
   status: number;
@@ -100,6 +102,24 @@ describe("user-key/reveal", () => {
     expect(r.body.data).toMatchObject({ key_value: svc.key });
     expect(r.body.data.key_id).not.toBe(revoked.key_id);
     expect(r.body.data.key_id).not.toBe(expired.key_id);
+  });
+
+  it("keeps a revealed key out of the full-profile trace log, even a short one", async () => {
+    await tick();
+    const short = await store.createUserKey({ user_id: svc.userId, name: "short", key_value: "abc123" });
+    const lines: string[] = [];
+    initApiTraceConfig("mongodb");
+    setStdoutWriterForTests((line) => lines.push(line));
+    try {
+      const r = await call(admin.key, { user_id: svc.userId });
+      expect(r.body.data).toMatchObject({ key_value: short.key_value });
+    } finally {
+      setStdoutWriterForTests(null);
+      resetApiTraceConfigForTests();
+    }
+    const responses = lines.filter((l) => l.includes("api.http.response"));
+    expect(responses.length).toBeGreaterThan(0);
+    expect(lines.join("")).not.toContain("abc123");
   });
 
   it("returns 404 when the user has no valid key", async () => {
