@@ -109,19 +109,6 @@ export function canManageAccount(
   return canManage || (isOnlyMeAccount(account) && account.owner_user_id === currentUserId);
 }
 
-/**
- * Whether the row offers the switch between "Only me" and shared. Only a manager may hold a shared
- * account, and only the owner changes an owned account, so a System Admin cannot switch the
- * account of another user.
- */
-export function canToggleOnlyMe(
-  account: { owner_user_id?: string | null },
-  canManage: boolean,
-  currentUserId: string,
-): boolean {
-  return canManage && (!isOnlyMeAccount(account) || account.owner_user_id === currentUserId);
-}
-
 /** The account fields of the user limit, as Core returns them. */
 export interface UserLimitLike {
   provider: PoolProvider;

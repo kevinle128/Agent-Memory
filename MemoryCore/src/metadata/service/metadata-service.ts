@@ -2692,26 +2692,6 @@ export class MetadataService {
   }
 
   /**
-   * The owner a change of `only_me` gives the account: a user id, null for shared, or undefined for no change.
-   * Making a shared account "Only me", and making an owned account shared, need an admin of the team or the
-   * System Admin. The caller already passed `requireTeamPoolAccount`.
-   */
-  async resolveOwnerChange(ctx: V3AuthContext, account: SubscriptionAccountEntity, onlyMe: boolean | undefined): Promise<string | null | undefined> {
-    if (onlyMe === undefined) return undefined;
-    if (onlyMe === (account.owner_user_id !== null)) return undefined;
-    // Sharing an owned account: only its owner, and only while the owner is an admin. The System Admin may
-    // manage another user's owned account but may not publish it to the Team.
-    if (!onlyMe && account.owner_user_id !== ctx.userId) {
-      throw new MetadataError("permission_denied", "only the owner can share an Only me account");
-    }
-    const group = await this.store.getInstanceUpstreamGroup(account.group_id);
-    if (!group || !(await this.canManageTeamPool(ctx, group.team_id))) {
-      throw new MetadataError("permission_denied", "only an admin of the team may share an account or make a shared account Only me");
-    }
-    return onlyMe ? this.requireCallerId(ctx) : null;
-  }
-
-  /**
    * Model list calls of a group: the System Admin for any group, an admin of the team for a pool
    * row of the team. A missing id, an instance group and the pool of another team all get the
    * same answer, so the caller learns nothing from the id.
@@ -2940,7 +2920,7 @@ export class MetadataService {
 
   async updateSubscriptionAccount(
     accountId: string,
-    patch: { display_name?: string; enabled?: boolean; status?: SubscriptionAccountStatus; threshold_pct?: number; user_limit_pct?: number; owner_user_id?: string | null },
+    patch: { display_name?: string; enabled?: boolean; status?: SubscriptionAccountStatus; threshold_pct?: number; user_limit_pct?: number },
     expectedVersion?: number,
     viewer: V3AuthContext | null = null,
   ): Promise<Record<string, unknown>> {

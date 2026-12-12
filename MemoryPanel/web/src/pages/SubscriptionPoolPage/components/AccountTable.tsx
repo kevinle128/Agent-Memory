@@ -13,7 +13,6 @@ import type { SubscriptionAccount } from '@/lib/api/subscription-pool';
 import {
   accountState,
   canManageAccount,
-  canToggleOnlyMe,
   describeCreditExpiry,
   describeWindow,
   formatClock,
@@ -66,8 +65,6 @@ interface Props {
   /** Whether the user may open the OAuth login dialog (a service member may not), so Re-login can work. */
   canRelogin: boolean;
   onShowCredits: (account: SubscriptionAccount) => void;
-  /** Switch one account between "Only me" and shared. Called only for a manager. */
-  onToggleOnlyMe: (account: SubscriptionAccount) => void;
   emptyText: React.ReactNode;
 }
 
@@ -311,7 +308,6 @@ export function AccountTable({
   onRelogin,
   canRelogin,
   onShowCredits,
-  onToggleOnlyMe,
   emptyText,
 }: Props) {
   const { t } = useTranslation();
@@ -599,11 +595,6 @@ export function AccountTable({
                       {account.enabled ? t('subscriptionPool.action.disable') : t('subscriptionPool.action.enable')}
                     </Button>
                   </>
-                )}
-                {canToggleOnlyMe(account, canManage, currentUserId) && (
-                  <Button type="link" disabled={busy} onClick={() => onToggleOnlyMe(account)}>
-                    {account.owner_user_id ? t('subscriptionPool.action.makeShared') : t('subscriptionPool.action.makeOnlyMe')}
-                  </Button>
                 )}
                 <Button type="error" disabled={busy} onClick={() => onDelete(account)}>
                   {t('subscriptionPool.action.delete')}

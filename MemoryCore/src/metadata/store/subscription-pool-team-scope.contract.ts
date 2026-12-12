@@ -644,24 +644,6 @@ export function runSubscriptionPoolTeamScopeContract(
         expect(again.body.data).toMatchObject({ account_id: first.body.data.account_id, created: false, owner_user_id: "usr-a-member" });
       });
 
-      it("only_me on account/update: an admin shares an own account and makes a shared one Only me; a member may not", async () => {
-        const shared = (await login("usr-a-admin-key", TEAM_A, "admin-shared")).body.data.account_id;
-        const owned = (await login("usr-a-member-key", TEAM_A, "member-acct")).body.data.account_id;
-        // A member cannot share its own account: only admins hold shared accounts.
-        expect((await pool("usr-a-member-key", "account/update", { account_id: owned, only_me: false })).status).toBe(403);
-        expect(await store.getSubscriptionAccount(owned)).toMatchObject({ owner_user_id: "usr-a-member" });
-        // An admin makes a shared account Only me for itself.
-        const toOwned = await pool("usr-a-admin-key", "account/update", { account_id: shared, only_me: true });
-        expect(toOwned.body.data).toMatchObject({ owner_user_id: "usr-a-admin" });
-        expect(ids(await rowsOf("usr-a-member-key"))).toEqual([owned]);
-        // The owner, an admin, shares it again.
-        const toShared = await pool("usr-a-admin-key", "account/update", { account_id: shared, only_me: false });
-        expect(toShared.body.data).toMatchObject({ owner_user_id: null });
-        expect(ids(await rowsOf("usr-a-member-key"))).toEqual([owned, shared].sort());
-        // No change when the flag already holds.
-        expect((await pool("usr-a-admin-key", "account/update", { account_id: shared, only_me: false })).body.data).toMatchObject({ owner_user_id: null });
-      });
-
       it("check-all runs for every account but counts only the accounts the caller sees", async () => {
         await login("usr-a-admin-key", TEAM_A, "admin-shared");
         await login("usr-a-member-key", TEAM_A, "member-acct");
@@ -671,13 +653,10 @@ export function runSubscriptionPoolTeamScopeContract(
         expect(rootRun.body.data).toEqual({ checked: 2, failed: 0 });
       });
 
-      it("the System Admin may edit an owned account but may not make it shared; only the owner may", async () => {
+      it("the System Admin may edit an owned account and the owner stays", async () => {
         const owned = (await login("usr-a-admin-key", TEAM_A, "admin-mine", { only_me: true })).body.data.account_id;
-        const byRoot = await pool("usr-root-key", "account/update", { account_id: owned, only_me: false });
-        expect(byRoot.status).toBe(403);
-        expect(await store.getSubscriptionAccount(owned)).toMatchObject({ owner_user_id: "usr-a-admin" });
         expect((await pool("usr-root-key", "account/update", { account_id: owned, enabled: false })).status).toBe(200);
-        expect((await pool("usr-a-admin-key", "account/update", { account_id: owned, only_me: false })).body.data).toMatchObject({ owner_user_id: null });
+        expect(await store.getSubscriptionAccount(owned)).toMatchObject({ owner_user_id: "usr-a-admin" });
       });
 
       it("refuses an Only me login by a caller who is not a member of the team", async () => {

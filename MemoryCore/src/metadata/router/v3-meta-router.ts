@@ -525,8 +525,7 @@ const routeTable: Record<string, Handler> = {
       ? await s.requireTeamPoolAccount(c, d.account_id, "manage")
       : await s.requireTeamPoolAccountForUserLimit(c, d.account_id);
     if (d.user_limit_pct !== undefined) s.assertCanSetUserLimit(account, d.user_limit_pct);
-    const owner_user_id = await s.resolveOwnerChange(c, account, d.only_me);
-    return s.updateSubscriptionAccount(d.account_id, { display_name: d.display_name, enabled: d.enabled, status: d.status, threshold_pct: d.threshold_pct, user_limit_pct: d.user_limit_pct, owner_user_id }, d.expected_version, c);
+    return s.updateSubscriptionAccount(d.account_id, { display_name: d.display_name, enabled: d.enabled, status: d.status, threshold_pct: d.threshold_pct, user_limit_pct: d.user_limit_pct }, d.expected_version, c);
   }),
   [`${V3_PREFIX}/subscription-pool/account/delete`]: bind(S.subscriptionPoolAccountDeleteSchema, async (d, c, s) => {
     await s.requireTeamPoolAccount(c, d.account_id, "manage");

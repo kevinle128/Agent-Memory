@@ -17,6 +17,7 @@ import {
   roleChangeKind,
   SELECTABLE_MEMBER_ROLES,
   type MemberRole,
+  type RoleChangeKind,
   type SelectableMemberRole,
 } from '@/lib/team-member-role';
 
@@ -29,6 +30,12 @@ export interface CreatedUserKeyInfo {
 }
 
 // =================== Members section ===================
+
+/** Keys of the bullet list under the lead line of a confirm text. A kind that is not here has one plain text. */
+const ROLE_CHANGE_ITEM_KEYS: Partial<Record<RoleChangeKind, readonly string[]>> = {
+  promote: ['member.role.promote.item1', 'member.role.promote.item2', 'member.role.promote.item3', 'member.role.promote.item4'],
+  makeService: ['member.role.makeService.item1', 'member.role.makeService.item2', 'member.role.makeService.item3', 'member.role.makeService.item4'],
+};
 
 export function MemberSection({
   team,
@@ -67,9 +74,18 @@ export function MemberSection({
 
   async function handleChangeRole(userId: string, displayName: string, from: MemberRole, role: SelectableMemberRole) {
     const kind = roleChangeKind(from, role);
+    const lead = t(`member.role.${kind}.desc`, { name: displayName, team: team.name });
+    const itemKeys = ROLE_CHANGE_ITEM_KEYS[kind];
     const ok = await tea.confirm({
       message: t(`member.role.${kind}.confirm`, { name: displayName, team: team.name }),
-      description: t(`member.role.${kind}.desc`, { name: displayName, team: team.name }),
+      description: itemKeys ? (
+        <>
+          <div>{lead}</div>
+          <ul style={{ margin: '6px 0', paddingLeft: 18, listStyle: 'disc' }}>
+            {itemKeys.map((key) => <li key={key}>{t(key)}</li>)}
+          </ul>
+        </>
+      ) : lead,
       okText: t(`member.role.${kind}.ok`),
     });
     if (!ok) return;
@@ -193,6 +209,7 @@ function MemberCard({
                 if (value !== role) onChangeRole(value as SelectableMemberRole);
               }}
               options={SELECTABLE_MEMBER_ROLES.map((r) => ({ value: r, text: r }))}
+              bottomTips={<div className="_memory-field-hint">{t(role === 'service' ? 'member.role.select.hint.service' : 'member.role.select.hint.admin')}</div>}
             />
           ) : (
             <>
@@ -472,7 +489,7 @@ export function AddMemberDialog({
           ]}
         />
         <div className="_memory-field-hint">{t('addMember.role.hint')}</div>
-        {isServiceRole(role) && <div className="_memory-member-service-hint">{t('addMember.role.service.hint')}</div>}
+        {mode === 'new' && isServiceRole(role) && <div className="_memory-member-service-hint">{t('addMember.role.service.hint')}</div>}
       </Form.Item>
           {error && <Form.Item><Alert type="error">{error}</Alert></Form.Item>}
         </Form>
@@ -505,7 +522,6 @@ export function CreatedUserKeyModal({
       <Modal.Body>
         <Form>
           <Alert type="success">{t('createdUserKey.success', { username: info.username, userId: info.userId })}</Alert>
-          {isServiceRole(info.role) && <Alert type="info">{t('createdUserKey.role.service')}</Alert>}
           <div className="space-y-4 text-[13px]">
         {info.keyValue ? (
           <>
@@ -514,8 +530,9 @@ export function CreatedUserKeyModal({
             </Alert>
             <Form.Item label={t('createdUserKey.keyLabel')}>
               <div className="flex items-center gap-2">
-                <code className="flex-1 rounded border bg-muted px-3 py-2 text-[12px] font-mono break-all select-all">
-                  {info.keyValue}
+                <code className="flex-1 rounded border bg-muted px-3 py-2 text-[12px] font-mono break-all">
+                  {isServiceRole(info.role) && <div>{t('createdUserKey.role.line', { username: info.username })}</div>}
+                  <div className="select-all">{info.keyValue}</div>
                 </code>
                 <Copy text={info.keyValue}>
                   <Button onClick={() => setCopied(true)}>
@@ -537,6 +554,7 @@ export function CreatedUserKeyModal({
           </Alert>
         )}
           </div>
+          {isServiceRole(info.role) && <div className="_memory-field-hint">{t('createdUserKey.role.service')}</div>}
         </Form>
       </Modal.Body>
       <Modal.Footer>
