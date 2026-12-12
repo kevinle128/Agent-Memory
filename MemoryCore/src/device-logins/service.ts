@@ -541,11 +541,15 @@ export class DeviceLoginService {
     return a.state === "needs_login" ? "needs_login" : null;
   }
 
-  /** The device has a move for the tool whose target is still valid: that move is on its way and needs no new `use`. */
+  /**
+   * The device has a move for the tool whose target is still valid: that move is on its way and needs no new `use`.
+   * A manual move may go to an Exhausted account; an automatic one needs a usable target, as in `assign`.
+   */
   private hasValidPendingMove(deviceId: string, userId: string, tool: ToolName): boolean {
     const pending = this.store.getPendingMove(deviceId, tool);
     const target = pending && this.served(pending.accountId, userId);
-    return !!target && this.assigner.moveFailure(target) === null;
+    if (!pending || !target) return false;
+    return pending.manual ? this.assigner.moveFailure(target) === null : this.assigner.usable(target);
   }
 
   /** Moves every online device bound to the account off it when the account can no longer serve that device. */

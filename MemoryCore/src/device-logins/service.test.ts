@@ -745,6 +745,18 @@ describe("a device bound to an account that can no longer serve it", () => {
     expect(await t.a1.waitFor("use")).toMatchObject({ account: "claude:old-again@x.com" });
   });
 
+  it("replaces an automatic move whose target became Exhausted before the device acted on it", async () => {
+    const t = await boundToOld([THIRD]);
+    removeFromPool(t, OLD);
+    await t.service.syncPool();
+    const first = await t.a1.waitFor("use");
+    if (first.type !== "use") throw new Error("no use");
+    t.setAccount(first.account, { status: "exhausted", exhausted_until: Date.now() + HOUR });
+    t.a1.send({ type: "heartbeat", tools: ["claude"], accounts: { claude: OLD } });
+    const next = await t.a1.waitFor("use");
+    expect(next.type === "use" && next.account !== first.account && next.account !== OLD).toBe(true);
+  });
+
   it("keeps the binding when the device goes offline during the move, and finishes the move at the next connect", async () => {
     const t = await boundToOld();
     removeFromPool(t, OLD);
