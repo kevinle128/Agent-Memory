@@ -178,8 +178,18 @@ export function registerMetaProxyRoutes(api: Hono, deps: PanelDeps): void {
     };
 
     // team/create 仅 System Admin：须在查重之前拒绝，否则同名时返回 409 而非 403。内核仍会再校验。
-    if (action === 'team/create' && !(await isCallerSystemAdmin(deps, ctx))) {
-      return respondControlError(c, 403, 'permission_denied');
+    // 无效 key 返 401（客户端据此恢复会话），内核错误原样透传，只有已验证的非管理员才返 403。
+    if (action === 'team/create') {
+      if (!ctx.userKey) return respondControlError(c, 401, 'INVALID_USER_KEY');
+      const verifyEnv = await deps.metaKernel.invoke('auth/verify', { user_key: ctx.userKey }, ctx);
+      if (verifyEnv.code !== 0) return respondEnvelope(c, verifyEnv);
+      const verified = verifyEnv.data as { valid?: boolean; user?: { user_type?: string } | null } | null;
+      if (verified?.valid !== true || !verified.user) {
+        return respondControlError(c, 401, 'INVALID_USER_KEY');
+      }
+      if (verified.user.user_type !== 'system_admin') {
+        return respondControlError(c, 403, 'permission_denied');
+      }
     }
 
     // create 类 action：先查重

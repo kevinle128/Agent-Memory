@@ -17,14 +17,17 @@ function ok(data: unknown): MetaEnvelope<unknown> {
 
 describe('team/create authorization in the Panel proxy', () => {
   let userType: string;
+  let verifyEnvelope: MetaEnvelope<unknown> | null;
   let invoke: ReturnType<typeof vi.fn>;
   let app: Hono;
 
   beforeEach(() => {
     userType = 'normal';
+    verifyEnvelope = null;
     invoke = vi.fn(async (action: string, body: Record<string, unknown>) => {
       switch (action) {
         case 'auth/verify':
+          if (verifyEnvelope) return verifyEnvelope;
           return ok({ valid: true, user: { user_id: CALLER_ID, user_type: userType } });
         case 'team/list':
           return ok({
@@ -85,5 +88,22 @@ describe('team/create authorization in the Panel proxy', () => {
     userType = 'system_admin';
     const res = await createTeam(EXISTING_NAME);
     expect(res.status).toBe(409);
+  });
+
+  it('returns 401 for an invalid or revoked user key', async () => {
+    verifyEnvelope = ok({ valid: false, user: null });
+    const res = await createTeam(EXISTING_NAME);
+    expect(res.status).toBe(401);
+    const actions = invoke.mock.calls.map((call) => call[0]);
+    expect(actions).not.toContain('team/list');
+    expect(actions).not.toContain('team/create');
+  });
+
+  it('passes a Core error from auth/verify through instead of 403', async () => {
+    verifyEnvelope = { code: 503, message: 'core unavailable', request_id: 'req', data: {} };
+    const res = await createTeam('team-fresh');
+    expect(res.status).toBe(503);
+    const actions = invoke.mock.calls.map((call) => call[0]);
+    expect(actions).not.toContain('team/create');
   });
 });
