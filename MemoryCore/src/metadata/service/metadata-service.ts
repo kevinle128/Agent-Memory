@@ -2478,6 +2478,7 @@ export class MetadataService {
       provider: account.provider,
       display_name: account.display_name,
       account_label: account.account_label,
+      plan: account.plan,
       enabled: account.enabled,
       status: account.status,
       token_expires_at: account.token_expires_at,

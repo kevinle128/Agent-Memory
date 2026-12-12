@@ -92,7 +92,7 @@ import type {
 import { DEFAULT_PAGINATION } from "../pagination.js";
 import { buildChatMemoryAssetId } from "../utils/chat-memory-asset.js";
 import { DuplicateUserKeyError } from "./interface.js";
-import { parseStoredPlan } from "./account-plan-codec.js";
+import { parseStoredPlan, planLabelMigration } from "./account-plan-codec.js";
 import { parseStoredResetCredits } from "./reset-credits-codec.js";
 import {
   DEFAULT_ACCOUNT_THRESHOLD_PCT,
@@ -773,6 +773,48 @@ export class SqliteMetadataStore implements IMetadataStore {
     }
 
     this.migrateSubscriptionAccountProviders();
+    this.migrateSubscriptionAccountPlanLabels();
+  }
+
+  /**
+   * Earlier builds put the plan into the account label and into the name the label gave. This step
+   * removes that suffix and keeps the plan in `plan_json` (rules: `planLabelMigration`). It runs on
+   * each start and changes nothing once every row is done.
+   */
+  private migrateSubscriptionAccountPlanLabels(): void {
+    const rows = this.all(
+      "SELECT account_id, group_id, provider, display_name, account_label, plan_json FROM meta_upstream_subscription_account ORDER BY created_at, account_id",
+    ).map((r) => {
+      let plan: SubscriptionAccountEntity["plan"] = null;
+      try {
+        plan = r.plan_json == null ? null : parseStoredPlan(JSON.parse(String(r.plan_json)));
+      } catch {
+        /* a damaged plan reads as no plan, so the suffix fills it */
+      }
+      return {
+        account_id: String(r.account_id),
+        group_id: String(r.group_id),
+        provider: String(r.provider),
+        display_name: String(r.display_name),
+        account_label: String(r.account_label ?? ""),
+        plan,
+      };
+    });
+    const changes = planLabelMigration(rows);
+    if (changes.length === 0) return;
+    this.withImmediateTx(() => {
+      for (const change of changes) {
+        this.run(
+          `UPDATE meta_upstream_subscription_account
+           SET account_label = ?, display_name = COALESCE(?, display_name), plan_json = COALESCE(?, plan_json)
+           WHERE account_id = ?`,
+          change.account_label,
+          change.display_name ?? null,
+          change.plan ? JSON.stringify(change.plan) : null,
+          change.account_id,
+        );
+      }
+    });
   }
 
   /**

@@ -96,6 +96,44 @@ export function onlyMeBadge(
   return { kind: 'other', name: account.owner_name?.trim() || (account.owner_user_id as string) };
 }
 
+/** Plan of an account as Core stores it. */
+export interface PoolAccountPlan {
+  type: string | null;
+  rate_limit_tier: string | null;
+}
+
+export type PlanBadgeTone = 'max' | 'pro' | 'ultra' | 'plus';
+
+/**
+ * Badge for the plan of an account, shown next to the name. Null when there is no plan or the value is unknown.
+ * Claude: Max 20x, Max 5x, Pro. Antigravity: Ultra, Pro. Codex: the ChatGPT plan, so Plus and Pro
+ * keep their colors and any other plan (Team, Enterprise, ...) shows its name in the Plus color.
+ */
+export function planBadge(
+  provider: PoolProvider,
+  plan: PoolAccountPlan | null | undefined,
+): { label: string; tone: PlanBadgeTone } | null {
+  const type = plan?.type?.trim().toLowerCase() ?? '';
+  const tier = plan?.rate_limit_tier?.trim().toLowerCase() ?? '';
+  if (provider === 'claude') {
+    if (type === 'claude_max' && tier.includes('max_20x')) return { label: 'Max 20x', tone: 'max' };
+    if (type === 'claude_max' && tier.includes('max_5x')) return { label: 'Max 5x', tone: 'max' };
+    if (type === 'claude_pro') return { label: 'Pro', tone: 'pro' };
+    return null;
+  }
+  if (provider === 'antigravity') {
+    const value = `${type} ${tier}`;
+    if (value.includes('ultra')) return { label: 'Ultra', tone: 'ultra' };
+    if (value.includes('pro')) return { label: 'Pro', tone: 'pro' };
+    return null;
+  }
+  if (!type) return null;
+  if (type === 'plus') return { label: 'Plus', tone: 'plus' };
+  if (type === 'pro') return { label: 'Pro', tone: 'pro' };
+  const words = type.split(/[^a-z0-9]+/).filter(Boolean).map((w) => w[0]!.toUpperCase() + w.slice(1));
+  return words.length > 0 ? { label: words.join(' '), tone: 'plus' } : null;
+}
+
 /**
  * Whether the signed-in user may manage one account row (threshold, enable, delete, check, credits).
  * A manager (team admin or System Admin) manages every row that Core lists. Any other user manages

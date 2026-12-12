@@ -145,16 +145,10 @@ async function postToken(fetchImpl: SubscriptionFetch, body: Record<string, stri
   return await response.json() as Record<string, unknown>;
 }
 
-function labelOf(email: string, plan: string): string {
-  return [email, plan].filter(Boolean).join(" ");
-}
-
 function identityFromTokenBody(body: Record<string, unknown>): { providerAccountId: string; accountLabel: string } {
   const account = asRecord(body.account);
-  const organization = asRecord(body.organization);
   const email = String(account.email_address ?? account.email ?? "");
-  const plan = String(organization.organization_type ?? "");
-  return { providerAccountId: String(account.uuid ?? ""), accountLabel: labelOf(email, plan) };
+  return { providerAccountId: String(account.uuid ?? ""), accountLabel: email };
 }
 
 function expiresAtOf(body: Record<string, unknown>, now: number): number | null {
@@ -224,10 +218,9 @@ export function createClaudeAdapter(fetchImpl: SubscriptionFetch = fetch): Subsc
     if (!response.ok) throw await readProviderError(response);
     const body = asRecord(await response.json());
     const account = asRecord(body.account);
-    const organization = asRecord(body.organization);
     return {
       providerAccountId: String(account.uuid ?? ""),
-      accountLabel: labelOf(String(account.email ?? account.display_name ?? ""), String(organization.organization_type ?? "")),
+      accountLabel: String(account.email ?? account.display_name ?? ""),
     };
   }
 

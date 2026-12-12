@@ -95,7 +95,7 @@ import {
 import { DEFAULT_PAGINATION } from "../pagination.js";
 import { buildChatMemoryAssetId } from "../utils/chat-memory-asset.js";
 import { DuplicateUserKeyError } from "./interface.js";
-import { parseStoredPlan } from "./account-plan-codec.js";
+import { parseStoredPlan, planLabelMigration } from "./account-plan-codec.js";
 import { parseStoredResetCredits } from "./reset-credits-codec.js";
 import {
   DEFAULT_ACCOUNT_THRESHOLD_PCT,
@@ -248,6 +248,7 @@ export class MongoMetadataStore implements IMetadataStore {
   async init(): Promise<void> {
     // These steps change data or drop an index, so they run before the parallel index block.
     await this.migrateSubscriptionPoolTeam();
+    await this.migrateSubscriptionAccountPlanLabels();
 
     // 25 个 ensureIndex 全部并行:createIndex 幂等,不同 collection/index 互不冲突,
     // 服务器侧原来就是各自 create,唯一开销是 RTT。串行 25 × ~70ms ≈ 1.8s,
@@ -403,6 +404,32 @@ export class MongoMetadataStore implements IMetadataStore {
     ]);
 
     await this.migrateLegacyUserKeys();
+  }
+
+  /**
+   * Earlier builds put the plan into the account label and into the name the label gave. This step
+   * removes that suffix and keeps the plan in `plan` (rules: `planLabelMigration`). It runs on each
+   * start and changes nothing once every row is done.
+   */
+  private async migrateSubscriptionAccountPlanLabels(): Promise<void> {
+    const docs = await this.col(SUBSCRIPTION_ACCOUNT_COLLECTION)
+      .find({}, { projection: { _id: 0, account_id: 1, group_id: 1, provider: 1, display_name: 1, account_label: 1, plan: 1, created_at: 1 } })
+      .sort({ created_at: 1, account_id: 1 })
+      .toArray();
+    const changes = planLabelMigration(docs.map((doc) => ({
+      account_id: String(doc.account_id),
+      group_id: String(doc.group_id),
+      provider: String(doc.provider),
+      display_name: String(doc.display_name),
+      account_label: String(doc.account_label ?? ""),
+      plan: parseStoredPlan(doc.plan),
+    })));
+    for (const change of changes) {
+      const set: Document = { account_label: change.account_label };
+      if (change.display_name !== undefined) set.display_name = change.display_name;
+      if (change.plan) set.plan = change.plan;
+      await this.col(SUBSCRIPTION_ACCOUNT_COLLECTION).updateOne({ account_id: change.account_id } as Document, { $set: set });
+    }
   }
 
   /**
