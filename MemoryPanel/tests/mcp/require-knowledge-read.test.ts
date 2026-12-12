@@ -109,6 +109,18 @@ describe('requireKnowledgeRead', () => {
     expect(res.actions).toEqual(['auth/verify', 'asset/get', 'acl/check', 'team-member/get']);
   });
 
+  it('answers 403 NOT_TEAM_MEMBER for a system admin who owns an asset but left the team', async () => {
+    // Core answers team-member/get for a system admin with the removed row (code 0); the Panel must check the status.
+    const root = h.world.addUser('root', 'system_admin');
+    h.world.addMember('A', 'root', 'member');
+    h.world.removeMember('A', 'root');
+    h.world.addAsset({ asset_id: 'wiki-root', team_id: 'A', owner_user_id: 'root' });
+    const res = await gate(root, 'wiki-root');
+    expect(res.status).toBe(403);
+    expect(res.body.message).toBe('NOT_TEAM_MEMBER');
+    expect(res.actions).toEqual(['auth/verify', 'asset/get', 'acl/check', 'team-member/get']);
+  });
+
   describe('in-flight code graph owner', () => {
     const inFlight: GateOptions = { allowInFlightCodeOwner: true };
 

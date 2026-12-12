@@ -37,7 +37,8 @@ class Refusal {
  * In-memory copy of the Core rules that the MCP access layer relies on:
  * - `auth/verify` answers `valid: false` for a revoked or expired key;
  * - `team/list` returns the teams of the active memberships, paged (default page of 20);
- * - `team-member/get` refuses a caller that is not an active member of the team (403);
+ * - `team-member/get` answers a system admin for any existing team (404 for an unknown team) and
+ *   refuses any other caller that is not an active member of the team (403);
  * - `team/get` has no caller check;
  * - a new team has its owner as an active admin member;
  * - `asset/get` shows an asset to a system admin and to its owner, and to anyone who passes `acl/check`;
@@ -171,7 +172,9 @@ export function createMetaWorld() {
       case 'team-member/get': {
         const caller = callerOf(userKey);
         const teamId = String(body.team_id);
-        if (members.get(memberKey(teamId, caller))?.status !== 'active') {
+        if (users.get(caller)?.user_type === 'system_admin') {
+          if (!teams.has(teamId)) throw new Refusal(404, 'team_not_found');
+        } else if (members.get(memberKey(teamId, caller))?.status !== 'active') {
           throw new Refusal(403, 'permission_denied');
         }
         const row = members.get(memberKey(teamId, String(body.user_id)));
