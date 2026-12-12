@@ -195,6 +195,245 @@ describe('extension host', () => {
     const res = await app.request('/api/v1/ext/demo/ping');
     expect(res.status).toBe(200);
     expect(await res.text()).toBe('pong');
+    await host!.stop();
+  });
+
+  describe('start retry', () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('keeps a start that succeeds first time active and does not retry', async () => {
+      const start = vi.fn().mockResolvedValue(undefined);
+      const { host } = await setup([demoExtension(() => ({ start }))]);
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      await host!.start();
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(start).toHaveBeenCalledTimes(1);
+      expect(host!.records()[0].status).toBe('active');
+      expect(host!.records()[0].reason).toBeUndefined();
+      await host!.stop();
+    });
+
+    it('retries a failed start with backoff until it succeeds', async () => {
+      const start = vi
+        .fn()
+        .mockRejectedValueOnce(new Error('core not ready'))
+        .mockRejectedValueOnce(new Error('core not ready'))
+        .mockResolvedValue(undefined);
+      const { host, deps } = await setup([demoExtension(() => ({ start }))]);
+      const warn = vi.spyOn(deps.logger, 'warn');
+      const info = vi.spyOn(deps.logger, 'info');
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      await host!.start();
+      expect(host!.records()[0]).toMatchObject({ status: 'degraded', reason: 'core not ready' });
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(start).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(start).toHaveBeenCalledTimes(2);
+      // The second delay is 10 s.
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(start).toHaveBeenCalledTimes(2);
+      expect(host!.records()[0].status).toBe('degraded');
+      await vi.advanceTimersByTimeAsync(1);
+      expect(start).toHaveBeenCalledTimes(3);
+      expect(host!.records()[0].status).toBe('active');
+      expect(host!.records()[0].reason).toBeUndefined();
+      expect(warn.mock.calls.filter((call) => call[0] === 'extension start failed')).toHaveLength(1);
+      expect(info).toHaveBeenCalledWith('extension started after retry', expect.objectContaining({ attempts: 3 }));
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(start).toHaveBeenCalledTimes(3);
+      await host!.stop();
+    });
+
+    it('caps the retry delay at 60 seconds', async () => {
+      const start = vi.fn().mockRejectedValue(new Error('core not ready'));
+      const { host } = await setup([demoExtension(() => ({ start }))]);
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      await host!.start();
+      // Delays: 5, 10, 20, 40 s. Total 75 s for 5 attempts, then 60 s each.
+      await vi.advanceTimersByTimeAsync(75_000);
+      expect(start).toHaveBeenCalledTimes(5);
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(start).toHaveBeenCalledTimes(5);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(start).toHaveBeenCalledTimes(6);
+      await host!.stop();
+    });
+
+    it('does not retry after stop during a backoff wait', async () => {
+      const start = vi.fn().mockRejectedValue(new Error('core not ready'));
+      const stop = vi.fn();
+      const { host } = await setup([demoExtension(() => ({ start, stop }))]);
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      await host!.start();
+      const waiting = vi.getTimerCount();
+      expect(waiting).toBeGreaterThan(0);
+      await host!.stop();
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(300_000);
+      expect(start).toHaveBeenCalledTimes(1);
+      expect(stop).toHaveBeenCalledTimes(1);
+      expect(host!.records()[0].status).toBe('degraded');
+    });
+
+    it('waits for a running first attempt on stop and cleans up what it created', async () => {
+      let finishStart!: () => void;
+      let created = false;
+      const start = vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            finishStart = () => {
+              created = true;
+              resolve();
+            };
+          }),
+      );
+      const stop = vi.fn(async () => {
+        created = false;
+      });
+      const { host } = await setup([demoExtension(() => ({ start, stop }))]);
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const starting = host!.start();
+      await vi.advanceTimersByTimeAsync(0);
+      const stopping = host!.stop();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(stop).not.toHaveBeenCalled();
+      finishStart();
+      await Promise.all([starting, stopping]);
+      expect(stop).toHaveBeenCalledTimes(1);
+      expect(created).toBe(false);
+    });
+
+    it('does not turn active or retry when stop begins during a retry attempt', async () => {
+      let finishRetry!: () => void;
+      const start = vi
+        .fn()
+        .mockRejectedValueOnce(new Error('core not ready'))
+        .mockImplementationOnce(
+          () =>
+            new Promise<void>((resolve) => {
+              finishRetry = resolve;
+            }),
+        );
+      const stop = vi.fn();
+      const { host } = await setup([demoExtension(() => ({ start, stop }))]);
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      await host!.start();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(start).toHaveBeenCalledTimes(2);
+      const stopping = host!.stop();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(stop).not.toHaveBeenCalled();
+      finishRetry();
+      await stopping;
+      await vi.advanceTimersByTimeAsync(300_000);
+      expect(start).toHaveBeenCalledTimes(2);
+      expect(host!.records()[0].status).toBe('degraded');
+      expect(stop).toHaveBeenCalledTimes(1);
+    });
+
+    it('stops again an attempt that finishes after stop gave up waiting', async () => {
+      let finishStart!: () => void;
+      let created = false;
+      const start = vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            finishStart = () => {
+              created = true;
+              resolve();
+            };
+          }),
+      );
+      const stop = vi.fn(async () => {
+        created = false;
+      });
+      const { host } = await setup([demoExtension(() => ({ start, stop }))]);
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const starting = host!.start();
+      await vi.advanceTimersByTimeAsync(0);
+      const stopping = host!.stop();
+      await vi.advanceTimersByTimeAsync(5_000);
+      await stopping;
+      expect(stop).toHaveBeenCalledTimes(1);
+      finishStart();
+      await starting;
+      expect(created).toBe(false);
+      expect(stop).toHaveBeenCalledTimes(2);
+      expect(host!.records()[0].status).toBe('active');
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('runs each start hook once when start is called twice', async () => {
+      let running = 0;
+      let overlap = false;
+      let releaseA!: () => void;
+      const startA = vi
+        .fn()
+        .mockImplementationOnce(
+          () =>
+            new Promise<void>((_, reject) => {
+              releaseA = () => reject(new Error('core not ready'));
+            }),
+        )
+        .mockImplementation(async () => {
+          running += 1;
+          overlap ||= running > 1;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          running -= 1;
+        });
+      const startB = vi.fn().mockResolvedValue(undefined);
+      const extA = demoExtension(() => ({ start: startA }), { id: 'ext-a' });
+      const extB = demoExtension(() => ({ start: startB }), { id: 'ext-b' });
+      const { host } = await setup([extA, extB], {
+        selected: ['ext-a', 'ext-b'],
+        env: { PANEL_EXT_EXT_A_NAME: 'a', PANEL_EXT_EXT_B_NAME: 'b' },
+      });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const first = host!.start();
+      await vi.advanceTimersByTimeAsync(0);
+      // A is held: a second call returns the same run and B is not started twice.
+      const second = host!.start();
+      expect(second).toBe(first);
+      expect(startB).not.toHaveBeenCalled();
+      releaseA();
+      await first;
+      expect(startA).toHaveBeenCalledTimes(1);
+      expect(startB).toHaveBeenCalledTimes(1);
+      // A retry is queued: a third call adds no attempt.
+      await host!.start();
+      expect(startA).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(startA).toHaveBeenCalledTimes(2);
+      await host!.start();
+      expect(startA).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(host!.records().map((record) => record.status)).toEqual(['active', 'active']);
+      expect(overlap).toBe(false);
+      expect(startB).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+      await host!.stop();
+    });
+
+    it('warns again only when the failure reason changes', async () => {
+      const start = vi
+        .fn()
+        .mockRejectedValueOnce(new Error('core not ready'))
+        .mockRejectedValueOnce(new Error('core not ready'))
+        .mockRejectedValueOnce(new Error('key rejected'))
+        .mockResolvedValue(undefined);
+      const { host, deps } = await setup([demoExtension(() => ({ start }))]);
+      const warn = vi.spyOn(deps.logger, 'warn');
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      await host!.start();
+      await vi.advanceTimersByTimeAsync(5_000 + 10_000 + 20_000);
+      expect(start).toHaveBeenCalledTimes(4);
+      const reasons = warn.mock.calls
+        .filter((call) => call[0] === 'extension start failed')
+        .map((call) => (call[1] as { reason: string }).reason);
+      expect(reasons).toEqual(['core not ready', 'key rejected']);
+      await host!.stop();
+    });
   });
 
   it('runs stop hooks and ignores their errors', async () => {
