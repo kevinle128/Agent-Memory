@@ -343,7 +343,7 @@ paths:
       tags: ["Meta · Team"]
       operationId: meta_team_create
       summary: team/create
-      description: "透明代理至内核；字段见 08-metadata-v3-api-reference.md。须 Header 双凭证。"
+      description: "透明代理；仅 System Admin 可调用，其他用户（含团队 admin）→ 403 permission_denied（Panel 在查重前拒绝，内核再校验）。owner_user_id 须等于调用方。字段见 08-metadata-v3-api-reference.md。须 Header 双凭证。"
       security: []
       parameters:
         - $ref: '#/components/parameters/TdaiServiceId'
@@ -553,7 +553,7 @@ paths:
       tags: ["Meta · Team Member"]
       operationId: meta_team-member_list
       summary: team-member/list
-      description: "分页 list；body 须 team_id。响应 items 为 TeamMemberEntity（含读时 JOIN 的 username，v3.2.2+）；仅 active 团队成员可调用。默认 joined_at DESC。须 Header 双凭证。"
+      description: "分页 list；body 须 team_id。响应 items 为 TeamMemberEntity（含读时 JOIN 的 username，v3.2.2+）；仅 active 团队成员或 System Admin 可调用。默认 joined_at DESC。须 Header 双凭证。"
       security: []
       parameters:
         - $ref: '#/components/parameters/TdaiServiceId'
@@ -583,7 +583,7 @@ paths:
       tags: ["Meta · Team Member"]
       operationId: meta_team-member_get
       summary: team-member/get
-      description: "透明代理；响应 TeamMemberEntity 含 username（v3.2.2+，读时 JOIN）。须为 team active 成员。须 Header 双凭证。"
+      description: "透明代理；响应 TeamMemberEntity 含 username（v3.2.2+，读时 JOIN）。须为 team active 成员或 System Admin。须 Header 双凭证。"
       security: []
       parameters:
         - $ref: '#/components/parameters/TdaiServiceId'

@@ -40,6 +40,8 @@ import {
 import { teamsApi, agentsApi, skillApi } from '@/lib/teamApi';
 import { knowledgeApi } from '@/lib/api/knowledge-api';
 import { useDisplayNameResolver } from '@/services/user-profile-store';
+import { useAuthStore } from '@/stores/auth';
+import { isGlobalAdmin } from '@/services/permissions';
 import { tea } from '@/lib/tea-bridge';
 import { getErrorMessage } from '@/lib/error-message';
 import './team-management-panel.css';
@@ -83,6 +85,10 @@ export default function TeamManagementPanel({
   // 只取当前 team 的 agent — agent 严格归属 team，不会跨 team 显示
   const { agents: allAgents, loading: agentsLoading } = useAgents(activeTeamId);
   const { t } = useTranslation();
+  const { auth } = useAuthStore();
+  // The `isAdmin` prop is also true for a team admin. Only the System Admin may
+  // create a team, so check the global flag that comes from auth/verify.
+  const canCreateTeam = !!auth && isGlobalAdmin(auth.user, auth.isAdmin);
   // Agent 可见性：
   //   - 全局 admin / 当前 team 的 admin(owner)：可见 team 内全部 agent
   //   - 普通成员：只能看到自己 owner（创建）的 agent
@@ -243,7 +249,7 @@ export default function TeamManagementPanel({
           team={activeTeam}
           ops={
             <>
-              {_isAdmin && (
+              {canCreateTeam && (
                 <Button onClick={() => setShowCreateTeam(true)} title={t('team.createTeam')}>
                   <AddIcon size={14} /> {t('team.createTeam')}
                 </Button>
@@ -270,7 +276,7 @@ export default function TeamManagementPanel({
         </div>
       ) : !activeTeam ? (
         <EmptyTeamState
-          onCreateTeam={_isAdmin ? () => setShowCreateTeam(true) : undefined}
+          onCreateTeam={canCreateTeam ? () => setShowCreateTeam(true) : undefined}
         />
       ) : (
         <>
@@ -358,12 +364,9 @@ export default function TeamManagementPanel({
 /**
  * 空态引导。
  *
- * 历史行为：任何已登录用户都能创建自己的第一个 team（team/create 无 admin 限制，
- * 创建者自动成为 owner），所以这里曾不区分 admin / 非 admin。
- *
- * 现行行为：前端暂时屏蔽普通用户创建 team 的入口，
- * 仅 admin 可见创建 CTA；普通用户只看到"联系管理员"提示。
- * 后端 team/create 本身仍无角色限制，此屏蔽仅在前端实现。
+ * Only the System Admin may create a team (the backend team/create rejects
+ * other callers too), so only the System Admin sees the create button.
+ * Other users see the "contact the admin" text.
  */
 function EmptyTeamState({ onCreateTeam }: { onCreateTeam?: () => void }) {
   const { t } = useTranslation();

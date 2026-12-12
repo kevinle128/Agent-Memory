@@ -1090,6 +1090,7 @@ upsert 知识明细（幂等）。
 | `POST /team/list` | 按 user 列出其所属 team |
 
 **create 请求体**：`name`、`owner_user_id`、`description?`、`status?`(active/archived)、`metadata_json?`。
+**create 调用方**：仅 System Admin；其他用户（含团队 admin）返回 403 `permission_denied`。`owner_user_id` 必须等于调用方自己。
 **update 请求体**：`team_id`、`name?`、`description?`、`status?`、`metadata_json?`（owner 传入被 strip）。
 **list 请求体**：`user_id`/`user_key`(二选一) + `name?` + 分页。
 
@@ -1102,8 +1103,8 @@ upsert 知识明细（幂等）。
 | `POST /team-member/add` | 加成员 |
 | `POST /team-member/remove` | 移除成员 |
 | `POST /team-member/update-role` | 改成员角色（admin / member / service） |
-| `POST /team-member/list` | 成员列表 |
-| `POST /team-member/get` | 单查成员 |
+| `POST /team-member/list` | 成员列表（active 成员或 System Admin） |
+| `POST /team-member/get` | 单查成员（active 成员或 System Admin） |
 
 **add 请求体**：`team_id`、`user_id`、`role?`(admin/member/reviewer/service)、`status?`。
 **update-role 请求体**：`team_id`、`user_id`、`role`（`admin`、`member` 或 `service`；`service` 成员的 Device 只在账号用尽前使用共享账号，从不刷新登录，也不能添加账号）。调用者须是团队的 active admin 或 System Admin（System Admin 不必是成员）。成功返回该 TeamMember。`403 permission_denied`：团队创建者（"cannot change team owner role"）、调用者自己（"cannot change your own role"）、调用者无权；`404 member_not_found`：目标不是该团队的 active 成员；未知 `role` 返回 `400`。

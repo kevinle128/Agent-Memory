@@ -43,6 +43,9 @@ export interface ExtensionHost {
 const ID_PATTERN = /^[a-z0-9-]+$/;
 const REASON_MAX = 300;
 const STOP_TIMEOUT_MS = 5000;
+// A start hook that failed is tried again with a doubling delay until it succeeds or the host stops.
+const START_RETRY_INITIAL_MS = 5000;
+const START_RETRY_MAX_MS = 60_000;
 const SECRET_FIELDS = new Set([
   'ud',
   'user_key',
@@ -117,6 +120,32 @@ export function createExtensionHost(input: {
   const meta = createMetaFacade(deps);
   const runtimes = new Map<string, Runtime>();
   const inProgress = new Set<string>();
+  // Set once stop begins: no new start attempt runs and no record turns active after that.
+  let stopping = false;
+  const retryTimers = new Map<string, NodeJS.Timeout>();
+  // At most one start attempt per extension runs at a time.
+  let startRun: Promise<void> | undefined;
+  const startAttempts = new Map<string, Promise<void>>();
+  // Extensions whose stop hook already ran. A start that finishes later must be stopped again.
+  const stopped = new Set<string>();
+
+  async function runStopHook(runtime: Runtime): Promise<void> {
+    const stop = runtime.hooks?.stop;
+    if (!stop) return;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        stop.call(runtime.hooks),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('stop timed out')), STOP_TIMEOUT_MS);
+        }),
+      ]);
+    } catch (err) {
+      deps.logger.warn('extension stop failed', { ext: runtime.record.id, reason: shortReason(err) });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 
   function fail(id: string, reason: string, base?: Partial<ExtensionRecord>): Runtime {
     deps.logger.error('extension failed', { ext: id, reason });
@@ -329,6 +358,52 @@ export function createExtensionHost(input: {
 
   for (const id of selected) load(id);
 
+  function runStartAttempt(runtime: Runtime, attempt: number, lastReason?: string): Promise<void> {
+    const id = runtime.record.id;
+    const start = runtime.hooks!.start!;
+    const run = (async () => {
+      try {
+        await start.call(runtime.hooks);
+        if (stopping) {
+          // Stop gave up waiting and ran the stop hook already: free what this late start created.
+          if (stopped.has(id)) await runStopHook(runtime);
+          return;
+        }
+        const queued = retryTimers.get(id);
+        if (queued) {
+          clearTimeout(queued);
+          retryTimers.delete(id);
+        }
+        if (attempt > 1) {
+          runtime.record.status = 'active';
+          delete runtime.record.reason;
+          deps.logger.info('extension started after retry', { ext: id, attempts: attempt });
+        }
+      } catch (err) {
+        if (stopping) return;
+        const reason = shortReason(err);
+        runtime.record.status = 'degraded';
+        runtime.record.reason = reason;
+        // A long outage must not fill the log: warn on the first failure and when the reason changes.
+        if (reason !== lastReason) deps.logger.warn('extension start failed', { ext: id, reason, attempt });
+        const delay = Math.min(START_RETRY_INITIAL_MS * 2 ** (attempt - 1), START_RETRY_MAX_MS);
+        retryTimers.set(
+          id,
+          setTimeout(() => {
+            retryTimers.delete(id);
+            if (!stopping) void runStartAttempt(runtime, attempt + 1, reason);
+          }, delay),
+        );
+      }
+    })();
+    startAttempts.set(id, run);
+    // The attempt never rejects, so this chain cannot leak a rejection.
+    void run.finally(() => {
+      if (startAttempts.get(id) === run) startAttempts.delete(id);
+    });
+    return run;
+  }
+
   const records = (): ExtensionRecord[] => selected.map((id) => runtimes.get(id)!.record);
 
   if (deps.config.extensions.strict) {
@@ -372,36 +447,36 @@ export function createExtensionHost(input: {
         app.route(`/ext/${runtime.record.id}`, runtime.pages);
       }
     },
-    async start() {
-      for (const runtime of runtimes.values()) {
-        const start = runtime.hooks?.start;
-        if (runtime.record.status === 'failed' || !start) continue;
-        try {
-          await start.call(runtime.hooks);
-        } catch (err) {
-          runtime.record.status = 'degraded';
-          runtime.record.reason = shortReason(err);
-          deps.logger.warn('extension start failed', { ext: runtime.record.id, reason: runtime.record.reason });
+    start() {
+      // Every call returns the first run, so a second call never starts an extension again.
+      startRun ??= (async () => {
+        for (const runtime of runtimes.values()) {
+          if (stopping) break;
+          if (runtime.record.status === 'failed' || !runtime.hooks?.start) continue;
+          await runStartAttempt(runtime, 1);
         }
-      }
+      })();
+      return startRun;
     },
     async stop() {
+      stopping = true;
+      for (const timer of retryTimers.values()) clearTimeout(timer);
+      retryTimers.clear();
+      // A start attempt still running may create timers. Wait for it so the stop hooks below clean them up.
+      if (startAttempts.size > 0) {
+        let waitTimer: NodeJS.Timeout | undefined;
+        await Promise.race([
+          Promise.all([...startAttempts.values()]),
+          new Promise<void>((resolve) => {
+            waitTimer = setTimeout(resolve, STOP_TIMEOUT_MS);
+          }),
+        ]);
+        clearTimeout(waitTimer);
+      }
       for (const runtime of runtimes.values()) {
-        const stop = runtime.hooks?.stop;
-        if (!stop) continue;
-        let timer: NodeJS.Timeout | undefined;
-        try {
-          await Promise.race([
-            stop.call(runtime.hooks),
-            new Promise<never>((_, reject) => {
-              timer = setTimeout(() => reject(new Error('stop timed out')), STOP_TIMEOUT_MS);
-            }),
-          ]);
-        } catch (err) {
-          deps.logger.warn('extension stop failed', { ext: runtime.record.id, reason: shortReason(err) });
-        } finally {
-          clearTimeout(timer);
-        }
+        if (!runtime.hooks?.stop) continue;
+        stopped.add(runtime.record.id);
+        await runStopHook(runtime);
       }
     },
   };

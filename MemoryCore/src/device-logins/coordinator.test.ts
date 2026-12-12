@@ -228,6 +228,16 @@ describe("refresh coordinator", () => {
     expect(h.store.getAccount(ID)?.state).toBe("fresh");
   });
 
+  it("logs a warning and takes no lease when a due account has no online device of its Team", async () => {
+    const h = await harness();
+    await h.seed();
+    const warn = vi.spyOn((h.coord as unknown as { deps: { log: { warn(m: string): void } } }).deps.log, "warn");
+    await h.due();
+    expect(warn).toHaveBeenCalledWith(`device-logins: refresh due account=${ID} has no online device of its Team`);
+    expect(h.store.openLeases()).toEqual([]);
+    expect(h.asked()).toEqual([]);
+  });
+
   it("does not ask when the pool holds no refresh token for the account", async () => {
     const h = await harness();
     await h.seed();

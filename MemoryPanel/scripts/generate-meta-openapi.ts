@@ -53,10 +53,10 @@ function panelDescription(action: string): string {
     return '透明代理；team_id 仅 system_admin 可省略（实例级 list）。可选 user_ids、username（精确匹配）过滤。响应 UserPublic 含 username。';
   }
   if (action === 'team-member/list') {
-    return '分页 list；body 须 team_id。响应 items 为 TeamMemberEntity（含读时 JOIN 的 username，v3.2.2+）；仅 active 团队成员可调用。默认 joined_at DESC。须 Header 双凭证。';
+    return '分页 list；body 须 team_id。响应 items 为 TeamMemberEntity（含读时 JOIN 的 username，v3.2.2+）；仅 active 团队成员或 System Admin 可调用。默认 joined_at DESC。须 Header 双凭证。';
   }
   if (action === 'team-member/get') {
-    return '透明代理；响应 TeamMemberEntity 含 username（v3.2.2+，读时 JOIN）。须为 team active 成员。须 Header 双凭证。';
+    return '透明代理；响应 TeamMemberEntity 含 username（v3.2.2+，读时 JOIN）。须为 team active 成员或 System Admin。须 Header 双凭证。';
   }
   if (action === 'team-member/add') {
     return '透明代理；团队 admin。禁对自己 add、禁 demote owner。响应 TeamMemberEntity **不含** username（v3.2.2+）；添加后请 team-member/list 获取展示名。v3.2.3+：active 同 role 重复 add → 409 member_already_exists。';
@@ -66,6 +66,9 @@ function panelDescription(action: string): string {
   }
   if (action === 'team-member/update-role') {
     return '透明代理；团队 admin 或 System Admin。body：team_id、user_id、role（admin | member）。禁改团队创建者与调用者自己的角色。须 Header 双凭证。';
+  }
+  if (action === 'team/create') {
+    return '透明代理；仅 System Admin 可调用，其他用户（含团队 admin）→ 403 permission_denied（Panel 在查重前拒绝，内核再校验）。owner_user_id 须等于调用方。字段见 08-metadata-v3-api-reference.md。须 Header 双凭证。';
   }
   if (action === 'team/update') {
     return '透明代理；team owner 或 admin。不可改 owner_user_id（传入静默忽略）。字段见 08-metadata-v3-api-reference.md。须 Header 双凭证。';

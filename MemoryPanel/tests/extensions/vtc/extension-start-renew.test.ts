@@ -40,6 +40,38 @@ describe('vtc extension start', () => {
     await host.stop();
   });
 
+  it('recovers a start that failed while Core was not ready and renews a due key', async () => {
+    const core = createFakeCore();
+    core.seedAdmin();
+    const user = core.seedUser({ username: 'one' });
+    const expiresAt = new Date(Date.now() + 45_000);
+    const key = core.seedKey(user.user_id, { name: 'paseo:mac', expiresAt: expiresAt.toISOString() });
+    core.addSession(user.user_id, new Date(expiresAt.getTime() - DAY_MS));
+    const { host, app } = await buildVtcApp({
+      core,
+      prepare: (dir) => writeExtensionFile(dir, 'devices', {
+        version: 1,
+        devices: [dueDevice({ coreUserId: user.user_id, keyId: key.key_id, expiresAt: expiresAt.toISOString() })],
+      }),
+    });
+    // The first verify fails like an unreachable Core. The next call works.
+    core.failNext('auth/verify');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    await host.start();
+    expect(host.records()[0]).toMatchObject({ status: 'degraded' });
+    const before = await (await app.request('/api/v1/extensions')).json();
+    expect(before.extensions[0]).toMatchObject({ id: 'vtc', status: 'degraded' });
+    await vi.advanceTimersByTimeAsync(5_000);
+    vi.useRealTimers();
+    await vi.waitFor(() => {
+      const held = core.keysOf(user.user_id).find((item) => item.key_id === key.key_id);
+      expect(held?.expires_at).toBe(new Date(expiresAt.getTime() + 7 * DAY_MS).toISOString());
+    });
+    const after = await (await app.request('/api/v1/extensions')).json();
+    expect(after.extensions[0]).toMatchObject({ id: 'vtc', status: 'active' });
+    await host.stop();
+  });
+
   it('renews a due device key after a successful start', async () => {
     const core = createFakeCore();
     core.seedAdmin();
