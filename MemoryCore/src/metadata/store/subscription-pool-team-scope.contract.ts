@@ -453,6 +453,98 @@ export function runSubscriptionPoolTeamScopeContract(
       });
     });
 
+    describe("user limit", () => {
+      const week = (used_pct: number) => ({ windows: [{ name: "seven_day", model_scope: null, used_pct, resets_at: Date.now() + 3_600_000, observed_at: Date.now(), source: "t" }] });
+      const exchange = (providerAccountId: string) => adapter.exchangeCode.mockResolvedValueOnce(tokens({ providerAccountId, accountLabel: providerAccountId }));
+      const setLimit = (key: string, account_id: string, user_limit_pct: unknown) => pool(key, "account/update", { account_id, user_limit_pct });
+
+      it("a team admin and the System Admin set it; a member and another team cannot; the view reports usage and reached", async () => {
+        const { accountA } = await twoTeamPools();
+        expect(accountA.user_limit_pct).toBe(100);
+        await store.updateSubscriptionAccount(accountA.account_id, { usage: week(84) });
+        const byMember = await setLimit("usr-a-member-key", accountA.account_id, 80);
+        expect(byMember.status).toBe(403);
+        expect(byMember.body.message).toContain("permission_denied");
+        expect((await setLimit("usr-b-admin-key", accountA.account_id, 80)).status).toBe(404);
+        expect((await setLimit("usr-outsider-key", accountA.account_id, 80)).status).toBe(404);
+        const set = await setLimit("usr-a-admin-key", accountA.account_id, 80);
+        expect(set.status).toBe(200);
+        expect(set.body.data).toMatchObject({ user_limit_pct: 80, user_usage_pct: 84, user_limit_reached: true });
+        expect((await setLimit("usr-root-key", accountA.account_id, 90)).body.data).toMatchObject({ user_limit_pct: 90, user_limit_reached: false });
+        expect((await statusOf(TEAM_A)).accounts[0]).toMatchObject({ user_limit_pct: 90, user_usage_pct: 84, user_limit_reached: false });
+      });
+
+      it("never reports reached at a limit of 100, and reports no usage without a weekly window", async () => {
+        const { accountA } = await twoTeamPools();
+        await store.updateSubscriptionAccount(accountA.account_id, { usage: week(100) });
+        expect((await statusOf(TEAM_A)).accounts[0]).toMatchObject({ user_limit_pct: 100, user_usage_pct: 100, user_limit_reached: false });
+        await store.updateSubscriptionAccount(accountA.account_id, { usage: { windows: [] } });
+        expect((await statusOf(TEAM_A)).accounts[0]).toMatchObject({ user_usage_pct: null, user_limit_reached: false });
+      });
+
+      it("rejects a value outside 50-100 with invalid_user_limit", async () => {
+        const { accountA } = await twoTeamPools();
+        for (const value of [49, 101, 75.5, 0]) {
+          const reply = await setLimit("usr-a-admin-key", accountA.account_id, value);
+          expect(reply.status).toBe(400);
+          expect(reply.body.message).toContain("invalid_user_limit");
+        }
+        expect((await store.getSubscriptionAccount(accountA.account_id))?.user_limit_pct).toBe(100);
+      });
+
+      it("refuses to set it on an Only me account, which shows a limit of 100 and never reaches it", async () => {
+        await svc.enableSubscriptionPool(TEAM_A, "claude", AGENTS);
+        const started = await pool("usr-a-member-key", "account/oauth-start", { team_id: TEAM_A, provider: "claude" });
+        exchange("member-own");
+        const login = await pool("usr-a-member-key", "account/oauth-complete", { team_id: TEAM_A, provider: "claude", state: started.body.data.state, code: "code-1" });
+        const owned = login.body.data.account_id as string;
+        await store.updateSubscriptionAccount(owned, { usage: week(99) });
+        for (const key of ["usr-a-member-key", "usr-root-key"]) {
+          const reply = await setLimit(key, owned, 60);
+          expect(reply.status).toBe(403);
+          expect(reply.body.message).toContain("permission_denied");
+        }
+        const seen = await pool("usr-a-member-key", "status", { team_id: TEAM_A, provider: "claude" });
+        expect(seen.body.data.providers[0].accounts.find((a: { account_id: string }) => a.account_id === owned)).toMatchObject({ user_limit_pct: 100, user_usage_pct: 99, user_limit_reached: false });
+      });
+    });
+
+    describe("service member", () => {
+      const update = (key: string, userId: string, role: string) => call("/v3/meta/", key, "team-member/update-role", { team_id: TEAM_A, user_id: userId, role });
+
+      it("a team admin and the System Admin make a member a service member and back", async () => {
+        expect((await update("usr-a-admin-key", "usr-a-member", "service")).body.data).toMatchObject({ role: "service" });
+        expect((await update("usr-root-key", "usr-a-member", "member")).body.data).toMatchObject({ role: "member" });
+        expect((await update("usr-root-key", "usr-a-member", "service")).status).toBe(200);
+        expect((await update("usr-a-member-key", "usr-a-member", "admin")).status).toBe(403);
+      });
+
+      it("team-member/add accepts the service role", async () => {
+        const reply = await call("/v3/meta/", "usr-a-admin-key", "team-member/add", { team_id: TEAM_A, user_id: "usr-outsider", role: "service" });
+        expect(reply.status).toBe(200);
+        expect((await store.getTeamMember(TEAM_A, "usr-outsider"))?.role).toBe("service");
+      });
+
+      it("cannot start or finish a login to add an account, even as an Only me account", async () => {
+        await svc.enableSubscriptionPool(TEAM_A, "claude", AGENTS);
+        const started = await pool("usr-a-member-key", "account/oauth-start", { team_id: TEAM_A, provider: "claude" });
+        expect(started.status).toBe(200);
+        await update("usr-a-admin-key", "usr-a-member", "service");
+        const refused = await pool("usr-a-member-key", "account/oauth-start", { team_id: TEAM_A, provider: "claude" });
+        expect(refused.status).toBe(403);
+        expect(refused.body.message).toContain("permission_denied");
+        const finished = await pool("usr-a-member-key", "account/oauth-complete", { team_id: TEAM_A, provider: "claude", state: started.body.data.state, code: "code-1" });
+        expect(finished.status).toBe(403);
+        expect(adapter.exchangeCode).not.toHaveBeenCalled();
+      });
+
+      it("still sees the pool status", async () => {
+        await svc.enableSubscriptionPool(TEAM_A, "claude", AGENTS);
+        await update("usr-a-admin-key", "usr-a-member", "service");
+        expect((await pool("usr-a-member-key", "status", { team_id: TEAM_A, provider: "claude" })).status).toBe(200);
+      });
+    });
+
     describe("Only me accounts", () => {
       const exchange = (providerAccountId: string) => adapter.exchangeCode.mockResolvedValueOnce(tokens({ providerAccountId, accountLabel: providerAccountId }));
       type Row = { account_id: string; owner_user_id: string | null; owner_name: string | null };

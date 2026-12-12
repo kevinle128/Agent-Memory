@@ -8,6 +8,9 @@ import type { UpstreamMode } from "../types.js";
 /** Threshold of an account when no valid stored value is known. */
 export const DEFAULT_ACCOUNT_THRESHOLD_PCT = 95;
 
+/** User limit of an account when none is stored: users may use the whole weekly quota. */
+export const DEFAULT_ACCOUNT_USER_LIMIT_PCT = 100;
+
 const MIN_ACCOUNT_THRESHOLD_PCT = 50;
 const MAX_ACCOUNT_THRESHOLD_PCT = 100;
 

@@ -239,6 +239,11 @@ export function runSubscriptionPoolMigrationContract(name: string, harness: Pool
       expect((await store.listSubscriptionAccounts()).map((a) => a.threshold_pct)).toEqual([80, 80, 80]);
     });
 
+    it("gives every existing account a user limit of 100 when the column is added", async () => {
+      const { store } = await migrated(legacySeed([team("team-def", "default")]));
+      expect((await store.listSubscriptionAccounts()).map((a) => a.user_limit_pct)).toEqual([100, 100, 100]);
+    });
+
     it("uses 95 when no global threshold is stored", async () => {
       const { store } = await migrated(legacySeed([team("team-def", "default")]));
       expect((await store.listSubscriptionAccounts()).map((a) => a.threshold_pct)).toEqual([95, 95, 95]);

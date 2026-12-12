@@ -173,6 +173,20 @@
   background: var(--tea-color-bg-error-default, #e54545);
 }
 
+._memory-pool-fill--service {
+  background: #7a3cff;
+}
+
+._memory-pool-tag--service {
+  background: #f1eaff;
+  border-color: #d9c7ff;
+  color: #7a3cff;
+}
+
+._memory-pool-mark._memory-pool-mark--user {
+  background: #7a3cff;
+}
+
 ._memory-pool-mark {
   position: absolute;
   top: -3px;

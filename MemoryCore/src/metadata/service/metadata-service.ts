@@ -142,6 +142,7 @@ import {
   type RefreshResult,
 } from "../../subscription-pool/token-refresher.js";
 import { tokenFingerprint } from "../../subscription-pool/token-fingerprint.js";
+import { userLimitReached, weeklyUserUsagePct } from "../../subscription-pool/weekly-user-usage.js";
 import { checkAccountUsage, type UsageCheckResult } from "../../subscription-pool/usage-check.js";
 import {
   DEFAULT_GROUP_NAME,
@@ -1132,7 +1133,7 @@ export class MetadataService {
    * Changes the role of an active member between admin and member. The caller is an active admin of the team or
    * the System Admin (who need not be a member). The team owner and the caller's own role cannot change.
    */
-  async updateTeamMemberRoleForCaller(teamId: string, userId: string, role: "admin" | "member", ctx: V3AuthContext): Promise<TeamMemberEntity> {
+  async updateTeamMemberRoleForCaller(teamId: string, userId: string, role: "admin" | "member" | "service", ctx: V3AuthContext): Promise<TeamMemberEntity> {
     await this.assertCanManageTeamPool(ctx, teamId);
     const team = await this.getTeamById(teamId);
     if (!team) throw new MetadataError("team_not_found", `team not found: ${teamId}`);
@@ -2466,6 +2467,9 @@ export class MetadataService {
   ): Record<string, unknown> {
     const owner = account.owner_user_id;
     const showOwner = owner !== null && (owner === viewer.userId || viewer.isSystemAdmin === true);
+    // The User limit is about shared accounts: an "Only me" account has none.
+    const userUsagePct = weeklyUserUsagePct(account, Date.now());
+    const userLimitPct = owner === null ? account.user_limit_pct : 100;
     return {
       owner_user_id: showOwner ? owner : null,
       owner_name: showOwner && viewer.isSystemAdmin === true ? viewer.ownerNames?.get(owner) ?? null : null,
@@ -2488,6 +2492,9 @@ export class MetadataService {
       last_error: account.last_error,
       active_sessions: account.active_sessions,
       threshold_pct: account.threshold_pct,
+      user_limit_pct: userLimitPct,
+      user_usage_pct: userUsagePct,
+      user_limit_reached: owner === null && userLimitReached(userUsagePct, userLimitPct),
       version: account.version,
       created_at: account.created_at,
       updated_at: account.updated_at,
@@ -2545,6 +2552,46 @@ export class MetadataService {
     if (Number.isInteger(stored) && stored >= 50 && stored <= 100) return stored;
     if (!this._configParams) return 95;
     return this._configParams.getEffectiveInt("subscription_pool", "threshold_pct");
+  }
+
+  /** The User limit is an integer from 50 to 100. */
+  private assertUserLimitPct(value: unknown): number {
+    if (typeof value !== "number" || !Number.isInteger(value) || value < 50 || value > 100) {
+      throw new MetadataError("invalid_user_limit", "user_limit_pct must be an integer from 50 to 100");
+    }
+    return value;
+  }
+
+  /**
+   * Loads an account for a User limit change. A caller who cannot see the account gets `account_not_found`; a caller
+   * who sees it but may not manage it gets `permission_denied`.
+   */
+  async requireTeamPoolAccountForUserLimit(ctx: V3AuthContext, accountId: string): Promise<SubscriptionAccountEntity> {
+    await this.requireTeamPoolAccount(ctx, accountId, "view");
+    try {
+      return await this.requireTeamPoolAccount(ctx, accountId, "manage");
+    } catch (e) {
+      if (e instanceof MetadataError && e.code === "account_not_found") {
+        throw new MetadataError("permission_denied", "only an admin of the team can set the user limit");
+      }
+      throw e;
+    }
+  }
+
+  /** The caller may set the User limit of this account: it must be a shared account (the caller already passed `manage`). */
+  assertCanSetUserLimit(account: SubscriptionAccountEntity, value: unknown): void {
+    this.assertUserLimitPct(value);
+    if (account.owner_user_id !== null) {
+      throw new MetadataError("permission_denied", "an Only me account has no user limit");
+    }
+  }
+
+  /** A service member cannot add accounts to the pool: its Devices never refresh a login. */
+  async assertNotServiceMember(ctx: V3AuthContext, teamId: string): Promise<void> {
+    const member = ctx.userId ? await this.store.getTeamMember(this.requirePoolTeamId(teamId), ctx.userId) : null;
+    if (member?.status === "active" && member.role === "service") {
+      throw new MetadataError("permission_denied", "a service member cannot add accounts");
+    }
   }
 
   private assertThresholdPct(value: unknown): number {
@@ -2893,7 +2940,7 @@ export class MetadataService {
 
   async updateSubscriptionAccount(
     accountId: string,
-    patch: { display_name?: string; enabled?: boolean; status?: SubscriptionAccountStatus; threshold_pct?: number; owner_user_id?: string | null },
+    patch: { display_name?: string; enabled?: boolean; status?: SubscriptionAccountStatus; threshold_pct?: number; user_limit_pct?: number; owner_user_id?: string | null },
     expectedVersion?: number,
     viewer: V3AuthContext | null = null,
   ): Promise<Record<string, unknown>> {

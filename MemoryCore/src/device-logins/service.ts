@@ -18,7 +18,7 @@ import type { DeviceLoginConfig } from "./config.js";
 import { RefreshCoordinator, type RefreshStoreResult } from "./coordinator.js";
 import { readRefreshedLogin } from "./login-blob.js";
 import { clientMessageSchema, type ClientMessage, type ServerMessage } from "./messages.js";
-import { accountExhausted, sameTokenPair } from "./pool-accounts.js";
+import { accountExhausted, accountUserLimitReached, sameTokenPair } from "./pool-accounts.js";
 import type { PoolPort } from "./pool-port.js";
 import { DeviceRegistry, type DeviceConnection, type SessionCounts, type ToolName } from "./registry.js";
 import type { RefreshKeys } from "./refresh-keys.js";
@@ -76,6 +76,11 @@ export class DeviceLoginService {
   private readonly knownVersions = new Map<string, number>();
   /** The `exhausted_until` each Exhausted account was already moved off for, so one episode moves its Devices once. */
   private readonly movedOff = new Map<string, number>();
+  /**
+   * Devices that were moved from an account above the User limit to an Exhausted account, by `device:tool`. They
+   * wait there for an account under the limit; the Exhausted sweep leaves them alone, so they do not move back.
+   */
+  private readonly parked = new Map<string, { deviceId: string; tool: ToolName; accountId: string }>();
   /**
    * Devices whose live session counts Core has seen since the connect. Until then Core cannot tell an idle Device
    * from a busy one, so it moves none of them to an "Only me" account.
@@ -517,12 +522,14 @@ export class DeviceLoginService {
       if (!this.toolsOf(deviceId).includes(p.tool)) continue;
       const mine = this.served(p.accountId, userId);
       if (p.manual) {
-        const failure = mine ? this.assigner.moveFailure(mine) : "account_not_found";
+        const failure = mine
+          ? this.assigner.moveFailure(mine) ?? (this.assigner.blockedByUserLimit(mine, userId) ? "account_user_limit" : null)
+          : "account_not_found";
         if (failure || !mine) {
           this.store.clearPendingMove(deviceId, p.tool);
           this.registry.send(deviceId, { type: "move-rejected", tool: p.tool, reason: failure ?? "account_not_found" });
         } else this.sendUse(deviceId, p.tool, mine, p.deliveryId);
-      } else if (mine && this.assigner.usable(mine)) {
+      } else if (mine && this.assigner.usableFor(mine, userId)) {
         this.sendUse(deviceId, p.tool, mine, p.deliveryId);
       } else {
         const r = this.assigner.assign(deviceId, userId, p.tool);
@@ -713,11 +720,107 @@ export class DeviceLoginService {
       for (const row of this.store.assignmentsOfAccount(account.id)) {
         if (!this.registry.isOnline(row.deviceId, now) || !this.toolsOf(row.deviceId).includes(row.tool)) continue;
         const device = this.store.getDevice(row.deviceId);
-        if (!device) continue;
+        if (!device || this.parked.has(`${row.deviceId}:${row.tool}`)) continue;
         const next = this.assigner.assign(row.deviceId, device.userId, row.tool);
         if (next.kind === "use") this.sendUse(row.deviceId, row.tool, next.account, next.deliveryId);
         this.registry.send(row.deviceId, { type: "reassign", tool: row.tool, account: account.id, reset_at: account.exhaustedUntilMs });
       }
+    }
+  }
+
+  /**
+   * An account above its User limit is kept for service members. A Device of another user that is bound to it
+   * moves to an account under the limit when one is usable. With none, the Device is parked on the Exhausted
+   * account that frees up first (the provider then refuses the user); with no Exhausted account either, it keeps
+   * its account. A Device with a move to another account pending already has its answer. Parked Devices move on
+   * as soon as an account under the limit is usable. An Exhausted account is the business of `moveOffExhausted`.
+   */
+  moveOffUserLimit(): void {
+    const now = Date.now();
+    this.releaseParked(now);
+    for (const account of this.store.listAccounts()) {
+      if (!accountUserLimitReached(account, now) || accountExhausted(account, now)) continue;
+      // Devices bound to the account, and Devices with a move to it not confirmed yet (a late ack would bind them).
+      const targets = new Map<string, { deviceId: string; tool: ToolName }>();
+      for (const r of [...this.store.assignmentsOfAccount(account.id), ...this.store.pendingMovesOfAccount(account.id)]) {
+        targets.set(`${r.deviceId}:${r.tool}`, { deviceId: r.deviceId, tool: r.tool });
+      }
+      for (const { deviceId, tool } of targets.values()) {
+        if (!this.registry.isOnline(deviceId, now) || !this.toolsOf(deviceId).includes(tool)) continue;
+        const device = this.store.getDevice(deviceId);
+        if (!device || this.assigner.isService(device.userId)) continue;
+        const pending = this.store.getPendingMove(deviceId, tool);
+        if (pending && pending.accountId !== account.id && this.pendingStillValid(deviceId, tool, device.userId, pending)) continue;
+        if (this.assigner.usableAccountsFor(device.userId, tool).length > 0) {
+          const next = this.assigner.assign(deviceId, device.userId, tool);
+          if (next.kind === "use") this.sendUse(deviceId, tool, next.account, next.deliveryId);
+          continue;
+        }
+        // Only a bound Device is parked; a first assignment with no usable account is told none.
+        const bound = this.store.getAssignments(deviceId).some((r) => r.tool === tool);
+        const fallback = bound ? this.assigner.exhaustedFallbackFor(device.userId, tool) : null;
+        if (fallback) {
+          this.parked.set(`${deviceId}:${tool}`, { deviceId, tool, accountId: fallback.id });
+          this.sendUse(deviceId, tool, fallback, this.assigner.moveTo(deviceId, tool, fallback).deliveryId);
+          continue;
+        }
+        this.retireStaleMove(deviceId, tool, device.userId);
+      }
+    }
+  }
+
+  /**
+   * No account under the limit and no Exhausted account: the Device keeps its confirmed account. A pending move to
+   * another account is no longer valid, so a late ack must not bind it: the Device is sent back to its confirmed
+   * account with a new delivery (it may already have applied the old one). Without a confirmed account that is
+   * enabled and has a working login it is told none.
+   */
+  private retireStaleMove(deviceId: string, tool: ToolName, userId: string): void {
+    const pending = this.store.getPendingMove(deviceId, tool);
+    if (!pending) return;
+    const usedId = this.store.getAssignments(deviceId).find((r) => r.tool === tool)?.accountId;
+    if (pending.accountId === usedId) return;
+    // The confirmed account must still have a working login, or the Device is told none.
+    const used = usedId ? this.served(usedId, userId) : null;
+    if (used && !this.assigner.moveFailure(used)) {
+      this.sendUse(deviceId, tool, used, this.assigner.moveTo(deviceId, tool, used).deliveryId);
+      return;
+    }
+    const r = this.assigner.assign(deviceId, userId, tool);
+    if (r.kind === "use") this.sendUse(deviceId, tool, r.account, r.deliveryId);
+    else this.registry.send(deviceId, { type: "assign-none", tool, earliest_reset_at: r.earliestResetAt });
+  }
+
+  /**
+   * Whether a pending move still has a destination this user may get: a parking move (left to `releaseParked`),
+   * a manual move to an account that passes `move`'s checks, or an automatic move to an account usable for the user.
+   */
+  private pendingStillValid(deviceId: string, tool: ToolName, userId: string, pending: { accountId: string; manual: boolean }): boolean {
+    if (this.parked.get(`${deviceId}:${tool}`)?.accountId === pending.accountId) return true;
+    const dest = this.store.getAccount(pending.accountId);
+    if (!dest) return false;
+    if (pending.manual) return !this.assigner.moveFailure(dest) && !this.assigner.blockedByUserLimit(dest, userId);
+    return this.assigner.usableFor(dest, userId);
+  }
+
+  /** A parked Device leaves its Exhausted account for an account under the limit; a stale entry is dropped. */
+  private releaseParked(now: number): void {
+    for (const [key, p] of [...this.parked]) {
+      const account = this.store.getAccount(p.accountId);
+      const device = this.store.getDevice(p.deviceId);
+      const here = this.store.getAssignments(p.deviceId).find((r) => r.tool === p.tool)?.accountId === p.accountId
+        || this.store.getPendingMove(p.deviceId, p.tool)?.accountId === p.accountId;
+      // The parking account must still serve the user and pass `exhaustedFallbackFor`'s checks, or another is chosen.
+      if (!account || !device || !here || !accountExhausted(account, now)
+        || this.assigner.moveFailure(account) || !this.store.pool.serves(device.userId, account)) {
+        this.parked.delete(key);
+        continue;
+      }
+      if (!this.registry.isOnline(p.deviceId, now) || this.assigner.usableAccountsFor(device.userId, p.tool).length === 0) continue;
+      const next = this.assigner.assign(p.deviceId, device.userId, p.tool);
+      if (next.kind !== "use") continue;
+      this.parked.delete(key);
+      this.sendUse(p.deviceId, p.tool, next.account, next.deliveryId);
     }
   }
 
@@ -802,6 +905,7 @@ export class DeviceLoginService {
     }
     await this.syncPool();
     await this.moveOffExhausted();
+    this.moveOffUserLimit();
     this.reconcileOwnedAccounts();
   }
 }

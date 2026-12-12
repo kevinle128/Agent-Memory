@@ -5,7 +5,7 @@ export type ExtPageId = `ext.${string}.${string}`;
 export type ExtensionLang = 'en-US' | 'zh-CN' | 'vi-VN';
 
 export interface MenuVisibilityContext {
-  userRole: 'admin' | 'member' | 'reviewer' | null;
+  userRole: 'admin' | 'member' | 'reviewer' | 'service' | null;
   isSystemAdmin: boolean;
   historyVisible: boolean;
   analyticsVisible: boolean;

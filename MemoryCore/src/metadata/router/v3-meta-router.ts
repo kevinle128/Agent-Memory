@@ -511,17 +511,22 @@ const routeTable: Record<string, Handler> = {
   [`${V3_PREFIX}/subscription-pool/account/oauth-start`]: bind(S.subscriptionPoolOAuthStartSchema, async (d, c, s) => {
     // Any active member may add an account; the server forces "Only me" for a caller who may not share.
     await s.assertCanViewTeamPool(c, d.team_id);
+    await s.assertNotServiceMember(c, d.team_id);
     return s.startSubscriptionOAuth(d.team_id, d.provider, requireCallerUserId(c));
   }),
   [`${V3_PREFIX}/subscription-pool/account/oauth-complete`]: bind(S.subscriptionPoolOAuthCompleteSchema, async (d, c, s) => {
     await s.assertCanViewTeamPool(c, d.team_id);
+    await s.assertNotServiceMember(c, d.team_id);
     const { only_me, ...input } = d;
     return s.completeSubscriptionOAuth(input, requireCallerUserId(c), await s.resolveOnlyMe(c, d.team_id, only_me), c);
   }),
   [`${V3_PREFIX}/subscription-pool/account/update`]: bind(S.subscriptionPoolAccountUpdateSchema, async (d, c, s) => {
-    const account = await s.requireTeamPoolAccount(c, d.account_id, "manage");
+    const account = d.user_limit_pct === undefined
+      ? await s.requireTeamPoolAccount(c, d.account_id, "manage")
+      : await s.requireTeamPoolAccountForUserLimit(c, d.account_id);
+    if (d.user_limit_pct !== undefined) s.assertCanSetUserLimit(account, d.user_limit_pct);
     const owner_user_id = await s.resolveOwnerChange(c, account, d.only_me);
-    return s.updateSubscriptionAccount(d.account_id, { display_name: d.display_name, enabled: d.enabled, status: d.status, threshold_pct: d.threshold_pct, owner_user_id }, d.expected_version, c);
+    return s.updateSubscriptionAccount(d.account_id, { display_name: d.display_name, enabled: d.enabled, status: d.status, threshold_pct: d.threshold_pct, user_limit_pct: d.user_limit_pct, owner_user_id }, d.expected_version, c);
   }),
   [`${V3_PREFIX}/subscription-pool/account/delete`]: bind(S.subscriptionPoolAccountDeleteSchema, async (d, c, s) => {
     await s.requireTeamPoolAccount(c, d.account_id, "manage");
@@ -614,6 +619,7 @@ function mapErrorCode(code: string): number {
     case "GROUP_TYPE_MISMATCH":
     case "POOL_REJECTS_UPSTREAM_CREDENTIALS":
     case "INVALID_THRESHOLD":
+    case "invalid_user_limit":
     case "INVALID_OAUTH_STATE":
     case "INVALID_OAUTH_CODE":
     case "POOL_GROUP_TEAM_SCOPED":

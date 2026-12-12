@@ -270,7 +270,7 @@ export function OnboardingGuide({
 }: {
   visible: boolean;
   userId?: string;
-  userRole: 'admin' | 'member' | 'reviewer' | null;
+  userRole: 'admin' | 'member' | 'reviewer' | 'service' | null;
   /** 关闭引导（无论「跳过」还是「完成」都会标记为已看过） */
   onClose: () => void;
 }) {

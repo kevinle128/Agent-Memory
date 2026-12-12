@@ -13,7 +13,7 @@ const visibility = z.enum(["private", "team", "restricted", "agent", "task"]);
 const assetStatus = z.enum(["draft", "candidate", "approved", "deprecated", "archived", "failed"]);
 const injectionMode = z.enum(["direct", "summary", "tool", "reference"]);
 const permission = z.enum(["read", "write", "delete", "assign", "share", "use"]);
-const teamRole = z.enum(["admin", "member", "reviewer"]);
+const teamRole = z.enum(["admin", "member", "reviewer", "service"]);
 const aclSubjectType = z.enum(["user", "team_role", "agent"]);
 const aclEffect = z.enum(["allow", "deny"]);
 const userStatus = z.enum(["active", "inactive", "invited"]);
@@ -160,7 +160,7 @@ export const teamMemberAddSchema = z.object({
   status: memberStatus.optional(),
 });
 export const teamMemberRemoveSchema = z.object({ team_id: nonEmpty, user_id: nonEmpty });
-export const teamMemberUpdateRoleSchema = z.object({ team_id: nonEmpty, user_id: nonEmpty, role: z.enum(["admin", "member"]) });
+export const teamMemberUpdateRoleSchema = z.object({ team_id: nonEmpty, user_id: nonEmpty, role: z.enum(["admin", "member", "service"]) });
 export const teamMemberListSchema = z.object({ team_id: nonEmpty }).merge(paginationInputSchema);
 export const teamMemberGetSchema = z.object({ team_id: nonEmpty, user_id: nonEmpty });
 
@@ -494,6 +494,8 @@ const upstreamMode = z.enum(["official", "custom_unified", "custom_passthrough",
 
 export const subscriptionPoolProviderSchema = z.enum(["claude", "codex", "antigravity"]);
 const subscriptionThresholdPct = z.number().int().min(50).max(100);
+// A wrong user limit is refused by the service with its own error code, so the schema only checks the type.
+const subscriptionUserLimit = z.number();
 export const subscriptionPoolStatusSchema = z.object({ team_id: nonEmpty, provider: subscriptionPoolProviderSchema.optional() });
 export const subscriptionPoolEnableSchema = z.object({ team_id: nonEmpty, provider: subscriptionPoolProviderSchema });
 export const subscriptionPoolDisableSchema = z.object({ team_id: nonEmpty, provider: subscriptionPoolProviderSchema });
@@ -508,6 +510,7 @@ export const subscriptionPoolAccountUpdateSchema = z.object({
   display_name: z.string().min(1).optional(), enabled: z.boolean().optional(),
   status: z.enum(["active", "exhausted", "auth_error", "plan_error", "disabled"]).optional(),
   threshold_pct: subscriptionThresholdPct.optional(),
+  user_limit_pct: subscriptionUserLimit.optional(),
   only_me: z.boolean().optional(),
 });
 export const subscriptionPoolAccountDeleteSchema = z.object({ account_id: z.string().min(1) });

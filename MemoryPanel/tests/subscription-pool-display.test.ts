@@ -3,6 +3,13 @@ import {
   USAGE_FAIL_LIMIT,
   describeThresholds,
   isValidThreshold,
+  isValidUserLimit,
+  hasUserLimit,
+  isServiceOnly,
+  serviceOnlyBadge,
+  userLimitCaption,
+  userLimitMark,
+  type UserLimitLike,
   poolPermissions,
   onlyMeBox,
   isOnlyMeAccount,
@@ -495,5 +502,77 @@ describe('"Only me" accounts', () => {
     expect(canToggleOnlyMe({ owner_user_id: 'usr-9' }, true, 'usr-1')).toBe(false);
     expect(canToggleOnlyMe({ owner_user_id: 'usr-1' }, false, 'usr-1')).toBe(false);
     expect(canToggleOnlyMe({ owner_user_id: null }, false, 'usr-1')).toBe(false);
+  });
+});
+
+describe('user limit', () => {
+  it('accepts a whole number from 50 to 100 only', () => {
+    expect(isValidUserLimit(50)).toBe(true);
+    expect(isValidUserLimit(100)).toBe(true);
+    expect(isValidUserLimit(49)).toBe(false);
+    expect(isValidUserLimit(101)).toBe(false);
+    expect(isValidUserLimit(80.5)).toBe(false);
+    expect(isValidUserLimit(Number.NaN)).toBe(false);
+  });
+
+  const weekly = win({ name: 'seven_day', used_pct: 84, resets_at: NOW + 2 * DAY });
+  function limited(over: Partial<UserLimitLike> = {}): UserLimitLike {
+    return {
+      provider: 'claude',
+      owner_user_id: null,
+      user_limit_pct: 80,
+      user_usage_pct: 52,
+      user_limit_reached: false,
+      usage: { windows: [weekly] },
+      ...over,
+    };
+  }
+
+  it('has no user limit on an "Only me" account', () => {
+    expect(hasUserLimit({ owner_user_id: 'usr-1' })).toBe(false);
+    expect(hasUserLimit({ owner_user_id: null })).toBe(true);
+    expect(userLimitCaption(limited({ owner_user_id: 'usr-1' }))).toBeNull();
+    expect(userLimitMark(limited({ owner_user_id: 'usr-1' }))).toBeNull();
+    expect(isServiceOnly(limited({ owner_user_id: 'usr-1', user_limit_reached: true }))).toBe(false);
+  });
+
+  it('puts the mark on the weekly bar only for a limit below 100 and not for AntiGravity', () => {
+    expect(userLimitMark(limited())).toBe(80);
+    expect(userLimitMark(limited({ user_limit_pct: 100 }))).toBeNull();
+    expect(userLimitMark(limited({ provider: 'antigravity' }))).toBeNull();
+  });
+
+  it('describes the note under the input', () => {
+    expect(userLimitCaption(limited({ user_limit_pct: 100, user_usage_pct: 17 }))).toEqual({ kind: 'default' });
+    expect(userLimitCaption(limited())).toEqual({ kind: 'usage', used: 52, limit: 80 });
+    expect(userLimitCaption(limited({ user_usage_pct: null }))).toBeNull();
+    expect(userLimitCaption(limited({ user_limit_pct: 100, user_usage_pct: null }))).toEqual({ kind: 'default' });
+    expect(userLimitCaption(limited({ provider: 'antigravity', user_limit_pct: 100 }))).toEqual({ kind: 'gemini' });
+    expect(userLimitCaption(limited({ user_limit_reached: true }))).toEqual({ kind: 'reached', kept: 20 });
+  });
+
+  it('shows "Service only" while the account is otherwise usable, with the weekly reset', () => {
+    const reached = limited({ user_limit_reached: true });
+    expect(serviceOnlyBadge(reached, 'active', NOW)).toEqual({ limit: 80, resetsAt: NOW + 2 * DAY });
+    expect(serviceOnlyBadge(reached, 'ready_pool_off', NOW)).not.toBeNull();
+    expect(serviceOnlyBadge(reached, 'near_limit', NOW)).not.toBeNull();
+    expect(serviceOnlyBadge(reached, 'exhausted', NOW)).toBeNull();
+    expect(serviceOnlyBadge(reached, 'auth_error', NOW)).toBeNull();
+    expect(serviceOnlyBadge(reached, 'disabled', NOW)).toBeNull();
+    expect(serviceOnlyBadge(limited(), 'active', NOW)).toBeNull();
+  });
+
+  it('gives no reset time when the weekly window is missing or has reset', () => {
+    const noWeekly = limited({ user_limit_reached: true, usage: { windows: [] } });
+    expect(serviceOnlyBadge(noWeekly, 'active', NOW)?.resetsAt).toBeNull();
+    const past = limited({ user_limit_reached: true, usage: { windows: [{ ...weekly, resets_at: NOW - MIN }] } });
+    expect(serviceOnlyBadge(past, 'active', NOW)?.resetsAt).toBeNull();
+  });
+
+  it('keeps a service member from adding an account', () => {
+    expect(poolPermissions({ isGlobalAdmin: false, teamRole: 'service' })).toMatchObject({ canAddAccount: false, canManage: false });
+    expect(poolPermissions({ isGlobalAdmin: true, teamRole: 'service' }).canAddAccount).toBe(false);
+    expect(poolPermissions({ isGlobalAdmin: false, teamRole: 'member' }).canAddAccount).toBe(true);
+    expect(poolPermissions({ isGlobalAdmin: true, teamRole: null }).canAddAccount).toBe(true);
   });
 });

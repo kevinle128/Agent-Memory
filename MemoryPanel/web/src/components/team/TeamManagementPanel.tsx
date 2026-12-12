@@ -50,7 +50,7 @@ import { MAX_IMPORTED_CHAT_MEMORIES, importedChatMemoryIds, type AgentCard } fro
 import { useAgentMountedCounts, syncChatMemoryBindings } from './useAgentAssets';
 import AgentGrid from './AgentGrid';
 import { TeamHeaderCard } from './TeamHeaderCard';
-import { MemberSection, AddMemberDialog, CreatedUserKeyModal } from './MemberSection';
+import { MemberSection, AddMemberDialog, CreatedUserKeyModal, type CreatedUserKeyInfo } from './MemberSection';
 import CreateTeamDialog from './CreateTeamDialog';
 import CreateAgentDialog from './CreateAgentDialog';
 import AgentEditDialog from './AgentEditDialog';
@@ -106,11 +106,7 @@ export default function TeamManagementPanel({
   const [showAddMember, setShowAddMember] = useState(false);
   const [editingAgent, setEditingAgent] = useState<StoreAgent | null>(null);
   const [busy, setBusy] = useState(false);
-  const [createdUserKeyInfo, setCreatedUserKeyInfo] = useState<{
-    username: string;
-    userId: string;
-    keyValue: string;
-  } | null>(null);
+  const [createdUserKeyInfo, setCreatedUserKeyInfo] = useState<CreatedUserKeyInfo | null>(null);
 
   async function handleCreateAgent(card: Omit<AgentCard, 'id' | 'icon' | 'accent'>) {
     if (!activeTeamId || !activeTeam) return;

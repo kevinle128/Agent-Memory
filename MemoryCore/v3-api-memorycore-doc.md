@@ -1102,12 +1102,12 @@ upsert 知识明细（幂等）。
 |---|---|
 | `POST /team-member/add` | 加成员 |
 | `POST /team-member/remove` | 移除成员 |
-| `POST /team-member/update-role` | 改成员角色（admin ↔ member） |
+| `POST /team-member/update-role` | 改成员角色（admin / member / service） |
 | `POST /team-member/list` | 成员列表（active 成员或 System Admin） |
 | `POST /team-member/get` | 单查成员（active 成员或 System Admin） |
 
-**add 请求体**：`team_id`、`user_id`、`role?`(admin/member/reviewer)、`status?`。
-**update-role 请求体**：`team_id`、`user_id`、`role`（`admin` 或 `member`）。调用者须是团队的 active admin 或 System Admin（System Admin 不必是成员）。成功返回该 TeamMember。`403 permission_denied`：团队创建者（"cannot change team owner role"）、调用者自己（"cannot change your own role"）、调用者无权；`404 member_not_found`：目标不是该团队的 active 成员；未知 `role` 返回 `400`。
+**add 请求体**：`team_id`、`user_id`、`role?`(admin/member/reviewer/service)、`status?`。
+**update-role 请求体**：`team_id`、`user_id`、`role`（`admin`、`member` 或 `service`；`service` 成员的 Device 只在账号用尽前使用共享账号，从不刷新登录，也不能添加账号）。调用者须是团队的 active admin 或 System Admin（System Admin 不必是成员）。成功返回该 TeamMember。`403 permission_denied`：团队创建者（"cannot change team owner role"）、调用者自己（"cannot change your own role"）、调用者无权；`404 member_not_found`：目标不是该团队的 active 成员；未知 `role` 返回 `400`。
 **list 请求体**：`team_id` + 分页。
 
 **TeamMemberView 响应**：`{ id, team_id, user_id, role, joined_at, status, username }`（username 为 JOIN 所得）。
@@ -1318,17 +1318,19 @@ A Subscription Pool belongs to one team: one pool row (with `team_id`) per team 
 - A caller who fails the check for an account id or pool group id gets `404 account_not_found` / `404 POOL_NOT_FOUND`, the same answer as for an id that does not exist. A team call for a team the caller is not in gets `403 permission_denied`. A System Admin naming an unknown team gets `404 team_not_found`; a blank team gets `400 team_required`.
 - Public responses never include `access_token` or `refresh_token`.
 - Each account has its own `threshold_pct` (integer 50-100, else `400 INVALID_THRESHOLD`). The usage check, the reset-check timer and the Proxy use the value of the account.
+- Each shared account has a User limit, `user_limit_pct` (integer 50-100, default 100). When the weekly usage of the account reaches it, only service members' Devices may still use the account (Device logins only; the Proxy does not read it). The view adds `user_usage_pct` (the weekly usage the limit is measured on: Claude `seven_day`, Codex `secondary_window`, Antigravity the highest Gemini window; `null` when none is known) and `user_limit_reached` (always `false` at a limit of 100). An "Only me" account shows `user_limit_pct: 100` and `user_limit_reached: false`.
+- A service member (team role `service`) cannot add accounts: `account/oauth-start` and `account/oauth-complete` answer `403 permission_denied`.
 
 | Path | Body | Check | Result |
 |---|---|---|---|
-| `status` | `team_id`, `provider?` | view | `{ team_id, default_threshold_pct, providers[] }`. Each provider: `enabled`, `group_id`, `clients` (agents of the pool row plus `source_agents`), `accounts` (each with `threshold_pct`), `summary`, `source`. A team without a pool row gets no accounts |
+| `status` | `team_id`, `provider?` | view | `{ team_id, default_threshold_pct, providers[] }`. Each provider: `enabled`, `group_id`, `clients` (agents of the pool row plus `source_agents`), `accounts` (each with `threshold_pct`, `user_limit_pct`, `user_usage_pct`, `user_limit_reached`), `summary`, `source`. A team without a pool row gets no accounts |
 | `enable` | `team_id`, `provider` | manage | Create or switch on the team pool row with its fixed source name. Clients do not move |
 | `disable` | `team_id`, `provider` | manage | Switch the team pool off. `409 SOURCE_IN_USE` (`detail.clients`) while a client uses it; clear the clients with `clients/update` first. `409 POOL_NOT_ENABLED` when it is off |
 | `clients/update` | `team_id`, `provider`, `agents[]` | manage | Set the clients of the team pool. A single-source client goes to `agents`, a multi-source client to `source_agents`; the client keeps its place in its instance group. `409 SOURCE_DISABLED` when the pool is off and `agents` is not empty; `400 SOURCE_FORMAT_MISMATCH`; `400 INVALID_AGENTS` |
 | `settings/update` | `threshold_pct` 50-100 | System Admin | Start value (config param `subscription_pool.threshold_pct`) for new accounts. It never changes an existing account |
 | `account/oauth-start` | `team_id`, `provider` | view | `{ state, authorize_url, expires_at }`. The state is bound to the team and the caller |
 | `account/oauth-complete` | `team_id`, `provider`, `state`, `code?` or `redirect_url?`, `display_name?`, `threshold_pct?`, `only_me?` | view, then `only_me` is forced for a caller who is not an admin or System Admin | Masked account plus `created`. A new account has `owner_user_id` = caller when `only_me` holds; a re-login keeps the owner. A re-login of a provider account that another user owns gives `404 account_not_found`; a member re-login of a shared account gives `403 permission_denied`. A state of another team or caller gives `400 INVALID_OAUTH_STATE`. A new account takes `threshold_pct` from the request, else the start value; a login of an existing account keeps its value. The first account creates the pool row switched off |
-| `account/update` | `account_id`, `display_name?`, `enabled?`, `status?`, `threshold_pct?`, `only_me?`, `expected_version?` | manage, by account (owner or System Admin for an owned account) | Masked account. `only_me: true` on a shared account and `only_me: false` on an owned account need an admin of the team or System Admin (`403 permission_denied` otherwise); true makes the caller the owner, false makes the account shared |
+| `account/update` | `account_id`, `display_name?`, `enabled?`, `status?`, `threshold_pct?`, `user_limit_pct?`, `only_me?`, `expected_version?` | manage, by account (owner or System Admin for an owned account) | Masked account. `user_limit_pct` is an integer 50-100 (else `400 invalid_user_limit`) and is refused on an owned account and for a caller who cannot manage the account (`403 permission_denied`); it is the weekly usage at which only service members may still use the account. A bound Device of another user is moved to an account under the limit, else to the Exhausted account that frees up first, else it keeps its account. `only_me: true` on a shared account and `only_me: false` on an owned account need an admin of the team or System Admin (`403 permission_denied` otherwise); true makes the caller the owner, false makes the account shared |
 | `account/delete` | `account_id` | manage, by account | `{ deleted }` |
 | `account/check-usage` | `account_id` | manage, by account | Masked account after a usage API call |
 | `account/redeem-reset-credit` | `account_id`, `credit_id`, `request_id` | manage, by account | Redeem result and masked account |

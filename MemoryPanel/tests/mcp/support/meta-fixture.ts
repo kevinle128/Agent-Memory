@@ -9,7 +9,7 @@ import { createPanelFixture, stubMetaKernel, type PanelFixture } from '../../ext
 const CORE_DEFAULT_LIMIT = 20;
 
 type KeyStatus = 'active' | 'revoked' | 'expired';
-type Role = 'admin' | 'member' | 'reviewer';
+type Role = 'admin' | 'member' | 'reviewer' | 'service';
 type Visibility = 'team' | 'private' | 'restricted';
 
 export interface FakeAsset {

@@ -52,6 +52,16 @@ describe('whoami scope per persona', () => {
     expect(res.json().teams).toEqual([{ team_id: 'A', team_name: 'Alpha', role: 'reviewer', scope: 'own' }]);
   });
 
+  it('service: scope own, like a member', async () => {
+    const { world } = h;
+    world.addUser('owner');
+    const key = world.addUser('svc');
+    world.addTeam('A', 'Alpha', 'owner');
+    world.addMember('A', 'svc', 'service');
+    const res = await whoami(key);
+    expect(res.json().teams).toEqual([{ team_id: 'A', team_name: 'Alpha', role: 'service', scope: 'own' }]);
+  });
+
   it('admin of one team: scope team; team_id of another team is not readable', async () => {
     const { world } = h;
     const key = world.addUser('ann');

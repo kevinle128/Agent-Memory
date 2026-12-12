@@ -18,8 +18,9 @@ import type { DatabaseSync } from "node:sqlite";
 import type { SubscriptionAccountPlan, SubscriptionAccountUsage } from "../metadata/types.js";
 import { parseStoredPlan } from "../metadata/store/account-plan-codec.js";
 import { accountUsagePct } from "../subscription-pool/pool-usage.js";
+import { userLimitReached, weeklyUserResetAt, weeklyUserUsagePct } from "../subscription-pool/weekly-user-usage.js";
 import { tokenFingerprint } from "../subscription-pool/token-fingerprint.js";
-import { buildLoginBlob, planBlobFields, toolOfPoolProvider, type DeviceLoginProvider } from "./login-blob.js";
+import { POOL_PROVIDER_OF, buildLoginBlob, planBlobFields, toolOfPoolProvider, type DeviceLoginProvider } from "./login-blob.js";
 
 export type RefreshState = "fresh" | "refreshing" | "failed" | "needs_login";
 
@@ -46,6 +47,8 @@ export interface LoginAccount {
   /** The measure the proxy ranks by (see pool-usage.ts). */
   usage: SubscriptionAccountUsage;
   thresholdPct: number;
+  /** Weekly usage percentage at which only service members may still use the account. 100 for an "Only me" account. */
+  userLimitPct: number;
   /** The user who owns an "Only me" account, or null for a shared account of the Team. Only the owner is served by it. */
   ownerUserId: string | null;
   /** The newest quota report of a Device, observed at this time (ms). */
@@ -65,6 +68,21 @@ export function ownedByOtherUser(a: Pick<LoginAccount, "ownerUserId">, userId: s
 /** The stored login still holds the token pair that version `base` held: no refresh or new login came in between. */
 export function sameTokenPair(a: Pick<LoginAccount, "version" | "tokenVersion">, base: number): boolean {
   return base >= a.tokenVersion && base <= a.version;
+}
+
+/** The weekly usage the User limit is measured on (see `weeklyUserUsagePct`), or null when there is none. */
+export function accountWeeklyUsage(a: Pick<LoginAccount, "provider" | "usage">, nowMs: number): number | null {
+  return weeklyUserUsagePct({ provider: POOL_PROVIDER_OF[a.provider], usage: a.usage }, nowMs);
+}
+
+/** True when users may not use the account any more, only service members. An "Only me" account has no User limit. */
+export function accountUserLimitReached(a: Pick<LoginAccount, "provider" | "usage" | "userLimitPct" | "ownerUserId">, nowMs: number): boolean {
+  return a.ownerUserId === null && userLimitReached(accountWeeklyUsage(a, nowMs), a.userLimitPct);
+}
+
+/** When the weekly window behind the User limit resets (epoch ms), or null when unknown. */
+export function accountWeeklyResetAt(a: Pick<LoginAccount, "provider" | "usage">, nowMs: number): number | null {
+  return weeklyUserResetAt({ provider: POOL_PROVIDER_OF[a.provider], usage: a.usage }, nowMs);
 }
 
 export function accountUsage(a: Pick<LoginAccount, "usage">, nowMs: number): number {
@@ -192,6 +210,7 @@ export class PoolAccounts {
       statusExhausted: status === "exhausted",
       usage,
       thresholdPct: typeof r.threshold_pct === "number" ? r.threshold_pct : 100,
+      userLimitPct: r.owner_user_id == null && typeof r.user_limit_pct === "number" ? r.user_limit_pct : 100,
       ownerUserId: r.owner_user_id == null ? null : String(r.owner_user_id),
       quotaObservedAtMs: num(observed?.observed_at),
     };
@@ -250,8 +269,21 @@ export class PoolAccounts {
     return !ownedByOtherUser(account, userId) && this.teamOf(userId) === account.teamId;
   }
 
-  /** The Account Switch permission: a system admin, or an active admin of the account's pool Team. */
+  /** The active role of the user in the team, or null when the user is not an active member. */
+  roleOf(userId: string, teamId: string): string | null {
+    const member = this.db.prepare("SELECT role, status FROM meta_team_members WHERE team_id = ? AND user_id = ?").get(teamId, userId);
+    return member?.status === "active" ? String(member.role) : null;
+  }
+
+  /** True when the user is a service member of the Team that serves the user. */
+  isServiceMember(userId: string): boolean {
+    const teamId = this.teamOf(userId);
+    return teamId !== null && this.roleOf(userId, teamId) === "service";
+  }
+
+  /** The Account Switch permission: a system admin, or an active admin of the account's pool Team. A service member never switches. */
   canSwitchAccounts(userId: string, teamId: string): boolean {
+    if (this.roleOf(userId, teamId) === "service") return false;
     const user = this.db.prepare("SELECT user_type FROM meta_users WHERE user_id = ?").get(userId);
     if (user?.user_type === "system_admin") return true;
     const member = this.db.prepare("SELECT role, status FROM meta_team_members WHERE team_id = ? AND user_id = ?").get(teamId, userId);

@@ -11,7 +11,22 @@ import { isTeamAdmin, invalidateBackendCache, type Team } from '@/services';
 import { membersApi, usersApi } from '@/lib/teamApi';
 import { tea } from '@/lib/tea-bridge';
 import { canRemoveMember } from './types';
-import { canChangeMemberRole, SELECTABLE_MEMBER_ROLES, type SelectableMemberRole } from '@/lib/team-member-role';
+import {
+  canChangeMemberRole,
+  isServiceRole,
+  roleChangeKind,
+  SELECTABLE_MEMBER_ROLES,
+  type MemberRole,
+  type SelectableMemberRole,
+} from '@/lib/team-member-role';
+
+/** Result of "Create new user": shown once, because the API key cannot be read again. */
+export interface CreatedUserKeyInfo {
+  username: string;
+  userId: string;
+  keyValue: string;
+  role: SelectableMemberRole;
+}
 
 // =================== Members section ===================
 
@@ -50,19 +65,19 @@ export function MemberSection({
     }
   }
 
-  async function handleChangeRole(userId: string, displayName: string, role: SelectableMemberRole) {
-    const promote = role === 'admin';
+  async function handleChangeRole(userId: string, displayName: string, from: MemberRole, role: SelectableMemberRole) {
+    const kind = roleChangeKind(from, role);
     const ok = await tea.confirm({
-      message: t(promote ? 'member.role.promote.confirm' : 'member.role.demote.confirm', { name: displayName, team: team.name }),
-      description: t(promote ? 'member.role.promote.desc' : 'member.role.demote.desc', { name: displayName, team: team.name }),
-      okText: t(promote ? 'member.role.promote.ok' : 'member.role.demote.ok'),
+      message: t(`member.role.${kind}.confirm`, { name: displayName, team: team.name }),
+      description: t(`member.role.${kind}.desc`, { name: displayName, team: team.name }),
+      okText: t(`member.role.${kind}.ok`),
     });
     if (!ok) return;
     setChangingRole(userId);
     try {
       await membersApi.updateRole(team.team_id, userId, role);
       invalidateBackendCache();
-      tea.notify.success(t(promote ? 'member.role.promote.done' : 'member.role.demote.done', { name: displayName }));
+      tea.notify.success(t(`member.role.${kind}.done`, { name: displayName }));
     } catch (err) {
       tea.notify.error(err);
     } finally {
@@ -112,7 +127,7 @@ export function MemberSection({
               onRemove={() => void handleRemove(m.user_id)}
               canChangeRole={canChangeRole}
               changingRole={changingRole === m.user_id}
-              onChangeRole={(next) => void handleChangeRole(m.user_id, m.username?.trim() || m.user_id, next)}
+              onChangeRole={(next) => void handleChangeRole(m.user_id, m.username?.trim() || m.user_id, m.role, next)}
             />
           );
         })}
@@ -136,7 +151,7 @@ function MemberCard({
 }: {
   user_id: string;
   username?: string;
-  role: 'admin' | 'member' | 'reviewer';
+  role: MemberRole;
   isOwner: boolean;
   isMe: boolean;
   canRemove: boolean;
@@ -152,7 +167,9 @@ function MemberCard({
 
   return (
     <div className="_memory-member-card">
-      <div className={`_memory-member-avatar${isOwner ? ' _memory-member-avatar--owner' : ''}`}>
+      <div
+        className={`_memory-member-avatar${isOwner ? ' _memory-member-avatar--owner' : ''}${isServiceRole(role) ? ' _memory-member-avatar--service' : ''}`}
+      >
         {displayName.slice(0, 2).toUpperCase()}
       </div>
       <div className="_memory-member-info">
@@ -165,7 +182,7 @@ function MemberCard({
             {user_id}
           </div>
         )}
-        <div className="_memory-member-role">
+        <div className={`_memory-member-role${isServiceRole(role) ? ' _memory-member-role--service' : ''}`}>
           {canChangeRole ? (
             <Select
               size="s"
@@ -184,6 +201,7 @@ function MemberCard({
             </>
           )}
         </div>
+        {isServiceRole(role) && <div className="_memory-member-role">{t('member.role.service.line')}</div>}
       </div>
       <div className="_memory-member-actions">
         {canRemove && (
@@ -220,13 +238,13 @@ export function AddMemberDialog({
   team: Team;
   onClose: () => void;
   /** 新建用户成功后，回调父组件展示初始 API Key */
-  onCreatedUser?: (info: { username: string; userId: string; keyValue: string }) => void;
+  onCreatedUser?: (info: CreatedUserKeyInfo) => void;
   currentUser: string;
   isAdmin: boolean;
 }) {
   const [mode, setMode] = useState<'existing' | 'new'>('existing');
   const [userId, setUserId] = useState('');
-  const [role, setRole] = useState<'admin' | 'member'>('member');
+  const [role, setRole] = useState<SelectableMemberRole>('member');
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const { t } = useTranslation();
@@ -307,6 +325,7 @@ export function AddMemberDialog({
         username,
         userId: created.user_id,
         keyValue,
+        role,
       });
     } catch (err) {
       tea.notify.error(err);
@@ -443,14 +462,17 @@ export function AddMemberDialog({
         <Select
           size="full"
           value={role}
-          onChange={(value) => setRole(value as 'admin' | 'member')}
+          onChange={(value) => setRole(value as SelectableMemberRole)}
           disabled={!canGrantAdmin}
           options={[
             { value: 'member', text: t('addMember.role.default') },
-            ...(canGrantAdmin ? [{ value: 'admin', text: 'admin' }] : []),
+            ...(canGrantAdmin
+              ? SELECTABLE_MEMBER_ROLES.filter((r) => r !== 'member').map((r) => ({ value: r, text: r }))
+              : []),
           ]}
         />
         <div className="_memory-field-hint">{t('addMember.role.hint')}</div>
+        {isServiceRole(role) && <div className="_memory-member-service-hint">{t('addMember.role.service.hint')}</div>}
       </Form.Item>
           {error && <Form.Item><Alert type="error">{error}</Alert></Form.Item>}
         </Form>
@@ -472,7 +494,7 @@ export function CreatedUserKeyModal({
   info,
   onClose,
 }: {
-  info: { username: string; userId: string; keyValue: string };
+  info: CreatedUserKeyInfo;
   onClose: () => void;
 }) {
   const [copied, setCopied] = useState(false);
@@ -483,6 +505,7 @@ export function CreatedUserKeyModal({
       <Modal.Body>
         <Form>
           <Alert type="success">{t('createdUserKey.success', { username: info.username, userId: info.userId })}</Alert>
+          {isServiceRole(info.role) && <Alert type="info">{t('createdUserKey.role.service')}</Alert>}
           <div className="space-y-4 text-[13px]">
         {info.keyValue ? (
           <>

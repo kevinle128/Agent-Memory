@@ -57,7 +57,7 @@ export interface TeamMember {
   id: string;
   team_id: string;
   user_id: string;
-  role: 'admin' | 'member' | 'reviewer';
+  role: 'admin' | 'member' | 'reviewer' | 'service';
   joined_at: string;
   status: 'active' | 'removed';
   /** team-member/list · get 响应附带（读时 JOIN） */

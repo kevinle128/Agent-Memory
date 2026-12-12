@@ -387,6 +387,20 @@ export function runSubscriptionAccountContract(
       expect((await store.listSubscriptionAccounts(groupId))[0]!.threshold_pct).toBe(70);
     });
 
+    it("gives a new account a user limit of 100, keeps it through a re-login and changes it through an update", async () => {
+      const { account } = await store.upsertSubscriptionAccountByProviderId(accountInput(groupId));
+      expect(account.user_limit_pct).toBe(100);
+
+      const updated = await store.updateSubscriptionAccount(account.account_id, { user_limit_pct: 80 });
+      expect(updated.user_limit_pct).toBe(80);
+      const relogin = await store.upsertSubscriptionAccountByProviderId(accountInput(groupId, { access_token: "access-token-2" }));
+      expect(relogin.account.user_limit_pct).toBe(80);
+      // A patch without the field keeps the value, and the threshold stays apart from it.
+      const other = await store.updateSubscriptionAccount(account.account_id, { threshold_pct: 70 });
+      expect(other).toMatchObject({ user_limit_pct: 80, threshold_pct: 70 });
+      expect((await store.listSubscriptionAccounts(groupId))[0]!.user_limit_pct).toBe(80);
+    });
+
     it("has no owner by default, keeps the owner of a new account through a re-login, and changes it through an update", async () => {
       const shared = (await store.upsertSubscriptionAccountByProviderId(accountInput(groupId))).account;
       expect(shared.owner_user_id).toBeNull();

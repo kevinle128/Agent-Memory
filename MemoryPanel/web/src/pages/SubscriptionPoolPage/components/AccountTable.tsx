@@ -20,9 +20,17 @@ import {
   formatResetAt,
   groupBuckets,
   groupWindows,
+  hasUserLimit,
+  isServiceOnly,
   isValidThreshold,
+  isValidUserLimit,
   MAX_THRESHOLD_PCT,
+  MAX_USER_LIMIT_PCT,
   MIN_THRESHOLD_PCT,
+  MIN_USER_LIMIT_PCT,
+  serviceOnlyBadge,
+  userLimitCaption,
+  userLimitMark,
   windowColumns,
   latestObservation,
   nearestExpiringCredit,
@@ -51,8 +59,12 @@ interface Props {
   onToggleEnabled: (account: SubscriptionAccount) => void;
   /** Save the threshold of one account. Only called with a value from 50 to 100. */
   onSaveThreshold: (account: SubscriptionAccount, thresholdPct: number) => void;
+  /** Save the user limit of one account. Only called with a value from 50 to 100, and only for a shared account. */
+  onSaveUserLimit: (account: SubscriptionAccount, userLimitPct: number) => void;
   onDelete: (account: SubscriptionAccount) => void;
   onRelogin: (account: SubscriptionAccount) => void;
+  /** Whether the user may open the OAuth login dialog (a service member may not), so Re-login can work. */
+  canRelogin: boolean;
   onShowCredits: (account: SubscriptionAccount) => void;
   /** Switch one account between "Only me" and shared. Called only for a manager. */
   onToggleOnlyMe: (account: SubscriptionAccount) => void;
@@ -108,11 +120,67 @@ function ThresholdCell({
   );
 }
 
+/**
+ * User limit of one shared account: an editable number for a manager, plain text for a viewer,
+ * with a short note. An "Only me" account has no user limit, so the cell shows a dash.
+ */
+function UserLimitCell({
+  account,
+  editable,
+  busy,
+  onSave,
+}: {
+  account: SubscriptionAccount;
+  editable: boolean;
+  busy: boolean;
+  onSave: (userLimitPct: number) => void;
+}) {
+  const { t } = useTranslation();
+  const [draft, setDraft] = useState<number>(account.user_limit_pct);
+  // Only a change of the saved limit resets the draft: usage writes also bump `version` on every poll.
+  useEffect(() => setDraft(account.user_limit_pct), [account.user_limit_pct]);
+  if (!hasUserLimit(account)) return <Text theme="weak">—</Text>;
+  const valid = isValidUserLimit(draft);
+  const caption = userLimitCaption(account);
+  let note: string | null = null;
+  if (caption?.kind === 'default') note = t('subscriptionPool.userLimit.note.default');
+  else if (caption?.kind === 'gemini') note = t('subscriptionPool.userLimit.note.gemini');
+  else if (caption?.kind === 'usage') note = t('subscriptionPool.userLimit.note.usage', { used: caption.used, limit: caption.limit });
+  else if (caption?.kind === 'reached') note = t('subscriptionPool.userLimit.note.reached', { kept: caption.kept });
+  return (
+    <div>
+      {editable ? (
+        <div className="_memory-pool-row">
+          <InputNumber
+            min={MIN_USER_LIMIT_PCT}
+            max={MAX_USER_LIMIT_PCT}
+            step={1}
+            hideButton
+            disabled={busy}
+            value={draft}
+            onChange={(v) => setDraft(v)}
+          />
+          <Text theme="weak">%</Text>
+          <Button type="link" disabled={busy || !valid || draft === account.user_limit_pct} onClick={() => onSave(draft)}>
+            {t('subscriptionPool.settings.save')}
+          </Button>
+        </div>
+      ) : (
+        <Text>{account.user_limit_pct}%</Text>
+      )}
+      {editable && !valid && <Text theme="danger" parent="div" className="_memory-pool-small">{t('subscriptionPool.settings.invalid')}</Text>}
+      {note && <Text theme="weak" parent="div" className="_memory-pool-small">{note}</Text>}
+    </div>
+  );
+}
+
 function Meter({
   window,
   now,
   thresholdPct,
   showMark,
+  userLimitPct = null,
+  serviceOnly = false,
   label,
   showRemaining = false,
 }: {
@@ -120,6 +188,10 @@ function Meter({
   now: number;
   thresholdPct: number;
   showMark: boolean;
+  /** Position of the purple user limit mark. Null for no mark. */
+  userLimitPct?: number | null;
+  /** The account is above its user limit: the bar fill turns purple unless the window is full. */
+  serviceOnly?: boolean;
   label?: string;
   /** Show the percent left and fill the bar with it, like the AntiGravity app. */
   showRemaining?: boolean;
@@ -146,12 +218,22 @@ function Meter({
         {showRemaining ? t('subscriptionPool.window.pctLeft', { pct: remainingPct(view.pct) }) : `${Math.round(view.pct)}%`}
       </div>
       <div className="_memory-pool-bar">
-        <i className={`_memory-pool-fill _memory-pool-fill--${view.level}`} style={{ width: `${showRemaining ? 100 - view.pct : view.pct}%` }} />
+        <i className={`_memory-pool-fill _memory-pool-fill--${serviceOnly && view.level !== 'full' ? 'service' : view.level}`} style={{ width: `${showRemaining ? 100 - view.pct : view.pct}%` }} />
         {showMark && (
           <span
             className="_memory-pool-mark"
             style={{ left: `${showRemaining ? 100 - thresholdMark(thresholdPct) : thresholdMark(thresholdPct)}%` }}
             title={t('subscriptionPool.window.thresholdTip', { pct: thresholdPct })}
+          />
+        )}
+        {userLimitPct !== null && (
+          <span
+            className="_memory-pool-mark _memory-pool-mark--user"
+            style={{ left: `${userLimitPct}%` }}
+            title={showMark && userLimitPct === thresholdPct
+              // Both marks sit on the same pixels: the user limit mark names both settings.
+              ? `${t('subscriptionPool.window.thresholdTip', { pct: thresholdPct })} · ${t('subscriptionPool.window.userLimitTip', { pct: userLimitPct })}`
+              : t('subscriptionPool.window.userLimitTip', { pct: userLimitPct })}
           />
         )}
       </div>
@@ -224,8 +306,10 @@ export function AccountTable({
   onCheck,
   onToggleEnabled,
   onSaveThreshold,
+  onSaveUserLimit,
   onDelete,
   onRelogin,
+  canRelogin,
   onShowCredits,
   onToggleOnlyMe,
   emptyText,
@@ -259,7 +343,7 @@ export function AccountTable({
   const showCredits = accounts.some((account) => supportsResetCredits(account.provider));
   // Every column has a fixed width. When their sum is wider than the page, the table scrolls
   // sideways instead of squeezing the account name into one letter per line.
-  const minWidth = 220 + 150 + (visible.primary ? 220 : 0) + (showWeekly ? 220 : 0) + (showModels ? 220 : 0) + groupColumns.length * 240 + (showCredits ? 170 : 0) + 140 + 120 + 150 + 260;
+  const minWidth = 220 + 150 + 150 + (visible.primary ? 220 : 0) + (showWeekly ? 220 : 0) + (showModels ? 220 : 0) + groupColumns.length * 240 + (showCredits ? 170 : 0) + 140 + 120 + 150 + 260;
 
   return (
     <Table
@@ -301,8 +385,16 @@ export function AccountTable({
           render: (account: SubscriptionAccount) => {
             const state = stateOf(account);
             const tag = STATE_TAG[state];
+            const serviceOnly = serviceOnlyBadge(account, state, now);
             let note: string | null = null;
-            if (state === 'near_limit') note = t('subscriptionPool.status.near_limit.note');
+            if (serviceOnly) {
+              note = serviceOnly.resetsAt !== null
+                ? t('subscriptionPool.status.serviceOnly.noteUntil', {
+                    limit: serviceOnly.limit,
+                    time: formatResetAt(serviceOnly.resetsAt, now, { locale: i18n.language }),
+                  })
+                : t('subscriptionPool.status.serviceOnly.note', { limit: serviceOnly.limit });
+            } else if (state === 'near_limit') note = t('subscriptionPool.status.near_limit.note');
             else if (state === 'exhausted') {
               note = account.exhausted_until && account.exhausted_until > now
                 ? t('subscriptionPool.status.exhausted.note', {
@@ -312,7 +404,11 @@ export function AccountTable({
             } else if (state === 'auth_error' || state === 'plan_error') note = account.last_error;
             return (
               <div>
-                <Tag theme={tag.theme}>{tag.mark} {t(`subscriptionPool.status.${state}`)}</Tag>
+                {serviceOnly ? (
+                  <Tag className="_memory-pool-tag--service">◆ {t('subscriptionPool.status.serviceOnly')}</Tag>
+                ) : (
+                  <Tag theme={tag.theme}>{tag.mark} {t(`subscriptionPool.status.${state}`)}</Tag>
+                )}
                 {note && <Text theme="weak" parent="div" className="_memory-pool-small">{note}</Text>}
                 {usageCheckFailing(account) && (
                   <Bubble content={t('subscriptionPool.usageFailing.tip', { count: account.usage_fail_count })}>
@@ -333,6 +429,19 @@ export function AccountTable({
               editable={canManageAccount(account, canManage, currentUserId)}
               busy={busyIds.has(account.account_id)}
               onSave={(value) => onSaveThreshold(account, value)}
+            />
+          ),
+        },
+        {
+          key: 'userLimit',
+          header: t('subscriptionPool.col.userLimit'),
+          width: 150,
+          render: (account: SubscriptionAccount) => (
+            <UserLimitCell
+              account={account}
+              editable={canManage && hasUserLimit(account)}
+              busy={busyIds.has(account.account_id)}
+              onSave={(value) => onSaveUserLimit(account, value)}
             />
           ),
         },
@@ -364,6 +473,8 @@ export function AccountTable({
                 now={now}
                 thresholdPct={account.threshold_pct}
                 showMark={state !== 'disabled' && state !== 'auth_error' && state !== 'plan_error'}
+                userLimitPct={userLimitMark(account)}
+                serviceOnly={isServiceOnly(account)}
               />
             );
           },
@@ -472,15 +583,18 @@ export function AccountTable({
             if (!canManageAccount(account, canManage, currentUserId)) return <Text theme="weak">—</Text>;
             return (
               <div className="_memory-pool-actions">
-                {state === 'auth_error' ? (
+                {state === 'auth_error' && canRelogin ? (
                   <Button type="primary" disabled={busy} onClick={() => onRelogin(account)}>
                     {t('subscriptionPool.action.relogin')}
                   </Button>
                 ) : (
                   <>
-                    <Button type="link" disabled={busy} onClick={() => onCheck(account)}>
-                      {t('subscriptionPool.action.checkNow')}
-                    </Button>
+                    {/* Core does not check an account that needs a new login, so Check now would only toast success. */}
+                    {account.status !== 'auth_error' && (
+                      <Button type="link" disabled={busy} onClick={() => onCheck(account)}>
+                        {t('subscriptionPool.action.checkNow')}
+                      </Button>
+                    )}
                     <Button type="link" disabled={busy} onClick={() => onToggleEnabled(account)}>
                       {account.enabled ? t('subscriptionPool.action.disable') : t('subscriptionPool.action.enable')}
                     </Button>

@@ -201,6 +201,18 @@ function SubscriptionPoolContent({ team }: { team: Team }) {
     });
   }
 
+  async function saveAccountUserLimit(account: SubscriptionAccount, value: number) {
+    await withBusy(account.account_id, async () => {
+      await subscriptionPoolApi.updateAccount({
+        account_id: account.account_id,
+        user_limit_pct: value,
+        expected_version: account.version,
+      });
+      tea.notify.success(t('subscriptionPool.toast.accountUserLimitSaved', { name: account.display_name }));
+      await refresh();
+    });
+  }
+
   async function saveThreshold(value: number) {
     setSavingThreshold(true);
     try {
@@ -416,8 +428,10 @@ function SubscriptionPoolContent({ team }: { team: Team }) {
                 onCheck={(a) => void checkAccount(a)}
                 onToggleEnabled={(a) => void toggleEnabled(a)}
                 onSaveThreshold={(a, value) => void saveAccountThreshold(a, value)}
+                onSaveUserLimit={(a, value) => void saveAccountUserLimit(a, value)}
                 onDelete={setDeleting}
                 onRelogin={(a) => setAdding({ reloginName: a.display_name })}
+                canRelogin={canAddAccount}
                 onShowCredits={(a) => setCreditsAccountId(a.account_id)}
                 onToggleOnlyMe={(a) => void toggleOnlyMe(a)}
                 emptyText={t(`subscriptionPool.accounts.empty.${provider}`)}
