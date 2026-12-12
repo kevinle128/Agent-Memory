@@ -59,6 +59,7 @@ describe('kernel call logging', () => {
     'user/create',
     'user/create-with-key',
     'user-key/create',
+    'user-key/reveal',
     'instance-upstream/groups/create',
     'instance-upstream/groups/update',
   ]) {

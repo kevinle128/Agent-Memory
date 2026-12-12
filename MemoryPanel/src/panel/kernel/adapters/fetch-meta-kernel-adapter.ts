@@ -13,6 +13,7 @@ const SECRET_BODY_ACTIONS = new Set([
   'user/create',
   'user/create-with-key',
   'user-key/create',
+  'user-key/reveal',
   'instance-upstream/groups/create',
   'instance-upstream/groups/update',
 ]);

@@ -16,6 +16,8 @@ import {
 
 const MAX_LOG_FIELD_CHARS = 1_024;
 const MAX_LOG_JSON_CHARS = 8_192;
+/** Routes whose success response carries a full user key: never log the body, not even masked. */
+const SECRET_RESPONSE_ROUTES = new Set(["/v3/meta/user-key/reveal"]);
 
 /** @deprecated 使用 sanitizeApiPayload；保留单测与外部导入兼容。 */
 export function sanitizeMetaPayload(value: unknown, depth = 0): unknown {
@@ -114,7 +116,9 @@ export function logMetaApiResponse(ctx: MetaApiTraceContext, envelope: ApiRespon
     envelope_message: envelope.message ?? "",
     success,
   };
-  if (!success || policy.httpBodyOnSuccess) {
+  if (success && SECRET_RESPONSE_ROUTES.has(ctx.route)) {
+    if (policy.httpBodyOnSuccess) attrs.response_body = "[redacted]";
+  } else if (!success || policy.httpBodyOnSuccess) {
     attrs.response_body = serializeBody(envelope.data ?? {});
   }
   logApiTrace(success ? "info" : "warn", "api.http.response", attrs, { requestId: ctx.requestId });

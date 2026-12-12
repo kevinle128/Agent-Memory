@@ -88,7 +88,8 @@ export default function TeamManagementPanel({
   const { auth } = useAuthStore();
   // The `isAdmin` prop is also true for a team admin. Only the System Admin may
   // create a team, so check the global flag that comes from auth/verify.
-  const canCreateTeam = !!auth && isGlobalAdmin(auth.user, auth.isAdmin);
+  const isSystemAdmin = !!auth && isGlobalAdmin(auth.user, auth.isAdmin);
+  const canCreateTeam = isSystemAdmin;
   // Agent 可见性：
   //   - 全局 admin / 当前 team 的 admin(owner)：可见 team 内全部 agent
   //   - 普通成员：只能看到自己 owner（创建）的 agent
@@ -287,6 +288,7 @@ export default function TeamManagementPanel({
               currentUser={currentUser}
               onAdd={() => setShowAddMember(true)}
               isAdmin={_isAdmin}
+              isSystemAdmin={isSystemAdmin}
             />
           )}
 

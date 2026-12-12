@@ -156,6 +156,10 @@ const routeTable: Record<string, Handler> = {
   [`${V3_PREFIX}/user-key/get`]: bind(S.userKeyGetSchema, async (d, c, s) =>
     s.getUserKeyForCaller(d.key_id, c.userId, c.isAdmin, c.isSystemAdmin),
   ),
+  [`${V3_PREFIX}/user-key/reveal`]: bind(S.userKeyRevealSchema, async (d, c, s) => {
+    if (!c.isSystemAdmin) throw new MetadataError("permission_denied", "only a system admin can reveal a user key");
+    return s.revealUserKey(d.user_id, c.userId);
+  }),
   [`${V3_PREFIX}/user-key/revoke`]: bind(S.userKeyRevokeSchema, async (d, c, s) => {
     const entity = await s.rawStore.getUserKeyById(d.key_id);
     if (!entity) throw new MetadataError("user_key_not_found", `user key not found: ${d.key_id}`);

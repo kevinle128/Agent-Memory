@@ -450,6 +450,21 @@
   gap: 4px;
 }
 
+._memory-member-copy-key-btn {
+  border: 1px solid var(--tea-color-border-default);
+  background: var(--tea-color-bg-primary-default);
+  color: var(--tea-color-text-brand-default);
+  cursor: pointer;
+  font-size: 12px;
+  padding: 0 6px;
+  border-radius: 3px;
+  white-space: nowrap;
+}
+._memory-member-copy-key-btn:disabled {
+  color: var(--tea-color-text-tertiary);
+  cursor: not-allowed;
+}
+
 ._memory-member-edit-btn,
 ._memory-member-remove-btn {
   display: inline-flex;
