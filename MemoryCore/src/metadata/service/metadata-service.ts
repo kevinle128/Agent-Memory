@@ -982,6 +982,35 @@ export class MetadataService {
     return this.toPublicUserKey(entity);
   }
 
+  /**
+   * Returns the full value of the newest key of a user that is still valid (active and not expired).
+   * The caller must be a system admin (checked by the route). Only a user who is a `service` member
+   * of at least one team can be revealed. The key of another system admin is not revealed.
+   */
+  async revealUserKey(userId: string, callerUserId?: string): Promise<{ key_id: string; key_value: string }> {
+    const owner = await this.getUserById(userId);
+    if (!owner || (isSystemAdminUser(owner) && owner.user_id !== callerUserId)) {
+      throw new MetadataError("user_key_not_found", `user key not found for user: ${userId}`);
+    }
+    const teams = await this.store.listTeamsByUser(userId, { limit: 1000, offset: 0 });
+    let isService = false;
+    for (const team of teams.items) {
+      const member = await this.store.getTeamMember(team.team_id, userId);
+      if (member && member.status === "active" && member.role === "service") { isService = true; break; }
+    }
+    if (!isService) {
+      throw new MetadataError("permission_denied", "only the key of a service member can be revealed");
+    }
+    const now = Date.now();
+    // Keys come newest first; a user has at most `maxActiveUserKeys` active keys, so one wide page is enough.
+    const page = await this.store.listUserKeys(userId, { limit: 1000, offset: 0 });
+    const key = page.items.find(
+      (k) => k.status === "active" && !(k.expires_at && Date.parse(k.expires_at) <= now),
+    );
+    if (!key) throw new MetadataError("user_key_not_found", `no active user key for user: ${userId}`);
+    return { key_id: key.key_id, key_value: key.key_value };
+  }
+
   async revokeUserKey(keyId: string): Promise<void> {
     const entity = await this.store.getUserKeyById(keyId);
     if (!entity) throw new MetadataError("user_key_not_found", `user key not found: ${keyId}`);

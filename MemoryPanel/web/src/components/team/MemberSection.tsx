@@ -3,13 +3,15 @@
  * AddMemberDialog / CreatedUserKeyModal —— 添加已有用户 / 新建用户弹窗。
  */
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Alert, Button, Copy, Form, Input, Modal, Segment, Select, Switch, Tag } from 'tea-component';
 import { useTranslation } from 'react-i18next';
 import { AddIcon, CloseIcon } from 'tea-icons-react';
 import { isTeamAdmin, invalidateBackendCache, type Team } from '@/services';
 import { membersApi, usersApi } from '@/lib/teamApi';
 import { tea } from '@/lib/tea-bridge';
+import { userKeysApi } from '@/lib/api/users';
+import { canCopyMemberKey, copyUserKeyToClipboard, hasValidUserKey } from '@/lib/user-key-copy';
 import { canRemoveMember } from './types';
 import {
   canChangeMemberRole,
@@ -42,17 +44,43 @@ export function MemberSection({
   currentUser,
   onAdd,
   isAdmin: _globalAdmin,
+  isSystemAdmin,
 }: {
   team: Team;
   currentUser: string;
   onAdd: () => void;
   isAdmin: boolean;
+  isSystemAdmin: boolean;
 }) {
   const [removing, setRemoving] = useState<string | null>(null);
   const [changingRole, setChangingRole] = useState<string | null>(null);
   const { t } = useTranslation();
   // 只有全局 admin 或 team admin/owner 才能添加成员；普通成员无此入口。
   const canAddMember = _globalAdmin || isTeamAdmin(team, currentUser);
+
+  // false = the member has no valid key; a member that is not in the map yet keeps the button enabled.
+  const [keyState, setKeyState] = useState<Record<string, boolean>>({});
+  const memberIds = team.members.filter((m) => canCopyMemberKey(isSystemAdmin, m.role)).map((m) => m.user_id).join(',');
+  useEffect(() => {
+    if (!memberIds) return;
+    let cancelled = false;
+    for (const userId of memberIds.split(',').filter(Boolean)) {
+      userKeysApi.listOf(userId).then(
+        (keys) => { if (!cancelled) setKeyState((prev) => ({ ...prev, [userId]: hasValidUserKey(keys) })); },
+        () => { /* keep the button enabled; the click reports the error */ },
+      );
+    }
+    return () => { cancelled = true; };
+  }, [memberIds]);
+
+  async function handleCopyKey(userId: string, displayName: string) {
+    try {
+      await copyUserKeyToClipboard(userId);
+      tea.notify.success(t('member.copyKey.done', { name: displayName }));
+    } catch (err) {
+      tea.notify.error(err);
+    }
+  }
 
   async function handleRemove(userId: string) {
     const ok = await tea.confirm({
@@ -141,6 +169,9 @@ export function MemberSection({
               canRemove={canRemove}
               removing={removing === m.user_id}
               onRemove={() => void handleRemove(m.user_id)}
+              showCopyKey={canCopyMemberKey(isSystemAdmin, m.role)}
+              hasValidKey={keyState[m.user_id] !== false}
+              onCopyKey={() => void handleCopyKey(m.user_id, m.username?.trim() || m.user_id)}
               canChangeRole={canChangeRole}
               changingRole={changingRole === m.user_id}
               onChangeRole={(next) => void handleChangeRole(m.user_id, m.username?.trim() || m.user_id, m.role, next)}
@@ -161,6 +192,9 @@ function MemberCard({
   canRemove,
   removing,
   onRemove,
+  showCopyKey,
+  hasValidKey,
+  onCopyKey,
   canChangeRole,
   changingRole,
   onChangeRole,
@@ -173,6 +207,9 @@ function MemberCard({
   canRemove: boolean;
   removing: boolean;
   onRemove: () => void;
+  showCopyKey: boolean;
+  hasValidKey: boolean;
+  onCopyKey: () => void;
   canChangeRole: boolean;
   changingRole: boolean;
   onChangeRole: (role: SelectableMemberRole) => void;
@@ -221,6 +258,17 @@ function MemberCard({
         {isServiceRole(role) && <div className="_memory-member-role">{t('member.role.service.line')}</div>}
       </div>
       <div className="_memory-member-actions">
+        {showCopyKey && (
+          <button
+            type="button"
+            onClick={onCopyKey}
+            disabled={!hasValidKey}
+            className="_memory-member-copy-key-btn"
+            title={hasValidKey ? undefined : t('member.copyKey.none')}
+          >
+            {t('member.copyKey')}
+          </button>
+        )}
         {canRemove && (
           <button
             type="button"

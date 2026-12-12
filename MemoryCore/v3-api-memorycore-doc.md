@@ -1065,7 +1065,7 @@ upsert 知识明细（幂等）。
 }
 ```
 
-### 3.7.2 User-Key（5）
+### 3.7.2 User-Key（6）
 
 | 接口 | 说明 |
 |---|---|
@@ -1074,6 +1074,9 @@ upsert 知识明细（幂等）。
 | `POST /user-key/get` | 按 key_id 查（脱敏） |
 | `POST /user-key/revoke` | 吊销 |
 | `POST /user-key/update` | 更新 name/expires_at |
+| `POST /user-key/reveal` | 仅 system_admin：返回某 service 用户最新且仍有效（未吊销、未过期）的完整 key |
+
+**reveal**：请求 `{ user_id }`，响应 `{ key_id, key_value }`。非 system_admin 返回 `permission_denied`；目标用户不是任何 team 的 `service` 成员时返回 `permission_denied`；不返回另一个 system_admin 的 key（`user_key_not_found`）；用户没有有效 key 时返回 `user_key_not_found`（404）。key 的选择不看 `is_default`，取 `created_at` 最新的有效 key。list/get 仍只返回脱敏结果。
 
 **create 请求体**：`user_id?`、`name?`(≤128)、`expires_at?`。
 

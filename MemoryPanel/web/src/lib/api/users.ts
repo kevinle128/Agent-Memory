@@ -69,6 +69,8 @@ export interface UserKey {
   key_prefix?: string;
   /** 明文 key —— 仅创建响应里出现这一次，之后（list/get）内核不会再回传，安全设计如此 */
   key_value?: string;
+  /** 'active' or 'revoked' */
+  status?: string;
   created_at?: string;
   expires_at?: string;
   revoked_at?: string;
@@ -81,6 +83,12 @@ export const userKeysApi = {
 
   /** 创建一把新 Key；返回值里的 key_value 明文只展示这一次，调用方需立即展示给用户 */
   create: (data: { name?: string; expires_at?: string; user_id?: string }) => metaPost<UserKey>('user-key/create', data),
+
+  /** Masked keys of one user (System Admin only for another user). */
+  listOf: (userId: string) => metaListAll<UserKey>('user-key/list', { user_id: userId }),
+
+  /** Full value of the newest valid key of a user. System Admin only; Core refuses anyone else. */
+  reveal: (userId: string) => metaPost<{ key_id: string; key_value: string }>('user-key/reveal', { user_id: userId }),
 
   /** 吊销一把 Key */
   revoke: (keyId: string) => metaPost<{ ok: boolean }>('user-key/revoke', { key_id: keyId }),
