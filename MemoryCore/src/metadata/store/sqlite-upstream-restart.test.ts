@@ -59,7 +59,7 @@ describe("SqliteMetadataStore upgrade to team-scoped pools", () => {
       expect(store.listInstanceUpstreamGroups().map((g) => [g.group_id, g.team_id]).sort()).toEqual([
         ["dflt-old", ""], ["grp-api", ""], ["grp-pool", ""],
       ]);
-      expect(store.getSubscriptionAccount("sacc-1")).toMatchObject({ group_id: "grp-pool", threshold_pct: 95 });
+      expect(store.getSubscriptionAccount("sacc-1")).toMatchObject({ group_id: "grp-pool", threshold_pct: 95, owner_user_id: null });
     } finally {
       store.close();
     }
@@ -105,7 +105,7 @@ describe("SqliteMetadataStore upgrade to team-scoped pools", () => {
     const store = new SqliteMetadataStore(dbPath);
     store.init();
     try {
-      expect(store.getSubscriptionAccount("sacc-1")).toMatchObject({ threshold_pct: 85, access_token: "access-sacc-1" });
+      expect(store.getSubscriptionAccount("sacc-1")).toMatchObject({ threshold_pct: 85, access_token: "access-sacc-1", owner_user_id: null });
       expect(store.getInstanceUpstreamGroup("grp-pool")!.team_id).toBe("team-def");
       expect(store.getInstanceUpstreamGroup("dflt-old")!.agents).toEqual(["claude-code"]);
     } finally {

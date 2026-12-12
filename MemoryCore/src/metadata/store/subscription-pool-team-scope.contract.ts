@@ -452,5 +452,236 @@ export function runSubscriptionPoolTeamScopeContract(
           .rejects.toMatchObject({ code: "INVALID_OAUTH_STATE" });
       });
     });
+
+    describe("Only me accounts", () => {
+      const exchange = (providerAccountId: string) => adapter.exchangeCode.mockResolvedValueOnce(tokens({ providerAccountId, accountLabel: providerAccountId }));
+      type Row = { account_id: string; owner_user_id: string | null; owner_name: string | null };
+
+      /** A login by the route, as the Panel makes it. */
+      async function login(userKey: string, teamId: string, providerAccountId: string, extra: Record<string, unknown> = {}) {
+        const started = await pool(userKey, "account/oauth-start", { team_id: teamId, provider: "claude" });
+        expect(started.status).toBe(200);
+        exchange(providerAccountId);
+        return pool(userKey, "account/oauth-complete", { team_id: teamId, provider: "claude", state: started.body.data.state, code: "code-1", ...extra });
+      }
+      const rowsOf = async (userKey: string, teamId = TEAM_A): Promise<Row[]> => {
+        const reply = await pool(userKey, "status", { team_id: teamId, provider: "claude" });
+        expect(reply.status).toBe(200);
+        return reply.body.data.providers[0].accounts;
+      };
+      const ids = (rows: Row[]) => rows.map((r) => r.account_id).sort();
+
+      beforeEach(async () => {
+        await svc.enableSubscriptionPool(TEAM_A, "claude", AGENTS);
+      });
+
+      it("a member who adds an account always gets an Only me account, whatever only_me says", async () => {
+        const reply = await login("usr-a-member-key", TEAM_A, "member-acct", { only_me: false });
+        expect(reply.status).toBe(200);
+        expect(reply.body.data).toMatchObject({ created: true, owner_user_id: "usr-a-member" });
+        expect(await store.getSubscriptionAccount(reply.body.data.account_id)).toMatchObject({ owner_user_id: "usr-a-member" });
+      });
+
+      it("an admin chooses: shared by default, Only me when asked; the System Admin too", async () => {
+        const shared = await login("usr-a-admin-key", TEAM_A, "admin-shared");
+        expect(shared.body.data).toMatchObject({ owner_user_id: null });
+        const mine = await login("usr-a-admin-key", TEAM_A, "admin-mine", { only_me: true });
+        expect(mine.body.data).toMatchObject({ owner_user_id: "usr-a-admin" });
+        // The System Admin owns an account only as a member of the team.
+        await store.addTeamMember({ team_id: TEAM_A, user_id: "usr-root", role: "member" });
+        const root = await login("usr-root-key", TEAM_A, "root-mine", { only_me: true });
+        expect(root.body.data).toMatchObject({ owner_user_id: "usr-root" });
+      });
+
+      it("a user outside the team cannot start or finish a login", async () => {
+        expect((await pool("usr-outsider-key", "account/oauth-start", { team_id: TEAM_A, provider: "claude" })).status).toBe(403);
+      });
+
+      it("the owner sees an owned account; other members and team admins do not; the System Admin sees it with its owner", async () => {
+        const shared = (await login("usr-a-admin-key", TEAM_A, "admin-shared")).body.data.account_id;
+        const owned = (await login("usr-a-member-key", TEAM_A, "member-acct")).body.data.account_id;
+        const adminOwned = (await login("usr-a-admin-key", TEAM_A, "admin-mine", { only_me: true })).body.data.account_id;
+
+        expect(ids(await rowsOf("usr-a-member-key"))).toEqual([owned, shared].sort());
+        // A team admin sees the shared accounts and the own ones, never the account of a member.
+        expect(ids(await rowsOf("usr-a-admin-key"))).toEqual([adminOwned, shared].sort());
+        const rootRows = await rowsOf("usr-root-key");
+        expect(ids(rootRows)).toEqual([adminOwned, owned, shared].sort());
+        expect(rootRows.find((r) => r.account_id === owned)).toMatchObject({ owner_user_id: "usr-a-member", owner_name: "usr-a-member" });
+        expect(rootRows.find((r) => r.account_id === shared)).toMatchObject({ owner_user_id: null, owner_name: null });
+        // The owner sees only its own id on the row, and no other user's id appears in a team admin view.
+        expect((await rowsOf("usr-a-member-key")).find((r) => r.account_id === owned)).toMatchObject({ owner_user_id: "usr-a-member", owner_name: null });
+        expect(JSON.stringify(await rowsOf("usr-a-admin-key"))).not.toContain("usr-a-member");
+      });
+
+      it("a team admin gets account_not_found for another user's account, on every account call; the System Admin reaches it", async () => {
+        const owned = (await login("usr-a-member-key", TEAM_A, "member-acct")).body.data.account_id;
+        for (const [action, body] of [
+          ["account/update", { account_id: owned, enabled: false }],
+          ["account/delete", { account_id: owned }],
+          ["account/check-usage", { account_id: owned }],
+          ["account/redeem-reset-credit", { account_id: owned, credit_id: "c1", request_id: "request-0001" }],
+        ] as const) {
+          const reply = await pool("usr-a-admin-key", action, body);
+          expect([action, reply.status, reply.body.message]).toEqual([action, 404, expect.stringContaining("account_not_found")]);
+        }
+        expect(await store.getSubscriptionAccount(owned)).toMatchObject({ enabled: true });
+        expect((await pool("usr-root-key", "account/update", { account_id: owned, enabled: false })).status).toBe(200);
+        // The owner manages the account although a member has no pool rights.
+        expect((await pool("usr-a-member-key", "account/update", { account_id: owned, enabled: true })).status).toBe(200);
+      });
+
+      it("a member does not reach a shared account, and cannot re-login it", async () => {
+        const shared = (await login("usr-a-admin-key", TEAM_A, "admin-shared")).body.data.account_id;
+        expect((await pool("usr-a-member-key", "account/update", { account_id: shared, enabled: false })).status).toBe(404);
+        const again = await login("usr-a-member-key", TEAM_A, "admin-shared");
+        expect(again.status).toBe(403);
+      });
+
+      it("a login of an account that another user owns gives account_not_found and changes nothing", async () => {
+        const owned = (await login("usr-a-member-key", TEAM_A, "member-acct")).body.data.account_id;
+        const before = await store.getSubscriptionAccount(owned);
+        const stolen = await login("usr-a-admin-key", TEAM_A, "member-acct");
+        expect(stolen.status).toBe(404);
+        expect(await store.getSubscriptionAccount(owned)).toMatchObject({ version: before!.version, owner_user_id: "usr-a-member" });
+      });
+
+      it("a re-login keeps the owner", async () => {
+        const first = await login("usr-a-member-key", TEAM_A, "member-acct");
+        const again = await login("usr-a-member-key", TEAM_A, "member-acct", { only_me: false });
+        expect(again.body.data).toMatchObject({ account_id: first.body.data.account_id, created: false, owner_user_id: "usr-a-member" });
+      });
+
+      it("only_me on account/update: an admin shares an own account and makes a shared one Only me; a member may not", async () => {
+        const shared = (await login("usr-a-admin-key", TEAM_A, "admin-shared")).body.data.account_id;
+        const owned = (await login("usr-a-member-key", TEAM_A, "member-acct")).body.data.account_id;
+        // A member cannot share its own account: only admins hold shared accounts.
+        expect((await pool("usr-a-member-key", "account/update", { account_id: owned, only_me: false })).status).toBe(403);
+        expect(await store.getSubscriptionAccount(owned)).toMatchObject({ owner_user_id: "usr-a-member" });
+        // An admin makes a shared account Only me for itself.
+        const toOwned = await pool("usr-a-admin-key", "account/update", { account_id: shared, only_me: true });
+        expect(toOwned.body.data).toMatchObject({ owner_user_id: "usr-a-admin" });
+        expect(ids(await rowsOf("usr-a-member-key"))).toEqual([owned]);
+        // The owner, an admin, shares it again.
+        const toShared = await pool("usr-a-admin-key", "account/update", { account_id: shared, only_me: false });
+        expect(toShared.body.data).toMatchObject({ owner_user_id: null });
+        expect(ids(await rowsOf("usr-a-member-key"))).toEqual([owned, shared].sort());
+        // No change when the flag already holds.
+        expect((await pool("usr-a-admin-key", "account/update", { account_id: shared, only_me: false })).body.data).toMatchObject({ owner_user_id: null });
+      });
+
+      it("check-all runs for every account but counts only the accounts the caller sees", async () => {
+        await login("usr-a-admin-key", TEAM_A, "admin-shared");
+        await login("usr-a-member-key", TEAM_A, "member-acct");
+        const adminRun = await pool("usr-a-admin-key", "check-all", { team_id: TEAM_A });
+        expect(adminRun.body.data).toEqual({ checked: 1, failed: 0 });
+        const rootRun = await pool("usr-root-key", "check-all", { team_id: TEAM_A });
+        expect(rootRun.body.data).toEqual({ checked: 2, failed: 0 });
+      });
+
+      it("the System Admin may edit an owned account but may not make it shared; only the owner may", async () => {
+        const owned = (await login("usr-a-admin-key", TEAM_A, "admin-mine", { only_me: true })).body.data.account_id;
+        const byRoot = await pool("usr-root-key", "account/update", { account_id: owned, only_me: false });
+        expect(byRoot.status).toBe(403);
+        expect(await store.getSubscriptionAccount(owned)).toMatchObject({ owner_user_id: "usr-a-admin" });
+        expect((await pool("usr-root-key", "account/update", { account_id: owned, enabled: false })).status).toBe(200);
+        expect((await pool("usr-a-admin-key", "account/update", { account_id: owned, only_me: false })).body.data).toMatchObject({ owner_user_id: null });
+      });
+
+      it("refuses an Only me login by a caller who is not a member of the team", async () => {
+        const forced = await login("usr-root-key", TEAM_A, "root-acct", { only_me: true });
+        expect(forced.status).toBe(403);
+        expect(forced.body.message).toContain("only a member of the team can own an account");
+        // Without the flag the System Admin adds a shared account.
+        expect((await login("usr-root-key", TEAM_A, "root-shared")).body.data).toMatchObject({ owner_user_id: null });
+      });
+
+      it("only shared accounts feed the model catalog of the pool", async () => {
+        const group = await groupOf(TEAM_A, "claude subscription pool");
+        await login("usr-a-member-key", TEAM_A, "member-acct");
+        adapter.fetchModels.mockClear();
+        await svc.refreshPoolModelsOfGroups([group.group_id]);
+        expect(adapter.fetchModels).not.toHaveBeenCalled();
+        await login("usr-a-admin-key", TEAM_A, "admin-shared");
+        adapter.fetchModels.mockClear();
+        await svc.refreshPoolModelsOfGroups([group.group_id]);
+        expect(adapter.fetchModels).toHaveBeenCalledTimes(1);
+      });
+
+      it("the internal snapshot for the proxy leaves out Only me accounts", async () => {
+        const shared = (await login("usr-a-admin-key", TEAM_A, "admin-shared")).body.data.account_id;
+        const owned = (await login("usr-a-member-key", TEAM_A, "member-acct")).body.data.account_id;
+        const listed = (await svc.listSubscriptionAccountsInternal()).accounts.map((a) => a.account_id);
+        expect(listed).toContain(shared);
+        expect(listed).not.toContain(owned);
+      });
+    });
+
+    describe("owner leaves the team", () => {
+      it("deletes the owner's Only me accounts of that team only", async () => {
+        await svc.enableSubscriptionPool(TEAM_A, "claude", AGENTS);
+        await svc.enableSubscriptionPool(TEAM_B, "claude", AGENTS);
+        await store.addTeamMember({ team_id: TEAM_B, user_id: "usr-a-member", role: "member" });
+        const groupA = await groupOf(TEAM_A, "claude subscription pool");
+        const groupB = await groupOf(TEAM_B, "claude subscription pool");
+        const shared = await addAccount(groupA.group_id, "shared");
+        const mine = await addAccount(groupA.group_id, "mine", "claude", { owner_user_id: "usr-a-member" });
+        const otherTeam = await addAccount(groupB.group_id, "mine-b", "claude", { owner_user_id: "usr-a-member" });
+        const adminOwned = await addAccount(groupA.group_id, "admin-mine", "claude", { owner_user_id: "usr-a-admin" });
+        const changes: SubscriptionAccountChange[] = [];
+        svc.setSubscriptionPoolHooks({ onAccountChanged: (_i, change) => { changes.push(change); } });
+
+        await svc.removeTeamMember(TEAM_A, "usr-outsider");
+        expect(changes).toEqual([]);
+        await svc.removeTeamMemberForCaller(TEAM_A, "usr-a-member", { userId: "usr-a-admin", isSystemAdmin: false } as never);
+
+        expect(await store.getSubscriptionAccount(mine.account_id)).toBeNull();
+        expect(changes).toEqual([{ accountId: mine.account_id, account: null }]);
+        for (const kept of [shared, otherTeam, adminOwned]) expect(await store.getSubscriptionAccount(kept.account_id)).not.toBeNull();
+      });
+    });
+
+    describe("team member role", () => {
+      const update = (key: string, userId: string, role: string, teamId = TEAM_A) => call("/v3/meta/", key, "team-member/update-role", { team_id: teamId, user_id: userId, role });
+
+      it("an admin of the team promotes a member and demotes the admin again", async () => {
+        const up = await update("usr-a-admin-key", "usr-a-member", "admin");
+        expect(up.status).toBe(200);
+        expect(up.body.data).toMatchObject({ team_id: TEAM_A, user_id: "usr-a-member", role: "admin", status: "active" });
+        expect((await store.getTeamMember(TEAM_A, "usr-a-member"))?.role).toBe("admin");
+        const down = await update("usr-a-member-key", "usr-a-admin", "member");
+        expect(down.status).toBe(403); // the team owner, and an admin by now: the owner role never changes
+        expect(down.body.message).toContain("cannot change team owner role");
+        await store.addTeamMember({ team_id: TEAM_A, user_id: "usr-outsider", role: "admin" });
+        expect((await update("usr-a-admin-key", "usr-outsider", "member")).body.data).toMatchObject({ role: "member" });
+      });
+
+      it("the System Admin changes a role without being a member", async () => {
+        expect((await update("usr-root-key", "usr-a-member", "admin")).status).toBe(200);
+      });
+
+      it("refuses a plain member, an outsider, the team owner, the caller's own role and an unknown role", async () => {
+        expect((await update("usr-a-member-key", "usr-a-member", "admin")).status).toBe(403);
+        expect((await update("usr-outsider-key", "usr-a-member", "admin")).status).toBe(403);
+        const owner = await update("usr-root-key", "usr-a-admin", "member");
+        expect(owner.status).toBe(403);
+        expect(owner.body.message).toContain("cannot change team owner role");
+        await store.addTeamMember({ team_id: TEAM_A, user_id: "usr-outsider", role: "admin" });
+        const self = await update("usr-outsider-key", "usr-outsider", "member");
+        expect(self.status).toBe(403);
+        expect(self.body.message).toContain("cannot change your own role");
+        expect((await update("usr-a-admin-key", "usr-a-member", "owner")).status).toBe(400);
+        expect((await update("usr-a-admin-key", "usr-a-member", "reviewer")).status).toBe(400);
+        expect((await store.getTeamMember(TEAM_A, "usr-a-member"))?.role).toBe("member");
+      });
+
+      it("answers not found for a user who is not an active member of the team", async () => {
+        const reply = await update("usr-a-admin-key", "usr-b-admin", "admin");
+        expect(reply.status).toBe(404);
+        expect(reply.body.message).toContain("member_not_found");
+        await store.addTeamMember({ team_id: TEAM_A, user_id: "usr-outsider", role: "member", status: "removed" });
+        expect((await update("usr-a-admin-key", "usr-outsider", "admin")).status).toBe(404);
+      });
+    });
   });
 }

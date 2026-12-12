@@ -2,8 +2,9 @@
  * api/subscription-pool.ts — Subscription Pool (meta/subscription-pool/*).
  *
  * Every pool belongs to one team. A call about a pool names the team with `team_id`; a call about an
- * account names the account, and Core finds the team from the account. A team member views the pool;
- * a team admin or a System Admin manages it. Core enforces these roles.
+ * account names the account, and Core finds the team from the account. A team member views the pool
+ * and may add an "Only me" account; a team admin or a System Admin manages the shared accounts.
+ * Core enforces these roles.
  * Account rows are the masked public view:
  * Core never returns login tokens, and this module has no field for them.
  */
@@ -26,6 +27,10 @@ export interface SubscriptionAccount {
   status: PoolAccountStatus;
   token_expires_at: number | null;
   provider_account_id: string;
+  /** User id of the owner of an "Only me" account. Null for a shared account. Core lists an owned account to its owner and to a System Admin. */
+  owner_user_id: string | null;
+  /** Username of the owner. Null for a shared account. A System Admin also gets the owned accounts of other users. */
+  owner_name: string | null;
   /** Google Cloud project of an AntiGravity account. Absent or null for other providers. */
   project_id?: string | null;
   usage: { windows: PoolWindow[] };
@@ -116,6 +121,8 @@ export const subscriptionPoolApi = {
     display_name?: string;
     /** Empty uses the start value. */
     threshold_pct?: number;
+    /** Core forces true for a caller who is not a team admin or System Admin. */
+    only_me?: boolean;
   }) =>
     metaPost<SubscriptionAccount & { created: boolean }>('subscription-pool/account/oauth-complete', {
       team_id: teamId,
@@ -128,6 +135,8 @@ export const subscriptionPoolApi = {
     enabled?: boolean;
     status?: 'active';
     threshold_pct?: number;
+    /** True on a shared account makes the caller the owner (manager only). False on an owned account makes it shared (owner who is a manager). */
+    only_me?: boolean;
     expected_version?: number;
   }) => metaPost<SubscriptionAccount>('subscription-pool/account/update', input),
 

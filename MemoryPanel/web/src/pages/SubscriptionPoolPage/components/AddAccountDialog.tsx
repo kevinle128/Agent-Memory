@@ -4,21 +4,24 @@
  * Step 1 opens the authorize URL in a new tab. After the login the browser lands on a
  * localhost page that fails to load; the admin copies the full URL from the address bar and
  * pastes it in step 2. The login state lives in Core for a limited time, so an expired or
- * mismatched state asks the admin to start again.
+ * mismatched state asks the user to start again. Any member may add an account; a plain member's
+ * account is always "Only me", so the box is ticked and locked.
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Alert, Button, Form, Input, InputNumber } from 'tea-component';
+import { Alert, Button, Checkbox, Form, Input, InputNumber } from 'tea-component';
 import i18n from '@/i18n';
 import { tea } from '@/lib/tea-bridge';
 import { copyToClipboard } from '@/pages/ChatMemoryPage/utils/memory-utils';
 import { subscriptionPoolApi, type OAuthStart, type PoolProvider } from '@/lib/api/subscription-pool';
-import { addAccountKeyPrefix, formatClock, isValidThreshold, MAX_THRESHOLD_PCT, MIN_THRESHOLD_PCT, oauthCompleteInput } from '@/lib/subscription-pool-display';
+import { addAccountKeyPrefix, formatClock, isValidThreshold, MAX_THRESHOLD_PCT, MIN_THRESHOLD_PCT, oauthCompleteInput, onlyMeBox } from '@/lib/subscription-pool-display';
 import { poolErrorCode, poolErrorMessage } from '../pool-errors';
 
 interface Props {
   teamId: string;
   provider: PoolProvider;
+  /** True for a team admin or a System Admin. A plain member can only add an "Only me" account. */
+  canManage: boolean;
   /** Start value for a new account. An empty threshold field uses it. */
   startThresholdPct: number;
   /** Set for a re-login: the name is fixed and the title shows it. */
@@ -31,8 +34,10 @@ interface Props {
 /** Errors that mean the login has to start again. */
 const RESTART_CODES = new Set(['INVALID_OAUTH_STATE', 'OAUTH_EXCHANGE_FAILED']);
 
-export function AddAccountDialog({ teamId, provider, startThresholdPct, reloginName, onClose, onDone }: Props) {
+export function AddAccountDialog({ teamId, provider, canManage, startThresholdPct, reloginName, onClose, onDone }: Props) {
   const { t } = useTranslation();
+  const onlyMeState = onlyMeBox(canManage);
+  const [onlyMe, setOnlyMe] = useState(onlyMeState.checked);
   const [start, setStart] = useState<OAuthStart | null>(null);
   const [starting, setStarting] = useState(true);
   const [displayName, setDisplayName] = useState('');
@@ -85,6 +90,8 @@ export function AddAccountDialog({ teamId, provider, startThresholdPct, reloginN
         ...input,
         ...(name && !reloginName ? { display_name: name } : {}),
         ...(threshold !== null && !reloginName ? { threshold_pct: threshold } : {}),
+        // A re-login keeps the owner that Core already stores.
+        ...(!reloginName ? { only_me: onlyMe } : {}),
       });
       onDone({ name: account.display_name, created: account.created });
     } catch (e) {
@@ -150,6 +157,16 @@ export function AddAccountDialog({ teamId, provider, startThresholdPct, reloginN
                 value={threshold ?? undefined}
                 onChange={(v) => setThreshold(Number.isFinite(v) ? v : null)}
               />
+            </Form.Item>
+          )}
+          {!reloginName && (
+            <Form.Item
+              label={t('subscriptionPool.add.onlyMe')}
+              extra={onlyMeState.locked ? t('subscriptionPool.add.onlyMe.lockedHint') : t('subscriptionPool.add.onlyMe.hint')}
+            >
+              <Checkbox value={onlyMe} disabled={onlyMeState.locked || submitting} onChange={setOnlyMe}>
+                {t('subscriptionPool.add.onlyMe.label')}
+              </Checkbox>
             </Form.Item>
           )}
           <Form.Item

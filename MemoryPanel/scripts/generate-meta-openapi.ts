@@ -64,6 +64,9 @@ function panelDescription(action: string): string {
   if (action === 'team-member/remove') {
     return '透明代理；团队 admin。禁移除 team owner（403 cannot remove team owner）。物理删除成员行。须 Header 双凭证。';
   }
+  if (action === 'team-member/update-role') {
+    return '透明代理；团队 admin 或 System Admin。body：team_id、user_id、role（admin | member）。禁改团队创建者与调用者自己的角色。须 Header 双凭证。';
+  }
   if (action === 'team/update') {
     return '透明代理；team owner 或 admin。不可改 owner_user_id（传入静默忽略）。字段见 08-metadata-v3-api-reference.md。须 Header 双凭证。';
   }

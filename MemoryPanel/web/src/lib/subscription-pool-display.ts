@@ -49,12 +49,68 @@ export function isValidThreshold(value: number): boolean {
  */
 export function poolPermissions(input: { isGlobalAdmin: boolean; teamRole: string | null }): {
   canManage: boolean;
+  canAddAccount: boolean;
   canSetStartThreshold: boolean;
 } {
   return {
     canManage: input.isGlobalAdmin || input.teamRole === 'admin',
+    // Any member who can view the pool may add an account. A plain member's account is always "Only me".
+    canAddAccount: input.isGlobalAdmin || input.teamRole !== null,
     canSetStartThreshold: input.isGlobalAdmin,
   };
+}
+
+/**
+ * Start state of the "Only me" box in the add-account dialog. A plain member always adds an
+ * "Only me" account, so the box is ticked and locked. A manager chooses; it is off by default.
+ */
+export function onlyMeBox(canManage: boolean): { checked: boolean; locked: boolean } {
+  return { checked: !canManage, locked: !canManage };
+}
+
+/** Whether the row is an "Only me" account (it has an owner). */
+export function isOnlyMeAccount(account: { owner_user_id?: string | null }): boolean {
+  return typeof account.owner_user_id === 'string' && account.owner_user_id !== '';
+}
+
+/**
+ * Badge of an "Only me" account: "Only me" for the caller's own account, "Only <name>" for the
+ * account of another user. Only a System Admin gets the account of another user from Core.
+ * Null for a shared account.
+ */
+export function onlyMeBadge(
+  account: { owner_user_id?: string | null; owner_name?: string | null },
+  currentUserId: string,
+): { kind: 'me' } | { kind: 'other'; name: string } | null {
+  if (!isOnlyMeAccount(account)) return null;
+  if (account.owner_user_id === currentUserId) return { kind: 'me' };
+  return { kind: 'other', name: account.owner_name?.trim() || (account.owner_user_id as string) };
+}
+
+/**
+ * Whether the signed-in user may manage one account row (threshold, enable, delete, check, credits).
+ * A manager (team admin or System Admin) manages every row that Core lists. Any other user manages
+ * only the "Only me" account that the user owns.
+ */
+export function canManageAccount(
+  account: { owner_user_id?: string | null },
+  canManage: boolean,
+  currentUserId: string,
+): boolean {
+  return canManage || (isOnlyMeAccount(account) && account.owner_user_id === currentUserId);
+}
+
+/**
+ * Whether the row offers the switch between "Only me" and shared. Only a manager may hold a shared
+ * account, and only the owner changes an owned account, so a System Admin cannot switch the
+ * account of another user.
+ */
+export function canToggleOnlyMe(
+  account: { owner_user_id?: string | null },
+  canManage: boolean,
+  currentUserId: string,
+): boolean {
+  return canManage && (!isOnlyMeAccount(account) || account.owner_user_id === currentUserId);
 }
 
 /** Text of the thresholds of a pool: one value, a range, or null when there is no account. */

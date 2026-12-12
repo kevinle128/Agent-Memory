@@ -627,8 +627,7 @@ describe("subscription pool routes", () => {
     ["enable", { team_id: POOL_TEAM_ID, provider: "codex" }],
     ["disable", { team_id: POOL_TEAM_ID, provider: "codex" }],
     ["clients/update", { team_id: POOL_TEAM_ID, provider: "codex", agents: [] }],
-    ["account/oauth-start", { team_id: POOL_TEAM_ID, provider: "codex" }],
-    ["account/oauth-complete", { team_id: POOL_TEAM_ID, provider: "codex", state: "test-state", code: "test-code" }],
+    // account/oauth-start and account/oauth-complete are open to every active member: a member adds "Only me" accounts only.
     ["check-all", { team_id: POOL_TEAM_ID }],
   ])("rejects member mutation %s", async (action, body) => {
     seedTeam();

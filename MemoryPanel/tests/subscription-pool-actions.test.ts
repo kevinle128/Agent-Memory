@@ -80,4 +80,21 @@ describe('pool calls of a team', () => {
   it('allows the new clients action', () => {
     expect(ALLOWED_PANEL_ACTIONS.has('subscription-pool/clients/update' as never)).toBe(true);
   });
+
+  it('sends only_me with the login and with an account update', async () => {
+    await subscriptionPoolApi.oauthComplete('team-a', { provider: 'claude', state: 's', code: 'c', only_me: true });
+    await subscriptionPoolApi.updateAccount({ account_id: 'a1', only_me: false, expected_version: 3 });
+    expect(metaPost).toHaveBeenCalledWith('subscription-pool/account/oauth-complete', {
+      team_id: 'team-a',
+      provider: 'claude',
+      state: 's',
+      code: 'c',
+      only_me: true,
+    });
+    expect(metaPost).toHaveBeenCalledWith('subscription-pool/account/update', {
+      account_id: 'a1',
+      only_me: false,
+      expected_version: 3,
+    });
+  });
 });

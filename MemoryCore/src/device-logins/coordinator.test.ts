@@ -143,6 +143,27 @@ describe("refresh coordinator", () => {
     expect(h.store.getPending(ID)).not.toBeNull();
   });
 
+  it("sends the refresh token of an Only me account to a Device of its owner only", async () => {
+    const h = await harness();
+    await h.seedLogin("a", ID, "claude", { expiresAt: T0 + 8 * HOUR, ownerUserId: h.userC });
+    // Alice is the admin of the team and has the account bound by a stale row: she must still not get it.
+    h.connect("alice-bound", { userId: h.userA });
+    h.connect("alice-other", { userId: h.userA, bound: [], session: false });
+    h.connect("carol", { userId: h.userC, bound: [], session: false });
+    await h.due();
+    expect(h.asked()).toEqual(["carol"]);
+    expect(h.sent.filter((x) => x.device.startsWith("alice")).map((x) => x.msg.type)).toEqual([]);
+  });
+
+  it("asks nobody for an Only me account while no Device of its owner is online", async () => {
+    const h = await harness();
+    await h.seedLogin("a", ID, "claude", { expiresAt: T0 + 8 * HOUR, ownerUserId: h.userC });
+    h.connect("alice", { userId: h.userA, bound: [] });
+    await h.due();
+    expect(h.asked()).toEqual([]);
+    expect(h.store.getPending(ID)).not.toBeNull();
+  });
+
   it("does not ask a device that is offline", async () => {
     const h = await harness();
     await h.seed();

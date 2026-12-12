@@ -1111,6 +1111,36 @@ export class MetadataService {
 
   async removeTeamMember(teamId: string, userId: string): Promise<void> {
     await this.store.removeTeamMember(teamId, userId);
+    await this.deleteOwnedAccountsOf(teamId, userId);
+  }
+
+  /**
+   * An "Only me" account serves its owner through the Team pool, so it goes with the owner's membership. Each
+   * account is deleted through the normal path, which tells the scheduler and the device logins. Shared accounts
+   * and the owner's accounts in other teams stay.
+   */
+  private async deleteOwnedAccountsOf(teamId: string, userId: string): Promise<void> {
+    const groups = await this.store.listInstanceUpstreamGroups({ mode: "subscription_pool", team_id: teamId }, []);
+    for (const group of groups) {
+      for (const account of await this.store.listSubscriptionAccounts(group.group_id)) {
+        if (account.owner_user_id === userId) await this.deleteSubscriptionAccount(account.account_id);
+      }
+    }
+  }
+
+  /**
+   * Changes the role of an active member between admin and member. The caller is an active admin of the team or
+   * the System Admin (who need not be a member). The team owner and the caller's own role cannot change.
+   */
+  async updateTeamMemberRoleForCaller(teamId: string, userId: string, role: "admin" | "member", ctx: V3AuthContext): Promise<TeamMemberEntity> {
+    await this.assertCanManageTeamPool(ctx, teamId);
+    const team = await this.getTeamById(teamId);
+    if (!team) throw new MetadataError("team_not_found", `team not found: ${teamId}`);
+    if (userId === team.owner_user_id) throw new MetadataError("permission_denied", "cannot change team owner role");
+    if (userId === ctx.userId) throw new MetadataError("permission_denied", "cannot change your own role");
+    const updated = await this.store.updateTeamMemberRole(teamId, userId, role);
+    if (!updated) throw new MetadataError("member_not_found", `member not found: ${teamId}/${userId}`);
+    return updated;
   }
 
   async listTeamMembers(teamId: string, pagination: PaginationParams = DEFAULT_PAGINATION): Promise<PaginatedResult<TeamMemberEntity>> {
@@ -2407,8 +2437,20 @@ export class MetadataService {
 
   // ── Subscription pool ────────────────────────────────────────────────
 
-  private toPublicSubscriptionAccount(account: SubscriptionAccountEntity): Record<string, unknown> {
+  /**
+   * `viewer` is the caller. `owner_user_id` is the viewer's own id for the viewer's own account. The System Admin
+   * also gets the owner of an account of another user, with its display name. No other
+   * caller learns who owns an account: it is not in their view at all.
+   */
+  private toPublicSubscriptionAccount(
+    account: SubscriptionAccountEntity,
+    viewer: { userId: string | null; isSystemAdmin?: boolean; ownerNames?: Map<string, string> } = { userId: null },
+  ): Record<string, unknown> {
+    const owner = account.owner_user_id;
+    const showOwner = owner !== null && (owner === viewer.userId || viewer.isSystemAdmin === true);
     return {
+      owner_user_id: showOwner ? owner : null,
+      owner_name: showOwner && viewer.isSystemAdmin === true ? viewer.ownerNames?.get(owner) ?? null : null,
       account_id: account.account_id,
       group_id: account.group_id,
       provider: account.provider,
@@ -2553,10 +2595,55 @@ export class MetadataService {
   async requireTeamPoolAccount(ctx: V3AuthContext, accountId: string, need: "view" | "manage"): Promise<SubscriptionAccountEntity> {
     const account = await this.store.getSubscriptionAccount(accountId);
     const group = account ? await this.store.getInstanceUpstreamGroup(account.group_id) : null;
-    if (account && group && group.mode === "subscription_pool" && MetadataService.roleAllows(await this.teamPoolRole(ctx, group.team_id), need)) {
-      return account;
+    if (account && group && group.mode === "subscription_pool") {
+      const role = await this.teamPoolRole(ctx, group.team_id);
+      // An "Only me" account belongs to its owner alone, whatever the role in the team. Only the System Admin
+      // also reaches it. A team admin gets the same answer as for a missing id.
+      const reachesOwned = account.owner_user_id === null
+        || ctx.isSystemAdmin === true
+        || (role !== null && account.owner_user_id === ctx.userId);
+      if (reachesOwned && (account.owner_user_id === null ? MetadataService.roleAllows(role, need) : role !== null)) return account;
     }
     throw new MetadataError("account_not_found", `subscription account not found: ${accountId}`);
+  }
+
+  /** The caller is the admin of the team or the System Admin: only they may hold shared accounts. */
+  async canManageTeamPool(ctx: V3AuthContext, teamId: string): Promise<boolean> {
+    return (await this.teamPoolRole(ctx, this.requirePoolTeamId(teamId))) === "manage";
+  }
+
+  /** What `only_me` the server applies: a caller who may not add a shared account always adds "Only me". */
+  async resolveOnlyMe(ctx: V3AuthContext, teamId: string, requested: boolean | undefined): Promise<{ onlyMe: boolean; canShare: boolean }> {
+    const canShare = await this.canManageTeamPool(ctx, teamId);
+    const onlyMe = requested === true || !canShare;
+    if (onlyMe) {
+      // An owned account serves its owner's Devices through the Team pool, so a non-member could never use it.
+      const member = ctx.userId ? await this.store.getTeamMember(this.requirePoolTeamId(teamId), ctx.userId) : null;
+      if (!member || member.status !== "active") {
+        throw new MetadataError("permission_denied", "only a member of the team can own an account");
+      }
+    }
+    return { onlyMe, canShare };
+  }
+
+  /**
+   * The owner a change of `only_me` gives the account: a user id, null for shared, or undefined for no change.
+   * Making a shared account "Only me", and making an owned account shared, need an admin of the team or the
+   * System Admin. The caller already passed `requireTeamPoolAccount`.
+   */
+  async resolveOwnerChange(ctx: V3AuthContext, account: SubscriptionAccountEntity, onlyMe: boolean | undefined): Promise<string | null | undefined> {
+    if (onlyMe === undefined) return undefined;
+    if (onlyMe === (account.owner_user_id !== null)) return undefined;
+    // Sharing an owned account: only its owner, and only while the owner is an admin. The System Admin may
+    // manage another user's owned account but may not publish it to the Team.
+    if (!onlyMe && account.owner_user_id !== ctx.userId) {
+      throw new MetadataError("permission_denied", "only the owner can share an Only me account");
+    }
+    const group = await this.store.getInstanceUpstreamGroup(account.group_id);
+    if (!group || !(await this.canManageTeamPool(ctx, group.team_id))) {
+      throw new MetadataError("permission_denied", "only an admin of the team may share an account or make a shared account Only me");
+    }
+    return onlyMe ? this.requireCallerId(ctx) : null;
   }
 
   /**
@@ -2588,7 +2675,23 @@ export class MetadataService {
     return Array.from(new Set([...group.agents, ...group.source_agents]));
   }
 
-  async getSubscriptionPoolStatus(teamId: string, provider?: SubscriptionProvider): Promise<Record<string, unknown>> {
+  /** Display names of the given users, for the System Admin view of owned accounts. */
+  private async ownerNamesOf(accounts: SubscriptionAccountEntity[]): Promise<Map<string, string>> {
+    const names = new Map<string, string>();
+    for (const userId of new Set(accounts.map((a) => a.owner_user_id).filter((v): v is string => v !== null))) {
+      const user = await this.store.getUserById(userId);
+      if (user) names.set(userId, user.username);
+    }
+    return names;
+  }
+
+  /** Shared accounts, and the accounts the viewer owns. The System Admin sees every account. */
+  private visibleSubscriptionAccounts(accounts: SubscriptionAccountEntity[], viewer: V3AuthContext | null): SubscriptionAccountEntity[] {
+    if (viewer?.isSystemAdmin === true) return accounts;
+    return accounts.filter((a) => a.owner_user_id === null || a.owner_user_id === (viewer?.userId ?? null));
+  }
+
+  async getSubscriptionPoolStatus(teamId: string, provider?: SubscriptionProvider, viewer: V3AuthContext | null = null): Promise<Record<string, unknown>> {
     const id = this.requirePoolTeamId(teamId);
     const groups = await this.store.listInstanceUpstreamGroups({ mode: "subscription_pool", team_id: id }, []);
     const default_threshold_pct = await this.defaultSubscriptionThreshold();
@@ -2597,14 +2700,17 @@ export class MetadataService {
     for (const p of providers) {
       const group = groups.find((g) => g.group_type === "custom" && g.name === this.subscriptionPoolName(p));
       // No pool row of this team means no account: an account of another team must never show here.
-      const rows = group ? (await this.store.listSubscriptionAccounts(group.group_id)).filter((a) => a.provider === p) : [];
+      const rows = group
+        ? this.visibleSubscriptionAccounts((await this.store.listSubscriptionAccounts(group.group_id)).filter((a) => a.provider === p), viewer)
+        : [];
+      const viewerView = { userId: viewer?.userId ?? null, isSystemAdmin: viewer?.isSystemAdmin === true, ownerNames: viewer?.isSystemAdmin === true ? await this.ownerNamesOf(rows) : undefined };
       const earliest_reset = rows.map((a) => a.exhausted_until).filter((v): v is number => v !== null).sort((a, b) => a - b)[0] ?? null;
       result.push({
         provider: p,
         enabled: Boolean(group?.enabled),
         group_id: group?.group_id ?? null,
         clients: group ? MetadataService.poolClients(group) : [],
-        accounts: rows.map((a) => this.toPublicSubscriptionAccount(a)),
+        accounts: rows.map((a) => this.toPublicSubscriptionAccount(a, viewerView)),
         summary: {
           total: rows.length,
           available: rows.filter((a) => a.enabled && a.status === "active" && (a.exhausted_until === null || a.exhausted_until <= Date.now())).length,
@@ -2767,15 +2873,25 @@ export class MetadataService {
     return account;
   }
 
-  async updateSubscriptionAccount(accountId: string, patch: { display_name?: string; enabled?: boolean; status?: SubscriptionAccountStatus; threshold_pct?: number }, expectedVersion?: number): Promise<Record<string, unknown>> {
+  async updateSubscriptionAccount(
+    accountId: string,
+    patch: { display_name?: string; enabled?: boolean; status?: SubscriptionAccountStatus; threshold_pct?: number; owner_user_id?: string | null },
+    expectedVersion?: number,
+    viewer: V3AuthContext | null = null,
+  ): Promise<Record<string, unknown>> {
     if (patch.threshold_pct !== undefined) this.assertThresholdPct(patch.threshold_pct);
     try {
       const account = await withAccountLock(accountId, async () => this.store.updateSubscriptionAccount(accountId, patch, expectedVersion));
       await this.notifySubscriptionAccount({ accountId, account });
-      return this.toPublicSubscriptionAccount(account);
+      return this.toPublicSubscriptionAccount(account, await this.viewerOf(viewer, [account]));
     } catch (e) {
       throw this.translateSubscriptionConflict(e);
     }
+  }
+
+  private async viewerOf(viewer: { userId?: string; isSystemAdmin?: boolean } | null, accounts: SubscriptionAccountEntity[]) {
+    const isSystemAdmin = viewer?.isSystemAdmin === true;
+    return { userId: viewer?.userId ?? null, isSystemAdmin, ownerNames: isSystemAdmin ? await this.ownerNamesOf(accounts) : undefined };
   }
 
   async deleteSubscriptionAccount(accountId: string): Promise<{ deleted: boolean }> {
@@ -2796,7 +2912,9 @@ export class MetadataService {
         .filter((group) => group.group_type === "custom" && group.mode === "subscription_pool" && group.enabled)
         .map((group) => group.group_id),
     );
-    const accounts = (await this.store.listSubscriptionAccounts()).filter((account) => openGroupIds.has(account.group_id));
+    // An "Only me" account never reaches the proxy: the proxy has no owner rule, so it must not see these rows.
+    const accounts = (await this.store.listSubscriptionAccounts())
+      .filter((account) => openGroupIds.has(account.group_id) && account.owner_user_id === null);
     return {
       // The start value of a new account. Each account carries its own threshold; an older Proxy reads this one.
       threshold_pct: await this.defaultSubscriptionThreshold(),
@@ -2914,6 +3032,9 @@ export class MetadataService {
   async completeSubscriptionOAuth(
     input: { team_id: string; provider: SubscriptionProvider; state: string; code?: string; redirect_url?: string; display_name?: string; threshold_pct?: number },
     userId: string,
+    /** `onlyMe`: the new account belongs to the caller alone. `canShare`: the caller may touch a shared account. */
+    mode: { onlyMe: boolean; canShare: boolean } = { onlyMe: false, canShare: true },
+    viewer: V3AuthContext | null = null,
   ): Promise<Record<string, unknown>> {
     const teamId = this.requirePoolTeamId(input.team_id);
     const adapter = this.subscriptionAdapter(input.provider);
@@ -2991,10 +3112,20 @@ export class MetadataService {
         plan_error: exchanged.planError,
         // A new account starts with the requested threshold, else the start value. A re-login keeps the stored one.
         threshold_pct: input.threshold_pct ?? await this.defaultSubscriptionThreshold(),
+        // Used for a new row only: a re-login never changes the owner.
+        owner_user_id: mode.onlyMe ? userId : null,
       });
       // A re-login replaces tokens, so it waits for a running refresh of the same account.
       const existing = (await this.store.listSubscriptionAccounts(group.group_id))
         .find((a) => a.provider_account_id === exchanged.providerAccountId);
+      // The same provider account may already be in the pool. A row of another user is not visible to the caller
+      // (the System Admin excepted), and a shared row is not for a caller who may not share.
+      if (existing && existing.owner_user_id !== null && existing.owner_user_id !== userId && viewer?.isSystemAdmin !== true) {
+        throw new MetadataError("account_not_found", "subscription account not found");
+      }
+      if (existing && existing.owner_user_id === null && !mode.canShare) {
+        throw new MetadataError("permission_denied", "a shared account needs an admin of the team");
+      }
       const { account, created } = existing ? await withAccountLock(existing.account_id, upsert) : await upsert();
       await this.notifySubscriptionAccount({ accountId: account.account_id, account });
       let published = account;
@@ -3003,7 +3134,7 @@ export class MetadataService {
       } catch (e) {
         this.logger.debug?.(`[subscription-pool] usage check after login failed: ${e instanceof Error ? e.name : "error"}`);
       }
-      return { ...this.toPublicSubscriptionAccount(published), created };
+      return { ...this.toPublicSubscriptionAccount(published, await this.viewerOf(viewer ?? { userId }, [published])), created };
     } catch (e) {
       throw this.translateSubscriptionConflict(e);
     }
@@ -3111,9 +3242,10 @@ export class MetadataService {
     return { failed: result.failed, account: this.toPublicSubscriptionAccount(result.account) };
   }
 
-  async checkSubscriptionAccountUsage(accountId: string): Promise<Record<string, unknown>> {
+  async checkSubscriptionAccountUsage(accountId: string, viewer: V3AuthContext | null = null): Promise<Record<string, unknown>> {
     try {
-      return this.toPublicSubscriptionAccount((await this.runSubscriptionUsageCheck(accountId)).account);
+      const account = (await this.runSubscriptionUsageCheck(accountId)).account;
+      return this.toPublicSubscriptionAccount(account, await this.viewerOf(viewer, [account]));
     } catch (e) {
       throw this.translateSubscriptionConflict(e);
     }
@@ -3126,7 +3258,7 @@ export class MetadataService {
    * It writes no account state. `requestId` comes from the caller once per click, so a retry of
    * the same click cannot spend a second credit.
    */
-  async redeemSubscriptionResetCredit(accountId: string, creditId: string, requestId: string): Promise<{
+  async redeemSubscriptionResetCredit(accountId: string, creditId: string, requestId: string, viewer: V3AuthContext | null = null): Promise<{
     outcome: string;
     reset_applied: boolean;
     message: string | null;
@@ -3168,12 +3300,12 @@ export class MetadataService {
       outcome: result.outcome,
       reset_applied: result.resetApplied,
       message: result.message,
-      account: this.toPublicSubscriptionAccount(checked.account),
+      account: this.toPublicSubscriptionAccount(checked.account, await this.viewerOf(viewer, [checked.account])),
     };
   }
 
   /** Checks the accounts of one team, or every account of the instance when no team is given (System Admin only). */
-  async checkAllSubscriptionAccountUsage(teamId?: string): Promise<{ checked: number; failed: number }> {
+  async checkAllSubscriptionAccountUsage(teamId?: string, viewer: V3AuthContext | null = null): Promise<{ checked: number; failed: number }> {
     let checked = 0;
     let failed = 0;
     const groups = new Set<string>();
@@ -3189,6 +3321,8 @@ export class MetadataService {
         || !SUPPORTED_SUBSCRIPTION_PROVIDERS.includes(account.provider)) continue;
       const result = await this.runSubscriptionUsageCheck(account.account_id, { refreshModels: false });
       groups.add(account.group_id);
+      // The check runs for every account of the pool; the counts leave out an "Only me" account the caller may not see.
+      if (this.visibleSubscriptionAccounts([account], viewer).length === 0) continue;
       checked += 1;
       if (result.failed) failed += 1;
     }
@@ -3914,7 +4048,9 @@ export class MetadataService {
 
   private async readPoolModels(group: InstanceUpstreamConfigEntity): Promise<SourceModelReading[]> {
     const stored = (await this.store.listSubscriptionAccounts())
-      .filter((a) => a.group_id === group.group_id && a.enabled && a.status === "active");
+      // Only shared accounts feed the catalog of the shared pool: a model list read with an owned account would
+      // publish what that private plan can use to the whole Team.
+      .filter((a) => a.group_id === group.group_id && a.enabled && a.status === "active" && a.owner_user_id === null);
     // A token that is about to expire is renewed first, so the call does not start with a 401.
     const accounts: SubscriptionAccountEntity[] = [];
     for (const account of stored) {

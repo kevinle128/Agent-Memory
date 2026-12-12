@@ -20,6 +20,8 @@ export interface AssignmentRow {
   deviceId: string;
   tool: DeviceLoginProvider;
   accountId: string;
+  /** An admin chose this account (Account Switch). Automatic choices leave it alone until the account runs out. */
+  manual: boolean;
 }
 
 /** A move that was sent to a device and is not confirmed yet. Each delivery has its own id; only that id confirms it. */
@@ -115,6 +117,7 @@ export class DeviceLoginStore {
         tool TEXT NOT NULL,
         account_id TEXT NOT NULL,
         updated_at INTEGER NOT NULL,
+        manual INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (device_id, tool)
       );
       CREATE TABLE IF NOT EXISTS device_login_moves (
@@ -127,6 +130,9 @@ export class DeviceLoginStore {
         PRIMARY KEY (device_id, tool)
       );
     `);
+    // A table made before manual choices were kept has no `manual` column; every row there was an automatic choice.
+    const assignmentColumns = this.db.prepare("PRAGMA table_info(device_login_assignments)").all().map((c) => String(c.name));
+    if (!assignmentColumns.includes("manual")) this.db.exec("ALTER TABLE device_login_assignments ADD COLUMN manual INTEGER NOT NULL DEFAULT 0");
     this.pool = new PoolAccounts(this.db);
     this.pool.init();
   }
@@ -319,7 +325,7 @@ export class DeviceLoginStore {
   // ---- assignments: the account a device uses per tool (the Device Binding) ----
 
   private toAssignment(r: Record<string, unknown>): AssignmentRow {
-    return { deviceId: r.device_id as string, tool: r.tool as DeviceLoginProvider, accountId: r.account_id as string };
+    return { deviceId: r.device_id as string, tool: r.tool as DeviceLoginProvider, accountId: r.account_id as string, manual: r.manual === 1 };
   }
 
   getAssignments(deviceId: string): AssignmentRow[] {
@@ -335,14 +341,25 @@ export class DeviceLoginStore {
     ).all(accountId).map((r) => this.toAssignment(r));
   }
 
-  /** Records the account a device really uses for a tool. The same account changes nothing. */
-  setAssignment(deviceId: string, tool: DeviceLoginProvider, accountId: string, nowMs: number): void {
-    const existing = this.db.prepare("SELECT account_id FROM device_login_assignments WHERE device_id=? AND tool=?").get(deviceId, tool);
-    if (existing?.account_id === accountId) return;
+  /**
+   * Records the account a device really uses for a tool. The same account changes nothing, except that a manual
+   * choice marks it. A different account replaces the row and clears the manual mark unless `manual` is set.
+   */
+  setAssignment(deviceId: string, tool: DeviceLoginProvider, accountId: string, nowMs: number, manual = false): void {
+    const existing = this.db.prepare("SELECT account_id, manual FROM device_login_assignments WHERE device_id=? AND tool=?").get(deviceId, tool);
+    if (existing?.account_id === accountId) {
+      if (manual && existing.manual !== 1) this.db.prepare("UPDATE device_login_assignments SET manual=1 WHERE device_id=? AND tool=?").run(deviceId, tool);
+      return;
+    }
     this.db.prepare(
-      `INSERT INTO device_login_assignments (device_id, tool, account_id, updated_at) VALUES (?,?,?,?)
-       ON CONFLICT(device_id, tool) DO UPDATE SET account_id=excluded.account_id, updated_at=excluded.updated_at`,
-    ).run(deviceId, tool, accountId, nowMs);
+      `INSERT INTO device_login_assignments (device_id, tool, account_id, updated_at, manual) VALUES (?,?,?,?,?)
+       ON CONFLICT(device_id, tool) DO UPDATE SET account_id=excluded.account_id, updated_at=excluded.updated_at, manual=excluded.manual`,
+    ).run(deviceId, tool, accountId, nowMs, manual ? 1 : 0);
+  }
+
+  /** Forgets the account a device uses for a tool (a binding the pool no longer serves to its user). */
+  clearAssignment(deviceId: string, tool: DeviceLoginProvider): void {
+    this.db.prepare("DELETE FROM device_login_assignments WHERE device_id=? AND tool=?").run(deviceId, tool);
   }
 
   // ---- pending moves: a `use` sent and not confirmed yet ----
@@ -398,7 +415,7 @@ export class DeviceLoginStore {
       const r = this.db.prepare("SELECT * FROM device_login_moves WHERE device_id=? AND delivery_id=?").get(deviceId, deliveryId);
       if (!r) return null;
       const move = this.toMove(r);
-      this.setAssignment(deviceId, move.tool, move.accountId, nowMs);
+      this.setAssignment(deviceId, move.tool, move.accountId, nowMs, move.manual);
       this.clearPendingMove(deviceId, move.tool);
       return move;
     });

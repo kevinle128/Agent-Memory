@@ -221,7 +221,7 @@ export async function setup(opts: { pool?: (real: PoolPort) => PoolPort; keys?: 
   const teams = { a: teamOf["team-a"]!, b: teamOf["team-b"]! };
   type Seed = {
     expiresAt?: number; status?: string; enabled?: boolean; exhaustedUntil?: number | null; windows?: unknown[]; thresholdPct?: number;
-    access?: string; refresh?: string; label?: string; projectId?: string;
+    access?: string; refresh?: string; label?: string; projectId?: string; ownerUserId?: string;
   };
   /**
    * Adds a pool account of the team of `who` (a client, a user id or "a"/"b"). The id names the tool: `claude:x@x.com`
@@ -235,12 +235,12 @@ export async function setup(opts: { pool?: (real: PoolPort) => PoolPort; keys?: 
     raw.prepare(
       `INSERT INTO meta_upstream_subscription_account
         (account_id, group_id, provider, display_name, account_label, enabled, status, access_token, refresh_token, token_expires_at,
-         provider_account_id, project_id, usage_json, exhausted_until, threshold_pct, version, created_at, updated_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)`,
+         provider_account_id, project_id, usage_json, exhausted_until, threshold_pct, owner_user_id, version, created_at, updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)`,
     ).run(
       id, await poolGroup(teamId, POOL_PROVIDER[tool]), POOL_PROVIDER[tool], id, over.label ?? `${email} Max`, over.enabled === false ? 0 : 1, over.status ?? "active",
       over.access ?? `at-${id}`, over.refresh ?? `rt-${id}`, over.expiresAt ?? Date.now() + 8 * 3600_000, `pa-${id}`, over.projectId ?? null,
-      JSON.stringify({ windows: over.windows ?? [] }), over.exhaustedUntil ?? null, over.thresholdPct ?? 95, now, now,
+      JSON.stringify({ windows: over.windows ?? [] }), over.exhaustedUntil ?? null, over.thresholdPct ?? 95, over.ownerUserId ?? null, now, now,
     );
     await service.syncPool();
   };

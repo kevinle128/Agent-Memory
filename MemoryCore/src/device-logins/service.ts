@@ -76,6 +76,11 @@ export class DeviceLoginService {
   private readonly knownVersions = new Map<string, number>();
   /** The `exhausted_until` each Exhausted account was already moved off for, so one episode moves its Devices once. */
   private readonly movedOff = new Map<string, number>();
+  /**
+   * Devices whose live session counts Core has seen since the connect. Until then Core cannot tell an idle Device
+   * from a busy one, so it moves none of them to an "Only me" account.
+   */
+  private readonly sessionsKnown = new Set<string>();
   private sweep: NodeJS.Timeout | null = null;
 
   constructor(
@@ -86,7 +91,11 @@ export class DeviceLoginService {
     private readonly pool: PoolPort,
   ) {
     this.registry = new DeviceRegistry(config.heartbeatTimeoutMs);
-    this.assigner = new AccountAssigner(store);
+    this.assigner = new AccountAssigner(
+      store,
+      Date.now,
+      (deviceId, tool) => this.registry.withSession([deviceId], tool, Date.now()).length > 0,
+    );
     this.coordinator = new RefreshCoordinator({
       store,
       registry: this.registry,
@@ -200,6 +209,7 @@ export class DeviceLoginService {
   private detach(conn: DeviceConnection): void {
     if (!this.registry.remove(conn)) return;
     this.identities.delete(conn.deviceId);
+    this.sessionsKnown.delete(conn.deviceId);
     this.coordinator.onDeviceGone(conn.deviceId);
     this.mirrorSessionsOf(conn.deviceId);
   }
@@ -271,6 +281,7 @@ export class DeviceLoginService {
     const now = Date.now();
     switch (msg.type) {
       case "heartbeat": {
+        const sessionsBefore = { ...(this.registry.get(conn.deviceId)?.sessions ?? {}) };
         this.registry.heartbeat(conn.deviceId, now, { os: msg.os, accounts: msg.accounts, tools: msg.tools, sessions: msg.sessions });
         if (msg.device_now) this.registry.noteClock(conn.deviceId, msg.device_now, now);
         const identity = this.identities.get(conn.deviceId);
@@ -278,7 +289,7 @@ export class DeviceLoginService {
         if (msg.tools) this.store.setDeviceTools(conn.deviceId, msg.tools);
         this.recordReportedUse(conn, msg.accounts, msg.applied_deliveries);
         void this.keys.mirrorPresence(conn.deviceId, this.config.heartbeatTimeoutMs).catch(() => {});
-        if (msg.sessions) this.onSessions(conn.deviceId, msg.sessions, now);
+        if (msg.sessions) this.onSessions(conn.deviceId, msg.sessions, now, sessionsBefore);
         return;
       }
       case "sessions":
@@ -371,9 +382,15 @@ export class DeviceLoginService {
    * The live session counts of a device. When a Client Type goes from no session to one, a refresh that was
    * waiting for a Device with a session is asked now (it does nothing for an account that is not due).
    */
-  private onSessions(deviceId: string, counts: SessionCounts, now: number): void {
+  private onSessions(deviceId: string, counts: SessionCounts, now: number, before: SessionCounts = { ...(this.registry.get(deviceId)?.sessions ?? {}) }): void {
     const started = this.registry.setSessions(deviceId, counts, now);
     this.mirrorSessionsOf(deviceId);
+    // The first report after a connect shows which Client Types are idle. After that, a Client Type that went
+    // from some sessions to none is idle now: its Device may move to the owner's "Only me" account.
+    const firstReport = !this.sessionsKnown.has(deviceId);
+    this.sessionsKnown.add(deviceId);
+    const idled = (["claude", "codex", "agy"] as ToolName[]).filter((t) => (before[t] ?? 0) > 0 && (counts[t] ?? 0) === 0);
+    this.preferOwnFor(deviceId, firstReport ? undefined : idled);
     for (const tool of started) {
       for (const r of this.store.getAssignments(deviceId)) {
         if (r.tool === tool) void this.coordinator.refreshDue(r.accountId).catch(() => {});
@@ -398,14 +415,21 @@ export class DeviceLoginService {
       || this.store.getPendingMoves(deviceId).some((m) => m.accountId === account.id);
   }
 
-  /** The online devices that hold the account's login: bound to it, or moving to it, with the Client Type installed. */
+  /**
+   * The online devices that hold the account's login: bound to it, or moving to it, with the Client Type installed.
+   * A Device of a user the pool does not serve with this account holds nothing, also through a stale binding row:
+   * an "Only me" account is pushed to its owner's Devices alone.
+   */
   holdersOf(account: LoginAccount): string[] {
     const now = Date.now();
     const ids = new Set([
       ...this.store.assignmentsOfAccount(account.id).map((r) => r.deviceId),
       ...this.store.pendingMovesOfAccount(account.id).map((m) => m.deviceId),
     ]);
-    return [...ids].filter((id) => this.registry.isOnline(id, now) && this.toolsOf(id).includes(account.provider));
+    return [...ids].filter((id) => {
+      const userId = this.registry.get(id)?.conn.userId;
+      return userId !== undefined && this.registry.isOnline(id, now) && this.toolsOf(id).includes(account.provider) && this.store.pool.serves(userId, account);
+    });
   }
 
   /** Sends the login (without a refresh token) of the account to one device. */
@@ -506,12 +530,57 @@ export class DeviceLoginService {
     }
   }
 
+  /**
+   * Moves an idle Device of an owner to the owner's "Only me" account, for the given Client Types (all installed
+   * ones when none are named). Never moves a Device whose session count Core has not seen since the connect.
+   */
+  private preferOwnFor(deviceId: string, tools?: ToolName[]): void {
+    const userId = this.registry.get(deviceId)?.conn.userId;
+    if (!userId || !this.sessionsKnown.has(deviceId) || !this.registry.isOnline(deviceId, Date.now())) return;
+    const installed = this.toolsOf(deviceId);
+    for (const tool of tools ?? installed) {
+      if (!installed.includes(tool)) continue;
+      const next = this.assigner.preferOwn(deviceId, userId, tool);
+      if (next?.kind === "use") this.sendUse(deviceId, tool, next.account, next.deliveryId);
+    }
+  }
+
+  /**
+   * Every pass: an account that became "Only me" leaves the Devices of other users (they get a new choice), and
+   * the idle Devices of each owner move to the owner's usable "Only me" account. This is how Core learns that an
+   * own account was added, turned on, or released from Exhausted.
+   */
+  private reconcileOwnedAccounts(): void {
+    const owners = new Set<string>();
+    for (const account of this.store.listAccounts()) {
+      if (account.ownerUserId === null) continue;
+      owners.add(account.ownerUserId);
+      for (const pending of this.store.pendingMovesOfAccount(account.id)) {
+        const device = this.store.getDevice(pending.deviceId);
+        if (device && device.userId !== account.ownerUserId) this.store.clearPendingMove(pending.deviceId, pending.tool);
+      }
+      for (const row of this.store.assignmentsOfAccount(account.id)) {
+        const device = this.store.getDevice(row.deviceId);
+        if (!device || device.userId === account.ownerUserId) continue;
+        if (!this.registry.isOnline(row.deviceId, Date.now()) || !this.toolsOf(row.deviceId).includes(row.tool)) continue;
+        const next = this.assigner.assign(row.deviceId, device.userId, row.tool);
+        if (next.kind === "use") this.sendUse(row.deviceId, row.tool, next.account, next.deliveryId);
+        else this.store.clearAssignment(row.deviceId, row.tool);
+      }
+    }
+    for (const online of this.registry.online(Date.now())) {
+      if (owners.has(online.userId)) this.preferOwnFor(online.deviceId);
+    }
+  }
+
   /** The account per tool a device uses, with the current version. */
   currentOf(deviceId: string): Partial<Record<ToolName, { account: string; email: string; version: number }>> {
     const out: Partial<Record<ToolName, { account: string; email: string; version: number }>> = {};
+    const userId = this.store.getDevice(deviceId)?.userId;
     for (const row of this.store.getAssignments(deviceId)) {
       const a = this.store.getAccount(row.accountId);
-      if (a) out[row.tool] = { account: a.id, email: a.email, version: a.version };
+      // A stale binding to an account the pool does not serve to this user is not reported.
+      if (a && userId !== undefined && this.store.pool.serves(userId, a)) out[row.tool] = { account: a.id, email: a.email, version: a.version };
     }
     return out;
   }
@@ -678,5 +747,6 @@ export class DeviceLoginService {
     }
     await this.syncPool();
     await this.moveOffExhausted();
+    this.reconcileOwnedAccounts();
   }
 }

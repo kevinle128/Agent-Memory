@@ -11,7 +11,7 @@ function account(partial: Partial<SubscriptionAccountEntity> = {}): Subscription
     enabled: true, status: "active", access_token: "x", refresh_token: "y",
     token_expires_at: NOW + 60 * MIN, provider_account_id: "p", usage: { windows: [] },
     reset_credits: null, plan: null, usage_updated_at: null, exhausted_until: null, usage_fail_count: 0, refresh_fail_count: 0,
-    last_error: null, active_sessions: 0, threshold_pct: 95, version: 1, created_at: "", updated_at: "",
+    last_error: null, active_sessions: 0, threshold_pct: 95, owner_user_id: null, version: 1, created_at: "", updated_at: "",
     ...partial,
   };
 }

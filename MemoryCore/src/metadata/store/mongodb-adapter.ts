@@ -43,6 +43,7 @@ import type {
   CreateUserKeyInput,
   CreateTeamInput,
   AddTeamMemberInput,
+  TeamRole,
   CreateAgentInput,
   CreateTaskInput,
   CreateAssetInput,
@@ -1098,6 +1099,15 @@ export class MongoMetadataStore implements IMetadataStore {
 
   async removeTeamMember(teamId: string, userId: string): Promise<void> {
     await this.col("meta_team_members").deleteOne({ team_id: teamId, user_id: userId });
+  }
+
+  async updateTeamMemberRole(teamId: string, userId: string, role: TeamRole): Promise<TeamMemberEntity | null> {
+    await this.col("meta_team_members").updateOne(
+      { team_id: teamId, user_id: userId, status: "active" },
+      { $set: { role } },
+    );
+    const member = await this.getTeamMember(teamId, userId);
+    return member?.status === "active" ? member : null;
   }
 
   async listTeamMembers(teamId: string, pagination?: PaginationParams | null): Promise<ListPage<TeamMemberEntity>> {
@@ -2739,6 +2749,7 @@ export class MongoMetadataStore implements IMetadataStore {
         active_sessions: 0,
         // Always written, so the start-up copy of the global value never touches a new account.
         threshold_pct: input.threshold_pct ?? DEFAULT_ACCOUNT_THRESHOLD_PCT,
+        owner_user_id: input.owner_user_id ?? null,
         version: 1,
         created_at: now,
         updated_at: now,
@@ -2794,7 +2805,7 @@ export class MongoMetadataStore implements IMetadataStore {
       const fields: Array<keyof UpdateSubscriptionAccountPatch> = [
         "display_name", "account_label", "enabled", "status", "access_token", "refresh_token",
         "token_expires_at", "usage", "reset_credits", "plan", "usage_updated_at", "exhausted_until", "usage_fail_count",
-        "refresh_fail_count", "last_error", "active_sessions", "threshold_pct",
+        "refresh_fail_count", "last_error", "active_sessions", "threshold_pct", "owner_user_id",
       ];
       for (const field of fields) {
         if (patch[field] !== undefined) setDoc[field] = patch[field];
@@ -2868,6 +2879,8 @@ export class MongoMetadataStore implements IMetadataStore {
       last_error: doc.last_error == null ? null : String(doc.last_error),
       active_sessions: Number(doc.active_sessions ?? 0),
       threshold_pct: doc.threshold_pct == null ? DEFAULT_ACCOUNT_THRESHOLD_PCT : Number(doc.threshold_pct),
+      // A document from an earlier build has no owner field: it is a shared account.
+      owner_user_id: doc.owner_user_id == null ? null : String(doc.owner_user_id),
       version: Number(doc.version ?? 1),
       created_at: String(doc.created_at),
       updated_at: String(doc.updated_at),
