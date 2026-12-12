@@ -511,7 +511,6 @@ export const subscriptionPoolAccountUpdateSchema = z.object({
   status: z.enum(["active", "exhausted", "auth_error", "plan_error", "disabled"]).optional(),
   threshold_pct: subscriptionThresholdPct.optional(),
   user_limit_pct: subscriptionUserLimit.optional(),
-  only_me: z.boolean().optional(),
 });
 export const subscriptionPoolAccountDeleteSchema = z.object({ account_id: z.string().min(1) });
 export const subscriptionPoolAccountsListSchema = z.object({}).catchall(z.unknown());

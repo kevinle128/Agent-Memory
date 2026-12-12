@@ -143,8 +143,6 @@ export const subscriptionPoolApi = {
     threshold_pct?: number;
     /** Team admin or System Admin. Core refuses it on an "Only me" account (`invalid_user_limit` for a value outside 50-100). */
     user_limit_pct?: number;
-    /** True on a shared account makes the caller the owner (manager only). False on an owned account makes it shared (owner who is a manager). */
-    only_me?: boolean;
     expected_version?: number;
   }) => metaPost<SubscriptionAccount>('subscription-pool/account/update', input),
 

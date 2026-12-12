@@ -15,7 +15,6 @@ import {
   isOnlyMeAccount,
   onlyMeBadge,
   canManageAccount,
-  canToggleOnlyMe,
   POOL_SOURCE_NAMES,
   addAccountKeyPrefix,
   supportsResetCredits,
@@ -494,14 +493,6 @@ describe('"Only me" accounts', () => {
   it('lets a System Admin manage the owned account of another user', () => {
     expect(canManageAccount({ owner_user_id: 'usr-9' }, true, 'usr-1')).toBe(true);
     expect(canManageAccount({ owner_user_id: null }, true, 'usr-1')).toBe(true);
-  });
-
-  it('offers the only-me switch to a manager for shared and own accounts, never for the account of another user', () => {
-    expect(canToggleOnlyMe({ owner_user_id: null }, true, 'usr-1')).toBe(true);
-    expect(canToggleOnlyMe({ owner_user_id: 'usr-1' }, true, 'usr-1')).toBe(true);
-    expect(canToggleOnlyMe({ owner_user_id: 'usr-9' }, true, 'usr-1')).toBe(false);
-    expect(canToggleOnlyMe({ owner_user_id: 'usr-1' }, false, 'usr-1')).toBe(false);
-    expect(canToggleOnlyMe({ owner_user_id: null }, false, 'usr-1')).toBe(false);
   });
 });
 

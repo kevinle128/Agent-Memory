@@ -120,6 +120,28 @@
   user-select: all;
 }
 
+._memory-pool-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  margin-top: 10px;
+  font-size: 12px;
+  color: var(--tea-color-text-secondary);
+}
+
+._memory-pool-legend-mark {
+  display: inline-block;
+  width: 2px;
+  height: 12px;
+  margin-right: 4px;
+  vertical-align: middle;
+  background: var(--tea-color-text-primary, #000);
+}
+
+._memory-pool-legend-mark--user {
+  background: #7a3cff;
+}
+
 ._memory-pool-footnote {
   margin-top: 8px;
   font-size: 12px;

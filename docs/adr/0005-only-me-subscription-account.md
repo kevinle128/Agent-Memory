@@ -14,11 +14,10 @@ only that Member.
 
 - **Owner.** The account row has `owner_user_id`. Null means a shared account of the Team. An "Only me" account has
   the id of the user who completed its login with "Only me" on. The owner rule never reads the role of the owner. A
-  new login of the same provider account keeps the owner. The owner changes only through `account/update`.
+  new login of the same provider account keeps the owner. The owner is set when the account is added and does not change.
 - **Who may add.** Any active Member of the Team may start and complete a login. The server forces "Only me" when
   the caller is not an admin of the Team and not the System Admin. Only an admin of the Team or the System Admin
-  may add a shared account, or change an account between shared and "Only me" (`only_me` on `account/update`).
-  Making a shared account "Only me" makes the caller the owner. Rights for an Account Switch do not change.
+  may add a shared account. Rights for an Account Switch do not change.
 - **Who sees it.** The owner sees and manages the account. The System Admin sees and manages every account, as
   for every other pool, and the Panel shows its owner. A team admin and every other Member do not see it: a
   request that names it gets `account_not_found`, the same answer as for a missing id. The pool status gives
@@ -74,7 +73,7 @@ only that Member.
 - Back up the production SQLite file before the first deploy. The column `owner_user_id` is added by an idempotent
   `ALTER TABLE`, and `manual` is added to `device_login_assignments` the same way. An older Core ignores both columns.
 - A rollback to a Core without this rule would serve "Only me" accounts to the whole Team. Before such a rollback,
-  delete the owned accounts or make them shared on purpose.
+  delete the owned accounts.
 - Accepted risk: a login of a provider account that another user already owns answers `account_not_found` after
   the login code is used. A user who holds that provider login therefore learns that it is in the pool.
 - Accepted risk: a Device Binding switched by hand before this deploy counts as automatic, because the `manual`

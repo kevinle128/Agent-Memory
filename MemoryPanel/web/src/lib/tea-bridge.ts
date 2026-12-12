@@ -15,6 +15,7 @@
 import { getErrorMessage } from './error-message';
 import { Modal, message, notification } from 'tea-component';
 import i18n from '@/i18n';
+import type { ReactNode } from 'react';
 
 function t(key: string, opts?: Record<string, unknown>): string {
   return i18n.t(key, opts);
@@ -51,7 +52,7 @@ export const tea = {
    */
   confirm: async (opts: {
     message: string;
-    description?: string;
+    description?: ReactNode;
     okText?: string;
     cancelText?: string;
   }) => {

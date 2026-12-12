@@ -11,7 +11,7 @@ import { useAuthStore } from '@/stores/auth';
 import { isGlobalAdmin, roleInTeam, useTeams, type Team } from '@/services';
 import { tea } from '@/lib/tea-bridge';
 import { subscriptionPoolApi, type PoolProvider, type SubscriptionAccount } from '@/lib/api/subscription-pool';
-import { accountState, canManageAccount, classifyRedeemOutcome, isOnlyMeAccount, poolPermissions } from '@/lib/subscription-pool-display';
+import { accountState, canManageAccount, classifyRedeemOutcome, poolPermissions } from '@/lib/subscription-pool-display';
 import { countAvailable, countEnabled } from '@/lib/model-source';
 import { sourceInUseOf } from '@/lib/source-error';
 import type { SourceInUse } from '@/lib/client-sources';
@@ -277,25 +277,6 @@ function SubscriptionPoolContent({ team }: { team: Team }) {
     }
   }
 
-  /** Moves an account between "Only me" and shared. The change hides or shows it for the team, so it asks first. */
-  async function toggleOnlyMe(account: SubscriptionAccount) {
-    const makeOnlyMe = !isOnlyMeAccount(account);
-    const ok = await tea.confirm({
-      message: t(makeOnlyMe ? 'subscriptionPool.onlyMe.confirmOn' : 'subscriptionPool.onlyMe.confirmOff', { name: account.display_name }),
-      description: t(makeOnlyMe ? 'subscriptionPool.onlyMe.confirmOnDesc' : 'subscriptionPool.onlyMe.confirmOffDesc'),
-    });
-    if (!ok) return;
-    await withBusy(account.account_id, async () => {
-      await subscriptionPoolApi.updateAccount({
-        account_id: account.account_id,
-        only_me: makeOnlyMe,
-        expected_version: account.version,
-      });
-      tea.notify.success(t(makeOnlyMe ? 'subscriptionPool.toast.madeOnlyMe' : 'subscriptionPool.toast.madeShared', { name: account.display_name }));
-      await refresh();
-    });
-  }
-
   const toggleEnabled = (account: SubscriptionAccount) =>
     withBusy(account.account_id, async () => {
       const enable = !account.enabled;
@@ -433,9 +414,14 @@ function SubscriptionPoolContent({ team }: { team: Team }) {
                 onRelogin={(a) => setAdding({ reloginName: a.display_name })}
                 canRelogin={canAddAccount}
                 onShowCredits={(a) => setCreditsAccountId(a.account_id)}
-                onToggleOnlyMe={(a) => void toggleOnlyMe(a)}
                 emptyText={t(`subscriptionPool.accounts.empty.${provider}`)}
               />
+              {accounts.length > 0 && (
+                <div className="_memory-pool-legend">
+                  <span><i className="_memory-pool-legend-mark" />{t('subscriptionPool.legend.threshold')}</span>
+                  <span><i className="_memory-pool-legend-mark _memory-pool-legend-mark--user" />{t('subscriptionPool.legend.userLimit')}</span>
+                </div>
+              )}
               {accounts.length > 0 && (
                 <div className="_memory-pool-footnote">
                   {t('subscriptionPool.summary.availableHint')}{' '}
