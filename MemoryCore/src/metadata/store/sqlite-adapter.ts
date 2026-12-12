@@ -96,6 +96,7 @@ import { parseStoredPlan } from "./account-plan-codec.js";
 import { parseStoredResetCredits } from "./reset-credits-codec.js";
 import {
   DEFAULT_ACCOUNT_THRESHOLD_PCT,
+  DEFAULT_ACCOUNT_USER_LIMIT_PCT,
   INSTANCE_UPSTREAM_SCOPE,
   defaultTeamSearchNames,
   logSubscriptionPoolTeamBackfill,
@@ -235,6 +236,7 @@ function subscriptionAccountTableDdl(table: string): string {
     active_sessions INTEGER NOT NULL DEFAULT 0,
     threshold_pct INTEGER NOT NULL DEFAULT ${DEFAULT_ACCOUNT_THRESHOLD_PCT} CHECK (threshold_pct BETWEEN 50 AND 100),
     owner_user_id TEXT,
+    user_limit_pct INTEGER NOT NULL DEFAULT ${DEFAULT_ACCOUNT_USER_LIMIT_PCT} CHECK (user_limit_pct BETWEEN 50 AND 100),
     version INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -756,6 +758,18 @@ export class SqliteMetadataStore implements IMetadataStore {
     );
     if (hasOwnerColumn.length === 0) {
       this.db.exec("ALTER TABLE meta_upstream_subscription_account ADD COLUMN owner_user_id TEXT");
+    }
+
+    // An account table from an earlier build has no user limit column. 100 lets users use the whole weekly
+    // quota, which is how every existing account behaved. This runs before the provider rebuild, which copies
+    // columns by name.
+    const hasUserLimitColumn = this.all<{ name: string }>(
+      "SELECT name FROM pragma_table_info('meta_upstream_subscription_account') WHERE name = 'user_limit_pct'",
+    );
+    if (hasUserLimitColumn.length === 0) {
+      this.db.exec(
+        `ALTER TABLE meta_upstream_subscription_account ADD COLUMN user_limit_pct INTEGER NOT NULL DEFAULT ${DEFAULT_ACCOUNT_USER_LIMIT_PCT} CHECK (user_limit_pct BETWEEN 50 AND 100)`,
+      );
     }
 
     this.migrateSubscriptionAccountProviders();
@@ -3389,6 +3403,7 @@ export class SqliteMetadataStore implements IMetadataStore {
       setColumn("last_error", patch.last_error);
       setColumn("active_sessions", patch.active_sessions);
       setColumn("threshold_pct", patch.threshold_pct);
+      setColumn("user_limit_pct", patch.user_limit_pct);
       setColumn("owner_user_id", patch.owner_user_id);
 
       this.run(
@@ -3491,6 +3506,7 @@ export class SqliteMetadataStore implements IMetadataStore {
       last_error: r.last_error == null ? null : String(r.last_error),
       active_sessions: Number(r.active_sessions ?? 0),
       threshold_pct: r.threshold_pct == null ? DEFAULT_ACCOUNT_THRESHOLD_PCT : Number(r.threshold_pct),
+      user_limit_pct: r.user_limit_pct == null ? DEFAULT_ACCOUNT_USER_LIMIT_PCT : Number(r.user_limit_pct),
       owner_user_id: r.owner_user_id == null ? null : String(r.owner_user_id),
       version: Number(r.version ?? 1),
       created_at: String(r.created_at),

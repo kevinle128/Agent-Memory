@@ -7,6 +7,15 @@
  * one that moves off an Exhausted account, takes the not-Exhausted account of the pool with the
  * lowest usage (the highest used percentage over its Quota Windows, the same measure as the proxy).
  *
+ * User limit: a shared account whose weekly usage reached its User limit is kept for service members. It is not
+ * usable for any other user, bound or not: a bound Device moves off it, and an Account Switch to it is refused.
+ * A service member uses any account of the pool until it is Exhausted, and takes accounts above the User limit
+ * first, so the share of the users stays free.
+ *
+ * When a bound Device of a user loses its account to the User limit and no account under the limit is usable,
+ * the Device is parked: Core pushes the Exhausted account with the earliest reset, so the provider itself
+ * refuses the user. With no Exhausted account the Device keeps its account.
+ *
  * An "Only me" account is served to its owner alone. For its owner it comes before every shared account:
  * the owner's Devices pick an own usable account first (the Threshold does not skip it), and only when none
  * is usable the shared accounts. A running session keeps its account; `preferOwn` moves an idle Device (no
@@ -18,7 +27,7 @@
  */
 
 import type { DeviceLoginProvider } from "./login-blob.js";
-import { accountExhausted, accountUsage } from "./pool-accounts.js";
+import { accountExhausted, accountUsage, accountUserLimitReached, accountWeeklyResetAt } from "./pool-accounts.js";
 import type { DeviceLoginStore, LoginAccount } from "./store.js";
 
 export type AssignResult =
@@ -27,7 +36,7 @@ export type AssignResult =
   /** No account has quota; the earliest reset time among the pool's usable-but-exhausted accounts. */
   | { kind: "none"; earliestResetAt: number | null };
 
-export type MoveFailure = "account_not_found" | "account_disabled" | "account_needs_login" | "no_permission";
+export type MoveFailure = "account_not_found" | "account_disabled" | "account_needs_login" | "no_permission" | "account_user_limit";
 
 export type MoveResult =
   | { ok: true; account: LoginAccount; deliveryId?: string }
@@ -44,6 +53,15 @@ export class AccountAssigner {
   /** An account an automatic choice may hand out: enabled, with a working login, and not Exhausted. */
   usable(a: LoginAccount, nowMs = this.now()): boolean {
     return a.enabled && a.state !== "needs_login" && !accountExhausted(a, nowMs);
+  }
+
+  /** `usable` for a given user: a user who is not a service member also needs the account to be below its User limit. */
+  usableFor(a: LoginAccount, userId: string, nowMs = this.now()): boolean {
+    return this.usable(a, nowMs) && (this.isService(userId) || !accountUserLimitReached(a, nowMs));
+  }
+
+  isService(userId: string): boolean {
+    return this.store.pool.isServiceMember(userId);
   }
 
   /** Why an admin may not move to this account, or null. An Exhausted account is allowed: the provider decides. */
@@ -76,7 +94,10 @@ export class AccountAssigner {
    */
   private lowestUsage(usable: LoginAccount[], nowMs: number, userId: string): LoginAccount {
     const own = usable.filter((a) => a.ownerUserId === userId);
-    return this.lowestUsageOf(own.length > 0 ? own : usable, nowMs);
+    if (own.length > 0) return this.lowestUsageOf(own, nowMs);
+    // A service member takes the accounts above the User limit first; the others are the user share.
+    const aboveLimit = this.isService(userId) ? usable.filter((a) => accountUserLimitReached(a, nowMs)) : [];
+    return this.lowestUsageOf(aboveLimit.length > 0 ? aboveLimit : usable, nowMs);
   }
 
   private lowestUsageOf(usable: LoginAccount[], nowMs: number): LoginAccount {
@@ -97,12 +118,12 @@ export class AccountAssigner {
   assign(deviceId: string, ownerUserId: string, tool: DeviceLoginProvider): AssignResult {
     const nowMs = this.now();
     const accounts = this.store.listAccountsOf(ownerUserId).filter((a) => a.provider === tool);
-    const usable = accounts.filter((a) => this.usable(a, nowMs));
+    const usable = accounts.filter((a) => this.usableFor(a, ownerUserId, nowMs));
 
     const pending = this.store.getPendingMove(deviceId, tool);
     // An admin's move may target an Exhausted account (the provider decides), so it is checked like `move`.
     const target = pending && (pending.manual
-      ? accounts.find((a) => a.id === pending.accountId && !this.moveFailure(a))
+      ? accounts.find((a) => a.id === pending.accountId && !this.moveFailure(a) && !this.blockedByUserLimit(a, ownerUserId, nowMs))
       : usable.find((a) => a.id === pending.accountId));
     if (target) return { kind: "use", account: target, ...this.decide(deviceId, tool, target, pending.manual) };
 
@@ -117,9 +138,12 @@ export class AccountAssigner {
 
     // Nothing usable: a pending automatic move has no valid target any more.
     if (pending) this.store.clearPendingMove(deviceId, tool);
-    const resets = accounts
-      .filter((a) => a.enabled && a.state !== "needs_login" && accountExhausted(a, nowMs) && a.exhaustedUntilMs > nowMs)
-      .map((a) => a.exhaustedUntilMs);
+    // An account kept for service members frees up when its weekly window resets.
+    const resets = accounts.filter((a) => a.enabled && a.state !== "needs_login").flatMap((a) => {
+      if (accountExhausted(a, nowMs) && a.exhaustedUntilMs > nowMs) return [a.exhaustedUntilMs];
+      const weeklyReset = this.blockedByUserLimit(a, ownerUserId, nowMs) ? accountWeeklyResetAt(a, nowMs) : null;
+      return weeklyReset === null ? [] : [weeklyReset];
+    });
     return { kind: "none", earliestResetAt: resets.length > 0 ? Math.min(...resets) : null };
   }
 
@@ -143,6 +167,34 @@ export class AccountAssigner {
     return { kind: "use", account: chosen, ...this.decide(deviceId, tool, chosen, false) };
   }
 
+  /** The accounts an automatic choice may give this user for the Client Type now. */
+  usableAccountsFor(userId: string, tool: DeviceLoginProvider): LoginAccount[] {
+    const nowMs = this.now();
+    return this.store.listAccountsOf(userId).filter((a) => a.provider === tool && this.usableFor(a, userId, nowMs));
+  }
+
+  /**
+   * The Exhausted account that serves the user for the Client Type and frees up first, or null. Pushing it to a
+   * Device makes the provider refuse the user.
+   */
+  exhaustedFallbackFor(userId: string, tool: DeviceLoginProvider): LoginAccount | null {
+    const nowMs = this.now();
+    const exhausted = this.store.listAccountsOf(userId)
+      .filter((a) => a.provider === tool && !this.moveFailure(a) && accountExhausted(a, nowMs));
+    const resetOf = (a: LoginAccount) => (a.exhaustedUntilMs > 0 ? a.exhaustedUntilMs : Number.POSITIVE_INFINITY);
+    return exhausted.sort((x, y) => resetOf(x) - resetOf(y) || x.id.localeCompare(y.id))[0] ?? null;
+  }
+
+  /** Opens an automatic move of the Device to `account`, whatever its state. */
+  moveTo(deviceId: string, tool: DeviceLoginProvider, account: LoginAccount): { deliveryId?: string } {
+    return this.decide(deviceId, tool, account, false);
+  }
+
+  /** The account is above its User limit and the user is not a service member. */
+  blockedByUserLimit(a: LoginAccount, userId: string, nowMs = this.now()): boolean {
+    return accountUserLimitReached(a, nowMs) && !this.isService(userId);
+  }
+
   /**
    * The Account Switch: the email must name an enabled account of the Member's pool for that tool, and the
    * caller must be a system admin or an admin of the account's pool Team (the proxy's rule).
@@ -155,6 +207,8 @@ export class AccountAssigner {
     if (!this.store.pool.canSwitchAccounts(userId, account.teamId)) return { ok: false, reason: "no_permission" };
     const failure = this.moveFailure(account);
     if (failure) return { ok: false, reason: failure };
+    // An account above its User limit is kept for service members, who cannot switch by hand.
+    if (this.blockedByUserLimit(account, userId, this.now())) return { ok: false, reason: "account_user_limit" };
     return { ok: true, account, ...this.decide(deviceId, tool, account, true) };
   }
 }

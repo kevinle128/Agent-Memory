@@ -220,7 +220,7 @@ export async function setup(opts: { pool?: (real: PoolPort) => PoolPort; keys?: 
   cleanup.push(() => raw.close());
   const teams = { a: teamOf["team-a"]!, b: teamOf["team-b"]! };
   type Seed = {
-    expiresAt?: number; status?: string; enabled?: boolean; exhaustedUntil?: number | null; windows?: unknown[]; thresholdPct?: number;
+    expiresAt?: number; status?: string; enabled?: boolean; exhaustedUntil?: number | null; windows?: unknown[]; thresholdPct?: number; userLimitPct?: number;
     access?: string; refresh?: string; label?: string; projectId?: string; ownerUserId?: string;
   };
   /**
@@ -235,12 +235,12 @@ export async function setup(opts: { pool?: (real: PoolPort) => PoolPort; keys?: 
     raw.prepare(
       `INSERT INTO meta_upstream_subscription_account
         (account_id, group_id, provider, display_name, account_label, enabled, status, access_token, refresh_token, token_expires_at,
-         provider_account_id, project_id, usage_json, exhausted_until, threshold_pct, owner_user_id, version, created_at, updated_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)`,
+         provider_account_id, project_id, usage_json, exhausted_until, threshold_pct, user_limit_pct, owner_user_id, version, created_at, updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)`,
     ).run(
       id, await poolGroup(teamId, POOL_PROVIDER[tool]), POOL_PROVIDER[tool], id, over.label ?? `${email} Max`, over.enabled === false ? 0 : 1, over.status ?? "active",
       over.access ?? `at-${id}`, over.refresh ?? `rt-${id}`, over.expiresAt ?? Date.now() + 8 * 3600_000, `pa-${id}`, over.projectId ?? null,
-      JSON.stringify({ windows: over.windows ?? [] }), over.exhaustedUntil ?? null, over.thresholdPct ?? 95, over.ownerUserId ?? null, now, now,
+      JSON.stringify({ windows: over.windows ?? [] }), over.exhaustedUntil ?? null, over.thresholdPct ?? 95, over.userLimitPct ?? 100, over.ownerUserId ?? null, now, now,
     );
     await service.syncPool();
   };
@@ -250,6 +250,10 @@ export async function setup(opts: { pool?: (real: PoolPort) => PoolPort; keys?: 
     raw.prepare(`UPDATE meta_upstream_subscription_account SET ${cols.map((c) => `${c} = ?`).join(", ")}, version = version + 1 WHERE account_id = ?`)
       .run(...cols.map((c) => patch[c]!), id);
   };
+  /** Changes the role of a user in team A, like an admin of the team would. */
+  const setRole = async (userId: string, role: "admin" | "member" | "service") => {
+    await metaStore.updateTeamMemberRole(teams.a, userId, role);
+  };
   const account = (id: string) => raw.prepare("SELECT * FROM meta_upstream_subscription_account WHERE account_id = ?").get(id) as Record<string, unknown> | undefined;
   /** The Device id of a user key's own install. */
   const dev = (userKey: string): string => {
@@ -258,7 +262,7 @@ export async function setup(opts: { pool?: (real: PoolPort) => PoolPort; keys?: 
   };
   const devices = { a1: dev(keys.a1.key_value), a2: dev(keys.a2.key_value), b1: dev(keys.b1.key_value), c1: dev(keys.c1.key_value), admin: dev(keys.adminDevice.key_value) };
 
-  return { service, store, meta, file, config, keys, userA, userB, userC, teams, devices, port, connect, revoke, api, capture, captureStore, l0, seedLogin, setAccount, account, dev, raw };
+  return { service, store, meta, file, config, keys, userA, userB, userC, teams, devices, port, connect, revoke, api, capture, captureStore, l0, seedLogin, setAccount, setRole, account, dev, raw };
 }
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));

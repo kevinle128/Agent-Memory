@@ -77,6 +77,15 @@ describe('pool calls of a team', () => {
     expect(metaPost).toHaveBeenCalledWith('subscription-pool/settings/update', { threshold_pct: 90 });
   });
 
+  it('sends the user limit with an account update', async () => {
+    await subscriptionPoolApi.updateAccount({ account_id: 'a1', user_limit_pct: 80, expected_version: 4 });
+    expect(metaPost).toHaveBeenCalledWith('subscription-pool/account/update', {
+      account_id: 'a1',
+      user_limit_pct: 80,
+      expected_version: 4,
+    });
+  });
+
   it('allows the new clients action', () => {
     expect(ALLOWED_PANEL_ACTIONS.has('subscription-pool/clients/update' as never)).toBe(true);
   });

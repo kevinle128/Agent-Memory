@@ -60,6 +60,14 @@ _Avoid_: assignment, device account, sticky account
 A Subscription Account that serves only the Member who added it (its owner). The owner sees and manages it; other Members and team admins do not see it, and no Device of another user gets it or its refresh token. The System Admin sees and manages it but does not get it on its own Devices. For the owner, an Only me account comes before every shared account of the pool, and a Member who is not an admin can add only Only me accounts. A running session keeps its account; the owner's idle Device moves to the Only me account at the next session. When the owner leaves the Team, Core deletes the owner's Only me accounts of that Team.
 _Avoid_: private account, personal account
 
+**Service member**:
+A Member with the team role `service`, for background services such as a code review bot on a server. The Devices of a service member use any shared Subscription Account of the pool until it is Exhausted, take the accounts above their User limit first, never refresh a login (they run on a server address), cannot add accounts, and cannot use an Account Switch. A service member normally signs in with an API key only.
+_Avoid_: bot user, robot account
+
+**User limit**:
+A percentage (50 to 100, default 100) on a shared Subscription Account. When the weekly usage of the account reaches it, Memory Core stops serving the account to Devices of users who are not service members, bound ones included, and only service members use it until it is Exhausted. Weekly usage means the Claude `seven_day` window, the Codex `secondary_window` and the highest Gemini window of Antigravity. It is separate from the Threshold, and an Only me account has none. A session that already runs keeps its account until it restarts.
+_Avoid_: quota cap, reserve
+
 **Session Binding**:
 The link between one client session and the Subscription Account that serves it.
 _Avoid_: sticky session, assignment

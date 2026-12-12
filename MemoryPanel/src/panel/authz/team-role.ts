@@ -8,9 +8,9 @@
 import type { PanelDeps } from '../panel-deps.js';
 import type { MetaCallContext } from '../kernel/types.js';
 
-export type TeamRole = 'admin' | 'member' | 'reviewer';
+export type TeamRole = 'admin' | 'member' | 'reviewer' | 'service';
 
-const ROLES: ReadonlySet<string> = new Set(['admin', 'member', 'reviewer']);
+const ROLES: ReadonlySet<string> = new Set(['admin', 'member', 'reviewer', 'service']);
 
 /** Core answered with a server-side failure, so the role is unknown (not "no role"). */
 export class TeamRoleUnavailableError extends Error {

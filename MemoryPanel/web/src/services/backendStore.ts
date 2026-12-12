@@ -31,7 +31,7 @@ import { invalidateBackendCache } from '@/stores/backend';
 
 export interface TeamMember {
   user_id: string;
-  role: 'admin' | 'member' | 'reviewer';
+  role: 'admin' | 'member' | 'reviewer' | 'service';
   joined_at_ms: number;
   username?: string;
 }
@@ -309,7 +309,7 @@ export {
 
 // ========================= Permissions =========================
 
-export function roleInTeam(team: Team | null | undefined, userId: string): 'admin' | 'member' | 'reviewer' | null {
+export function roleInTeam(team: Team | null | undefined, userId: string): 'admin' | 'member' | 'reviewer' | 'service' | null {
   if (!team) return null;
   const member = team.members.find((m) => m.user_id === userId);
   if (member) return member.role;

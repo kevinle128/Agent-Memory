@@ -24,6 +24,12 @@ export interface SubscriptionAccount {
   enabled: boolean;
   /** Stop new sessions on this account at this percent of either window (50-100). */
   threshold_pct: number;
+  /** Weekly usage percent (50-100) above which only service members use the account. 100 means users may use it all. 100 for an "Only me" account. */
+  user_limit_pct: number;
+  /** Weekly usage that the user limit is measured on. Null when the provider gave none. */
+  user_usage_pct: number | null;
+  /** True when the weekly usage reached the user limit. Always false for an "Only me" account. */
+  user_limit_reached: boolean;
   status: PoolAccountStatus;
   token_expires_at: number | null;
   provider_account_id: string;
@@ -135,6 +141,8 @@ export const subscriptionPoolApi = {
     enabled?: boolean;
     status?: 'active';
     threshold_pct?: number;
+    /** Team admin or System Admin. Core refuses it on an "Only me" account (`invalid_user_limit` for a value outside 50-100). */
+    user_limit_pct?: number;
     /** True on a shared account makes the caller the owner (manager only). False on an owned account makes it shared (owner who is a manager). */
     only_me?: boolean;
     expected_version?: number;

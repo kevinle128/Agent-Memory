@@ -143,6 +143,39 @@ describe("refresh coordinator", () => {
     expect(h.store.getPending(ID)).not.toBeNull();
   });
 
+  it("never asks a Device of a service member, bound or not, and asks a Device of another user instead", async () => {
+    const h = await harness();
+    await h.seed();
+    await h.setRole(h.userC, "service");
+    h.connect("service-bound", { userId: h.userC });
+    h.connect("alice", { userId: h.userA, bound: [], session: false });
+    await h.due();
+    expect(h.asked()).toEqual(["alice"]);
+  });
+
+  it("asks nobody when only Devices of service members are online, and keeps the due record", async () => {
+    const h = await harness();
+    await h.seed();
+    await h.setRole(h.userC, "service");
+    h.connect("service-bound", { userId: h.userC });
+    await h.due();
+    expect(h.asked()).toEqual([]);
+    expect(h.store.getPending(ID)).not.toBeNull();
+  });
+
+  it("gives the refresh round of a service Device that reports an ended token to a Device of another user", async () => {
+    const h = await harness();
+    await h.seed();
+    await h.setRole(h.userC, "service");
+    h.connect("service-bound", { userId: h.userC });
+    h.store.setPending(ID, Date.now());
+    expect(h.coord.requestRefresh(ID, "service-bound")).toBe("none"); // nobody else is online
+    expect(h.asked()).toEqual([]);
+    h.connect("alice", { userId: h.userA, bound: [], session: false });
+    expect(h.coord.requestRefresh(ID, "service-bound")).toBe("started");
+    expect(h.asked()).toEqual(["alice"]);
+  });
+
   it("sends the refresh token of an Only me account to a Device of its owner only", async () => {
     const h = await harness();
     await h.seedLogin("a", ID, "claude", { expiresAt: T0 + 8 * HOUR, ownerUserId: h.userC });

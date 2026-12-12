@@ -99,6 +99,7 @@ import { parseStoredPlan } from "./account-plan-codec.js";
 import { parseStoredResetCredits } from "./reset-credits-codec.js";
 import {
   DEFAULT_ACCOUNT_THRESHOLD_PCT,
+  DEFAULT_ACCOUNT_USER_LIMIT_PCT,
   INSTANCE_UPSTREAM_SCOPE,
   defaultTeamSearchNames,
   logSubscriptionPoolTeamBackfill,
@@ -2749,6 +2750,7 @@ export class MongoMetadataStore implements IMetadataStore {
         active_sessions: 0,
         // Always written, so the start-up copy of the global value never touches a new account.
         threshold_pct: input.threshold_pct ?? DEFAULT_ACCOUNT_THRESHOLD_PCT,
+        user_limit_pct: DEFAULT_ACCOUNT_USER_LIMIT_PCT,
         owner_user_id: input.owner_user_id ?? null,
         version: 1,
         created_at: now,
@@ -2805,7 +2807,7 @@ export class MongoMetadataStore implements IMetadataStore {
       const fields: Array<keyof UpdateSubscriptionAccountPatch> = [
         "display_name", "account_label", "enabled", "status", "access_token", "refresh_token",
         "token_expires_at", "usage", "reset_credits", "plan", "usage_updated_at", "exhausted_until", "usage_fail_count",
-        "refresh_fail_count", "last_error", "active_sessions", "threshold_pct", "owner_user_id",
+        "refresh_fail_count", "last_error", "active_sessions", "threshold_pct", "user_limit_pct", "owner_user_id",
       ];
       for (const field of fields) {
         if (patch[field] !== undefined) setDoc[field] = patch[field];
@@ -2879,6 +2881,8 @@ export class MongoMetadataStore implements IMetadataStore {
       last_error: doc.last_error == null ? null : String(doc.last_error),
       active_sessions: Number(doc.active_sessions ?? 0),
       threshold_pct: doc.threshold_pct == null ? DEFAULT_ACCOUNT_THRESHOLD_PCT : Number(doc.threshold_pct),
+      // A document from an earlier build has no user limit field: users may use the whole weekly quota.
+      user_limit_pct: doc.user_limit_pct == null ? DEFAULT_ACCOUNT_USER_LIMIT_PCT : Number(doc.user_limit_pct),
       // A document from an earlier build has no owner field: it is a shared account.
       owner_user_id: doc.owner_user_id == null ? null : String(doc.owner_user_id),
       version: Number(doc.version ?? 1),

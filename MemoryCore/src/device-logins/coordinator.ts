@@ -8,7 +8,8 @@
  *   in-process timer per pending record backs it up.
  * - Candidates, most preferred first: the online Devices bound to the account that have a live session of its
  *   Client Type (most recently active first), then the other online bound Devices, then any other online Device
- *   of a Member the account's Team pool serves, bound or not. A Device outside the Team is never a candidate.
+ *   of a Member the account's Team pool serves, bound or not. A Device outside the Team is never a candidate, and a
+ *   Device of a service member is never a candidate either.
  *   With no online Device at all, nothing happens: the pending record stays, and the next Device connect, the
  *   first `need-refresh` or the first session that starts takes the refresh. A lease timeout or a disconnect
  *   moves to the next candidate, across the three groups.
@@ -201,11 +202,14 @@ export class RefreshCoordinator {
    * Online Devices that may refresh the account, minus those already asked: bound Devices with a live session
    * (most recent first), then the other bound Devices, then every other online Device of a Member the Team serves.
    * A Device of a Member outside the account's Team never gets the refresh token, even through a stale binding row.
+   * A Device of a service member never refreshes: it runs on a server address, which the provider may block.
    */
   private candidates(account: LoginAccount, tried: Set<string>): string[] {
     const { store, registry } = this.deps;
     const now = Date.now();
-    const team = registry.online(now).filter((d) => store.pool.serves(d.userId, account)).map((d) => d.deviceId);
+    const team = registry.online(now)
+      .filter((d) => store.pool.serves(d.userId, account) && !store.pool.isServiceMember(d.userId))
+      .map((d) => d.deviceId);
     const boundSet = new Set(store.assignmentsOfAccount(account.id).filter((r) => r.tool === account.provider).map((r) => r.deviceId));
     // `team` is ordered by the last heartbeat, newest first, so the two lower groups keep that order.
     const bound = team.filter((id) => boundSet.has(id));
@@ -279,7 +283,12 @@ export class RefreshCoordinator {
     if (this.attempts.has(accountId)) return "busy";
     const account = this.deps.store.getAccount(accountId);
     if (!account) return "none";
-    this.begin(account, new Set(), deviceId);
+    const requester = this.deps.store.getDevice(deviceId);
+    if (!requester) return "none";
+    // A service Device never refreshes itself: a Device of a normal user takes the round, and the service Device
+    // gets the new login from it.
+    if (this.deps.store.pool.isServiceMember(requester.userId)) this.begin(account, new Set());
+    else this.begin(account, new Set(), deviceId);
     return this.attempts.has(accountId) ? "started" : "none";
   }
 

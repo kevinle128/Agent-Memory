@@ -41,6 +41,14 @@ export function isValidThreshold(value: number): boolean {
   return Number.isInteger(value) && value >= MIN_THRESHOLD_PCT && value <= MAX_THRESHOLD_PCT;
 }
 
+/** Allowed range of the user limit (weekly), in percent. Core checks the same range. */
+export const MIN_USER_LIMIT_PCT = 50;
+export const MAX_USER_LIMIT_PCT = 100;
+
+export function isValidUserLimit(value: number): boolean {
+  return Number.isInteger(value) && value >= MIN_USER_LIMIT_PCT && value <= MAX_USER_LIMIT_PCT;
+}
+
 /**
  * What the signed-in user may do on the pool page of the active team. These rules only decide what
  * the page shows; Core checks the role again on every call.
@@ -54,8 +62,9 @@ export function poolPermissions(input: { isGlobalAdmin: boolean; teamRole: strin
 } {
   return {
     canManage: input.isGlobalAdmin || input.teamRole === 'admin',
-    // Any member who can view the pool may add an account. A plain member's account is always "Only me".
-    canAddAccount: input.isGlobalAdmin || input.teamRole !== null,
+    // Any member who can view the pool may add an account, and a plain member's account is always
+    // "Only me". A service member never adds an account, even when the user is also a System Admin.
+    canAddAccount: input.teamRole !== 'service' && (input.isGlobalAdmin || input.teamRole !== null),
     canSetStartThreshold: input.isGlobalAdmin,
   };
 }
@@ -111,6 +120,77 @@ export function canToggleOnlyMe(
   currentUserId: string,
 ): boolean {
   return canManage && (!isOnlyMeAccount(account) || account.owner_user_id === currentUserId);
+}
+
+/** The account fields of the user limit, as Core returns them. */
+export interface UserLimitLike {
+  provider: PoolProvider;
+  owner_user_id?: string | null;
+  user_limit_pct?: number;
+  user_usage_pct?: number | null;
+  user_limit_reached?: boolean;
+  exhausted_until?: number | null;
+  usage: { windows: PoolWindow[] };
+}
+
+/** Whether the row has a user limit. An "Only me" account has none, so its cell stays empty. */
+export function hasUserLimit(account: { owner_user_id?: string | null }): boolean {
+  return !isOnlyMeAccount(account);
+}
+
+/** Whether the account is above its user limit, so only service members may use it. */
+export function isServiceOnly(account: UserLimitLike): boolean {
+  return hasUserLimit(account) && account.user_limit_reached === true;
+}
+
+/**
+ * Where the purple user limit mark sits on the weekly meter, in percent of the bar width.
+ * Null when there is no mark: an "Only me" account, a limit of 100 (users may use it all), or
+ * AntiGravity, which has no shared weekly bar (its limit reads the Gemini model windows).
+ */
+export function userLimitMark(account: UserLimitLike): number | null {
+  if (!hasUserLimit(account) || account.provider === 'antigravity') return null;
+  const limit = account.user_limit_pct;
+  if (typeof limit !== 'number' || limit >= MAX_USER_LIMIT_PCT) return null;
+  return clampPct(limit);
+}
+
+export type UserLimitCaption =
+  | { kind: 'default' }
+  | { kind: 'gemini' }
+  | { kind: 'usage'; used: number; limit: number }
+  | { kind: 'reached'; kept: number };
+
+/**
+ * Small text under the user limit input. Null for an "Only me" account.
+ * "reached" says how much quota is kept for services; "usage" shows the weekly use that Core
+ * measured against the limit; AntiGravity says that only Gemini models count.
+ */
+export function userLimitCaption(account: UserLimitLike): UserLimitCaption | null {
+  if (!hasUserLimit(account)) return null;
+  const limit = account.user_limit_pct ?? MAX_USER_LIMIT_PCT;
+  if (account.user_limit_reached === true) return { kind: 'reached', kept: Math.max(0, MAX_USER_LIMIT_PCT - limit) };
+  if (account.provider === 'antigravity') return { kind: 'gemini' };
+  const used = account.user_usage_pct;
+  if (limit < MAX_USER_LIMIT_PCT && typeof used === 'number') return { kind: 'usage', used: Math.round(clampPct(used)), limit };
+  return { kind: 'default' };
+}
+
+/**
+ * The "Service only" badge replaces the active-like states. A cooldown, a login error and a
+ * disabled account keep their own badge, because they stop service members too.
+ * `resetsAt` is the reset of the weekly window; null when the provider has none (AntiGravity).
+ */
+export function serviceOnlyBadge(
+  account: UserLimitLike,
+  state: AccountState,
+  now: number,
+): { limit: number; resetsAt: number | null } | null {
+  if (!isServiceOnly(account)) return null;
+  if (state !== 'active' && state !== 'ready_pool_off' && state !== 'near_limit') return null;
+  const weekly = groupWindows(account.usage.windows).secondary;
+  const resetsAt = weekly && weekly.resets_at !== null && weekly.resets_at > now ? weekly.resets_at : null;
+  return { limit: account.user_limit_pct ?? MAX_USER_LIMIT_PCT, resetsAt };
 }
 
 /** Text of the thresholds of a pool: one value, a range, or null when there is no account. */

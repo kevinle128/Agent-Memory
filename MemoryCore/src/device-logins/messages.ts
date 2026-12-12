@@ -101,7 +101,7 @@ export type ServerMessage =
   | { type: "use"; tool: "claude" | "codex" | "agy"; account: string; email: string; version: number; delivery_id?: string; request_id?: string }
   /** No account has quota; nothing moved. `earliest_reset_at` is null when the owner has no usable account at all. */
   | { type: "assign-none"; tool: "claude" | "codex" | "agy"; earliest_reset_at: number | null; request_id?: string }
-  /** `reason` is `no_permission` when the caller is neither a system admin nor an admin of the account's pool Team. */
+  /** `reason` is `no_permission` when the caller is neither a system admin nor an admin of the account's pool Team, and `account_user_limit` when the account reached its User limit and the caller is not a service member. */
   | { type: "move-rejected"; tool: "claude" | "codex" | "agy"; reason: string; request_id?: string }
   | { type: "current-result"; accounts: Partial<Record<"claude" | "codex" | "agy", { account: string; email: string; version: number }>>; request_id?: string }
   /** The account this device uses is exhausted: ask `assign`. */

@@ -15,7 +15,7 @@
 export type UserStatus = "active" | "inactive" | "invited";
 export type UserType = "normal" | "system_admin";
 export type TeamStatus = "active" | "archived";
-export type TeamRole = "admin" | "member" | "reviewer";
+export type TeamRole = "admin" | "member" | "reviewer" | "service";
 export type MemberStatus = "active" | "removed";
 export type AgentStatus = "active" | "inactive";
 export type TaskStatus = "running" | "completed";
@@ -994,6 +994,11 @@ export interface SubscriptionAccountEntity {
    */
   threshold_pct: number;
   /**
+   * Weekly usage percentage at which only service members may still use the account. An integer from
+   * 50 to 100; 100 means users may use all of it. Has no meaning on an "Only me" account.
+   */
+  user_limit_pct: number;
+  /**
    * The user who added the account as "Only me". Null means a shared account of the team. An owned
    * account is read and changed by its owner and the System Admin only. Selection, login push and the proxy
    * serve it to its owner alone.
@@ -1092,6 +1097,8 @@ export interface UpdateSubscriptionAccountPatch {
   active_sessions?: number;
   /** The caller checks the range (integer from 50 to 100). */
   threshold_pct?: number;
+  /** The caller checks the range (integer from 50 to 100). */
+  user_limit_pct?: number;
   /** A user id makes the account "Only me" for that user; null makes it shared. Absent keeps the owner. */
   owner_user_id?: string | null;
 }

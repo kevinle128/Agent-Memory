@@ -1,7 +1,7 @@
 /**
  * useCurrentRole — 获取当前登录用户的角色
  *
- * 返回 'admin' | 'member' | 'reviewer' | null（null = 未登录）。
+ * 返回 'admin' | 'member' | 'reviewer' | 'service' | null（null = 未登录）。
  *
  * 角色模型（唯一权威口径，勿再改回"按 team 成员表判断 admin"）：
  *   - admin  是**全局角色**，与是否创建/加入任何 team 无关（哪怕当前没有任何 team，也始终是 admin）。
@@ -15,7 +15,7 @@ import { useMemo } from 'react';
 import { useTeams, roleInTeam, isGlobalAdmin } from '@/services';
 import { useAuthStore } from '@/stores/auth';
 
-export type TeamRole = 'admin' | 'member' | 'reviewer';
+export type TeamRole = 'admin' | 'member' | 'reviewer' | 'service';
 
 export function useCurrentRole(): TeamRole | null {
   const { auth } = useAuthStore();
