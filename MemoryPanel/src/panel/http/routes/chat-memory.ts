@@ -2063,9 +2063,9 @@ async function resolveCallerUserId(
 }
 
 /**
- * 校验 user 是否是 team 成员。
- * 走 tdai `/v3/meta/team-member/get`（存在→成员；404→非成员）。
- * 内核抛异常时保守返 false（拒绝），避免 fail-open。
+ * True when the user has an active member row in the team, read through `team-member/get`.
+ * Core answers a System Admin for any team, so the row status is checked here, not left to Core.
+ * A kernel error returns false, so the check never fails open.
  */
 async function isTeamMember(
   deps: PanelDeps,
@@ -2080,8 +2080,8 @@ async function isTeamMember(
       { team_id: teamId, user_id: userId },
       ctx,
     );
-    if (env.code === 0 && env.data) return true;
-    return false;
+    const row = env.data as { status?: string } | null;
+    return env.code === 0 && row?.status === "active";
   } catch {
     return false;
   }

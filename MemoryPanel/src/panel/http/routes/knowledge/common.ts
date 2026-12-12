@@ -79,7 +79,10 @@ export async function isCallerSystemAdmin(
   return data?.valid === true && data.user?.user_type === 'system_admin';
 }
 
-/** 校验 user 是否是 team 成员（team-member/get 存在→成员）。异常保守返 false。 */
+/**
+ * True when the user has an active member row in the team. Core answers a System Admin for any team,
+ * so the row status is checked here. A kernel error returns false.
+ */
 export async function isTeamMember(
   deps: Pick<PanelDeps, 'metaKernel'>,
   ctx: MetaCallContext,
@@ -89,7 +92,8 @@ export async function isTeamMember(
   if (!teamId || !userId) return false;
   try {
     const env = await deps.metaKernel.invoke('team-member/get', { team_id: teamId, user_id: userId }, ctx);
-    return env.code === 0 && !!env.data;
+    const row = env.data as { status?: string } | null;
+    return env.code === 0 && row?.status === 'active';
   } catch {
     return false;
   }

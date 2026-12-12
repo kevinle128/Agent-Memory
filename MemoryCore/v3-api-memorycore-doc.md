@@ -1102,8 +1102,8 @@ upsert 知识明细（幂等）。
 | `POST /team-member/add` | 加成员 |
 | `POST /team-member/remove` | 移除成员 |
 | `POST /team-member/update-role` | 改成员角色（admin ↔ member） |
-| `POST /team-member/list` | 成员列表 |
-| `POST /team-member/get` | 单查成员 |
+| `POST /team-member/list` | 成员列表（active 成员或 System Admin） |
+| `POST /team-member/get` | 单查成员（active 成员或 System Admin） |
 
 **add 请求体**：`team_id`、`user_id`、`role?`(admin/member/reviewer)、`status?`。
 **update-role 请求体**：`team_id`、`user_id`、`role`（`admin` 或 `member`）。调用者须是团队的 active admin 或 System Admin（System Admin 不必是成员）。成功返回该 TeamMember。`403 permission_denied`：团队创建者（"cannot change team owner role"）、调用者自己（"cannot change your own role"）、调用者无权；`404 member_not_found`：目标不是该团队的 active 成员；未知 `role` 返回 `400`。
