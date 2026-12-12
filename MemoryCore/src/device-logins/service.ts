@@ -690,7 +690,7 @@ export class DeviceLoginService {
         const device = this.store.getDevice(row.deviceId);
         if (!device || this.assigner.isService(device.userId)) continue;
         const pending = this.store.getPendingMove(row.deviceId, row.tool);
-        if (pending && pending.accountId !== account.id) continue;
+        if (pending && pending.accountId !== account.id && this.pendingStillValid(row.deviceId, row.tool, device.userId, pending)) continue;
         if (this.assigner.usableAccountsFor(device.userId, row.tool).length > 0) {
           const next = this.assigner.assign(row.deviceId, device.userId, row.tool);
           if (next.kind === "use") this.sendUse(row.deviceId, row.tool, next.account, next.deliveryId);
@@ -702,6 +702,18 @@ export class DeviceLoginService {
         this.sendUse(row.deviceId, row.tool, fallback, this.assigner.moveTo(row.deviceId, row.tool, fallback).deliveryId);
       }
     }
+  }
+
+  /**
+   * Whether a pending move still has a destination this user may get: a parking move (left to `releaseParked`),
+   * a manual move to an account that passes `move`'s checks, or an automatic move to an account usable for the user.
+   */
+  private pendingStillValid(deviceId: string, tool: ToolName, userId: string, pending: { accountId: string; manual: boolean }): boolean {
+    if (this.parked.get(`${deviceId}:${tool}`)?.accountId === pending.accountId) return true;
+    const dest = this.store.getAccount(pending.accountId);
+    if (!dest) return false;
+    if (pending.manual) return !this.assigner.moveFailure(dest) && !this.assigner.blockedByUserLimit(dest, userId);
+    return this.assigner.usableFor(dest, userId);
   }
 
   /** A parked Device leaves its Exhausted account for an account under the limit; a stale entry is dropped. */

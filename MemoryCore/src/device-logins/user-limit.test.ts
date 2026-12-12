@@ -220,6 +220,20 @@ describe("sweep of the User limit", () => {
     expect(await waitFor(t.alice, (f) => f.type === "use" && f.account === B)).toMatchObject({ tool: "claude" });
   });
 
+  it("moves a Device again when the destination of its unacknowledged move reaches the limit too", async () => {
+    const t = await bothOnA(true);
+    const C = "claude:c@x.com";
+    await t.seedLogin("a", B, "claude", { windows: week(5), userLimitPct: 80 });
+    t.setAccount(A, { usage_json: JSON.stringify({ windows: week(85) }) });
+    await t.service.sweepChannels();
+    await waitFor(t.alice, (f) => f.type === "use" && f.account === B);
+    // No ack: the move to B stays pending while B reaches its limit and C becomes usable.
+    t.setAccount(B, { usage_json: JSON.stringify({ windows: week(90) }) });
+    await t.seedLogin("a", C, "claude", { windows: week(5), userLimitPct: 80 });
+    await t.service.sweepChannels();
+    expect(await waitFor(t.alice, (f) => f.type === "use" && f.account === C)).toMatchObject({ tool: "claude" });
+  });
+
   it("does not move anybody while the account is under its limit", async () => {
     const t = await bothOnA(false);
     await t.seedLogin("a", B, "claude", { windows: week(5), userLimitPct: 80 });

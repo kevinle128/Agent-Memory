@@ -431,6 +431,7 @@ function SubscriptionPoolContent({ team }: { team: Team }) {
                 onSaveUserLimit={(a, value) => void saveAccountUserLimit(a, value)}
                 onDelete={setDeleting}
                 onRelogin={(a) => setAdding({ reloginName: a.display_name })}
+                canRelogin={canAddAccount}
                 onShowCredits={(a) => setCreditsAccountId(a.account_id)}
                 onToggleOnlyMe={(a) => void toggleOnlyMe(a)}
                 emptyText={t(`subscriptionPool.accounts.empty.${provider}`)}

@@ -63,6 +63,8 @@ interface Props {
   onSaveUserLimit: (account: SubscriptionAccount, userLimitPct: number) => void;
   onDelete: (account: SubscriptionAccount) => void;
   onRelogin: (account: SubscriptionAccount) => void;
+  /** Whether the user may open the OAuth login dialog (a service member may not), so Re-login can work. */
+  canRelogin: boolean;
   onShowCredits: (account: SubscriptionAccount) => void;
   /** Switch one account between "Only me" and shared. Called only for a manager. */
   onToggleOnlyMe: (account: SubscriptionAccount) => void;
@@ -135,7 +137,8 @@ function UserLimitCell({
 }) {
   const { t } = useTranslation();
   const [draft, setDraft] = useState<number>(account.user_limit_pct);
-  useEffect(() => setDraft(account.user_limit_pct), [account.user_limit_pct, account.version]);
+  // Only a change of the saved limit resets the draft: usage writes also bump `version` on every poll.
+  useEffect(() => setDraft(account.user_limit_pct), [account.user_limit_pct]);
   if (!hasUserLimit(account)) return <Text theme="weak">—</Text>;
   const valid = isValidUserLimit(draft);
   const caption = userLimitCaption(account);
@@ -227,7 +230,10 @@ function Meter({
           <span
             className="_memory-pool-mark _memory-pool-mark--user"
             style={{ left: `${userLimitPct}%` }}
-            title={t('subscriptionPool.window.userLimitTip', { pct: userLimitPct })}
+            title={showMark && userLimitPct === thresholdPct
+              // Both marks sit on the same pixels: the user limit mark names both settings.
+              ? `${t('subscriptionPool.window.thresholdTip', { pct: thresholdPct })} · ${t('subscriptionPool.window.userLimitTip', { pct: userLimitPct })}`
+              : t('subscriptionPool.window.userLimitTip', { pct: userLimitPct })}
           />
         )}
       </div>
@@ -303,6 +309,7 @@ export function AccountTable({
   onSaveUserLimit,
   onDelete,
   onRelogin,
+  canRelogin,
   onShowCredits,
   onToggleOnlyMe,
   emptyText,
@@ -576,7 +583,7 @@ export function AccountTable({
             if (!canManageAccount(account, canManage, currentUserId)) return <Text theme="weak">—</Text>;
             return (
               <div className="_memory-pool-actions">
-                {state === 'auth_error' ? (
+                {state === 'auth_error' && canRelogin ? (
                   <Button type="primary" disabled={busy} onClick={() => onRelogin(account)}>
                     {t('subscriptionPool.action.relogin')}
                   </Button>

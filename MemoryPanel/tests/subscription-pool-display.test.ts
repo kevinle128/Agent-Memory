@@ -545,7 +545,8 @@ describe('user limit', () => {
   it('describes the note under the input', () => {
     expect(userLimitCaption(limited({ user_limit_pct: 100, user_usage_pct: 17 }))).toEqual({ kind: 'default' });
     expect(userLimitCaption(limited())).toEqual({ kind: 'usage', used: 52, limit: 80 });
-    expect(userLimitCaption(limited({ user_usage_pct: null }))).toEqual({ kind: 'default' });
+    expect(userLimitCaption(limited({ user_usage_pct: null }))).toBeNull();
+    expect(userLimitCaption(limited({ user_limit_pct: 100, user_usage_pct: null }))).toEqual({ kind: 'default' });
     expect(userLimitCaption(limited({ provider: 'antigravity', user_limit_pct: 100 }))).toEqual({ kind: 'gemini' });
     expect(userLimitCaption(limited({ user_limit_reached: true }))).toEqual({ kind: 'reached', kept: 20 });
   });

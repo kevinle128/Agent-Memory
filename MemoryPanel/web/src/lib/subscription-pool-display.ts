@@ -162,7 +162,8 @@ export type UserLimitCaption =
   | { kind: 'reached'; kept: number };
 
 /**
- * Small text under the user limit input. Null for an "Only me" account.
+ * Small text under the user limit input. Null for an "Only me" account, and for a limit under 100
+ * before Core has a weekly reading.
  * "reached" says how much quota is kept for services; "usage" shows the weekly use that Core
  * measured against the limit; AntiGravity says that only Gemini models count.
  */
@@ -172,8 +173,9 @@ export function userLimitCaption(account: UserLimitLike): UserLimitCaption | nul
   if (account.user_limit_reached === true) return { kind: 'reached', kept: Math.max(0, MAX_USER_LIMIT_PCT - limit) };
   if (account.provider === 'antigravity') return { kind: 'gemini' };
   const used = account.user_usage_pct;
-  if (limit < MAX_USER_LIMIT_PCT && typeof used === 'number') return { kind: 'usage', used: Math.round(clampPct(used)), limit };
-  return { kind: 'default' };
+  if (limit >= MAX_USER_LIMIT_PCT) return { kind: 'default' };
+  // A lower limit with no weekly reading yet: the limit applies, but there is no usage to show.
+  return typeof used === 'number' ? { kind: 'usage', used: Math.round(clampPct(used)), limit } : null;
 }
 
 /**
