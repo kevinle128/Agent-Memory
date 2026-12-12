@@ -2090,6 +2090,12 @@ export class MetadataService {
   // Caller-scoped mutations（L-12 / L-14）
   // ============================================================
   async createTeamForCaller(input: CreateTeamInput, ctx: V3AuthContext): Promise<TeamEntity> {
+    // Only the System Admin creates teams. A team created by a team admin or a
+    // normal user sits outside admin control and can break flows that resolve a
+    // user's team, such as device login.
+    if (!ctx.isSystemAdmin) {
+      throw new MetadataError("permission_denied", "only the System Admin may create a team");
+    }
     this.assertCallerIsResourceOwner(ctx, input.owner_user_id);
     return this.createTeam(input);
   }

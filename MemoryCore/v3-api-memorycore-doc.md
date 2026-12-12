@@ -1090,6 +1090,7 @@ upsert 知识明细（幂等）。
 | `POST /team/list` | 按 user 列出其所属 team |
 
 **create 请求体**：`name`、`owner_user_id`、`description?`、`status?`(active/archived)、`metadata_json?`。
+**create 调用方**：仅 System Admin；其他用户（含团队 admin）返回 403 `permission_denied`。`owner_user_id` 必须等于调用方自己。
 **update 请求体**：`team_id`、`name?`、`description?`、`status?`、`metadata_json?`（owner 传入被 strip）。
 **list 请求体**：`user_id`/`user_key`(二选一) + `name?` + 分页。
 

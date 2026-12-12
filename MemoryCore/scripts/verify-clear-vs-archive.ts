@@ -91,6 +91,9 @@ interface Ctx {
   sessionId: string;
 }
 
+// Only the System Admin creates a team, and the creator must own it.
+let adminUserId = "";
+
 async function setup(adminKey: string, tag: string): Promise<Ctx> {
   const u = await must<{ user_id: string; default_user_key: string }>(
     "user/create",
@@ -98,7 +101,11 @@ async function setup(adminKey: string, tag: string): Promise<Ctx> {
   );
   const t = await must<{ team_id: string }>(
     "team/create",
-    post("/v3/meta/team/create", { name: `T-${tag}`, owner_user_id: u.user_id }, u.default_user_key),
+    post("/v3/meta/team/create", { name: `T-${tag}`, owner_user_id: adminUserId }, adminKey),
+  );
+  await must(
+    "team-member/add",
+    post("/v3/meta/team-member/add", { team_id: t.team_id, user_id: u.user_id, role: "admin" }, adminKey),
   );
   const a = await must<{ agent_id: string }>(
     "agent/create",
@@ -176,11 +183,12 @@ async function main() {
   await gateway.start();
 
   try {
-    const admin = await must<{ user_key?: string; default_user_key?: string }>(
+    const admin = await must<{ user_id: string; user_key?: string; default_user_key?: string }>(
       "init-admin",
       post("/v3/internal/meta/user/init-admin", { username: `admin-${Date.now().toString(36)}` }),
     );
     const adminKey = admin.user_key ?? admin.default_user_key!;
+    adminUserId = admin.user_id;
 
     // ── 场景 A：删除 Agent（面板 delete-cascade 的最终动作）──
     console.log("\n场景 A — agent/archive（删除 Agent：应连带删除该 agent 的 memory 内容）");

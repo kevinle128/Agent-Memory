@@ -189,10 +189,9 @@ curl -sS -X POST http://localhost:8420/v3/meta/team-member/add \
 之后**面板退出登录**，用这把新 key 重新登录 —— 你现在是 `normal` 业务用户，
 可以在 **admin 已经把你加入的 Team 内**管理 Agent / Task / Skill / Wiki / 记忆等资产了。
 
-> **面板上建 Team 只对 admin 开放。** 业务用户登录后**看不到「新建团队」入口**，这是
-> 面板的权限设计（不是 bug）。业务用户需要新 Team 时有两条路：① 让 admin 在面板里建好
-> 并把你加入；② 用自己的 key 调 `team/create` API 自助建（把 `owner_user_id` 填成自己，
-> 建成后自动成为该 Team admin）—— 详见下一步。
+> **只有 System Admin 能创建 Team。** 面板和 Core API 都会拦截：业务用户和团队 admin
+> **看不到「新建团队」入口**，用他们的 key 调 `team/create` 会返回 `permission_denied`。
+> 需要新 Team 时，请让 System Admin 建好并把你加入。
 
 ### 第 2 步：在面板里建 Team / Agent / Task
 
@@ -207,7 +206,7 @@ Coding agent 用记忆必须落到具体 `team / agent / task` 三元组上：
    - Task 是**这一次工作的抓手**，比如「修复登录页 XSS」「上线 v1.4 灰度」
    - 记忆会关联到 Task；不建 Task 也能用，但交互式 session-init 在 Team 为 0 Task 且未配置 `sessionInit.defaultTaskId` 时会进入 bypass，需要「本次不关联任务」入口时按后文配置 `defaultTaskId`
 
-先准备好**至少 1 个 Team**（admin 面板建、或业务用户用上面的 API 自助建），Team 内建**至少 1 个 Agent**，可选建 Task。
+先准备好**至少 1 个 Team**（由 System Admin 在面板建），Team 内建**至少 1 个 Agent**，可选建 Task。
 
 ### 第 3 步：把 Claude Code 指向 Proxy
 
@@ -285,11 +284,9 @@ curl -s http://localhost:8420/health | jq .services.pipelineWorker
 请确认当前使用的账号已在面板中创建过 Team 和 Agent。如果用的是 admin 账号，确保已创建了相关资产；如果用的是业务用户账号，检查是否已在对应 team 下建过 Agent。
 
 **Q: 用业务用户登录后，找不到「新建团队」按钮？**
-这是面板的权限设计，不是 bug：**面板上建 Team 只对 admin 开放**。你有两种办法：
-① 让 admin 登录 → 左上角 Team 切换器 →「+ 新建团队」建好，再到该 Team 的「成员管理」把你加入；
-② 自己用 `team/create` API 建（`owner_user_id` 填自己的 user_id，建成后你就是该 Team 的 admin，
-见第 2 步的说明）。两种方式建好后，重新登录就能在会话表单里看到这个 Team。
-
+这是权限设计，不是 bug：**只有 System Admin 能创建 Team**（`team/create` API 也会拒绝其他角色）。
+请让 System Admin 登录 → 左上角 Team 切换器 →「+ 新建团队」建好，再到该 Team 的「成员管理」把你加入。
+建好后重新登录，就能在会话表单里看到这个 Team。
 
 **Q: 面板显示"Panel API 8125 未启动"？**
 `docker ps` 检查 `tdai-memory-hub` 是不是 healthy；不 healthy 看

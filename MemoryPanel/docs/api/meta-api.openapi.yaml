@@ -343,7 +343,7 @@ paths:
       tags: ["Meta · Team"]
       operationId: meta_team_create
       summary: team/create
-      description: "透明代理至内核；字段见 08-metadata-v3-api-reference.md。须 Header 双凭证。"
+      description: "透明代理；仅 System Admin 可调用，其他用户（含团队 admin）→ 内核 403 permission_denied。owner_user_id 须等于调用方。字段见 08-metadata-v3-api-reference.md。须 Header 双凭证。"
       security: []
       parameters:
         - $ref: '#/components/parameters/TdaiServiceId'

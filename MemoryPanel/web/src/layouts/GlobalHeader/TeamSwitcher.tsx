@@ -19,6 +19,8 @@ import {
   isTeamAdmin,
 } from '@/services';
 import { useBackendStore } from '@/stores/backend';
+import { useAuthStore } from '@/stores/auth';
+import { isGlobalAdmin } from '@/services/permissions';
 import { type TeamRole } from '@/services/useCurrentRole';
 import { teamsApi } from '@/lib/teamApi';
 import { getPanelSession } from '@/lib/panelSession';
@@ -32,6 +34,10 @@ export function TeamSwitcher({ userRole }: { userRole: TeamRole | null }) {
   const { t } = useTranslation();
   const { teams, activeTeamId } = useTeams();
   const refreshTeams = useBackendStore((s) => s.refreshTeams);
+  const { auth } = useAuthStore();
+  // userRole 'admin' is also true for a team admin. Only the System Admin may
+  // create a team, so check the global flag that comes from auth/verify.
+  const canCreateTeam = !!auth && isGlobalAdmin(auth.user, auth.isAdmin);
   const [showCreateTeam, setShowCreateTeam] = useState(false);
   const [newTeamName, setNewTeamName] = useState('');
   const [newTeamDesc, setNewTeamDesc] = useState('');
@@ -235,7 +241,7 @@ export function TeamSwitcher({ userRole }: { userRole: TeamRole | null }) {
             </div>
 
             <div className="_memory-team-switcher-footer">
-              {userRole !== 'admin' ? null : showCreateTeam ? (
+              {!canCreateTeam ? null : showCreateTeam ? (
                 <div className="_memory-team-switcher-create-form">
                   <Input
                     autoFocus
