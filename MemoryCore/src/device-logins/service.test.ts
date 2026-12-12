@@ -3,7 +3,7 @@
  */
 
 import net from "node:net";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import { INSTALL_ID_PATTERN } from "./identity.js";
 import type { ServerMessage } from "./messages.js";
@@ -596,5 +596,174 @@ describe("revocation", () => {
     await service.sweepChannels();
     await a1.closed;
     expect(store.isRevoked(devices.a1, keys.a1.key_id)).toBe(true);
+  });
+});
+
+describe("a device bound to an account that can no longer serve it", () => {
+  const OLD = "claude:old@x.com";
+  const NEW = "claude:new@x.com";
+  const THIRD = "claude:third@x.com";
+  const uses = (c: { frames: ServerMessage[] }, account?: string) =>
+    c.frames.filter((f) => f.type === "use" && (account === undefined || f.account === account));
+  const removeFromPool = (g: { raw: { prepare(sql: string): { run(...a: string[]): unknown } } }, id: string) =>
+    g.raw.prepare("DELETE FROM meta_upstream_subscription_account WHERE account_id = ?").run(id);
+
+  /** Device a1 online and bound to OLD, with NEW (and optionally more) in the pool. */
+  async function boundToOld(more: string[] = []) {
+    const g = await setup();
+    const a1 = await g.connect(g.keys.a1.key_value);
+    await g.seedLogin(a1, OLD);
+    await g.seedLogin(a1, NEW);
+    for (const id of more) await g.seedLogin(a1, id);
+    g.store.setAssignment(g.devices.a1, "claude", OLD, Date.now());
+    await sleep(60);
+    return { ...g, a1 };
+  }
+
+  it("moves an online device to another account when its account leaves the pool, and the ack moves the binding", async () => {
+    const t = await boundToOld();
+    const info = vi.spyOn((t.service as unknown as { log: { info(m: string): void } }).log, "info");
+    removeFromPool(t, OLD);
+    await t.service.syncPool();
+    const use = await t.a1.waitFor("use");
+    expect(use).toMatchObject({ type: "use", tool: "claude", account: NEW });
+    expect(info).toHaveBeenCalledWith(expect.stringContaining(`off account=${OLD} reason=removed to=${NEW}`));
+    if (use.type !== "use") throw new Error("no use");
+    t.a1.send({ type: "ack", tool: "claude", account: NEW, version: use.version, delivery_id: use.delivery_id });
+    await sleep(80);
+    expect(t.store.getAssignments(t.devices.a1).map((r) => r.accountId)).toEqual([NEW]);
+    expect(t.store.assignmentsOfAccount(OLD)).toEqual([]);
+  });
+
+  it("moves an offline device at its first heartbeat that reports the removed account", async () => {
+    const g = await setup();
+    await g.seedLogin("a", OLD);
+    await g.seedLogin("a", NEW);
+    // Device a2 has been seen before but is not connected now.
+    g.store.upsertDevice({ deviceId: g.devices.a2, userId: g.userA, installId: installOf(g.keys.a2.key_value), keyId: g.keys.a2.key_id }, Date.now());
+    g.store.setDeviceTools(g.devices.a2, ["claude"]);
+    g.store.setAssignment(g.devices.a2, "claude", OLD, Date.now());
+    removeFromPool(g, OLD);
+    await g.service.syncPool();
+    expect(g.store.getPendingMoves(g.devices.a2)).toEqual([]);
+    const back = await g.connect(g.keys.a2.key_value);
+    await sleep(60);
+    expect(uses(back)).toEqual([]);
+    back.send({ type: "heartbeat", tools: ["claude"], accounts: { claude: OLD } });
+    expect(await back.waitFor("use")).toMatchObject({ account: NEW });
+  });
+
+  it("sends one use while repeated heartbeats report the same account and the move is pending", async () => {
+    const t = await boundToOld();
+    removeFromPool(t, OLD);
+    for (let i = 0; i < 3; i++) {
+      t.a1.send({ type: "heartbeat", tools: ["claude"], accounts: { claude: OLD } });
+      await sleep(40);
+    }
+    await t.service.syncPool();
+    await sleep(40);
+    expect(uses(t.a1)).toHaveLength(1);
+  });
+
+  it("moves a device when the account is no longer served to its user (the account went to another team)", async () => {
+    const t = await boundToOld();
+    await t.seedLogin("b", "claude:team-b@x.com");
+    const groupB = t.raw.prepare("SELECT group_id FROM meta_upstream_subscription_account WHERE account_id = ?").get("claude:team-b@x.com") as { group_id: string };
+    t.setAccount(OLD, { group_id: groupB.group_id });
+    await t.service.syncPool();
+    expect(await t.a1.waitFor("use")).toMatchObject({ account: NEW });
+  });
+
+  it("answers assign-none and clears the binding when the pool has no usable account left", async () => {
+    const g = await setup();
+    const a1 = await g.connect(g.keys.a1.key_value);
+    await g.seedLogin(a1, OLD);
+    g.store.setAssignment(g.devices.a1, "claude", OLD, Date.now());
+    await sleep(60);
+    removeFromPool(g, OLD);
+    await g.service.syncPool();
+    expect(await a1.waitFor("assign-none")).toMatchObject({ tool: "claude" });
+    expect(g.store.getAssignments(g.devices.a1)).toEqual([]);
+  });
+
+  describe.each([
+    ["disabled", { enabled: 0 }],
+    ["needs_login", { status: "auth_error" }],
+  ] as const)("account %s", (_name, patch) => {
+    it("moves the bound device at the next pool pass", async () => {
+      const t = await boundToOld();
+      t.setAccount(OLD, { ...patch });
+      await t.service.syncPool();
+      expect(await t.a1.waitFor("use")).toMatchObject({ account: NEW });
+    });
+
+    it("moves a device that reports it in a heartbeat", async () => {
+      const t = await boundToOld();
+      t.setAccount(OLD, { ...patch });
+      t.a1.send({ type: "heartbeat", tools: ["claude"], accounts: { claude: OLD } });
+      expect(await t.a1.waitFor("use")).toMatchObject({ account: NEW });
+    });
+  });
+
+  it("sends nothing again while a manual move to a valid target is pending, and replaces a target that became unusable", async () => {
+    const t = await boundToOld([THIRD]);
+    t.a1.send({ type: "move", tool: "claude", email: "new@x.com" });
+    expect(await t.a1.waitFor("use")).toMatchObject({ account: NEW });
+    removeFromPool(t, OLD);
+    await t.service.syncPool();
+    t.a1.send({ type: "heartbeat", tools: ["claude"], accounts: { claude: OLD } });
+    await sleep(100);
+    expect(uses(t.a1)).toEqual([]);
+    t.setAccount(NEW, { enabled: 0 });
+    t.a1.send({ type: "heartbeat", tools: ["claude"], accounts: { claude: OLD } });
+    expect(await t.a1.waitFor("use")).toMatchObject({ account: THIRD });
+  });
+
+  it("sends one use for one move when the Only me pass runs in the same sweep", async () => {
+    const g = await setup();
+    const carol = await g.connect(g.keys.c1.key_value);
+    await g.seedLogin("a", OLD);
+    await g.seedLogin("a", NEW);
+    g.store.setAssignment(g.devices.c1, "claude", OLD, Date.now());
+    await sleep(60);
+    g.setAccount(OLD, { owner_user_id: g.userA });
+    await g.service.sweepChannels();
+    await g.service.sweepChannels();
+    await sleep(60);
+    expect(uses(carol, NEW)).toHaveLength(1);
+    expect(uses(carol, OLD)).toEqual([]);
+  });
+
+  it("moves a device off the old id when the same email was added again under a new id", async () => {
+    const t = await boundToOld();
+    removeFromPool(t, OLD);
+    await t.seedLogin(t.a1, "claude:old-again@x.com");
+    // The pool pass already sent a move to NEW; it becomes unusable before the device acts on it.
+    expect(await t.a1.waitFor("use")).toMatchObject({ account: NEW });
+    t.setAccount(NEW, { enabled: 0 });
+    t.a1.send({ type: "heartbeat", tools: ["claude"], accounts: { claude: OLD } });
+    expect(await t.a1.waitFor("use")).toMatchObject({ account: "claude:old-again@x.com" });
+  });
+
+  it("keeps the binding when the device goes offline during the move, and finishes the move at the next connect", async () => {
+    const t = await boundToOld();
+    removeFromPool(t, OLD);
+    await t.service.syncPool();
+    const first = await t.a1.waitFor("use");
+    t.a1.ws.close();
+    await t.a1.closed;
+    expect(t.store.getAssignments(t.devices.a1).map((r) => r.accountId)).toEqual([OLD]);
+    const back = await t.connect(t.keys.a1.key_value);
+    const again = await back.waitFor("use");
+    expect(again).toMatchObject({ account: NEW });
+    expect(again.type === "use" && first.type === "use" && again.delivery_id === first.delivery_id).toBe(true);
+  });
+
+  it("leaves a device on an Exhausted account to the Exhausted pass only", async () => {
+    const t = await boundToOld();
+    t.setAccount(OLD, { status: "exhausted", exhausted_until: Date.now() + HOUR });
+    t.a1.send({ type: "heartbeat", tools: ["claude"], accounts: { claude: OLD } });
+    await sleep(100);
+    expect(uses(t.a1)).toEqual([]);
   });
 });
