@@ -129,10 +129,10 @@ export function seedLegacySqliteDatabase(dbPath: string, seed: LegacyPoolSeed, d
     for (const a of seed.accounts) {
       raw.prepare(
         `INSERT INTO meta_upstream_subscription_account
-          (account_id, group_id, provider, display_name, access_token, refresh_token, provider_account_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          (account_id, group_id, provider, display_name, account_label, access_token, refresh_token, provider_account_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
-        a.account_id, a.group_id, a.provider, a.display_name, `access-${a.account_id}`, `refresh-${a.account_id}`,
+        a.account_id, a.group_id, a.provider, a.display_name, a.account_label ?? "", `access-${a.account_id}`, `refresh-${a.account_id}`,
         a.provider_account_id, OLD_TIME, OLD_TIME,
       );
     }

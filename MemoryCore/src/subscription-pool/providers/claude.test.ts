@@ -123,7 +123,7 @@ describe("claude adapter", () => {
       accessToken: "access-1",
       refreshToken: "refresh-1",
       providerAccountId: "acct-claude",
-      accountLabel: "pool@example.com claude_pro",
+      accountLabel: "pool@example.com",
     });
     expect(tokens.expiresAt).toBeGreaterThan(Date.now());
   });
@@ -143,7 +143,7 @@ describe("claude adapter", () => {
     expect(calls.map((call) => call.url)).toEqual([TOKEN_URL, PROFILE_URL]);
     expect((calls[1].init?.headers as Record<string, string>).authorization).toBe("Bearer access-1");
     expect(tokens.providerAccountId).toBe("acct-from-profile");
-    expect(tokens.accountLabel).toBe("from-profile@example.com claude_max");
+    expect(tokens.accountLabel).toBe("from-profile@example.com");
   });
 
   it("rejects a login that never yields an account id", async () => {

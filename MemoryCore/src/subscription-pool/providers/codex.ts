@@ -1,4 +1,4 @@
-import type { SubscriptionQuotaWindow, SubscriptionResetCredit, SubscriptionResetCredits } from "../../metadata/types.js";
+import type { SubscriptionAccountPlan, SubscriptionQuotaWindow, SubscriptionResetCredit, SubscriptionResetCredits } from "../../metadata/types.js";
 import { DEFAULT_CODEX_CLIENT_VERSION } from "../config.js";
 import {
   byExpiry,
@@ -44,9 +44,26 @@ function identityFromIdToken(idToken: string): { providerAccountId: string; acco
   const auth = payload["https://api.openai.com/auth"] as Record<string, unknown> | undefined;
   const profile = payload["https://api.openai.com/profile"] as { email?: string } | undefined;
   const accountId = String(auth?.chatgpt_account_id ?? "");
-  const plan = String(auth?.chatgpt_plan_type ?? "");
   const email = String(profile?.email ?? payload.email ?? "");
-  return { providerAccountId: accountId, accountLabel: [email, plan].filter(Boolean).join(" ") };
+  // The label is the e-mail only. The plan is shown as a badge and stored in the `plan` field.
+  return { providerAccountId: accountId, accountLabel: email };
+}
+
+/** Plan type of a Codex login: the `chatgpt_plan_type` claim of a token payload. Null when the claim is absent. */
+function planClaimOf(token: string): string | null {
+  const auth = decodeJwtPayload(token)["https://api.openai.com/auth"] as Record<string, unknown> | undefined;
+  const type = auth?.chatgpt_plan_type;
+  return typeof type === "string" && type.trim() ? type.trim() : null;
+}
+
+/**
+ * Plan of a Codex account. The usage payload names the current plan; the plan claim of the access
+ * token is the fallback. Null when neither has it, so the stored plan stays.
+ */
+export function parseCodexPlan(usageBody: unknown, accessToken: string): SubscriptionAccountPlan | null {
+  const fromUsage = (usageBody as { plan_type?: unknown } | null)?.plan_type;
+  const type = typeof fromUsage === "string" && fromUsage.trim() ? fromUsage.trim() : planClaimOf(accessToken);
+  return type ? { type, rate_limit_tier: null } : null;
 }
 
 function windowOf(name: string, raw: unknown, now: number): SubscriptionQuotaWindow | null {
@@ -237,7 +254,8 @@ export function createCodexAdapter(fetchImpl: SubscriptionFetch = fetch): Subscr
       } catch {
         resetCredits = null;
       }
-      return { windows, resetCredits };
+      const plan = parseCodexPlan(body, accessToken);
+      return { windows, resetCredits, ...(plan ? { plan } : {}) };
     },
     async fetchModels(accessToken: string, providerAccountId: string, options = {}) {
       const url = new URL(MODELS_URL);

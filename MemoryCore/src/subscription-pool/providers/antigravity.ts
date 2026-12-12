@@ -158,9 +158,8 @@ export function parseAntigravityTierId(raw: unknown): string | null {
   return null;
 }
 
-function antigravityAccountLabel(email: string, planLabel: string | null): string {
-  const cleanEmail = email.trim();
-  return planLabel ? `${cleanEmail} (${planLabel})` : cleanEmail;
+function antigravityAccountLabel(email: string): string {
+  return email.trim();
 }
 
 // shortcut: checks Gemini 4 Carbon/Hydrogen/Neon ids when tier is missing or stale, update regex if Google renames Ultra-only model families
@@ -451,7 +450,7 @@ export function createAntigravityAdapter(
         refreshToken: String(body.refresh_token ?? ""),
         expiresAt: expiresAtOf(body, Date.now()),
         providerAccountId: email,
-        accountLabel: antigravityAccountLabel(email, tier.label),
+        accountLabel: antigravityAccountLabel(email),
         projectId,
         planError,
       };
@@ -485,7 +484,7 @@ export function createAntigravityAdapter(
       return {
         windows: grouped.length > 0 ? grouped : parseAntigravityUsage(models),
         resetCredits: null,
-        accountLabel: providerAccountId && planLabel ? antigravityAccountLabel(providerAccountId, planLabel) : undefined,
+        accountLabel: providerAccountId && planLabel ? antigravityAccountLabel(providerAccountId) : undefined,
         ...(tierId ? { plan: { type: tierId, rate_limit_tier: null } } : {}),
         planError,
       };

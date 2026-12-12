@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { createCodexAdapter, parseCodexModels, parseCodexResetCredits, parseCodexUsage } from "./codex.js";
+import { createCodexAdapter, parseCodexModels, parseCodexPlan, parseCodexResetCredits, parseCodexUsage } from "./codex.js";
 import { SubscriptionProviderError, type SubscriptionFetch } from "./types.js";
 
 function fakeJwt(payload: Record<string, unknown>): string {
@@ -68,6 +68,23 @@ describe("parseCodexUsage", () => {
   });
 });
 
+describe("parseCodexPlan", () => {
+  it("reads the plan type of the usage payload", () => {
+    expect(parseCodexPlan({ plan_type: "plus" }, "not-a-jwt")).toEqual({ type: "plus", rate_limit_tier: null });
+  });
+
+  it("falls back to the plan claim of the access token", () => {
+    const token = fakeJwt({ "https://api.openai.com/auth": { chatgpt_plan_type: "team" } });
+    expect(parseCodexPlan({}, token)).toEqual({ type: "team", rate_limit_tier: null });
+    expect(parseCodexPlan({ plan_type: "  " }, token)).toEqual({ type: "team", rate_limit_tier: null });
+  });
+
+  it("gives null when no source has a plan", () => {
+    expect(parseCodexPlan({}, fakeJwt({ exp: 1 }))).toBeNull();
+    expect(parseCodexPlan(null, "not-a-jwt")).toBeNull();
+  });
+});
+
 describe("codex adapter", () => {
   it("exchanges a code with a form body and reads the account id from the id token", async () => {
     const calls: Captured[] = [];
@@ -85,7 +102,7 @@ describe("codex adapter", () => {
     expect(body.get("code_verifier")).toBe("verifier-1");
     expect(body.get("redirect_uri")).toBe("http://localhost:1455/auth/callback");
     expect(tokens.providerAccountId).toBe("acct-123");
-    expect(tokens.accountLabel).toBe("pool-1@example.com pro");
+    expect(tokens.accountLabel).toBe("pool-1@example.com");
     expect(tokens.refreshToken).toBe("refresh-1");
     expect(tokens.expiresAt).toBe(1_900_000_000_000);
   });
@@ -130,6 +147,12 @@ describe("codex adapter", () => {
     expect(headers.authorization).toBe("Bearer access-1");
     expect(headers["chatgpt-account-id"]).toBe("acct-123");
     expect(reading.windows).toHaveLength(1);
+    expect(reading).not.toHaveProperty("plan");
+  });
+
+  it("returns the plan of the usage payload with the usage", async () => {
+    const adapter = createCodexAdapter(async (url) => new Response(JSON.stringify(url.endsWith("/wham/usage") ? USAGE_FIXTURE : CREDITS_FIXTURE), { status: 200 }));
+    expect((await adapter.fetchUsage("access-1", "acct-123")).plan).toEqual({ type: "prolite", rate_limit_tier: null });
   });
 
   it("reads reset credits from the credits endpoint after the usage call", async () => {

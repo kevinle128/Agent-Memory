@@ -130,7 +130,7 @@ describe("antigravity exchangeCode", () => {
       accessToken: "access-1",
       refreshToken: "refresh-1",
       providerAccountId: "pool-1@example.com",
-      accountLabel: "pool-1@example.com (Free)",
+      accountLabel: "pool-1@example.com",
       projectId: "aicode-consumers",
       planError: "Ultra subscription required (Free)",
     });
@@ -285,7 +285,7 @@ describe("antigravity fetchUsage and fetchModels", () => {
     ], calls));
     const usage = await adapter.fetchUsage("access-1", "pool-1@example.com", { projectId: "proj-1" });
     expect(usage.resetCredits).toBeNull();
-    expect(usage.accountLabel).toBe("pool-1@example.com (Ultra)");
+    expect(usage.accountLabel).toBe("pool-1@example.com");
     expect(usage.planError).toBeNull();
     expect(usage.windows.map((w) => `${w.model_scope}:${w.name}`)).toEqual(["gemini:weekly", "gemini:5h", "3p:weekly", "3p:5h"]);
     expect(calls[0]!.url).toBe("https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels");
@@ -306,7 +306,7 @@ describe("antigravity fetchUsage and fetchModels", () => {
       { body: { currentTier: { id: "free-tier", name: "Free" } } },
     ]));
     const usage = await adapter.fetchUsage("access-1", "pool-1@example.com", { projectId: "proj-1" });
-    expect(usage.accountLabel).toBe("pool-1@example.com (Free)");
+    expect(usage.accountLabel).toBe("pool-1@example.com");
     expect(usage.planError).toBe("Ultra subscription required (Free)");
   });
 
@@ -320,7 +320,7 @@ describe("antigravity fetchUsage and fetchModels", () => {
     expect(usage.windows).toHaveLength(3);
     expect(usage.windows.every((w) => w.name === "quota")).toBe(true);
     expect(usage.planError).toBeNull();
-    expect(usage.accountLabel).toBe("pool-1@example.com (Ultra)");
+    expect(usage.accountLabel).toBe("pool-1@example.com");
   });
 
   it("throws a provider error with the status when Google refuses", async () => {

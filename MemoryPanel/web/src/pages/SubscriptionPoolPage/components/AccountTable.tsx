@@ -34,6 +34,7 @@ import {
   latestObservation,
   nearestExpiringCredit,
   onlyMeBadge,
+  planBadge,
   quotaGroupColumns,
   remainingPct,
   supportsResetCredits,
@@ -356,6 +357,11 @@ export function AccountTable({
             <div className="_memory-pool-account">
               <b>{account.display_name}</b>
               {(() => {
+                const plan = planBadge(account.provider, account.plan);
+                if (!plan) return null;
+                return <span className={`_memory-pool-plan _memory-pool-plan--${plan.tone}`}>{plan.label}</span>;
+              })()}
+              {(() => {
                 const badge = onlyMeBadge(account, currentUserId);
                 if (!badge) return null;
                 return (
@@ -367,7 +373,9 @@ export function AccountTable({
               <Text theme="weak" parent="div" className="_memory-pool-small _memory-pool-account-id" title={account.account_id}>
                 {account.account_id}
               </Text>
-              <Text theme="weak" parent="div" className="_memory-pool-small">{account.account_label}</Text>
+              {account.account_label !== account.display_name && (
+                <Text theme="weak" parent="div" className="_memory-pool-small">{account.account_label}</Text>
+              )}
               {account.project_id && (
                 <Text theme="weak" parent="div" className="_memory-pool-small">{account.project_id}</Text>
               )}

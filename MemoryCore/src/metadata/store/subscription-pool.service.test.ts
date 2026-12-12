@@ -398,6 +398,19 @@ describe("subscription pool provider calls", () => {
     expect(JSON.stringify(checked)).not.toContain("access-new");
   });
 
+  it("returns the stored plan in the public account view, and null when the account has none", async () => {
+    await svc.enableSubscriptionPool(POOL_TEAM_ID, "codex", AGENTS);
+    const { account } = await login();
+    expect(account).toHaveProperty("plan", null);
+    adapter.fetchUsage.mockResolvedValueOnce({ ...usageReading(), plan: { type: "plus", rate_limit_tier: null } });
+
+    const checked = await svc.checkSubscriptionAccountUsage(String(account.account_id));
+
+    expect(checked).toMatchObject({ plan: { type: "plus", rate_limit_tier: null } });
+    expect(JSON.stringify(checked)).not.toContain("access-new");
+    expect(JSON.stringify(checked)).not.toContain("refresh-new");
+  });
+
   describe("redeem reset credit", () => {
     const credits = {
       available: 1, usable_now: 1, note: null, observed_at: 1,

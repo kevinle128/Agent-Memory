@@ -71,7 +71,7 @@ if (!mongodPath) {
     if (seed.accounts.length > 0) {
       await db.collection("meta_upstream_subscription_account").insertMany(seed.accounts.map((a) => ({
         account_id: a.account_id, group_id: a.group_id, provider: a.provider, display_name: a.display_name,
-        account_label: "", enabled: true, status: "active", access_token: `access-${a.account_id}`,
+        account_label: a.account_label ?? "", enabled: true, status: "active", access_token: `access-${a.account_id}`,
         refresh_token: `refresh-${a.account_id}`, token_expires_at: null, provider_account_id: a.provider_account_id,
         project_id: null, usage: { windows: [] }, reset_credits: null, usage_updated_at: null, exhausted_until: null,
         usage_fail_count: 0, refresh_fail_count: 0, last_error: null, active_sessions: 0, version: 1,

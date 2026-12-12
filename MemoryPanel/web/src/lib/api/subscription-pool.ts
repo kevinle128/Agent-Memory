@@ -10,7 +10,7 @@
  */
 import { metaPost } from './base';
 import type { PoolSourceView } from './model-providers';
-import type { PoolAccountStatus, PoolProvider, PoolResetCredits, PoolWindow } from '../subscription-pool-display';
+import type { PoolAccountPlan, PoolAccountStatus, PoolProvider, PoolResetCredits, PoolWindow } from '../subscription-pool-display';
 
 export type { PoolProvider } from '../subscription-pool-display';
 
@@ -19,8 +19,10 @@ export interface SubscriptionAccount {
   group_id: string;
   provider: PoolProvider;
   display_name: string;
-  /** E-mail and plan from the provider profile. */
+  /** E-mail from the provider profile. */
   account_label: string;
+  /** Plan the provider reported. Null until a usage check reads it. */
+  plan?: PoolAccountPlan | null;
   enabled: boolean;
   /** Stop new sessions on this account at this percent of either window (50-100). */
   threshold_pct: number;

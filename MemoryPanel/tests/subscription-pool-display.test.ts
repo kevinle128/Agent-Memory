@@ -14,6 +14,7 @@ import {
   onlyMeBox,
   isOnlyMeAccount,
   onlyMeBadge,
+  planBadge,
   canManageAccount,
   POOL_SOURCE_NAMES,
   addAccountKeyPrefix,
@@ -565,5 +566,37 @@ describe('user limit', () => {
     expect(poolPermissions({ isGlobalAdmin: true, teamRole: 'service' }).canAddAccount).toBe(false);
     expect(poolPermissions({ isGlobalAdmin: false, teamRole: 'member' }).canAddAccount).toBe(true);
     expect(poolPermissions({ isGlobalAdmin: true, teamRole: null }).canAddAccount).toBe(true);
+  });
+});
+
+describe('planBadge', () => {
+  it('maps the Claude plan and rate limit tier', () => {
+    expect(planBadge('claude', { type: 'claude_max', rate_limit_tier: 'default_claude_max_20x' })).toEqual({ label: 'Max 20x', tone: 'max' });
+    expect(planBadge('claude', { type: 'claude_max', rate_limit_tier: 'default_claude_max_5x' })).toEqual({ label: 'Max 5x', tone: 'max' });
+    expect(planBadge('claude', { type: 'claude_pro', rate_limit_tier: 'default_claude_ai' })).toEqual({ label: 'Pro', tone: 'pro' });
+  });
+
+  it('gives no badge for an unknown Claude plan, a Max plan with an unknown tier, or no plan', () => {
+    expect(planBadge('claude', { type: 'claude_max', rate_limit_tier: 'default_claude_max' })).toBeNull();
+    expect(planBadge('claude', { type: 'claude_team', rate_limit_tier: null })).toBeNull();
+    expect(planBadge('claude', null)).toBeNull();
+    expect(planBadge('claude', undefined)).toBeNull();
+    expect(planBadge('claude', { type: null, rate_limit_tier: null })).toBeNull();
+  });
+
+  it('maps the Antigravity tier', () => {
+    expect(planBadge('antigravity', { type: 'g1-ultra-tier', rate_limit_tier: null })).toEqual({ label: 'Ultra', tone: 'ultra' });
+    expect(planBadge('antigravity', { type: 'Ultra', rate_limit_tier: null })).toEqual({ label: 'Ultra', tone: 'ultra' });
+    expect(planBadge('antigravity', { type: 'g1-pro-tier', rate_limit_tier: null })).toEqual({ label: 'Pro', tone: 'pro' });
+    expect(planBadge('antigravity', { type: 'free-tier', rate_limit_tier: null })).toBeNull();
+  });
+
+  it('maps the Codex plan, and names any other plan in the Plus color', () => {
+    expect(planBadge('codex', { type: 'plus', rate_limit_tier: null })).toEqual({ label: 'Plus', tone: 'plus' });
+    expect(planBadge('codex', { type: 'pro', rate_limit_tier: null })).toEqual({ label: 'Pro', tone: 'pro' });
+    expect(planBadge('codex', { type: 'team', rate_limit_tier: null })).toEqual({ label: 'Team', tone: 'plus' });
+    expect(planBadge('codex', { type: 'enterprise_plus', rate_limit_tier: null })).toEqual({ label: 'Enterprise Plus', tone: 'plus' });
+    expect(planBadge('codex', { type: null, rate_limit_tier: null })).toBeNull();
+    expect(planBadge('codex', null)).toBeNull();
   });
 });

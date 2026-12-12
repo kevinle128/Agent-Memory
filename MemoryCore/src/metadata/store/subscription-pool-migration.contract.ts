@@ -30,6 +30,8 @@ export interface LegacyAccountSeed {
   provider: SubscriptionProvider;
   provider_account_id: string;
   display_name: string;
+  /** Absent: an empty label. */
+  account_label?: string;
 }
 
 /** Rows of a database that an earlier build wrote: no group team, no account threshold. */
@@ -266,6 +268,35 @@ export function runSubscriptionPoolMigrationContract(name: string, harness: Pool
       const again = await openStore(db);
       const byId = Object.fromEntries((await again.listSubscriptionAccounts()).map((a) => [a.account_id, a.threshold_pct]));
       expect(byId).toEqual({ "sacc-c1": 80, "sacc-c2": 70, "sacc-x1": 80 });
+    });
+
+    it("removes the plan suffix of an auto-built label and name, and keeps a typed name", async () => {
+      const accounts: LegacyAccountSeed[] = [
+        { account_id: "sacc-p1", group_id: "grp-pool-codex", provider: "codex", provider_account_id: "p-1", display_name: "a@x.com plus", account_label: "a@x.com plus" },
+        { account_id: "sacc-p2", group_id: "grp-pool-codex", provider: "antigravity", provider_account_id: "p-2", display_name: "b@x.com (Ultra)", account_label: "b@x.com (Ultra)" },
+        { account_id: "sacc-p3", group_id: "grp-pool-claude", provider: "claude", provider_account_id: "p-3", display_name: "Team Bot", account_label: "c@x.com claude_max" },
+        // Two accounts of one e-mail in one group: names are unique, so only the first gives up its suffix.
+        { account_id: "sacc-p4", group_id: "grp-pool-claude", provider: "codex", provider_account_id: "p-4", display_name: "d@x.com plus", account_label: "d@x.com plus" },
+        { account_id: "sacc-p5", group_id: "grp-pool-claude", provider: "codex", provider_account_id: "p-5", display_name: "d@x.com team", account_label: "d@x.com team" },
+        { account_id: "sacc-p6", group_id: "grp-pool-claude", provider: "codex", provider_account_id: "p-6", display_name: "e@x.com", account_label: "e@x.com" },
+      ];
+      const { db, store } = await migrated(legacySeed([team("team-def", "default")], { accounts }));
+      const read = async (s: IMetadataStore) => Object.fromEntries((await s.listSubscriptionAccounts())
+        .filter((a) => a.account_id.startsWith("sacc-p"))
+        .map((a) => [a.account_id, { name: a.display_name, label: a.account_label, plan: a.plan }]));
+      const expected = {
+        "sacc-p1": { name: "a@x.com", label: "a@x.com", plan: { type: "plus", rate_limit_tier: null } },
+        "sacc-p2": { name: "b@x.com", label: "b@x.com", plan: null },
+        "sacc-p3": { name: "Team Bot", label: "c@x.com", plan: { type: "claude_max", rate_limit_tier: null } },
+        "sacc-p4": { name: "d@x.com", label: "d@x.com", plan: { type: "plus", rate_limit_tier: null } },
+        "sacc-p5": { name: "d@x.com team", label: "d@x.com", plan: { type: "team", rate_limit_tier: null } },
+        "sacc-p6": { name: "e@x.com", label: "e@x.com", plan: null },
+      };
+      expect(await read(store)).toEqual(expected);
+
+      // A second start changes nothing.
+      await closeStore(store);
+      expect(await read(await openStore(db))).toEqual(expected);
     });
   });
 }
