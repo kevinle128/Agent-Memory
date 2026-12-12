@@ -90,15 +90,17 @@ export async function post<T = unknown>(
 // ── user / team / agent 装置 ──
 
 let adminKey: string | undefined;
+let adminUserId: string | undefined;
 
 async function seedAdminOnce(): Promise<string> {
   if (adminKey) return adminKey;
-  const r = await post<{ user_key?: string; default_user_key?: string }>(
+  const r = await post<{ user_id: string; user_key?: string; default_user_key?: string }>(
     "/v3/internal/meta/user/init-admin",
     { username: `admin-${Math.random().toString(36).slice(2, 8)}` },
   );
   expect(r.body.code).toBe(0);
   adminKey = r.body.data!.user_key ?? r.body.data!.default_user_key!;
+  adminUserId = r.body.data!.user_id;
   return adminKey;
 }
 
@@ -123,12 +125,21 @@ export async function makeFixture(tag: string, messageCount = 3): Promise<Fixtur
   expect(u.body.code).toBe(0);
   const userKey = u.body.data!.default_user_key;
 
+  // Only the System Admin creates a team, and the creator must own it.
+  // The admin creates the team, then adds the new user as a team admin.
+  const adminId = adminUserId!;
   const t = await post<{ team_id: string }>(
     "/v3/meta/team/create",
-    { name: `T-${tag}`, owner_user_id: u.body.data!.user_id },
-    { userKey },
+    { name: `T-${tag}`, owner_user_id: adminId },
+    { userKey: key },
   );
   expect(t.body.code).toBe(0);
+  const m = await post(
+    "/v3/meta/team-member/add",
+    { team_id: t.body.data!.team_id, user_id: u.body.data!.user_id, role: "admin" },
+    { userKey: key },
+  );
+  expect(m.body.code).toBe(0);
 
   const a = await post<{ agent_id: string }>(
     "/v3/meta/agent/create",
