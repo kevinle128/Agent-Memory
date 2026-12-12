@@ -234,6 +234,50 @@ describe("sweep of the User limit", () => {
     expect(await waitFor(t.alice, (f) => f.type === "use" && f.account === C)).toMatchObject({ tool: "claude" });
   });
 
+  it("moves a Device again when the destination of its unacknowledged move reaches the limit while its account is under it", async () => {
+    const t = await bothOnA(true);
+    const C = "claude:c@x.com";
+    t.setAccount(A, { enabled: 0 });
+    await t.seedLogin("a", B, "claude", { windows: week(5), userLimitPct: 80 });
+    t.alice.send({ type: "assign", tool: "claude" });
+    await waitFor(t.alice, (f) => f.type === "use" && f.account === B);
+    // No ack: B reaches its limit while A, the confirmed account, is not above it.
+    t.setAccount(A, { enabled: 1 });
+    t.setAccount(B, { usage_json: JSON.stringify({ windows: week(90) }) });
+    await t.seedLogin("a", C, "claude", { windows: week(50), userLimitPct: 80 });
+    await t.service.sweepChannels();
+    const use = await waitFor(t.alice, (f) => f.type === "use" && f.account !== B);
+    expect(use).toMatchObject({ tool: "claude", account: A });
+    expect(t.store.getPendingMove(t.devices.a1, "claude")?.accountId).toBe(A);
+  });
+
+  it("sends a Device back to its account when the pending destination reaches the limit and nothing else is left", async () => {
+    const t = await bothOnA(true);
+    await t.seedLogin("a", B, "claude", { windows: week(5), userLimitPct: 80 });
+    t.setAccount(A, { usage_json: JSON.stringify({ windows: week(85) }) });
+    await t.service.sweepChannels();
+    await waitFor(t.alice, (f) => f.type === "use" && f.account === B);
+    // No ack, and B reaches its limit too: no account under the limit and no Exhausted account.
+    t.setAccount(B, { usage_json: JSON.stringify({ windows: week(90) }) });
+    await t.service.sweepChannels();
+    expect(await waitFor(t.alice, (f) => f.type === "use" && f.account === A)).toMatchObject({ tool: "claude" });
+    expect(t.store.getPendingMove(t.devices.a1, "claude")?.accountId).toBe(A);
+  });
+
+  it("parks a Device on another Exhausted account when its parking account is disabled", async () => {
+    const t = await bothOnA(true);
+    const E1 = "claude:soon@x.com";
+    const E2 = "claude:late@x.com";
+    await t.seedLogin("a", E1, "claude", { status: "exhausted", exhaustedUntil: Date.now() + 2 * HOUR });
+    await t.seedLogin("a", E2, "claude", { status: "exhausted", exhaustedUntil: Date.now() + 5 * HOUR });
+    t.setAccount(A, { usage_json: JSON.stringify({ windows: week(85) }) });
+    await t.service.sweepChannels();
+    await waitFor(t.alice, (f) => f.type === "use" && f.account === E1);
+    t.setAccount(E1, { enabled: 0 });
+    await t.service.sweepChannels();
+    expect(await waitFor(t.alice, (f) => f.type === "use" && f.account === E2)).toMatchObject({ tool: "claude" });
+  });
+
   it("does not move anybody while the account is under its limit", async () => {
     const t = await bothOnA(false);
     await t.seedLogin("a", B, "claude", { windows: week(5), userLimitPct: 80 });

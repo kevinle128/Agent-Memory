@@ -685,23 +685,51 @@ export class DeviceLoginService {
     this.releaseParked(now);
     for (const account of this.store.listAccounts()) {
       if (!accountUserLimitReached(account, now) || accountExhausted(account, now)) continue;
-      for (const row of this.store.assignmentsOfAccount(account.id)) {
-        if (!this.registry.isOnline(row.deviceId, now) || !this.toolsOf(row.deviceId).includes(row.tool)) continue;
-        const device = this.store.getDevice(row.deviceId);
+      // Devices bound to the account, and Devices with a move to it not confirmed yet (a late ack would bind them).
+      const targets = new Map<string, { deviceId: string; tool: ToolName }>();
+      for (const r of [...this.store.assignmentsOfAccount(account.id), ...this.store.pendingMovesOfAccount(account.id)]) {
+        targets.set(`${r.deviceId}:${r.tool}`, { deviceId: r.deviceId, tool: r.tool });
+      }
+      for (const { deviceId, tool } of targets.values()) {
+        if (!this.registry.isOnline(deviceId, now) || !this.toolsOf(deviceId).includes(tool)) continue;
+        const device = this.store.getDevice(deviceId);
         if (!device || this.assigner.isService(device.userId)) continue;
-        const pending = this.store.getPendingMove(row.deviceId, row.tool);
-        if (pending && pending.accountId !== account.id && this.pendingStillValid(row.deviceId, row.tool, device.userId, pending)) continue;
-        if (this.assigner.usableAccountsFor(device.userId, row.tool).length > 0) {
-          const next = this.assigner.assign(row.deviceId, device.userId, row.tool);
-          if (next.kind === "use") this.sendUse(row.deviceId, row.tool, next.account, next.deliveryId);
+        const pending = this.store.getPendingMove(deviceId, tool);
+        if (pending && pending.accountId !== account.id && this.pendingStillValid(deviceId, tool, device.userId, pending)) continue;
+        if (this.assigner.usableAccountsFor(device.userId, tool).length > 0) {
+          const next = this.assigner.assign(deviceId, device.userId, tool);
+          if (next.kind === "use") this.sendUse(deviceId, tool, next.account, next.deliveryId);
           continue;
         }
-        const fallback = this.assigner.exhaustedFallbackFor(device.userId, row.tool);
-        if (!fallback) continue;
-        this.parked.set(`${row.deviceId}:${row.tool}`, { deviceId: row.deviceId, tool: row.tool, accountId: fallback.id });
-        this.sendUse(row.deviceId, row.tool, fallback, this.assigner.moveTo(row.deviceId, row.tool, fallback).deliveryId);
+        const fallback = this.assigner.exhaustedFallbackFor(device.userId, tool);
+        if (fallback) {
+          this.parked.set(`${deviceId}:${tool}`, { deviceId, tool, accountId: fallback.id });
+          this.sendUse(deviceId, tool, fallback, this.assigner.moveTo(deviceId, tool, fallback).deliveryId);
+          continue;
+        }
+        this.retireStaleMove(deviceId, tool, device.userId);
       }
     }
+  }
+
+  /**
+   * No account under the limit and no Exhausted account: the Device keeps its confirmed account. A pending move to
+   * another account is no longer valid, so a late ack must not bind it: the Device is sent back to its confirmed
+   * account with a new delivery (it may already have applied the old one). Without a confirmed account it is told none.
+   */
+  private retireStaleMove(deviceId: string, tool: ToolName, userId: string): void {
+    const pending = this.store.getPendingMove(deviceId, tool);
+    if (!pending) return;
+    const usedId = this.store.getAssignments(deviceId).find((r) => r.tool === tool)?.accountId;
+    if (pending.accountId === usedId) return;
+    const used = usedId ? this.served(usedId, userId) : null;
+    if (used) {
+      this.sendUse(deviceId, tool, used, this.assigner.moveTo(deviceId, tool, used).deliveryId);
+      return;
+    }
+    const r = this.assigner.assign(deviceId, userId, tool);
+    if (r.kind === "use") this.sendUse(deviceId, tool, r.account, r.deliveryId);
+    else this.registry.send(deviceId, { type: "assign-none", tool, earliest_reset_at: r.earliestResetAt });
   }
 
   /**
@@ -723,7 +751,9 @@ export class DeviceLoginService {
       const device = this.store.getDevice(p.deviceId);
       const here = this.store.getAssignments(p.deviceId).find((r) => r.tool === p.tool)?.accountId === p.accountId
         || this.store.getPendingMove(p.deviceId, p.tool)?.accountId === p.accountId;
-      if (!account || !device || !here || !accountExhausted(account, now)) {
+      // The parking account must still serve the user and pass `exhaustedFallbackFor`'s checks, or another is chosen.
+      if (!account || !device || !here || !accountExhausted(account, now)
+        || this.assigner.moveFailure(account) || !this.store.pool.serves(device.userId, account)) {
         this.parked.delete(key);
         continue;
       }

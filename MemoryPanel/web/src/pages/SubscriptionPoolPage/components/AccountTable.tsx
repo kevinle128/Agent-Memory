@@ -589,9 +589,12 @@ export function AccountTable({
                   </Button>
                 ) : (
                   <>
-                    <Button type="link" disabled={busy} onClick={() => onCheck(account)}>
-                      {t('subscriptionPool.action.checkNow')}
-                    </Button>
+                    {/* Core does not check an account that needs a new login, so Check now would only toast success. */}
+                    {state !== 'auth_error' && (
+                      <Button type="link" disabled={busy} onClick={() => onCheck(account)}>
+                        {t('subscriptionPool.action.checkNow')}
+                      </Button>
+                    )}
                     <Button type="link" disabled={busy} onClick={() => onToggleEnabled(account)}>
                       {account.enabled ? t('subscriptionPool.action.disable') : t('subscriptionPool.action.enable')}
                     </Button>
