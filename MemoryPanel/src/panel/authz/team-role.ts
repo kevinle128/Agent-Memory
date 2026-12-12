@@ -1,8 +1,8 @@
 /**
  * Role of one user in one team, read from Core at call time.
  *
- * `team-member/get` refuses a caller that is not an active member of the
- * team, so a user who is not in the team gets `null`. The function has no
+ * The role comes from the user's own active member row (`team-member/get`),
+ * so a user who is not in the team gets `null`. The function has no
  * system-admin path: a system admin has a role only where they are a member.
  */
 import type { PanelDeps } from '../panel-deps.js';

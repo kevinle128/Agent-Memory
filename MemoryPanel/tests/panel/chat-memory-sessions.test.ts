@@ -26,12 +26,14 @@ describe('chat-memory sessions and session-aware layers', () => {
   let kernelCalls: KernelCall[];
   let callerId: string;
   let assetVisibility: string;
+  let memberStatus: string | null;
   let kernelReply: (path: string, body: Record<string, unknown>) => MetaEnvelope<unknown>;
 
   beforeEach(() => {
     kernelCalls = [];
     callerId = OWNER_ID;
     assetVisibility = 'private';
+    memberStatus = null;
     kernelReply = () => ok({});
 
     const invoke = vi.fn(async (action: string) => {
@@ -49,6 +51,10 @@ describe('chat-memory sessions and session-aware layers', () => {
             status: 'active',
             updated_at: '2026-11-07T00:00:00.000Z',
           });
+        case 'team-member/get':
+          // Core answers a System Admin with the member row of any team, a removed one included.
+          if (memberStatus === null) return { code: 404, message: 'member_not_found', request_id: 'req', data: null };
+          return ok({ team_id: TEAM_ID, user_id: callerId, role: 'member', status: memberStatus });
         case 'team-member/list':
         case 'agent/list':
         case 'agent-fixed-asset/list':
@@ -154,6 +160,27 @@ describe('chat-memory sessions and session-aware layers', () => {
 
       expect(env.code).toBe(403);
       expect(kernelCalls).toHaveLength(0);
+    });
+
+    it('rejects a caller whose member row in the team is removed, even when Core returns it', async () => {
+      callerId = 'usr-root';
+      assetVisibility = 'team';
+      memberStatus = 'removed';
+      const env = await post('/chat-memory/sessions', { block_id: BLOCK_ID });
+
+      expect(env.code).toBe(403);
+      expect(kernelCalls).toHaveLength(0);
+    });
+
+    it('lets an active team member read a team-visible asset', async () => {
+      callerId = 'usr-mate';
+      assetVisibility = 'team';
+      memberStatus = 'active';
+      kernelReply = () => ok({ sessions: [], total: 0 });
+      const env = await post('/chat-memory/sessions', { block_id: BLOCK_ID });
+
+      expect(env.code).toBe(0);
+      expect(kernelCalls).toHaveLength(1);
     });
 
     it('requires block_id and returns an empty list for a user-built asset', async () => {

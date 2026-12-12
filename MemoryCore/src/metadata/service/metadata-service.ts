@@ -2014,6 +2014,18 @@ export class MetadataService {
     return member;
   }
 
+  /**
+   * The caller may read the members of the team: an active member, or the System Admin.
+   * The System Admin is not a member of every team, but the hub reads team members with its key.
+   */
+  private async assertCanReadTeamMembers(ctx: V3AuthContext, teamId: string): Promise<void> {
+    if (ctx.isSystemAdmin) {
+      await this.requireTeamExists(teamId);
+      return;
+    }
+    await this.requireActiveTeamMember(ctx, teamId);
+  }
+
   private async assertCallerIsTeamAdmin(ctx: V3AuthContext, teamId: string): Promise<void> {
     const member = await this.requireActiveTeamMember(ctx, teamId);
     if (member.role !== "admin") {
@@ -2123,7 +2135,7 @@ export class MetadataService {
     ctx: V3AuthContext,
     pagination: PaginationParams = DEFAULT_PAGINATION,
   ): Promise<PaginatedResult<TeamMemberView>> {
-    await this.requireActiveTeamMember(ctx, teamId);
+    await this.assertCanReadTeamMembers(ctx, teamId);
     const page = await this.store.listTeamMembersWithProfile(teamId, pagination);
     return formatListResult(page, pagination);
   }
@@ -2133,7 +2145,7 @@ export class MetadataService {
     userId: string,
     ctx: V3AuthContext,
   ): Promise<TeamMemberView> {
-    await this.requireActiveTeamMember(ctx, teamId);
+    await this.assertCanReadTeamMembers(ctx, teamId);
     const member = await this.store.getTeamMemberWithProfile(teamId, userId);
     if (!member) {
       throw new MetadataError("member_not_found", `member not found: ${teamId}/${userId}`);
