@@ -177,6 +177,11 @@ export function registerMetaProxyRoutes(api: Hono, deps: PanelDeps): void {
       reqId: c.get('reqId'),
     };
 
+    // team/create 仅 System Admin：须在查重之前拒绝，否则同名时返回 409 而非 403。内核仍会再校验。
+    if (action === 'team/create' && !(await isCallerSystemAdmin(deps, ctx))) {
+      return respondControlError(c, 403, 'permission_denied');
+    }
+
     // create 类 action：先查重
     const duplicateMsg = await checkDuplicate(action, body, ctx, deps);
     if (duplicateMsg) {

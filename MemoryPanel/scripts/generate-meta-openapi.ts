@@ -68,7 +68,7 @@ function panelDescription(action: string): string {
     return '透明代理；团队 admin 或 System Admin。body：team_id、user_id、role（admin | member）。禁改团队创建者与调用者自己的角色。须 Header 双凭证。';
   }
   if (action === 'team/create') {
-    return '透明代理；仅 System Admin 可调用，其他用户（含团队 admin）→ 内核 403 permission_denied。owner_user_id 须等于调用方。字段见 08-metadata-v3-api-reference.md。须 Header 双凭证。';
+    return '透明代理；仅 System Admin 可调用，其他用户（含团队 admin）→ 403 permission_denied（Panel 在查重前拒绝，内核再校验）。owner_user_id 须等于调用方。字段见 08-metadata-v3-api-reference.md。须 Header 双凭证。';
   }
   if (action === 'team/update') {
     return '透明代理；team owner 或 admin。不可改 owner_user_id（传入静默忽略）。字段见 08-metadata-v3-api-reference.md。须 Header 双凭证。';
