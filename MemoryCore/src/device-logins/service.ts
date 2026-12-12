@@ -701,7 +701,9 @@ export class DeviceLoginService {
           if (next.kind === "use") this.sendUse(deviceId, tool, next.account, next.deliveryId);
           continue;
         }
-        const fallback = this.assigner.exhaustedFallbackFor(device.userId, tool);
+        // Only a bound Device is parked; a first assignment with no usable account is told none.
+        const bound = this.store.getAssignments(deviceId).some((r) => r.tool === tool);
+        const fallback = bound ? this.assigner.exhaustedFallbackFor(device.userId, tool) : null;
         if (fallback) {
           this.parked.set(`${deviceId}:${tool}`, { deviceId, tool, accountId: fallback.id });
           this.sendUse(deviceId, tool, fallback, this.assigner.moveTo(deviceId, tool, fallback).deliveryId);
@@ -715,15 +717,17 @@ export class DeviceLoginService {
   /**
    * No account under the limit and no Exhausted account: the Device keeps its confirmed account. A pending move to
    * another account is no longer valid, so a late ack must not bind it: the Device is sent back to its confirmed
-   * account with a new delivery (it may already have applied the old one). Without a confirmed account it is told none.
+   * account with a new delivery (it may already have applied the old one). Without a confirmed account that is
+   * enabled and has a working login it is told none.
    */
   private retireStaleMove(deviceId: string, tool: ToolName, userId: string): void {
     const pending = this.store.getPendingMove(deviceId, tool);
     if (!pending) return;
     const usedId = this.store.getAssignments(deviceId).find((r) => r.tool === tool)?.accountId;
     if (pending.accountId === usedId) return;
+    // The confirmed account must still have a working login, or the Device is told none.
     const used = usedId ? this.served(usedId, userId) : null;
-    if (used) {
+    if (used && !this.assigner.moveFailure(used)) {
       this.sendUse(deviceId, tool, used, this.assigner.moveTo(deviceId, tool, used).deliveryId);
       return;
     }

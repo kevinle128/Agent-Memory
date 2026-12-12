@@ -264,6 +264,36 @@ describe("sweep of the User limit", () => {
     expect(t.store.getPendingMove(t.devices.a1, "claude")?.accountId).toBe(A);
   });
 
+  it("tells a Device without a binding none, not an Exhausted account, when its first destination reaches the limit", async () => {
+    const t = await setup();
+    await t.seedLogin("a", B, "claude", { windows: week(5), userLimitPct: 80 });
+    const alice = await t.connect(t.keys.a1.key_value);
+    alice.send({ type: "assign", tool: "claude" });
+    await waitFor(alice, (f) => f.type === "use" && f.account === B);
+    // No ack: the first assignment stays pending while B reaches its limit; only an Exhausted account is left.
+    const E = "claude:soon@x.com";
+    await t.seedLogin("a", E, "claude", { status: "exhausted", exhaustedUntil: Date.now() + 2 * HOUR });
+    t.setAccount(B, { usage_json: JSON.stringify({ windows: week(90) }) });
+    await t.service.sweepChannels();
+    expect(await waitFor(alice, (f) => f.type === "assign-none")).toMatchObject({ tool: "claude" });
+    expect(alice.frames.filter((f) => f.type === "use" && f.account === E)).toEqual([]);
+    expect(t.store.getPendingMove(t.devices.a1, "claude")).toBeFalsy();
+  });
+
+  it("tells a Device none instead of sending it back to its disabled account when the pending destination reaches the limit", async () => {
+    const t = await bothOnA(true);
+    t.setAccount(A, { enabled: 0 });
+    await t.seedLogin("a", B, "claude", { windows: week(5), userLimitPct: 80 });
+    t.alice.send({ type: "assign", tool: "claude" });
+    await waitFor(t.alice, (f) => f.type === "use" && f.account === B);
+    // No ack, and B reaches its limit: A is disabled and no other account is left.
+    t.setAccount(B, { usage_json: JSON.stringify({ windows: week(90) }) });
+    await t.service.sweepChannels();
+    expect(await waitFor(t.alice, (f) => f.type === "assign-none")).toMatchObject({ tool: "claude" });
+    expect(t.alice.frames.filter((f) => f.type === "use" && f.account === A)).toEqual([]);
+    expect(t.store.getPendingMove(t.devices.a1, "claude")).toBeFalsy();
+  });
+
   it("parks a Device on another Exhausted account when its parking account is disabled", async () => {
     const t = await bothOnA(true);
     const E1 = "claude:soon@x.com";

@@ -590,7 +590,7 @@ export function AccountTable({
                 ) : (
                   <>
                     {/* Core does not check an account that needs a new login, so Check now would only toast success. */}
-                    {state !== 'auth_error' && (
+                    {account.status !== 'auth_error' && (
                       <Button type="link" disabled={busy} onClick={() => onCheck(account)}>
                         {t('subscriptionPool.action.checkNow')}
                       </Button>
