@@ -74,6 +74,10 @@ export interface FetchModelsOptions {
 /** Account data a usage call may need besides the token and the provider account id. */
 export interface FetchUsageOptions {
   projectId?: string | null;
+  /** Pool account id, used only to name the account in log lines. */
+  accountId?: string;
+  /** Windows stored for the account before this check. A provider may keep some of them when its own call fails. */
+  previousWindows?: SubscriptionQuotaWindow[];
 }
 
 export interface SubscriptionProviderAdapter {

@@ -53,7 +53,11 @@ export async function checkAccountUsage(
   let planError: string | null | undefined;
   let plan: SubscriptionAccountPlan | undefined;
   try {
-    const usage = await adapter.fetchUsage(before.access_token, before.provider_account_id, { projectId: before.project_id });
+    const usage = await adapter.fetchUsage(before.access_token, before.provider_account_id, {
+      projectId: before.project_id,
+      accountId,
+      previousWindows: before.usage.windows,
+    });
     reading = withNextCheck(usage.windows, thresholdPct, now);
     resetCredits = usage.resetCredits;
     accountLabel = usage.accountLabel;
@@ -85,9 +89,21 @@ export async function checkAccountUsage(
     // An older usage API row absent from this reading is dropped too: the usage API is the
     // authority for its own rows, so a window it no longer sends (or now sends under another
     // name) must not stay until its old reset time.
-    const fresh = new Set(reading.map((window) => `${window.name}\0${window.model_scope ?? ""}`));
+    // A provider may carry stored windows over from `before` when its own call fails. A newer check
+    // may have removed such a window since then; it must not come back from this older snapshot.
+    // Such a carried-over reading is a fallback, not the authority: usage API rows that a newer check
+    // stored since `before` stay.
+    const keyOf = (window: SubscriptionQuotaWindow) => `${window.name}\0${window.model_scope ?? ""}`;
+    const snapshotOf = (window: SubscriptionQuotaWindow) => `${keyOf(window)}\0${window.observed_at}`;
+    const carried = new Set(before.usage.windows.map(snapshotOf));
+    const carriedOver = reading.some((window) => carried.has(snapshotOf(window)));
+    const currentKeys = new Set(current.usage.windows.map(keyOf));
+    reading = reading.filter((window) => !carried.has(snapshotOf(window)) || currentKeys.has(keyOf(window)));
+    const fresh = new Set(reading.map(keyOf));
     const windows = mergeUsageWindows(current.usage.windows, reading).filter((window) => (
-      fresh.has(`${window.name}\0${window.model_scope ?? ""}`)
+      fresh.has(keyOf(window))
+      || (carriedOver && window.source === "usage_api" && !carried.has(snapshotOf(window))
+        && (window.resets_at === null || window.resets_at > now))
       || (window.source !== "usage_api"
         && (window.source !== "429" || window.observed_at > now)
         && (window.resets_at === null || window.resets_at > now))

@@ -46,6 +46,37 @@ describe("checkAccountUsage", () => {
     expect(result.account.usage.windows).toEqual([group]);
   });
 
+  it("gives the adapter the account id and the windows stored before the check", async () => {
+    const account = await fx.addAccount();
+    const stored = win(7, NOW + 60 * MIN, { name: "weekly", model_scope: "gemini", group_label: "Gemini Models" });
+    await fx.store.updateSubscriptionAccount(account.account_id, { usage: { windows: [stored] } });
+    let seen: unknown;
+    const adapter = fakeAdapter({ fetchUsage: async (_token, _id, options) => { seen = options; return usageReading([stored]); } });
+
+    await checkAccountUsage(fx.store, account.account_id, adapter, 95, NOW);
+
+    expect(seen).toMatchObject({ accountId: account.account_id, previousWindows: [stored] });
+  });
+
+  it("does not restore a stored window that a newer check removed while this check was in flight", async () => {
+    const account = await fx.addAccount();
+    const full = win(100, NOW + 60 * MIN, { name: "weekly", model_scope: "gemini", group_label: "Gemini Models", observed_at: NOW - MIN });
+    await fx.store.updateSubscriptionAccount(account.account_id, { usage: { windows: [full] } });
+    const newer = win(5, NOW + 60 * MIN, { name: "weekly", model_scope: "3p", group_label: "Other Models" });
+    const adapter = fakeAdapter({
+      fetchUsage: async (_token, _id, options) => {
+        // A newer check stores a reading without the old full bucket before this fallback returns.
+        await fx.store.updateSubscriptionAccount(account.account_id, { usage: { windows: [newer] } });
+        return usageReading(options?.previousWindows ?? []);
+      },
+    });
+
+    const result = await checkAccountUsage(fx.store, account.account_id, adapter, 95, NOW);
+
+    expect(result.account.usage.windows).toEqual([newer]);
+    expect(result.account).toMatchObject({ status: "active", exhausted_until: null });
+  });
+
   it("stores the plan of the reading and keeps it when a later reading has none", async () => {
     const account = await fx.addAccount();
     const plan = { type: "claude_max", rate_limit_tier: "default_claude_max_20x" };
@@ -250,7 +281,7 @@ describe("checkAccountUsage", () => {
     const account = await fx.addAccount();
     const adapter = fakeAdapter();
     await checkAccountUsage(fx.store, account.account_id, adapter, 95, NOW);
-    expect(adapter.fetchUsage).toHaveBeenCalledWith("access-1", "acct-1", { projectId: null });
+    expect(adapter.fetchUsage).toHaveBeenCalledWith("access-1", "acct-1", expect.objectContaining({ projectId: null, previousWindows: [] }));
   });
 
   it("drops a stale window the provider no longer returns, so the account is released", async () => {
@@ -347,7 +378,7 @@ describe("checkAccountUsage", () => {
     const result = await fx.svc.runSubscriptionUsageCheck(account.account_id, { refreshModels: false });
 
     expect(adapter.refresh).toHaveBeenCalledWith("refresh-1");
-    expect(adapter.fetchUsage).toHaveBeenCalledWith("fresh-access", "acct-1", { projectId: null });
+    expect(adapter.fetchUsage).toHaveBeenCalledWith("fresh-access", "acct-1", expect.objectContaining({ projectId: null, previousWindows: [] }));
     expect(result.failed).toBe(false);
     expect(result.account).toMatchObject({ status: "active", last_error: null });
   });

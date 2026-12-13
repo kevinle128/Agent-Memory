@@ -12,6 +12,7 @@ import {
   parseAntigravityUsage,
   parseAntigravityTierId,
 } from "./antigravity.js";
+import type { SubscriptionQuotaWindow } from "../../metadata/types.js";
 import { SubscriptionProviderError, type SubscriptionFetch } from "./types.js";
 
 const MODELS_FIXTURE = JSON.parse(readFileSync(new URL("./fixtures/antigravity-available-models.json", import.meta.url), "utf8"));
@@ -321,6 +322,92 @@ describe("antigravity fetchUsage and fetchModels", () => {
     expect(usage.windows.every((w) => w.name === "quota")).toBe(true);
     expect(usage.planError).toBeNull();
     expect(usage.accountLabel).toBe("pool-1@example.com");
+  });
+
+  describe("stored quota groups", () => {
+    const NOW = Date.now();
+    const storedGroup = (patch: Partial<SubscriptionQuotaWindow> = {}): SubscriptionQuotaWindow => ({
+      name: "weekly", model_scope: "gemini", used_pct: 12, resets_at: NOW + 3_600_000, observed_at: NOW - 60_000,
+      source: "usage_api", group_label: "Gemini Models", shared_models: ["gemini-4-argon-high"], ...patch,
+    });
+    const options = { projectId: "proj-1", accountId: "acct-1" };
+
+    function adapterWith(summary: Reply, warn: (message: string) => void) {
+      return createAntigravityAdapter(scripted([
+        { body: MODELS_FIXTURE }, summary, { body: { paidTier: { id: "g1-ultra-tier" } } },
+      ]), { warn });
+    }
+
+    it("keeps the stored groups and logs the failure when the group call throws", async () => {
+      const warn = vi.fn();
+      const stored = storedGroup();
+      const adapter = adapterWith({ status: 500, body: { error: { message: "backend\nboom", access_token: "secret-token" } } }, warn);
+      const usage = await adapter.fetchUsage("access-1", "pool-1@example.com", { ...options, previousWindows: [stored] });
+      expect(usage.windows).toEqual([stored]);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn).toHaveBeenCalledWith(
+        '[subscription-pool] antigravity quota groups unavailable account=acct-1 reason=status=500 error="backend boom" fallback=stored-groups',
+      );
+      expect(String(warn.mock.calls[0]![0])).not.toContain("secret-token");
+    });
+
+    it("redacts the access token when the provider echoes it in the error message", async () => {
+      const warn = vi.fn();
+      const adapter = adapterWith({ status: 500, body: { error: { message: "bad token access-1-secret-value" } } }, warn);
+      await adapter.fetchUsage("access-1-secret-value", "pool-1@example.com", { ...options, previousWindows: [storedGroup()] });
+      const line = String(warn.mock.calls[0]![0]);
+      expect(line).not.toContain("access-1-secret-value");
+      expect(line).toContain('status=500 error="bad token [redacted]"');
+    });
+
+    it("logs a fixed text without the body when the group response is not JSON", async () => {
+      const warn = vi.fn();
+      const json = scripted([{ body: MODELS_FIXTURE }, { body: { paidTier: { id: "g1-ultra-tier" } } }]);
+      const adapter = createAntigravityAdapter(async (url, init) => (
+        String(url).includes("retrieveUserQuotaSummary")
+          ? new Response("<html>secret-body-excerpt</html>", { status: 200, headers: { "content-type": "text/html" } })
+          : json(url, init)
+      ), { warn });
+      await adapter.fetchUsage("access-1", "pool-1@example.com", { ...options, previousWindows: [storedGroup()] });
+      const line = String(warn.mock.calls[0]![0]);
+      expect(line).toContain('error="invalid JSON response"');
+      expect(line).not.toContain("secret-body-excerpt");
+    });
+
+    it("keeps the stored groups and logs no groups when the group call has none", async () => {
+      const warn = vi.fn();
+      const stored = storedGroup();
+      const usage = await adapterWith({ body: { groups: [] } }, warn)
+        .fetchUsage("access-1", "pool-1@example.com", { ...options, previousWindows: [stored] });
+      expect(usage.windows).toEqual([stored]);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("account=acct-1 reason=no groups fallback=stored-groups"));
+    });
+
+    it("falls back to per-model windows when nothing is stored", async () => {
+      const warn = vi.fn();
+      const usage = await adapterWith({ status: 503, body: { error: { message: "down" } } }, warn)
+        .fetchUsage("access-1", "pool-1@example.com", options);
+      expect(usage.windows).toHaveLength(3);
+      expect(usage.windows.every((w) => w.name === "quota")).toBe(true);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("fallback=per-model"));
+    });
+
+    it("falls back to per-model windows when the stored groups are past their reset", async () => {
+      const warn = vi.fn();
+      const past = storedGroup({ resets_at: NOW - 1000 });
+      const usage = await adapterWith({ status: 503, body: { error: { message: "down" } } }, warn)
+        .fetchUsage("access-1", "pool-1@example.com", { ...options, previousWindows: [past] });
+      expect(usage.windows.every((w) => w.name === "quota" && !w.group_label)).toBe(true);
+    });
+
+    it("replaces the stored groups with the new groups when the group call works", async () => {
+      const warn = vi.fn();
+      const usage = await adapterWith({ body: QUOTA_SUMMARY_FIXTURE }, warn)
+        .fetchUsage("access-1", "pool-1@example.com", { ...options, previousWindows: [storedGroup({ used_pct: 99 })] });
+      expect(usage.windows.map((w) => `${w.model_scope}:${w.name}`)).toEqual(["gemini:weekly", "gemini:5h", "3p:weekly", "3p:5h"]);
+      expect(usage.windows.find((w) => w.model_scope === "gemini" && w.name === "weekly")!.used_pct).not.toBe(99);
+      expect(warn).not.toHaveBeenCalled();
+    });
   });
 
   it("throws a provider error with the status when Google refuses", async () => {
