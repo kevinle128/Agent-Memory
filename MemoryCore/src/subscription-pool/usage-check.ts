@@ -53,7 +53,11 @@ export async function checkAccountUsage(
   let planError: string | null | undefined;
   let plan: SubscriptionAccountPlan | undefined;
   try {
-    const usage = await adapter.fetchUsage(before.access_token, before.provider_account_id, { projectId: before.project_id });
+    const usage = await adapter.fetchUsage(before.access_token, before.provider_account_id, {
+      projectId: before.project_id,
+      accountId,
+      previousWindows: before.usage.windows,
+    });
     reading = withNextCheck(usage.windows, thresholdPct, now);
     resetCredits = usage.resetCredits;
     accountLabel = usage.accountLabel;

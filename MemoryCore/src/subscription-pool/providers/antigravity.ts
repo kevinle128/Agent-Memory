@@ -317,6 +317,24 @@ export interface AntigravityAdapterOptions {
   onboardAttempts?: number;
   onboardDelayMs?: number;
   sleep?: (ms: number) => Promise<void>;
+  /** Receives one line when the quota group call fails or has no group. Defaults to `console.warn`. */
+  warn?: (message: string) => void;
+}
+
+const LOG_ERROR_MAX = 200;
+
+/** One-line, bounded text of a failed call: HTTP status and the provider's error text. It never holds a token or a body. */
+function describeFailure(error: unknown): string {
+  const text = (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").trim().slice(0, LOG_ERROR_MAX);
+  return error instanceof SubscriptionProviderError ? `status=${error.status} error="${text}"` : `error="${text}"`;
+}
+
+/**
+ * Stored group windows that still hold a valid reading: those with a group label whose reset time
+ * is unknown or not past. Empty when the account has no stored group reading.
+ */
+export function keepStoredQuotaGroups(previous: SubscriptionQuotaWindow[] | undefined, now = Date.now()): SubscriptionQuotaWindow[] {
+  return (previous ?? []).filter((window) => window.group_label && (window.resets_at === null || window.resets_at > now));
 }
 
 export function createAntigravityAdapter(
@@ -326,6 +344,7 @@ export function createAntigravityAdapter(
   const onboardAttempts = options.onboardAttempts ?? 5;
   const onboardDelayMs = options.onboardDelayMs ?? 2_000;
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const warn = options.warn ?? ((message: string) => console.warn(message));
 
   async function postToken(body: Record<string, string>): Promise<Record<string, unknown>> {
     const { clientId, clientSecret } = antigravityOAuthCredentials();
@@ -471,18 +490,31 @@ export function createAntigravityAdapter(
       // current subscription tier. When the summary fails or has no group, the per-model fractions
       // of `fetchAvailableModels` still give a usable reading. The three calls run together to keep
       // a Check now inside the retry deadline.
+      let summaryFailure = "no groups";
       const [models, summary, assist] = await Promise.all([
         availableModels(accessToken, usageOptions.projectId),
-        quotaSummary(accessToken, usageOptions.projectId).catch(() => null),
+        quotaSummary(accessToken, usageOptions.projectId).catch((error: unknown) => {
+          summaryFailure = describeFailure(error);
+          return null;
+        }),
         loadCodeAssist(accessToken).catch(() => null),
       ]);
       const grouped = summary ? parseAntigravityQuotaSummary(summary, models) : [];
+      // The groups are what the Panel shows. When the group call fails, the last stored groups stay
+      // until their reset time passes, so a short outage does not swap them for per-model numbers.
+      // Without a usable stored group reading, the per-model fractions are the fallback.
+      let windows = grouped;
+      if (grouped.length === 0) {
+        const kept = keepStoredQuotaGroups(usageOptions.previousWindows);
+        windows = kept.length > 0 ? kept : parseAntigravityUsage(models);
+        warn(`[subscription-pool] antigravity quota groups unavailable account=${usageOptions.accountId ?? "unknown"} reason=${summaryFailure} fallback=${kept.length > 0 ? "stored-groups" : "per-model"}`);
+      }
       const tier = assist ? parseAntigravityTier(assist) : { label: null, isUltra: null };
       const tierId = assist ? parseAntigravityTierId(assist) : null;
       const planError = evaluateAntigravityPlan(tier, models);
       const planLabel = tier.label ?? (planError === null && hasUsableUltraModel(models) ? "Ultra" : null);
       return {
-        windows: grouped.length > 0 ? grouped : parseAntigravityUsage(models),
+        windows,
         resetCredits: null,
         accountLabel: providerAccountId && planLabel ? antigravityAccountLabel(providerAccountId) : undefined,
         ...(tierId ? { plan: { type: tierId, rate_limit_tier: null } } : {}),
