@@ -73,7 +73,7 @@ describe("checkAccountUsage", () => {
 
     const result = await checkAccountUsage(fx.store, account.account_id, adapter, 95, NOW);
 
-    expect(result.account.usage.windows.some((w) => w.model_scope === "gemini")).toBe(false);
+    expect(result.account.usage.windows).toEqual([newer]);
     expect(result.account).toMatchObject({ status: "active", exhausted_until: null });
   });
 

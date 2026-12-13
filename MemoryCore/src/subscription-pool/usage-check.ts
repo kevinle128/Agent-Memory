@@ -91,13 +91,19 @@ export async function checkAccountUsage(
     // name) must not stay until its old reset time.
     // A provider may carry stored windows over from `before` when its own call fails. A newer check
     // may have removed such a window since then; it must not come back from this older snapshot.
+    // Such a carried-over reading is a fallback, not the authority: usage API rows that a newer check
+    // stored since `before` stay.
     const keyOf = (window: SubscriptionQuotaWindow) => `${window.name}\0${window.model_scope ?? ""}`;
-    const carried = new Set(before.usage.windows.map((window) => `${keyOf(window)}\0${window.observed_at}`));
+    const snapshotOf = (window: SubscriptionQuotaWindow) => `${keyOf(window)}\0${window.observed_at}`;
+    const carried = new Set(before.usage.windows.map(snapshotOf));
+    const carriedOver = reading.some((window) => carried.has(snapshotOf(window)));
     const currentKeys = new Set(current.usage.windows.map(keyOf));
-    reading = reading.filter((window) => !carried.has(`${keyOf(window)}\0${window.observed_at}`) || currentKeys.has(keyOf(window)));
+    reading = reading.filter((window) => !carried.has(snapshotOf(window)) || currentKeys.has(keyOf(window)));
     const fresh = new Set(reading.map(keyOf));
     const windows = mergeUsageWindows(current.usage.windows, reading).filter((window) => (
-      fresh.has(`${window.name}\0${window.model_scope ?? ""}`)
+      fresh.has(keyOf(window))
+      || (carriedOver && window.source === "usage_api" && !carried.has(snapshotOf(window))
+        && (window.resets_at === null || window.resets_at > now))
       || (window.source !== "usage_api"
         && (window.source !== "429" || window.observed_at > now)
         && (window.resets_at === null || window.resets_at > now))
