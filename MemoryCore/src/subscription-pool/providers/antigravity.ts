@@ -1,5 +1,6 @@
 import { arch, platform } from "node:os";
 import type { SubscriptionQuotaWindow } from "../../metadata/types.js";
+import { redactSecrets } from "../../core/report/llm-error-classifier.js";
 import {
   parseResetTime,
   readProviderError,
@@ -323,9 +324,14 @@ export interface AntigravityAdapterOptions {
 
 const LOG_ERROR_MAX = 200;
 
-/** One-line, bounded text of a failed call: HTTP status and the provider's error text. It never holds a token or a body. */
-function describeFailure(error: unknown): string {
-  const text = (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").trim().slice(0, LOG_ERROR_MAX);
+/**
+ * One-line, bounded text of a failed call: HTTP status and the provider's error text. The access token
+ * and other credentials are redacted, and a JSON parse error (whose message can quote the body) gets a fixed text.
+ */
+function describeFailure(error: unknown, accessToken: string): string {
+  let text = error instanceof SyntaxError ? "invalid JSON response" : error instanceof Error ? error.message : String(error);
+  if (accessToken.length >= 4) text = text.split(accessToken).join("[redacted]");
+  text = redactSecrets(text.replace(/\s+/g, " ").trim()).slice(0, LOG_ERROR_MAX);
   return error instanceof SubscriptionProviderError ? `status=${error.status} error="${text}"` : `error="${text}"`;
 }
 
@@ -494,7 +500,7 @@ export function createAntigravityAdapter(
       const [models, summary, assist] = await Promise.all([
         availableModels(accessToken, usageOptions.projectId),
         quotaSummary(accessToken, usageOptions.projectId).catch((error: unknown) => {
-          summaryFailure = describeFailure(error);
+          summaryFailure = describeFailure(error, accessToken);
           return null;
         }),
         loadCodeAssist(accessToken).catch(() => null),

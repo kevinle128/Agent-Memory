@@ -89,7 +89,13 @@ export async function checkAccountUsage(
     // An older usage API row absent from this reading is dropped too: the usage API is the
     // authority for its own rows, so a window it no longer sends (or now sends under another
     // name) must not stay until its old reset time.
-    const fresh = new Set(reading.map((window) => `${window.name}\0${window.model_scope ?? ""}`));
+    // A provider may carry stored windows over from `before` when its own call fails. A newer check
+    // may have removed such a window since then; it must not come back from this older snapshot.
+    const keyOf = (window: SubscriptionQuotaWindow) => `${window.name}\0${window.model_scope ?? ""}`;
+    const carried = new Set(before.usage.windows.map((window) => `${keyOf(window)}\0${window.observed_at}`));
+    const currentKeys = new Set(current.usage.windows.map(keyOf));
+    reading = reading.filter((window) => !carried.has(`${keyOf(window)}\0${window.observed_at}`) || currentKeys.has(keyOf(window)));
+    const fresh = new Set(reading.map(keyOf));
     const windows = mergeUsageWindows(current.usage.windows, reading).filter((window) => (
       fresh.has(`${window.name}\0${window.model_scope ?? ""}`)
       || (window.source !== "usage_api"

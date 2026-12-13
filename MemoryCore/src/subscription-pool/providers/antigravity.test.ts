@@ -351,6 +351,29 @@ describe("antigravity fetchUsage and fetchModels", () => {
       expect(String(warn.mock.calls[0]![0])).not.toContain("secret-token");
     });
 
+    it("redacts the access token when the provider echoes it in the error message", async () => {
+      const warn = vi.fn();
+      const adapter = adapterWith({ status: 500, body: { error: { message: "bad token access-1-secret-value" } } }, warn);
+      await adapter.fetchUsage("access-1-secret-value", "pool-1@example.com", { ...options, previousWindows: [storedGroup()] });
+      const line = String(warn.mock.calls[0]![0]);
+      expect(line).not.toContain("access-1-secret-value");
+      expect(line).toContain('status=500 error="bad token [redacted]"');
+    });
+
+    it("logs a fixed text without the body when the group response is not JSON", async () => {
+      const warn = vi.fn();
+      const json = scripted([{ body: MODELS_FIXTURE }, { body: { paidTier: { id: "g1-ultra-tier" } } }]);
+      const adapter = createAntigravityAdapter(async (url, init) => (
+        String(url).includes("retrieveUserQuotaSummary")
+          ? new Response("<html>secret-body-excerpt</html>", { status: 200, headers: { "content-type": "text/html" } })
+          : json(url, init)
+      ), { warn });
+      await adapter.fetchUsage("access-1", "pool-1@example.com", { ...options, previousWindows: [storedGroup()] });
+      const line = String(warn.mock.calls[0]![0]);
+      expect(line).toContain('error="invalid JSON response"');
+      expect(line).not.toContain("secret-body-excerpt");
+    });
+
     it("keeps the stored groups and logs no groups when the group call has none", async () => {
       const warn = vi.fn();
       const stored = storedGroup();
