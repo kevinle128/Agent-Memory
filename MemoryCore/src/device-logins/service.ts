@@ -20,6 +20,7 @@ import { readRefreshedLogin } from "./login-blob.js";
 import { clientMessageSchema, type ClientMessage, type ServerMessage } from "./messages.js";
 import { accountExhausted, accountUserLimitReached, sameTokenPair } from "./pool-accounts.js";
 import type { PoolPort } from "./pool-port.js";
+import { sharedQuotaExhaustedUntil } from "../subscription-pool/quota-exhaustion.js";
 import { DeviceRegistry, type DeviceConnection, type SessionCounts, type ToolName } from "./registry.js";
 import type { RefreshKeys } from "./refresh-keys.js";
 import { AccountAssigner, type AssignResult, type MoveResult } from "./assignment.js";
@@ -737,9 +738,11 @@ export class DeviceLoginService {
     // Only a confirmed report moves the observed time, so an `ok` is never judged against a report the check refused.
     this.store.pool.setQuotaObserved(after.id, Math.max(observed, after.quotaObservedAtMs));
     // The pool ignores model-scoped windows (an AntiGravity model group), so their lock goes on the shared report
-    // window. A full shared window already locked the account in the check, and a fresh check can release it.
+    // window. A full shared window already locked the account in the check, and a fresh check can release it, so
+    // the report window is written only when no shared window is full: it would hold the lock to the model reset.
+    const providerWindows = checked.account.windows.filter((w) => w.source !== "device");
     const scoped = full.filter((w) => w.model_scope);
-    if (scoped.length > 0) {
+    if (scoped.length > 0 && sharedQuotaExhaustedUntil(providerWindows, now) === null) {
       const window = { name: DEVICE_WINDOW, model_scope: null, used_pct: 100, resets_at: scoped[0]!.resets_at, observed_at: observed, source: "device" };
       await this.pool.reportQuota(account.id, { status_code: 429, windows: [window] });
     }

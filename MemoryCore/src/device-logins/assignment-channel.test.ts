@@ -655,6 +655,22 @@ describe("a quota report is checked against the provider", () => {
     await vi.waitFor(() => expect(store.getAccount(X)?.exhaustedUntilMs).toBe(providerReset));
   });
 
+  it("keeps the shared reset when a shared and a model-scoped window are both full", async () => {
+    const { connect, keys, store, meta, seedLogin, usageReadings } = await setup();
+    const a = await connect(keys.a1.key_value);
+    await seedLogin(a, X);
+    const sharedReset = Date.now() + HOUR;
+    const modelReset = Date.now() + 5 * 24 * HOUR;
+    usageReadings.set(X, [fullWindow(sharedReset), { ...fullWindow(modelReset), name: "opus", model_scope: "opus" }]);
+    report(a);
+    await vi.waitFor(() => expect(store.getAccount(X)?.exhaustedUntilMs).toBe(sharedReset));
+    await sleep(50);
+    expect(store.getAccount(X)?.exhaustedUntilMs).toBe(sharedReset);
+    usageReadings.set(X, [roomWindow(0, sharedReset), { ...fullWindow(modelReset), name: "opus", model_scope: "opus" }]);
+    await meta.sharedSubscriptionUsageCheck(X, { reuseFinished: false });
+    expect(store.getAccount(X)?.exhaustedUntilMs).toBe(0);
+  });
+
   it("lets a fresh check release a lock from a full shared window", async () => {
     const { connect, keys, store, meta, seedLogin, usageReadings } = await setup();
     const a = await connect(keys.a1.key_value);
