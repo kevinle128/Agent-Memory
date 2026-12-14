@@ -62,6 +62,7 @@ import { StorePool } from "../core/store/store-pool.js";
 import { apiRequestStorage } from "../api-trace/api-request-context.js";
 import { readSubscriptionPoolConfig } from "../subscription-pool/config.js";
 import { SubscriptionPoolScheduler } from "../subscription-pool/pool-scheduler.js";
+import { WebhookDeliveryWorker } from "../metadata/webhook/delivery-worker.js";
 import { validateAndNormalizeRaw, SeedValidationError } from "../core/seed/input.js";
 import { executeSeed } from "../core/seed/seed-runtime.js";
 import type { SeedProgress } from "../core/seed/types.js";
@@ -366,6 +367,8 @@ export class TdaiGateway {
   private metadataStorePool: MetadataStorePool | null = null;
   /** Subscription pool timers. Null when `SUBSCRIPTION_POOL_ENABLED=false` or before start. */
   private subscriptionPoolScheduler: SubscriptionPoolScheduler | null = null;
+  /** Sends the session webhooks. One timer per served instance; see `ensureMetadataService`. */
+  private webhookDeliveryWorker: WebhookDeliveryWorker | null = null;
   /** Device login store and channel. Null unless DEVICE_LOGINS_ENABLED is true. */
   private deviceLogins: DeviceLoginService | null = null;
   private deviceGateway: DeviceGateway | null = null;
@@ -579,6 +582,7 @@ export class TdaiGateway {
       // An instance gets its pool timers when Core first serves it. Detached: the startup pass
       // calls the provider and must not delay this request.
       void this.subscriptionPoolScheduler?.registerInstance(instanceId);
+      this.webhookDeliveryWorker?.registerInstance(instanceId);
     }
     return svc;
   }
@@ -642,6 +646,11 @@ export class TdaiGateway {
         logger: this.logger,
       });
     }
+
+    this.webhookDeliveryWorker = new WebhookDeliveryWorker({
+      getService: (workerInstanceId) => this.ensureMetadataService(workerInstanceId),
+      logger: this.logger,
+    });
 
     const metadataPool = await this.ensureMetadataStorePool();
     initApiTraceConfig(metadataPool.backend, { enabled: readApiTraceEnabled() });
@@ -825,6 +834,8 @@ export class TdaiGateway {
       );
     });
 
+    await this.startWebhookDeliveryForKnownInstance();
+
     const { port, host } = this.config.server;
 
     await new Promise<void>((resolve, reject) => {
@@ -994,6 +1005,27 @@ export class TdaiGateway {
   }
 
   /**
+   * Open the metadata store of the known instance before the server listens, so that its migration
+   * has finished when /health first answers; a failure stops the start and the pod never becomes
+   * ready. Opening the instance also starts its webhook worker, so rows left in the outbox from
+   * before a restart go out without a request. In service mode only an instance named in the
+   * configuration is known; it is opened in the background, and any other instance starts on its
+   * first metadata request.
+   */
+  private async startWebhookDeliveryForKnownInstance(): Promise<void> {
+    if (!this.webhookDeliveryWorker) return;
+    if (this.config.deployMode !== "service") {
+      await this.ensureMetadataService(this.config.instanceId ?? "default");
+      return;
+    }
+    const instanceId = this.config.instanceId;
+    if (!instanceId) return;
+    this.ensureMetadataService(instanceId).catch((err) => {
+      this.logger.warn(`[webhook-delivery] start failed instance=${instanceId}: ${(err as Error).name}`);
+    });
+  }
+
+  /**
    * Gracefully stop the Gateway.
    */
   async stop(): Promise<void> {
@@ -1010,6 +1042,10 @@ export class TdaiGateway {
 
     this.subscriptionPoolScheduler?.stop();
     this.subscriptionPoolScheduler = null;
+
+    // Before the stores close: a send in flight is cancelled and its row keeps its attempts.
+    await this.webhookDeliveryWorker?.stop();
+    this.webhookDeliveryWorker = null;
 
     this.deviceCapture?.stop();
     this.deviceCapture = null;
@@ -1719,6 +1755,7 @@ export class TdaiGateway {
       const pool = await this.ensureMetadataStorePool();
       const result = await pool.purgeInstance(instanceId);
       this.metadataServiceByInstance.delete(instanceId);
+      this.webhookDeliveryWorker?.unregisterInstance(instanceId);
       this.logger.info(
         `[instance/destroy] [v3] metadata purged: db=${result.db_name} dropped=${result.dropped}`,
       );

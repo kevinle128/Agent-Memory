@@ -59,6 +59,9 @@ export const META_ACTIONS = [
   'task/delete',
   'task/list',
   'task/archive',
+  'task/upsert',
+  'session/bind',
+  'session/update',
   'task-agent/link',
   'task-agent/unlink',
   'task-agent/list',
@@ -116,6 +119,9 @@ export const META_ACTIONS = [
   // Which model sources each client uses. `list` is open to any signed-in user, `update` needs System Admin.
   'instance-upstream/client-sources/list',
   'instance-upstream/client-sources/update',
+  // Plane workspace link and the webhook that carries session changes to it. System Admin only.
+  'webhook/register',
+  'webhook/delete',
 ] as const;
 
 export type MetaAction = (typeof META_ACTIONS)[number];

@@ -23,6 +23,17 @@ const agentStatus = z.enum(["active", "inactive"]);
 const taskStatus = z.enum(["running", "completed"]);
 /** 大类，不含具体来源（来源读 metadata_json.external.provider）。 */
 const taskSourceType = z.enum(["manual", "external", "other"]);
+/** What `task/update` may carry: it can name `plane` only to be refused with a specific error. */
+const taskUpdateSourceType = z.enum(["manual", "external", "other", "plane"]);
+
+/** Web origin of a Plane site: scheme and host, no path, no trailing slash. Compared exactly, never normalised. */
+const planeHostOrigin = z.string().refine((v) => {
+  try {
+    return new URL(v).origin === v;
+  } catch {
+    return false;
+  }
+}, { message: "plane_host must be a web origin such as https://plane.example.com (no path, no trailing slash)" });
 
 const nonEmpty = z.string().min(1);
 const idList = z.array(nonEmpty).min(1);
@@ -217,6 +228,7 @@ export const taskCreateSchema = z.object({
   description: z.string().optional(),
   source_type: taskSourceType.optional(),
   source_url: z.string().optional(),
+  source_key: z.string().min(1).max(64).optional(),
   status: taskStatus.optional(),
   auto_assign_floating_assets: z.boolean().optional(),
   risk_level: z.string().optional(),
@@ -228,13 +240,57 @@ export const taskUpdateSchema = z.object({
   task_id: nonEmpty,
   title: z.string().optional(),
   description: z.string().optional(),
-  source_type: taskSourceType.optional(),
+  source_type: taskUpdateSourceType.optional(),
   source_url: z.string().optional(),
+  source_key: z.string().min(1).max(64).optional(),
   status: taskStatus.optional(),
   auto_assign_floating_assets: z.boolean().optional(),
   risk_level: z.string().optional(),
   metadata_json: z.string().optional(),
 });
+/** Plane (through the Paseo plugin) creates or refreshes a task by the id of its work item. */
+export const taskUpsertSchema = z.object({
+  task_id: nonEmpty,
+  plane_host: planeHostOrigin,
+  workspace_slug: nonEmpty,
+  source_type: z.literal("plane"),
+  source_key: z.string().min(1).max(64),
+  source_url: z.string().optional(),
+  title: nonEmpty,
+});
+const sessionState = z.enum(["active", "idle", "completed"]);
+export const sessionBindSchema = z.object({ session_id: z.string().min(1).max(200), task_id: nonEmpty });
+export const sessionUpdateSchema = z
+  .object({
+    session_id: z.string().min(1).max(200),
+    // A client sends `null` for a field it has no value for. For harness, repo and ended_at that
+    // clears the value; for the others it means "not given".
+    state: sessionState.nullish().transform((v) => v ?? undefined),
+    harness: z.string().min(1).max(200).nullish().transform((v) => (v === undefined ? undefined : v)),
+    repo: z.string().min(1).max(200).nullish().transform((v) => (v === undefined ? undefined : v)),
+    turns: z.number().int().min(0).nullish().transform((v) => v ?? undefined),
+    started_at: z.string().datetime().nullish().transform((v) => v ?? undefined),
+    ended_at: z.string().datetime().nullable().optional(),
+  })
+  .refine(({ session_id: _id, ...rest }) => Object.values(rest).some((v) => v !== undefined), {
+    message: "at least one field besides session_id is required",
+  });
+export const webhookRegisterSchema = z.object({
+  team_id: nonEmpty,
+  url: z.string().refine((v) => {
+    try {
+      const protocol = new URL(v).protocol;
+      return protocol === "http:" || protocol === "https:";
+    } catch {
+      return false;
+    }
+  }, { message: "url must be an http or https URL" }),
+  secret: z.string().min(16).max(256),
+  plane_host: planeHostOrigin,
+  workspace_slug: nonEmpty,
+  rotate_secret: z.boolean().optional(),
+});
+export const webhookDeleteSchema = z.object({ webhook_id: nonEmpty });
 export const taskDeleteSchema = z.object({ task_ids: idList });
 const taskListFields = z.object({
   team_id: nonEmpty.optional(),
@@ -710,6 +766,11 @@ export const V3_SCHEMAS = {
   "/v3/meta/task/delete": taskDeleteSchema,
   "/v3/meta/task/list": taskListSchema,
   "/v3/meta/task/archive": taskArchiveSchema,
+  "/v3/meta/task/upsert": taskUpsertSchema,
+  "/v3/meta/session/bind": sessionBindSchema,
+  "/v3/meta/session/update": sessionUpdateSchema,
+  "/v3/meta/webhook/register": webhookRegisterSchema,
+  "/v3/meta/webhook/delete": webhookDeleteSchema,
   "/v3/meta/task-agent/link": taskAgentLinkSchema,
   "/v3/meta/task-agent/unlink": taskAgentUnlinkSchema,
   "/v3/meta/task-agent/list": taskAgentListSchema,

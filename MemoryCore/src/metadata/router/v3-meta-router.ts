@@ -262,6 +262,14 @@ const routeTable: Record<string, Handler> = {
     return s.listTasks(filter, pagination);
   }),
   [`${V3_PREFIX}/task/archive`]: bind(S.taskArchiveSchema, (d, c, s) => s.archiveTaskForCaller(d.task_id, c)),
+  [`${V3_PREFIX}/task/upsert`]: bind(S.taskUpsertSchema, (d, c, s) => s.upsertTaskForCaller(d, c)),
+
+  // Webhook: the link between a Plane workspace and a team, and where its session changes go
+  [`${V3_PREFIX}/webhook/register`]: bind(S.webhookRegisterSchema, (d, c, s) => s.registerWebhookForCaller(d, c)),
+  [`${V3_PREFIX}/webhook/delete`]: bind(S.webhookDeleteSchema, async (d, c, s) => {
+    await s.deleteWebhookForCaller(d.webhook_id, c);
+    return OK;
+  }),
 
   // TaskAgent
   [`${V3_PREFIX}/task-agent/link`]: bind(S.taskAgentLinkSchema, (d, c, s) =>
@@ -275,6 +283,10 @@ const routeTable: Record<string, Handler> = {
   [`${V3_PREFIX}/task-agent/list`]: bind(S.taskAgentListSchema, (d, _c, s) =>
     s.listTaskAgents(d.task_id, resolvePagination(d)),
   ),
+
+  // Session of a Paseo pane bound to a task
+  [`${V3_PREFIX}/session/bind`]: bind(S.sessionBindSchema, (d, c, s) => s.bindSessionForCaller(d, c)),
+  [`${V3_PREFIX}/session/update`]: bind(S.sessionUpdateSchema, (d, c, s) => s.updateSessionForCaller(d, c)),
 
   // ParticipationLog
   [`${V3_PREFIX}/participation-log/append`]: bind(S.participationLogAppendSchema, (d, c, s) =>
@@ -578,6 +590,11 @@ function mapErrorCode(code: string): number {
     case "last_system_admin":
     case "member_already_exists":
     case "user_key_conflict":
+    case "task_team_mismatch":
+    case "task_source_mismatch":
+    case "plane_workspace_not_mapped":
+    case "team_mapped_to_other_workspace":
+    case "webhook_needs_transactions":
       return 409;
     case "invalid_credentials":
     case "invalid_password":

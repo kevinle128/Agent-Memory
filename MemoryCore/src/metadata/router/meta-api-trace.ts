@@ -18,6 +18,18 @@ const MAX_LOG_FIELD_CHARS = 1_024;
 const MAX_LOG_JSON_CHARS = 8_192;
 /** Routes whose success response carries a full user key: never log the body, not even masked. */
 const SECRET_RESPONSE_ROUTES = new Set(["/v3/meta/user-key/reveal"]);
+/**
+ * Routes whose request body carries a `secret` that must not reach any log. The general sanitizer keeps
+ * the first 8 characters of a `secret` field, which is too much for a webhook signing secret.
+ */
+const SECRET_REQUEST_ROUTES = new Set(["/v3/meta/webhook/register"]);
+
+function requestBodyForLog(route: string, body: unknown): unknown {
+  if (!SECRET_REQUEST_ROUTES.has(route) || typeof body !== "object" || body === null || Array.isArray(body)) return body;
+  const copy = { ...(body as Record<string, unknown>) };
+  if ("secret" in copy) copy.secret = "[redacted]";
+  return copy;
+}
 
 /** @deprecated 使用 sanitizeApiPayload；保留单测与外部导入兼容。 */
 export function sanitizeMetaPayload(value: unknown, depth = 0): unknown {
@@ -99,7 +111,7 @@ export function logMetaApiEntry(ctx: MetaApiTraceContext, body?: unknown): void 
     ...baseAttrs(ctx),
   };
   if (policy.httpBodyOnSuccess) {
-    attrs.request_body = serializeBody(body ?? {});
+    attrs.request_body = serializeBody(requestBodyForLog(ctx.route, body ?? {}));
   }
   logApiTrace("info", "api.http.request", attrs, { requestId: ctx.requestId });
   maybeReportOtel("api.http.request", { ...attrs, success: true });
@@ -160,7 +172,7 @@ export function logMetaApiRejected(
     envelope_code: args.envelopeCode,
     envelope_message: args.message,
     success: false,
-    request_body: serializeBody(args.body ?? {}),
+    request_body: serializeBody(requestBodyForLog(ctx.route, args.body ?? {})),
   };
   logApiTrace("warn", "api.http.rejected", attrs, { requestId: ctx.requestId });
   maybeReportOtel("api.http.rejected", attrs);
