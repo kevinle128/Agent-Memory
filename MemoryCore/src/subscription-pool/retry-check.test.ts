@@ -59,4 +59,17 @@ describe("internal retry Check now", () => {
         .toMatchObject({ failed: true, account: { status: "active", exhausted_until: null } });
     } finally { await fx.store.close(); }
   });
+  it("reuses a failed result for a Proxy call but runs a new check for a caller that refuses it", async () => {
+    const fx = await createPoolFixture();
+    try {
+      const account = await fx.addAccount();
+      const adapter = fakeAdapter({ fetchUsage: async () => { throw new Error("429"); } });
+      fx.svc.setSubscriptionPoolHooks({ adapterFor: () => adapter });
+      await fx.svc.checkSubscriptionAccountUsageInternal(account.account_id);
+      await fx.svc.checkSubscriptionAccountUsageInternal(account.account_id);
+      expect(adapter.fetchUsage).toHaveBeenCalledTimes(1);
+      expect((await fx.svc.sharedSubscriptionUsageCheck(account.account_id, { reuseFailed: false })).failed).toBe(true);
+      expect(adapter.fetchUsage).toHaveBeenCalledTimes(2);
+    } finally { await fx.store.close(); }
+  });
 });

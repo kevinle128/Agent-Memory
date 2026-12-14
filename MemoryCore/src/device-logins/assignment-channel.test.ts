@@ -3,9 +3,9 @@
  * quota, use, ack), the HTTP routes the Panel and the plugin's local endpoint call, and the overview.
  */
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ServerMessage } from "./messages.js";
-import { runCleanup, setup, sleep, type Client } from "./test-gateway.js";
+import { fullWindow, roomWindow, runCleanup, setup, sleep, type Client } from "./test-gateway.js";
 
 afterEach(runCleanup);
 
@@ -269,11 +269,12 @@ describe("heartbeat reports what the device uses", () => {
   });
 
   it("a device still on x with a move to y pending is told when x is exhausted", async () => {
-    const { connect, keys, seedLogin } = await setup();
+    const { connect, keys, seedLogin, usageReadings } = await setup();
     const a1 = await connect(keys.a1.key_value);
     const a2 = await connect(keys.a2.key_value);
     await seedLogin(a1, X);
     await seedLogin(a1, Y);
+    usageReadings.set(X, [fullWindow(Date.now() + HOUR)]);
     a2.send({ type: "heartbeat", accounts: { claude: X } });
     await sleep(80);
     await move(a2, "y@x.com"); // pending, not applied
@@ -377,6 +378,7 @@ describe("device clock skew", () => {
   /** Two devices of one owner: a1's clock runs an hour ahead, a2's an hour behind. Both heartbeat first. */
   async function skewed() {
     const ctx = await setup();
+    for (const id of accounts) ctx.usageReadings.set(id, [fullWindow(Date.now() + 5 * HOURS)]);
     const ahead = await ctx.connect(ctx.keys.a1.key_value);
     const behind = await ctx.connect(ctx.keys.a2.key_value);
     for (const id of accounts) await ctx.seedLogin(ahead, id);
@@ -428,9 +430,10 @@ describe("device clock skew", () => {
   });
 
   it("a device that never sent its clock is read as Core time", async () => {
-    const { connect, keys, store, seedLogin } = await setup();
+    const { connect, keys, store, seedLogin, usageReadings } = await setup();
     const a = await connect(keys.a1.key_value);
     await seedLogin(a, X);
+    usageReadings.set(X, [fullWindow(Date.now() + HOUR)]);
     a.send({ type: "quota", account: X, tool: "claude", state: "exhausted", reset_at: Date.now() + HOUR, observed_at: Date.now() - 1000 });
     await sleep(100);
     expect(store.getAccount(X)!.quotaObservedAtMs).toBeGreaterThan(Date.now() - 5000);
@@ -475,7 +478,7 @@ describe("quota", () => {
     ({ type: "quota", account, tool: "claude", state: "exhausted", reset_at: resetAt, observed_at: observedAt });
 
   it("tells every online device of the owner that uses the exhausted account, which then ask assign and move", async () => {
-    const { connect, keys, store, seedLogin } = await setup();
+    const { connect, keys, store, seedLogin, usageReadings } = await setup();
     const a1 = await connect(keys.a1.key_value);
     const a2 = await connect(keys.a2.key_value);
     const bob = await connect(keys.b1.key_value);
@@ -487,6 +490,7 @@ describe("quota", () => {
     await apply(bob, await assign(bob));
 
     const resetAt = Date.now() + 2 * HOUR;
+    usageReadings.set(X, [fullWindow(resetAt)]);
     a1.send(exhausted(X, resetAt));
     expect(await waitAny(a1, ["reassign"])).toMatchObject({ tool: "claude", account: X, reset_at: resetAt });
     expect(await waitAny(a2, ["reassign"])).toMatchObject({ tool: "claude", account: X });
@@ -498,13 +502,14 @@ describe("quota", () => {
   });
 
   it("notifies once per exhaustion, not on every repeat report", async () => {
-    const { connect, keys, seedLogin } = await setup();
+    const { connect, keys, seedLogin, usageReadings } = await setup();
     const a1 = await connect(keys.a1.key_value);
     const a2 = await connect(keys.a2.key_value);
     await seedLogin(a1, X);
     await useAccount(a1, "x@x.com");
     await useAccount(a2, "x@x.com");
     const resetAt = Date.now() + HOUR;
+    usageReadings.set(X, [fullWindow(resetAt)]);
     a1.send(exhausted(X, resetAt, Date.now()));
     await waitAny(a2, ["reassign"]);
     a1.send(exhausted(X, resetAt, Date.now() + 5));
@@ -512,11 +517,12 @@ describe("quota", () => {
   });
 
   it("clears the exhausted state when the provider says ok before the reset time", async () => {
-    const { connect, keys, store, seedLogin } = await setup();
+    const { connect, keys, store, seedLogin, usageReadings } = await setup();
     const a = await connect(keys.a1.key_value);
     await seedLogin(a, X);
     await useAccount(a, "x@x.com");
     const t0 = Date.now() - 10_000;
+    usageReadings.set(X, [fullWindow(Date.now() + 5 * HOUR)]);
     a.send(exhausted(X, Date.now() + 5 * HOUR, t0));
     await waitAny(a, ["reassign"]);
     expect(await assign(a)).toMatchObject({ type: "assign-none" });
@@ -527,13 +533,15 @@ describe("quota", () => {
   });
 
   it("answers none with the earliest reset time and does not move or flap", async () => {
-    const { connect, keys, store, seedLogin, devices } = await setup();
+    const { connect, keys, store, seedLogin, devices, usageReadings } = await setup();
     const a = await connect(keys.a1.key_value);
     await seedLogin(a, X);
     await seedLogin(a, Y);
     await useAccount(a, "x@x.com");
     const early = Date.now() + HOUR;
     const late = Date.now() + 4 * HOUR;
+    usageReadings.set(X, [fullWindow(late)]);
+    usageReadings.set(Y, [fullWindow(early)]);
     a.send(exhausted(X, late));
     a.send(exhausted(Y, early));
     await sleep(150);
@@ -542,15 +550,16 @@ describe("quota", () => {
     expect(store.getAssignments(devices.a1)).toMatchObject([{ accountId: X }]);
   });
 
-  it("ignores a quota report for an account the owner does not own, for another tool, or with no reset time", async () => {
-    const { connect, keys, store, seedLogin } = await setup();
+  it("ignores a quota report for an account the owner does not own or for another tool", async () => {
+    const { connect, keys, store, seedLogin, usageReadings } = await setup();
     const a = await connect(keys.a1.key_value);
     const bob = await connect(keys.b1.key_value);
     await seedLogin(bob, "claude:bob@x.com");
     await seedLogin(a, X);
+    usageReadings.set("claude:bob@x.com", [fullWindow(Date.now() + HOUR)]);
+    usageReadings.set(X, [fullWindow(Date.now() + HOUR)]);
     a.send(exhausted("claude:bob@x.com", Date.now() + HOUR));
     a.send({ type: "quota", account: X, tool: "codex", state: "exhausted", reset_at: Date.now() + HOUR, observed_at: Date.now() });
-    a.send({ type: "quota", account: X, tool: "claude", state: "exhausted", observed_at: Date.now() }); // no reset time
     await sleep(200);
     expect(store.getAccount("claude:bob@x.com")?.exhaustedUntilMs).toBe(0);
     expect(store.getAccount(X)?.exhaustedUntilMs).toBe(0);
@@ -565,11 +574,12 @@ describe("quota", () => {
   });
 
   it("ignores a late report that is older than the one it follows", async () => {
-    const { connect, keys, store, seedLogin } = await setup();
+    const { connect, keys, store, seedLogin, usageReadings } = await setup();
     const a = await connect(keys.a1.key_value);
     await seedLogin(a, X);
     const t = Date.now() - 20_000; // the provider replied some seconds ago
     const reset = Date.now() + 3 * HOUR;
+    usageReadings.set(X, [fullWindow(reset)]);
     a.send(exhausted(X, reset, t)); // newest so far
     await sleep(100);
     a.send({ type: "quota", account: X, tool: "claude", state: "ok", observed_at: t - 5_000 }); // an older ok arrives late
@@ -597,6 +607,126 @@ describe("quota", () => {
     a.send({ type: "quota", account: X, tool: "claude", state: "ok", observed_at: Date.now() + 1000 });
     await sleep(100);
     expect(store.getAccount(X)?.exhaustedUntilMs).toBe(0);
+  });
+});
+
+describe("a quota report is checked against the provider", () => {
+  const report = (c: Client, observedAt = Date.now(), resetAt?: number) =>
+    c.send({ type: "quota", account: X, tool: "claude", state: "exhausted", observed_at: observedAt, ...(resetAt ? { reset_at: resetAt } : {}) });
+
+  it("locks the account until the provider's reset, not the device's, and moves the devices", async () => {
+    const { connect, keys, store, seedLogin, usageReadings } = await setup();
+    const a = await connect(keys.a1.key_value);
+    await seedLogin(a, X);
+    await seedLogin(a, Y);
+    await useAccount(a, "x@x.com");
+    const providerReset = Date.now() + 3 * HOUR;
+    usageReadings.set(X, [fullWindow(providerReset)]);
+    report(a, Date.now(), Date.now() + HOUR);
+    expect(await waitAny(a, ["reassign"])).toMatchObject({ account: X, reset_at: providerReset });
+    expect(store.getAccount(X)?.exhaustedUntilMs).toBe(providerReset);
+  });
+
+  it("locks with the provider's reset when the device sent none", async () => {
+    const { connect, keys, store, seedLogin, usageReadings } = await setup();
+    const a = await connect(keys.a1.key_value);
+    await seedLogin(a, X);
+    const providerReset = Date.now() + 2 * HOUR;
+    usageReadings.set(X, [fullWindow(providerReset)]);
+    report(a);
+    await vi.waitFor(() => expect(store.getAccount(X)?.exhaustedUntilMs).toBe(providerReset));
+  });
+
+  it("does not lock or move when the usage shows room, and logs why", async () => {
+    const { connect, keys, store, seedLogin, usageReadings, logs, usageCalls } = await setup();
+    const a = await connect(keys.a1.key_value);
+    await seedLogin(a, X);
+    await seedLogin(a, Y);
+    await useAccount(a, "x@x.com");
+    usageReadings.set(X, [roomWindow(19, Date.now() + 5 * 24 * HOUR), { ...roomWindow(68, Date.now() + 3 * HOUR), name: "5h" }]);
+    report(a, Date.now(), Date.now() + HOUR);
+    await vi.waitFor(() => expect(usageCalls).toEqual([X]));
+    await noFrame(a, "reassign", 300);
+    expect(store.getAccount(X)?.exhaustedUntilMs).toBe(0);
+    expect(logs).toContain(`device-logins: exhausted report not confirmed account=${X} device=${a.deviceId} reason=room`);
+    expect(await assign(a)).toMatchObject({ type: "use", account: X });
+  });
+
+  it("does not lock when the usage check fails or throws, and the next report runs a new check", async () => {
+    const { connect, keys, store, meta, seedLogin, usageReadings, usageCalls, logs } = await setup();
+    const a = await connect(keys.a1.key_value);
+    await seedLogin(a, X);
+    report(a, Date.now() - 20_000); // no reading: the provider call fails
+    await vi.waitFor(() => expect(logs.some((l) => l.endsWith("reason=check_failed"))).toBe(true));
+    expect(store.getAccount(X)?.exhaustedUntilMs).toBe(0);
+    const spy = vi.spyOn(meta, "runSubscriptionUsageCheck").mockRejectedValueOnce(new Error("boom"));
+    report(a, Date.now() - 10_000);
+    await vi.waitFor(() => expect(logs.filter((l) => l.endsWith("reason=check_failed")).length).toBe(2));
+    spy.mockRestore();
+    expect(store.getAccount(X)?.exhaustedUntilMs).toBe(0);
+    const reset = Date.now() + HOUR;
+    usageReadings.set(X, [fullWindow(reset)]);
+    report(a);
+    await vi.waitFor(() => expect(store.getAccount(X)?.exhaustedUntilMs).toBe(reset));
+    expect(usageCalls).toEqual([X, X]); // the thrown check never reached the provider; the failed one was not reused
+  });
+
+  it("does not take a lock that predates the check as confirmation", async () => {
+    const { connect, keys, store, seedLogin, setAccount, usageReadings } = await setup();
+    const a = await connect(keys.a1.key_value);
+    await seedLogin(a, X);
+    await seedLogin(a, Y);
+    await useAccount(a, "x@x.com");
+    const until = Date.now() + 2 * HOUR;
+    const old = { name: "device report", model_scope: null, used_pct: 100, resets_at: until, observed_at: Date.now() - 60_000, source: "device" };
+    setAccount(X, { status: "exhausted", exhausted_until: until, usage_json: JSON.stringify({ windows: [old] }) });
+    usageReadings.set(X, [roomWindow(19, Date.now() + 5 * 24 * HOUR)]);
+    await sleep(50);
+    report(a, Date.now(), until);
+    await noFrame(a, "reassign", 400);
+    expect(store.getAccount(X)?.exhaustedUntilMs).toBe(until); // the old lock stays as it was; this report added nothing
+  });
+
+  it("drops an exhausted report when a newer ok arrives while the check runs", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const { connect, keys, store, seedLogin, usageReadings } = await setup({ pool: (real) => ({ ...real, checkUsage: async (id) => { await gate; return real.checkUsage(id); } }) });
+    const a = await connect(keys.a1.key_value);
+    await seedLogin(a, X);
+    await seedLogin(a, Y);
+    await useAccount(a, "x@x.com");
+    usageReadings.set(X, [fullWindow(Date.now() + HOUR)]);
+    report(a, Date.now() - 10_000);
+    await sleep(100);
+    const okAt = Date.now() - 5_000;
+    a.send({ type: "quota", account: X, tool: "claude", state: "ok", observed_at: okAt });
+    await vi.waitFor(() => expect(store.getAccount(X)?.quotaObservedAtMs).toBe(okAt));
+    release();
+    // The usage check itself reads the provider's full window; the older report must not act on it: no move, no newer observed time.
+    await noFrame(a, "reassign", 400);
+    expect(store.getAccount(X)?.quotaObservedAtMs).toBe(okAt);
+  });
+
+  it("runs one usage check for a burst of reports, through the real sharing path", async () => {
+    const { connect, keys, store, seedLogin, usageReadings, usageCalls } = await setup();
+    const a1 = await connect(keys.a1.key_value);
+    const a2 = await connect(keys.a2.key_value);
+    await seedLogin(a1, X);
+    const reset = Date.now() + HOUR;
+    usageReadings.set(X, [fullWindow(reset)]);
+    for (let i = 0; i < 4; i++) { report(a1, Date.now() - 1_000 + i); report(a2, Date.now() - 1_000 + i); }
+    await vi.waitFor(() => expect(store.getAccount(X)?.exhaustedUntilMs).toBe(reset));
+    await sleep(200);
+    expect(usageCalls).toEqual([X]);
+  });
+
+  it("an ok report makes no usage check", async () => {
+    const { connect, keys, seedLogin, usageCalls, store } = await setup();
+    const a = await connect(keys.a1.key_value);
+    await seedLogin(a, X);
+    a.send({ type: "quota", account: X, tool: "claude", state: "ok", observed_at: Date.now() });
+    await vi.waitFor(() => expect(store.getAccount(X)?.quotaObservedAtMs).toBeGreaterThan(0));
+    expect(usageCalls).toEqual([]);
   });
 });
 
@@ -826,11 +956,12 @@ describe("overview and account control", () => {
   });
 
   it("shows the exhausted time and the needs-login state", async () => {
-    const { connect, keys, api, store, seedLogin, devices, setAccount } = await setup();
+    const { connect, keys, api, store, seedLogin, devices, setAccount, usageReadings } = await setup();
     const a = await connect(keys.a1.key_value);
     await seedLogin(a, X);
     await seedLogin(a, Y);
     const reset = Date.now() + HOUR;
+    usageReadings.set(X, [fullWindow(reset)]);
     a.send({ type: "quota", account: X, tool: "claude", state: "exhausted", reset_at: reset, observed_at: Date.now() });
     setAccount(Y, { status: "auth_error" });
     await sleep(100);

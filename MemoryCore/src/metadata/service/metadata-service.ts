@@ -3466,24 +3466,41 @@ export class MetadataService {
     return result;
   }
 
-  private readonly subscriptionRetryChecks = new Map<string, { expiresAt: number; promise: Promise<UsageCheckResult> }>();
+  private readonly subscriptionRetryChecks = new Map<string, { expiresAt: number; failed: boolean; promise: Promise<UsageCheckResult> }>();
 
-  /** Trusted Proxy Check now. Share concurrent checks and a short completed result per account. */
-  async checkSubscriptionAccountUsageInternal(accountId: string): Promise<Record<string, unknown>> {
+  /**
+   * One usage check per account for all callers: a concurrent call joins the running check and a finished
+   * one is reused for 10 s. A failed result is reused only when `reuseFailed` is true; otherwise the
+   * caller gets a new check.
+   */
+  async sharedSubscriptionUsageCheck(accountId: string, options: { reuseFailed?: boolean } = {}): Promise<UsageCheckResult> {
+    const reuseFailed = options.reuseFailed ?? true;
     const now = Date.now();
     for (const [id, check] of this.subscriptionRetryChecks) {
       if (check.expiresAt <= now) this.subscriptionRetryChecks.delete(id);
     }
     let check = this.subscriptionRetryChecks.get(accountId);
+    if (check?.failed && !reuseFailed) {
+      this.subscriptionRetryChecks.delete(accountId);
+      check = undefined;
+    }
     if (!check) {
-      check = { expiresAt: Infinity, promise: this.runSubscriptionUsageCheck(accountId, { refreshModels: false }) };
-      this.subscriptionRetryChecks.set(accountId, check);
-      const entry = check;
-      void entry.promise.then(() => { entry.expiresAt = Date.now() + 10_000; }, () => {
+      const entry = { expiresAt: Infinity, failed: false, promise: this.runSubscriptionUsageCheck(accountId, { refreshModels: false }) };
+      check = entry;
+      this.subscriptionRetryChecks.set(accountId, entry);
+      void entry.promise.then((result) => {
+        entry.failed = result.failed;
+        entry.expiresAt = Date.now() + 10_000;
+      }, () => {
         if (this.subscriptionRetryChecks.get(accountId) === entry) this.subscriptionRetryChecks.delete(accountId);
       });
     }
-    const result = await check.promise;
+    return check.promise;
+  }
+
+  /** Trusted Proxy Check now. Share concurrent checks and a short completed result per account. */
+  async checkSubscriptionAccountUsageInternal(accountId: string): Promise<Record<string, unknown>> {
+    const result = await this.sharedSubscriptionUsageCheck(accountId);
     return { failed: result.failed, account: this.toPublicSubscriptionAccount(result.account) };
   }
 

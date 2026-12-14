@@ -681,12 +681,14 @@ export class DeviceLoginService {
   // ---- shared Exhausted state ----
 
   /**
-   * The provider's own reply about an account's quota, from a Device. It goes to the pool like the proxy's
-   * report, so `status` and `exhausted_until` of the pool row are the one state for Devices and the proxy.
-   * `exhausted` (with a reset time) is a full shared Quota Window until that time; on the change from usable to
-   * Exhausted, every Device Binding on the account moves. `ok` before the reset time clears it. Reports for
-   * an account the Member's pool does not serve, or for another tool, are ignored. A report is also ignored
-   * when it is not newer than the newest one seen: `observed_at` is when the provider answered.
+   * The provider's own reply about an account's quota, from a Device. A report is a signal, not a verdict.
+   * `ok` goes to the pool like the proxy's report: it empties the report window and, before the reset time,
+   * clears the Exhausted state. `exhausted` is checked first: Core reads the account's usage from the provider,
+   * and only a full provider window (or a lock the check itself set) makes the account Exhausted until the
+   * provider's reset; on that change every Device Binding on the account moves. A report that the check does not
+   * confirm, or a check that fails, changes nothing. Reports for an account the Member's pool does not serve, or
+   * for another tool, are ignored. A report is also ignored when it is not newer than the newest one seen:
+   * `observed_at` is when the provider answered.
    */
   async recordQuota(
     deviceId: string,
@@ -701,18 +703,39 @@ export class DeviceLoginService {
     const observed = Math.min(msg.observed_at + this.registry.clockOffset(deviceId), now);
     const wasExhausted = accountExhausted(account, now);
     if (!quotaReportApplies(msg.state, observed, account.quotaObservedAtMs, wasExhausted)) return;
-    // The newest observed time is kept even when an `exhausted` report that is a little older wins a tie.
-    this.store.pool.setQuotaObserved(account.id, Math.max(observed, account.quotaObservedAtMs));
-    const window = { name: DEVICE_WINDOW, model_scope: null, resets_at: null as number | null, observed_at: observed, source: "device" };
-    if (msg.state === "ok") {
-      // The report window is emptied first, or the full window would stop the account again at the next report.
-      await this.pool.reportQuota(account.id, { windows: [{ ...window, used_pct: 0 }] });
-      if (wasExhausted) await this.pool.clearExhausted(account.id);
-      this.reassignSent.delete(account.id);
+    if (msg.state === "exhausted") {
+      await this.recordExhaustedReport(deviceId, userId, account, wasExhausted, observed);
       return;
     }
-    if (!msg.reset_at || msg.reset_at <= now) return;
-    await this.pool.reportQuota(account.id, { status_code: 429, windows: [{ ...window, used_pct: 100, resets_at: msg.reset_at }] });
+    // The newest observed time is kept even when an `exhausted` report that is a little older wins a tie.
+    this.store.pool.setQuotaObserved(account.id, Math.max(observed, account.quotaObservedAtMs));
+    // The report window is emptied first, or the full window would stop the account again at the next report.
+    const window = { name: DEVICE_WINDOW, model_scope: null, resets_at: null as number | null, observed_at: observed, source: "device" };
+    await this.pool.reportQuota(account.id, { windows: [{ ...window, used_pct: 0 }] });
+    if (wasExhausted) await this.pool.clearExhausted(account.id);
+    this.reassignSent.delete(account.id);
+  }
+
+  /** An `exhausted` report: the account is locked only when a usage check from the provider confirms it. */
+  private async recordExhaustedReport(deviceId: string, userId: string, account: LoginAccount, wasExhausted: boolean, observed: number): Promise<void> {
+    const checked = await this.pool.checkUsage(account.id);
+    // A newer `ok` may have arrived while the check ran: the report order is judged again on the stored state.
+    const after = this.served(account.id, userId);
+    if (!after || !quotaReportApplies("exhausted", observed, after.quotaObservedAtMs, wasExhausted)) return;
+    this.store.pool.setQuotaObserved(after.id, Math.max(observed, after.quotaObservedAtMs));
+    const notConfirmed = (reason: "room" | "check_failed") => this.log.info(
+      `device-logins: exhausted report not confirmed account=${account.id} device=${deviceId} reason=${reason}`,
+    );
+    if (!checked.ok) return notConfirmed("check_failed");
+    const now = Date.now();
+    // A device window is the report itself, so only the provider's windows confirm it.
+    const full = checked.account.windows
+      .filter((w) => w.source !== "device" && w.used_pct >= 100 && w.resets_at !== null && w.resets_at > now)
+      .sort((x, y) => x.resets_at! - y.resets_at!);
+    // A row that was Exhausted before the check says nothing about this reading.
+    const lockedByCheck = !wasExhausted && accountExhausted(after, now) && after.exhaustedUntilMs > now;
+    if (full.length === 0 && !lockedByCheck) return notConfirmed("room");
+    if (full.length > 0) await this.pool.reportQuota(account.id, { status_code: 429, windows: [full[0]!] });
     await this.moveOffExhausted();
   }
 
