@@ -74,8 +74,8 @@ export class DeviceLoginService {
   private readonly identities = new Map<string, DeviceIdentity>();
   /** The login version of each pool account as last seen here, to tell a login that changed outside a refresh. */
   private readonly knownVersions = new Map<string, number>();
-  /** The `exhausted_until` each Exhausted account was already moved off for, so one episode moves its Devices once. */
-  private readonly movedOff = new Map<string, number>();
+  /** Per Exhausted account: the `exhausted_until` of the episode and the `device:tool` pairs already sent `reassign`. */
+  private readonly reassignSent = new Map<string, { until: number; targets: Set<string> }>();
   /**
    * Devices that were moved from an account above the User limit to an Exhausted account, by `device:tool`. They
    * wait there for an account under the limit; the Exhausted sweep leaves them alone, so they do not move back.
@@ -178,7 +178,7 @@ export class DeviceLoginService {
     for (const id of [...this.knownVersions.keys()]) {
       if (seen.has(id)) continue;
       this.knownVersions.delete(id);
-      this.movedOff.delete(id);
+      this.reassignSent.delete(id);
       this.store.clearPending(id);
       await this.keys.disarm(id).catch(() => {});
       this.moveBindingsOff(id);
@@ -550,13 +550,24 @@ export class DeviceLoginService {
 
   /**
    * The device has a move for the tool whose target is still valid: that move is on its way and needs no new `use`.
-   * A manual move may go to an Exhausted account; an automatic one needs a usable target, as in `assign`.
+   * A manual move may go to an Exhausted account but not above the User limit; an automatic one needs a target
+   * usable for this user, as in `assign`.
    */
   private hasValidPendingMove(deviceId: string, userId: string, tool: ToolName): boolean {
     const pending = this.store.getPendingMove(deviceId, tool);
     const target = pending && this.served(pending.accountId, userId);
     if (!pending || !target) return false;
-    return pending.manual ? this.assigner.moveFailure(target) === null : this.assigner.usable(target);
+    return pending.manual
+      ? this.assigner.moveFailure(target) === null && !this.assigner.blockedByUserLimit(target, userId)
+      : this.assigner.usableFor(target, userId);
+  }
+
+  /** No account is usable and the pending move goes to an account above the User limit: `moveOffUserLimit` handles it. */
+  private leftToUserLimit(deviceId: string, userId: string, tool: ToolName, now: number): boolean {
+    const pending = this.store.getPendingMove(deviceId, tool);
+    const target = pending && this.store.getAccount(pending.accountId);
+    if (!target || !this.assigner.blockedByUserLimit(target, userId, now) || accountExhausted(target, now)) return false;
+    return this.assigner.usableAccountsFor(userId, tool).length === 0;
   }
 
   /** Moves every online device bound to the account off it when the account can no longer serve that device. */
@@ -695,7 +706,7 @@ export class DeviceLoginService {
       // The report window is emptied first, or the full window would stop the account again at the next report.
       await this.pool.reportQuota(account.id, { windows: [{ ...window, used_pct: 0 }] });
       if (wasExhausted) await this.pool.clearExhausted(account.id);
-      this.movedOff.delete(account.id);
+      this.reassignSent.delete(account.id);
       return;
     }
     if (!msg.reset_at || msg.reset_at <= now) return;
@@ -705,24 +716,36 @@ export class DeviceLoginService {
 
   /**
    * Every Device Binding on an Exhausted account moves to the lowest-usage account and is pushed the login and
-   * `use`; the Device also gets `reassign`, as before, in case it asks for itself. An episode (one
-   * `exhausted_until`) moves its Devices once. The Exhausted state may come from the proxy, a usage check or a Device.
+   * `use`; the Device also gets `reassign`, as before, in case it asks for itself. Every pass retries a Device that
+   * got no account before, so an account added or released later still reaches it; `reassign` goes once per Device,
+   * tool and episode (one `exhausted_until`). The Exhausted state may come from the proxy, a usage check or a Device.
    */
   async moveOffExhausted(): Promise<void> {
     const now = Date.now();
     for (const account of this.store.listAccounts()) {
       if (!accountExhausted(account, now)) {
-        this.movedOff.delete(account.id);
+        this.reassignSent.delete(account.id);
         continue;
       }
-      if (this.movedOff.get(account.id) === account.exhaustedUntilMs) continue;
-      this.movedOff.set(account.id, account.exhaustedUntilMs);
+      let sent = this.reassignSent.get(account.id);
+      if (!sent || sent.until !== account.exhaustedUntilMs) {
+        sent = { until: account.exhaustedUntilMs, targets: new Set() };
+        this.reassignSent.set(account.id, sent);
+      }
       for (const row of this.store.assignmentsOfAccount(account.id)) {
         if (!this.registry.isOnline(row.deviceId, now) || !this.toolsOf(row.deviceId).includes(row.tool)) continue;
         const device = this.store.getDevice(row.deviceId);
-        if (!device || this.parked.has(`${row.deviceId}:${row.tool}`)) continue;
-        const next = this.assigner.assign(row.deviceId, device.userId, row.tool);
-        if (next.kind === "use") this.sendUse(row.deviceId, row.tool, next.account, next.deliveryId);
+        const key = `${row.deviceId}:${row.tool}`;
+        // A move to an account above the User limit is left to `moveOffUserLimit`, which parks the Device (it may have
+        // applied that `use` already). It gets no `reassign` either: its `assign` would drop that pending move.
+        if (!device || this.parked.has(key) || this.leftToUserLimit(row.deviceId, device.userId, row.tool, now)) continue;
+        // A move that is on its way needs no new `use`.
+        if (!this.hasValidPendingMove(row.deviceId, device.userId, row.tool)) {
+          const next = this.assigner.assign(row.deviceId, device.userId, row.tool);
+          if (next.kind === "use") this.sendUse(row.deviceId, row.tool, next.account, next.deliveryId);
+        }
+        if (sent.targets.has(key)) continue;
+        sent.targets.add(key);
         this.registry.send(row.deviceId, { type: "reassign", tool: row.tool, account: account.id, reset_at: account.exhaustedUntilMs });
       }
     }

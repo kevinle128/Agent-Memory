@@ -779,3 +779,156 @@ describe("a device bound to an account that can no longer serve it", () => {
     expect(uses(t.a1)).toEqual([]);
   });
 });
+
+describe("a device bound to an Exhausted account", () => {
+  const OLD = "claude:old@x.com";
+  const OLD2 = "claude:old2@x.com";
+  const NEW = "claude:new@x.com";
+  const frames = (c: { frames: ServerMessage[] }, type: string) => c.frames.filter((f) => f.type === type);
+  const exhaust = (g: { setAccount(id: string, p: Record<string, string | number | null>): void }, id: string) =>
+    g.setAccount(id, { status: "exhausted", exhausted_until: Date.now() + HOUR });
+  const week = (usedPct: number) => [{ name: "seven_day", model_scope: null, used_pct: usedPct, resets_at: null, observed_at: 1, source: "t" }];
+
+  /** Device a1 online and bound to the Exhausted account OLD, and no other account in the pool. */
+  async function boundToExhausted() {
+    const g = await setup();
+    const a1 = await g.connect(g.keys.a1.key_value);
+    await g.seedLogin(a1, OLD);
+    g.store.setAssignment(g.devices.a1, "claude", OLD, Date.now());
+    exhaust(g, OLD);
+    await sleep(60);
+    return { ...g, a1 };
+  }
+
+  it("is moved at the next pass once a usable account is added", async () => {
+    const t = await boundToExhausted();
+    await t.service.sweepChannels();
+    await sleep(60);
+    expect(frames(t.a1, "use")).toEqual([]);
+    await t.seedLogin(t.a1, NEW);
+    await t.service.sweepChannels();
+    expect(await t.a1.waitFor("use")).toMatchObject({ account: NEW });
+  });
+
+  it("is moved when it comes online after its account ran out", async () => {
+    const g = await setup();
+    await g.seedLogin("a", OLD);
+    await g.seedLogin("a", NEW);
+    g.store.setAssignment(g.devices.a1, "claude", OLD, Date.now());
+    exhaust(g, OLD);
+    await g.service.sweepChannels();
+    const a1 = await g.connect(g.keys.a1.key_value);
+    await sleep(60);
+    await g.service.sweepChannels();
+    expect(await a1.waitFor("use")).toMatchObject({ account: NEW });
+  });
+
+  it("gets one use only while the move is pending", async () => {
+    const t = await boundToExhausted();
+    await t.seedLogin(t.a1, NEW);
+    await t.service.sweepChannels();
+    await t.service.sweepChannels();
+    await t.service.moveOffExhausted();
+    await sleep(60);
+    expect(frames(t.a1, "use")).toHaveLength(1);
+  });
+
+  it("moves to the account released from Exhausted, and leaves devices on the released account", async () => {
+    const g = await setup();
+    const a1 = await g.connect(g.keys.a1.key_value);
+    const a2 = await g.connect(g.keys.a2.key_value);
+    await g.seedLogin(a1, OLD);
+    await g.seedLogin(a1, OLD2);
+    g.store.setAssignment(g.devices.a1, "claude", OLD, Date.now());
+    g.store.setAssignment(g.devices.a2, "claude", OLD2, Date.now());
+    exhaust(g, OLD);
+    exhaust(g, OLD2);
+    await sleep(60);
+    await g.service.sweepChannels();
+    expect(frames(a1, "use")).toEqual([]);
+    g.setAccount(OLD2, { status: "active", exhausted_until: null });
+    await g.service.sweepChannels();
+    expect(await a1.waitFor("use")).toMatchObject({ account: OLD2 });
+    await sleep(60);
+    expect(frames(a2, "use")).toEqual([]);
+  });
+
+  it("is told to reassign once per episode, also when no account is usable, and not again on retries", async () => {
+    const t = await boundToExhausted();
+    await t.service.sweepChannels();
+    await t.service.sweepChannels();
+    await sleep(60);
+    expect(frames(t.a1, "reassign")).toHaveLength(1);
+    await t.seedLogin(t.a1, NEW);
+    await t.service.sweepChannels();
+    await sleep(60);
+    expect(frames(t.a1, "use")).toHaveLength(1);
+    expect(frames(t.a1, "reassign")).toHaveLength(1);
+  });
+
+  it("is told to reassign again when a new episode starts", async () => {
+    const t = await boundToExhausted();
+    await t.service.sweepChannels();
+    t.setAccount(OLD, { status: "active", exhausted_until: null });
+    await t.service.sweepChannels();
+    exhaust(t, OLD);
+    await t.service.sweepChannels();
+    await sleep(60);
+    expect(frames(t.a1, "reassign")).toHaveLength(2);
+  });
+
+  describe("pending move validity", () => {
+    const pendingValid = (g: { service: unknown }, deviceId: string, userId: string) =>
+      (g.service as { hasValidPendingMove(d: string, u: string, t: string): boolean }).hasValidPendingMove(deviceId, userId, "claude");
+
+    it("does not count an automatic move to an account at its User limit for a non-service user", async () => {
+      const g = await setup();
+      await g.seedLogin("a", NEW, "claude", { windows: week(90), userLimitPct: 80 });
+      g.store.setPendingMove(g.devices.a1, "claude", NEW, false, Date.now());
+      expect(pendingValid(g, g.devices.a1, g.userA)).toBe(false);
+      await g.setRole(g.userC, "service");
+      g.store.setPendingMove(g.devices.c1, "claude", NEW, false, Date.now());
+      expect(pendingValid(g, g.devices.c1, g.userC)).toBe(true);
+    });
+
+    it("still counts a manual move to an Exhausted account", async () => {
+      const g = await setup();
+      await g.seedLogin("a", NEW);
+      exhaust(g, NEW);
+      g.store.setPendingMove(g.devices.a1, "claude", NEW, true, Date.now());
+      expect(pendingValid(g, g.devices.a1, g.userA)).toBe(true);
+    });
+
+    it("does not count a manual move to an account at its User limit for a non-service user", async () => {
+      const g = await setup();
+      await g.seedLogin("a", NEW, "claude", { windows: week(90), userLimitPct: 80 });
+      g.store.setPendingMove(g.devices.a1, "claude", NEW, true, Date.now());
+      expect(pendingValid(g, g.devices.a1, g.userA)).toBe(false);
+      await g.setRole(g.userC, "service");
+      g.store.setPendingMove(g.devices.c1, "claude", NEW, true, Date.now());
+      expect(pendingValid(g, g.devices.c1, g.userC)).toBe(true);
+    });
+  });
+
+  it("is moved to a usable account when its manual move points at an account above the User limit", async () => {
+    const MANUAL = "claude:manual@x.com";
+    const t = await boundToExhausted();
+    await t.seedLogin(t.a1, MANUAL, "claude", { windows: week(90), userLimitPct: 80 });
+    await t.seedLogin(t.a1, NEW);
+    t.store.setPendingMove(t.devices.a1, "claude", MANUAL, true, Date.now());
+    await t.service.moveOffExhausted();
+    await sleep(60);
+    expect(frames(t.a1, "use")).toEqual([expect.objectContaining({ account: NEW })]);
+  });
+
+  it("is parked on its Exhausted account when its manual move reaches the User limit and nothing is usable", async () => {
+    const MANUAL = "claude:manual@x.com";
+    const t = await boundToExhausted();
+    await t.seedLogin(t.a1, MANUAL, "claude", { windows: week(90), userLimitPct: 80 });
+    t.store.setPendingMove(t.devices.a1, "claude", MANUAL, true, Date.now());
+    await t.service.sweepChannels();
+    await sleep(60);
+    expect(frames(t.a1, "use")).toEqual([expect.objectContaining({ account: OLD })]);
+    expect(frames(t.a1, "reassign")).toEqual([]);
+  });
+});
