@@ -115,6 +115,7 @@ describe("ANTIGRAVITY_OAUTH", () => {
     expect(ANTIGRAVITY_OAUTH.REDIRECT_URI).toBe("http://localhost:51121/callback");
     expect(ANTIGRAVITY_OAUTH.extraParams).toEqual({ access_type: "offline", prompt: "consent" });
     expect(ANTIGRAVITY_OAUTH.SCOPE).toContain("https://www.googleapis.com/auth/cloud-platform");
+    expect(ANTIGRAVITY_OAUTH.SCOPE.split(" ")).toContain("https://www.googleapis.com/auth/flexible-api");
   });
 });
 

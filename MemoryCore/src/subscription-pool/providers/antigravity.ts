@@ -38,6 +38,8 @@ const SCOPE = [
   "https://www.googleapis.com/auth/userinfo.profile",
   "https://www.googleapis.com/auth/cclog",
   "https://www.googleapis.com/auth/experimentsandconfigs",
+  // The AntiGravity CLI 1.5.30 signs in with this scope and warns "Sign-in update needed" on a login without it.
+  "https://www.googleapis.com/auth/flexible-api",
 ].join(" ");
 
 /** Version the AntiGravity CLI reports. Google reads it to decide whether the client is supported. */
