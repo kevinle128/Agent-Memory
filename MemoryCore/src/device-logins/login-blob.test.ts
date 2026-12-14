@@ -68,10 +68,10 @@ describe("the Antigravity login blob", () => {
     tool: "agy", accessToken: "ya29.x", expiresAtMs: NOW + 3_600_000, providerAccountId: "a@x.com", projectId: "proj-1", email: "a@x.com", plan,
   });
 
-  it("carries the tier id when known and omits it otherwise", () => {
-    expect(buildLoginBlob(source({ type: "g1-ultra-tier", rate_limit_tier: null }), NOW)).toMatchObject({
-      auth_method: "consumer", id_token_email: "a@x.com", project: "proj-1", user_tier: "g1-ultra-tier",
-    });
+  it("never carries a user tier, whether or not the plan has a type", () => {
+    const withType = buildLoginBlob(source({ type: "g1-ultra-tier", rate_limit_tier: null }), NOW);
+    expect(withType).toMatchObject({ auth_method: "consumer", id_token_email: "a@x.com", project: "proj-1" });
+    expect(withType).not.toHaveProperty("user_tier");
     const none = buildLoginBlob(source(null), NOW);
     expect(none).not.toHaveProperty("user_tier");
     expect((none as any).token.refresh_token).toBe("");
