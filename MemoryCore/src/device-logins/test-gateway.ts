@@ -22,6 +22,8 @@ import type { DeviceLoginConfig } from "./config.js";
 import { DeviceGateway } from "./gateway-glue.js";
 import { deviceIdOf } from "./identity.js";
 import type { ServerMessage } from "./messages.js";
+import type { SubscriptionProviderAdapter } from "../subscription-pool/providers/types.js";
+import type { SubscriptionQuotaWindow } from "../metadata/types.js";
 import { poolPortOf, type PoolPort } from "./pool-port.js";
 import { MemoryRefreshKeys, type RefreshKeys } from "./refresh-keys.js";
 import { DeviceLoginService } from "./service.js";
@@ -65,6 +67,21 @@ export async function setup(opts: { pool?: (real: PoolPort) => PoolPort; keys?: 
   const metaStore = new SqliteMetadataStore(file);
   await metaStore.init();
   const meta = new MetadataService(metaStore);
+  // What the provider's usage API answers per pool account. An account with no entry makes the usage call fail.
+  const usageReadings = new Map<string, SubscriptionQuotaWindow[]>();
+  const usageCalls: string[] = [];
+  const logs: string[] = [];
+  meta.setSubscriptionPoolHooks({
+    adapterFor: (provider) => ({
+      provider,
+      fetchUsage: async (_token, _providerAccountId, options) => {
+        usageCalls.push(options?.accountId ?? "");
+        const windows = usageReadings.get(options?.accountId ?? "");
+        if (!windows) throw new Error("usage unavailable");
+        return { windows, resetCredits: null };
+      },
+    } as unknown as SubscriptionProviderAdapter),
+  });
 
   const mkUser = async (name: string, userType?: "system_admin") => {
     const u = await metaStore.createUser({ auth_provider: "local", external_id: name, username: name, user_type: userType });
@@ -106,7 +123,7 @@ export async function setup(opts: { pool?: (real: PoolPort) => PoolPort; keys?: 
   const store = new DeviceLoginStore(file);
   store.init();
   const realPool = poolPortOf(meta);
-  const service = new DeviceLoginService(store, opts.keys ?? new MemoryRefreshKeys(), config, { info: () => {}, warn: () => {} }, opts.pool ? opts.pool(realPool) : realPool);
+  const service = new DeviceLoginService(store, opts.keys ?? new MemoryRefreshKeys(), config, { info: (m) => void logs.push(m), warn: () => {} }, opts.pool ? opts.pool(realPool) : realPool);
   await service.start();
   // The capture history shares the file, as in Core; the L0 sink is a map here.
   const captureStore = new DeviceCaptureStore(captureDbPath(file), config.keyring);
@@ -262,7 +279,14 @@ export async function setup(opts: { pool?: (real: PoolPort) => PoolPort; keys?: 
   };
   const devices = { a1: dev(keys.a1.key_value), a2: dev(keys.a2.key_value), b1: dev(keys.b1.key_value), c1: dev(keys.c1.key_value), admin: dev(keys.adminDevice.key_value) };
 
-  return { service, store, meta, file, config, keys, userA, userB, userC, teams, devices, port, connect, revoke, api, capture, captureStore, l0, seedLogin, setAccount, setRole, account, dev, raw };
+  return { service, store, meta, usageReadings, usageCalls, logs, file, config, keys, userA, userB, userC, teams, devices, port, connect, revoke, api, capture, captureStore, l0, seedLogin, setAccount, setRole, account, dev, raw };
 }
+
+/** A full shared usage window that resets at `resetsAt`, as the provider's usage API reads it. */
+export const fullWindow = (resetsAt: number): SubscriptionQuotaWindow =>
+  ({ name: "weekly", model_scope: null, used_pct: 100, resets_at: resetsAt, observed_at: Date.now(), source: "usage_api" });
+/** A shared usage window with room left. */
+export const roomWindow = (usedPct: number, resetsAt: number): SubscriptionQuotaWindow =>
+  ({ name: "weekly", model_scope: null, used_pct: usedPct, resets_at: resetsAt, observed_at: Date.now(), source: "usage_api" });
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
