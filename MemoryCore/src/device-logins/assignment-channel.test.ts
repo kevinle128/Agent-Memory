@@ -637,6 +637,16 @@ describe("a quota report is checked against the provider", () => {
     await vi.waitFor(() => expect(store.getAccount(X)?.exhaustedUntilMs).toBe(providerReset));
   });
 
+  it("locks when the full provider window is model-scoped, as an AntiGravity model group is", async () => {
+    const { connect, keys, store, seedLogin, usageReadings } = await setup();
+    const a = await connect(keys.a1.key_value);
+    await seedLogin(a, X);
+    const providerReset = Date.now() + 2 * HOUR;
+    usageReadings.set(X, [{ ...fullWindow(providerReset), model_scope: "gemini" }]);
+    report(a);
+    await vi.waitFor(() => expect(store.getAccount(X)?.exhaustedUntilMs).toBe(providerReset));
+  });
+
   it("does not lock or move when the usage shows room, and logs why", async () => {
     const { connect, keys, store, seedLogin, usageReadings, logs, usageCalls } = await setup();
     const a = await connect(keys.a1.key_value);

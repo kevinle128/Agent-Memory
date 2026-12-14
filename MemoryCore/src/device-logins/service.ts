@@ -735,7 +735,11 @@ export class DeviceLoginService {
     // A row that was Exhausted before the check says nothing about this reading.
     const lockedByCheck = !wasExhausted && accountExhausted(after, now) && after.exhaustedUntilMs > now;
     if (full.length === 0 && !lockedByCheck) return notConfirmed("room");
-    if (full.length > 0) await this.pool.reportQuota(account.id, { status_code: 429, windows: [full[0]!] });
+    // The pool ignores model-scoped windows (an AntiGravity model group), so the lock goes on the shared report window.
+    if (full.length > 0) {
+      const window = { name: DEVICE_WINDOW, model_scope: null, used_pct: 100, resets_at: full[0]!.resets_at, observed_at: observed, source: "device" };
+      await this.pool.reportQuota(account.id, { status_code: 429, windows: [window] });
+    }
     await this.moveOffExhausted();
   }
 
