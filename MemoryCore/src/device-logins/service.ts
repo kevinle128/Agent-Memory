@@ -172,6 +172,8 @@ export class DeviceLoginService {
           await this.coordinator.schedule(account);
         }
       } else if (known === undefined && account.enabled) {
+        // First pass after a start: the stored due time may come from another lead, so it is computed again.
+        this.armFor(account);
         await this.coordinator.rearm(account.id);
       }
     }

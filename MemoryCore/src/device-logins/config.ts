@@ -17,8 +17,8 @@ export interface DeviceLoginConfig {
   /** Prefix of every Redis key the feature writes. */
   redisPrefix: string;
   /**
-   * How long before access-token expiry the refresh key expires. The Claude CLI with a refresh token would
-   * refresh in the last 5 minutes before expiry, so the Device refreshes just before that window.
+   * How long before access-token expiry the refresh key expires. agy treats a token with under ~5 minutes left
+   * as expired, and a run started on the previous token must still finish, so the default is 20 minutes.
    */
   refreshLeadMs: number;
   /** A Device must answer a refresh command (`refreshing` or `refresh-done`) within this time, or the next one is asked. */
