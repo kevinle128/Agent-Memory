@@ -562,6 +562,14 @@ export class DeviceLoginService {
       : this.assigner.usableFor(target, userId);
   }
 
+  /** No account is usable and the pending move goes to an account above the User limit: `moveOffUserLimit` handles it. */
+  private leftToUserLimit(deviceId: string, userId: string, tool: ToolName, now: number): boolean {
+    const pending = this.store.getPendingMove(deviceId, tool);
+    const target = pending && this.store.getAccount(pending.accountId);
+    if (!target || !accountUserLimitReached(target, now) || accountExhausted(target, now)) return false;
+    return this.assigner.usableAccountsFor(userId, tool).length === 0;
+  }
+
   /** Moves every online device bound to the account off it when the account can no longer serve that device. */
   private moveBindingsOff(accountId: string): void {
     const now = Date.now();
@@ -730,7 +738,9 @@ export class DeviceLoginService {
         const key = `${row.deviceId}:${row.tool}`;
         if (!device || this.parked.has(key)) continue;
         // A move that is on its way needs no new `use`.
-        if (!this.hasValidPendingMove(row.deviceId, device.userId, row.tool)) {
+        // With nothing usable `assign` only drops the pending move; a move to an account above the User limit is
+        // left to `moveOffUserLimit`, which parks the Device (it may have applied that `use` already).
+        if (!this.hasValidPendingMove(row.deviceId, device.userId, row.tool) && !this.leftToUserLimit(row.deviceId, device.userId, row.tool, now)) {
           const next = this.assigner.assign(row.deviceId, device.userId, row.tool);
           if (next.kind === "use") this.sendUse(row.deviceId, row.tool, next.account, next.deliveryId);
         }

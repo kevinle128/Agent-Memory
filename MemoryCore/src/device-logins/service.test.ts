@@ -920,4 +920,14 @@ describe("a device bound to an Exhausted account", () => {
     await sleep(60);
     expect(frames(t.a1, "use")).toEqual([expect.objectContaining({ account: NEW })]);
   });
+
+  it("is parked on its Exhausted account when its manual move reaches the User limit and nothing is usable", async () => {
+    const MANUAL = "claude:manual@x.com";
+    const t = await boundToExhausted();
+    await t.seedLogin(t.a1, MANUAL, "claude", { windows: week(90), userLimitPct: 80 });
+    t.store.setPendingMove(t.devices.a1, "claude", MANUAL, true, Date.now());
+    await t.service.sweepChannels();
+    await sleep(60);
+    expect(frames(t.a1, "use")).toEqual([expect.objectContaining({ account: OLD })]);
+  });
 });
