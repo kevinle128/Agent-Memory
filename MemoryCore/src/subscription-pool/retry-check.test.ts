@@ -68,7 +68,7 @@ describe("internal retry Check now", () => {
       await fx.svc.checkSubscriptionAccountUsageInternal(account.account_id);
       await fx.svc.checkSubscriptionAccountUsageInternal(account.account_id);
       expect(adapter.fetchUsage).toHaveBeenCalledTimes(1);
-      expect((await fx.svc.sharedSubscriptionUsageCheck(account.account_id, { reuseFailed: false })).failed).toBe(true);
+      expect((await fx.svc.sharedSubscriptionUsageCheck(account.account_id, { reuseFinished: false })).failed).toBe(true);
       expect(adapter.fetchUsage).toHaveBeenCalledTimes(2);
     } finally { await fx.store.close(); }
   });

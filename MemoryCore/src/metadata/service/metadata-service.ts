@@ -3470,17 +3470,17 @@ export class MetadataService {
 
   /**
    * One usage check per account for all callers: a concurrent call joins the running check and a finished
-   * one is reused for 10 s. A failed result is reused only when `reuseFailed` is true; otherwise the
-   * caller gets a new check.
+   * one is reused for 10 s. With `reuseFinished: false` the caller joins only a running check: a finished
+   * result (a full window the provider may have released since, or a failure) is never reused.
    */
-  async sharedSubscriptionUsageCheck(accountId: string, options: { reuseFailed?: boolean } = {}): Promise<UsageCheckResult> {
-    const reuseFailed = options.reuseFailed ?? true;
+  async sharedSubscriptionUsageCheck(accountId: string, options: { reuseFinished?: boolean } = {}): Promise<UsageCheckResult> {
+    const reuseFinished = options.reuseFinished ?? true;
     const now = Date.now();
     for (const [id, check] of this.subscriptionRetryChecks) {
       if (check.expiresAt <= now) this.subscriptionRetryChecks.delete(id);
     }
     let check = this.subscriptionRetryChecks.get(accountId);
-    if (check?.failed && !reuseFailed) {
+    if (check && !reuseFinished && check.expiresAt !== Infinity) {
       this.subscriptionRetryChecks.delete(accountId);
       check = undefined;
     }

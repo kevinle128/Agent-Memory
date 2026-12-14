@@ -722,7 +722,6 @@ export class DeviceLoginService {
     // A newer `ok` may have arrived while the check ran: the report order is judged again on the stored state.
     const after = this.served(account.id, userId);
     if (!after || !quotaReportApplies("exhausted", observed, after.quotaObservedAtMs, wasExhausted)) return;
-    this.store.pool.setQuotaObserved(after.id, Math.max(observed, after.quotaObservedAtMs));
     const notConfirmed = (reason: "room" | "check_failed") => this.log.info(
       `device-logins: exhausted report not confirmed account=${account.id} device=${deviceId} reason=${reason}`,
     );
@@ -735,6 +734,8 @@ export class DeviceLoginService {
     // A row that was Exhausted before the check says nothing about this reading.
     const lockedByCheck = !wasExhausted && accountExhausted(after, now) && after.exhaustedUntilMs > now;
     if (full.length === 0 && !lockedByCheck) return notConfirmed("room");
+    // Only a confirmed report moves the observed time, so an `ok` is never judged against a report the check refused.
+    this.store.pool.setQuotaObserved(after.id, Math.max(observed, after.quotaObservedAtMs));
     // The pool ignores model-scoped windows (an AntiGravity model group), so the lock goes on the shared report window.
     if (full.length > 0) {
       const window = { name: DEVICE_WINDOW, model_scope: null, used_pct: 100, resets_at: full[0]!.resets_at, observed_at: observed, source: "device" };

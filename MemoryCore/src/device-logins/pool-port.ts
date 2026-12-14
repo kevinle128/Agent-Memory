@@ -23,7 +23,7 @@ export interface PoolPort {
   markNeedsLogin(accountId: string): Promise<void>;
   /** A quota report, the same call as the proxy makes. */
   reportQuota(accountId: string, report: SubscriptionQuotaReport): Promise<void>;
-  /** Reads the account's usage from the provider (a failed check is never reused). A thrown error is the same as a failed check. */
+  /** Reads the account's usage from the provider (it joins a running check, never a finished one). A thrown error is the same as a failed check. */
   checkUsage(accountId: string): Promise<CheckUsageResult>;
   /** The provider answered normally before the reset time. */
   clearExhausted(accountId: string): Promise<void>;
@@ -41,7 +41,7 @@ export function poolPortOf(meta: Pick<MetadataService,
     reportQuota: async (accountId, report) => { await meta.reportSubscriptionAccount(accountId, report); },
     checkUsage: async (accountId) => {
       try {
-        const result = await meta.sharedSubscriptionUsageCheck(accountId, { reuseFailed: false });
+        const result = await meta.sharedSubscriptionUsageCheck(accountId, { reuseFinished: false });
         return result.failed ? { ok: false } : { ok: true, account: { windows: result.account.usage.windows } };
       } catch {
         return { ok: false };
