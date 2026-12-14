@@ -372,6 +372,23 @@ describe("refresh coordinator", () => {
     expect(h.asked()).toEqual(["m1"]);
   });
 
+  it("computes the stored due time again with the lead of the new Core process", async () => {
+    const h = await harness();
+    await h.seed();
+    expect(h.store.getPending(ID)).toBe(T0 + 8 * HOUR - LEAD);
+    const lead = 2 * HOUR;
+    const store2 = new DeviceLoginStore(h.file);
+    store2.init();
+    const service2 = new DeviceLoginService(store2, new (await import("./refresh-keys.js")).MemoryRefreshKeys(), { ...h.config, refreshLeadMs: lead }, { info: () => {}, warn: () => {} }, poolPortOf(h.meta));
+    try {
+      await service2.syncPool();
+      expect(store2.getPending(ID)).toBe(T0 + 8 * HOUR - lead);
+    } finally {
+      service2.coordinator.stop();
+      store2.close();
+    }
+  });
+
   it("acts on an overdue record when a team device that is not bound to the account connects", async () => {
     const h = await harness();
     await h.seed();

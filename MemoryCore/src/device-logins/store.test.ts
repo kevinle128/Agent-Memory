@@ -248,4 +248,10 @@ describe("config", () => {
     const c = readDeviceLoginConfig({ DEVICE_LOGINS_ENABLED: "1", DEVICE_LOGIN_KEYS: `k1:${key}` });
     expect(c?.keyring.activeId).toBe("k1");
   });
+
+  it("refreshes 20 minutes before a login ends unless the lead is set", () => {
+    const base = { DEVICE_LOGINS_ENABLED: "1", DEVICE_LOGIN_KEYS: `k1:${key}` };
+    expect(readDeviceLoginConfig(base)?.refreshLeadMs).toBe(1_200_000);
+    expect(readDeviceLoginConfig({ ...base, DEVICE_LOGIN_REFRESH_LEAD_MS: "60000" })?.refreshLeadMs).toBe(60_000);
+  });
 });
