@@ -16,7 +16,9 @@ import type {
   Document,
 } from "mongodb";
 import { mapTeamMemberWithProfile } from "./team-member-view.js";
+import { randomUUID } from "node:crypto";
 import { generateId, generateRelationId, ID_PREFIX } from "../utils/id-generator.js";
+import { buildSessionUpsertedPayload } from "../webhook/session-event.js";
 import {
   isMongoRelationIdCollision,
   runWithGeneratedRelationId,
@@ -46,6 +48,18 @@ import type {
   TeamRole,
   CreateAgentInput,
   CreateTaskInput,
+  UpsertTaskInput,
+  UpsertTaskResult,
+  WebhookRecord,
+  TaskSessionEntity,
+  WebhookOutboxRow,
+  ClaimedOutboxRow,
+  BindSessionInput,
+  BindSessionResult,
+  UpdateSessionInput,
+  UpdateSessionResult,
+  RegisterWebhookInput,
+  RegisterWebhookResult,
   CreateAssetInput,
   FixedAssetBindingInput,
   GrantAclInput,
@@ -149,6 +163,12 @@ function isUserKeyValueCollision(err: unknown): boolean {
 }
 
 const PROJECT_NO_ID = { projection: { _id: 0 } } as const;
+
+/** Documents written before the source key existed have no such field. */
+function mapTaskDoc(d: Document): TaskEntity {
+  const task = d as TaskEntity;
+  return { ...task, source_key: task.source_key ?? null };
+}
 
 export interface MongoMetadataStoreOptions {
   /** 是否启用多文档事务（需副本集）。默认 true。 */
@@ -292,6 +312,22 @@ export class MongoMetadataStore implements IMetadataStore {
       this.ensureIndex("meta_tasks", { task_id: 1 }, { unique: true }),
       this.ensureIndex("meta_tasks", { team_id: 1, status: 1, created_at: -1 }),
       this.ensureIndex("meta_tasks", { creator_user_id: 1, status: 1, created_at: -1 }),
+      this.ensureIndex("meta_tasks", { team_id: 1, source_key: 1 }),
+
+      // ── meta_task_sessions ──
+      this.ensureIndex("meta_task_sessions", { session_id: 1 }, { unique: true }),
+      this.ensureIndex("meta_task_sessions", { task_id: 1, started_at: -1 }),
+      this.ensureIndex("meta_task_sessions", { team_id: 1, updated_at: -1 }),
+
+      // ── meta_webhook_outbox ──
+      this.ensureIndex("meta_webhook_outbox", { id: 1 }, { unique: true }),
+      this.ensureIndex("meta_webhook_outbox", { webhook_id: 1, session_id: 1 }, { unique: true }),
+      this.ensureIndex("meta_webhook_outbox", { status: 1, next_attempt_at: 1 }),
+
+      // ── meta_webhooks ──
+      this.ensureIndex("meta_webhooks", { webhook_id: 1 }, { unique: true }),
+      this.ensureIndex("meta_webhooks", { plane_host: 1, workspace_slug: 1 }, { unique: true }),
+      this.ensureIndex("meta_webhooks", { team_id: 1 }, { unique: true }),
 
       // ── meta_task_agents ──
       this.ensureIndex("meta_task_agents", { task_id: 1, agent_id: 1 }, { unique: true }),
@@ -1082,6 +1118,14 @@ export class MongoMetadataStore implements IMetadataStore {
         }
         await this.col("meta_agents").deleteMany({ team_id: { $in: ids } } as Document, { session });
         await this.col("meta_tasks").deleteMany({ team_id: { $in: ids } } as Document, { session });
+        const hookIds = (await this.col("meta_webhooks")
+          .find({ team_id: { $in: ids } } as Document, { projection: { _id: 0, webhook_id: 1 }, session })
+          .toArray()).map((d) => String((d as Document).webhook_id));
+        if (hookIds.length > 0) {
+          await this.col("meta_webhook_outbox").deleteMany({ webhook_id: { $in: hookIds } } as Document, { session });
+        }
+        await this.col("meta_webhooks").deleteMany({ team_id: { $in: ids } } as Document, { session });
+        await this.col("meta_task_sessions").deleteMany({ team_id: { $in: ids } } as Document, { session });
         await this.col("meta_assets").deleteMany({ team_id: { $in: ids } } as Document, { session });
         // Members go last before the team row: the team admin check reads them, so a failed
         // non-transactional run must leave them for the retry.
@@ -1279,6 +1323,7 @@ export class MongoMetadataStore implements IMetadataStore {
         description: input.description ?? null,
         source_type: input.source_type ?? "manual",
         source_url: input.source_url ?? null,
+        source_key: input.source_key ?? null,
         status: input.status ?? "running",
         auto_assign_floating_assets: input.auto_assign_floating_assets ?? false,
         risk_level: input.risk_level ?? null,
@@ -1314,21 +1359,373 @@ export class MongoMetadataStore implements IMetadataStore {
     throw new Error("PK collision after max retries");
   }
 
-  async getTaskById(taskId: string): Promise<TaskEntity | null> {
-    return this.col<TaskEntity>("meta_tasks").findOne({ task_id: taskId } as Document, PROJECT_NO_ID) as Promise<TaskEntity | null>;
+  async getTaskById(taskId: string, session?: ClientSession): Promise<TaskEntity | null> {
+    const doc = await this.col<TaskEntity>("meta_tasks").findOne(
+      { task_id: taskId } as Document,
+      { ...PROJECT_NO_ID, session },
+    );
+    // Documents written before the source key existed have no such field.
+    return doc ? { ...(doc as TaskEntity), source_key: (doc as TaskEntity).source_key ?? null } : null;
   }
 
-  async updateTask(taskId: string, patch: Partial<TaskEntity>): Promise<TaskEntity | null> {
-    await this.patchOne("meta_tasks", { task_id: taskId }, patch, ["title", "description", "source_type", "source_url", "status", "auto_assign_floating_assets", "risk_level", "metadata_json"], true);
-    return this.getTaskById(taskId);
+  async updateTask(taskId: string, patch: Partial<TaskEntity>, expectedTeamId?: string): Promise<TaskEntity | null> {
+    const filter: Document = expectedTeamId === undefined ? { task_id: taskId } : { task_id: taskId, team_id: expectedTeamId };
+    await this.patchOne("meta_tasks", filter, patch, ["title", "description", "source_type", "source_url", "source_key", "status", "auto_assign_floating_assets", "risk_level", "metadata_json"], true);
+    const task = await this.getTaskById(taskId);
+    if (expectedTeamId !== undefined && task && task.team_id !== expectedTeamId) return null;
+    return task;
+  }
+
+  async upsertTask(input: UpsertTaskInput): Promise<UpsertTaskResult> {
+    // Two upserts of a new id race on the unique task id. The loser's insert fails with a duplicate
+    // key (which also aborts its transaction), so it runs once more and then updates the winner's row.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.withTx(async (session) => this.upsertTaskOnce(input, session));
+      } catch (err) {
+        if (attempt === 0 && (err as { code?: number }).code === 11000) continue;
+        throw err;
+      }
+    }
+  }
+
+  private async upsertTaskOnce(input: UpsertTaskInput, session?: ClientSession): Promise<UpsertTaskResult> {
+    const mapping = await this.col("meta_webhooks").findOne(
+      { plane_host: input.plane_host, workspace_slug: input.workspace_slug } as Document,
+      { ...PROJECT_NO_ID, session },
+    );
+    if (!mapping || (mapping as Document).team_id !== input.team_id) return { conflict: "not_mapped" };
+    const member = await this.col("meta_team_members").findOne(
+      { team_id: input.team_id, user_id: input.creator_user_id } as Document,
+      { ...PROJECT_NO_ID, session },
+    );
+    if (!member || (member as Document).status !== "active") return { conflict: "not_member" };
+
+    const tasks = this.col("meta_tasks");
+    const existing = await tasks.findOne({ task_id: input.task_id } as Document, { ...PROJECT_NO_ID, session });
+    const now = nowIso();
+    if (!existing) {
+      const task: TaskEntity = {
+        task_id: input.task_id,
+        team_id: input.team_id,
+        creator_user_id: input.creator_user_id,
+        title: input.title,
+        description: null,
+        source_type: "plane",
+        source_url: input.source_url ?? null,
+        source_key: input.source_key,
+        status: "running",
+        auto_assign_floating_assets: false,
+        risk_level: null,
+        created_at: now,
+        updated_at: now,
+        metadata_json: "{}",
+      };
+      await tasks.insertOne({ ...task }, { session });
+      return { task };
+    }
+    if ((existing as Document).source_type !== "plane") return { conflict: "source" };
+    if ((existing as Document).team_id !== input.team_id) return { conflict: "team" };
+    const updated = await tasks.findOneAndUpdate(
+      { task_id: input.task_id, team_id: input.team_id, source_type: "plane" } as Document,
+      { $set: { source_key: input.source_key, title: input.title, source_url: input.source_url ?? null, updated_at: now } },
+      { returnDocument: "after", projection: { _id: 0 }, session },
+    );
+    if (!updated) return { conflict: "team" };
+    return { task: updated as unknown as TaskEntity };
+  }
+
+  // ============================================================
+  // Task session
+  // ============================================================
+  /**
+   * Update stage for `updated_at`: the clock, but at least one millisecond after the previous value,
+   * so two writes of one session in one millisecond still order. It runs on the server, so the read
+   * of the previous value and the write are one step.
+   */
+  private static nextSessionUpdatedAt(now: string): Document {
+    return {
+      $dateToString: {
+        date: { $max: [{ $toDate: now }, { $add: [{ $toDate: "$updated_at" }, 1] }] },
+        format: "%Y-%m-%dT%H:%M:%S.%LZ",
+        timezone: "UTC",
+      },
+    };
+  }
+
+  async bindSession(input: BindSessionInput): Promise<BindSessionResult> {
+    // Two binds of a new session id race on the unique session id. The loser's insert fails with a
+    // duplicate key (which also aborts its transaction), so it runs once more and finds the row.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const result = await this.withTx(async (session) => this.bindSessionOnce(input, session));
+        if (!("session" in result)) return result;
+        // The task may have been deleted while this transaction ran (see deleteTasks); a session
+        // never outlives its task.
+        if (await this.col("meta_tasks").findOne({ task_id: input.task_id } as Document, { projection: { _id: 1 } })) return result;
+        await this.col("meta_webhook_outbox").deleteMany({ session_id: input.session_id } as Document);
+        await this.col("meta_task_sessions").deleteOne({ session_id: input.session_id, task_id: input.task_id } as Document);
+        return { missing: "task" };
+      } catch (err) {
+        if (attempt === 0 && isDuplicateOnFields(err, ["session_id"])) continue;
+        throw err;
+      }
+    }
+  }
+
+  private async bindSessionOnce(input: BindSessionInput, session?: ClientSession): Promise<BindSessionResult> {
+    const task = await this.col("meta_tasks").findOne({ task_id: input.task_id } as Document, { ...PROJECT_NO_ID, session });
+    if (!task || (task as Document).team_id !== input.team_id) return { missing: "task" };
+    const member = await this.col("meta_team_members").findOne(
+      { team_id: input.team_id, user_id: input.user_id } as Document,
+      { ...PROJECT_NO_ID, session },
+    );
+    if (!member || (member as Document).status !== "active") return { denied: true };
+
+    const sessions = this.col("meta_task_sessions");
+    const existing = await sessions.findOne({ session_id: input.session_id } as Document, { ...PROJECT_NO_ID, session });
+    const now = nowIso();
+    if (!existing) {
+      const created: TaskSessionEntity = {
+        session_id: input.session_id,
+        team_id: input.team_id,
+        task_id: input.task_id,
+        user_id: input.user_id,
+        state: "active",
+        harness: null,
+        repo: null,
+        turns: 0,
+        started_at: now,
+        ended_at: null,
+        created_at: now,
+        updated_at: now,
+      };
+      await sessions.insertOne({ ...created }, { session });
+      await this.enqueueSessionEvent(created, session);
+      return { session: created };
+    }
+    if ((existing as Document).user_id !== input.user_id) return { denied: true };
+    const moved = await sessions.findOneAndUpdate(
+      { session_id: input.session_id, user_id: input.user_id } as Document,
+      [{ $set: { task_id: { $literal: input.task_id }, team_id: { $literal: input.team_id }, updated_at: MongoMetadataStore.nextSessionUpdatedAt(now) } }],
+      { returnDocument: "after", projection: { _id: 0 }, session },
+    );
+    if (!moved) return { denied: true };
+    await this.enqueueSessionEvent(moved as unknown as TaskSessionEntity, session);
+    return { session: moved as unknown as TaskSessionEntity };
+  }
+
+  async updateSession(input: UpdateSessionInput): Promise<UpdateSessionResult> {
+    return this.withTx(async (session) => {
+      const member = await this.col("meta_team_members").findOne(
+        { team_id: input.team_id, user_id: input.user_id } as Document,
+        { ...PROJECT_NO_ID, session },
+      );
+      if (!member || (member as Document).status !== "active") return { denied: true };
+
+      const set: Document = {};
+      const { patch } = input;
+      for (const key of ["state", "harness", "repo", "turns", "started_at", "ended_at"] as const) {
+        if (patch[key] !== undefined) set[key] = { $literal: patch[key] };
+      }
+      set.updated_at = MongoMetadataStore.nextSessionUpdatedAt(nowIso());
+      const updated = await this.col("meta_task_sessions").findOneAndUpdate(
+        { session_id: input.session_id, user_id: input.user_id, team_id: input.team_id } as Document,
+        [{ $set: set }],
+        { returnDocument: "after", projection: { _id: 0 }, session },
+      );
+      if (updated) {
+        await this.enqueueSessionEvent(updated as unknown as TaskSessionEntity, session);
+        return { session: updated as unknown as TaskSessionEntity };
+      }
+      const current = await this.getSession(input.session_id, session);
+      return current ? { denied: true } : { missing: "session" };
+    });
+  }
+
+  /**
+   * Put the newest snapshot of a session into the outbox of each webhook of its team, in the
+   * transaction of the session write. One row per webhook and session: a new snapshot replaces the
+   * old one and is due at once. The lease fields are left alone, so a row a worker is sending is not
+   * taken twice.
+   */
+  private async enqueueSessionEvent(snapshot: TaskSessionEntity, session?: ClientSession): Promise<void> {
+    const hooks = await this.col("meta_webhooks")
+      .find({ team_id: snapshot.team_id } as Document, { projection: { _id: 0, webhook_id: 1 }, session })
+      .toArray();
+    if (hooks.length === 0) return;
+    const task = await this.col<TaskEntity>("meta_tasks").findOne({ task_id: snapshot.task_id } as Document, { ...PROJECT_NO_ID, session });
+    const user = await this.col<UserEntity>("meta_users").findOne({ user_id: snapshot.user_id } as Document, { ...PROJECT_NO_ID, session });
+    if (!task || !user) return;
+    const now = nowIso();
+    for (const hook of hooks) {
+      const webhookId = String((hook as Document).webhook_id);
+      const eventId = randomUUID();
+      const payload = JSON.stringify(buildSessionUpsertedPayload({ eventId, session: snapshot, task, user }));
+      await this.col("meta_webhook_outbox").updateOne(
+        { webhook_id: webhookId, session_id: snapshot.session_id } as Document,
+        {
+          $set: { event_id: eventId, payload, status: "pending", attempts: 0, next_attempt_at: now, last_error: null, updated_at: now },
+          $setOnInsert: { id: generateRelationId(), created_at: now, lease_until: null, lease_token: null },
+        },
+        { upsert: true, session },
+      );
+    }
+  }
+
+  async getSession(sessionId: string, session?: ClientSession): Promise<TaskSessionEntity | null> {
+    return this.col("meta_task_sessions").findOne(
+      { session_id: sessionId } as Document,
+      { ...PROJECT_NO_ID, session },
+    ) as Promise<TaskSessionEntity | null>;
+  }
+
+  // ============================================================
+  // Webhook
+  // ============================================================
+  supportsAtomicOutbox(): boolean {
+    return this.useTransactions;
+  }
+
+  async upsertWebhook(input: RegisterWebhookInput): Promise<RegisterWebhookResult> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.withTx(async (session) => this.upsertWebhookOnce(input, session));
+      } catch (err) {
+        if (isDuplicateOnFields(err, ["team_id"])) return { conflict: "team" };
+        // Two first registrations of one workspace raced; the second now finds the row and updates it.
+        if (attempt === 0 && isDuplicateOnFields(err, ["plane_host", "workspace_slug"])) continue;
+        throw err;
+      }
+    }
+  }
+
+  private async upsertWebhookOnce(input: RegisterWebhookInput, session?: ClientSession): Promise<RegisterWebhookResult> {
+    const hooks = this.col("meta_webhooks");
+    const existing = await hooks.findOne(
+      { plane_host: input.plane_host, workspace_slug: input.workspace_slug } as Document,
+      { ...PROJECT_NO_ID, session },
+    ) as WebhookRecord | null;
+    const teamRow = await hooks.findOne({ team_id: input.team_id } as Document, { ...PROJECT_NO_ID, session }) as WebhookRecord | null;
+    if (teamRow && teamRow.webhook_id !== existing?.webhook_id) return { conflict: "team" };
+    const now = nowIso();
+    if (!existing) {
+      const webhook: WebhookRecord = {
+        webhook_id: generateId(ID_PREFIX.webhook),
+        team_id: input.team_id,
+        plane_host: input.plane_host,
+        workspace_slug: input.workspace_slug,
+        url: input.url,
+        secret: input.secret,
+        created_by_user_id: input.created_by_user_id,
+        created_at: now,
+        updated_at: now,
+      };
+      await hooks.insertOne({ ...webhook }, { session });
+      return { webhook, secret_changed: true };
+    }
+    const sameTeam = existing.team_id === input.team_id;
+    const secretChanged = !sameTeam || input.rotate_secret === true;
+    const secret = secretChanged ? input.secret : existing.secret;
+    // The pending rows hold snapshots of the old team; they must not go out under the new team.
+    if (!sameTeam) await this.col("meta_webhook_outbox").deleteMany({ webhook_id: existing.webhook_id } as Document, { session });
+    await hooks.updateOne(
+      { webhook_id: existing.webhook_id } as Document,
+      { $set: { team_id: input.team_id, url: input.url, secret, updated_at: now } },
+      { session },
+    );
+    return { webhook: { ...existing, team_id: input.team_id, url: input.url, secret, updated_at: now }, secret_changed: secretChanged };
+  }
+
+  async deleteWebhook(webhookId: string): Promise<boolean> {
+    return this.withTx(async (session) => {
+      await this.col("meta_webhook_outbox").deleteMany({ webhook_id: webhookId } as Document, { session });
+      const res = await this.col("meta_webhooks").deleteOne({ webhook_id: webhookId } as Document, { session });
+      return (res.deletedCount ?? 0) > 0;
+    });
+  }
+
+  async listOutbox(webhookId?: string): Promise<WebhookOutboxRow[]> {
+    const filter: Document = webhookId === undefined ? {} : { webhook_id: webhookId };
+    return this.col("meta_webhook_outbox").find(filter, PROJECT_NO_ID).sort({ created_at: 1, id: 1 }).toArray() as unknown as Promise<WebhookOutboxRow[]>;
+  }
+
+  async claimNextOutbox(now: string, leaseMs: number): Promise<ClaimedOutboxRow | null> {
+    const leaseUntil = new Date(Date.parse(now) + leaseMs).toISOString();
+    const token = randomUUID();
+    return this.col("meta_webhook_outbox").findOneAndUpdate(
+      {
+        status: "pending",
+        next_attempt_at: { $lte: now },
+        $or: [{ lease_until: null }, { lease_until: { $lte: now } }],
+      } as Document,
+      { $set: { lease_until: leaseUntil, lease_token: token } },
+      { sort: { next_attempt_at: 1, created_at: 1 }, returnDocument: "after", projection: { _id: 0 } },
+    ) as unknown as Promise<ClaimedOutboxRow | null>;
+  }
+
+  async completeOutbox(id: string, leaseToken: string, eventId: string): Promise<void> {
+    const outbox = this.col("meta_webhook_outbox");
+    const deleted = await outbox.deleteOne({ id, lease_token: leaseToken, event_id: eventId } as Document);
+    if (deleted.deletedCount && deleted.deletedCount > 0) return;
+    // A newer snapshot replaced the row: release the lease so that it goes out next.
+    await outbox.updateOne({ id, lease_token: leaseToken } as Document, { $set: { lease_until: null, lease_token: null } });
+  }
+
+  async failOutbox(id: string, leaseToken: string, eventId: string, error: string, nextAttemptAt: string, dead: boolean): Promise<void> {
+    const outbox = this.col("meta_webhook_outbox");
+    const failed = await outbox.updateOne(
+      { id, lease_token: leaseToken, event_id: eventId } as Document,
+      {
+        $inc: { attempts: 1 },
+        $set: { last_error: error.slice(0, 500), next_attempt_at: nextAttemptAt, status: dead ? "dead" : "pending", lease_until: null, lease_token: null, updated_at: nowIso() },
+      },
+    );
+    if (failed.matchedCount > 0) return;
+    await outbox.updateOne({ id, lease_token: leaseToken } as Document, { $set: { lease_until: null, lease_token: null } });
+  }
+
+  async getWebhook(webhookId: string): Promise<WebhookRecord | null> {
+    return this.col("meta_webhooks").findOne({ webhook_id: webhookId } as Document, PROJECT_NO_ID) as Promise<WebhookRecord | null>;
+  }
+
+  async findWebhookByWorkspace(planeHost: string, workspaceSlug: string): Promise<WebhookRecord | null> {
+    return this.col("meta_webhooks").findOne(
+      { plane_host: planeHost, workspace_slug: workspaceSlug } as Document,
+      PROJECT_NO_ID,
+    ) as Promise<WebhookRecord | null>;
+  }
+
+  async listWebhooksByTeam(teamId: string): Promise<WebhookRecord[]> {
+    return this.col("meta_webhooks").find({ team_id: teamId } as Document, PROJECT_NO_ID).sort({ created_at: 1 }).toArray() as unknown as Promise<WebhookRecord[]>;
   }
 
   async deleteTasks(taskIds: string[]): Promise<BatchDeleteResult> {
-    const result = await this.batchDelete("meta_tasks", "task_id", taskIds);
-    if (result.deleted_ids.length > 0) {
-      await this.col("meta_task_agents").deleteMany({ task_id: { $in: result.deleted_ids } } as Document);
-    }
-    return result;
+    return this.withTx(async (session) => {
+      const result = await this.batchDelete("meta_tasks", "task_id", taskIds, session);
+      if (result.deleted_ids.length > 0) {
+        await this.col("meta_task_agents").deleteMany({ task_id: { $in: result.deleted_ids } } as Document, { session });
+        await this.deleteSessionsOfTasks(result.deleted_ids, session);
+      }
+      return result;
+    }).then(async (result) => {
+      // A bind that ran at the same time may have committed its session after this transaction took
+      // its snapshot. Transactions only conflict on the same document, so neither side sees the
+      // other. This second pass removes such a session; the bind checks the task after its own commit.
+      if (result.deleted_ids.length > 0) await this.deleteSessionsOfTasks(result.deleted_ids);
+      return result;
+    });
+  }
+
+  /** Delete the sessions of the tasks and the outbox rows that carry them. */
+  private async deleteSessionsOfTasks(taskIds: string[], session?: ClientSession): Promise<void> {
+    const filter = { task_id: { $in: taskIds } } as Document;
+    const sessionIds = (await this.col("meta_task_sessions")
+      .find(filter, { projection: { _id: 0, session_id: 1 }, session })
+      .toArray()).map((d) => String((d as Document).session_id));
+    if (sessionIds.length === 0) return;
+    await this.col("meta_webhook_outbox").deleteMany({ session_id: { $in: sessionIds } } as Document, { session });
+    await this.col("meta_task_sessions").deleteMany({ session_id: { $in: sessionIds }, task_id: { $in: taskIds } } as Document, { session });
   }
 
   async listTasksByTeam(teamId: string, pagination?: PaginationParams | null, filter?: TaskFilter): Promise<ListPage<TaskEntity>> {
@@ -1336,7 +1733,7 @@ export class MongoMetadataStore implements IMetadataStore {
     if (filter?.status) q.status = filter.status;
     if (filter?.creator_user_id) q.creator_user_id = filter.creator_user_id;
     if (filter?.title) q.title = filter.title;
-    return this.paginatedFind("meta_tasks", q, pagination, { created_at: -1 }, (d) => d as TaskEntity);
+    return this.paginatedFind("meta_tasks", q, pagination, { created_at: -1 }, mapTaskDoc);
   }
 
   async listTasks(filter: TaskFilter, pagination?: PaginationParams | null): Promise<ListPage<TaskEntity>> {
@@ -1344,7 +1741,7 @@ export class MongoMetadataStore implements IMetadataStore {
     if (filter.status) q.status = filter.status;
     if (filter.creator_user_id) q.creator_user_id = filter.creator_user_id;
     if (filter.title) q.title = filter.title;
-    return this.paginatedFind("meta_tasks", q, pagination, { created_at: -1 }, (d) => d as TaskEntity);
+    return this.paginatedFind("meta_tasks", q, pagination, { created_at: -1 }, mapTaskDoc);
   }
 
   // ============================================================

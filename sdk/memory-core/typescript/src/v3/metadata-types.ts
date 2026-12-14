@@ -9,7 +9,7 @@ export type TeamRole = "admin" | "member" | "reviewer";
 export type MemberStatus = "active" | "removed";
 export type AgentStatus = "active" | "inactive";
 export type TaskStatus = "running" | "completed";
-export type TaskSourceType = "manual" | "tapd" | "github" | "other";
+export type TaskSourceType = "manual" | "tapd" | "github" | "external" | "plane" | "other";
 export type AssetType = "skill" | "llm_wiki" | "code_graph" | "chat_memory";
 export type AssetVisibility = "private" | "team" | "restricted" | "agent" | "task";
 export type AssetStatus = "draft" | "candidate" | "approved" | "deprecated" | "archived" | "failed";
@@ -133,6 +133,7 @@ export interface TaskEntity {
   description?: string | null;
   source_type: TaskSourceType;
   source_url?: string | null;
+  source_key?: string | null;
   status: TaskStatus;
   auto_assign_floating_assets: boolean;
   risk_level?: string | null;

@@ -1156,10 +1156,53 @@ upsert 知识明细（幂等）。
 | `POST /task/delete` | 批量删除 |
 | `POST /task/list` | 按 team 或 creator 列表 |
 | `POST /task/archive` | 归档 |
+| `POST /task/upsert` | Create or refresh a Plane task by its work item id (see 3.7.6a) |
+
+**权限（Permissions）**：`task/update` is open to every active member of the task's team. `task/delete`, `task/archive` and the task-agent routes stay with the creator.
 
 **create 请求体**：`team_id`、`creator_user_id`、`title`、`description?`、`source_type?`(manual/tapd/github/other)、`source_url?`、`status?`(running/completed)、`auto_assign_floating_assets?`、`risk_level?`、`metadata_json?`、`linked_agents?`(`[{ agent_id, role_in_task? }]`)。
 
-**TaskEntity 响应**：`{ task_id, team_id, creator_user_id, title, description?, source_type, source_url?, status, auto_assign_floating_assets, risk_level?, created_at, updated_at, metadata_json }`。
+**TaskEntity 响应**：`{ task_id, team_id, creator_user_id, title, description?, source_type, source_url?, source_key?, status, auto_assign_floating_assets, risk_level?, created_at, updated_at, metadata_json }`。`source_key` is the code of the task in its source system (for a Plane task, `NT-42`). It is `null` when the task has none. `task/create` and `task/update` accept an optional `source_key` (1 to 64 characters). `task/create` does not accept `task_id`, and it refuses `source_type: "plane"`.
+
+### 3.7.6a Plane tasks, workspace mapping and session webhook
+
+A Plane work item is an Agent-Memory task. Its `task_id` is the Plane work item UUID, `source_type` is `"plane"`, and the code goes in `source_key`. `task/update` refuses (400 `plane_task_identity_readonly`) any change of `source_type` to or from `"plane"` and any change of the `source_key` of a Plane task. Title, description, status and the other fields stay editable by every active member.
+
+**`POST /task/upsert`** body: `{ task_id, plane_host, workspace_slug, source_type: "plane", source_key, source_url?, title }`. The team comes from the Plane workspace mapping saved by `webhook/register`; the caller must be an active member of that team. A new `task_id` creates the task (creator = caller, status `running`). An existing `task_id` of the same team changes only `source_key`, `title`, `source_url` (a missing `source_url` becomes `null`). The write is one atomic step: it checks again that the mapping and the membership still hold.
+
+`plane_host` is the web origin with scheme, no path, no trailing slash (`https://plane.example.com`), compared exactly. Any other form returns 400.
+
+| Error | HTTP | Cause |
+|---|---|---|
+| `plane_workspace_not_mapped` | 409 | No webhook is registered for `plane_host` and `workspace_slug` |
+| `task_team_mismatch` | 409 | The `task_id` belongs to a task of another team. Nothing is written |
+| `task_source_mismatch` | 409 | The `task_id` belongs to a task that is not a Plane task. Nothing is written |
+| `team_mapped_to_other_workspace` | 409 | `webhook/register`: the team already has another workspace |
+| `webhook_needs_transactions` | 409 | `webhook/register`: the store cannot commit a session write and its outbox row together (MongoDB without transactions) |
+| `plane_task_identity_readonly` | 400 | `task/update` changes the source type or the code of a Plane task |
+
+**Sessions.** One Paseo pane is one session, bound to one task. Both routes use the caller's own session only.
+
+| Route | Body | Rule |
+|---|---|---|
+| `POST /session/bind` | `{ session_id, task_id }` | `session_id` is the Paseo agent id. The caller must be an active member of the task's team (any member, not only the creator). A new session starts `active`, with `started_at` = now and `turns` = 0. Binding again by the same user moves the session to the other task (and team). Another user's session returns 403 |
+| `POST /session/update` | `{ session_id, state?, harness?, repo?, turns?, started_at?, ended_at? }` | At least one field besides `session_id`. Only the user of the session, still an active member of its team, may call. Unknown session: 404 `session_not_found` |
+
+`state` is `active`, `idle` or `completed`. Any state may follow any other, so `completed` then `active` (unarchive) is valid; send `ended_at: null` with it to clear the end time. `harness` and `repo` have 1 to 200 characters, `turns` is an integer of 0 or more, `started_at` and `ended_at` are ISO 8601 date-times (`ended_at` may be `null`). The reply is the session record: `{ session_id, team_id, task_id, user_id, state, harness, repo, turns, started_at, ended_at, created_at, updated_at }`. `updated_at` increases strictly on every write of a session, also for two writes in the same millisecond.
+
+Deleting a task or a team deletes its sessions. Deleting a user keeps the sessions of that user as history.
+
+**`POST /webhook/register`** (System Admin only): `{ team_id, url, secret, plane_host, workspace_slug, rotate_secret? }`. `url` is an `http` or `https` URL; `secret` has 16 to 256 characters. One workspace maps to one team, and one team to one workspace. Reply: `{ webhook_id, team_id, plane_host, workspace_slug, url, secret_changed, created_at, updated_at }`; the secret is never returned. When the workspace is already registered, the same row and `webhook_id` are kept: for the same team the stored secret stays (`secret_changed: false`) unless `rotate_secret` is `true`; for another team the team, URL and secret are replaced.
+
+**`POST /webhook/delete`** (System Admin only): `{ webhook_id }` returns `{ ok: true }`. It also ends the workspace mapping. An unknown id returns 404 `webhook_not_found`.
+
+**Session webhook delivery.** Every session change (`session/bind`, `session/update`) of a team with a webhook is put into an outbox in the same transaction as the session write, and a worker in Core sends it to the webhook URL. A webhook gets only the changes made after its registration. A session of a task that has no `source_key` is sent with `task_key: null`. Store requirement: the session write and the outbox row must commit together, so MongoDB needs transactions (`webhook/register` is refused without them).
+
+- Request: `POST <url>` with `content-type: application/json` and the header `X-AM-Signature: sha256=<hex>`. `<hex>` is the lowercase hex HMAC-SHA256 of the raw request body bytes, with the secret of the webhook as the key. The receiver must compute it over the raw bytes, before it parses the JSON.
+- Body: `{ "event": "session.upserted", "event_id", "team_id", "session": { "session_id", "task_id", "task_key", "user": { "email", "name", "vtc_user_id"? }, "harness", "repo", "state", "started_at", "ended_at", "turns", "updated_at", "purpose": "implement" } }`. `task_key` is the `source_key` of the task. `user.vtc_user_id` is there only when the user signed in with VTC. `session.updated_at` increases with each change: a receiver must ignore an event whose `updated_at` is older than the row it holds. `event_id` is new with each snapshot; a receiver must ignore an `event_id` it already processed.
+- Delivery is at least once and carries the newest state only. The outbox has one row per webhook and session; a new change replaces the row that waits. Core never starts a send of an older snapshot after a newer one. A request that timed out in Core and that the receiver still processed later is the one case Core cannot prevent: `updated_at` covers it.
+- Answer 2xx: done. Answer 4xx other than 408 and 429: the receiver refused it, no retry, the row is kept as `dead` until the next change of that session. Any other answer, a redirect, a timeout or a network error: retry after 10 s, 30 s, 1 min, 5 min, 15 min, then every hour, up to 30 attempts (about one day), then the row is kept as `dead`. A redirect is a failure; the worker does not follow it. Timeout of one request: 10 s.
+- The secret is never returned by any route and never written to a log. The request body of `webhook/register` is fully redacted in the API trace log.
 
 ### 3.7.7 Task-Agent（3）
 

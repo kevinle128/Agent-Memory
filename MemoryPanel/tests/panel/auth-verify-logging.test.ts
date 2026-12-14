@@ -62,6 +62,7 @@ describe('kernel call logging', () => {
     'user-key/reveal',
     'instance-upstream/groups/create',
     'instance-upstream/groups/update',
+    'webhook/register',
   ]) {
     it(`keeps the body of ${action}, which carries a key, out of the logs`, async () => {
       vi.stubGlobal(
@@ -70,7 +71,7 @@ describe('kernel call logging', () => {
       );
       const lines: Array<{ level: string; msg: string; fields?: Record<string, unknown> }> = [];
       const adapter = new FetchMetaKernelAdapter(new FetchKernelHttpAdapter(recordingLogger(lines)), 1000);
-      await adapter.invoke(action, { user_key: SECRET_KEY, api_key: SECRET_KEY }, ctx);
+      await adapter.invoke(action, { user_key: SECRET_KEY, api_key: SECRET_KEY, secret: SECRET_KEY }, ctx);
       expect(JSON.stringify(lines)).not.toContain(SECRET_KEY.slice(0, 8));
       expect(JSON.stringify(lines)).not.toContain('requestBody');
     });

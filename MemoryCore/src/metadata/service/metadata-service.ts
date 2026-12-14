@@ -82,6 +82,11 @@ import type {
   AddTeamMemberInput,
   CreateAgentInput,
   CreateTaskInput,
+  WebhookEntity,
+  WebhookRecord,
+  ClaimedOutboxRow,
+  TaskSessionEntity,
+  SessionPatch,
   CreateAssetInput,
   FixedAssetBindingInput,
   GrantAclInput,
@@ -1304,9 +1309,9 @@ export class MetadataService {
     return this.store.getTaskById(taskId);
   }
 
-  async updateTask(taskId: string, patch: Partial<TaskEntity>): Promise<TaskEntity> {
+  async updateTask(taskId: string, patch: Partial<TaskEntity>, expectedTeamId?: string): Promise<TaskEntity> {
     if (!(await this.getTaskById(taskId))) throw new MetadataError("task_not_found", `task not found: ${taskId}`);
-    const updated = await this.store.updateTask(taskId, patch);
+    const updated = await this.store.updateTask(taskId, patch, expectedTeamId);
     if (!updated) throw new MetadataError("task_not_found", `task not found: ${taskId}`);
     return updated;
   }
@@ -2100,6 +2105,14 @@ export class MetadataService {
     return task;
   }
 
+  /** The caller is an active member of the task's team. Used where any member may change the task. */
+  private async assertCallerIsActiveTaskMember(ctx: V3AuthContext, taskId: string): Promise<TaskEntity> {
+    const task = await this.getTaskById(taskId);
+    if (!task) throw new MetadataError("task_not_found", `task not found: ${taskId}`);
+    await this.requireActiveTeamMember(ctx, task.team_id);
+    return task;
+  }
+
   private async assertCallerIsAssetOwner(ctx: V3AuthContext, assetId: string): Promise<AssetEntity> {
     const asset = await this.getAssetById(assetId);
     if (!asset) throw new MetadataError("asset_not_found", `asset not found: ${assetId}`);
@@ -2233,8 +2246,165 @@ export class MetadataService {
     patch: Partial<TaskEntity>,
     ctx: V3AuthContext,
   ): Promise<TaskEntity> {
-    await this.assertCallerIsTaskCreator(ctx, taskId);
-    return this.updateTask(taskId, patch);
+    // Any active member of the task's team may update it; delete and archive stay with the creator.
+    const task = await this.assertCallerIsActiveTaskMember(ctx, taskId);
+    // Completing a task is what archive does, and archive is the creator's: the same rule holds here.
+    if (patch.status === "completed" && task.status !== "completed") {
+      this.assertCallerIsResourceOwner(ctx, task.creator_user_id);
+    }
+    // A Plane task keeps the id, source type and code that Plane gave it; only Plane's upsert changes them.
+    const changesSourceType = patch.source_type !== undefined && patch.source_type !== task.source_type;
+    const changesPlaneKey = task.source_type === "plane" && patch.source_key !== undefined && patch.source_key !== task.source_key;
+    if ((changesSourceType && (task.source_type === "plane" || patch.source_type === "plane")) || changesPlaneKey) {
+      throw new MetadataError("plane_task_identity_readonly", "source_type and source_key of a Plane task cannot be changed");
+    }
+    // The write is conditional on the team, so it does not land if the task moved meanwhile.
+    return this.updateTask(taskId, patch, task.team_id);
+  }
+
+  /**
+   * Create a Plane task with the id Plane gave it, or refresh its code, title and URL. The team comes
+   * from the workspace mapping saved at webhook registration; any active member of it may call.
+   */
+  async upsertTaskForCaller(
+    input: { task_id: string; plane_host: string; workspace_slug: string; source_type: "plane"; source_key: string; source_url?: string; title: string },
+    ctx: V3AuthContext,
+  ): Promise<TaskEntity> {
+    const callerId = this.requireCallerId(ctx);
+    const mapping = await this.store.findWebhookByWorkspace(input.plane_host, input.workspace_slug);
+    if (!mapping) throw this.planeWorkspaceNotMapped(input.plane_host, input.workspace_slug);
+    await this.requireActiveTeamMember(ctx, mapping.team_id);
+    const result = await this.store.upsertTask({
+      task_id: input.task_id,
+      team_id: mapping.team_id,
+      plane_host: input.plane_host,
+      workspace_slug: input.workspace_slug,
+      creator_user_id: callerId,
+      source_type: "plane",
+      source_key: input.source_key,
+      source_url: input.source_url ?? null,
+      title: input.title,
+    });
+    if ("task" in result) return result.task;
+    switch (result.conflict) {
+      case "team":
+        throw new MetadataError("task_team_mismatch", "task id belongs to a task of another team");
+      case "source":
+        throw new MetadataError("task_source_mismatch", "task id belongs to a task that is not a Plane task");
+      case "not_mapped":
+        throw this.planeWorkspaceNotMapped(input.plane_host, input.workspace_slug);
+      case "not_member":
+        throw new MetadataError("permission_denied", "not a team member");
+    }
+  }
+
+  private planeWorkspaceNotMapped(planeHost: string, workspaceSlug: string): MetadataError {
+    return new MetadataError(
+      "plane_workspace_not_mapped",
+      `Plane workspace ${planeHost}/${workspaceSlug} is not connected to an Agent-Memory team; ask a System Admin to enable the Agent-Memory extension in Plane`,
+    );
+  }
+
+  // ============================================================
+  // Task session（一个 Paseo pane = 一个 session = 一个 task）
+  // ============================================================
+  /** Bind the caller's own session to a task of a team the caller is an active member of. */
+  async bindSessionForCaller(input: { session_id: string; task_id: string }, ctx: V3AuthContext): Promise<TaskSessionEntity> {
+    const callerId = this.requireCallerId(ctx);
+    const task = await this.getTaskById(input.task_id);
+    if (!task) throw new MetadataError("task_not_found", `task not found: ${input.task_id}`);
+    await this.requireActiveTeamMember(ctx, task.team_id);
+    const result = await this.store.bindSession({
+      session_id: input.session_id,
+      task_id: task.task_id,
+      team_id: task.team_id,
+      user_id: callerId,
+    });
+    if ("session" in result) return result.session;
+    if ("missing" in result) throw new MetadataError("task_not_found", `task not found: ${input.task_id}`);
+    throw new MetadataError("permission_denied", "session belongs to another user or the caller is not a team member");
+  }
+
+  /** Change the state, counters or times of the caller's own session. */
+  async updateSessionForCaller(
+    input: { session_id: string } & SessionPatch,
+    ctx: V3AuthContext,
+  ): Promise<TaskSessionEntity> {
+    const callerId = this.requireCallerId(ctx);
+    const { session_id, ...patch } = input;
+    const current = await this.store.getSession(session_id);
+    if (!current) throw new MetadataError("session_not_found", `session not found: ${session_id}`);
+    if (current.user_id !== callerId) throw new MetadataError("permission_denied", "session belongs to another user");
+    await this.requireActiveTeamMember(ctx, current.team_id);
+    const result = await this.store.updateSession({
+      session_id,
+      team_id: current.team_id,
+      user_id: callerId,
+      patch,
+    });
+    if ("session" in result) return result.session;
+    if ("missing" in result) throw new MetadataError("session_not_found", `session not found: ${session_id}`);
+    throw new MetadataError("permission_denied", "session belongs to another user or the caller is not a team member");
+  }
+
+  // ============================================================
+  // Webhook（System Admin 注册；一个 Plane workspace 对应一个 team）
+  // ============================================================
+  async registerWebhookForCaller(
+    input: { team_id: string; url: string; secret: string; plane_host: string; workspace_slug: string; rotate_secret?: boolean },
+    ctx: V3AuthContext,
+  ): Promise<Omit<WebhookEntity, "created_by_user_id"> & { secret_changed: boolean }> {
+    const callerId = this.requireCallerId(ctx);
+    this.assertCallerIsSystemAdmin(ctx);
+    if (!this.store.supportsAtomicOutbox()) {
+      throw new MetadataError(
+        "webhook_needs_transactions",
+        "session webhooks need a store whose writes are atomic; enable MongoDB transactions",
+      );
+    }
+    await this.assertTeamExists(input.team_id);
+    const result = await this.store.upsertWebhook({ ...input, created_by_user_id: callerId });
+    if ("conflict" in result) {
+      throw new MetadataError("team_mapped_to_other_workspace", "the team is already connected to another Plane workspace");
+    }
+    // The reply has exactly the documented fields: no secret and no internal ids.
+    const { webhook_id, team_id, plane_host, workspace_slug, url, created_at, updated_at } = result.webhook;
+    return { webhook_id, team_id, plane_host, workspace_slug, url, secret_changed: result.secret_changed, created_at, updated_at };
+  }
+
+  async deleteWebhookForCaller(webhookId: string, ctx: V3AuthContext): Promise<void> {
+    this.assertCallerIsSystemAdmin(ctx);
+    if (!(await this.store.deleteWebhook(webhookId))) {
+      throw new MetadataError("webhook_not_found", `webhook not found: ${webhookId}`);
+    }
+  }
+
+  // ── Outbox pass-through for the delivery worker. No route reaches these. ──
+  /** The webhook with its secret, for the delivery worker only. */
+  async getWebhookForDelivery(webhookId: string): Promise<WebhookRecord | null> {
+    return this.store.getWebhook(webhookId);
+  }
+
+  async getSessionForDelivery(sessionId: string): Promise<TaskSessionEntity | null> {
+    return this.store.getSession(sessionId);
+  }
+
+  claimNextOutbox(now: string, leaseMs: number): Promise<ClaimedOutboxRow | null> {
+    return Promise.resolve(this.store.claimNextOutbox(now, leaseMs));
+  }
+
+  completeOutbox(id: string, leaseToken: string, eventId: string): Promise<void> {
+    return Promise.resolve(this.store.completeOutbox(id, leaseToken, eventId));
+  }
+
+  failOutbox(id: string, leaseToken: string, eventId: string, error: string, nextAttemptAt: string, dead: boolean): Promise<void> {
+    return Promise.resolve(this.store.failOutbox(id, leaseToken, eventId, error, nextAttemptAt, dead));
+  }
+
+  private assertCallerIsSystemAdmin(ctx: V3AuthContext): void {
+    if (!ctx.isSystemAdmin) {
+      throw new MetadataError("permission_denied", "webhook management requires system admin");
+    }
   }
 
   async deleteTasksForCaller(taskIds: string[], ctx: V3AuthContext): Promise<BatchDeleteResult> {

@@ -12,7 +12,9 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { mapTeamMemberWithProfile } from "./team-member-view.js";
+import { randomUUID } from "node:crypto";
 import { generateId, generateRelationId, ID_PREFIX } from "../utils/id-generator.js";
+import { buildSessionUpsertedPayload } from "../webhook/session-event.js";
 import {
   isSqliteRelationIdCollision,
   runWithGeneratedRelationId,
@@ -48,6 +50,18 @@ import type {
   TeamRole,
   CreateAgentInput,
   CreateTaskInput,
+  UpsertTaskInput,
+  UpsertTaskResult,
+  WebhookRecord,
+  TaskSessionEntity,
+  WebhookOutboxRow,
+  ClaimedOutboxRow,
+  BindSessionInput,
+  BindSessionResult,
+  UpdateSessionInput,
+  UpdateSessionResult,
+  RegisterWebhookInput,
+  RegisterWebhookResult,
   CreateAssetInput,
   FixedAssetBindingInput,
   GrantAclInput,
@@ -115,6 +129,11 @@ function requireNodeSqlite(): typeof import("node:sqlite") {
 
 function nowIso(): string {
   return new Date().toISOString();
+}
+
+/** The next `updated_at` of a row: the clock, but at least one millisecond after the previous value. */
+function nextUpdatedAt(previous: string): string {
+  return new Date(Math.max(Date.now(), Date.parse(previous) + 1)).toISOString();
 }
 
 const PK_RETRY_LIMIT = 3;
@@ -369,6 +388,7 @@ export class SqliteMetadataStore implements IMetadataStore {
         description TEXT,
         source_type TEXT NOT NULL DEFAULT 'manual',
         source_url TEXT,
+        source_key TEXT,
         status TEXT NOT NULL DEFAULT 'running',
         auto_assign_floating_assets INTEGER NOT NULL DEFAULT 0,
         risk_level TEXT,
@@ -377,6 +397,52 @@ export class SqliteMetadataStore implements IMetadataStore {
         metadata_json TEXT NOT NULL DEFAULT '{}'
       );
       CREATE INDEX IF NOT EXISTS idx_meta_tasks_team_status ON meta_tasks(team_id, status, created_at DESC);
+      CREATE TABLE IF NOT EXISTS meta_webhooks (
+        webhook_id TEXT PRIMARY KEY,
+        team_id TEXT NOT NULL,
+        plane_host TEXT NOT NULL,
+        workspace_slug TEXT NOT NULL,
+        url TEXT NOT NULL,
+        secret TEXT NOT NULL,
+        created_by_user_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_meta_webhooks_workspace ON meta_webhooks(plane_host, workspace_slug);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_meta_webhooks_team ON meta_webhooks(team_id);
+      CREATE TABLE IF NOT EXISTS meta_task_sessions (
+        session_id TEXT PRIMARY KEY,
+        team_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        state TEXT NOT NULL,
+        harness TEXT,
+        repo TEXT,
+        turns INTEGER NOT NULL DEFAULT 0,
+        started_at TEXT NOT NULL,
+        ended_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_meta_task_sessions_task ON meta_task_sessions(task_id, started_at);
+      CREATE INDEX IF NOT EXISTS idx_meta_task_sessions_team ON meta_task_sessions(team_id, updated_at);
+      CREATE TABLE IF NOT EXISTS meta_webhook_outbox (
+        id TEXT PRIMARY KEY,
+        webhook_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        event_id TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at TEXT NOT NULL,
+        lease_until TEXT,
+        lease_token TEXT,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_meta_webhook_outbox_session ON meta_webhook_outbox(webhook_id, session_id);
+      CREATE INDEX IF NOT EXISTS idx_meta_webhook_outbox_due ON meta_webhook_outbox(status, next_attempt_at);
       CREATE TABLE IF NOT EXISTS meta_task_agents (
         id TEXT PRIMARY KEY,
         task_id TEXT NOT NULL,
@@ -530,6 +596,22 @@ export class SqliteMetadataStore implements IMetadataStore {
     this.migrateInstanceUpstreamTeamColumn();
     this.migrateInstanceUpstreamSourceColumns();
     this.backfillSubscriptionPoolTeam();
+    this.migrateTaskSourceKeyColumn();
+  }
+
+  /**
+   * Add the source key column and its index to a task table of an earlier build. The index is made
+   * here and not in the table definition: on an old database that definition is skipped, so an
+   * index in it would name a column that does not exist yet and stop the start.
+   */
+  private migrateTaskSourceKeyColumn(): void {
+    const hasColumn = this.all<{ name: string }>(
+      "SELECT name FROM pragma_table_info('meta_tasks') WHERE name = 'source_key'",
+    );
+    if (hasColumn.length === 0) {
+      this.db.exec("ALTER TABLE meta_tasks ADD COLUMN source_key TEXT");
+    }
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_meta_tasks_team_source_key ON meta_tasks(team_id, source_key)");
   }
 
   /** Add the team column to an upstream group table of an earlier build. Existing rows get `''`. */
@@ -1382,6 +1464,12 @@ export class SqliteMetadataStore implements IMetadataStore {
         this.run(`DELETE FROM meta_team_members WHERE team_id IN (${ph})`, ...result.deleted_ids);
         this.run(`DELETE FROM meta_agents WHERE team_id IN (${ph})`, ...result.deleted_ids);
         this.run(`DELETE FROM meta_tasks WHERE team_id IN (${ph})`, ...result.deleted_ids);
+        this.run(
+          `DELETE FROM meta_webhook_outbox WHERE webhook_id IN (SELECT webhook_id FROM meta_webhooks WHERE team_id IN (${ph}))`,
+          ...result.deleted_ids,
+        );
+        this.run(`DELETE FROM meta_webhooks WHERE team_id IN (${ph})`, ...result.deleted_ids);
+        this.run(`DELETE FROM meta_task_sessions WHERE team_id IN (${ph})`, ...result.deleted_ids);
         this.run(`DELETE FROM meta_assets WHERE team_id IN (${ph})`, ...result.deleted_ids);
         // Read the account ids first: the foreign key cascade deletes the accounts with the groups.
         deletedPoolAccountIds = this.all<{ account_id: string }>(
@@ -1622,9 +1710,9 @@ export class SqliteMetadataStore implements IMetadataStore {
         return this.tx(() => {
           this.run(
             `INSERT INTO meta_tasks
-              (task_id, team_id, creator_user_id, title, description, source_type, source_url,
+              (task_id, team_id, creator_user_id, title, description, source_type, source_url, source_key,
                status, auto_assign_floating_assets, risk_level, created_at, updated_at, metadata_json)
-             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
             taskId,
             input.team_id,
             input.creator_user_id,
@@ -1632,6 +1720,7 @@ export class SqliteMetadataStore implements IMetadataStore {
             input.description ?? null,
             input.source_type ?? "manual",
             input.source_url ?? null,
+            input.source_key ?? null,
             input.status ?? "running",
             input.auto_assign_floating_assets ? 1 : 0,
             input.risk_level ?? null,
@@ -1666,8 +1755,8 @@ export class SqliteMetadataStore implements IMetadataStore {
     return this.mapTask(this.get("SELECT * FROM meta_tasks WHERE task_id = ?", taskId));
   }
 
-  updateTask(taskId: string, patch: Partial<TaskEntity>): TaskEntity | null {
-    const allowed = ["title", "description", "source_type", "source_url", "status", "auto_assign_floating_assets", "risk_level", "metadata_json"] as const;
+  updateTask(taskId: string, patch: Partial<TaskEntity>, expectedTeamId?: string): TaskEntity | null {
+    const allowed = ["title", "description", "source_type", "source_url", "source_key", "status", "auto_assign_floating_assets", "risk_level", "metadata_json"] as const;
     const normalized: Record<string, SQLInputValue> = {};
     for (const k of allowed) {
       if (k in patch && (patch as Record<string, unknown>)[k] !== undefined) {
@@ -1675,17 +1764,381 @@ export class SqliteMetadataStore implements IMetadataStore {
         normalized[k] = k === "auto_assign_floating_assets" ? (v ? 1 : 0) : (v as SQLInputValue);
       }
     }
+    if (expectedTeamId !== undefined) {
+      return this.withImmediateTx(() => {
+        const current = this.getTaskById(taskId);
+        if (!current || current.team_id !== expectedTeamId) return null;
+        this.applyUpdateRaw("meta_tasks", "task_id", taskId, normalized);
+        return this.getTaskById(taskId);
+      });
+    }
     this.applyUpdateRaw("meta_tasks", "task_id", taskId, normalized);
     return this.getTaskById(taskId);
   }
 
-  deleteTasks(taskIds: string[]): BatchDeleteResult {
-    const result = this.batchDelete("meta_tasks", "task_id", taskIds);
-    if (result.deleted_ids.length > 0) {
-      const ph = result.deleted_ids.map(() => "?").join(",");
-      this.run(`DELETE FROM meta_task_agents WHERE task_id IN (${ph})`, ...result.deleted_ids);
+  upsertTask(input: UpsertTaskInput): UpsertTaskResult {
+    return this.withImmediateTx((): UpsertTaskResult => {
+      const mapping = this.get<{ team_id: string }>(
+        "SELECT team_id FROM meta_webhooks WHERE plane_host = ? AND workspace_slug = ?",
+        input.plane_host,
+        input.workspace_slug,
+      );
+      if (!mapping || mapping.team_id !== input.team_id) return { conflict: "not_mapped" };
+      const member = this.getTeamMember(input.team_id, input.creator_user_id);
+      if (!member || member.status !== "active") return { conflict: "not_member" };
+
+      const existing = this.get<{ team_id: string; source_type: string }>(
+        "SELECT team_id, source_type FROM meta_tasks WHERE task_id = ?",
+        input.task_id,
+      );
+      const now = nowIso();
+      if (!existing) {
+        this.run(
+          `INSERT INTO meta_tasks
+            (task_id, team_id, creator_user_id, title, description, source_type, source_url, source_key,
+             status, auto_assign_floating_assets, risk_level, created_at, updated_at, metadata_json)
+           VALUES (?,?,?,?,NULL,'plane',?,?,'running',0,NULL,?,?,'{}')`,
+          input.task_id,
+          input.team_id,
+          input.creator_user_id,
+          input.title,
+          input.source_url ?? null,
+          input.source_key,
+          now,
+          now,
+        );
+      } else {
+        if (existing.source_type !== "plane") return { conflict: "source" };
+        if (existing.team_id !== input.team_id) return { conflict: "team" };
+        this.run(
+          "UPDATE meta_tasks SET source_key = ?, title = ?, source_url = ?, updated_at = ? WHERE task_id = ?",
+          input.source_key,
+          input.title,
+          input.source_url ?? null,
+          now,
+          input.task_id,
+        );
+      }
+      return { task: this.getTaskById(input.task_id)! };
+    });
+  }
+
+  // ============================================================
+  // Task session
+  // ============================================================
+  bindSession(input: BindSessionInput): BindSessionResult {
+    return this.withImmediateTx((): BindSessionResult => {
+      const task = this.getTaskById(input.task_id);
+      if (!task || task.team_id !== input.team_id) return { missing: "task" };
+      const member = this.getTeamMember(input.team_id, input.user_id);
+      if (!member || member.status !== "active") return { denied: true };
+
+      const existing = this.getSession(input.session_id);
+      const now = nowIso();
+      if (!existing) {
+        // A pane links its task when the user sends the first message, so a turn is running. The
+        // duration of the session counts from this link.
+        this.run(
+          `INSERT INTO meta_task_sessions
+            (session_id, team_id, task_id, user_id, state, harness, repo, turns, started_at, ended_at, created_at, updated_at)
+           VALUES (?,?,?,?,'active',NULL,NULL,0,?,NULL,?,?)`,
+          input.session_id,
+          input.team_id,
+          input.task_id,
+          input.user_id,
+          now,
+          now,
+          now,
+        );
+      } else if (existing.user_id !== input.user_id) {
+        return { denied: true };
+      } else {
+        this.run(
+          "UPDATE meta_task_sessions SET task_id = ?, team_id = ?, updated_at = ? WHERE session_id = ?",
+          input.task_id,
+          input.team_id,
+          nextUpdatedAt(existing.updated_at),
+          input.session_id,
+        );
+      }
+      const written = this.getSession(input.session_id)!;
+      this.enqueueSessionEvent(written);
+      return { session: written };
+    });
+  }
+
+  updateSession(input: UpdateSessionInput): UpdateSessionResult {
+    return this.withImmediateTx((): UpdateSessionResult => {
+      const member = this.getTeamMember(input.team_id, input.user_id);
+      if (!member || member.status !== "active") return { denied: true };
+      const existing = this.getSession(input.session_id);
+      if (!existing) return { missing: "session" };
+      if (existing.user_id !== input.user_id || existing.team_id !== input.team_id) return { denied: true };
+
+      const sets: string[] = [];
+      const params: SQLInputValue[] = [];
+      const { patch } = input;
+      for (const key of ["state", "harness", "repo", "turns", "started_at"] as const) {
+        if (patch[key] !== undefined) {
+          sets.push(`${key} = ?`);
+          params.push(patch[key] as SQLInputValue);
+        }
+      }
+      if (patch.ended_at !== undefined) {
+        sets.push("ended_at = ?");
+        params.push(patch.ended_at);
+      }
+      sets.push("updated_at = ?");
+      params.push(nextUpdatedAt(existing.updated_at));
+      this.run(`UPDATE meta_task_sessions SET ${sets.join(", ")} WHERE session_id = ?`, ...params, input.session_id);
+      const written = this.getSession(input.session_id)!;
+      this.enqueueSessionEvent(written);
+      return { session: written };
+    });
+  }
+
+  /**
+   * Put the newest snapshot of a session into the outbox of each webhook of its team. It runs in the
+   * transaction of the session write, so the two commit together or not at all. There is one row per
+   * webhook and session: a new snapshot replaces the old one and is due at once, also when the old one
+   * waits in a backoff. The lease is left alone, so a row that a worker is sending is not taken twice.
+   */
+  private enqueueSessionEvent(session: TaskSessionEntity): void {
+    const hooks = this.all<{ webhook_id: string }>("SELECT webhook_id FROM meta_webhooks WHERE team_id = ?", session.team_id);
+    if (hooks.length === 0) return;
+    const task = this.getTaskById(session.task_id);
+    const user = this.getUserById(session.user_id);
+    if (!task || !user) return;
+    const now = nowIso();
+    for (const hook of hooks) {
+      const eventId = randomUUID();
+      const payload = JSON.stringify(buildSessionUpsertedPayload({ eventId, session, task, user }));
+      this.run(
+        `INSERT INTO meta_webhook_outbox
+          (id, webhook_id, session_id, event_id, payload, status, attempts, next_attempt_at, lease_until, lease_token, last_error, created_at, updated_at)
+         VALUES (?,?,?,?,?,'pending',0,?,NULL,NULL,NULL,?,?)
+         ON CONFLICT(webhook_id, session_id) DO UPDATE SET
+           event_id = excluded.event_id, payload = excluded.payload, status = 'pending', attempts = 0,
+           next_attempt_at = excluded.next_attempt_at, last_error = NULL, updated_at = excluded.updated_at`,
+        generateRelationId(),
+        hook.webhook_id,
+        session.session_id,
+        eventId,
+        payload,
+        now,
+        now,
+        now,
+      );
     }
-    return result;
+  }
+
+  getSession(sessionId: string): TaskSessionEntity | null {
+    const r = this.get<Record<string, unknown>>("SELECT * FROM meta_task_sessions WHERE session_id = ?", sessionId);
+    if (!r) return null;
+    return {
+      session_id: String(r.session_id),
+      team_id: String(r.team_id),
+      task_id: String(r.task_id),
+      user_id: String(r.user_id),
+      state: String(r.state) as TaskSessionEntity["state"],
+      harness: r.harness != null ? String(r.harness) : null,
+      repo: r.repo != null ? String(r.repo) : null,
+      turns: Number(r.turns),
+      started_at: String(r.started_at),
+      ended_at: r.ended_at != null ? String(r.ended_at) : null,
+      created_at: String(r.created_at),
+      updated_at: String(r.updated_at),
+    };
+  }
+
+  // ============================================================
+  // Webhook
+  // ============================================================
+  supportsAtomicOutbox(): boolean {
+    return true;
+  }
+
+  upsertWebhook(input: RegisterWebhookInput): RegisterWebhookResult {
+    return this.withImmediateTx((): RegisterWebhookResult => {
+      const existing = this.mapWebhook(
+        this.get(
+          "SELECT * FROM meta_webhooks WHERE plane_host = ? AND workspace_slug = ?",
+          input.plane_host,
+          input.workspace_slug,
+        ),
+      );
+      const teamRow = this.mapWebhook(this.get("SELECT * FROM meta_webhooks WHERE team_id = ?", input.team_id));
+      if (teamRow && teamRow.webhook_id !== existing?.webhook_id) return { conflict: "team" };
+      const now = nowIso();
+      if (!existing) {
+        const webhookId = generateId(ID_PREFIX.webhook);
+        this.run(
+          `INSERT INTO meta_webhooks
+            (webhook_id, team_id, plane_host, workspace_slug, url, secret, created_by_user_id, created_at, updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?)`,
+          webhookId,
+          input.team_id,
+          input.plane_host,
+          input.workspace_slug,
+          input.url,
+          input.secret,
+          input.created_by_user_id,
+          now,
+          now,
+        );
+        return { webhook: this.getWebhook(webhookId)!, secret_changed: true };
+      }
+      const sameTeam = existing.team_id === input.team_id;
+      const secretChanged = !sameTeam || input.rotate_secret === true;
+      // The pending rows hold snapshots of the old team; they must not go out under the new team.
+      if (!sameTeam) this.run("DELETE FROM meta_webhook_outbox WHERE webhook_id = ?", existing.webhook_id);
+      this.run(
+        "UPDATE meta_webhooks SET team_id = ?, url = ?, secret = ?, updated_at = ? WHERE webhook_id = ?",
+        input.team_id,
+        input.url,
+        secretChanged ? input.secret : existing.secret,
+        now,
+        existing.webhook_id,
+      );
+      return { webhook: this.getWebhook(existing.webhook_id)!, secret_changed: secretChanged };
+    });
+  }
+
+  deleteWebhook(webhookId: string): boolean {
+    return this.withImmediateTx(() => {
+      const exists = this.get("SELECT webhook_id FROM meta_webhooks WHERE webhook_id = ?", webhookId);
+      if (!exists) return false;
+      this.run("DELETE FROM meta_webhook_outbox WHERE webhook_id = ?", webhookId);
+      this.run("DELETE FROM meta_webhooks WHERE webhook_id = ?", webhookId);
+      return true;
+    });
+  }
+
+  getWebhook(webhookId: string): WebhookRecord | null {
+    return this.mapWebhook(this.get("SELECT * FROM meta_webhooks WHERE webhook_id = ?", webhookId));
+  }
+
+  findWebhookByWorkspace(planeHost: string, workspaceSlug: string): WebhookRecord | null {
+    return this.mapWebhook(
+      this.get("SELECT * FROM meta_webhooks WHERE plane_host = ? AND workspace_slug = ?", planeHost, workspaceSlug),
+    );
+  }
+
+  listOutbox(webhookId?: string): WebhookOutboxRow[] {
+    const rows = webhookId === undefined
+      ? this.all("SELECT * FROM meta_webhook_outbox ORDER BY created_at, id")
+      : this.all("SELECT * FROM meta_webhook_outbox WHERE webhook_id = ? ORDER BY created_at, id", webhookId);
+    return rows.map((r) => this.mapOutbox(r));
+  }
+
+  claimNextOutbox(now: string, leaseMs: number): ClaimedOutboxRow | null {
+    return this.withImmediateTx(() => {
+      const row = this.get(
+        `SELECT * FROM meta_webhook_outbox
+         WHERE status = 'pending' AND next_attempt_at <= ? AND (lease_until IS NULL OR lease_until <= ?)
+         ORDER BY next_attempt_at, created_at LIMIT 1`,
+        now,
+        now,
+      );
+      if (!row) return null;
+      const id = String((row as Record<string, unknown>).id);
+      const token = randomUUID();
+      const leaseUntil = new Date(Date.parse(now) + leaseMs).toISOString();
+      this.run("UPDATE meta_webhook_outbox SET lease_until = ?, lease_token = ? WHERE id = ?", leaseUntil, token, id);
+      return this.mapOutbox(this.get("SELECT * FROM meta_webhook_outbox WHERE id = ?", id)!) as ClaimedOutboxRow;
+    });
+  }
+
+  completeOutbox(id: string, leaseToken: string, eventId: string): void {
+    this.withImmediateTx(() => {
+      const row = this.get<{ event_id: string }>("SELECT event_id FROM meta_webhook_outbox WHERE id = ? AND lease_token = ?", id, leaseToken);
+      if (!row) return;
+      if (row.event_id === eventId) {
+        this.run("DELETE FROM meta_webhook_outbox WHERE id = ?", id);
+      } else {
+        this.run("UPDATE meta_webhook_outbox SET lease_until = NULL, lease_token = NULL WHERE id = ?", id);
+      }
+    });
+  }
+
+  failOutbox(id: string, leaseToken: string, eventId: string, error: string, nextAttemptAt: string, dead: boolean): void {
+    this.withImmediateTx(() => {
+      const row = this.get<{ event_id: string }>("SELECT event_id FROM meta_webhook_outbox WHERE id = ? AND lease_token = ?", id, leaseToken);
+      if (!row) return;
+      if (row.event_id === eventId) {
+        this.run(
+          `UPDATE meta_webhook_outbox
+           SET attempts = attempts + 1, last_error = ?, next_attempt_at = ?, status = ?, lease_until = NULL, lease_token = NULL, updated_at = ?
+           WHERE id = ?`,
+          error.slice(0, 500),
+          nextAttemptAt,
+          dead ? "dead" : "pending",
+          nowIso(),
+          id,
+        );
+      } else {
+        this.run("UPDATE meta_webhook_outbox SET lease_until = NULL, lease_token = NULL WHERE id = ?", id);
+      }
+    });
+  }
+
+  private mapOutbox(row: Row): WebhookOutboxRow {
+    const r = row as Record<string, unknown>;
+    return {
+      id: String(r.id),
+      webhook_id: String(r.webhook_id),
+      session_id: String(r.session_id),
+      event_id: String(r.event_id),
+      payload: String(r.payload),
+      status: String(r.status) as WebhookOutboxRow["status"],
+      attempts: Number(r.attempts),
+      next_attempt_at: String(r.next_attempt_at),
+      lease_until: r.lease_until != null ? String(r.lease_until) : null,
+      lease_token: r.lease_token != null ? String(r.lease_token) : null,
+      last_error: r.last_error != null ? String(r.last_error) : null,
+      created_at: String(r.created_at),
+      updated_at: String(r.updated_at),
+    };
+  }
+
+  listWebhooksByTeam(teamId: string): WebhookRecord[] {
+    return this.all("SELECT * FROM meta_webhooks WHERE team_id = ? ORDER BY created_at", teamId).map(
+      (r) => this.mapWebhook(r)!,
+    );
+  }
+
+  private mapWebhook(row: Row | null): WebhookRecord | null {
+    if (!row) return null;
+    const r = row as Record<string, unknown>;
+    return {
+      webhook_id: String(r.webhook_id),
+      team_id: String(r.team_id),
+      plane_host: String(r.plane_host),
+      workspace_slug: String(r.workspace_slug),
+      url: String(r.url),
+      secret: String(r.secret),
+      created_by_user_id: String(r.created_by_user_id),
+      created_at: String(r.created_at),
+      updated_at: String(r.updated_at),
+    };
+  }
+
+  deleteTasks(taskIds: string[]): BatchDeleteResult {
+    // One transaction, so a session bound at the same time either sees the task and is deleted with
+    // it, or gets task_not_found. A session never outlives its task.
+    return this.withImmediateTx(() => {
+      const result = this.batchDelete("meta_tasks", "task_id", taskIds);
+      if (result.deleted_ids.length > 0) {
+        const ph = result.deleted_ids.map(() => "?").join(",");
+        this.run(`DELETE FROM meta_task_agents WHERE task_id IN (${ph})`, ...result.deleted_ids);
+        this.run(
+          `DELETE FROM meta_webhook_outbox WHERE session_id IN (SELECT session_id FROM meta_task_sessions WHERE task_id IN (${ph}))`,
+          ...result.deleted_ids,
+        );
+        this.run(`DELETE FROM meta_task_sessions WHERE task_id IN (${ph})`, ...result.deleted_ids);
+      }
+      return result;
+    });
   }
 
   listTasksByTeam(teamId: string, pagination?: PaginationParams | null, filter?: TaskFilter): ListPage<TaskEntity> {
@@ -2290,6 +2743,7 @@ export class SqliteMetadataStore implements IMetadataStore {
       description: r.description != null ? String(r.description) : null,
       source_type: String(r.source_type) as TaskEntity["source_type"],
       source_url: r.source_url != null ? String(r.source_url) : null,
+      source_key: r.source_key != null ? String(r.source_key) : null,
       status: String(r.status) as TaskEntity["status"],
       auto_assign_floating_assets: Boolean(r.auto_assign_floating_assets),
       risk_level: r.risk_level != null ? String(r.risk_level) : null,

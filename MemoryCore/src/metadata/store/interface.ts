@@ -33,6 +33,18 @@ import type {
   AddTeamMemberInput,
   CreateAgentInput,
   CreateTaskInput,
+  UpsertTaskInput,
+  UpsertTaskResult,
+  WebhookRecord,
+  TaskSessionEntity,
+  WebhookOutboxRow,
+  ClaimedOutboxRow,
+  BindSessionInput,
+  BindSessionResult,
+  UpdateSessionInput,
+  UpdateSessionResult,
+  RegisterWebhookInput,
+  RegisterWebhookResult,
   CreateAssetInput,
   FixedAssetBindingInput,
   GrantAclInput,
@@ -166,10 +178,66 @@ export interface IMetadataStore {
   // ── Task ──（createTask 可同时 linkAgents）
   createTask(input: CreateTaskInput): MaybePromise<TaskEntity>;
   getTaskById(taskId: string): MaybePromise<TaskEntity | null>;
-  updateTask(taskId: string, patch: Partial<TaskEntity>): MaybePromise<TaskEntity | null>;
+  /**
+   * Apply a patch. With `expectedTeamId`, the write lands only while the task still belongs to
+   * that team; otherwise nothing is written and the result is null.
+   */
+  updateTask(taskId: string, patch: Partial<TaskEntity>, expectedTeamId?: string): MaybePromise<TaskEntity | null>;
+  /**
+   * Create a Plane task with the given id, or refresh `source_key`, `title`, `source_url` of the
+   * existing one. One atomic write: it also re-checks that the workspace still maps to
+   * `input.team_id` and that the caller is still an active member of that team.
+   */
+  upsertTask(input: UpsertTaskInput): MaybePromise<UpsertTaskResult>;
   deleteTasks(taskIds: string[]): MaybePromise<BatchDeleteResult>;
   listTasksByTeam(teamId: string, pagination?: PaginationParams | null, filter?: TaskFilter): MaybePromise<ListPage<TaskEntity>>;
   listTasks(filter: TaskFilter, pagination?: PaginationParams | null): MaybePromise<ListPage<TaskEntity>>;
+
+  // ── Webhook（Plane workspace ↔ team 映射 + 会话推送目标）──
+  /**
+   * True when a session write and its outbox row commit together. SQLite always does; MongoDB only
+   * with transactions on. A webhook is registered only on a store that does.
+   */
+  supportsAtomicOutbox(): boolean;
+  /**
+   * Insert the webhook of a workspace, or update it when the workspace is already mapped. The secret
+   * stays when the same team registers again, unless `rotate_secret` is set. Another team replaces it.
+   */
+  upsertWebhook(input: RegisterWebhookInput): MaybePromise<RegisterWebhookResult>;
+  /** Delete the webhook, which also ends the workspace mapping. Returns false when it does not exist. */
+  deleteWebhook(webhookId: string): MaybePromise<boolean>;
+  getWebhook(webhookId: string): MaybePromise<WebhookRecord | null>;
+  /** The outbox rows, oldest first; all webhooks, or one. For tests and diagnosis. */
+  listOutbox(webhookId?: string): MaybePromise<WebhookOutboxRow[]>;
+  /**
+   * Take the oldest due row (`pending`, `next_attempt_at <= now`, no live lease) and lease it for
+   * `leaseMs`. Two workers never get the same row at once. Returns null when nothing is due.
+   */
+  claimNextOutbox(now: string, leaseMs: number): MaybePromise<ClaimedOutboxRow | null>;
+  /**
+   * The send worked. With the matching lease token: delete the row if it still holds `eventId`; if a
+   * newer snapshot replaced it meanwhile, only release the lease so the newer one goes out next.
+   * Without the matching token nothing changes.
+   */
+  completeOutbox(id: string, leaseToken: string, eventId: string): MaybePromise<void>;
+  /**
+   * The send failed. With the matching token and the same `eventId`: count the attempt, keep the
+   * error, set the next attempt time, release the lease, and set `dead` when `dead`. A replaced
+   * snapshot only releases the lease. Without the matching token nothing changes.
+   */
+  failOutbox(id: string, leaseToken: string, eventId: string, error: string, nextAttemptAt: string, dead: boolean): MaybePromise<void>;
+  findWebhookByWorkspace(planeHost: string, workspaceSlug: string): MaybePromise<WebhookRecord | null>;
+  listWebhooksByTeam(teamId: string): MaybePromise<WebhookRecord[]>;
+
+  // ── Task session（一个 Paseo pane = 一个 session = 一个 task）──
+  /**
+   * Bind a session to a task, or move the caller's own session to another task. One transaction;
+   * it re-checks the task, its team and the caller's membership. Another user's session is denied.
+   */
+  bindSession(input: BindSessionInput): MaybePromise<BindSessionResult>;
+  /** Change the given fields of a session. `updated_at` always moves forward, even within one millisecond. */
+  updateSession(input: UpdateSessionInput): MaybePromise<UpdateSessionResult>;
+  getSession(sessionId: string): MaybePromise<TaskSessionEntity | null>;
 
   // ── TaskAgent ──
   linkTaskAgent(taskId: string, agentId: string, roleInTask?: string): MaybePromise<TaskAgentEntity>;

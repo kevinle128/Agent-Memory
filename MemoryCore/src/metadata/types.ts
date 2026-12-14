@@ -26,11 +26,12 @@ export type TaskStatus = "running" | "completed";
  * - `external`：从第三方需求/任务系统导入。具体是哪个系统
  *   （tapd / jira / …）一律读 `metadata_json.external.provider`。
  * - `other`：其它。
+ * - `plane`：Plane 工作项。`task_id` 即 Plane 工作项 UUID，任务编码（如 NT-42）放在 `source_key`。
  *
  * 刻意**不**把每个来源做成枚举项：那会让新增来源变成「改类型定义 + 改所有
  * 引用处」的散弹式改动。来源标识是开放集合，放在 metadata 里才可扩展。
  */
-export type TaskSourceType = "manual" | "external" | "other";
+export type TaskSourceType = "manual" | "external" | "other" | "plane";
 
 export type AssetType = "skill" | "llm_wiki" | "code_graph" | "chat_memory";
 export type AssetVisibility = "private" | "team" | "restricted" | "agent" | "task";
@@ -129,6 +130,8 @@ export interface TaskEntity {
   description?: string | null;
   source_type: TaskSourceType;
   source_url?: string | null;
+  /** Code of the task in its source system (for a Plane task, `NT-42`). Null when the source has none. */
+  source_key?: string | null;
   status: TaskStatus;
   auto_assign_floating_assets: boolean;
   risk_level?: string | null;
@@ -399,6 +402,7 @@ export interface CreateTaskInput {
   description?: string | null;
   source_type?: TaskSourceType;
   source_url?: string | null;
+  source_key?: string | null;
   status?: TaskStatus;
   auto_assign_floating_assets?: boolean;
   risk_level?: string | null;
@@ -457,6 +461,153 @@ export interface AgentFilter {
   /** 精确匹配 agent 名称（用于查重等场景）。 */
   name?: string;
 }
+
+/**
+ * Create or refresh a Plane task. The store gets the team the service resolved from the workspace
+ * mapping and re-checks that mapping and the caller's membership inside the write.
+ */
+export interface UpsertTaskInput {
+  task_id: string;
+  team_id: string;
+  plane_host: string;
+  workspace_slug: string;
+  creator_user_id: string;
+  source_type: "plane";
+  source_key: string;
+  source_url?: string | null;
+  title: string;
+}
+
+export type UpsertTaskResult =
+  | { task: TaskEntity }
+  /** The task id belongs to a task of another team. */
+  | { conflict: "team" }
+  /** The task id belongs to a task that is not a Plane task. */
+  | { conflict: "source" }
+  /** The workspace no longer maps to the resolved team. */
+  | { conflict: "not_mapped" }
+  /** The caller is no longer an active member of the resolved team. */
+  | { conflict: "not_member" };
+
+/** Link between a Plane workspace and an Agent-Memory team, with the webhook that reports its sessions. */
+export interface WebhookEntity {
+  webhook_id: string;
+  team_id: string;
+  plane_host: string;
+  workspace_slug: string;
+  url: string;
+  created_by_user_id: string;
+  created_at: string;
+  updated_at: string;
+}
+
+/** The stored webhook row. Only the delivery worker and the registration check read `secret`. */
+export interface WebhookRecord extends WebhookEntity {
+  secret: string;
+}
+
+export interface RegisterWebhookInput {
+  team_id: string;
+  plane_host: string;
+  workspace_slug: string;
+  url: string;
+  secret: string;
+  rotate_secret?: boolean;
+  created_by_user_id: string;
+}
+
+export type RegisterWebhookResult =
+  | { webhook: WebhookRecord; secret_changed: boolean }
+  /** The team is already mapped to another workspace. */
+  | { conflict: "team" };
+
+/** State of a session of a Paseo pane. Any state may follow any other: unarchiving a pane goes from completed back to active. */
+export type SessionState = "active" | "idle" | "completed";
+
+/** One Paseo pane (one agent id) that works on one task. */
+export interface TaskSessionEntity {
+  /** The Paseo agent id. */
+  session_id: string;
+  team_id: string;
+  task_id: string;
+  user_id: string;
+  state: SessionState;
+  harness: string | null;
+  repo: string | null;
+  turns: number;
+  started_at: string;
+  ended_at: string | null;
+  created_at: string;
+  /** Strictly increases per session, so a receiver can drop an event older than the row it holds. */
+  updated_at: string;
+}
+
+/**
+ * Bind the caller's session to a task. `team_id` is the team of the task the service authorized;
+ * the store checks again that the task is still in it and that the caller is still an active member.
+ */
+export interface BindSessionInput {
+  session_id: string;
+  task_id: string;
+  team_id: string;
+  user_id: string;
+}
+
+export type BindSessionResult =
+  | { session: TaskSessionEntity }
+  | { missing: "task" }
+  | { denied: true };
+
+/** The fields a session update may carry; a field that is absent stays as it is. */
+export interface SessionPatch {
+  state?: SessionState;
+  /** `null` clears the value: a pane without a Git remote has no repo. */
+  harness?: string | null;
+  repo?: string | null;
+  turns?: number;
+  started_at?: string;
+  ended_at?: string | null;
+}
+
+/**
+ * Update the session of `user_id` in `team_id`, the values the service authorized. The store
+ * re-checks both, and the caller's membership, in the write.
+ */
+export interface UpdateSessionInput {
+  session_id: string;
+  team_id: string;
+  user_id: string;
+  patch: SessionPatch;
+}
+
+export type UpdateSessionResult =
+  | { session: TaskSessionEntity }
+  | { missing: "session" }
+  | { denied: true };
+
+/** One pending or dead delivery to a webhook: the newest snapshot of one session. At most one row per webhook and session. */
+export interface WebhookOutboxRow {
+  id: string;
+  webhook_id: string;
+  session_id: string;
+  /** Changes with every new snapshot; the receiver ignores a duplicate. */
+  event_id: string;
+  /** The JSON body to send, exactly as it is signed. */
+  payload: string;
+  /** `dead`: not retried until the next change of the session makes it pending again. */
+  status: "pending" | "dead";
+  attempts: number;
+  next_attempt_at: string;
+  /** Set while a worker sends the row. */
+  lease_until: string | null;
+  lease_token: string | null;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** A row a worker took with a lease. Every finish call needs the token. */
+export type ClaimedOutboxRow = WebhookOutboxRow & { lease_token: string };
 
 export interface TaskFilter {
   status?: TaskStatus;
