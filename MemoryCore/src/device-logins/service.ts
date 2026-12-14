@@ -566,7 +566,7 @@ export class DeviceLoginService {
   private leftToUserLimit(deviceId: string, userId: string, tool: ToolName, now: number): boolean {
     const pending = this.store.getPendingMove(deviceId, tool);
     const target = pending && this.store.getAccount(pending.accountId);
-    if (!target || !accountUserLimitReached(target, now) || accountExhausted(target, now)) return false;
+    if (!target || !this.assigner.blockedByUserLimit(target, userId, now) || accountExhausted(target, now)) return false;
     return this.assigner.usableAccountsFor(userId, tool).length === 0;
   }
 
@@ -736,11 +736,11 @@ export class DeviceLoginService {
         if (!this.registry.isOnline(row.deviceId, now) || !this.toolsOf(row.deviceId).includes(row.tool)) continue;
         const device = this.store.getDevice(row.deviceId);
         const key = `${row.deviceId}:${row.tool}`;
-        if (!device || this.parked.has(key)) continue;
+        // A move to an account above the User limit is left to `moveOffUserLimit`, which parks the Device (it may have
+        // applied that `use` already). It gets no `reassign` either: its `assign` would drop that pending move.
+        if (!device || this.parked.has(key) || this.leftToUserLimit(row.deviceId, device.userId, row.tool, now)) continue;
         // A move that is on its way needs no new `use`.
-        // With nothing usable `assign` only drops the pending move; a move to an account above the User limit is
-        // left to `moveOffUserLimit`, which parks the Device (it may have applied that `use` already).
-        if (!this.hasValidPendingMove(row.deviceId, device.userId, row.tool) && !this.leftToUserLimit(row.deviceId, device.userId, row.tool, now)) {
+        if (!this.hasValidPendingMove(row.deviceId, device.userId, row.tool)) {
           const next = this.assigner.assign(row.deviceId, device.userId, row.tool);
           if (next.kind === "use") this.sendUse(row.deviceId, row.tool, next.account, next.deliveryId);
         }

@@ -929,5 +929,6 @@ describe("a device bound to an Exhausted account", () => {
     await t.service.sweepChannels();
     await sleep(60);
     expect(frames(t.a1, "use")).toEqual([expect.objectContaining({ account: OLD })]);
+    expect(frames(t.a1, "reassign")).toEqual([]);
   });
 });
