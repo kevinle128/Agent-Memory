@@ -86,7 +86,7 @@ describe("push of a login when the plan changes", () => {
     expect(logins(noClaude.frames)).toEqual([]);
   });
 
-  it("sends nothing for a plan the Client Type does not show (Codex), and the Antigravity tier for agy", async () => {
+  it("sends nothing for a plan the Client Type does not show (Codex and agy)", async () => {
     const { a, seedLogin, store, devices, service, setAccount } = await holder();
     await seedLogin(a, "codex:c@x.com", "codex");
     await seedLogin(a, G, "agy");
@@ -96,11 +96,27 @@ describe("push of a login when the plan changes", () => {
     setAccount("codex:c@x.com", { plan_json: JSON.stringify({ type: "plus", rate_limit_tier: null }) });
     setAccount(G, { plan_json: JSON.stringify({ type: "standard-tier", rate_limit_tier: null }) });
     await service.syncPool();
-    const login = await a.waitFor("login") as Login;
-    expect(login).toMatchObject({ account: G, version: 2 });
-    expect(login.blob).toMatchObject({ user_tier: "standard-tier", token: { refresh_token: "" } });
     await sleep(60);
     expect(logins(a.frames)).toEqual([]);
+  });
+
+  it("pushes an agy holder one clean login when its row still records a user tier", async () => {
+    const { a, raw, seedLogin, store, devices, service, setAccount } = await holder();
+    await seedLogin(a, G, "agy");
+    store.setAssignment(devices.a1, "agy", G, Date.now());
+    setAccount(G, { plan_json: JSON.stringify({ type: "standard-tier", rate_limit_tier: null }) });
+    raw.prepare("UPDATE device_login_versions SET plan_fields = ? WHERE account_id = ?").run(JSON.stringify({ user_tier: "standard-tier" }), G);
+    await sleep(60);
+    a.frames.length = 0;
+    await service.syncPool();
+    const login = await a.waitFor("login") as Login;
+    expect(login).toMatchObject({ account: G, version: 2 });
+    expect(login.blob).not.toHaveProperty("user_tier");
+    expect(raw.prepare("SELECT plan_fields FROM device_login_versions WHERE account_id = ?").get(G)).toMatchObject({ plan_fields: "" });
+    await service.syncPool();
+    await sleep(60);
+    expect(logins(a.frames)).toEqual([]);
+    expect(store.getAccount(G)!.version).toBe(2);
   });
 
   it("does not push the login of an account that needs a new login", async () => {
@@ -220,11 +236,11 @@ describe("rows that predate the plan fields", () => {
     raw.exec("UPDATE device_login_versions SET plan_fields = NULL");
     // Core starts again over the same file: the first read of each row settles it.
     expect(store.getAccount(X)!.version).toBe(2);
-    expect(store.getAccount(G)!.version).toBe(2);
+    expect(store.getAccount(G)!.version).toBe(1);
     expect(store.getAccount(X)!.version).toBe(2);
     raw.exec("UPDATE device_login_versions SET plan_fields = NULL, version = 1, token_version = 1");
-    setAccount(G, { plan_json: null });
-    expect(store.getAccount(G)!.version).toBe(1);
+    setAccount(X, { plan_json: null });
+    expect(store.getAccount(X)!.version).toBe(1);
   });
 });
 
