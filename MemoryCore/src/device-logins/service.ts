@@ -550,13 +550,16 @@ export class DeviceLoginService {
 
   /**
    * The device has a move for the tool whose target is still valid: that move is on its way and needs no new `use`.
-   * A manual move may go to an Exhausted account; an automatic one needs a target usable for this user, as in `assign`.
+   * A manual move may go to an Exhausted account but not above the User limit; an automatic one needs a target
+   * usable for this user, as in `assign`.
    */
   private hasValidPendingMove(deviceId: string, userId: string, tool: ToolName): boolean {
     const pending = this.store.getPendingMove(deviceId, tool);
     const target = pending && this.served(pending.accountId, userId);
     if (!pending || !target) return false;
-    return pending.manual ? this.assigner.moveFailure(target) === null : this.assigner.usableFor(target, userId);
+    return pending.manual
+      ? this.assigner.moveFailure(target) === null && !this.assigner.blockedByUserLimit(target, userId)
+      : this.assigner.usableFor(target, userId);
   }
 
   /** Moves every online device bound to the account off it when the account can no longer serve that device. */

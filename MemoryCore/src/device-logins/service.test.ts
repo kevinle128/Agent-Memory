@@ -898,5 +898,26 @@ describe("a device bound to an Exhausted account", () => {
       g.store.setPendingMove(g.devices.a1, "claude", NEW, true, Date.now());
       expect(pendingValid(g, g.devices.a1, g.userA)).toBe(true);
     });
+
+    it("does not count a manual move to an account at its User limit for a non-service user", async () => {
+      const g = await setup();
+      await g.seedLogin("a", NEW, "claude", { windows: week(90), userLimitPct: 80 });
+      g.store.setPendingMove(g.devices.a1, "claude", NEW, true, Date.now());
+      expect(pendingValid(g, g.devices.a1, g.userA)).toBe(false);
+      await g.setRole(g.userC, "service");
+      g.store.setPendingMove(g.devices.c1, "claude", NEW, true, Date.now());
+      expect(pendingValid(g, g.devices.c1, g.userC)).toBe(true);
+    });
+  });
+
+  it("is moved to a usable account when its manual move points at an account above the User limit", async () => {
+    const MANUAL = "claude:manual@x.com";
+    const t = await boundToExhausted();
+    await t.seedLogin(t.a1, MANUAL, "claude", { windows: week(90), userLimitPct: 80 });
+    await t.seedLogin(t.a1, NEW);
+    t.store.setPendingMove(t.devices.a1, "claude", MANUAL, true, Date.now());
+    await t.service.moveOffExhausted();
+    await sleep(60);
+    expect(frames(t.a1, "use")).toEqual([expect.objectContaining({ account: NEW })]);
   });
 });
