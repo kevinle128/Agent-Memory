@@ -100,6 +100,25 @@ describe("push of a login when the plan changes", () => {
     expect(logins(a.frames)).toEqual([]);
   });
 
+  it("pushes an agy holder one clean login when its row still records a user tier", async () => {
+    const { a, raw, seedLogin, store, devices, service, setAccount } = await holder();
+    await seedLogin(a, G, "agy");
+    store.setAssignment(devices.a1, "agy", G, Date.now());
+    setAccount(G, { plan_json: JSON.stringify({ type: "standard-tier", rate_limit_tier: null }) });
+    raw.prepare("UPDATE device_login_versions SET plan_fields = ? WHERE account_id = ?").run(JSON.stringify({ user_tier: "standard-tier" }), G);
+    await sleep(60);
+    a.frames.length = 0;
+    await service.syncPool();
+    const login = await a.waitFor("login") as Login;
+    expect(login).toMatchObject({ account: G, version: 2 });
+    expect(login.blob).not.toHaveProperty("user_tier");
+    expect(raw.prepare("SELECT plan_fields FROM device_login_versions WHERE account_id = ?").get(G)).toMatchObject({ plan_fields: "" });
+    await service.syncPool();
+    await sleep(60);
+    expect(logins(a.frames)).toEqual([]);
+    expect(store.getAccount(G)!.version).toBe(2);
+  });
+
   it("does not push the login of an account that needs a new login", async () => {
     const { a, service, setAccount } = await holder();
     setAccount(X, { plan_json: MAX_PLAN, status: "auth_error" });
