@@ -3233,7 +3233,13 @@ export class MetadataService {
     const updated = await withAccountLock(accountId, async () => {
       const current = await this.requireSubscriptionAccount(accountId);
       if (current.exhausted_until === null && current.status !== "exhausted") return null;
-      return this.store.updateSubscriptionAccount(accountId, { status: current.status === "exhausted" ? "active" : undefined, exhausted_until: null });
+      // The provider served, so a full shared reading is stale: kept, it would lock the account again at the next report.
+      const windows = current.usage.windows.filter((w) => w.model_scope || w.used_pct < 100);
+      return this.store.updateSubscriptionAccount(accountId, {
+        status: current.status === "exhausted" ? "active" : undefined,
+        exhausted_until: null,
+        usage: windows.length === current.usage.windows.length ? undefined : { windows },
+      });
     });
     if (updated) await this.notifySubscriptionAccount({ accountId, account: updated });
   }

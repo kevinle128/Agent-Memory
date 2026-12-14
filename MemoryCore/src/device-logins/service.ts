@@ -736,9 +736,11 @@ export class DeviceLoginService {
     if (full.length === 0 && !lockedByCheck) return notConfirmed("room");
     // Only a confirmed report moves the observed time, so an `ok` is never judged against a report the check refused.
     this.store.pool.setQuotaObserved(after.id, Math.max(observed, after.quotaObservedAtMs));
-    // The pool ignores model-scoped windows (an AntiGravity model group), so the lock goes on the shared report window.
-    if (full.length > 0) {
-      const window = { name: DEVICE_WINDOW, model_scope: null, used_pct: 100, resets_at: full[0]!.resets_at, observed_at: observed, source: "device" };
+    // The pool ignores model-scoped windows (an AntiGravity model group), so their lock goes on the shared report
+    // window. A full shared window already locked the account in the check, and a fresh check can release it.
+    const scoped = full.filter((w) => w.model_scope);
+    if (scoped.length > 0) {
+      const window = { name: DEVICE_WINDOW, model_scope: null, used_pct: 100, resets_at: scoped[0]!.resets_at, observed_at: observed, source: "device" };
       await this.pool.reportQuota(account.id, { status_code: 429, windows: [window] });
     }
     await this.moveOffExhausted();

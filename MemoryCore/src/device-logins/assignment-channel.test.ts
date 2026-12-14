@@ -530,6 +530,11 @@ describe("quota", () => {
     await sleep(100);
     expect(store.getAccount(X)?.exhaustedUntilMs).toBe(0);
     expect(await assign(a)).toMatchObject({ type: "use", account: X });
+    // The full reading of the check is stale now: a later report does not lock the account again.
+    a.send({ type: "quota", account: X, tool: "claude", state: "ok", observed_at: t0 + 6_000 });
+    await sleep(100);
+    expect(store.getAccount(X)?.exhaustedUntilMs).toBe(0);
+    expect(await assign(a)).toMatchObject({ type: "use", account: X });
   });
 
   it("answers none with the earliest reset time and does not move or flap", async () => {
@@ -597,12 +602,15 @@ describe("quota", () => {
   });
 
   it("does not trust a device clock that is far ahead", async () => {
-    const { connect, keys, store, seedLogin } = await setup();
+    const { connect, keys, store, seedLogin, usageReadings } = await setup();
     const a = await connect(keys.a1.key_value);
     await seedLogin(a, X);
+    usageReadings.set(X, [fullWindow(Date.now() + HOUR)]);
     a.send(exhausted(X, Date.now() + HOUR, Date.now() + 10 * 365 * 24 * HOUR)); // ten years ahead
     await sleep(100);
+    expect(store.getAccount(X)!.quotaObservedAtMs).toBeGreaterThan(0);
     expect(store.getAccount(X)!.quotaObservedAtMs).toBeLessThan(Date.now() + HOUR);
+    expect(store.getAccount(X)!.exhaustedUntilMs).toBeGreaterThan(Date.now());
     await sleep(2_300); // later reports are read against Core time, so a clock far ahead cannot hold the account
     a.send({ type: "quota", account: X, tool: "claude", state: "ok", observed_at: Date.now() + 1000 });
     await sleep(100);
@@ -645,6 +653,20 @@ describe("a quota report is checked against the provider", () => {
     usageReadings.set(X, [{ ...fullWindow(providerReset), model_scope: "gemini" }]);
     report(a);
     await vi.waitFor(() => expect(store.getAccount(X)?.exhaustedUntilMs).toBe(providerReset));
+  });
+
+  it("lets a fresh check release a lock from a full shared window", async () => {
+    const { connect, keys, store, meta, seedLogin, usageReadings } = await setup();
+    const a = await connect(keys.a1.key_value);
+    await seedLogin(a, X);
+    const providerReset = Date.now() + 2 * HOUR;
+    usageReadings.set(X, [fullWindow(providerReset)]);
+    report(a);
+    await vi.waitFor(() => expect(store.getAccount(X)?.exhaustedUntilMs).toBe(providerReset));
+    await sleep(50);
+    usageReadings.set(X, [roomWindow(0, providerReset)]); // a reset credit was redeemed
+    await meta.sharedSubscriptionUsageCheck(X, { reuseFinished: false });
+    expect(store.getAccount(X)?.exhaustedUntilMs).toBe(0);
   });
 
   it("does not lock or move when the usage shows room, and logs why", async () => {
