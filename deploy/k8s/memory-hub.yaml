@@ -44,7 +44,8 @@ spec:
               hostIP: 100.88.18.71
           env:
             - { name: PANEL_PORT, value: "8125" }
-            - { name: MEMORY_MAX_BODY_BYTES, value: "1048576" }
+            # The Panel refuses a skill route body over Core's limit; keep it equal to memory-core.
+            - { name: MEMORY_MAX_BODY_BYTES, value: "16777216" }
             - { name: KNOWLEDGE_PORT, value: "8424" }
             - { name: KNOWLEDGE_DATA_DIR, value: /data/knowledge }
             - name: KNOWLEDGE_PUBLIC_BASE_URL

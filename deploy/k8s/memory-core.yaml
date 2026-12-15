@@ -62,7 +62,8 @@ spec:
             - { name: TDAI_LLM_MAX_TOKENS, value: "32768" }
             - name: TDAI_METADATA_DEFAULT_TEAM_NAME
               valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: TDAI_METADATA_DEFAULT_TEAM_NAME, optional: true } }
-            - { name: MEMORY_MAX_BODY_BYTES, value: "1048576" }
+            # A team catalog upload carries a whole plugin (10 MB of files, a third more as base64); Core refuses a larger body with 413.
+            - { name: MEMORY_MAX_BODY_BYTES, value: "16777216" }
             - { name: LANGFUSE_ENABLED, value: "true" }
             - name: LANGFUSE_HOST
               valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: LANGFUSE_HOST } }
