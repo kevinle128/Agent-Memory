@@ -27,6 +27,8 @@ import {
   TEAM_CATALOG_DDL,
   TEAM_CATALOG_ADDED_COLUMNS,
   TEAM_CATALOG_REQUESTS_DDL,
+  TEAM_CATALOG_REQUEST_ADDED_COLUMNS,
+  TEAM_CATALOG_VERSIONS_DDL,
   LOCAL_SKILL_USAGE_DDL,
   SKILL_FTS_DDL,
   SKILL_VEC_DDL_TEMPLATE,
@@ -60,6 +62,7 @@ import {
 import {
   type ListTeamCatalogRequestsInput,
   type TeamCatalogApprovalCommit,
+  type TeamCatalogFileChange,
   type TeamCatalogInsertResult,
   type TeamCatalogKind,
   type TeamCatalogRecord,
@@ -67,6 +70,8 @@ import {
   type TeamCatalogRequestStatus,
   type TeamCatalogRequestTransition,
   type TeamCatalogStore,
+  type TeamCatalogVersionRecord,
+  type TeamCatalogVersionSummary,
 } from "../../skill/team-catalog.js";
 import type {
   AppendVersionInput,
@@ -278,6 +283,9 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
     this.db.exec(TEAM_CATALOG_DDL);
     this.addMissingColumns("team_catalog_items", TEAM_CATALOG_ADDED_COLUMNS);
     this.db.exec(TEAM_CATALOG_REQUESTS_DDL);
+    this.addMissingColumns("team_catalog_requests", TEAM_CATALOG_REQUEST_ADDED_COLUMNS);
+    this.db.exec(TEAM_CATALOG_VERSIONS_DDL);
+    this.backfillTeamCatalogVersions();
     this.db.exec(LOCAL_SKILL_USAGE_DDL);
     // 迁移：删除旧版 (team_id, name) 唯一索引（v2 重构后改为 team_id + owner_agent_id + name）
     this.db.exec("DROP INDEX IF EXISTS uniq_skills_team_name_head");
@@ -314,6 +322,22 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
         if (!/duplicate column name/i.test((e as Error).message)) throw e;
       }
     }
+  }
+
+  /**
+   * History starts at the version that exists at rollout: one row per item, without a change list.
+   * OR IGNORE keeps it idempotent, so a restart adds nothing and never touches a row that a real approval wrote.
+   */
+  private backfillTeamCatalogVersions(): void {
+    this.db.exec(
+      `INSERT OR IGNORE INTO team_catalog_versions (
+         item_id, team_id, kind, name, version, content_hash, file_count, total_bytes, manifest_json,
+         description, note, updated_by, approved_by, request_id, changes_json, created_at_ms
+       )
+       SELECT item_id, team_id, kind, name, version, content_hash, file_count, total_bytes, manifest_json,
+              description, note, updated_by, approved_by, NULL, NULL, updated_at_ms
+         FROM team_catalog_items`,
+    );
   }
 
   /** Additive column migration; safe to run again and with a concurrent process that adds the same column first. */
@@ -1065,8 +1089,7 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
 
   getTeamCatalogItem(teamId: string, kind: TeamCatalogKind, name: string): TeamCatalogRecord | null {
     const row = this.db.prepare(
-      `SELECT item_id, team_id, kind, name, description, version, content_hash, file_count, total_bytes,
-              manifest_json, updated_by, approved_by, created_at_ms, updated_at_ms
+      `SELECT ${TEAM_CATALOG_ITEM_COLUMNS}
          FROM team_catalog_items
         WHERE team_id=? AND kind=? AND name=?`,
     ).get(teamId, kind, name) as TeamCatalogRowRaw | undefined;
@@ -1083,30 +1106,63 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
       args.push(kind);
     }
     const rows = this.db.prepare(
-      `SELECT item_id, team_id, kind, name, description, version, content_hash, file_count, total_bytes,
-              manifest_json, updated_by, approved_by, created_at_ms, updated_at_ms
+      `SELECT ${TEAM_CATALOG_ITEM_COLUMNS}
          FROM team_catalog_items
         WHERE team_id IN (${placeholders})${kindSql}`,
     ).all(...args) as unknown as TeamCatalogRowRaw[];
     return rows.map(toTeamCatalogRecord);
   }
 
-  upsertTeamCatalogItem(row: TeamCatalogRecord, baseVersion?: number): boolean {
-    return this.immediate(() => this.writeTeamCatalogRow(row, baseVersion));
+  listTeamCatalogVersions(teamId: string, kind: TeamCatalogKind, name: string, limit: number): TeamCatalogVersionSummary[] {
+    const rows = this.db.prepare(
+      `SELECT ${TEAM_CATALOG_VERSION_COLUMNS} FROM team_catalog_versions
+        WHERE team_id=? AND kind=? AND name=?
+        ORDER BY version DESC LIMIT ?`,
+    ).all(teamId, kind, name, limit) as unknown as TeamCatalogVersionRowRaw[];
+    return rows.map(toTeamCatalogVersionSummary);
+  }
+
+  getTeamCatalogVersion(teamId: string, kind: TeamCatalogKind, name: string, version: number): TeamCatalogVersionRecord | null {
+    const row = this.db.prepare(
+      `SELECT ${TEAM_CATALOG_VERSION_COLUMNS} FROM team_catalog_versions
+        WHERE team_id=? AND kind=? AND name=? AND version=?`,
+    ).get(teamId, kind, name, version) as TeamCatalogVersionRowRaw | undefined;
+    return row ? { ...toTeamCatalogVersionSummary(row), files: parseCatalogManifest(row.manifest_json) } : null;
+  }
+
+  /**
+   * Writes the item row and, only when that row changed, the version row of the same version.
+   * Callers must run inside a write transaction.
+   */
+  private writeTeamCatalogRow(
+    row: TeamCatalogRecord,
+    baseVersion: number,
+    history: { request_id: string; changes: TeamCatalogFileChange[] | null },
+  ): boolean {
+    if (!this.writeTeamCatalogItemRow(row, baseVersion)) return false;
+    this.db.prepare(
+      `INSERT INTO team_catalog_versions (${TEAM_CATALOG_VERSION_COLUMNS})
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      row.item_id, row.team_id, row.kind, row.name, row.version, row.content_hash, row.file_count,
+      row.total_bytes, JSON.stringify(row.files), row.description, row.note, row.updated_by,
+      row.approved_by, history.request_id, history.changes === null ? null : JSON.stringify(history.changes), row.updated_at_ms,
+    );
+    return true;
   }
 
   /**
    * Enforces compare-and-set for both existing-row updates and absent-row inserts (checking
    * `team_catalog_version_floor`). Callers must run inside a write transaction.
    */
-  private writeTeamCatalogRow(row: TeamCatalogRecord, baseVersion?: number): boolean {
+  private writeTeamCatalogItemRow(row: TeamCatalogRecord, baseVersion: number): boolean {
     const manifestJson = JSON.stringify(row.files);
-    if (baseVersion === undefined || baseVersion > 0) {
-      if (baseVersion !== undefined && row.version !== baseVersion + 1) return false;
+    if (baseVersion > 0) {
+      if (row.version !== baseVersion + 1) return false;
       const updated = this.db.prepare(
         `UPDATE team_catalog_items
             SET description=?, version=?, content_hash=?, file_count=?, total_bytes=?,
-                manifest_json=?, updated_by=?, approved_by=?, updated_at_ms=?
+                manifest_json=?, updated_by=?, approved_by=?, note=?, updated_at_ms=?
           WHERE team_id=? AND kind=? AND name=? AND version=?`,
       ).run(
         row.description,
@@ -1117,21 +1173,20 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
         manifestJson,
         row.updated_by,
         row.approved_by,
+        row.note,
         row.updated_at_ms,
         row.team_id,
         row.kind,
         row.name,
         row.version - 1,
       );
-      if ((updated.changes ?? 0) > 0) return true;
-      if (baseVersion !== undefined) return false;
+      return (updated.changes ?? 0) > 0;
     }
     const inserted = this.db.prepare(
       `INSERT INTO team_catalog_items (
-         item_id, team_id, kind, name, description, version, content_hash, file_count, total_bytes,
-         manifest_json, updated_by, approved_by, created_at_ms, updated_at_ms
+         ${TEAM_CATALOG_ITEM_COLUMNS}
        )
-       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
         WHERE NOT EXISTS (
           SELECT 1 FROM team_catalog_items WHERE team_id=? AND kind=? AND name=?
         )
@@ -1151,6 +1206,7 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
       manifestJson,
       row.updated_by,
       row.approved_by,
+      row.note,
       row.created_at_ms,
       row.updated_at_ms,
       row.team_id,
@@ -1167,13 +1223,14 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
   deleteTeamCatalogItem(teamId: string, kind: TeamCatalogKind, name: string): boolean {
     return this.immediate(() => {
       const row = this.db.prepare(
-        "SELECT version FROM team_catalog_items WHERE team_id=? AND kind=? AND name=?",
-      ).get(teamId, kind, name) as { version: number } | undefined;
+        "SELECT item_id, version FROM team_catalog_items WHERE team_id=? AND kind=? AND name=?",
+      ).get(teamId, kind, name) as { item_id: string; version: number } | undefined;
       if (!row) return false;
       this.db.prepare(
         `INSERT INTO team_catalog_version_floor (team_id, kind, name, version) VALUES (?, ?, ?, ?)
          ON CONFLICT(team_id, kind, name) DO UPDATE SET version = MAX(version, excluded.version)`,
       ).run(teamId, kind, name, Number(row.version));
+      this.db.prepare("DELETE FROM team_catalog_versions WHERE item_id=?").run(row.item_id);
       const result = this.db.prepare(
         "DELETE FROM team_catalog_items WHERE team_id=? AND kind=? AND name=?",
       ).run(teamId, kind, name);
@@ -1255,10 +1312,10 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
       ).run(row.submitted_by, row.submitted_at_ms, row.team_id, row.kind, row.name, row.submitted_by);
       this.db.prepare(
         `INSERT INTO team_catalog_requests (${TEAM_CATALOG_REQUEST_COLUMNS})
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         row.request_id, row.team_id, row.kind, row.name, row.description, row.content_hash,
-        row.file_count, row.total_bytes, JSON.stringify(row.files), row.base_version,
+        row.file_count, row.total_bytes, JSON.stringify(row.files), row.base_version, row.note,
         row.submitted_by, row.submitted_at_ms, row.status, row.decided_by, row.decided_at_ms,
         row.reject_reason, row.result_version,
       );
@@ -1280,7 +1337,7 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
         ).run(input.decided_by, input.decided_at_ms, input.item.version, input.request_id);
         if ((claimed.changes ?? 0) === 0) return "not_pending";
         const wrote = input.advance
-          ? this.writeTeamCatalogRow(input.item, Number(reqRow.base_version))
+          ? this.writeTeamCatalogRow(input.item, Number(reqRow.base_version), input)
           : (this.db.prepare(
             `UPDATE team_catalog_items SET updated_by=?, approved_by=?, updated_at_ms=?
               WHERE item_id=? AND version=?`,
@@ -1457,6 +1514,51 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
 /** Thrown inside the approval transaction to roll it back when the catalog row did not advance. */
 class ApprovalConflict extends Error {}
 
+const TEAM_CATALOG_ITEM_COLUMNS = `item_id, team_id, kind, name, description, version, content_hash, file_count,
+  total_bytes, manifest_json, updated_by, approved_by, note, created_at_ms, updated_at_ms`;
+
+const TEAM_CATALOG_VERSION_COLUMNS = `item_id, team_id, kind, name, version, content_hash, file_count, total_bytes,
+  manifest_json, description, note, updated_by, approved_by, request_id, changes_json, created_at_ms`;
+
+interface TeamCatalogVersionRowRaw {
+  item_id: string;
+  team_id: string;
+  kind: string;
+  name: string;
+  version: number;
+  content_hash: string;
+  file_count: number;
+  total_bytes: number;
+  manifest_json: string;
+  description: string;
+  note: string;
+  updated_by: string;
+  approved_by: string | null;
+  request_id: string | null;
+  changes_json: string | null;
+  created_at_ms: number;
+}
+
+function toTeamCatalogVersionSummary(row: TeamCatalogVersionRowRaw): TeamCatalogVersionSummary {
+  return {
+    item_id: row.item_id,
+    team_id: row.team_id,
+    kind: row.kind === "plugin" ? "plugin" : "skill",
+    name: row.name,
+    version: Number(row.version),
+    content_hash: row.content_hash,
+    file_count: Number(row.file_count),
+    total_bytes: Number(row.total_bytes),
+    description: row.description,
+    note: row.note,
+    updated_by: row.updated_by,
+    approved_by: row.approved_by ?? null,
+    request_id: row.request_id ?? null,
+    changes: row.changes_json === null ? null : (JSON.parse(row.changes_json) as TeamCatalogFileChange[]),
+    created_at_ms: Number(row.created_at_ms),
+  };
+}
+
 interface TeamCatalogRowRaw {
   item_id: string;
   team_id: string;
@@ -1470,6 +1572,7 @@ interface TeamCatalogRowRaw {
   manifest_json: string;
   updated_by: string;
   approved_by: string | null;
+  note: string;
   created_at_ms: number;
   updated_at_ms: number;
 }
@@ -1487,6 +1590,7 @@ function toTeamCatalogRecord(row: TeamCatalogRowRaw): TeamCatalogRecord {
     total_bytes: Number(row.total_bytes),
     updated_by: row.updated_by,
     approved_by: row.approved_by ?? null,
+    note: row.note,
     created_at_ms: Number(row.created_at_ms),
     updated_at_ms: Number(row.updated_at_ms),
     files: parseCatalogManifest(row.manifest_json),
@@ -1507,7 +1611,7 @@ function parseCatalogManifest(json: string): TeamCatalogRecord["files"] {
 }
 
 const TEAM_CATALOG_REQUEST_COLUMNS = `request_id, team_id, kind, name, description, content_hash, file_count,
-  total_bytes, manifest_json, base_version, submitted_by, submitted_at_ms, status, decided_by,
+  total_bytes, manifest_json, base_version, note, submitted_by, submitted_at_ms, status, decided_by,
   decided_at_ms, reject_reason, result_version`;
 
 interface TeamCatalogRequestRowRaw {
@@ -1521,6 +1625,7 @@ interface TeamCatalogRequestRowRaw {
   total_bytes: number;
   manifest_json: string;
   base_version: number;
+  note: string;
   submitted_by: string;
   submitted_at_ms: number;
   status: string;
@@ -1542,6 +1647,7 @@ function toTeamCatalogRequestRecord(row: TeamCatalogRequestRowRaw): TeamCatalogR
     file_count: Number(row.file_count),
     total_bytes: Number(row.total_bytes),
     base_version: Number(row.base_version),
+    note: row.note,
     submitted_by: row.submitted_by,
     submitted_at_ms: Number(row.submitted_at_ms),
     status: row.status as TeamCatalogRequestStatus,

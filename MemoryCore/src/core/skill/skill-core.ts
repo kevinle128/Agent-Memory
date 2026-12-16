@@ -55,6 +55,7 @@ import {
   compareTeamCatalogItems,
   describeTeamCatalogPackage,
   loadTeamCatalogFiles,
+  teamCatalogFileChanges,
   teamCatalogContentHash,
   teamCatalogRequestSummary,
   teamCatalogFileKey,
@@ -65,12 +66,14 @@ import {
   TEAM_CATALOG_REQUEST_TTL_MS,
   TeamCatalogError,
   type TeamCatalogBytesFile,
+  type TeamCatalogFileChange,
   type TeamCatalogItemSummary,
   type TeamCatalogKind,
   type TeamCatalogRecord,
   type TeamCatalogRequestRecord,
   type TeamCatalogRequestSummary,
   type TeamCatalogSourceFile,
+  type TeamCatalogVersionSummary,
 } from "./team-catalog.js";
 import { SkillVersioning } from "./skill-versioning.js";
 import { randomBase62 } from "../../utils/short-id.js";
@@ -1002,76 +1005,6 @@ export class SkillCore {
     return store.listLocalSkillInventory(input);
   }
 
-  /**
-   * Publish a package. `expected_version` (0 = item must not exist) refuses with VERSION_CONFLICT
-   * when the stored version differs. Writes queue in this process, and the row write itself only
-   * advances from `version - 1`, so two writers that read the same version cannot both win.
-   */
-  async upsertTeamCatalog(input: {
-    team_id: string;
-    kind: TeamCatalogKind;
-    name: string;
-    description?: string;
-    updated_by: string;
-    approved_by?: string;
-    expected_version?: number;
-    files?: TeamCatalogSourceFile[];
-    zip_base64?: string;
-  }): Promise<{ item: TeamCatalogItemSummary; unchanged: boolean }> {
-    const store = this.requireTeamCatalogStore();
-    const files = await this.loadCatalogPackage(input.kind, input);
-    return this.serializeCatalogWrite(() => this.publishTeamCatalog(store, input, files));
-  }
-
-  private async publishTeamCatalog(
-    store: ReturnType<SkillCore["requireTeamCatalogStore"]>,
-    input: Parameters<SkillCore["upsertTeamCatalog"]>[0],
-    files: TeamCatalogBytesFile[],
-  ): Promise<{ item: TeamCatalogItemSummary; unchanged: boolean }> {
-    const contentHash = teamCatalogContentHash(files);
-    const existing = store.getTeamCatalogItem(input.team_id, input.kind, input.name);
-    const currentVersion = existing?.version ?? 0;
-    if (input.expected_version !== undefined && input.expected_version !== currentVersion) {
-      throw versionConflict(currentVersion, input.expected_version);
-    }
-    if (existing && existing.content_hash === contentHash) {
-      return { item: teamCatalogSummary(existing), unchanged: true };
-    }
-    const now = this.now();
-    const itemId = existing?.item_id ?? `tcat-${randomBase62(12)}`;
-    const version = existing ? existing.version + 1 : store.getTeamCatalogVersionFloor(input.team_id, input.kind, input.name) + 1;
-    const description = input.description !== undefined
-      ? input.description
-      : existing
-        ? existing.description
-        : describeTeamCatalogPackage(input.kind, files);
-    const metas = await this.writeCatalogVersion(itemId, version, files);
-    const record: TeamCatalogRecord = {
-      item_id: itemId,
-      team_id: input.team_id,
-      kind: input.kind,
-      name: input.name,
-      description,
-      version,
-      content_hash: contentHash,
-      file_count: metas.length,
-      total_bytes: metas.reduce((sum, file) => sum + file.size_bytes, 0),
-      updated_by: input.updated_by,
-      approved_by: input.approved_by ?? null,
-      created_at_ms: existing?.created_at_ms ?? now,
-      updated_at_ms: now,
-      files: metas,
-    };
-    if (!store.upsertTeamCatalogItem(record, currentVersion)) {
-      // Another process moved the row after our read. A new item_id holds only our bytes, so drop them;
-      // for an existing item the winner may own the next version key, and the next write clears leftovers.
-      if (!existing) await this.removeCatalogVersion(itemId, version);
-      const now = store.getTeamCatalogItem(input.team_id, input.kind, input.name)?.version ?? 0;
-      throw versionConflict(now, input.expected_version ?? currentVersion);
-    }
-    return { item: teamCatalogSummary(record), unchanged: false };
-  }
-
   async deleteTeamCatalog(input: { team_id: string; kind: TeamCatalogKind; name: string }): Promise<boolean> {
     const store = this.requireTeamCatalogStore();
     return this.serializeCatalogWrite(async () => {
@@ -1095,6 +1028,7 @@ export class SkillCore {
     name: string;
     description?: string;
     base_version: number;
+    note?: string;
     submitted_by: string;
     files?: TeamCatalogSourceFile[];
     zip_base64?: string;
@@ -1124,6 +1058,7 @@ export class SkillCore {
           file_count: metas.length,
           total_bytes: metas.reduce((sum, file) => sum + file.size_bytes, 0),
           base_version: input.base_version,
+          note: input.note ?? "",
           submitted_by: input.submitted_by,
           submitted_at_ms: this.now(),
           status: "pending",
@@ -1230,7 +1165,19 @@ export class SkillCore {
       const now = this.now();
       const advance = !existing || existing.content_hash !== contentHash || existing.description !== found.description;
       let item: TeamCatalogRecord;
+      let changes: TeamCatalogFileChange[] | null = [];
       if (advance) {
+        // The change list is history only: missing bytes of the previous version must not block every later approval.
+        const previous = existing
+          ? await this.readCatalogFiles(existing.item_id, existing.version, existing.files).then(
+            (read) => read.map((file) => ({ path: file.path, bytes: Buffer.from(file.content, "base64"), is_executable: file.is_executable })),
+            (error: unknown) => {
+              if (error instanceof TeamCatalogError && error.code === "STORAGE") return null;
+              throw error;
+            },
+          )
+          : [];
+        changes = previous ? teamCatalogFileChanges(previous, files) : null;
         // A new item gets an id derived from the request, so a retry after a crash reuses the same keys.
         const itemId = existing?.item_id ?? `tcat-${found.request_id.slice("tcreq-".length)}`;
         const version = existing
@@ -1249,6 +1196,7 @@ export class SkillCore {
           total_bytes: metas.reduce((sum, file) => sum + file.size_bytes, 0),
           updated_by: found.submitted_by,
           approved_by: input.approved_by,
+          note: found.note,
           created_at_ms: existing?.created_at_ms ?? now,
           updated_at_ms: now,
           files: metas,
@@ -1259,6 +1207,7 @@ export class SkillCore {
       const outcome = store.commitTeamCatalogApproval({
         item,
         advance,
+        changes,
         request_id: found.request_id,
         decided_by: input.approved_by,
         decided_at_ms: now,
@@ -1460,6 +1409,22 @@ export class SkillCore {
     return { item: teamCatalogSummary(existing), files };
   }
 
+  /** Version rows of one item, newest first. */
+  listTeamCatalogVersions(input: { team_id: string; kind: TeamCatalogKind; name: string; limit: number }): TeamCatalogVersionSummary[] {
+    return this.requireTeamCatalogStore().listTeamCatalogVersions(input.team_id, input.kind, input.name, input.limit);
+  }
+
+  /** One version with its bytes. Versions are immutable, so the bytes never change after the version was written. */
+  async getTeamCatalogVersion(input: { team_id: string; kind: TeamCatalogKind; name: string; version: number }): Promise<{
+    version: TeamCatalogVersionSummary;
+    files: Array<{ path: string; content: string; encoding: "base64"; size_bytes: number; is_executable: boolean }>;
+  } | null> {
+    const found = this.requireTeamCatalogStore().getTeamCatalogVersion(input.team_id, input.kind, input.name, input.version);
+    if (!found) return null;
+    const { files: metas, ...version } = found;
+    return { version, files: await this.readCatalogFiles(found.item_id, found.version, metas) };
+  }
+
   recordLocalSkillUsage(input: {
     user_id: string;
     events: Array<Omit<LocalSkillUsageEventWrite, "used_at_ms" | "root_kind" | "relative_path" | "content_hash"> & {
@@ -1572,14 +1537,6 @@ function countOccurrences(haystack: string, needle: string): number {
 
 function splitJoin(s: string, find: string, replace: string): string {
   return s.split(find).join(replace);
-}
-
-function versionConflict(currentVersion: number, expectedVersion: number): TeamCatalogError {
-  return new TeamCatalogError(
-    "VERSION_CONFLICT",
-    `catalog item is at v${currentVersion}, expected v${expectedVersion}`,
-    { current_version: currentVersion },
-  );
 }
 
 function notPending(request: TeamCatalogRequestRecord): TeamCatalogError {

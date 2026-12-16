@@ -218,6 +218,42 @@ export const TEAM_CATALOG_DDL = `
 /** Columns added to team_catalog_items after its first release. Additive and nullable. */
 export const TEAM_CATALOG_ADDED_COLUMNS: ReadonlyArray<{ name: string; ddl: string }> = [
   { name: "approved_by", ddl: "approved_by TEXT" },
+  { name: "note", ddl: "note TEXT NOT NULL DEFAULT ''" },
+];
+
+/**
+ * One row per version that Core created, so the version list keeps its note, people, time and
+ * change list after the next publish overwrites team_catalog_items. changes_json is NULL on the row
+ * that the first backfill wrote: history starts at the version present at rollout.
+ */
+export const TEAM_CATALOG_VERSIONS_DDL = `
+  CREATE TABLE IF NOT EXISTS team_catalog_versions (
+    item_id         TEXT NOT NULL,
+    team_id         TEXT NOT NULL,
+    kind            TEXT NOT NULL,
+    name            TEXT NOT NULL,
+    version         INTEGER NOT NULL,
+    content_hash    TEXT NOT NULL,
+    file_count      INTEGER NOT NULL,
+    total_bytes     INTEGER NOT NULL,
+    manifest_json   TEXT NOT NULL,
+    description     TEXT NOT NULL DEFAULT '',
+    note            TEXT NOT NULL DEFAULT '',
+    updated_by      TEXT NOT NULL,
+    approved_by     TEXT,
+    request_id      TEXT,
+    changes_json    TEXT,
+    created_at_ms   INTEGER NOT NULL,
+    PRIMARY KEY (item_id, version)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_team_catalog_versions_name
+    ON team_catalog_versions(team_id, kind, name, version DESC);
+`;
+
+/** Columns added to team_catalog_requests after its first release. */
+export const TEAM_CATALOG_REQUEST_ADDED_COLUMNS: ReadonlyArray<{ name: string; ddl: string }> = [
+  { name: "note", ddl: "note TEXT NOT NULL DEFAULT ''" },
 ];
 
 /**

@@ -9,13 +9,14 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { strToU8, zipSync } from "fflate";
 
 import { createSkillHarness, type SkillHarness } from "../core/skill/__contract__/skill-core-harness.js";
+import { seedTeamCatalogRow } from "../core/skill/__contract__/team-catalog-seed.js";
 import { SkillCore } from "../core/skill/skill-core.js";
-import { SkillResourceStore } from "../core/skill/skill-resource-store.js";
+import { SkillResourceError, SkillResourceStore } from "../core/skill/skill-resource-store.js";
 import { SkillVersioning } from "../core/skill/skill-versioning.js";
 import { SqliteSkillStore } from "../core/store/sqlite/skill-store.js";
 import { LocalStorageBackend } from "../core/storage/local-backend.js";
 import { StorageAdapter } from "../core/storage/adapter.js";
-import { PLUGIN_MANIFEST_PATHS, teamCatalogFileKey } from "../core/skill/team-catalog.js";
+import { PLUGIN_MANIFEST_PATHS, TeamCatalogError, teamCatalogFileKey } from "../core/skill/team-catalog.js";
 import {
   handleTeamCatalogDelete,
   handleTeamCatalogGet,
@@ -115,6 +116,45 @@ function upsertBody(over: Record<string, unknown> = {}) {
   };
 }
 
+/**
+ * Seeds the catalog the way a production publish happens: the admin submits a request and approves
+ * it. Answers with the shape and codes that the closed upsert route used to return, so each test
+ * keeps its assertions about the stored package.
+ */
+async function publishAsAdmin(
+  body: Record<string, unknown>,
+  _auth: unknown,
+  _requestId: string,
+  d: SkillRouterDeps,
+): Promise<{ code: number; data?: unknown }> {
+  const core = d.getSkillCore()!;
+  const teamId = body.team_id as string;
+  const kind = body.kind as "skill" | "plugin";
+  const name = body.name as string;
+  try {
+    const existing = core.listTeamCatalog([teamId], kind).find((item) => item.name === name);
+    const { request } = await core.submitTeamCatalogRequest({
+      team_id: teamId,
+      kind,
+      name,
+      description: body.description as string | undefined,
+      base_version: existing?.version ?? 0,
+      submitted_by: "user-admin",
+      files: body.files as never,
+      zip_base64: body.zip_base64 as string | undefined,
+    });
+    const done = await core.approveTeamCatalogRequest({ request_id: request.request_id, approved_by: "user-admin" });
+    return { code: 0, data: { item: done.item, unchanged: done.unchanged } };
+  } catch (e) {
+    if (e instanceof TeamCatalogError && e.code === "UNSUPPORTED") return { code: 50301 };
+    if (e instanceof TeamCatalogError && e.code === "TOO_LARGE") return { code: 41301 };
+    if (e instanceof TeamCatalogError && e.code === "INVALID") return { code: 40001 };
+    if (e instanceof SkillResourceError && e.code === "RESOURCE_TOO_LARGE") return { code: 41301 };
+    if (e instanceof SkillResourceError && e.code === "INVALID_PATH") return { code: 40001 };
+    throw e;
+  }
+}
+
 function serviceFor(over: {
   keys?: Record<string, { userId: string; userType?: string }>;
   members?: Record<string, Member>;
@@ -139,7 +179,7 @@ describe("team catalog routes", () => {
   it("hashes files with NUL separators and does not bump an identical package", async () => {
     h = createSkillHarness();
     const d = deps(serviceFor());
-    const first = await handleTeamCatalogUpsert(upsertBody({
+    const first = await publishAsAdmin(upsertBody({
       files: [
         { path: "scripts/run.sh", content: "echo hi\n", encoding: "utf-8", is_executable: true },
         { path: "SKILL.md", content: "hello", encoding: "utf-8" },
@@ -152,8 +192,7 @@ describe("team catalog routes", () => {
     expect(saved.item.version).toBe(1);
     expect(saved.item.item_id).toMatch(/^tcat-[0-9A-Za-z]{12}$/);
 
-    const again = await handleTeamCatalogUpsert(upsertBody({
-      description: "ignored while bytes match",
+    const again = await publishAsAdmin(upsertBody({
       files: [
         { path: "SKILL.md", content: "hello", encoding: "utf-8", is_executable: false },
         { path: "scripts/run.sh", content: "echo hi\n", encoding: "utf-8", is_executable: true },
@@ -169,7 +208,7 @@ describe("team catalog routes", () => {
   it("bumps the version when the bytes change and keeps a description that was not sent", async () => {
     h = createSkillHarness();
     const d = deps(serviceFor());
-    await handleTeamCatalogUpsert(upsertBody(), auth, "r", d);
+    await publishAsAdmin(upsertBody(), auth, "r", d);
     const changed = upsertBody({
       files: [
         { path: "SKILL.md", content: "hello!", encoding: "utf-8" },
@@ -177,7 +216,7 @@ describe("team catalog routes", () => {
       ],
     });
     delete changed.description;
-    const next = await handleTeamCatalogUpsert(changed, auth, "r", d);
+    const next = await publishAsAdmin(changed, auth, "r", d);
     const item = (next.data as { unchanged: boolean; item: { version: number; description: string } });
     expect(item.unchanged).toBe(false);
     expect(item.item.version).toBe(2);
@@ -195,7 +234,7 @@ describe("team catalog routes", () => {
       ],
     });
     delete extracted.description;
-    const saved = await handleTeamCatalogUpsert(extracted, auth, "r", d);
+    const saved = await publishAsAdmin(extracted, auth, "r", d);
     expect((saved.data as { item: { description: string } }).item.description).toBe("from frontmatter");
 
     const got = await handleTeamCatalogGet({
@@ -218,7 +257,7 @@ describe("team catalog routes", () => {
       "bundle/SKILL.md": strToU8("hello"),
       "bundle/scripts/run.sh": [strToU8("echo hi\n"), { os: 3, attrs: 0o755 << 16 }],
     });
-    const saved = await handleTeamCatalogUpsert(upsertBody({
+    const saved = await publishAsAdmin(upsertBody({
       files: undefined,
       zip_base64: Buffer.from(zipped).toString("base64"),
     }), auth, "r", d);
@@ -235,24 +274,24 @@ describe("team catalog routes", () => {
   it("rejects a skill without SKILL.md, a bad zip path, and both file sources", async () => {
     h = createSkillHarness();
     const d = deps(serviceFor());
-    const missing = await handleTeamCatalogUpsert(upsertBody({
+    const missing = await publishAsAdmin(upsertBody({
       files: [{ path: "README.md", content: "x", encoding: "utf-8" }],
     }), auth, "r", d);
     expect(missing.code).toBe(40001);
 
     const traversal = zipSync({ "../SKILL.md": strToU8("hello") });
-    const badZip = await handleTeamCatalogUpsert(upsertBody({
+    const badZip = await publishAsAdmin(upsertBody({
       files: undefined,
       zip_base64: Buffer.from(traversal).toString("base64"),
     }), auth, "r", d);
     expect(badZip.code).toBe(40001);
 
-    const both = await handleTeamCatalogUpsert(upsertBody({
+    const both = await publishAsAdmin(upsertBody({
       zip_base64: Buffer.from(zipSync({ "SKILL.md": strToU8("hello") })).toString("base64"),
     }), auth, "r", d);
     expect(both.code).toBe(40001);
 
-    const neither = await handleTeamCatalogUpsert(upsertBody({ files: undefined }), auth, "r", d);
+    const neither = await publishAsAdmin(upsertBody({ files: undefined }), auth, "r", d);
     expect(neither.code).toBe(40001);
   });
 
@@ -260,26 +299,26 @@ describe("team catalog routes", () => {
     h = createSkillHarness();
     const d = deps(serviceFor());
     for (const [index, path] of PLUGIN_MANIFEST_PATHS.entries()) {
-      const ok = await handleTeamCatalogUpsert(upsertBody({
+      const ok = await publishAsAdmin(upsertBody({
         kind: "plugin",
         name: `manifest-${index}`,
         files: [{ path, content: JSON.stringify({ name: "p", description: "plugin desc" }), encoding: "utf-8" }],
       }), auth, "r", d);
       expect(ok.code, path).toBe(0);
     }
-    const bad = await handleTeamCatalogUpsert(upsertBody({
+    const bad = await publishAsAdmin(upsertBody({
       kind: "plugin",
       name: "bad-plugin",
       files: [{ path: "plugin.json", content: "[]", encoding: "utf-8" }],
     }), auth, "r", d);
     expect(bad.code).toBe(40001);
-    const text = await handleTeamCatalogUpsert(upsertBody({
+    const text = await publishAsAdmin(upsertBody({
       kind: "plugin",
       name: "text-plugin",
       files: [{ path: ".cursor-plugin/plugin.json", content: "not-json", encoding: "utf-8" }],
     }), auth, "r", d);
     expect(text.code).toBe(40001);
-    const missing = await handleTeamCatalogUpsert(upsertBody({
+    const missing = await publishAsAdmin(upsertBody({
       kind: "plugin",
       name: "no-manifest",
       files: [{ path: "README.md", content: "x", encoding: "utf-8" }],
@@ -293,7 +332,7 @@ describe("team catalog routes", () => {
     const zipped = zipSync({
       ".cursor-plugin/plugin.json": strToU8(JSON.stringify({ name: "cursor" })),
     });
-    const saved = await handleTeamCatalogUpsert(upsertBody({
+    const saved = await publishAsAdmin(upsertBody({
       kind: "plugin",
       name: "cursor-plugin",
       files: undefined,
@@ -308,7 +347,7 @@ describe("team catalog routes", () => {
     ]);
   });
 
-  it("allows an admin and a system admin, and refuses a member and a non-member", async () => {
+  it("refuses the upsert route for every caller and writes nothing", async () => {
     h = createSkillHarness();
     const keys = {
       "key-admin": { userId: "user-admin" },
@@ -321,12 +360,29 @@ describe("team catalog routes", () => {
       "team-1:user-member": { status: "active", role: "member" },
     };
     const d = deps(serviceFor({ keys, members }));
-    expect((await handleTeamCatalogUpsert(upsertBody(), auth, "r", d)).code).toBe(0);
-    const refused = await handleTeamCatalogUpsert(upsertBody({ user_key: "key-member", name: "other" }), auth, "r", d);
-    expect(refused.code).toBe(40301);
-    expect(refused.data).toEqual({ error_code: "TEAM_CATALOG_ADMIN_REQUIRED" });
-    expect((await handleTeamCatalogUpsert(upsertBody({ user_key: "key-out", name: "other" }), auth, "r", d)).code).toBe(40301);
-    expect((await handleTeamCatalogUpsert(upsertBody({ user_key: "key-sys", name: "sys" }), auth, "r", d)).code).toBe(0);
+    for (const userKey of ["key-admin", "key-member", "key-out", "key-sys", "key-unknown"]) {
+      const refused = await handleTeamCatalogUpsert(upsertBody({ user_key: userKey }), auth, "r", d);
+      expect(refused.code, userKey).toBe(40301);
+      expect(refused.message, userKey).toBe("direct catalog writes are closed; submit a change request");
+      expect(refused.data, userKey).toEqual({ error_code: "TEAM_CATALOG_ADMIN_REQUIRED" });
+    }
+    expect(h.db.prepare("SELECT COUNT(*) AS c FROM team_catalog_items").get()).toEqual({ c: 0 });
+    expect(h.db.prepare("SELECT COUNT(*) AS c FROM team_catalog_versions").get()).toEqual({ c: 0 });
+  });
+
+  it("lets members read what an admin published and refuses a non-member", async () => {
+    h = createSkillHarness();
+    const keys = {
+      "key-admin": { userId: "user-admin" },
+      "key-member": { userId: "user-member" },
+      "key-out": { userId: "user-out" },
+    };
+    const members = {
+      "team-1:user-admin": { status: "active", role: "admin" },
+      "team-1:user-member": { status: "active", role: "member" },
+    };
+    const d = deps(serviceFor({ keys, members }));
+    expect((await publishAsAdmin(upsertBody(), auth, "r", d)).code).toBe(0);
     expect((await handleTeamCatalogGet({
       user_key: "key-member", team_id: "team-1", kind: "skill", name: "demo",
     }, auth, "r", d)).code).toBe(0);
@@ -357,21 +413,21 @@ describe("team catalog routes", () => {
         ],
       },
     }));
-    await handleTeamCatalogUpsert(upsertBody({
+    await publishAsAdmin(upsertBody({
       team_id: "team-b", kind: "skill", name: "zeta", description: "z",
     }), auth, "r", d);
-    await handleTeamCatalogUpsert(upsertBody({
+    await publishAsAdmin(upsertBody({
       team_id: "team-a", kind: "skill", name: "alpha", description: "a",
     }), auth, "r", d);
-    await handleTeamCatalogUpsert(upsertBody({
+    await publishAsAdmin(upsertBody({
       team_id: "team-b", kind: "plugin", name: "alpha", description: "p",
       files: [{ path: "plugin.json", content: "{}", encoding: "utf-8" }],
     }), auth, "r", d);
-    await handleTeamCatalogUpsert(upsertBody({
+    await publishAsAdmin(upsertBody({
       team_id: "team-a", kind: "plugin", name: "alpha", description: "p2",
       files: [{ path: "plugin.json", content: "{\"name\":\"a\"}", encoding: "utf-8" }],
     }), auth, "r", d);
-    await handleTeamCatalogUpsert(upsertBody({
+    await publishAsAdmin(upsertBody({
       team_id: "team-old", kind: "skill", name: "gone", description: "no",
     }), auth, "r", d);
     h.db.prepare("UPDATE team_catalog_items SET updated_at_ms=9 WHERE team_id='team-b' AND kind='plugin'").run();
@@ -390,7 +446,7 @@ describe("team catalog routes", () => {
   it("deletes the row and then reports deleted false", async () => {
     h = createSkillHarness();
     const d = deps(serviceFor());
-    await handleTeamCatalogUpsert(upsertBody(), auth, "r", d);
+    await publishAsAdmin(upsertBody(), auth, "r", d);
     const removed = await handleTeamCatalogDelete({
       user_key: "key-admin", team_id: "team-1", kind: "skill", name: "demo",
     }, auth, "r", d);
@@ -408,7 +464,7 @@ describe("team catalog routes", () => {
     h = createSkillHarness();
     const d = deps(serviceFor());
     for (const path of ["C:/notes.txt", "notes\uFF0Etxt"]) {
-      const saved = await handleTeamCatalogUpsert(upsertBody({
+      const saved = await publishAsAdmin(upsertBody({
         files: [
           { path: "SKILL.md", content: "hello", encoding: "utf-8" },
           { path, content: "x", encoding: "utf-8" },
@@ -416,11 +472,11 @@ describe("team catalog routes", () => {
       }), auth, "r", d);
       expect(saved.code, path).toBe(40001);
     }
-    const badFile = await handleTeamCatalogUpsert(upsertBody({
+    const badFile = await publishAsAdmin(upsertBody({
       files: [{ path: "SKILL.md", content: "%%%not-base64%%%", encoding: "base64" }],
     }), auth, "r", d);
     expect(badFile.code).toBe(40001);
-    const badZip = await handleTeamCatalogUpsert(upsertBody({
+    const badZip = await publishAsAdmin(upsertBody({
       files: undefined,
       zip_base64: "%%%not-base64%%%",
     }), auth, "r", d);
@@ -430,12 +486,12 @@ describe("team catalog routes", () => {
   it("returns 41301 when a file or a zip entry exceeds the resource limit", async () => {
     const core = limitedCatalogCore();
     const d = deps(serviceFor(), () => core);
-    const saved = await handleTeamCatalogUpsert(upsertBody({
+    const saved = await publishAsAdmin(upsertBody({
       files: [{ path: "SKILL.md", content: "12345", encoding: "utf-8" }],
     }), auth, "r", d);
     expect(saved.code).toBe(41301);
     const zipped = zipSync({ "SKILL.md": strToU8("12345") });
-    const fromZip = await handleTeamCatalogUpsert(upsertBody({
+    const fromZip = await publishAsAdmin(upsertBody({
       files: undefined,
       zip_base64: Buffer.from(zipped).toString("base64"),
     }), auth, "r", d);
@@ -449,7 +505,7 @@ describe("team catalog routes", () => {
       versioning: {} as never,
       getPromptMode: () => "code",
     });
-    const saved = await handleTeamCatalogUpsert(
+    const saved = await publishAsAdmin(
       upsertBody(),
       auth,
       "r",
@@ -458,58 +514,16 @@ describe("team catalog routes", () => {
     expect(saved.code).toBe(50301);
   });
 
-  it("writes when expected_version matches and refuses a stale one with 40901 without writing", async () => {
-    h = createSkillHarness();
-    const d = deps(serviceFor());
-    const created = await handleTeamCatalogUpsert(upsertBody({ expected_version: 0 }), auth, "r", d);
-    expect((created.data as { item: { version: number } }).item.version).toBe(1);
-
-    const exists = await handleTeamCatalogUpsert(upsertBody({ expected_version: 0, files: [skillFile("new")] }), auth, "r", d);
-    expect(exists.code).toBe(40901);
-    expect(exists.data).toEqual({ error_code: "TEAM_CATALOG_VERSION_CONFLICT", current_version: 1 });
-
-    const next = await handleTeamCatalogUpsert(upsertBody({ expected_version: 1, files: [skillFile("v2")] }), auth, "r", d);
-    expect((next.data as { item: { version: number } }).item.version).toBe(2);
-    const stale = await handleTeamCatalogUpsert(upsertBody({ expected_version: 1, files: [skillFile("v3")] }), auth, "r", d);
-    expect(stale.code).toBe(40901);
-    expect(stale.data).toEqual({ error_code: "TEAM_CATALOG_VERSION_CONFLICT", current_version: 2 });
-
-    const got = await handleTeamCatalogGet({ user_key: "key-admin", team_id: "team-1", kind: "skill", name: "demo" }, auth, "r", d);
-    const data = got.data as { item: { version: number }; files: Array<{ content: string }> };
-    expect(data.item.version).toBe(2);
-    expect(Buffer.from(data.files[0]!.content, "base64").toString("utf8")).toBe("v2");
-
-    const bad = await handleTeamCatalogUpsert(upsertBody({ expected_version: -1 }), auth, "r", d);
-    expect(bad.code).toBe(40001);
-  });
-
-  it("lets only one of two concurrent upserts with the same expected_version win", async () => {
-    h = createSkillHarness();
-    const d = deps(serviceFor());
-    await handleTeamCatalogUpsert(upsertBody(), auth, "r", d);
-    const results = await Promise.all([
-      handleTeamCatalogUpsert(upsertBody({ expected_version: 1, files: [skillFile("a")] }), auth, "r", d),
-      handleTeamCatalogUpsert(upsertBody({ expected_version: 1, files: [skillFile("b")] }), auth, "r", d),
-    ]);
-    expect(results.map((res) => res.code).sort()).toEqual([0, 40901]);
-    expect(h.db.prepare("SELECT version FROM team_catalog_items WHERE name='demo'").get()).toEqual({ version: 2 });
-  });
-
   it("refuses a row write in the store when the stored version moved", async () => {
     h = createSkillHarness();
     const d = deps(serviceFor());
-    await handleTeamCatalogUpsert(upsertBody(), auth, "r", d);
+    await publishAsAdmin(upsertBody(), auth, "r", d);
     const row = h.store.getTeamCatalogItem("team-1", "skill", "demo")!;
-    expect(h.store.upsertTeamCatalogItem({ ...row, version: 3, content_hash: "x" })).toBe(false);
-    expect(h.store.upsertTeamCatalogItem({ ...row, item_id: "tcat-other", version: 1, content_hash: "x" })).toBe(false);
+    const seed = (item: typeof row, base: number) => seedTeamCatalogRow(h!.db, h!.store, item, base);
+    expect(seed({ ...row, version: 3, content_hash: "x" }, 1)).toBe(false);
+    expect(seed({ ...row, item_id: "tcat-other", version: 1, content_hash: "x" }, 0)).toBe(false);
     expect(h.store.getTeamCatalogItem("team-1", "skill", "demo")).toMatchObject({ version: 1, content_hash: row.content_hash });
-    expect(h.store.upsertTeamCatalogItem({ ...row, version: 2, content_hash: "y" })).toBe(true);
-  });
-
-  it("returns 401 for a bad user key", async () => {
-    h = createSkillHarness();
-    const saved = await handleTeamCatalogUpsert(upsertBody(), auth, "r", deps(serviceFor({ keys: {} })));
-    expect(saved.code).toBe(401);
+    expect(seed({ ...row, version: 2, content_hash: "y" }, 1)).toBe(true);
   });
 });
 
@@ -664,21 +678,40 @@ describe("team catalog member requests", () => {
     expect(files.map((file) => file.path)).toEqual([".claude-plugin/plugin.json", "bin/run.sh"]);
     expect(files[1]!.is_executable).toBe(true);
 
-    const direct = await handleTeamCatalogUpsert(upsertBody({
+    const direct = await publishAsAdmin(upsertBody({
       kind: "plugin", name: "tool", files: [manifest("admin edit")],
     }), auth, "r", d);
-    expect((direct.data as { item: { version: number; approved_by: string | null } }).item).toMatchObject({ version: 2, approved_by: null });
+    expect((direct.data as { item: { version: number; approved_by: string | null } }).item).toMatchObject({ version: 2, approved_by: "user-admin" });
 
     const next = await submit(d, { base_version: 2, files: [manifest("member edit")] });
     const second = await handleTeamCatalogRequestApprove({ user_key: "key-admin", request_id: next.request_id }, auth, "r", d);
     expect((second.data as { item: { version: number } }).item.version).toBe(3);
   });
 
+  it("lets an admin approve their own request, and the approval makes the next version", async () => {
+    h = createSkillHarness();
+    const d = reqDeps();
+    const first = await submit(d, { user_key: "key-admin", description: "own" });
+    expect(first.submitted_by).toBe("user-admin");
+    const approved = await handleTeamCatalogRequestApprove({ user_key: "key-admin", request_id: first.request_id }, auth, "r", d);
+    expect(approved.code).toBe(0);
+    expect((approved.data as { item: { version: number; updated_by: string; approved_by: string } }).item)
+      .toMatchObject({ version: 1, updated_by: "user-admin", approved_by: "user-admin" });
+
+    const second = await submit(d, { user_key: "key-admin", base_version: 1, files: [manifest("own edit")] });
+    const next = await handleTeamCatalogRequestApprove({ user_key: "key-admin", request_id: second.request_id }, auth, "r", d);
+    expect((next.data as { item: { version: number } }).item.version).toBe(2);
+    expect(h.db.prepare("SELECT version, approved_by FROM team_catalog_versions ORDER BY version").all()).toEqual([
+      { version: 1, approved_by: "user-admin" },
+      { version: 2, approved_by: "user-admin" },
+    ]);
+  });
+
   it("refuses a stale base at submit and at approve without overwriting the catalog", async () => {
     h = createSkillHarness();
     const d = reqDeps();
     const request = await submit(d);
-    await handleTeamCatalogUpsert(upsertBody({ kind: "plugin", name: "tool", files: [manifest("admin first")] }), auth, "r", d);
+    await publishAsAdmin(upsertBody({ kind: "plugin", name: "tool", files: [manifest("admin first")] }), auth, "r", d);
 
     const approve = await handleTeamCatalogRequestApprove({ user_key: "key-admin", request_id: request.request_id }, auth, "r", d);
     expect(approve.code).toBe(40901);
@@ -794,20 +827,18 @@ describe("team catalog member requests", () => {
     h = createSkillHarness();
     const d = reqDeps();
     const plugin = (text: string) => ({ kind: "plugin", name: "tool", files: [manifest(text)] });
-    await handleTeamCatalogUpsert(upsertBody(plugin("one")), auth, "r", d);
-    await handleTeamCatalogUpsert(upsertBody(plugin("two")), auth, "r", d);
+    await publishAsAdmin(upsertBody(plugin("one")), auth, "r", d);
+    await publishAsAdmin(upsertBody(plugin("two")), auth, "r", d);
     const request = await submit(d, { base_version: 2, files: [manifest("member")] });
 
     const del = await handleTeamCatalogDelete({ user_key: "key-admin", team_id: "team-1", kind: "plugin", name: "tool" }, auth, "r", d);
     expect(del.code).toBe(0);
-    const again = await handleTeamCatalogUpsert(upsertBody({ ...plugin("fresh"), expected_version: 0 }), auth, "r", d);
+    const again = await publishAsAdmin(upsertBody(plugin("fresh")), auth, "r", d);
     expect((again.data as { item: ItemView }).item.version).toBe(3);
 
     const approve = await handleTeamCatalogRequestApprove({ user_key: "key-admin", request_id: request.request_id }, auth, "r", d);
     expect(approve.code).toBe(40901);
     expect(approve.data).toMatchObject({ error_code: "TEAM_CATALOG_REQUEST_STALE", current_version: 3 });
-    const old = await handleTeamCatalogUpsert(upsertBody({ ...plugin("late"), expected_version: 2 }), auth, "r", d);
-    expect(old.code).toBe(40901);
   });
 
   it("does not leave a half approval when the commit fails and finishes it on retry", async () => {
@@ -893,7 +924,7 @@ describe("team catalog member requests", () => {
     h = createSkillHarness();
     const d = reqDeps();
     const files = [manifest("same")];
-    await handleTeamCatalogUpsert(upsertBody({ kind: "plugin", name: "tool", description: "same", files }), auth, "r", d);
+    await publishAsAdmin(upsertBody({ kind: "plugin", name: "tool", description: "same", files }), auth, "r", d);
 
     const sameDesc = await submit(d, { base_version: 1, files });
     const first = await handleTeamCatalogRequestApprove({ user_key: "key-admin", request_id: sameDesc.request_id }, auth, "r", d);
@@ -927,10 +958,10 @@ describe("team catalog member requests", () => {
         moved = true;
         const row = {
           item_id: "tcat-race", team_id: "team-1", kind: "plugin" as const, name: "tool", description: "", version: 1,
-          content_hash: "x", file_count: 0, total_bytes: 0, updated_by: "user-admin", approved_by: null,
+          content_hash: "x", file_count: 0, total_bytes: 0, updated_by: "user-admin", approved_by: null, note: "",
           created_at_ms: 1, updated_at_ms: 1, files: [],
         };
-        expect(h!.store.upsertTeamCatalogItem(row)).toBe(true);
+        expect(seedTeamCatalogRow(h!.db, h!.store, row, 0)).toBe(true);
       }
       return out;
     });
@@ -1017,11 +1048,11 @@ describe("team catalog member requests", () => {
     }
     const row = {
       item_id: "tcat-legacy", team_id: "team-1", kind: "plugin" as const, name: "tool", description: "old", version: 1,
-      content_hash: "legacy", file_count: 2, total_bytes: 20, updated_by: "user-admin", approved_by: null,
+      content_hash: "legacy", file_count: 2, total_bytes: 20, updated_by: "user-admin", approved_by: null, note: "",
       created_at_ms: 1, updated_at_ms: 1,
       files: paths.map((path) => ({ path, size_bytes: 10, is_executable: path === paths[1] })),
     };
-    expect(h.store.upsertTeamCatalogItem(row)).toBe(true);
+    expect(seedTeamCatalogRow(h.db, h.store, row, 0)).toBe(true);
     const got = await handleTeamCatalogGet({ user_key: "key-member", team_id: "team-1", kind: "plugin", name: "tool" }, auth, "r", d);
     expect(got.code).toBe(0);
     const files = (got.data as { files: Array<{ path: string; content: string; is_executable: boolean }> }).files;
@@ -1131,7 +1162,7 @@ describe("team catalog member requests", () => {
     const d = reqDeps();
     const noDescManifest = { path: ".claude-plugin/plugin.json", content: JSON.stringify({ name: "p" }), encoding: "utf-8" as const };
     const initialFiles = [noDescManifest, { path: "bin/run.sh", content: "echo v1\n", encoding: "utf-8" as const, is_executable: true }];
-    const up = await handleTeamCatalogUpsert({
+    const up = await publishAsAdmin({
       user_key: "key-admin",
       team_id: "team-1",
       kind: "plugin",
