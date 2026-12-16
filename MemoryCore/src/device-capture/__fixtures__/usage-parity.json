@@ -1,0 +1,105 @@
+{
+  "cases": [
+    {
+      "input": {
+        "input_tokens": 120,
+        "output_tokens": 40,
+        "cache_read_input_tokens": 900,
+        "cache_creation_input_tokens": 30
+      },
+      "expected": {
+        "input": 120,
+        "output": 40,
+        "total": 1090,
+        "cache_read_input_tokens": 900,
+        "cache_creation_input_tokens": 30
+      }
+    },
+    {
+      "input": {
+        "input_tokens": 5,
+        "output_tokens": 7
+      },
+      "expected": {
+        "input": 5,
+        "output": 7,
+        "total": 12
+      }
+    },
+    {
+      "input": {
+        "prompt_tokens": 1000,
+        "completion_tokens": 50,
+        "total_tokens": 1050,
+        "prompt_tokens_details": {
+          "cached_tokens": 600
+        }
+      },
+      "expected": {
+        "input": 400,
+        "output": 50,
+        "total": 1050,
+        "cache_read_input_tokens": 600
+      }
+    },
+    {
+      "input": {
+        "prompt_tokens": 300,
+        "completion_tokens": 20,
+        "prompt_cache_hit_tokens": 100,
+        "prompt_cache_write_tokens": 50
+      },
+      "expected": {
+        "input": 150,
+        "output": 20,
+        "total": 320,
+        "cache_read_input_tokens": 100,
+        "cache_creation_input_tokens": 50
+      }
+    },
+    {
+      "input": {
+        "input_tokens": 10,
+        "output_tokens": 3,
+        "total_tokens": 99
+      },
+      "expected": {
+        "input": 10,
+        "output": 3,
+        "total": 99
+      }
+    },
+    {
+      "input": {
+        "prompt_tokens": 10,
+        "completion_tokens": 1,
+        "cache_read_input_tokens": 500
+      },
+      "expected": {
+        "input": 0,
+        "output": 1,
+        "total": 11,
+        "cache_read_input_tokens": 500
+      }
+    },
+    {
+      "input": {},
+      "expected": {
+        "input": 0,
+        "output": 0,
+        "total": 0
+      }
+    },
+    {
+      "input": {
+        "input_tokens": "12",
+        "output_tokens": null
+      },
+      "expected": {
+        "input": 0,
+        "output": 0,
+        "total": 0
+      }
+    }
+  ]
+}

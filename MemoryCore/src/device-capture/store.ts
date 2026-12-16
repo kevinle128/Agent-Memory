@@ -12,6 +12,9 @@ import type { DeviceLoginKeyring } from "../device-logins/config.js";
 import { openBlob, sealBlob } from "../device-logins/crypto.js";
 import { buildProjectIdentity } from "./project-identity.js";
 
+/** A turn that Langfuse refused this many times (not counting outages) is not sent again. */
+export const LANGFUSE_MAX_TRIES = 5;
+
 export interface CaptureRow {
   seq: number;
   t: number;
@@ -133,7 +136,15 @@ export class DeviceCaptureStore {
         action TEXT NOT NULL, detail TEXT NOT NULL DEFAULT ''
       );
     `);
-    this.addMissingColumns("device_capture_turns", { project: "BLOB" });
+    // Default 1: every turn that exists at upgrade time counts as exported, so there is no backfill and no UPDATE a crash could skip.
+    // markComplete sets 0, so only turns that complete after the upgrade (also the ones open at that time) are pending.
+    this.addMissingColumns("device_capture_turns", {
+      project: "BLOB",
+      langfuse_done: "INTEGER NOT NULL DEFAULT 1",
+      langfuse_tries: "INTEGER NOT NULL DEFAULT 0",
+      langfuse_next_at: "INTEGER NOT NULL DEFAULT 0",
+    });
+    this.db.exec("CREATE INDEX IF NOT EXISTS device_capture_turns_pending_langfuse ON device_capture_turns (ended_at) WHERE complete = 1 AND langfuse_done = 0");
   }
 
   /** Adds the columns a database from an older version lacks. It is safe to run at every start and it keeps all rows. */
@@ -275,7 +286,32 @@ export class DeviceCaptureStore {
   }
 
   markComplete(t: TurnRecord, startSeq: number): void {
-    this.db.prepare("UPDATE device_capture_turns SET complete = 1, start_seq = ? WHERE device_id = ? AND turn_id = ?").run(startSeq, t.deviceId, t.turnId);
+    this.db.prepare("UPDATE device_capture_turns SET complete = 1, start_seq = ?, langfuse_done = 0 WHERE device_id = ? AND turn_id = ?").run(startSeq, t.deviceId, t.turnId);
+  }
+
+  /** Complete turns not yet sent to Langfuse, oldest first: not waiting for a later time and not refused too often. */
+  turnsWithoutLangfuse(limit: number, now: number): TurnRecord[] {
+    return (
+      this.db
+        .prepare("SELECT * FROM device_capture_turns WHERE complete = 1 AND langfuse_done = 0 AND langfuse_next_at <= ? AND langfuse_tries < ? ORDER BY ended_at LIMIT ?")
+        .all(now, LANGFUSE_MAX_TRIES, limit) as Record<string, unknown>[]
+    ).map((r) => this.turnOf(r));
+  }
+
+  setLangfuseDone(t: TurnRecord): void {
+    this.db.prepare("UPDATE device_capture_turns SET langfuse_done = 1 WHERE device_id = ? AND turn_id = ?").run(t.deviceId, t.turnId);
+  }
+
+  /** Langfuse could not be reached: the turn waits until `nextAt` and no try is counted. */
+  deferLangfuse(t: TurnRecord, nextAt: number): void {
+    this.db.prepare("UPDATE device_capture_turns SET langfuse_next_at = ? WHERE device_id = ? AND turn_id = ?").run(nextAt, t.deviceId, t.turnId);
+  }
+
+  /** Langfuse refused the turn: counts one try and returns the tries so far. */
+  addLangfuseTry(t: TurnRecord): number {
+    this.db.prepare("UPDATE device_capture_turns SET langfuse_tries = langfuse_tries + 1 WHERE device_id = ? AND turn_id = ?").run(t.deviceId, t.turnId);
+    const r = this.db.prepare("SELECT langfuse_tries AS n FROM device_capture_turns WHERE device_id = ? AND turn_id = ?").get(t.deviceId, t.turnId) as { n: number } | undefined;
+    return r?.n ?? LANGFUSE_MAX_TRIES;
   }
 
   /** True when the L0 of the turn is written. */
