@@ -51,11 +51,41 @@ export interface TeamCatalogItemSummary {
   updated_by: string;
   /** Team admin who approved the member request behind this version; null for a direct admin upsert. */
   approved_by: string | null;
+  /** The note of the request that created this version; empty when none was given. */
+  note: string;
   created_at_ms: number;
   updated_at_ms: number;
 }
 
 export interface TeamCatalogRecord extends TeamCatalogItemSummary {
+  files: TeamCatalogFileMeta[];
+}
+
+export interface TeamCatalogFileChange {
+  path: string;
+  change: "added" | "modified" | "deleted";
+}
+
+/** What a version looked like when Core created it. `changes` is null on the first row of an item that existed before history was kept. */
+export interface TeamCatalogVersionSummary {
+  item_id: string;
+  team_id: string;
+  kind: TeamCatalogKind;
+  name: string;
+  version: number;
+  content_hash: string;
+  file_count: number;
+  total_bytes: number;
+  description: string;
+  note: string;
+  updated_by: string;
+  approved_by: string | null;
+  request_id: string | null;
+  changes: TeamCatalogFileChange[] | null;
+  created_at_ms: number;
+}
+
+export interface TeamCatalogVersionRecord extends TeamCatalogVersionSummary {
   files: TeamCatalogFileMeta[];
 }
 
@@ -117,6 +147,8 @@ export interface TeamCatalogRequestSummary {
   total_bytes: number;
   /** Catalog version the member started from; 0 when the item did not exist. */
   base_version: number;
+  /** One free-text line the submitter wrote for the admin; empty when none was given. */
+  note: string;
   submitted_by: string;
   submitted_at_ms: number;
   status: TeamCatalogRequestStatus;
@@ -177,6 +209,8 @@ export interface TeamCatalogApprovalCommit {
   /** The row to store. With `advance` it is the next version; without, the stored version gets new attribution only. */
   item: TeamCatalogRecord;
   advance: boolean;
+  /** File changes against the previous version, written to the version row; ignored without `advance`. */
+  changes: TeamCatalogFileChange[];
   request_id: string;
   decided_by: string;
   decided_at_ms: number;
@@ -185,13 +219,10 @@ export interface TeamCatalogApprovalCommit {
 export interface TeamCatalogStore {
   getTeamCatalogItem(teamId: string, kind: TeamCatalogKind, name: string): TeamCatalogRecord | null;
   listTeamCatalogItems(teamIds: string[], kind?: TeamCatalogKind): TeamCatalogRecord[];
-  /**
-   * Insert a new item at `floor + 1` (1 when never deleted), or move an existing row from
-   * `row.version - 1` to `row.version`. When `baseVersion` is given, 0 requires an absent row
-   * and > 0 requires an existing row at `baseVersion`. Returns false and writes nothing on mismatch.
-   */
-  upsertTeamCatalogItem(row: TeamCatalogRecord, baseVersion?: number): boolean;
-  /** Deletes the row and keeps its version as the floor of the name, so a recreated item continues after it. */
+  /** Version rows of one item, newest first. */
+  listTeamCatalogVersions(teamId: string, kind: TeamCatalogKind, name: string, limit: number): TeamCatalogVersionSummary[];
+  getTeamCatalogVersion(teamId: string, kind: TeamCatalogKind, name: string, version: number): TeamCatalogVersionRecord | null;
+  /** Deletes the row and its version rows, and keeps its version as the floor of the name, so a recreated item continues after it. */
   deleteTeamCatalogItem(teamId: string, kind: TeamCatalogKind, name: string): boolean;
   /** Highest version a deleted item of this name reached; 0 when none was deleted. */
   getTeamCatalogVersionFloor(teamId: string, kind: TeamCatalogKind, name: string): number;
@@ -233,7 +264,8 @@ export function asTeamCatalogStore(store: object): TeamCatalogStore | null {
   const methods: Array<keyof TeamCatalogStore> = [
     "getTeamCatalogItem",
     "listTeamCatalogItems",
-    "upsertTeamCatalogItem",
+    "listTeamCatalogVersions",
+    "getTeamCatalogVersion",
     "deleteTeamCatalogItem",
     "getTeamCatalogVersionFloor",
     "getTeamCatalogRequest",
@@ -274,6 +306,26 @@ export function teamCatalogContentHash(files: TeamCatalogBytesFile[]): string {
   return hash.digest("hex");
 }
 
+/**
+ * Path-level changes from the previous version to the next, sorted by path. A file is `modified`
+ * when its bytes or its executable bit differ. Without a previous version every file is `added`.
+ */
+export function teamCatalogFileChanges(
+  previous: TeamCatalogBytesFile[],
+  next: TeamCatalogBytesFile[],
+): TeamCatalogFileChange[] {
+  const before = new Map(previous.map((file) => [file.path, file]));
+  const after = new Map(next.map((file) => [file.path, file]));
+  const changes: TeamCatalogFileChange[] = [];
+  for (const [path, file] of after) {
+    const old = before.get(path);
+    if (!old) changes.push({ path, change: "added" });
+    else if (old.is_executable !== file.is_executable || !old.bytes.equals(file.bytes)) changes.push({ path, change: "modified" });
+  }
+  for (const path of before.keys()) if (!after.has(path)) changes.push({ path, change: "deleted" });
+  return changes.sort((x, y) => (x.path < y.path ? -1 : x.path > y.path ? 1 : 0));
+}
+
 export function teamCatalogSummary(record: TeamCatalogRecord): TeamCatalogItemSummary {
   return {
     item_id: record.item_id,
@@ -287,6 +339,7 @@ export function teamCatalogSummary(record: TeamCatalogRecord): TeamCatalogItemSu
     total_bytes: record.total_bytes,
     updated_by: record.updated_by,
     approved_by: record.approved_by,
+    note: record.note,
     created_at_ms: record.created_at_ms,
     updated_at_ms: record.updated_at_ms,
   };

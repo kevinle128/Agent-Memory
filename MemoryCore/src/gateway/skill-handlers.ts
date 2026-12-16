@@ -25,7 +25,8 @@
  *   其他                       → 50001
  *
  * Team catalog routes add `data.error_code` (stable string) to a refusal:
- *   TEAM_CATALOG_ADMIN_REQUIRED        → 40301 (upsert, delete, request approve/reject/review by a non-admin;
+ *   TEAM_CATALOG_ADMIN_REQUIRED        → 40301 (upsert for every caller, because direct writes are closed;
+ *                                               delete, request approve/reject/review by a non-admin;
  *                                               a member can use team-catalog/request/submit instead)
  *   TEAM_CATALOG_MEMBER_REQUIRED       → 40301 (request submit/list by a non-member)
  *   TEAM_CATALOG_REQUEST_FORBIDDEN     → 40301 (request get/withdraw by someone who is not the submitter or an admin,
@@ -33,7 +34,6 @@
  *   TEAM_CATALOG_REQUEST_NOT_FOUND     → 40401
  *   TEAM_CATALOG_REQUEST_LIMIT         → 42901 (submitter has the maximum of pending requests in the team; data.limit)
  *   TEAM_CATALOG_REQUEST_NOT_PENDING   → 40902 (data.request = current state)
- *   TEAM_CATALOG_VERSION_CONFLICT      → 40901 (upsert expected_version is not the stored version; data.current_version)
  *   TEAM_CATALOG_REQUEST_STALE         → 40901 (request base_version is not the stored version; data.current_version;
  *                                               on approve also data.request, now stale)
  */
@@ -69,7 +69,6 @@ import {
   proposalDecisionRequestSchema,
   localInventoryReplaceSchema,
   localInventoryListSchema,
-  teamCatalogUpsertSchema,
   teamCatalogDeleteSchema,
   teamCatalogListSchema,
   teamCatalogGetSchema,
@@ -2139,36 +2138,19 @@ function catalogFailure(e: unknown, requestId: string, deps: SkillRouterDeps): A
   return errorEnvelope(50001, (e as Error).message ?? "internal error", requestId);
 }
 
+/**
+ * Direct writes are closed: every change goes through a request that an admin approves. The answer
+ * keeps the admin-required code because older plugin builds turn it into a change request.
+ */
 export async function handleTeamCatalogUpsert(
-  body: unknown,
-  auth: V2AuthContext,
+  _body: unknown,
+  _auth: V2AuthContext,
   requestId: string,
-  deps: SkillRouterDeps,
+  _deps: SkillRouterDeps,
 ): Promise<ApiResponseEnvelope> {
-  const parsed = teamCatalogUpsertSchema.safeParse(body);
-  if (!parsed.success) return errorEnvelope(40001, formatZodErr(parsed.error), requestId);
-  const caller = await resolveCatalogUser(parsed.data.user_key, auth, deps, requestId);
-  if (!caller.ok) return caller.envelope;
-  if (!(await catalogWriteAllowed(caller.meta, caller.userId, caller.isSystemAdmin, parsed.data.team_id))) {
-    return adminRequired(requestId);
-  }
-  const loaded = await resolveInventoryCore(auth, deps, requestId);
-  if (!loaded.ok) return loaded.envelope;
-  try {
-    const result = await loaded.core.upsertTeamCatalog({
-      team_id: parsed.data.team_id,
-      kind: parsed.data.kind,
-      name: parsed.data.name,
-      description: parsed.data.description,
-      updated_by: caller.userId,
-      expected_version: parsed.data.expected_version,
-      files: parsed.data.files,
-      zip_base64: parsed.data.zip_base64,
-    });
-    return successEnvelope(result, requestId);
-  } catch (e) {
-    return catalogFailure(e, requestId, deps);
-  }
+  return errorEnvelope(40301, "direct catalog writes are closed; submit a change request", requestId, {
+    error_code: "TEAM_CATALOG_ADMIN_REQUIRED",
+  });
 }
 
 export async function handleTeamCatalogDelete(
