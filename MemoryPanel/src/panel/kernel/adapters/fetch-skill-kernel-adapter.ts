@@ -17,6 +17,7 @@ export const CATALOG_TRANSFER_TIMEOUT_MS = 60_000;
 const CATALOG_TRANSFER_ACTIONS = new Set([
   'team-catalog/upsert',
   'team-catalog/get',
+  'team-catalog/history/get',
   'team-catalog/request/submit',
   'team-catalog/request/get',
   'team-catalog/request/approve',

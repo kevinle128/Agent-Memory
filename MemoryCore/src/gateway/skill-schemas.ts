@@ -563,6 +563,8 @@ export const teamCatalogRequestSubmitSchema = z.object({
   }),
   description: z.string().max(4096).optional(),
   base_version: z.number().int().min(0).optional(),
+  /** Why the package changed; shown in the version history. */
+  note: z.string().max(1000).optional(),
   files: z.array(teamCatalogFileSchema).optional(),
   zip_base64: z.string().optional(),
 }).strict().superRefine((value, ctx) => {
@@ -572,6 +574,14 @@ export const teamCatalogRequestSubmitSchema = z.object({
     ctx.addIssue({ code: z.ZodIssueCode.custom, message: "provide exactly one of files or zip_base64" });
   }
 });
+
+export const teamCatalogHistoryListSchema = teamCatalogDeleteSchema.extend({
+  limit: z.number().int().min(1).max(200).optional(),
+}).strict();
+
+export const teamCatalogHistoryGetSchema = teamCatalogDeleteSchema.extend({
+  version: z.number().int().min(1),
+}).strict();
 
 export const teamCatalogRequestListSchema = z.object({
   user_key: z.string().min(1).max(512),
@@ -594,6 +604,8 @@ export type TeamCatalogUpsertRequest = z.infer<typeof teamCatalogUpsertSchema>;
 export type TeamCatalogDeleteRequest = z.infer<typeof teamCatalogDeleteSchema>;
 export type TeamCatalogListRequest = z.infer<typeof teamCatalogListSchema>;
 export type TeamCatalogGetRequest = z.infer<typeof teamCatalogGetSchema>;
+export type TeamCatalogHistoryListRequest = z.infer<typeof teamCatalogHistoryListSchema>;
+export type TeamCatalogHistoryGetRequest = z.infer<typeof teamCatalogHistoryGetSchema>;
 
 const usageEventSchema = z.object({
   event_id: z.string().optional().superRefine((value, ctx) => {

@@ -20,6 +20,8 @@ import { PLUGIN_MANIFEST_PATHS, TeamCatalogError, teamCatalogFileKey } from "../
 import {
   handleTeamCatalogDelete,
   handleTeamCatalogGet,
+  handleTeamCatalogHistoryGet,
+  handleTeamCatalogHistoryList,
   handleTeamCatalogList,
   handleTeamCatalogRequestApprove,
   handleTeamCatalogRequestGet,
@@ -1221,5 +1223,125 @@ describe("team catalog member requests", () => {
     const after = await h.core.getTeamCatalogRequest(request.request_id);
     expect(after?.request.status).toBe("withdrawn");
     expect(after?.files).toEqual([]);
+  });
+});
+
+describe("team catalog history routes", () => {
+  const keys = {
+    "key-admin": { userId: "user-admin" },
+    "key-member": { userId: "user-member" },
+    "key-out": { userId: "user-out" },
+  };
+  const members = {
+    "team-1:user-admin": { status: "active", role: "admin" },
+    "team-1:user-member": { status: "active", role: "member" },
+  };
+  const item = { team_id: "team-1", kind: "plugin", name: "tool" };
+
+  function manifest(description: string) {
+    return { path: ".claude-plugin/plugin.json", content: JSON.stringify({ name: "p", description }), encoding: "utf-8" as const };
+  }
+
+  type Row = { version: number; note: string; changes: Array<{ path: string; change: string }> | null; request_id: string | null };
+
+  /** Submit as the member and approve as the admin, `count` times. Each version writes `a.txt` as `text<n>`. */
+  async function publishVersions(d: SkillRouterDeps, count: number, note = "") {
+    for (let n = 1; n <= count; n += 1) {
+      const submitted = await handleTeamCatalogRequestSubmit({
+        user_key: "key-member", ...item, base_version: n - 1, note,
+        files: [manifest("d"), { path: "a.txt", content: `text${n}`, encoding: "utf-8" }],
+      }, auth, "r", d);
+      expect(submitted.code, JSON.stringify(submitted)).toBe(0);
+      const requestId = (submitted.data as { request: { request_id: string } }).request.request_id;
+      const done = await handleTeamCatalogRequestApprove({ user_key: "key-admin", request_id: requestId }, auth, "r", d);
+      expect(done.code, JSON.stringify(done)).toBe(0);
+    }
+  }
+
+  it("registers the two history routes", () => {
+    const table = makeSkillRouteTable();
+    expect(table["/v3/skill/team-catalog/history/list"]).toBeTypeOf("function");
+    expect(table["/v3/skill/team-catalog/history/get"]).toBeTypeOf("function");
+  });
+
+  it("lists versions newest first for a member, honors the limit, and refuses a non-member", async () => {
+    h = createSkillHarness();
+    const d = deps(serviceFor({ keys, members }));
+    await publishVersions(d, 3);
+
+    const all = await handleTeamCatalogHistoryList({ user_key: "key-member", ...item }, auth, "r", d);
+    expect(all.code).toBe(0);
+    const rows = (all.data as { versions: Row[] }).versions;
+    expect(rows.map((row) => row.version)).toEqual([3, 2, 1]);
+    expect(rows[0]).toMatchObject({
+      updated_by: "user-member", approved_by: "user-admin", file_count: 2,
+      changes: [{ path: "a.txt", change: "modified" }],
+    });
+    expect(rows[0]).not.toHaveProperty("item_id");
+
+    const limited = await handleTeamCatalogHistoryList({ user_key: "key-member", ...item, limit: 2 }, auth, "r", d);
+    expect((limited.data as { versions: Row[] }).versions.map((row) => row.version)).toEqual([3, 2]);
+
+    const outsider = await handleTeamCatalogHistoryList({ user_key: "key-out", ...item }, auth, "r", d);
+    expect(outsider.code).toBe(40301);
+    expect((await handleTeamCatalogHistoryList({ user_key: "key-member", ...item, limit: 201 }, auth, "r", d)).code).toBe(40001);
+  });
+
+  it("answers null changes for a version that existed before history was kept", async () => {
+    h = createSkillHarness();
+    const d = deps(serviceFor({ keys, members }));
+    await publishVersions(d, 1);
+    h.db.prepare("UPDATE team_catalog_versions SET changes_json=NULL").run();
+    const res = await handleTeamCatalogHistoryList({ user_key: "key-member", ...item }, auth, "r", d);
+    expect((res.data as { versions: Row[] }).versions).toMatchObject([{ version: 1, changes: null }]);
+  });
+
+  it("returns the bytes of an old version after a newer one was approved", async () => {
+    h = createSkillHarness();
+    const d = deps(serviceFor({ keys, members }));
+    await publishVersions(d, 2);
+
+    const res = await handleTeamCatalogHistoryGet({ user_key: "key-member", ...item, version: 1 }, auth, "r", d);
+    expect(res.code).toBe(0);
+    const data = res.data as { version: Row & { file_count: number }; files: Array<{ path: string; content: string; encoding: string; size_bytes: number; is_executable: boolean }> };
+    expect(data.version.version).toBe(1);
+    expect(data.files).toHaveLength(data.version.file_count);
+    const text = data.files.find((file) => file.path === "a.txt")!;
+    expect(text).toMatchObject({ encoding: "base64", size_bytes: 5, is_executable: false });
+    expect(Buffer.from(text.content, "base64").toString("utf8")).toBe("text1");
+  });
+
+  it("answers 40401 for an unknown version and 40301 for a non-member", async () => {
+    h = createSkillHarness();
+    const d = deps(serviceFor({ keys, members }));
+    await publishVersions(d, 1);
+    const missing = await handleTeamCatalogHistoryGet({ user_key: "key-member", ...item, version: 9 }, auth, "r", d);
+    expect(missing.code).toBe(40401);
+    expect(missing.message).toBe("team catalog version not found");
+    const outsider = await handleTeamCatalogHistoryGet({ user_key: "key-out", ...item, version: 1 }, auth, "r", d);
+    expect(outsider.code).toBe(40301);
+    expect((await handleTeamCatalogHistoryGet({ user_key: "key-member", ...item, version: 0 }, auth, "r", d)).code).toBe(40001);
+  });
+
+  it("accepts a note of 1000 characters, refuses 1001, and keeps the note on the request and the version", async () => {
+    h = createSkillHarness();
+    const d = deps(serviceFor({ keys, members }));
+    const body = (note: string) => ({
+      user_key: "key-member", ...item, note,
+      files: [manifest("d"), { path: "a.txt", content: "x", encoding: "utf-8" }],
+    });
+    const tooLong = await handleTeamCatalogRequestSubmit(body("n".repeat(1001)), auth, "r", d);
+    expect(tooLong.code).toBe(40001);
+
+    const note = "n".repeat(1000);
+    const ok = await handleTeamCatalogRequestSubmit(body(note), auth, "r", d);
+    expect(ok.code).toBe(0);
+    const requestId = (ok.data as { request: { request_id: string } }).request.request_id;
+    const got = await handleTeamCatalogRequestGet({ user_key: "key-admin", request_id: requestId }, auth, "r", d);
+    expect((got.data as { request: { note: string } }).request.note).toBe(note);
+
+    await handleTeamCatalogRequestApprove({ user_key: "key-admin", request_id: requestId }, auth, "r", d);
+    const history = await handleTeamCatalogHistoryList({ user_key: "key-member", ...item }, auth, "r", d);
+    expect((history.data as { versions: Row[] }).versions[0]).toMatchObject({ note, request_id: requestId });
   });
 });

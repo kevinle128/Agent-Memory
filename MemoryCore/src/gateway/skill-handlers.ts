@@ -31,6 +31,7 @@
  *   TEAM_CATALOG_MEMBER_REQUIRED       → 40301 (request submit/list by a non-member)
  *   TEAM_CATALOG_REQUEST_FORBIDDEN     → 40301 (request get/withdraw by someone who is not the submitter or an admin,
  *                                               or whose active membership of the request's team ended)
+ *   (history/list and history/get answer a non-member with the same 40301 as get; an unknown version is 40401)
  *   TEAM_CATALOG_REQUEST_NOT_FOUND     → 40401
  *   TEAM_CATALOG_REQUEST_LIMIT         → 42901 (submitter has the maximum of pending requests in the team; data.limit)
  *   TEAM_CATALOG_REQUEST_NOT_PENDING   → 40902 (data.request = current state)
@@ -72,6 +73,8 @@ import {
   teamCatalogDeleteSchema,
   teamCatalogListSchema,
   teamCatalogGetSchema,
+  teamCatalogHistoryListSchema,
+  teamCatalogHistoryGetSchema,
   teamCatalogRequestSubmitSchema,
   teamCatalogRequestListSchema,
   teamCatalogRequestIdBodySchema,
@@ -83,7 +86,7 @@ import type { ApiResponseEnvelope, V2AuthContext } from "./v2-schemas.js";
 import { authenticateV3 } from "../metadata/router/auth.js";
 import { SkillApprovalRequiredError, SkillCoreError, type SkillCore } from "../core/skill/skill-core.js";
 import { SkillResourceError } from "../core/skill/skill-resource-store.js";
-import { TeamCatalogError } from "../core/skill/team-catalog.js";
+import { TeamCatalogError, type TeamCatalogVersionSummary } from "../core/skill/team-catalog.js";
 import type { SkillChangeProposal } from "../core/skill/skill-proposal-types.js";
 import type { SkillExtractor } from "../core/skill/skill-extractor.js";
 import type { Logger } from "../core/types.js";
@@ -2242,9 +2245,74 @@ export async function handleTeamCatalogGet(
   }
 }
 
+/** The public shape of a version row: the item key is already in the request, `item_id` is internal. */
+function historyVersionRow({ item_id: _itemId, team_id: _teamId, kind: _kind, name: _name, ...row }: TeamCatalogVersionSummary) {
+  return row;
+}
+
+/** `POST /v3/skill/team-catalog/history/list` — version rows of one item, newest first, for any active team member. */
+export async function handleTeamCatalogHistoryList(
+  body: unknown,
+  auth: V2AuthContext,
+  requestId: string,
+  deps: SkillRouterDeps,
+): Promise<ApiResponseEnvelope> {
+  const parsed = teamCatalogHistoryListSchema.safeParse(body);
+  if (!parsed.success) return errorEnvelope(40001, formatZodErr(parsed.error), requestId);
+  const caller = await resolveCatalogUser(parsed.data.user_key, auth, deps, requestId);
+  if (!caller.ok) return caller.envelope;
+  if (!(await catalogReadAllowed(caller.meta, caller.userId, caller.isSystemAdmin, parsed.data.team_id))) {
+    return errorEnvelope(40301, "team catalog read requires an active team member", requestId);
+  }
+  const loaded = await resolveInventoryCore(auth, deps, requestId);
+  if (!loaded.ok) return loaded.envelope;
+  try {
+    const versions = loaded.core.listTeamCatalogVersions({
+      team_id: parsed.data.team_id,
+      kind: parsed.data.kind,
+      name: parsed.data.name,
+      limit: parsed.data.limit ?? DEFAULT_HISTORY_LIST_LIMIT,
+    });
+    return successEnvelope({ versions: versions.map(historyVersionRow) }, requestId);
+  } catch (e) {
+    return catalogFailure(e, requestId, deps);
+  }
+}
+
+/** `POST /v3/skill/team-catalog/history/get` — one version with its files, for any active team member. */
+export async function handleTeamCatalogHistoryGet(
+  body: unknown,
+  auth: V2AuthContext,
+  requestId: string,
+  deps: SkillRouterDeps,
+): Promise<ApiResponseEnvelope> {
+  const parsed = teamCatalogHistoryGetSchema.safeParse(body);
+  if (!parsed.success) return errorEnvelope(40001, formatZodErr(parsed.error), requestId);
+  const caller = await resolveCatalogUser(parsed.data.user_key, auth, deps, requestId);
+  if (!caller.ok) return caller.envelope;
+  if (!(await catalogReadAllowed(caller.meta, caller.userId, caller.isSystemAdmin, parsed.data.team_id))) {
+    return errorEnvelope(40301, "team catalog read requires an active team member", requestId);
+  }
+  const loaded = await resolveInventoryCore(auth, deps, requestId);
+  if (!loaded.ok) return loaded.envelope;
+  try {
+    const result = await loaded.core.getTeamCatalogVersion({
+      team_id: parsed.data.team_id,
+      kind: parsed.data.kind,
+      name: parsed.data.name,
+      version: parsed.data.version,
+    });
+    if (!result) return errorEnvelope(40401, "team catalog version not found", requestId);
+    return successEnvelope({ version: historyVersionRow(result.version), files: result.files }, requestId);
+  } catch (e) {
+    return catalogFailure(e, requestId, deps);
+  }
+}
+
 // ─── Member requests: a member stages a plugin, a team admin approves or rejects it ───
 
 const DEFAULT_REQUEST_LIST_LIMIT = 50;
+const DEFAULT_HISTORY_LIST_LIMIT = 50;
 
 function memberRequired(requestId: string): ApiResponseEnvelope {
   return errorEnvelope(40301, "team catalog request requires an active team member", requestId, {
@@ -2312,6 +2380,7 @@ export async function handleTeamCatalogRequestSubmit(
       name: parsed.data.name,
       description: parsed.data.description,
       base_version: parsed.data.base_version ?? 0,
+      note: parsed.data.note,
       submitted_by: caller.userId,
       files: parsed.data.files,
       zip_base64: parsed.data.zip_base64,
@@ -2576,6 +2645,8 @@ export function makeSkillRouteTable(): Record<string, SkillHandler> {
     "/v3/skill/team-catalog/delete": handleTeamCatalogDelete,
     "/v3/skill/team-catalog/list": handleTeamCatalogList,
     "/v3/skill/team-catalog/get": handleTeamCatalogGet,
+    "/v3/skill/team-catalog/history/list": handleTeamCatalogHistoryList,
+    "/v3/skill/team-catalog/history/get": handleTeamCatalogHistoryGet,
     "/v3/skill/team-catalog/request/submit": handleTeamCatalogRequestSubmit,
     "/v3/skill/team-catalog/request/list": handleTeamCatalogRequestList,
     "/v3/skill/team-catalog/request/get": handleTeamCatalogRequestGet,
