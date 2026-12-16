@@ -150,7 +150,7 @@ describe("WebhookDeliveryWorker", () => {
         session_id: "s-1",
         task_id: ctx.taskId,
         task_key: "NT-42",
-        user: { email: "mem@example.com", name: "Mem Ber", vtc_user_id: "vtc-77" },
+        user: { email: "mem@example.com", name: "Mem Ber", username: "member", vtc_user_id: "vtc-77" },
         state: "active",
         turns: 0,
         ended_at: null,
