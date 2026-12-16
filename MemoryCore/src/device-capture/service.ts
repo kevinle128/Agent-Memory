@@ -9,7 +9,9 @@
 
 import { createHash } from "node:crypto";
 import { parseExchanges, type ExchangeRaw } from "./parse.js";
-import { DeviceCaptureStore, type CaptureRow, type CaptureTurnMark, type TurnRecord } from "./store.js";
+import { buildTurnPayload, groupByExchange } from "./langfuse-trace.js";
+import type { LangfuseSender } from "./langfuse-export.js";
+import { DeviceCaptureStore, LANGFUSE_MAX_TRIES, type CaptureRow, type CaptureTurnMark, type TurnRecord } from "./store.js";
 
 export type { CaptureRow, CaptureTurnMark } from "./store.js";
 
@@ -67,11 +69,19 @@ export interface DeviceCaptureDeps {
   log: { info(msg: string): void; warn(msg: string): void };
   /** Turns per retention step (1000). */
   retentionBatch?: number;
+  /** Sends each completed turn to Langfuse as it was received. Without it nothing is sent. */
+  langfuse?: LangfuseSender;
 }
 
 const MAX_ROWS = 5000;
 const MAX_MARKS = 500;
 const DAY_MS = 86_400_000;
+/** A pass sends at most this many turns and this many bytes (the first turn of a pass goes whole, however large). */
+const LANGFUSE_PASS_TURNS = 50;
+const LANGFUSE_PASS_BYTES = 32 * 1024 * 1024;
+/** After Langfuse could not be reached, no pass asks it again for this long. */
+const LANGFUSE_BACKOFF_MS = 2 * 60_000;
+const LANGFUSE_TICK_MS = 5 * 60_000;
 /** One answer of history or export stays under this many bytes (the first turn goes whole, however large). */
 const MAX_REPLY_BYTES = 8 * 1024 * 1024;
 
@@ -108,10 +118,8 @@ const l0Id = (device: string, session: string, turn: string, index: number) =>
 
 /** The exchanges of a run of rows, in the order they began. */
 function exchangesOf(rows: CaptureRow[]): ExchangeRaw[] {
-  const groups = new Map<string, CaptureRow[]>();
-  for (const r of rows) if (r.ex) (groups.get(r.ex) ?? groups.set(r.ex, []).get(r.ex)!).push(r);
   const out: ExchangeRaw[] = [];
-  for (const group of groups.values()) {
+  for (const group of groupByExchange(rows)) {
     const tool = group.find((r) => r.tool)?.tool;
     if (!tool) continue;
     const x: ExchangeRaw = { tool, c2s: [], s2c: [], c2sSeq: [], s2cSeq: [] };
@@ -134,6 +142,10 @@ export class DeviceCaptureService {
   private timer: NodeJS.Timeout | undefined;
   /** Turns whose L0 is being written now: a second writer (an upload, the retry tick) skips them. */
   private readonly inFlight = new Set<string>();
+  private langfuseTimer: NodeJS.Timeout | undefined;
+  /** The pass that runs now: a second ask joins it instead of starting another. */
+  private langfuseRun: Promise<void> | undefined;
+  private langfuseBlockedUntil = 0;
 
   constructor(private readonly d: DeviceCaptureDeps) {}
 
@@ -161,6 +173,8 @@ export class DeviceCaptureService {
     const completed = ready.length;
     // A turn whose L0 could not be written (the store was busy, the owner had no default yet) is tried again with every upload.
     await this.retryPending(tried).catch(() => 0);
+    // Last, so the upload never waits for Langfuse and building a turn does not run before the reply is made.
+    if (completed > 0) this.triggerLangfuse();
     return { duplicate: false, stored: result.stored, turnsCompleted: completed, through: result.through };
   }
 
@@ -185,17 +199,25 @@ export class DeviceCaptureService {
     }
   }
 
+  /**
+   * The rows of a turn. A socket that began in an earlier turn is read from its upgrade on (the deflate context runs from its
+   * first frame); only the requests after startSeq belong to this turn.
+   */
+  private rowsForTurn(turn: TurnRecord): CaptureRow[] {
+    const { store } = this.d;
+    const turnRows = store.rowsOfTurn(turn, turn.startSeq);
+    const sockets = [...new Set(turnRows.filter((r) => r.kind === "ws-frame" && r.ex).map((r) => r.ex!))];
+    const earlier = store.rowsOfExchanges(turn, sockets, turn.startSeq);
+    return earlier.length > 0 ? [...earlier, ...turnRows] : turnRows;
+  }
+
   private async writeL0Once(turn: TurnRecord): Promise<boolean> {
     const { store, sink } = this.d;
     // Another caller may have finished this turn since the list was read.
     if (store.isL0Done(turn)) return false;
     const identity = await this.d.resolveIdentity(turn.userId);
     if (!identity) return false;
-    const turnRows = store.rowsOfTurn(turn, turn.startSeq);
-    // A socket that began in an earlier turn is read from its upgrade on; only the requests after startSeq give L0 rows.
-    const sockets = [...new Set(turnRows.filter((r) => r.kind === "ws-frame" && r.ex).map((r) => r.ex!))];
-    const earlier = store.rowsOfExchanges(turn, sockets, turn.startSeq);
-    const rows = earlier.length > 0 ? [...earlier, ...turnRows] : turnRows;
+    const rows = this.rowsForTurn(turn);
     const messages: { role: "user" | "assistant"; content: string }[] = [];
     let human = "";
     for (const x of exchangesOf(rows)) {
@@ -224,6 +246,65 @@ export class DeviceCaptureService {
     const rounds = messages.filter((m) => m.role === "user").length;
     if (rounds > 0) await this.d.afterL0?.({ sessionId: turn.sessionId, teamId: identity.teamId, agentId: identity.agentId, userId: turn.userId, rounds }).catch(() => undefined);
     return true;
+  }
+
+  // ── Langfuse export ──────────────────────────────────────────────────────────────────────────
+
+  private triggerLangfuse(): void {
+    if (!this.d.langfuse) return;
+    setImmediate(() => void this.exportPass().catch(() => undefined));
+  }
+
+  /**
+   * Sends complete turns that Langfuse does not have yet, oldest first, one at a time. It does not depend on the L0 or on the
+   * owner's session default. A pass that is asked while one runs joins the running one. Resolves when the pass is over.
+   */
+  exportPass(): Promise<void> {
+    if (!this.d.langfuse) return Promise.resolve();
+    this.langfuseRun ??= this.runLangfuse(this.d.langfuse).finally(() => {
+      this.langfuseRun = undefined;
+    });
+    return this.langfuseRun;
+  }
+
+  private async runLangfuse(sender: LangfuseSender): Promise<void> {
+    const { store, log } = this.d;
+    try {
+      if (this.d.now() < this.langfuseBlockedUntil) return;
+      let tried = 0;
+      let bytes = 0;
+      for (const turn of store.turnsWithoutLangfuse(LANGFUSE_PASS_TURNS, this.d.now())) {
+        let json: string;
+        try {
+          json = (await buildTurnPayload(turn, groupByExchange(this.rowsForTurn(turn)))).json;
+        } catch (e) {
+          // Rows that cannot be opened stay unreadable: it counts like a refusal.
+          this.refused(turn, 0, `unreadable: ${(e as Error).name}`);
+          continue;
+        }
+        if (tried > 0 && bytes + json.length > LANGFUSE_PASS_BYTES) break;
+        tried += 1;
+        bytes += json.length;
+        const r = await sender.send(json);
+        if (r.outcome === "sent") store.setLangfuseDone(turn);
+        else if (r.outcome === "permanent") this.refused(turn, json.length, `HTTP ${r.status}`);
+        else {
+          // Langfuse is down or the keys are wrong: nothing is lost, the turn waits and no try is counted.
+          const next = this.d.now() + LANGFUSE_BACKOFF_MS;
+          store.deferLangfuse(turn, next);
+          this.langfuseBlockedUntil = next;
+          log.warn(`device-capture: Langfuse export waits (${r.status ? `HTTP ${r.status}` : (r.error ?? "error")})`);
+          break;
+        }
+      }
+    } catch (e) {
+      log.warn(`device-capture: Langfuse export failed: ${(e as Error).name}`);
+    }
+  }
+
+  private refused(turn: TurnRecord, size: number, why: string): void {
+    const tries = this.d.store.addLangfuseTry(turn);
+    if (tries >= LANGFUSE_MAX_TRIES) this.d.log.warn(`device-capture: Langfuse refused turn ${turn.turnId} ${tries} times (${why}, ${size} bytes); it is not sent again`);
   }
 
   // ── reads: the owner's, each one audited (the log holds counts, never content) ──────────────────
@@ -312,10 +393,18 @@ export class DeviceCaptureService {
     tick();
     this.timer = setInterval(tick, everyMs);
     this.timer.unref?.();
+    if (this.d.langfuse) {
+      // Turns that were complete when Core stopped, and turns that no upload comes to send, still go up.
+      this.triggerLangfuse();
+      this.langfuseTimer = setInterval(() => this.triggerLangfuse(), LANGFUSE_TICK_MS);
+      this.langfuseTimer.unref?.();
+    }
   }
 
   stop(): void {
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
+    if (this.langfuseTimer) clearInterval(this.langfuseTimer);
+    this.langfuseTimer = undefined;
   }
 }

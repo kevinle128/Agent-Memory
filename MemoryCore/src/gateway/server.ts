@@ -71,6 +71,7 @@ import type { V2RouterDeps } from "./v2-router.js";
 import { handleV3MetaRoute, V3_PREFIX } from "../metadata/router/v3-meta-router.js";
 import { deviceLoginsFlagOn, poolPortOf, readDeviceLoginConfig, startDeviceLogins, type DeviceLoginService } from "../device-logins/index.js";
 import { DeviceCaptureService } from "../device-capture/service.js";
+import { createLangfuseSender } from "../device-capture/langfuse-export.js";
 import { DeviceCaptureStore, captureDbPath } from "../device-capture/store.js";
 import { DEVICE_HTTP_PREFIX, DeviceGateway } from "../device-logins/gateway-glue.js";
 import { handleV3TaskSourceRoute } from "../metadata/router/v3-task-source-router.js";
@@ -938,6 +939,8 @@ export class TdaiGateway {
       },
       now: Date.now,
       log: this.logger,
+      // The history goes to Langfuse as it was received; it needs no L0 and no session default. Off without host and keys.
+      langfuse: createLangfuseSender(this.config.observability.langfuse) ?? undefined,
     });
     capture.startRetention();
     this.deviceCapture = capture;
