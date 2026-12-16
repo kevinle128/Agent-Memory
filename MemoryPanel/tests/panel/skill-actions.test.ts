@@ -16,6 +16,8 @@ describe('skill action allowlist', () => {
     'team-catalog/delete',
     'team-catalog/list',
     'team-catalog/get',
+    'team-catalog/history/list',
+    'team-catalog/history/get',
     'team-catalog/request/submit',
     'team-catalog/request/list',
     'team-catalog/request/get',
