@@ -21,7 +21,7 @@ export interface SessionUpsertedPayload {
     session_id: string;
     task_id: string;
     task_key: string | null;
-    user: { email: string | null; name: string; vtc_user_id?: string };
+    user: { email: string | null; name: string; username: string; vtc_user_id?: string };
     harness: string | null;
     repo: string | null;
     state: TaskSessionEntity["state"];
@@ -52,6 +52,8 @@ export function buildSessionUpsertedPayload(args: {
       user: {
         email: user.email ?? null,
         name: user.display_name ?? user.username,
+        // Plane matches users who did not sign in with VTC by this Agent-Memory username.
+        username: user.username,
         // Plane can match the user by this id when the user signed in with VTC; other users have none.
         ...(user.auth_provider === VTC_AUTH_PROVIDER ? { vtc_user_id: user.external_id } : {}),
       },

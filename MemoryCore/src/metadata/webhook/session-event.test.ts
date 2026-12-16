@@ -31,7 +31,7 @@ describe("buildSessionUpsertedPayload", () => {
         session_id: "agent-1",
         task_id: "0b1c6f0e-1111-4222-8333-444455556666",
         task_key: "NT-42",
-        user: { email: "a@example.com", name: "Ann" },
+        user: { email: "a@example.com", name: "Ann", username: "ann" },
         harness: "Claude Code",
         repo: "WAL",
         state: "active",
@@ -51,7 +51,7 @@ describe("buildSessionUpsertedPayload", () => {
       task,
       user: { ...localUser, email: undefined, display_name: null },
     });
-    expect(body.session.user).toEqual({ email: null, name: "ann" });
+    expect(body.session.user).toEqual({ email: null, name: "ann", username: "ann" });
   });
 
   it("adds vtc_user_id only for a user who signed in with VTC", () => {
@@ -61,7 +61,7 @@ describe("buildSessionUpsertedPayload", () => {
       task,
       user: { ...localUser, auth_provider: "vtc-sso", external_id: "vtc-1234" },
     });
-    expect(vtc.session.user).toEqual({ email: "a@example.com", name: "Ann", vtc_user_id: "vtc-1234" });
+    expect(vtc.session.user).toEqual({ email: "a@example.com", name: "Ann", username: "ann", vtc_user_id: "vtc-1234" });
     const other = buildSessionUpsertedPayload({ eventId: "ev-1", session, task, user: { ...localUser, auth_provider: "woa" } });
     expect(other.session.user).not.toHaveProperty("vtc_user_id");
   });
