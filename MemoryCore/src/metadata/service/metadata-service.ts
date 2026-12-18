@@ -3198,7 +3198,9 @@ export class MetadataService {
         const current = await this.store.getSubscriptionAccount(accountId);
         if (!current) return { ok: false, reason: "account_not_found" };
         if (tokenFingerprint(current.access_token, current.refresh_token) !== heldFingerprint) return { ok: false, reason: "login_changed" };
-        const kept = refusedTokenKept(current.last_error, next.access_token);
+        // A pair that keeps the refused access token, or a repeat of that result once it set `auth_error`.
+        const kept = refusedTokenKept(current.last_error, next.access_token)
+          || (current.status === "auth_error" && current.last_error === RELOGIN_NEEDED && next.access_token === current.access_token);
         try {
           const account = await this.store.updateSubscriptionAccount(accountId, {
             access_token: next.access_token,

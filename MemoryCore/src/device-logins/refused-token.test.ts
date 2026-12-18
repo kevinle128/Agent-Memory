@@ -105,6 +105,24 @@ describe("a provider 401 on a pool account", () => {
     expect((await useOf(ctx.d1)).account).toBe(C);
   });
 
+  it("keeps the new-login need when the same refresh result with the unchanged token pair arrives again", async () => {
+    const ctx = await bound({ access: "sk-ant-oat01-t1", refresh: "sk-ant-ort01-t1" });
+    await refuse(ctx, A);
+    const cmd = refreshNow(await ctx.d1.waitFor("refresh-now"));
+    const done = { type: "refresh-done", lease_id: cmd.lease_id, base_version: cmd.version, blob: claudeBlob(Date.now() + 16 * HOUR, "t1") } as const;
+
+    ctx.d1.send(done);
+    await ctx.d1.waitFor("ack");
+    expect(ctx.account(A)).toMatchObject({ status: "auth_error", last_error: "re-login needed" });
+    const replies = () => ctx.d1.frames.filter((f) => f.type === "ack" || f.type === "rejected" || f.type === "error");
+    const before = replies().length;
+    ctx.d1.send(done);
+    await vi.waitFor(() => expect(replies().length).toBeGreaterThan(before));
+    expect(replies().at(-1)).toMatchObject({ type: "ack", account: A });
+
+    expect(ctx.account(A)).toMatchObject({ status: "auth_error", last_error: "re-login needed" });
+  });
+
   it("needs a new login at once, without a refresh lease, when the account has no refresh token", async () => {
     const ctx = await bound({ refresh: "" });
     await refuse(ctx, A);

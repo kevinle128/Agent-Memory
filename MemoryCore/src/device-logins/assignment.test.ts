@@ -598,3 +598,26 @@ describe("an account whose token the provider refused", () => {
     expect(t.assigner.usable(t.store.getAccount(MARKED)!)).toBe(true);
   });
 });
+
+describe("the exhausted fallback for a device above the User limit", () => {
+  const MARKED = "claude:marked@x.com";
+  const LATER = "claude:later@x.com";
+
+  it("skips an exhausted account whose token the provider refused, even when it frees up first", async () => {
+    const t = await build();
+    await t.add(MARKED);
+    await t.add(LATER);
+    t.exhaust(MARKED, t.clock.now + HOUR);
+    t.exhaust(LATER, t.clock.now + 2 * HOUR);
+    t.setAccount(MARKED, { last_error: rejectedMarker("old-token") });
+    expect(t.assigner.exhaustedFallbackFor(t.OWNER, "claude")?.id).toBe(LATER);
+  });
+
+  it("finds none when the only exhausted account is marked as refused", async () => {
+    const t = await build();
+    await t.add(MARKED);
+    t.exhaust(MARKED, t.clock.now + HOUR);
+    t.setAccount(MARKED, { last_error: rejectedMarker("old-token") });
+    expect(t.assigner.exhaustedFallbackFor(t.OWNER, "claude")).toBeNull();
+  });
+});

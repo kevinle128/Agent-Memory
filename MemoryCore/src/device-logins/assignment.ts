@@ -187,7 +187,7 @@ export class AccountAssigner {
   exhaustedFallbackFor(userId: string, tool: DeviceLoginProvider): LoginAccount | null {
     const nowMs = this.now();
     const exhausted = this.store.listAccountsOf(userId)
-      .filter((a) => a.provider === tool && !this.moveFailure(a) && accountExhausted(a, nowMs));
+      .filter((a) => a.provider === tool && !this.moveFailure(a) && !a.tokenRejected && accountExhausted(a, nowMs));
     const resetOf = (a: LoginAccount) => (a.exhaustedUntilMs > 0 ? a.exhaustedUntilMs : Number.POSITIVE_INFINITY);
     return exhausted.sort((x, y) => resetOf(x) - resetOf(y) || x.id.localeCompare(y.id))[0] ?? null;
   }
