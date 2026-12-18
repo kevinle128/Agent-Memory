@@ -13,6 +13,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { VectorStore } from "../core/store/sqlite/memory-store.js";
+import { parseJsonBody } from "../gateway/server.js";
 import { DeviceGateway } from "../device-logins/gateway-glue.js";
 import { poolPortOf } from "../device-logins/pool-port.js";
 import { MemoryRefreshKeys } from "../device-logins/refresh-keys.js";
@@ -21,6 +22,7 @@ import { DeviceLoginStore } from "../device-logins/store.js";
 import { testConfig } from "../device-logins/test-fixtures.js";
 import { MetadataService } from "../metadata/service/metadata-service.js";
 import { SqliteMetadataStore } from "../metadata/store/sqlite-adapter.js";
+import { resolveCaptureBodyLimits } from "../utils/env-config.js";
 import { DeviceCaptureService } from "./service.js";
 import { DeviceCaptureStore, captureDbPath } from "./store.js";
 
@@ -88,7 +90,15 @@ const send = (res: http.ServerResponse, status: number, body: unknown) => {
   res.end(JSON.stringify(body));
 };
 
+const limits = resolveCaptureBodyLimits();
 const server = http.createServer((req, res) => {
+  // The capture route goes through the real parser with its limits, as in Core.
+  if (req.method === "POST" && new URL(req.url ?? "/", "http://x").pathname === "/v1/devices/capture") {
+    void parseJsonBody(req, limits.wire, limits.decoded)
+      .then((body) => gateway.handleHttp(req, res, body, send))
+      .catch((e: Error) => send(res, 400, { error: e.message }));
+    return;
+  }
   let raw = "";
   req.on("data", (c) => (raw += c));
   req.on("end", () => {

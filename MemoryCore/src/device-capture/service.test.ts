@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { gunzipSync } from "node:zlib";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { DeviceCaptureService, type CaptureBatch, type CaptureRow, type CaptureTurnMark, type L0Sink } from "./service.js";
 import { DeviceCaptureStore, captureDbPath } from "./store.js";
 import { RECALL, claudeSse, httpRequest, httpResponse, wsFramesShared } from "./test-support.js";
@@ -46,7 +46,14 @@ function setup(over: { identity?: () => Promise<{ teamId: string; agentId: strin
     log: { info: (m) => logs.push(m), warn: (m) => logs.push(m) },
     retentionBatch: 2,
   });
-  return { service, store, file, dir, l0, clock, notified, logs, sink, upserts: () => upserts };
+  // The L0 and Langfuse work runs after the reply; most tests read it right after an upload, so their ingest waits for it.
+  const replyOnly = service.ingest.bind(service);
+  service.ingest = async (...args) => {
+    const out = await replyOnly(...args);
+    await service.settle();
+    return out;
+  };
+  return { service, store, file, dir, l0, clock, notified, logs, sink, replyOnly, upserts: () => upserts };
 }
 
 const A = { deviceId: "dev-a", userId: "user-a" };
@@ -633,5 +640,125 @@ describe("a codex socket of decoded messages", () => {
     const out = await h.service.ingest(A, batch("b1", 1, 4, rows().slice(1), [mark("t1", "ag1", 4, { tool: "codex" })]));
     expect(out.turnsCompleted).toBe(1);
     expect(h.store.countRows("dev-a")).toBe(3);
+  });
+});
+
+describe("the reply and the background drain", () => {
+  /** n complete turns (one exchange each) in one batch. */
+  const turns = (n: number) => {
+    const rows: CaptureRow[] = [];
+    const marks: CaptureTurnMark[] = [];
+    for (let i = 0; i < n; i++) {
+      rows.push(...claudeExchange(i * 3 + 1, `ag${i}`, `q${i}`, `a${i}`));
+      marks.push(mark(`t${i}`, `ag${i}`, i * 3 + 3));
+    }
+    return batch("b1", 1, n * 3, rows, marks);
+  };
+
+  it("the capture reply does not wait for the L0", async () => {
+    const h = setup({ identity: () => new Promise(() => undefined) });
+    const out = await h.replyOnly(A, turns(1));
+    expect(out.turnsCompleted).toBe(1);
+    expect(h.store.turnsOf(A.userId, 10, 0, {})[0]!.complete).toBe(true);
+    expect(h.l0.size).toBe(0);
+  });
+
+  it("two uploads at once write each turn once", async () => {
+    const h = setup();
+    await Promise.all([h.service.ingest(A, turns(3)), h.service.ingest(A, { ...turns(3), batch_id: "b2" })]);
+    expect(h.notified).toHaveLength(3);
+    expect(h.l0.size).toBe(6);
+  });
+
+  it("an upload during a drain makes it go round again, never a second drain at once", async () => {
+    let running = 0;
+    let most = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let first = true;
+    const h = setup({
+      identity: async () => {
+        running += 1;
+        most = Math.max(most, running);
+        if (first) { first = false; await gate; }
+        running -= 1;
+        return { teamId: "t", agentId: "a", taskId: "default" };
+      },
+    });
+    await h.replyOnly(A, batch("b1", 1, 3, claudeExchange(1, "ag1", "q1", "a1"), [mark("t1", "ag1", 3)]));
+    await new Promise((r) => setImmediate(r));
+    // The drain is parked on turn 1; this upload completes turn 2 and asks for a drain.
+    await h.replyOnly(A, batch("b2", 4, 6, claudeExchange(4, "ag1", "q2", "a2"), [mark("t2", "ag1", 6)]));
+    release();
+    await h.service.settle();
+    expect(most).toBe(1);
+    expect(h.l0.size).toBe(4);
+  });
+
+  it("a drain with 450 pending turns finishes them all in one run", async () => {
+    const h = setup();
+    await h.replyOnly(A, turns(450));
+    await h.service.settle();
+    expect(h.store.turnsWithoutL0(1)).toHaveLength(0);
+    expect(h.l0.size).toBe(900);
+    expect(h.logs.filter((l) => l.startsWith("device-capture: drain finished"))).toHaveLength(1);
+  });
+
+  it("a drain whose pending turns all lack an identity looks at each turn once and stops", async () => {
+    let asked = 0;
+    const h = setup({ identity: async () => (asked++, null) });
+    await h.service.ingest(A, turns(5));
+    expect(asked).toBe(5);
+    expect(h.l0.size).toBe(0);
+  });
+
+  it("200 turns that cannot be finished do not hide a later turn that can", async () => {
+    const h = setup();
+    const write = h.sink.upsert.bind(h.sink);
+    h.sink.upsert = async (records) => {
+      if (!records.some((r) => r.messageText.includes("q200"))) throw new Error("store down");
+      return write(records);
+    };
+    await h.replyOnly(A, turns(201));
+    await h.service.settle();
+    expect([...h.l0.values()].map((r) => r.messageText).sort()).toEqual(["a200", "q200"]);
+  });
+
+  it("the daily tick writes the L0 that waited", async () => {
+    let known = false;
+    const h = setup({ identity: async () => (known ? { teamId: "t", agentId: "a", taskId: "default" } : null) });
+    await h.service.ingest(A, turns(1));
+    expect(h.l0.size).toBe(0);
+    known = true;
+    h.service.startRetention(60_000);
+    await vi.waitFor(() => expect(h.l0.size).toBe(2));
+    h.service.stop();
+  });
+
+  it("a drain at start finishes turns that completed before a restart", async () => {
+    let known = false;
+    const h = setup({ identity: async () => (known ? { teamId: "t", agentId: "a", taskId: "default" } : null) });
+    await h.service.ingest(A, turns(2));
+    const restarted = new DeviceCaptureService({ ...(h.service["d"] as object), resolveIdentity: async () => ({ teamId: "t", agentId: "a", taskId: "default" }) } as never);
+    restarted.startRetention(60_000);
+    await vi.waitFor(() => expect(h.l0.size).toBe(4));
+    restarted.stop();
+    expect(known).toBe(false);
+  });
+
+  it("a 4 MiB batch with 50 ready turns is answered while a slow sink is still working", async () => {
+    const h = setup({ identity: async () => (await new Promise((r) => setTimeout(r, 100)), { teamId: "t", agentId: "a", taskId: "default" }) });
+    const big = turns(50);
+    big.rows[1]!.raw = Buffer.alloc(4 * 1024 * 1024, 1).toString("base64");
+    const t = performance.now();
+    await h.replyOnly(A, big);
+    expect(performance.now() - t).toBeLessThan(1000);
+    await h.service.settle();
+  });
+
+  it("the batch log line carries the receive measurements when the HTTP layer gives them", async () => {
+    const h = setup();
+    await h.replyOnly(A, batch("b1", 1, 3, claudeExchange(1, "ag1", "q", "a")), { wireBytes: 10, decodedBytes: 40, receiveMs: 7 });
+    expect(h.logs.some((l) => / ms=\d+ bytes=10 decoded=40 receive_ms=7$/.test(l))).toBe(true);
   });
 });

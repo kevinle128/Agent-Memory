@@ -16,6 +16,7 @@ describe("capture routes", () => {
     const first = await h.api(h.keys.a1.key_value, "/v1/devices/capture", batch("b1"));
     expect(first.status).toBe(200);
     expect(first.body.data).toMatchObject({ ack: true, batch_id: "b1", duplicate: false, stored: 3, turns_completed: 1 });
+    await h.capture.settle();
     expect([...h.l0.values()].map((r) => `${r.role}:${r.messageText}`).sort()).toEqual(["assistant:route answer", "user:route question"]);
     expect([...h.l0.values()][0]).toMatchObject({ userId: h.userA });
     const again = await h.api(h.keys.a1.key_value, "/v1/devices/capture", batch("b1"));

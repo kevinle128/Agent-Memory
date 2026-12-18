@@ -196,10 +196,11 @@ function createConsoleLogger(): Logger {
  * triggered by the combination of env reads and the documented route
  * comments above.
  */
-import { resolveMaxBodyBytes, resolveSessionMaxBodyBytes } from "../utils/env-config.js";
+import { resolveCaptureBodyLimits, resolveMaxBodyBytes, resolveSessionMaxBodyBytes } from "../utils/env-config.js";
 
 const MAX_BODY_BYTES = resolveMaxBodyBytes();
 const SESSION_MAX_BODY_BYTES = resolveSessionMaxBodyBytes();
+const CAPTURE_BODY_LIMITS = resolveCaptureBodyLimits();
 
 /**
  * Thrown by `parseJsonBody` when the incoming body exceeds `MAX_BODY_BYTES`.
@@ -232,11 +233,18 @@ function discardRemainingBody(req: http.IncomingMessage, budgetBytes: number): v
   req.resume();
 }
 
+/**
+ * `maxBytes` limits the bytes on the wire; `maxDecodedBytes` (default: the same) limits the bytes after inflation.
+ * `stats`, when given, is filled with both counts.
+ */
 export async function parseJsonBody<T>(
   req: http.IncomingMessage,
   maxBytes: number = MAX_BODY_BYTES,
+  maxDecodedBytes: number = maxBytes,
+  stats?: { wireBytes: number; decodedBytes: number },
 ): Promise<T> {
   return new Promise((resolve, reject) => {
+
     // Reject early when Content-Length header already exceeds the limit.
     // Bodies declared far above the limit are cut off without reading them.
     const declared = Number.parseInt(req.headers["content-length"] ?? "", 10);
@@ -269,12 +277,26 @@ export async function parseJsonBody<T>(
     let received = 0;
     let aborted = false;
 
+    // The wire limit also holds for a compressed body that has no declared length.
+    let wire = 0;
+    req.on("data", (c: Buffer) => {
+      wire += c.length;
+      if (stats) stats.wireBytes = wire;
+      if (source === req || aborted || wire <= maxBytes) return;
+      aborted = true;
+      reject(new PayloadTooLargeError(maxBytes));
+      req.unpipe();
+      (source as unknown as { destroy: () => void }).destroy();
+      discardRemainingBody(req, maxBytes);
+    });
+
     source.on("data", (chunk: Buffer) => {
       if (aborted) return;
       received += chunk.length;
-      if (received > maxBytes) {
+      const limit = source === req ? maxBytes : maxDecodedBytes;
+      if (received > limit) {
         aborted = true;
-        reject(new PayloadTooLargeError(maxBytes));
+        reject(new PayloadTooLargeError(limit));
         if (source !== req) {
           req.unpipe();
           (source as unknown as { destroy: () => void }).destroy();
@@ -287,6 +309,7 @@ export async function parseJsonBody<T>(
     source.on("end", () => {
       if (aborted) return;
       try {
+        if (stats) stats.decodedBytes = received;
         const body = Buffer.concat(chunks).toString("utf-8");
         resolve(JSON.parse(body) as T);
       } catch {
@@ -1146,9 +1169,14 @@ export class TdaiGateway {
         return sendJson(res, 200, { code: 0, message: "ok", request_id: "", data: { enabled: this.deviceGateway !== null } });
       }
       if (method === "POST" && pathname.startsWith(DEVICE_HTTP_PREFIX) && this.deviceGateway) {
-        // An upload of the recorder carries whole requests and replies: it has the larger limit of the session routes.
-        const limit = pathname === `${DEVICE_HTTP_PREFIX}capture` ? SESSION_MAX_BODY_BYTES : MAX_BODY_BYTES;
-        return await this.deviceGateway.handleHttp(req, res, await parseJsonBody(req, limit), sendJson);
+        // An upload of the recorder carries whole requests and replies: it has its own wire and decoded limits.
+        if (pathname === `${DEVICE_HTTP_PREFIX}capture`) {
+          const stats = { wireBytes: 0, decodedBytes: 0 };
+          const t0 = performance.now();
+          const body = await parseJsonBody(req, CAPTURE_BODY_LIMITS.wire, CAPTURE_BODY_LIMITS.decoded, stats);
+          return await this.deviceGateway.handleHttp(req, res, body, sendJson, { ...stats, receiveMs: Math.round(performance.now() - t0) });
+        }
+        return await this.deviceGateway.handleHttp(req, res, await parseJsonBody(req, MAX_BODY_BYTES), sendJson);
       }
 
       // ── /v2/instance/destroy — admin endpoint, gated by the v1-style

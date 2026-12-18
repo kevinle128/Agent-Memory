@@ -15,6 +15,13 @@ import { DeviceCaptureStore, LANGFUSE_MAX_TRIES, packRow, type CaptureRow, type 
 
 export type { CaptureRow, CaptureTurnMark } from "./store.js";
 
+/** What the HTTP layer measured while it read the upload: it goes to the log line of the batch. */
+export interface CaptureReceiveMeta {
+  wireBytes: number;
+  decodedBytes: number;
+  receiveMs: number;
+}
+
 export interface CaptureBatch {
   batch_id: string;
   stream_id: string;
@@ -150,11 +157,14 @@ export class DeviceCaptureService {
   /** The pass that runs now: a second ask joins it instead of starting another. */
   private langfuseRun: Promise<void> | undefined;
   private langfuseBlockedUntil = 0;
+  /** The drain that runs now, and whether it is asked for again while it runs. */
+  private drainRun: Promise<void> | undefined;
+  private drainAgain = false;
 
   constructor(private readonly d: DeviceCaptureDeps) {}
 
-  /** Stores a batch and finishes the turns it completed. Throws CaptureError for a bad batch or a gap. */
-  async ingest(device: { deviceId: string; userId: string }, batch: CaptureBatch): Promise<{ duplicate: boolean; stored: number; turnsCompleted: number; through: number }> {
+  /** Stores a batch and answers. Its L0 and Langfuse work runs afterwards in the drain. Throws CaptureError for a bad batch or a gap. */
+  async ingest(device: { deviceId: string; userId: string }, batch: CaptureBatch, meta?: CaptureReceiveMeta): Promise<{ duplicate: boolean; stored: number; turnsCompleted: number; through: number }> {
     const { store, log } = this.d;
     const id = device.deviceId;
     const named = `device=${id} stream=${String(batch?.stream_id).slice(0, 100)} batch=${String(batch?.batch_id).slice(0, 100)}`;
@@ -174,16 +184,10 @@ export class DeviceCaptureService {
     if (late) return late;
     const result = store.insertBatch({ deviceId: id, userId: device.userId, streamId: batch.stream_id, batchId: batch.batch_id, fromSeq: batch.from_seq, toSeq: batch.to_seq, rows: batch.rows, bodies, marks: batch.turns, now: this.d.now() });
     if (result.missing > 0) log.warn(`device-capture: hole device=${id} stream=${batch.stream_id} range=${batch.from_seq}-${batch.to_seq} missing=${result.missing}`);
-    log.info(`device-capture: stored batch device=${id} stream=${batch.stream_id} range=${batch.from_seq}-${batch.to_seq} rows=${batch.rows.length} marks=${batch.turns.length} through=${result.through} completed=${result.completedCount} ms=${Math.round(performance.now() - started)}`);
-    const tried = new Set<string>();
-    for (const turn of result.completed) {
-      tried.add(turnKey(turn));
-      await this.writeL0(turn).catch((e: Error) => log.warn(`device-capture: L0 of a turn failed: ${e.name}`));
-    }
-    // A turn whose L0 could not be written (the store was busy, the owner had no default yet) is tried again with every upload.
-    await this.retryPending(tried).catch(() => 0);
-    // Last, so the upload never waits for Langfuse and building a turn does not run before the reply is made.
-    if (result.completed.length > 0) this.triggerLangfuse();
+    log.info(`device-capture: stored batch device=${id} stream=${batch.stream_id} range=${batch.from_seq}-${batch.to_seq} rows=${batch.rows.length} marks=${batch.turns.length} through=${result.through} completed=${result.completedCount} ms=${Math.round(performance.now() - started)}${meta ? ` bytes=${meta.wireBytes} decoded=${meta.decodedBytes} receive_ms=${meta.receiveMs}` : ""}`);
+    // The turns this batch completed are already stored complete; the drain writes their L0 after the reply.
+    // Every accepted upload also retries the turns that waited (no identity yet, a busy store).
+    this.requestDrain();
     return { duplicate: false, stored: result.stored, turnsCompleted: result.completedCount, through: result.through };
   }
 
@@ -200,14 +204,57 @@ export class DeviceCaptureService {
     return null;
   }
 
-  /** Writes the L0 of complete turns that have none yet. Returns how many turns it finished. */
-  async retryPending(skip: ReadonlySet<string> = new Set()): Promise<number> {
-    let n = 0;
-    for (const turn of this.d.store.turnsWithoutL0(200)) {
-      if (skip.has(turnKey(turn))) continue;
-      if (await this.writeL0(turn).catch(() => false)) n += 1;
+  /**
+   * Writes the L0 of complete turns that have none yet, one turn at a time with a yield in between, so a long backlog never
+   * blocks the event loop for more than one turn. A turn that cannot be finished now (no identity, a busy store) is paged
+   * past, so it never hides a later turn that can be. Returns how many turns it finished.
+   */
+  async retryPending(): Promise<number> {
+    let done = 0;
+    let unresolved = 0;
+    for (;;) {
+      const page = this.d.store.turnsWithoutL0(200, unresolved);
+      if (page.length === 0) return done;
+      for (const turn of page) {
+        if (await this.writeL0(turn).catch((e: Error) => (this.d.log.warn(`device-capture: L0 of a turn failed: ${e.name}`), false))) done += 1;
+        else unresolved += 1;
+        await new Promise<void>((r) => setImmediate(r));
+      }
     }
-    return n;
+  }
+
+  // ── background drain ─────────────────────────────────────────────────────────────────────────
+
+  private requestDrain(): void {
+    setImmediate(() => void this.drain().catch(() => undefined));
+  }
+
+  /** One drain runs at a time; a second ask makes the running one go round once more. Resolves when the drain is idle. */
+  private drain(): Promise<void> {
+    if (this.drainRun) this.drainAgain = true;
+    else {
+      this.drainRun = this.runDrain().finally(() => {
+        this.drainRun = undefined;
+      });
+    }
+    return this.drainRun;
+  }
+
+  private async runDrain(): Promise<void> {
+    const started = performance.now();
+    let turns = 0;
+    do {
+      this.drainAgain = false;
+      turns += await this.retryPending().catch(() => 0);
+      await this.exportPass().catch(() => undefined);
+    } while (this.drainAgain);
+    if (turns > 0) this.d.log.info(`device-capture: drain finished turns=${turns} ms=${Math.round(performance.now() - started)}`);
+  }
+
+  /** Resolves when the drain that an earlier ingest asked for has finished (for tests). */
+  async settle(): Promise<void> {
+    await new Promise<void>((r) => setImmediate(r));
+    while (this.drainRun) await this.drainRun;
   }
 
   private async writeL0(turn: TurnRecord): Promise<boolean> {
@@ -271,11 +318,6 @@ export class DeviceCaptureService {
   }
 
   // ── Langfuse export ──────────────────────────────────────────────────────────────────────────
-
-  private triggerLangfuse(): void {
-    if (!this.d.langfuse) return;
-    setImmediate(() => void this.exportPass().catch(() => undefined));
-  }
 
   /**
    * Sends complete turns that Langfuse does not have yet, oldest first, one at a time. It does not depend on the L0 or on the
@@ -409,14 +451,13 @@ export class DeviceCaptureService {
 
   /** Retention once at start and then every `everyMs` (a day); also finishes L0 that waited for an identity. */
   startRetention(everyMs = DAY_MS): void {
-    const tick = () => void this.runRetention().then(() => this.retryPending()).catch(() => undefined);
+    const tick = () => void this.runRetention().then(() => this.requestDrain()).catch(() => undefined);
     tick();
     this.timer = setInterval(tick, everyMs);
     this.timer.unref?.();
     if (this.d.langfuse) {
-      // Turns that were complete when Core stopped, and turns that no upload comes to send, still go up.
-      this.triggerLangfuse();
-      this.langfuseTimer = setInterval(() => this.triggerLangfuse(), LANGFUSE_TICK_MS);
+      // Turns that no upload comes to send still go up.
+      this.langfuseTimer = setInterval(() => this.requestDrain(), LANGFUSE_TICK_MS);
       this.langfuseTimer.unref?.();
     }
   }

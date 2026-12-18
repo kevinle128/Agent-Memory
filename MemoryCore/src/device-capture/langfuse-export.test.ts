@@ -66,6 +66,13 @@ function setup(over: { identity?: () => Promise<{ teamId: string; agentId: strin
     log: { info: (m) => logs.push(m), warn: (m) => logs.push(m) },
     ...(over.sender ? { langfuse: over.sender } : {}),
   });
+  // The L0 and Langfuse work runs after the reply; most tests read it right after an upload, so their ingest waits for it.
+  const replyOnly = service.ingest.bind(service);
+  service.ingest = async (...args) => {
+    const out = await replyOnly(...args);
+    await service.settle();
+    return out;
+  };
   /** What the store holds for the Langfuse columns of a turn. */
   const lf = (turn: string) => {
     const db = new DatabaseSync(file);
@@ -361,7 +368,7 @@ describe("one pass at a time", () => {
     const out = await h.service.ingest(A, batch("b1", 1, 3, claudeExchange(1, "q", "a"), [mark("t1", 3)]));
     expect(out.turnsCompleted).toBe(1);
     await expect(h.service.exportPass()).resolves.toBeUndefined();
-    expect(h.logs.filter((l) => !l.startsWith("device-capture: stored batch"))).toEqual([]);
+    expect(h.logs.filter((l) => !l.startsWith("device-capture: stored batch") && !l.startsWith("device-capture: drain finished"))).toEqual([]);
   });
 
   it("the start of retention sends pending turns, the 5-minute timer sends them again, and stop clears the timers", async () => {

@@ -247,7 +247,8 @@ export class DeviceCaptureStore {
   }
 
   /** Complete turns whose L0 is not written yet (the owner had no default agent when it was complete). */
-  turnsWithoutL0(limit: number): TurnRecord[] {
+  /** `offset` skips the turns that a pass could not finish, so they do not hide the ones behind them. */
+  turnsWithoutL0(limit: number, offset = 0): TurnRecord[] {
     // Interleaved by owner: one owner without a default agent must not fill every batch.
     return (
       this.db
@@ -255,9 +256,9 @@ export class DeviceCaptureStore {
           `SELECT * FROM (
              SELECT *, ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY ended_at) AS rn
              FROM device_capture_turns WHERE complete = 1 AND l0_done = 0
-           ) ORDER BY rn, ended_at LIMIT ?`,
+           ) ORDER BY rn, ended_at LIMIT ? OFFSET ?`,
         )
-        .all(limit) as Record<string, unknown>[]
+        .all(limit, offset) as Record<string, unknown>[]
     ).map((r) => this.turnOf(r));
   }
 

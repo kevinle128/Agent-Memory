@@ -18,6 +18,8 @@ import { MetadataService } from "../metadata/service/metadata-service.js";
 import { SqliteMetadataStore } from "../metadata/store/sqlite-adapter.js";
 import { DeviceCaptureService, type L0Row } from "../device-capture/service.js";
 import { DeviceCaptureStore, captureDbPath } from "../device-capture/store.js";
+import { parseJsonBody } from "../gateway/server.js";
+import { resolveCaptureBodyLimits } from "../utils/env-config.js";
 import type { DeviceLoginConfig } from "./config.js";
 import { DeviceGateway } from "./gateway-glue.js";
 import { deviceIdOf } from "./identity.js";
@@ -146,12 +148,12 @@ export async function setup(opts: { pool?: (real: PoolPort) => PoolPort; keys?: 
   });
   const server = http.createServer((req, res) => {
     if (req.url?.startsWith("/v1/devices/") && req.method === "POST") {
-      let raw = "";
-      req.on("data", (c) => { raw += c; });
-      req.on("end", () => void gateway.handleHttp(req, res, JSON.parse(raw), (r, status, body) => {
+      // The real parser, with the capture limits, so a compressed upload takes the path it takes in Core.
+      const limits = resolveCaptureBodyLimits();
+      void parseJsonBody(req, limits.wire, limits.decoded).then((body) => gateway.handleHttp(req, res, body, (r, status, out) => {
         r.writeHead(status, { "content-type": "application/json" });
-        r.end(JSON.stringify(body));
-      }));
+        r.end(JSON.stringify(out));
+      })).catch(() => { res.writeHead(400); res.end(); });
     } else { res.writeHead(404); res.end(); }
   });
   gateway.attach(server);

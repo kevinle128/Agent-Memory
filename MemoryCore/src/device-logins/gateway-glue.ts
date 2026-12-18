@@ -13,7 +13,7 @@
 
 import type http from "node:http";
 import type { Duplex } from "node:stream";
-import { CaptureError, type CaptureBatch, type DeviceCaptureService } from "../device-capture/service.js";
+import { CaptureError, type CaptureBatch, type CaptureReceiveMeta, type DeviceCaptureService } from "../device-capture/service.js";
 import { authenticateV3, extractUserKeyHeader } from "../metadata/router/auth.js";
 import type { MetadataService } from "../metadata/service/metadata-service.js";
 import { DEVICE_CHANNEL_PATH, DEVICE_HTTP_PREFIX, DEVICE_REVOKE_PATH } from "./constants.js";
@@ -140,6 +140,7 @@ export class DeviceGateway {
     res: http.ServerResponse,
     body: unknown,
     send: (res: http.ServerResponse, status: number, body: unknown) => void,
+    receive?: CaptureReceiveMeta,
   ): Promise<void> {
     const reply = (status: number, code: string, text: string, data: unknown = null): void =>
       send(res, status, { code: status, message: `${code}: ${text}`, data });
@@ -234,7 +235,7 @@ export class DeviceGateway {
           const d = await deviceScoped();
           if (!d) return;
           try {
-            const out = await this.deps.capture.ingest({ deviceId: d.deviceId, userId: effectiveUser }, input as unknown as CaptureBatch);
+            const out = await this.deps.capture.ingest({ deviceId: d.deviceId, userId: effectiveUser }, input as unknown as CaptureBatch, receive);
             return ok({ ack: true, batch_id: String(input.batch_id), duplicate: out.duplicate, stored: out.stored, turns_completed: out.turnsCompleted, through: out.through });
           } catch (err) {
             if (err instanceof CaptureError) return err.code === "gap" ? reply(409, "gap", err.message, { through: err.through }) : reply(400, "invalid_param", err.message);
