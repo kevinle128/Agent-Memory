@@ -252,6 +252,9 @@ export interface SubscriptionPoolHooks {
   devicesRefreshTokens?: boolean;
 }
 
+/** One usage check per account for all reports of a refused token. */
+const REPORTED_REFUSAL_CHECK_EVERY_MS = 60_000;
+
 /** Usage check failures that get a fast retry (after 1, 5 and 15 minutes). */
 const USAGE_FAST_RETRIES = 3;
 
@@ -3523,6 +3526,28 @@ export class MetadataService {
     return check.promise;
   }
 
+  private readonly reportedRefusalChecks = new Map<string, number>();
+
+  /**
+   * A caller reports that the provider refused the token of an account (a device, a failed turn or the proxy's
+   * 401). The report decides nothing: Core checks the stored token itself, at most once per
+   * `REPORTED_REFUSAL_CHECK_EVERY_MS` per account, and the 401 rule of the usage check acts on the answer. It calls
+   * the check directly, never the shared check, so it cannot join a check of an older token.
+   */
+  async checkAfterReportedRefusal(accountId: string): Promise<void> {
+    const now = Date.now();
+    for (const [id, startedAt] of this.reportedRefusalChecks) {
+      if (now - startedAt >= REPORTED_REFUSAL_CHECK_EVERY_MS) this.reportedRefusalChecks.delete(id);
+    }
+    if (this.reportedRefusalChecks.has(accountId)) return;
+    this.reportedRefusalChecks.set(accountId, now);
+    try {
+      await this.runSubscriptionUsageCheck(accountId, { refreshModels: false, refreshToken: false });
+    } catch (e) {
+      this.logger.debug?.(`[subscription-pool] check after reported refusal failed account=${accountId}: ${e instanceof Error ? e.name : "error"}`);
+    }
+  }
+
   /** Trusted Proxy Check now. Share concurrent checks and a short completed result per account. */
   async checkSubscriptionAccountUsageInternal(accountId: string): Promise<Record<string, unknown>> {
     const result = await this.sharedSubscriptionUsageCheck(accountId);
@@ -3623,6 +3648,8 @@ export class MetadataService {
    */
   async refreshSubscriptionAccount(accountId: string, heldExpiresAt?: number | null): Promise<{ account_id: string; access_token: string; provider_account_id: string; token_expires_at: number | null }> {
     const current = await this.requireSubscriptionAccount(accountId);
+    // The proxy got a 401, so the provider may have revoked the token. The check is not awaited: the proxy gives this call a few seconds.
+    void this.checkAfterReportedRefusal(accountId);
     const result = await this.runSubscriptionTokenRefresh(accountId, { heldExpiresAt: heldExpiresAt === undefined ? current.token_expires_at : heldExpiresAt });
     if (result.failed) {
       throw new MetadataError("token_refresh_failed", result.account.status === "auth_error"

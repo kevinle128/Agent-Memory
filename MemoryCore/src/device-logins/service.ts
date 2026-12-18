@@ -354,6 +354,20 @@ export class DeviceLoginService {
         this.coordinator.requestRefresh(account.id, conn.deviceId);
         return;
       }
+      case "token-rejected": {
+        const account = this.served(msg.account, conn.userId);
+        if (!account || account.provider !== msg.tool || !this.holds(conn.deviceId, account)) {
+          conn.send({ type: "error", reason: "account_not_held" });
+          return;
+        }
+        if (account.state === "needs_login") {
+          conn.send({ type: "account-state", account: account.id, state: "needs_login" });
+          return;
+        }
+        this.log.info(`device-logins: token refusal reported account=${account.id} device=${conn.deviceId}`);
+        await this.pool.reportRefusal(account.id);
+        return;
+      }
       case "ack":
         // Only the delivery id of the pending move confirms a `use`: a stale ack or one without an id does not.
         if (msg.account && msg.tool && msg.delivery_id && this.served(msg.account, conn.userId)) {

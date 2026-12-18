@@ -161,3 +161,71 @@ describe("an account marked as refused", () => {
     expect((await useOf(carol)).account).toBe(B);
   });
 });
+
+describe("a device reports a refused token", () => {
+  const report = (c: Client, account = A, tool = "claude") => c.send({ type: "token-rejected", account, tool });
+  const callsOf = (ctx: Ctx, id: string) => ctx.usageCalls.filter((x) => x === id).length;
+
+  it("starts Core's own check, which decides: a refusal marks the account and starts the refresh", async () => {
+    const ctx = await bound();
+    ctx.usageStatus.set(A, 401);
+
+    report(ctx.d1);
+    await vi.waitFor(() => expect(ctx.account(A)?.last_error).toMatch(/^provider refused the access token /));
+    await ctx.service.sweepChannels();
+
+    expect(refreshNow(await ctx.d1.waitFor("refresh-now")).account).toBe(A);
+  });
+
+  it("changes nothing when the provider answers normally", async () => {
+    const ctx = await bound();
+    ctx.usageReadings.set(A, [roomWindow(10, Date.now() + HOUR)]);
+
+    report(ctx.d1);
+    await vi.waitFor(() => expect(callsOf(ctx, A)).toBe(1));
+    await sleep(100);
+
+    expect(ctx.account(A)).toMatchObject({ status: "active", last_error: null });
+  });
+
+  it("checks at most once a minute per account", async () => {
+    const ctx = await bound();
+    ctx.usageReadings.set(A, [roomWindow(10, Date.now() + HOUR)]);
+    report(ctx.d1);
+    await vi.waitFor(() => expect(callsOf(ctx, A)).toBe(1));
+
+    report(ctx.d1);
+    await sleep(150);
+    expect(callsOf(ctx, A)).toBe(1);
+
+    const real = Date.now;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => real() + 61_000);
+    report(ctx.d1);
+    await vi.waitFor(() => expect(callsOf(ctx, A)).toBe(2));
+    clock.mockRestore();
+  });
+
+  it("refuses an account the device does not hold or a wrong tool, and runs no check", async () => {
+    const ctx = await bound();
+    const other = await ctx.connect(ctx.keys.b1.key_value);
+
+    report(other);
+    expect(await other.waitFor("error")).toEqual({ type: "error", reason: "account_not_held" });
+    report(ctx.d1, A, "codex");
+    expect(await ctx.d1.waitFor("error")).toEqual({ type: "error", reason: "account_not_held" });
+
+    expect(callsOf(ctx, A)).toBe(0);
+  });
+
+  it("answers needs_login for an account that needs a new login, without a check", async () => {
+    const ctx = await bound();
+    ctx.setAccount(A, { status: "auth_error" });
+    await ctx.service.syncPool();
+    ctx.d1.frames.length = 0;
+
+    report(ctx.d1);
+
+    expect(await ctx.d1.waitFor("account-state")).toEqual({ type: "account-state", account: A, state: "needs_login" });
+    expect(callsOf(ctx, A)).toBe(0);
+  });
+});

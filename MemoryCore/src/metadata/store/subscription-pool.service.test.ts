@@ -557,6 +557,21 @@ describe("subscription pool provider calls", () => {
       expect(checksOf("access-3")).toBe(1);
     });
 
+    it("starts one usage check on a proxy 401 report, and no second one within a minute", async () => {
+      const held = await loginWithManyUsageFailures();
+      adapter.fetchUsage.mockClear();
+      adapter.refresh.mockResolvedValue(tokens({ accessToken: "access-3", expiresAt: Date.now() + 9 * 24 * 3600 * 1000 }));
+
+      const first = await svc.refreshSubscriptionAccount(held.account_id, held.token_expires_at);
+      await vi.waitFor(() => expect(adapter.fetchUsage).toHaveBeenCalled());
+      const calls = adapter.fetchUsage.mock.calls.length;
+      await svc.refreshSubscriptionAccount(held.account_id, held.token_expires_at);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      expect(Object.keys(first).sort()).toEqual(["access_token", "account_id", "provider_account_id", "token_expires_at"]);
+      expect(adapter.fetchUsage.mock.calls.length).toBe(calls);
+    });
+
     it("clears the marker when the token a refresh stored reads fine", async () => {
       const held = await loginWithManyUsageFailures();
       adapter.fetchUsage.mockRejectedValueOnce(refused());
