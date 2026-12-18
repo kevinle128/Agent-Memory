@@ -97,6 +97,11 @@ export function resolveCaptureBodyLimits(): { wire: number; decoded: number } {
   };
 }
 
+/** Address of the Panel service that makes a user's default agent. Empty when not set. Source: `PANEL_BASE_URL`. */
+export function resolvePanelBaseUrl(): string {
+  return (ENV.PANEL_BASE_URL ?? "").trim();
+}
+
 /** Connection details for the per-instance vector store. */
 export interface VdbEnvConfig {
   url: string;

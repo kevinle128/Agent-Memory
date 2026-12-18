@@ -238,6 +238,8 @@ export interface IMetadataStore {
   /** Change the given fields of a session. `updated_at` always moves forward, even within one millisecond. */
   updateSession(input: UpdateSessionInput): MaybePromise<UpdateSessionResult>;
   getSession(sessionId: string): MaybePromise<TaskSessionEntity | null>;
+  /** The task and team that this user's session was bound to at `atMs` (epoch ms), or null when none was. */
+  sessionBindingAt(sessionId: string, userId: string, atMs: number): MaybePromise<{ task_id: string; team_id: string } | null>;
 
   // ── TaskAgent ──
   linkTaskAgent(taskId: string, agentId: string, roleInTask?: string): MaybePromise<TaskAgentEntity>;

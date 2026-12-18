@@ -375,6 +375,57 @@ export function runTaskSessionsContract(
         expect(moved).toMatchObject({ task_id: foreign.task_id, team_id: d.team.team_id });
       });
 
+      describe("binding history", () => {
+        const at = (iso: string) => Date.parse(iso);
+        const clock = (iso: string) => {
+          vi.useFakeTimers({ toFake: ["Date"] });
+          vi.setSystemTime(new Date(iso));
+        };
+
+        it("a first bind opens a binding", async () => {
+          const c = await withTasks();
+          clock("2026-12-14T08:00:00.000Z");
+          await bind(c, "agent-1", c.task.task_id, c.member.user_id);
+          expect(await store.sessionBindingAt("agent-1", c.member.user_id, at("2026-12-14T08:00:00.000Z"))).toEqual({ task_id: c.task.task_id, team_id: c.team.team_id });
+          expect(await store.sessionBindingAt("agent-1", c.member.user_id, at("2026-12-14T07:59:59.999Z"))).toBeNull();
+          expect(await store.sessionBindingAt("agent-1", c.owner.user_id, at("2026-12-14T09:00:00.000Z"))).toBeNull();
+        });
+
+        it("a rebind closes the old binding and opens a new one", async () => {
+          const c = await withTasks();
+          clock("2026-12-14T08:00:00.000Z");
+          await bind(c, "agent-1", c.task.task_id, c.member.user_id);
+          clock("2026-12-14T08:10:00.000Z");
+          await bind(c, "agent-1", c.task2.task_id, c.member.user_id);
+          expect((await store.sessionBindingAt("agent-1", c.member.user_id, at("2026-12-14T08:09:59.999Z")))?.task_id).toBe(c.task.task_id);
+          expect((await store.sessionBindingAt("agent-1", c.member.user_id, at("2026-12-14T08:10:00.000Z")))?.task_id).toBe(c.task2.task_id);
+          expect((await store.sessionBindingAt("agent-1", c.member.user_id, at("2026-12-14T12:00:00.000Z")))?.task_id).toBe(c.task2.task_id);
+        });
+
+        it("a bind to the same task keeps one binding", async () => {
+          const c = await withTasks();
+          clock("2026-12-14T08:00:00.000Z");
+          await bind(c, "agent-1", c.task.task_id, c.member.user_id);
+          clock("2026-12-14T08:10:00.000Z");
+          await bind(c, "agent-1", c.task.task_id, c.member.user_id);
+          expect((await store.sessionBindingAt("agent-1", c.member.user_id, at("2026-12-14T08:05:00.000Z")))?.task_id).toBe(c.task.task_id);
+          expect((await store.sessionBindingAt("agent-1", c.member.user_id, at("2026-12-14T08:20:00.000Z")))?.task_id).toBe(c.task.task_id);
+        });
+
+        it("deleting a task or a team deletes its bindings", async () => {
+          const c = await withTasks();
+          const d = await withTasks();
+          clock("2026-12-14T08:00:00.000Z");
+          await bind(c, "agent-1", c.task.task_id, c.member.user_id);
+          await bind(d, "agent-2", d.task.task_id, d.member.user_id);
+          const later = at("2026-12-14T09:00:00.000Z");
+          await store.deleteTasks([c.task.task_id]);
+          await store.deleteTeams([d.team.team_id]);
+          expect(await store.sessionBindingAt("agent-1", c.member.user_id, later)).toBeNull();
+          expect(await store.sessionBindingAt("agent-2", d.member.user_id, later)).toBeNull();
+        });
+      });
+
       it("denies a bind of another user's session and changes nothing", async () => {
         const c = await withTasks();
         const before = bound(await bind(c, "agent-1", c.task.task_id, c.member.user_id));

@@ -40,7 +40,10 @@ function setup(over: { identity?: () => Promise<{ teamId: string; agentId: strin
   const service = new DeviceCaptureService({
     store,
     sink,
-    resolveIdentity: over.identity ?? (async () => ({ teamId: "team-1", agentId: "agent-1", taskId: "default" })),
+    resolveIdentity: async () => {
+      const i = await (over.identity ?? (async () => ({ teamId: "team-1", agentId: "agent-1", taskId: "default" })))();
+      return i ? { teamId: i.teamId, identity: i, reason: null } : { teamId: null, identity: null, reason: "no_team" };
+    },
     afterL0: async (n) => void notified.push(n),
     now: () => clock.now,
     log: { info: (m) => logs.push(m), warn: (m) => logs.push(m) },
@@ -704,11 +707,11 @@ describe("the reply and the background drain", () => {
     expect(h.logs.filter((l) => l.startsWith("device-capture: drain finished"))).toHaveLength(1);
   });
 
-  it("a drain whose pending turns all lack an identity looks at each turn once and stops", async () => {
+  it("a drain whose pending turns all lack an identity looks the user up once and stops", async () => {
     let asked = 0;
     const h = setup({ identity: async () => (asked++, null) });
     await h.service.ingest(A, turns(5));
-    expect(asked).toBe(5);
+    expect(asked).toBe(1);
     expect(h.l0.size).toBe(0);
   });
 
@@ -739,7 +742,7 @@ describe("the reply and the background drain", () => {
     let known = false;
     const h = setup({ identity: async () => (known ? { teamId: "t", agentId: "a", taskId: "default" } : null) });
     await h.service.ingest(A, turns(2));
-    const restarted = new DeviceCaptureService({ ...(h.service["d"] as object), resolveIdentity: async () => ({ teamId: "t", agentId: "a", taskId: "default" }) } as never);
+    const restarted = new DeviceCaptureService({ ...(h.service["d"] as object), resolveIdentity: async () => ({ teamId: "t", identity: { teamId: "t", agentId: "a", taskId: "default" }, reason: null }) } as never);
     restarted.startRetention(60_000);
     await vi.waitFor(() => expect(h.l0.size).toBe(4));
     restarted.stop();

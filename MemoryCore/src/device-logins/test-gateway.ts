@@ -134,7 +134,7 @@ export async function setup(opts: { pool?: (real: PoolPort) => PoolPort; keys?: 
   const capture = new DeviceCaptureService({
     store: captureStore,
     sink: { upsert: async (rs) => void rs.forEach((r) => l0.set(r.id, r)), deleteIds: async (ids) => void ids.forEach((i) => l0.delete(i)) },
-    resolveIdentity: async () => ({ teamId: "team-1", agentId: "agent-1", taskId: "default" }),
+    resolveIdentity: async () => ({ teamId: "team-1", identity: { teamId: "team-1", agentId: "agent-1", taskId: "default" }, reason: null }),
     now: Date.now,
     log: { info: () => {}, warn: () => {} },
   });

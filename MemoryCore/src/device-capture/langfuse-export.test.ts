@@ -61,7 +61,10 @@ function setup(over: { identity?: () => Promise<{ teamId: string; agentId: strin
   const service = new DeviceCaptureService({
     store,
     sink,
-    resolveIdentity: over.identity ?? (async () => ({ teamId: "team-1", agentId: "agent-1", taskId: "default" })),
+    resolveIdentity: async () => {
+      const i = await (over.identity ?? (async () => ({ teamId: "team-1", agentId: "agent-1", taskId: "default" })))();
+      return i ? { teamId: i.teamId, identity: i, reason: null } : { teamId: null, identity: null, reason: "no_team" };
+    },
     now: () => clock.now,
     log: { info: (m) => logs.push(m), warn: (m) => logs.push(m) },
     ...(over.sender ? { langfuse: over.sender } : {}),

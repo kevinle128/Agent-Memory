@@ -71,6 +71,8 @@ import type { V2RouterDeps } from "./v2-router.js";
 import { handleV3MetaRoute, V3_PREFIX } from "../metadata/router/v3-meta-router.js";
 import { deviceLoginsFlagOn, poolPortOf, readDeviceLoginConfig, startDeviceLogins, type DeviceLoginService } from "../device-logins/index.js";
 import { DeviceCaptureService } from "../device-capture/service.js";
+import { createIdentityResolver } from "../device-capture/identity.js";
+import { createProvisioner } from "../device-capture/default-agent.js";
 import { createLangfuseSender } from "../device-capture/langfuse-export.js";
 import { DeviceCaptureStore, captureDbPath } from "../device-capture/store.js";
 import { DEVICE_HTTP_PREFIX, DeviceGateway } from "../device-logins/gateway-glue.js";
@@ -78,7 +80,6 @@ import { handleV3TaskSourceRoute } from "../metadata/router/v3-task-source-route
 import { handleV3SessionRoute, V3_SESSION_ADD_PATH } from "./v3-session-router.js";
 import { handleInternalMetaRoute, V3_INTERNAL_PREFIX } from "../metadata/router/internal-meta-router.js";
 import { MetadataService } from "../metadata/service/metadata-service.js";
-import { DEFAULT_TASK_SENTINEL } from "../metadata/types.js";
 import { ConfigParamService } from "../metadata/service/config-param-service.js";
 import { loadDefaultRegistry } from "../metadata/config/param-registry.js";
 import type { IMetadataStore } from "../metadata/store/interface.js";
@@ -196,7 +197,7 @@ function createConsoleLogger(): Logger {
  * triggered by the combination of env reads and the documented route
  * comments above.
  */
-import { resolveCaptureBodyLimits, resolveMaxBodyBytes, resolveSessionMaxBodyBytes } from "../utils/env-config.js";
+import { resolveCaptureBodyLimits, resolveMaxBodyBytes, resolvePanelBaseUrl, resolveSessionMaxBodyBytes } from "../utils/env-config.js";
 
 const MAX_BODY_BYTES = resolveMaxBodyBytes();
 const SESSION_MAX_BODY_BYTES = resolveSessionMaxBodyBytes();
@@ -921,6 +922,8 @@ export class TdaiGateway {
       }
       return this.core.getVectorStore();
     };
+    const identity = createIdentityResolver(() => this.ensureMetadataService(instanceId), this.logger);
+    const provisioner = createProvisioner({ panelUrl: resolvePanelBaseUrl(), identity, log: this.logger });
     const capture = new DeviceCaptureService({
       store,
       sink: {
@@ -938,25 +941,9 @@ export class TdaiGateway {
           for (const id of ids) await target.deleteL0(id);
         },
       },
-      // The owner's default team, agent and task: the same rule as the session default of the proxy.
-      resolveIdentity: async (userId) => {
-        const meta = await this.ensureMetadataService(instanceId);
-        const def = await meta.userSessionDefault.get(userId, userId);
-        if (!def) return null;
-        // The default is checked when it is set, not when a team or agent changes later: membership and access are read now.
-        const member = await meta.getTeamMember(def.team_id, userId);
-        if (!member || member.status !== "active") return null;
-        const agent = await meta.getAgentById(def.agent_id);
-        if (!agent || agent.team_id !== def.team_id || agent.status !== "active") return null;
-        if (agent.owner_user_id !== userId && agent.visibility !== "team") return null;
-        if (def.task_id !== DEFAULT_TASK_SENTINEL) {
-          const task = await meta.getTaskById(def.task_id);
-          if (!task || task.team_id !== def.team_id || task.status !== "running") return null;
-        }
-        // Recall of this (team, agent) reads the chat-memory asset; the proxy path makes sure it exists before it writes. Idempotent.
-        await meta.ensureChatMemoryAsset({ team_id: def.team_id, agent_id: def.agent_id }).catch((e: Error) => this.logger.warn(`device-capture: chat-memory asset failed: ${e.name}`));
-        return { teamId: def.team_id, agentId: def.agent_id, taskId: def.task_id };
-      },
+      resolveIdentity: (userId, taskTeamId) => identity.resolve(userId, taskTeamId),
+      checkTask: (claim) => identity.checkTask(claim),
+      provisioner,
       afterL0: async ({ sessionId, teamId, agentId, rounds }) => {
         await this.statefulPipelineManager?.notifyConversation(sessionId, [], instanceId, rounds, teamId, agentId);
       },

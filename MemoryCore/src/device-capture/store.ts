@@ -65,6 +65,8 @@ export interface CaptureTurnMark {
   /** Git remote and toplevel of the folder the tool ran in. Core turns them into the project of the turn; it never stores them. */
   git_remote?: string | null;
   git_toplevel?: string | null;
+  /** The Plane task of the pane, `null` when the pane had none; a missing field is an older plugin. Core checks it before it counts. */
+  task_id?: string | null;
 }
 
 export interface TurnRecord {
@@ -86,6 +88,15 @@ export interface TurnRecord {
   l0Done: boolean;
   /** False for a turn whose mark came with none of its rows: it is complete but holds nothing. */
   recorded: boolean;
+  /** The task the mark named and how: `id`, `none` (the pane had no task) or `absent` (the mark has no field). */
+  taskClaim: string | null;
+  taskClaimKind: "id" | "none" | "absent";
+  /** The checked task and the team of the turn; set once `resolved` is true. */
+  taskId: string | null;
+  teamId: string | null;
+  resolved: boolean;
+  /** How many human messages of the turn the L1 pipeline was told about, so a rewrite of the turn tells only the new ones. */
+  l0Rounds: number;
 }
 
 /**
@@ -150,10 +161,23 @@ export class DeviceCaptureStore {
         PRIMARY KEY (device_id, stream_id, turn_id, idx)
       );
     `);
-    // A file made before the timeline existed has no such column: its complete turns get a timeline from the drain.
-    const columns = this.db.prepare("PRAGMA table_info(device_capture_turns)").all() as { name: string }[];
-    if (!columns.some((c) => c.name === "timeline_done")) this.db.exec("ALTER TABLE device_capture_turns ADD COLUMN timeline_done INTEGER NOT NULL DEFAULT 0");
+    // A file made before a column existed gets it here: its complete turns get a timeline, a task and a team from the drain.
+    this.addMissingColumns("device_capture_turns", {
+      timeline_done: "INTEGER NOT NULL DEFAULT 0",
+      task_claim: "TEXT",
+      task_claim_kind: "TEXT",
+      task_id: "TEXT",
+      team_id: "TEXT",
+      resolved: "INTEGER NOT NULL DEFAULT 0",
+      l0_rounds: "INTEGER NOT NULL DEFAULT 0",
+    });
+    this.db.exec("CREATE INDEX IF NOT EXISTS device_capture_turns_unresolved ON device_capture_turns (ended_at) WHERE complete = 1 AND resolved = 0");
     this.db.exec("CREATE INDEX IF NOT EXISTS device_capture_turns_pending_timeline ON device_capture_turns (device_id, stream_id, end_seq) WHERE complete = 1 AND recorded = 1 AND timeline_done = 0");
+  }
+
+  private addMissingColumns(table: string, columns: Record<string, string>): void {
+    const have = new Set((this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((c) => c.name));
+    for (const [name, type] of Object.entries(columns)) if (!have.has(name)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
   }
 
   close(): void {
@@ -206,13 +230,15 @@ export class DeviceCaptureStore {
       });
       for (const r of replies) this.reopenTurnOfReply(o.deviceId, o.streamId, r);
       const insertTurn = this.db.prepare(
-        "INSERT OR IGNORE INTO device_capture_turns (device_id, stream_id, turn_id, user_id, session_id, tool, agent_key, pid, end_seq, ended_at, injected, project) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR IGNORE INTO device_capture_turns (device_id, stream_id, turn_id, user_id, session_id, tool, agent_key, pid, end_seq, ended_at, injected, project, task_claim, task_claim_kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       );
       for (const m of o.marks) {
         // Only the derived project is kept: the key still holds the remote path or the local folder.
         const p = buildProjectIdentity({ gitRemote: m.git_remote, gitToplevel: m.git_toplevel, deviceId: o.deviceId });
         const project = p.projectKey && p.projectHash ? JSON.stringify({ key: p.projectKey, hash: p.projectHash, name: p.projectName }) : null;
-        insertTurn.run(o.deviceId, o.streamId, m.turn_id, o.userId, m.session_id, m.tool, m.key.agent || null, m.key.pid ?? null, m.end_seq, m.ended_at, m.injected || null, project);
+        const claim = m.task_id || null;
+        const kind = m.task_id === undefined ? "absent" : claim ? "id" : "none";
+        insertTurn.run(o.deviceId, o.streamId, m.turn_id, o.userId, m.session_id, m.tool, m.key.agent || null, m.key.pid ?? null, m.end_seq, m.ended_at, m.injected || null, project, claim, kind);
       }
       let through = this.throughSeq(o.deviceId, o.streamId)!;
       let missing = 0;
@@ -269,6 +295,8 @@ export class DeviceCaptureStore {
       startSeq: Number(r.start_seq), endSeq: Number(r.end_seq), endedAt: Number(r.ended_at), injected: r.injected ? String(r.injected) : null,
       project: r.project ? (JSON.parse(String(r.project)) as TurnRecord["project"]) : null,
       complete: !!r.complete, l0Done: !!r.l0_done, recorded: !!r.recorded,
+      taskClaim: (r.task_claim as string | null) ?? null, taskClaimKind: (r.task_claim_kind as TurnRecord["taskClaimKind"] | null) ?? "absent",
+      taskId: (r.task_id as string | null) ?? null, teamId: (r.team_id as string | null) ?? null, resolved: !!r.resolved, l0Rounds: Number(r.l0_rounds ?? 0),
     };
   }
 
@@ -277,7 +305,7 @@ export class DeviceCaptureStore {
     return (this.db.prepare("SELECT * FROM device_capture_turns WHERE device_id = ? AND stream_id = ? AND complete = 0 AND end_seq <= ? ORDER BY end_seq, ended_at").all(deviceId, streamId, through) as Record<string, unknown>[]).map((r) => this.turnOf(r));
   }
 
-  /** Complete turns with a timeline whose L0 is not written yet (the owner had no default agent when it was complete). */
+  /** Complete turns with a timeline and a checked task whose L0 is not written yet (the owner had no default agent when it was complete). */
   /** `offset` skips the turns that a pass could not finish, so they do not hide the ones behind them. */
   turnsWithoutL0(limit: number, offset = 0): TurnRecord[] {
     // Interleaved by owner: one owner without a default agent must not fill every batch.
@@ -286,7 +314,7 @@ export class DeviceCaptureStore {
         .prepare(
           `SELECT * FROM (
              SELECT *, ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY ended_at) AS rn
-             FROM device_capture_turns WHERE complete = 1 AND l0_done = 0 AND timeline_done = 1
+             FROM device_capture_turns WHERE complete = 1 AND l0_done = 0 AND timeline_done = 1 AND resolved = 1
            ) ORDER BY rn, ended_at LIMIT ? OFFSET ?`,
         )
         .all(limit, offset) as Record<string, unknown>[]
@@ -388,11 +416,28 @@ export class DeviceCaptureStore {
     return !!r?.l0_done;
   }
 
-  setL0(t: TurnRecord, ids: string[]): void {
+  /** Complete turns whose task and team are not set yet, oldest first. */
+  turnsWithoutResolve(limit: number): TurnRecord[] {
+    return (this.db.prepare("SELECT * FROM device_capture_turns WHERE complete = 1 AND resolved = 0 ORDER BY ended_at LIMIT ?").all(limit) as Record<string, unknown>[]).map((r) => this.turnOf(r));
+  }
+
+  /** The turn as it is stored now, or null when it is gone. */
+  turnOfKey(t: TurnRecord): TurnRecord | null {
+    const r = this.db.prepare(`SELECT * FROM device_capture_turns WHERE ${TURN}`).get(t.deviceId, t.streamId, t.turnId) as Record<string, unknown> | undefined;
+    return r ? this.turnOf(r) : null;
+  }
+
+  /** The checked task and the team of the turn; the step is done whatever they are, so the turn is not tried again. */
+  setTaskAndTeam(t: TurnRecord, taskId: string | null, teamId: string | null): void {
+    this.db.prepare(`UPDATE device_capture_turns SET task_id = ?, team_id = ?, resolved = 1 WHERE ${TURN}`).run(taskId, teamId, t.deviceId, t.streamId, t.turnId);
+  }
+
+  /** `rounds` is how many human messages the turn holds now; the largest count seen stays, so a rewrite never counts a round twice. */
+  setL0(t: TurnRecord, ids: string[], rounds = 0): void {
     this.tx(() => {
       const ins = this.db.prepare("INSERT OR IGNORE INTO device_capture_turn_l0 (device_id, stream_id, turn_id, l0_id) VALUES (?, ?, ?, ?)");
       for (const id of ids) ins.run(t.deviceId, t.streamId, t.turnId, id);
-      this.db.prepare(`UPDATE device_capture_turns SET l0_done = 1 WHERE ${TURN}`).run(t.deviceId, t.streamId, t.turnId);
+      this.db.prepare(`UPDATE device_capture_turns SET l0_done = 1, l0_rounds = MAX(l0_rounds, ?) WHERE ${TURN}`).run(rounds, t.deviceId, t.streamId, t.turnId);
     });
   }
 

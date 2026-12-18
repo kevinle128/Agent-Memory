@@ -235,7 +235,7 @@ export class DeviceGateway {
           const d = await deviceScoped();
           if (!d) return;
           try {
-            const out = await this.deps.capture.ingest({ deviceId: d.deviceId, userId: effectiveUser }, input as unknown as CaptureBatch, receive);
+            const out = await this.deps.capture.ingest({ deviceId: d.deviceId, userId: effectiveUser }, input as unknown as CaptureBatch, receive, { userKey, serviceId: instanceId });
             return ok({ ack: true, batch_id: String(input.batch_id), duplicate: out.duplicate, stored: out.stored, turns_completed: out.turnsCompleted, through: out.through });
           } catch (err) {
             if (err instanceof CaptureError) return err.code === "gap" ? reply(409, "gap", err.message, { through: err.through }) : reply(400, "invalid_param", err.message);
