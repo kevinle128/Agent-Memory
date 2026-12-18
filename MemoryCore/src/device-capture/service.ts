@@ -3,13 +3,13 @@
  *
  * A batch holds queue rows (numbered by the recorder) and turn marks (a turn ended for a key: an agent or a process, up to
  * a queue number). A turn is complete when its mark is here and every row up to its end number is here. Then the exchanges
- * of the turn are parsed (one parser per provider format) into L0 rows, which are written under ids that depend on the
- * turn alone, so a second write of the same turn changes nothing.
+ * of the turn are read (one builder per provider format) into its timeline, and the timeline gives the L0 rows, which are
+ * written under ids that depend on the turn alone, so a second write of the same turn changes nothing.
  */
 
 import { createHash } from "node:crypto";
-import { parseExchanges, type ExchangeRaw } from "./parse.js";
 import { buildTurnPayload, groupByExchange } from "./langfuse-trace.js";
+import { buildTimeline, fillPendingFromNextTurn, isCompressedFrame, type TimelineItem } from "./timeline.js";
 import type { LangfuseSender } from "./langfuse-export.js";
 import { DeviceCaptureStore, LANGFUSE_MAX_TRIES, packRow, type CaptureRow, type CaptureTurnMark, type TurnRecord } from "./store.js";
 
@@ -123,32 +123,6 @@ const turnKey = (t: TurnRecord) => `${t.deviceId}\u0000${t.streamId}\u0000${t.tu
 const l0Id = (device: string, stream: string, session: string, turn: string, index: number) =>
   `l0-${createHash("sha256").update(`${device}\u0000${stream}\u0000${session}\u0000${turn}\u0000${index}`).digest("hex").slice(0, 40)}`;
 
-/** The exchanges of a run of rows, in the order they began. */
-function exchangesOf(rows: CaptureRow[]): ExchangeRaw[] {
-  const out: ExchangeRaw[] = [];
-  for (const group of groupByExchange(rows)) {
-    const tool = group.find((r) => r.tool)?.tool;
-    if (!tool) continue;
-    const x: ExchangeRaw = { tool, c2s: [], s2c: [], c2sSeq: [], s2cSeq: [] };
-    for (const r of group) {
-      if (r.kind === "req" && r.raw) x.req = Buffer.from(r.raw, "base64");
-      else if (r.kind === "res" && r.raw && !r.hidden) x.res = Buffer.from(r.raw, "base64");
-      else if (r.kind === "ws-open") x.wsOpenRes = r.res ? Buffer.from(r.res, "base64") : undefined;
-      else if (r.kind === "ws-msg" && r.raw && !r.hidden && (r.op === undefined || r.op === 1)) {
-        const c2s = r.dir === "c2s";
-        (c2s ? (x.c2sMsg ??= []) : (x.s2cMsg ??= [])).push({ bytes: Buffer.from(r.raw, "base64"), seq: r.seq });
-      }
-      else if (r.kind === "ws-frame" && r.raw && !r.hidden) {
-        const c2s = r.dir === "c2s";
-        (c2s ? x.c2s : x.s2c).push(Buffer.from(r.raw, "base64"));
-        (c2s ? x.c2sSeq : x.s2cSeq)!.push(r.seq);
-      }
-    }
-    out.push(x);
-  }
-  return out;
-}
-
 export class DeviceCaptureService {
   private timer: NodeJS.Timeout | undefined;
   /** Turns whose L0 is being written now: a second writer (an upload, the retry tick) skips them. */
@@ -160,6 +134,8 @@ export class DeviceCaptureService {
   /** The drain that runs now, and whether it is asked for again while it runs. */
   private drainRun: Promise<void> | undefined;
   private drainAgain = false;
+  /** Sockets already reported as unreadable (device, stream, exchange, reason): each is logged once. */
+  private readonly reportedSockets = new Set<string>();
 
   constructor(private readonly d: DeviceCaptureDeps) {}
 
@@ -210,6 +186,7 @@ export class DeviceCaptureService {
    * past, so it never hides a later turn that can be. Returns how many turns it finished.
    */
   async retryPending(): Promise<number> {
+    await this.buildTimelines();
     let done = 0;
     let unresolved = 0;
     for (;;) {
@@ -221,6 +198,60 @@ export class DeviceCaptureService {
         await new Promise<void>((r) => setImmediate(r));
       }
     }
+  }
+
+  /**
+   * Builds the timeline of every complete turn that has none, one turn at a time with a yield in between. A key's turns go in
+   * order. A read error on the rows of a turn stores an unreadable item for it, so it does not hold back the turns behind it;
+   * a failed write stops the pass (the next drain starts there). Returns how many turns it built.
+   */
+  async buildTimelines(): Promise<number> {
+    const { store, log } = this.d;
+    let built = 0;
+    let failed = 0;
+    for (;;) {
+      const page = store.turnsWithoutTimeline(200);
+      if (page.length === 0) break;
+      for (const turn of page) {
+        try {
+          failed += await this.buildTimelineOf(turn);
+        } catch (e) {
+          log.warn(`device-capture: timeline of a turn failed: ${(e as Error).name}`);
+          return built;
+        }
+        built += 1;
+        await new Promise<void>((r) => setImmediate(r));
+      }
+    }
+    if (built > 0) log.info(`device-capture: timelines built=${built} unreadable_requests=${failed}`);
+    return built;
+  }
+
+  /** Builds and stores one turn's timeline. Returns the count of exchanges it could not read. */
+  private async buildTimelineOf(turn: TurnRecord): Promise<number> {
+    const { store, log } = this.d;
+    let rows: CaptureRow[];
+    try {
+      rows = await this.rowsForTurn(turn);
+    } catch (e) {
+      // Rows that cannot be opened stay so; the turn gets a mark of it and the turns behind it go on.
+      log.warn(`device-capture: rows of a turn are unreadable device=${turn.deviceId} stream=${turn.streamId} turn=${turn.turnId}: ${(e as Error).name}`);
+      const item: TimelineItem = { id: "s0.0", type: "error", ts: turn.endedAt, status: "unreadable", text: "unreadable request" };
+      store.setTimeline(turn, [item]);
+      return 1;
+    }
+    const built = await buildTimeline(turn.tool, rows, { injected: turn.injected, startSeq: turn.startSeq });
+    for (const u of built.unreadable) {
+      const key = `${turn.deviceId}\u0000${turn.streamId}\u0000${u.ex}\u0000${u.reason}`;
+      if (this.reportedSockets.has(key)) continue;
+      this.reportedSockets.add(key);
+      log.warn(`device-capture: unreadable socket device=${turn.deviceId} stream=${turn.streamId} ex=${u.ex} reason=${u.reason}`);
+    }
+    // agy answers the calls of a turn's last reply in the next turn's first request: fill them into the turn before.
+    const before = turn.tool === "agy" ? store.previousTurnOfKey(turn) : null;
+    const filled = before ? fillPendingFromNextTurn(store.itemsOf(before), rows) : null;
+    store.setTimeline(turn, built.items, before && filled ? { turn: before, items: filled } : undefined);
+    return built.failed;
   }
 
   // ── background drain ─────────────────────────────────────────────────────────────────────────
@@ -269,13 +300,14 @@ export class DeviceCaptureService {
   }
 
   /**
-   * The rows of a turn. A socket that began in an earlier turn is read from its upgrade on (the deflate context runs from its
-   * first frame); only the requests after startSeq belong to this turn.
+   * The rows of a turn. A socket of deflated frames that began in an earlier turn is read from its upgrade on (the deflate
+   * context runs from its first frame); only the requests after startSeq belong to this turn.
    */
   private async rowsForTurn(turn: TurnRecord): Promise<CaptureRow[]> {
     const { store } = this.d;
     const turnRows = await store.rowsOfTurn(turn, turn.startSeq);
-    const sockets = [...new Set(turnRows.filter((r) => (r.kind === "ws-frame" || r.kind === "ws-msg") && r.ex).map((r) => r.ex!))];
+    // Only frames packed with a shared deflate context need the socket's earlier frames; decoded messages and plain frames stand alone.
+    const sockets = [...new Set(turnRows.filter((r) => r.kind === "ws-frame" && !r.undecoded && r.ex && isCompressedFrame(r)).map((r) => r.ex!))];
     const earlier = await store.rowsOfExchanges(turn, sockets, turn.startSeq);
     return earlier.length > 0 ? [...earlier, ...turnRows] : turnRows;
   }
@@ -286,19 +318,14 @@ export class DeviceCaptureService {
     if (store.isL0Done(turn)) return false;
     const identity = await this.d.resolveIdentity(turn.userId);
     if (!identity) return false;
-    const rows = await this.rowsForTurn(turn);
     const messages: { role: "user" | "assistant"; content: string }[] = [];
     let human = "";
-    for (const x of exchangesOf(rows)) {
-      for (const parsed of await parseExchanges(x, { injected: turn.injected, fromSeq: turn.startSeq })) {
-        // One human message is one row, however many tool-loop steps repeat it.
-        if (parsed.user && parsed.user.content !== human) {
-          human = parsed.user.content;
-          messages.push({ role: "user", content: human });
-        }
-        // An answer is kept with its question, or as a step of a tool loop; the answer to an internal prompt is neither.
-        if (parsed.assistant.trim() && (parsed.user || parsed.toolStep)) messages.push({ role: "assistant", content: parsed.assistant });
-      }
+    for (const item of store.itemsOf(turn)) {
+      // One human message is one row, however many tool-loop steps repeat it.
+      if (item.type === "user_message" && item.text !== human) {
+        human = item.text;
+        messages.push({ role: "user", content: human });
+      } else if (item.type === "assistant_message" && item.text.trim()) messages.push({ role: "assistant", content: item.text });
     }
     if (messages.length > 0) {
       const base = turn.endedAt - messages.length;

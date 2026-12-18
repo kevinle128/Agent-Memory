@@ -368,7 +368,7 @@ describe("one pass at a time", () => {
     const out = await h.service.ingest(A, batch("b1", 1, 3, claudeExchange(1, "q", "a"), [mark("t1", 3)]));
     expect(out.turnsCompleted).toBe(1);
     await expect(h.service.exportPass()).resolves.toBeUndefined();
-    expect(h.logs.filter((l) => !l.startsWith("device-capture: stored batch") && !l.startsWith("device-capture: drain finished"))).toEqual([]);
+    expect(h.logs.filter((l) => !l.startsWith("device-capture: stored batch") && !l.startsWith("device-capture: drain finished") && !l.startsWith("device-capture: timelines built"))).toEqual([]);
   });
 
   it("the start of retention sends pending turns, the 5-minute timer sends them again, and stop clears the timers", async () => {

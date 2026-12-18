@@ -5,7 +5,7 @@ import { gunzipSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DeviceCaptureService, type CaptureBatch, type CaptureRow, type CaptureTurnMark, type L0Sink } from "./service.js";
 import { DeviceCaptureStore, captureDbPath } from "./store.js";
-import { RECALL, claudeSse, httpRequest, httpResponse, wsFramesShared } from "./test-support.js";
+import { RECALL, claudeSse, httpRequest, httpResponse, sse, wsFramesShared } from "./test-support.js";
 import { buildProjectIdentity } from "./project-identity.js";
 import { DatabaseSync } from "node:sqlite";
 
@@ -161,7 +161,7 @@ describe("project of a captured turn", () => {
     await h.service.ingest(A, batch("b1", 1, 3, claudeExchange(1, "ag1", "q one", "a one"), [mark("t1", "ag1", 3, { git_remote: REMOTE })]));
     const bytes = readFileSync(h.file).toString("latin1");
     // Only the derived project (lower case, no credentials) is kept, never the remote as the device sent it.
-    expect(bytes).not.toContain("secret");
+    expect(bytes).not.toContain("user:secret");
     expect(bytes).not.toContain("Demo-Repo");
     await expect(h.service.ingest(A, batch("b2", 4, 6, claudeExchange(4, "ag1", "q two", "a two"), [mark("t2", "ag1", 6, { git_remote: 5 as unknown as string })]))).rejects.toMatchObject({ code: "bad_request" });
     await expect(h.service.ingest(A, batch("b3", 4, 6, claudeExchange(4, "ag1", "q two", "a two"), [mark("t2", "ag1", 6, { git_toplevel: "x".repeat(5000) })]))).rejects.toMatchObject({ code: "bad_request" });
@@ -760,5 +760,97 @@ describe("the reply and the background drain", () => {
     const h = setup();
     await h.replyOnly(A, batch("b1", 1, 3, claudeExchange(1, "ag1", "q", "a")), { wireBytes: 10, decodedBytes: 40, receiveMs: 7 });
     expect(h.logs.some((l) => / ms=\d+ bytes=10 decoded=40 receive_ms=7$/.test(l))).toBe(true);
+  });
+});
+
+describe("the timeline of a turn", () => {
+  const itemsOfTurn = (h: ReturnType<typeof setup>, user: string, turnId: string) => h.store.itemsOf(h.store.turnsOf(user, 10, 0, { turnId })[0]!);
+  const kinds = (items: { type: string; text?: string }[]) => items.map((i) => `${i.type}${i.text ? `:${i.text}` : ""}`);
+  const claudeReq = (seq: number, id: string, question: string): CaptureRow => ({ seq, t: T0 + seq, kind: "req", ex: id, tool: "claude", agent: "ag1", pid: null, raw: httpRequest("/v1/messages", { model: "m", max_tokens: 100, messages: [{ role: "user", content: question }] }).toString("base64") });
+  const claudeRes = (seq: number, id: string, answer: string): CaptureRow => ({ seq, t: T0 + seq, kind: "res", ex: id, tool: "claude", agent: "ag1", pid: null, status: 200, raw: httpResponse(200, claudeSse(answer), { chunk: true }).toString("base64") });
+
+  it("a turn is stored with its items, and the L0 rows are the user and assistant items", async () => {
+    const h = setup();
+    await h.service.ingest(A, batch("b1", 1, 3, claudeExchange(1, "ag1", "what is a pelican?", "A big bird."), [mark("t1", "ag1", 3)]));
+    expect(kinds(itemsOfTurn(h, "user-a", "t1"))).toEqual(["user_message:what is a pelican?", "reasoning:secret reasoning", "assistant_message:A big bird."]);
+    expect(l0Texts(h.l0)).toEqual(["assistant:A big bird.", "user:what is a pelican?"]);
+  });
+
+  it("a turn that is not recorded has no items", async () => {
+    const h = setup();
+    await h.service.ingest(A, batch("b1", 1, 0, [], [mark("t1", "ag1", 0)]));
+    expect(h.store.turnsOf("user-a", 10, 0)[0]).toMatchObject({ recorded: false });
+    expect(itemsOfTurn(h, "user-a", "t1")).toEqual([]);
+  });
+
+  it("a reply that ends after the next turn began stays with its request's turn", async () => {
+    const h = setup();
+    // Turn 1 ends at its request (seq 1). Turn 2 begins; the reply of request x1 is appended only when its body ends (seq 4).
+    const rows = [claudeReq(1, "x1", "question one"), claudeReq(2, "x2", "question two"), claudeRes(3, "x2", "answer two")];
+    await h.service.ingest(A, batch("b1", 1, 3, rows, [mark("t1", "ag1", 1, { ended_at: T0 + 1000 }), mark("t2", "ag1", 4, { ended_at: T0 + 2000 })]));
+    expect(kinds(itemsOfTurn(h, "user-a", "t1"))).toEqual(["user_message:question one"]);
+    await h.service.ingest(A, batch("b2", 4, 4, [claudeRes(4, "x1", "answer one")]));
+    expect(kinds(itemsOfTurn(h, "user-a", "t1"))).toEqual(["user_message:question one", "reasoning:secret reasoning", "assistant_message:answer one"]);
+    expect(kinds(itemsOfTurn(h, "user-a", "t2"))).toEqual(["user_message:question two", "reasoning:secret reasoning", "assistant_message:answer two"]);
+    const history = await h.service.history("user-a", { limit: 10, offset: 0 });
+    const seqs = Object.fromEntries(history.turns.map((t) => [t.turn_id, t.rows.map((r) => r.seq)]));
+    expect(seqs).toEqual({ t1: [1, 4], t2: [2, 3] });
+    expect(l0Texts(h.l0)).toEqual(["assistant:answer one", "assistant:answer two", "user:question one", "user:question two"]);
+  });
+
+  it("an agy call whose result comes with the next turn is filled in its own turn", async () => {
+    const h = setup();
+    const agyReq = (seq: number, id: string, contents: unknown[]): CaptureRow => ({ seq, t: T0 + seq, kind: "req", ex: id, tool: "agy", agent: "ag1", pid: null, raw: httpRequest("/v1internal:streamGenerateContent", { request: { contents } }).toString("base64") });
+    const agyRes = (seq: number, id: string, parts: unknown[]): CaptureRow => ({ seq, t: T0 + seq, kind: "res", ex: id, tool: "agy", agent: "ag1", pid: null, status: 200, raw: httpResponse(200, sse({ response: { candidates: [{ content: { role: "model", parts } }] } })).toString("base64") });
+    const q = (text: string) => ({ role: "user", parts: [{ text: `<USER_REQUEST>\n${text}\n</USER_REQUEST>` }] });
+    const agyMark = (turn: string, end: number) => mark(turn, "ag1", end, { tool: "agy" });
+    await h.service.ingest(A, batch("b1", 1, 2, [agyReq(1, "a1", [q("read it")]), agyRes(2, "a1", [{ functionCall: { name: "read", args: { path: "x" } } }])], [agyMark("t1", 2)]));
+    expect(itemsOfTurn(h, "user-a", "t1").find((i) => i.type === "tool_call")).toMatchObject({ status: "pending" });
+    const next = [q("read it"), { role: "model", parts: [{ functionCall: { name: "read", args: { path: "x" } } }] }, { role: "user", parts: [{ functionResponse: { name: "read", response: { error: "no such file" } } }] }, { role: "model", parts: [{ text: "It failed." }] }, q("thanks")];
+    await h.service.ingest(A, batch("b2", 3, 4, [agyReq(3, "a2", next), agyRes(4, "a2", [{ text: "welcome" }])], [agyMark("t2", 4)]));
+    expect(itemsOfTurn(h, "user-a", "t1").find((i) => i.type === "tool_call")).toMatchObject({ status: "failed", error: "no such file" });
+    expect(kinds(itemsOfTurn(h, "user-a", "t2"))).toEqual(["user_message:thanks", "assistant_message:welcome"]);
+  });
+
+  it("a socket that cannot be read is logged once with its device and exchange, however many turns it holds", async () => {
+    const h = setup();
+    const frames = await wsFramesShared([JSON.stringify({ type: "response.create", input: [] }), JSON.stringify({ type: "response.create", input: [] })], { masked: true });
+    const frame = (seq: number, f: Buffer): CaptureRow => ({ seq, t: T0 + seq, kind: "ws-frame", ex: "sock", tool: "codex", agent: "ag1", pid: null, dir: "c2s", raw: f.toString("base64") });
+    await h.service.ingest(A, batch("b1", 1, 1, [frame(1, frames[0]!)], [mark("t1", "ag1", 1, { tool: "codex" })]));
+    await h.service.ingest(A, batch("b2", 2, 2, [frame(2, frames[1]!)], [mark("t2", "ag1", 2, { tool: "codex" })]));
+    expect(itemsOfTurn(h, "user-a", "t2")).toMatchObject([{ type: "error", status: "unreadable", text: "the socket opened before the stored history began" }]);
+    expect(h.logs.filter((l) => l.includes("unreadable socket"))).toEqual(["device-capture: unreadable socket device=dev-a stream=s1 ex=sock reason=the socket opened before the stored history began"]);
+  });
+
+  it("a history file made before timelines existed gets its timelines from the drain, with the same ids on a rebuild", async () => {
+    const h = setup();
+    await h.service.ingest(A, batch("b1", 1, 3, claudeExchange(1, "ag1", "q", "a"), [mark("t1", "ag1", 3)]));
+    const before = itemsOfTurn(h, "user-a", "t1");
+    h.store.close();
+    const db = new DatabaseSync(h.file);
+    db.exec("DROP INDEX device_capture_turns_pending_timeline; ALTER TABLE device_capture_turns DROP COLUMN timeline_done; DROP TABLE device_capture_items");
+    db.close();
+    const store = new DeviceCaptureStore(h.file);
+    store.init();
+    const service = new DeviceCaptureService({ store, sink: h.sink, resolveIdentity: async () => null, now: () => T0, log: { info: () => undefined, warn: () => undefined } });
+    expect(await service.buildTimelines()).toBe(1);
+    expect(store.itemsOf(store.turnsOf("user-a", 10, 0)[0]!)).toEqual(before);
+    store.close();
+  });
+
+  it("retention removes a turn's items with the turn", async () => {
+    const h = setup();
+    const old = T0 - 130 * DAY;
+    await h.service.ingest(A, batch("b1", 1, 3, claudeExchange(1, "ag1", "old question", "old answer", old), [mark("t1", "ag1", 3, { ended_at: old + 1000 })]));
+    await h.service.ingest(A, batch("b2", 4, 6, claudeExchange(4, "ag2", "new question", "new answer"), [mark("t2", "ag2", 6, { session_id: "sess-2" })]));
+    const count = () => {
+      const db = new DatabaseSync(h.file, { readOnly: true });
+      const n = (db.prepare("SELECT COUNT(DISTINCT turn_id) AS n FROM device_capture_items").get() as { n: number }).n;
+      db.close();
+      return n;
+    };
+    expect(count()).toBe(2);
+    await h.service.runRetention();
+    expect(count()).toBe(1);
   });
 });

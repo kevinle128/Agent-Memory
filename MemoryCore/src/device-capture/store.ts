@@ -11,6 +11,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { gunzip, gzip } from "node:zlib";
 import { buildProjectIdentity } from "./project-identity.js";
+import type { TimelineItem } from "./timeline.js";
 
 // Async zlib only: a sync call on a row of tens of MiB would block the one event loop, and the proxy fails every agent request
 // with 401 when Core's auth check takes more than 5 s.
@@ -38,6 +39,8 @@ export interface CaptureRow {
   dir?: "c2s" | "s2c";
   /** ws-msg: 1 text, 2 binary, 8 close. */
   op?: number;
+  /** ws-frame: the recorder could not decode this frame, so it is stored as it came. */
+  undecoded?: boolean;
   hidden?: boolean;
   retry?: boolean;
   truncated?: boolean;
@@ -142,7 +145,15 @@ export class DeviceCaptureStore {
         device_id TEXT NOT NULL, stream_id TEXT NOT NULL, turn_id TEXT NOT NULL, l0_id TEXT NOT NULL,
         PRIMARY KEY (device_id, stream_id, turn_id, l0_id)
       );
+      CREATE TABLE IF NOT EXISTS device_capture_items (
+        device_id TEXT NOT NULL, stream_id TEXT NOT NULL, turn_id TEXT NOT NULL, idx INTEGER NOT NULL, item TEXT NOT NULL,
+        PRIMARY KEY (device_id, stream_id, turn_id, idx)
+      );
     `);
+    // A file made before the timeline existed has no such column: its complete turns get a timeline from the drain.
+    const columns = this.db.prepare("PRAGMA table_info(device_capture_turns)").all() as { name: string }[];
+    if (!columns.some((c) => c.name === "timeline_done")) this.db.exec("ALTER TABLE device_capture_turns ADD COLUMN timeline_done INTEGER NOT NULL DEFAULT 0");
+    this.db.exec("CREATE INDEX IF NOT EXISTS device_capture_turns_pending_timeline ON device_capture_turns (device_id, stream_id, end_seq) WHERE complete = 1 AND recorded = 1 AND timeline_done = 0");
   }
 
   close(): void {
@@ -187,10 +198,13 @@ export class DeviceCaptureStore {
         "INSERT OR IGNORE INTO device_capture_rows (device_id, stream_id, seq, user_id, kind, tool, ex, agent_key, pid, t, body) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       );
       let stored = 0;
+      const replies: CaptureRow[] = [];
       o.rows.forEach((r, i) => {
         const res = insertRow.run(o.deviceId, o.streamId, r.seq, o.userId, r.kind, r.tool ?? null, r.ex ?? null, r.agent || null, r.pid ?? null, r.t, o.bodies[i]!) as { changes: number | bigint };
         stored += Number(res.changes);
+        if (Number(res.changes) > 0 && r.kind === "res" && r.ex) replies.push(r);
       });
+      for (const r of replies) this.reopenTurnOfReply(o.deviceId, o.streamId, r);
       const insertTurn = this.db.prepare(
         "INSERT OR IGNORE INTO device_capture_turns (device_id, stream_id, turn_id, user_id, session_id, tool, agent_key, pid, end_seq, ended_at, injected, project) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       );
@@ -229,6 +243,23 @@ export class DeviceCaptureStore {
     });
   }
 
+  /**
+   * A reply row belongs to the turn that holds the request row of its exchange, not to the turn whose number range it falls in:
+   * a long reply body is appended only when it ends, which can be after the next turn began. When that turn is built already, it
+   * is built again, and its L0 and Langfuse trace follow, so the reply is not lost.
+   */
+  private reopenTurnOfReply(deviceId: string, streamId: string, reply: CaptureRow): void {
+    const request = this.db.prepare("SELECT MIN(seq) AS s FROM device_capture_rows INDEXED BY device_capture_rows_ex WHERE device_id = ? AND stream_id = ? AND ex = ? AND kind = 'req'").get(deviceId, streamId, reply.ex!) as { s: number | null };
+    if (request.s === null) return;
+    const keyed = reply.agent ? "agent_key = ?" : "agent_key IS NULL AND pid IS ?";
+    this.db
+      .prepare(
+        `UPDATE device_capture_turns SET timeline_done = 0, l0_done = 0, langfuse_done = 0
+         WHERE device_id = ? AND stream_id = ? AND ${keyed} AND complete = 1 AND recorded = 1 AND start_seq < ? AND end_seq >= ? AND end_seq < ?`,
+      )
+      .run(deviceId, streamId, reply.agent ? reply.agent : (reply.pid ?? null), request.s, request.s, reply.seq);
+  }
+
   // ── turns ────────────────────────────────────────────────────────────────────────────────────
 
   private turnOf(r: Record<string, unknown>): TurnRecord {
@@ -246,7 +277,7 @@ export class DeviceCaptureStore {
     return (this.db.prepare("SELECT * FROM device_capture_turns WHERE device_id = ? AND stream_id = ? AND complete = 0 AND end_seq <= ? ORDER BY end_seq, ended_at").all(deviceId, streamId, through) as Record<string, unknown>[]).map((r) => this.turnOf(r));
   }
 
-  /** Complete turns whose L0 is not written yet (the owner had no default agent when it was complete). */
+  /** Complete turns with a timeline whose L0 is not written yet (the owner had no default agent when it was complete). */
   /** `offset` skips the turns that a pass could not finish, so they do not hide the ones behind them. */
   turnsWithoutL0(limit: number, offset = 0): TurnRecord[] {
     // Interleaved by owner: one owner without a default agent must not fill every batch.
@@ -255,7 +286,7 @@ export class DeviceCaptureStore {
         .prepare(
           `SELECT * FROM (
              SELECT *, ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY ended_at) AS rn
-             FROM device_capture_turns WHERE complete = 1 AND l0_done = 0
+             FROM device_capture_turns WHERE complete = 1 AND l0_done = 0 AND timeline_done = 1
            ) ORDER BY rn, ended_at LIMIT ? OFFSET ?`,
         )
         .all(limit, offset) as Record<string, unknown>[]
@@ -284,12 +315,24 @@ export class DeviceCaptureStore {
     return Promise.all(rows.map(async (r) => JSON.parse((await gunzipAsync(r.body)).toString("utf8")) as CaptureRow));
   }
 
-  /** The rows of a turn, in order. */
+  /**
+   * The rows of a turn, in order. A reply row (`res`) goes by its exchange: it belongs to the turn that holds the request row of
+   * the exchange, so a reply that ends after the next turn began stays with its request, and the next turn does not take it.
+   */
   async rowsOfTurn(t: TurnRecord, startSeq: number): Promise<CaptureRow[]> {
-    const sql = t.agentKey
-      ? "SELECT body FROM device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq > ? AND seq <= ? AND agent_key = ? ORDER BY seq"
-      : "SELECT body FROM device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq > ? AND seq <= ? AND agent_key IS NULL AND pid IS ? ORDER BY seq";
-    return this.open(this.db.prepare(sql).all(t.deviceId, t.streamId, startSeq, t.endSeq, t.agentKey ? t.agentKey : t.pid) as { body: Buffer }[]);
+    const key = t.agentKey ? t.agentKey : t.pid;
+    const keyed = (a: string) => (t.agentKey ? `${a}.agent_key = ?` : `${a}.agent_key IS NULL AND ${a}.pid IS ?`);
+    const sql = `SELECT body FROM (
+        SELECT r.body, r.seq FROM device_capture_rows r
+        WHERE r.device_id = ? AND r.stream_id = ? AND r.seq > ? AND r.seq <= ? AND ${keyed("r")}
+          AND NOT (r.kind = 'res' AND EXISTS (SELECT 1 FROM device_capture_rows q INDEXED BY device_capture_rows_ex WHERE q.device_id = r.device_id AND q.stream_id = r.stream_id AND q.ex = r.ex AND q.kind = 'req' AND q.seq <= ?))
+        UNION ALL
+        SELECT late.body, late.seq FROM device_capture_rows q
+        JOIN device_capture_rows late INDEXED BY device_capture_rows_ex ON late.device_id = q.device_id AND late.stream_id = q.stream_id AND late.ex = q.ex
+        WHERE q.device_id = ? AND q.stream_id = ? AND q.kind = 'req' AND q.seq > ? AND q.seq <= ? AND ${keyed("q")} AND late.kind = 'res' AND late.seq > ?
+      ) ORDER BY seq`;
+    const args = [t.deviceId, t.streamId, startSeq, t.endSeq, key, startSeq, t.deviceId, t.streamId, startSeq, t.endSeq, key, t.endSeq];
+    return this.open(this.db.prepare(sql).all(...args) as { body: Buffer }[]);
   }
 
   /**
@@ -311,7 +354,7 @@ export class DeviceCaptureStore {
 
   /** A turn whose rows never arrived is complete but empty: nothing to write to L0 or to send to Langfuse. */
   private markNotRecorded(t: TurnRecord, startSeq: number): void {
-    this.db.prepare(`UPDATE device_capture_turns SET complete = 1, start_seq = ?, recorded = 0, l0_done = 1, langfuse_done = 1 WHERE ${TURN}`).run(startSeq, t.deviceId, t.streamId, t.turnId);
+    this.db.prepare(`UPDATE device_capture_turns SET complete = 1, start_seq = ?, recorded = 0, timeline_done = 1, l0_done = 1, langfuse_done = 1 WHERE ${TURN}`).run(startSeq, t.deviceId, t.streamId, t.turnId);
   }
 
   /** Complete turns not yet sent to Langfuse, oldest first: not waiting for a later time and not refused too often. */
@@ -350,6 +393,56 @@ export class DeviceCaptureStore {
       const ins = this.db.prepare("INSERT OR IGNORE INTO device_capture_turn_l0 (device_id, stream_id, turn_id, l0_id) VALUES (?, ?, ?, ?)");
       for (const id of ids) ins.run(t.deviceId, t.streamId, t.turnId, id);
       this.db.prepare(`UPDATE device_capture_turns SET l0_done = 1 WHERE ${TURN}`).run(t.deviceId, t.streamId, t.turnId);
+    });
+  }
+
+  // ── timeline ─────────────────────────────────────────────────────────────────────────────────
+
+  /**
+   * Complete turns with no timeline, oldest end first per device and stream. A turn is listed only when no earlier turn of its
+   * key waits for a timeline, so each key's turns are built in order (agy fills the results of one turn from the next).
+   */
+  turnsWithoutTimeline(limit: number): TurnRecord[] {
+    return (
+      this.db
+        .prepare(
+          `SELECT * FROM device_capture_turns t WHERE complete = 1 AND recorded = 1 AND timeline_done = 0
+             AND NOT EXISTS (
+               SELECT 1 FROM device_capture_turns p WHERE p.device_id = t.device_id AND p.stream_id = t.stream_id
+                 AND p.complete = 1 AND p.recorded = 1 AND p.timeline_done = 0 AND p.end_seq < t.end_seq
+                 AND ((t.agent_key IS NOT NULL AND p.agent_key = t.agent_key) OR (t.agent_key IS NULL AND p.agent_key IS NULL AND p.pid IS t.pid)))
+           ORDER BY device_id, stream_id, end_seq LIMIT ?`,
+        )
+        .all(limit) as Record<string, unknown>[]
+    ).map((r) => this.turnOf(r));
+  }
+
+  /** The newest earlier turn of the same key that holds rows. */
+  previousTurnOfKey(t: TurnRecord): TurnRecord | null {
+    const keyed = t.agentKey ? "agent_key = ?" : "agent_key IS NULL AND pid IS ?";
+    const r = this.db
+      .prepare(`SELECT * FROM device_capture_turns WHERE device_id = ? AND stream_id = ? AND ${keyed} AND complete = 1 AND recorded = 1 AND end_seq < ? ORDER BY end_seq DESC LIMIT 1`)
+      .get(t.deviceId, t.streamId, t.agentKey ? t.agentKey : t.pid, t.endSeq) as Record<string, unknown> | undefined;
+    return r ? this.turnOf(r) : null;
+  }
+
+  /** The items of a turn in order. */
+  itemsOf(t: TurnRecord): TimelineItem[] {
+    return (this.db.prepare("SELECT item FROM device_capture_items WHERE device_id = ? AND stream_id = ? AND turn_id = ? ORDER BY idx").all(t.deviceId, t.streamId, t.turnId) as { item: string }[]).map((r) => JSON.parse(r.item) as TimelineItem);
+  }
+
+  private replaceItems(t: TurnRecord, items: TimelineItem[]): void {
+    this.db.prepare("DELETE FROM device_capture_items WHERE device_id = ? AND stream_id = ? AND turn_id = ?").run(t.deviceId, t.streamId, t.turnId);
+    const ins = this.db.prepare("INSERT INTO device_capture_items (device_id, stream_id, turn_id, idx, item) VALUES (?, ?, ?, ?, ?)");
+    items.forEach((item, i) => ins.run(t.deviceId, t.streamId, t.turnId, i, JSON.stringify(item)));
+  }
+
+  /** The turn's items replace any earlier ones, in one transaction; `previous` rewrites the items of the turn before it. */
+  setTimeline(t: TurnRecord, items: TimelineItem[], previous?: { turn: TurnRecord; items: TimelineItem[] }): void {
+    this.tx(() => {
+      this.replaceItems(t, items);
+      if (previous) this.replaceItems(previous.turn, previous.items);
+      this.db.prepare(`UPDATE device_capture_turns SET timeline_done = 1 WHERE ${TURN}`).run(t.deviceId, t.streamId, t.turnId);
     });
   }
 
@@ -394,7 +487,7 @@ export class DeviceCaptureStore {
     return (this.db.prepare("SELECT l0_id FROM device_capture_turn_l0 WHERE device_id = ? AND stream_id = ? AND turn_id = ?").all(t.deviceId, t.streamId, t.turnId) as { l0_id: string }[]).map((r) => r.l0_id);
   }
 
-  /** The turn, its rows, its L0 links, in one transaction. The L0 rows themselves are the caller's, and go first. */
+  /** The turn, its rows, its items, its L0 links, in one transaction. The L0 rows themselves are the caller's, and go first. */
   deleteTurn(t: TurnRecord): number {
     return this.tx(() => {
       const sql = t.agentKey
@@ -402,6 +495,7 @@ export class DeviceCaptureStore {
         : "DELETE FROM device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq > ? AND seq <= ? AND agent_key IS NULL AND pid IS ?";
       const removed = Number((this.db.prepare(sql).run(t.deviceId, t.streamId, t.startSeq, t.endSeq, t.agentKey ? t.agentKey : t.pid) as { changes: number | bigint }).changes);
       this.db.prepare("DELETE FROM device_capture_turn_l0 WHERE device_id = ? AND stream_id = ? AND turn_id = ?").run(t.deviceId, t.streamId, t.turnId);
+      this.db.prepare("DELETE FROM device_capture_items WHERE device_id = ? AND stream_id = ? AND turn_id = ?").run(t.deviceId, t.streamId, t.turnId);
       this.db.prepare(`DELETE FROM device_capture_turns WHERE ${TURN}`).run(t.deviceId, t.streamId, t.turnId);
       return removed;
     });
