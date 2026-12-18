@@ -148,7 +148,7 @@ import {
 } from "../../subscription-pool/token-refresher.js";
 import { tokenFingerprint } from "../../subscription-pool/token-fingerprint.js";
 import { userLimitReached, weeklyUserUsagePct } from "../../subscription-pool/weekly-user-usage.js";
-import { checkAccountUsage, type UsageCheckResult } from "../../subscription-pool/usage-check.js";
+import { checkAccountUsage, refusedTokenKept, rejectedTag, tokenTag, type UsageCheckResult } from "../../subscription-pool/usage-check.js";
 import {
   DEFAULT_GROUP_NAME,
   EXTRACTION_GROUP_NAME,
@@ -3195,14 +3195,16 @@ export class MetadataService {
         const current = await this.store.getSubscriptionAccount(accountId);
         if (!current) return { ok: false, reason: "account_not_found" };
         if (tokenFingerprint(current.access_token, current.refresh_token) !== heldFingerprint) return { ok: false, reason: "login_changed" };
+        const kept = refusedTokenKept(current.last_error, next.access_token);
         try {
           const account = await this.store.updateSubscriptionAccount(accountId, {
             access_token: next.access_token,
             refresh_token: next.refresh_token || undefined,
             token_expires_at: next.token_expires_at,
-            status: current.status === "auth_error" ? "active" : undefined,
+            // A pair that keeps the refused access token cannot repair the account: it needs a new login.
+            status: kept ? "auth_error" : current.status === "auth_error" ? "active" : undefined,
             refresh_fail_count: 0,
-            last_error: current.last_error === REFRESH_FAILED || current.last_error === RELOGIN_NEEDED ? null : undefined,
+            last_error: kept ? RELOGIN_NEEDED : current.last_error === REFRESH_FAILED || current.last_error === RELOGIN_NEEDED ? null : undefined,
           }, current.version);
           return { ok: true, account };
         } catch (e) {
@@ -3212,6 +3214,7 @@ export class MetadataService {
       });
       if (outcome.ok) {
         await this.notifySubscriptionAccount({ accountId, account: outcome.account });
+        this.checkTokenAfterRefusal(outcome.account);
         return { ok: true };
       }
       if (outcome.reason !== "retry") return { ok: false, reason: outcome.reason };
@@ -3429,6 +3432,7 @@ export class MetadataService {
       account: result.account,
       retryUsageAt: result.failed && failCount <= USAGE_FAST_RETRIES ? Date.now() + nextRetryDelayMs(failCount) : undefined,
     });
+    if (result.verifyStored) this.checkTokenAfterRefusal(result.account);
     // Every check of an account also reads the model list of its pool, so new models of the
     // provider reach the catalog without an admin step. A caller that checks many accounts passes
     // `refreshModels: false` and refreshes each pool once afterwards.
@@ -3469,7 +3473,22 @@ export class MetadataService {
       throw this.translateSubscriptionConflict(e);
     }
     await this.notifySubscriptionAccount({ accountId, account: result.account, retryRefreshAt: result.retryAt ?? undefined });
+    if (result.refreshed) this.checkTokenAfterRefusal(result.account);
     return result;
+  }
+
+  /**
+   * After a refresh stored a new token for an account marked as refused, check that token at once: a 200
+   * clears the marker and a 401 sets `auth_error`. It calls the check directly, never the shared check,
+   * so it cannot join a check of the older token.
+   */
+  private checkTokenAfterRefusal(account: SubscriptionAccountEntity): void {
+    const tag = rejectedTag(account.last_error);
+    if (tag === null || tag === tokenTag(account.access_token)) return;
+    if (account.status !== "active" && account.status !== "exhausted") return;
+    this.runSubscriptionUsageCheck(account.account_id, { refreshModels: false, refreshToken: false }).catch((e) => {
+      this.logger.debug?.(`[subscription-pool] check after refusal failed account=${account.account_id}: ${e instanceof Error ? e.name : "error"}`);
+    });
   }
 
   private readonly subscriptionRetryChecks = new Map<string, { expiresAt: number; failed: boolean; promise: Promise<UsageCheckResult> }>();
