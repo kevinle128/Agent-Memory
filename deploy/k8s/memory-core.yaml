@@ -85,6 +85,8 @@ spec:
               valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: DEVICE_LOGIN_KEYS, optional: true } }
             # The in-cluster Redis (its `notify-keyspace-events Ex` setting is in redis.yaml).
             - { name: DEVICE_LOGIN_REDIS_URL, value: "redis://redis:6379" }
+            # Core asks the Panel to make a user's default agent when captured history arrives and the user has none.
+            - { name: PANEL_BASE_URL, value: "http://memory-hub.agent-memory.svc:8125" }
           # Compose healthcheck: GET /health every 15 s, 30 s start period, 10 retries.
           startupProbe:
             httpGet: { path: /health, port: http }

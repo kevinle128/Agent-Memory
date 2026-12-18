@@ -1,0 +1,517 @@
+/**
+ * The timeline of one captured turn: its user messages, assistant messages, reasoning, tool calls with their results and errors,
+ * in the order they happened. One builder per provider format; each reads what the recorder kept of the turn's exchanges.
+ * The text rules for the human message are the proxy's (`l0-extract.ts`). The L0 rows are made from this timeline.
+ */
+
+import { createHash } from "node:crypto";
+import { agyUserMessage, codexUserMessage, extractContentText, extractCurrentTurnUserMessage, isAgySystemNotice } from "./l0-extract.js";
+import { groupByExchange } from "./langfuse-trace.js";
+import { asArray, asRecord, codexAuxiliary, jsonOf, parseJson, pathOf, readHttp, sseEvents, str, wsMessagesRaw } from "./parse.js";
+import type { CaptureRow } from "./store.js";
+
+export type TimelineTool = "claude" | "codex" | "agy";
+
+interface ItemBase {
+  /** `s<row seq>.<index>`: a rebuild of the same rows gives the same ids. */
+  id: string;
+  /** The time of the row the item came from, in epoch ms. */
+  ts: number;
+}
+export interface TextItem extends ItemBase {
+  type: "user_message" | "assistant_message" | "reasoning" | "system_message";
+  text: string;
+}
+export interface ToolCallItem extends ItemBase {
+  type: "tool_call";
+  call_id: string;
+  name: string;
+  args: unknown;
+  status: "ok" | "failed" | "pending";
+  result?: string;
+  error?: string;
+}
+export interface ErrorItem extends ItemBase {
+  type: "error";
+  /** The HTTP status, or the type of the event or the reason. */
+  status: string | number;
+  text: string;
+}
+export type TimelineItem = TextItem | ToolCallItem | ErrorItem;
+
+export interface TimelineContext {
+  /** The exact recall text that the plugin added to the prompt of this turn. */
+  injected: string | null;
+  /** Rows up to this queue number belong to an earlier turn: they feed the deflate context and add no item. */
+  startSeq: number;
+}
+
+export interface TimelineResult {
+  items: TimelineItem[];
+  /** Sockets of this turn that cannot be read, once per socket and reason. */
+  unreadable: { ex: string; reason: string }[];
+  /** Exchanges that could not be read at all (each also gives an `unreadable request` item). */
+  failed: number;
+}
+
+const REASON_BEFORE_HISTORY = "the socket opened before the stored history began";
+const REASON_MISSING_FRAMES = "earlier frames of the socket are missing";
+const REASON_NOT_INFLATED = "the recorder could not inflate this message";
+
+const h8 = (v: unknown) => createHash("sha256").update(typeof v === "string" ? v : String(JSON.stringify(v))).digest("hex").slice(0, 8);
+const bytes = (r: CaptureRow | undefined) => (r?.raw ? Buffer.from(r.raw, "base64") : undefined);
+const lastOf = (group: CaptureRow[], kind: "req" | "res") => group.filter((r) => r.kind === kind && r.raw && (kind === "req" || !r.hidden)).at(-1);
+const jsonValue = (v: unknown): unknown => {
+  if (typeof v !== "string") return v ?? null;
+  try {
+    return JSON.parse(v) as unknown;
+  } catch {
+    return v;
+  }
+};
+/** Text of a content value: a string, the text blocks of an array (an image shows as a marker), or the JSON of anything else. */
+const textOf = (c: unknown): string =>
+  typeof c === "string" ? c : Array.isArray(c) ? c.map((b) => (typeof b === "string" ? b : str(asRecord(b).text) || (asRecord(b).type === "image" ? "[image]" : ""))).join("\n") : c == null ? "" : JSON.stringify(c);
+const statusOf = (res: { start: string }) => Number(res.start.split(" ")[1]);
+
+/** True when the first byte of a recorded frame has the compression bit (RSV1) set. */
+export const isCompressedFrame = (r: CaptureRow): boolean => !!r.raw && ((Buffer.from(r.raw.slice(0, 4), "base64")[0] ?? 0) & 0x40) !== 0;
+
+class Collector {
+  readonly items: TimelineItem[] = [];
+  private readonly perSeq = new Map<number, number>();
+  private readonly calls = new Map<string, ToolCallItem>();
+  private readonly seen = new Set<string>();
+  private lastUser = "";
+
+  private id(seq: number): string {
+    const n = this.perSeq.get(seq) ?? 0;
+    this.perSeq.set(seq, n + 1);
+    return `s${seq}.${n}`;
+  }
+
+  text(type: TextItem["type"], seq: number, ts: number, text: string): void {
+    this.items.push({ id: this.id(seq), type, ts, text });
+  }
+
+  /** A human message that repeats the one before it (a tool loop sends the question again) is one item. */
+  user(seq: number, ts: number, text: string): void {
+    if (text === this.lastUser) return;
+    this.lastUser = text;
+    this.text("user_message", seq, ts, text);
+  }
+
+  /** For providers whose requests repeat the whole history: the same text is added once. */
+  assistantOnce(seq: number, ts: number, text: string): void {
+    if (!text.trim() || this.seen.has(`a:${h8(text)}`)) return;
+    this.seen.add(`a:${h8(text)}`);
+    this.text("assistant_message", seq, ts, text);
+  }
+
+  call(seq: number, ts: number, callId: string, name: string, args: unknown): void {
+    if (this.calls.has(callId)) return;
+    const item: ToolCallItem = { id: this.id(seq), type: "tool_call", ts, call_id: callId, name, args, status: "pending" };
+    this.calls.set(callId, item);
+    this.items.push(item);
+  }
+
+  /** A result belongs to its call by the call id. A call that this turn does not hold (it is in an earlier turn) takes none. */
+  result(callId: string, output: string, failed: boolean): void {
+    const call = this.calls.get(callId);
+    if (!call || call.status !== "pending") return;
+    call.status = failed ? "failed" : "ok";
+    if (failed) call.error = output;
+    else call.result = output;
+  }
+
+  error(seq: number, ts: number, status: string | number, text: string): void {
+    this.items.push({ id: this.id(seq), type: "error", ts, status, text });
+  }
+}
+
+// ── claude ───────────────────────────────────────────────────────────────────────────────────────
+
+function claudeExchange(c: Collector, group: CaptureRow[], ctx: TimelineContext): void {
+  const reqRow = lastOf(group, "req");
+  const req = readHttp(bytes(reqRow));
+  if (!reqRow || !req || !/^POST /.test(req.start) || pathOf(req) !== "/v1/messages") return;
+  // A subagent's own requests are left out; its call and result in the main loop stay.
+  if (req.headers["x-claude-code-agent-id"]) return;
+  const requestClass = req.headers["x-claude-code-request-class"];
+  if (requestClass && requestClass !== "main") return;
+  const body = jsonOf(req);
+  if (!body) throw new Error("unreadable request body");
+  if (!Array.isArray(body.messages)) return;
+  // Without the class header, a ping or a small model call with no tools is not the conversation.
+  if (!requestClass && (body.max_tokens === 1 || (/haiku/i.test(str(body.model)) && Array.isArray(body.tools) && body.tools.length === 0))) return;
+  // A thread-start request carries the earlier turns: only what follows its last assistant message is new.
+  const all = body.messages as unknown[];
+  const slice = all.slice(all.findLastIndex((m) => asRecord(m).role === "assistant") + 1);
+  const results = slice.flatMap((m) => (asRecord(m).role === "user" ? asArray(asRecord(m).content) : [])).map(asRecord).filter((b) => b.type === "tool_result");
+  const user = extractCurrentTurnUserMessage(slice, ctx.injected);
+  // Without the class header, a prompt with no human text and no tool result is an internal one of the tool (suggestion mode).
+  // A main request keeps its reply even then: an agent message or an attachment can be all the prompt holds.
+  if (!user && results.length === 0 && !requestClass) return;
+  if (user) c.user(reqRow.seq, reqRow.t, user.content);
+  for (const m of slice) {
+    const msg = asRecord(m);
+    if (msg.role === "system" && extractContentText(msg.content).trim()) c.text("system_message", reqRow.seq, reqRow.t, extractContentText(msg.content));
+  }
+  for (const r of results) c.result(str(r.tool_use_id), textOf(r.content), r.is_error === true);
+
+  const resRow = lastOf(group, "res");
+  const res = readHttp(bytes(resRow));
+  if (!resRow || !res) return;
+  const status = statusOf(res);
+  const text = res.body.toString("utf8");
+  if (status >= 400) return c.error(resRow.seq, resRow.t, status, text);
+  const blocks = new Map<number, { type: string; text: string; thinking: string; json: string; id: string; name: string; input: unknown }>();
+  const add = (index: number, b: Record<string, unknown>) =>
+    blocks.set(index, { type: str(b.type), text: str(b.text), thinking: str(b.thinking), json: "", id: str(b.id), name: str(b.name), input: b.input });
+  if (/event-stream/i.test(res.headers["content-type"] ?? "") || text.startsWith("event:") || text.startsWith("data:")) {
+    for (const ev of sseEvents(text)) {
+      if (ev.type === "content_block_start") add(Number(ev.index), asRecord(ev.content_block));
+      else if (ev.type === "content_block_delta") {
+        const b = blocks.get(Number(ev.index));
+        const d = asRecord(ev.delta);
+        if (!b) continue;
+        if (d.type === "text_delta") b.text += str(d.text);
+        else if (d.type === "thinking_delta") b.thinking += str(d.thinking);
+        else if (d.type === "input_json_delta") b.json += str(d.partial_json);
+      } else if (ev.type === "error") c.error(resRow.seq, resRow.t, "error", JSON.stringify(ev.error ?? ev));
+    }
+  } else {
+    asArray(jsonOf(res)?.content).forEach((b, i) => add(i, asRecord(b)));
+  }
+  for (const [, b] of [...blocks].sort((x, y) => x[0] - y[0])) {
+    if (b.type === "text" && b.text.trim()) c.text("assistant_message", resRow.seq, resRow.t, b.text);
+    else if (b.type === "thinking" && b.thinking.trim()) c.text("reasoning", resRow.seq, resRow.t, b.thinking);
+    else if (b.type === "tool_use") c.call(resRow.seq, resRow.t, b.id, b.name, b.json ? jsonValue(b.json) : (b.input ?? {}));
+  }
+}
+
+// ── codex ────────────────────────────────────────────────────────────────────────────────────────
+
+const codexFailed = (out: string) => /exit code:\s*[1-9]|"exit_code"\s*:\s*[1-9]|^\s*(error|failed)\b|^Script failed|verification failed|aborted/i.test(out);
+const codexEnd = new Set(["response.completed", "response.failed", "response.incomplete", "response.cancelled", "response.canceled", "error"]);
+
+/** Adds what one request brings. A request that is neither a human turn nor a step of a tool loop (an internal prompt) adds nothing. */
+function codexInput(c: Collector, input: unknown[], seq: number, ts: number, ctx: TimelineContext): void {
+  // A request on a new socket can carry the whole history: only what follows its last assistant message is new.
+  const slice = input.slice(input.findLastIndex((i) => asRecord(i).type === "message" && asRecord(i).role === "assistant") + 1).map(asRecord);
+  const outputs = slice.filter((i) => /_output$/.test(str(i.type)));
+  const user = codexUserMessage(slice, ctx.injected);
+  if (!user && outputs.length === 0) return;
+  if (user) c.user(seq, ts, user.content);
+  for (const i of slice) {
+    if (/_call$/.test(str(i.type)) && str(i.call_id)) c.call(seq, ts, str(i.call_id), str(i.name) || str(i.type), jsonValue(i.arguments ?? i.input ?? i.action));
+  }
+  for (const o of outputs) {
+    const out = typeof o.output === "string" ? o.output : textOf(o.output);
+    c.result(str(o.call_id), out, codexFailed(out));
+  }
+}
+
+function codexOutput(c: Collector, events: Record<string, unknown>[], seq: number, ts: number): void {
+  let message = false;
+  let deltas = "";
+  for (const ev of events) {
+    if (ev.type === "response.output_text.delta") deltas += str(ev.delta);
+    else if (ev.type === "response.output_item.done") {
+      const it = asRecord(ev.item);
+      if (it.type === "message") {
+        const text = asArray(it.content).map((b) => str(asRecord(b).text)).join("");
+        if (text.trim()) {
+          c.text("assistant_message", seq, ts, text);
+          message = true;
+        }
+      } else if (it.type === "reasoning") {
+        const text = asArray(it.summary).map((b) => str(asRecord(b).text)).join("\n");
+        if (text.trim()) c.text("reasoning", seq, ts, text);
+      } else if (str(it.call_id)) c.call(seq, ts, str(it.call_id), str(it.name) || str(it.type), jsonValue(it.arguments ?? it.input ?? it.action));
+    } else if (ev.type === "error" || ev.type === "response.failed") c.error(seq, ts, str(ev.type), JSON.stringify(ev.error ?? asRecord(ev.response).error ?? ev));
+  }
+  // A reply that was cut before its message was complete keeps the text streamed so far.
+  if (!message && deltas.trim()) c.text("assistant_message", seq, ts, deltas);
+}
+
+interface SocketMessage {
+  dir: "c2s" | "s2c";
+  text: string;
+  seq: number;
+  t: number;
+  /** Set instead of `text` for a part of the socket that cannot be read. */
+  unreadable?: string;
+}
+
+/** The messages of one socket in queue order, with the reasons for the parts that cannot be read. */
+async function socketMessages(group: CaptureRow[], ctx: TimelineContext): Promise<SocketMessage[]> {
+  const open = group.find((r) => r.kind === "ws-open");
+  const deflated = /permessage-deflate/i.test(open?.res ? Buffer.from(open.res, "base64").toString("latin1") : "");
+  const out: SocketMessage[] = [];
+  const unreadable = (r: CaptureRow, reason: string) => r.seq > ctx.startSeq && out.push({ dir: r.dir === "c2s" ? "c2s" : "s2c", text: "", seq: r.seq, t: r.t, unreadable: reason });
+  const frames: Record<"c2s" | "s2c", CaptureRow[]> = { c2s: [], s2c: [] };
+  for (const r of group) {
+    if (r.hidden || !r.raw) continue;
+    const dir = r.dir === "c2s" ? "c2s" : "s2c";
+    if (r.kind === "ws-msg" && (r.op === undefined || r.op === 1)) out.push({ dir, text: Buffer.from(r.raw, "base64").toString("utf8"), seq: r.seq, t: r.t });
+    else if (r.kind === "ws-frame") {
+      const compressed = isCompressedFrame(r);
+      // Messages before this one were stored decoded, so the context that this frame needs is not in any frame.
+      if (compressed && r.undecoded) unreadable(r, REASON_NOT_INFLATED);
+      // Without the stored upgrade there is no way to tell how the frame was packed.
+      else if (compressed && !open) unreadable(r, REASON_BEFORE_HISTORY);
+      else frames[dir].push(r);
+    }
+  }
+  for (const dir of ["c2s", "s2c"] as const) {
+    const rows = frames[dir];
+    for (const m of await wsMessagesRaw(rows.map((r) => Buffer.from(r.raw!, "base64")), deflated, true)) {
+      const row = rows[m.frame]!;
+      if (m.failed) unreadable(row, REASON_MISSING_FRAMES);
+      else out.push({ dir, text: m.bytes.toString("utf8"), seq: row.seq, t: row.t });
+    }
+  }
+  return out.sort((a, b) => a.seq - b.seq);
+}
+
+async function codexSocket(c: Collector, group: CaptureRow[], ctx: TimelineContext, unreadable: (seq: number, t: number, reason: string) => void): Promise<void> {
+  // One socket carries many requests; the n-th reply belongs to the n-th request. A request of an earlier turn keeps the pairing
+  // right but adds nothing, and nor does its reply.
+  const creates: { live: boolean; use: boolean }[] = [];
+  let current: Record<string, unknown>[] = [];
+  let at = { seq: 0, t: 0 };
+  const flush = () => {
+    const create = creates.shift();
+    if (create?.live && create.use && current.length > 0) codexOutput(c, current, at.seq, at.t);
+    current = [];
+  };
+  for (const m of await socketMessages(group, ctx)) {
+    if (m.unreadable) {
+      unreadable(m.seq, m.t, m.unreadable);
+      continue;
+    }
+    const v = parseJson(m.text);
+    if (!v) continue;
+    if (m.dir === "c2s") {
+      if (v.type !== "response.create") continue;
+      const use = v.generate !== false && !codexAuxiliary(undefined, v);
+      creates.push({ live: m.seq > ctx.startSeq, use });
+      if (use && m.seq > ctx.startSeq) codexInput(c, asArray(v.input), m.seq, m.t, ctx);
+    } else {
+      // A response that never sent its end event ends where the next one starts.
+      if (v.type === "response.created" && current.some((e) => e.type === "response.created")) flush();
+      if (current.length === 0) at = { seq: m.seq, t: m.t };
+      current.push(v);
+      if (codexEnd.has(str(v.type))) flush();
+    }
+  }
+  if (current.length > 0) flush();
+}
+
+function codexHttp(c: Collector, group: CaptureRow[], ctx: TimelineContext): void {
+  const reqRow = lastOf(group, "req");
+  const req = readHttp(bytes(reqRow));
+  if (!reqRow || !req || !/^POST /.test(req.start) || pathOf(req) !== "/backend-api/codex/responses") return;
+  const body = jsonOf(req);
+  if (!body) throw new Error("unreadable request body");
+  if (!Array.isArray(body.input) || codexAuxiliary(req.headers, body)) return;
+  codexInput(c, body.input, reqRow.seq, reqRow.t, ctx);
+  const resRow = lastOf(group, "res");
+  const res = readHttp(bytes(resRow));
+  if (!resRow || !res) return;
+  if (statusOf(res) >= 400) return c.error(resRow.seq, resRow.t, statusOf(res), res.body.toString("utf8"));
+  codexOutput(c, sseEvents(res.body.toString("utf8")), resRow.seq, resRow.t);
+}
+
+// ── agy ──────────────────────────────────────────────────────────────────────────────────────────
+
+const GENERATE = /:(stream)?generateContent$/i;
+
+interface AgyRequest {
+  row: CaptureRow;
+  group: CaptureRow[];
+  contents: Record<string, unknown>[];
+}
+
+const partsOf = (content: Record<string, unknown>) => asArray(content.parts).map(asRecord);
+
+/** The model requests of a run of exchanges, oldest first. */
+function agyRequests(groups: CaptureRow[][]): AgyRequest[] {
+  const out: AgyRequest[] = [];
+  for (const group of groups) {
+    const row = lastOf(group, "req");
+    const req = readHttp(bytes(row));
+    if (!row || !req || !/^POST /.test(req.start) || !GENERATE.test(pathOf(req))) continue;
+    const body = jsonOf(req);
+    if (!body) throw new Error("unreadable request body");
+    const contents = asArray(asRecord(body.request).contents ?? body.contents);
+    if (contents.length > 0) out.push({ row, group, contents: contents.map(asRecord) });
+  }
+  return out;
+}
+
+/** Index of the last content that holds text the human typed. A system notice that agy adds is not the human's. */
+function lastHuman(contents: Record<string, unknown>[]): number {
+  return contents.findLastIndex((c) => {
+    const parts = partsOf(c);
+    return c.role === "user" && parts.some((p) => typeof p.text === "string" && !p.thought) && !isAgySystemNotice(parts.map((p) => str(p.text)).join("\n"));
+  });
+}
+
+const callIdOf = (fc: Record<string, unknown>, key: unknown) => str(fc.id) || `${str(fc.name)}#${h8([key, fc.args])}`;
+
+/** agy gives its final answer as a `send_message` call: the text is an assistant message and the call is not shown. */
+function agyCall(c: Collector, seq: number, ts: number, callId: string, fc: Record<string, unknown>): void {
+  const message = asRecord(fc.args).Message;
+  if (fc.name === "send_message" && typeof message === "string") c.assistantOnce(seq, ts, message);
+  else c.call(seq, ts, callId, str(fc.name), fc.args ?? null);
+}
+
+function agyTurn(c: Collector, groups: CaptureRow[][], ctx: TimelineContext): void {
+  const requests = agyRequests(groups);
+  const newest = requests.at(-1);
+  if (!newest) return;
+  // Each request carries the whole history: the newest of the last 6 requests with the most contents is read, question, items
+  // and reply alike. That also leaves out a small side request that follows the main loop.
+  let best = newest;
+  for (const r of requests.slice(-6).reverse()) if (r.contents.length > best.contents.length) best = r;
+  // Items start at the last human message, which is kept: a history that was compacted still ends in the current question.
+  const question = lastHuman(best.contents);
+  const user = question < 0 ? null : agyUserMessage(best.contents.slice(0, question + 1), ctx.injected);
+  if (user) c.user(best.row.seq, best.row.t, user.content);
+  const from = question + 1;
+  const { row } = best;
+  let modelCalls: { id: string; name: string; id2: string; used: boolean }[] = [];
+  best.contents.forEach((content, i) => {
+    if (i < from) return;
+    const model = content.role === "model";
+    const calls: typeof modelCalls = [];
+    partsOf(content).forEach((p, pi) => {
+      if (p.functionCall) {
+        const fc = asRecord(p.functionCall);
+        const id = callIdOf(fc, [i, pi]);
+        calls.push({ id, name: str(fc.name), id2: str(fc.id), used: false });
+        agyCall(c, row.seq, row.t, id, fc);
+      } else if (p.functionResponse) {
+        const fr = asRecord(p.functionResponse);
+        // The results answer the calls of the model content before them, by call id when the wire has one, else by name in order.
+        const target = modelCalls.find((k) => !k.used && (str(fr.id) ? k.id2 === str(fr.id) : k.name === str(fr.name)));
+        if (!target) return;
+        target.used = true;
+        const v = asRecord(fr.response);
+        c.result(target.id, textOf(v.error != null ? v.error : (v.output ?? v)), v.error != null);
+      } else if (typeof p.text === "string" && p.thought) c.text("reasoning", row.seq, row.t, p.text);
+      else if (typeof p.text === "string" && p.text.trim()) {
+        if (model) c.assistantOnce(row.seq, row.t, p.text);
+        else c.text("system_message", row.seq, row.t, p.text);
+      }
+    });
+    if (model) modelCalls = calls;
+  });
+
+  const resRow = lastOf(best.group, "res");
+  const res = readHttp(bytes(resRow));
+  if (!resRow || !res) return;
+  const status = statusOf(res);
+  const text = res.body.toString("utf8");
+  if (status >= 400) return c.error(resRow.seq, resRow.t, status, text);
+  let chunks = text.trimStart().startsWith("data:") || text.includes("\ndata:") ? sseEvents(text) : [];
+  if (chunks.length === 0) {
+    const v = parseJsonAny(text);
+    chunks = (Array.isArray(v) ? v : v ? [v] : []).map(asRecord);
+  }
+  let answer = "";
+  let thought = "";
+  const calls: Record<string, unknown>[] = [];
+  for (const chunk of chunks) {
+    for (const cand of asArray(asRecord(chunk.response ?? chunk).candidates).slice(0, 1)) {
+      for (const part of asArray(asRecord(asRecord(cand).content).parts).map(asRecord)) {
+        if (part.functionCall) calls.push(asRecord(part.functionCall));
+        else if (part.thought && typeof part.text === "string") thought += part.text;
+        else if (typeof part.text === "string") answer += part.text;
+      }
+    }
+  }
+  if (thought.trim()) c.text("reasoning", resRow.seq, resRow.t, thought);
+  c.assistantOnce(resRow.seq, resRow.t, answer);
+  calls.forEach((fc, k) => agyCall(c, resRow.seq, resRow.t, callIdOf(fc, ["res", k]), fc));
+}
+
+const parseJsonAny = (text: string): unknown => {
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * Calls from a turn's last reply get their results in the first model request of the next turn. Returns the earlier turn's
+ * items with those results filled in, or null when nothing changed. Items are matched by call id when the wire has one,
+ * else by name and arguments.
+ */
+export function fillPendingFromNextTurn(previous: TimelineItem[], nextTurnRows: CaptureRow[]): TimelineItem[] | null {
+  const pending = previous.filter((i): i is ToolCallItem => i.type === "tool_call" && i.status === "pending");
+  if (pending.length === 0) return null;
+  const first = agyRequests(groupByExchange(nextTurnRows))[0];
+  if (!first) return null;
+  const parts = first.contents.flatMap(partsOf);
+  const copy = structuredClone(previous);
+  let changed = false;
+  for (const call of copy.filter((i): i is ToolCallItem => i.type === "tool_call" && i.status === "pending")) {
+    const at = parts.findLastIndex((p) => {
+      const fc = asRecord(p.functionCall);
+      return !!p.functionCall && (str(fc.id) ? str(fc.id) === call.call_id : fc.name === call.name && JSON.stringify(fc.args ?? null) === JSON.stringify(call.args ?? null));
+    });
+    const fr = at < 0 ? undefined : parts.slice(at + 1).map((p) => asRecord(p.functionResponse)).find((r) => (str(r.id) ? r.id === call.call_id : r.name === call.name && Object.keys(r).length > 0));
+    if (!fr) continue;
+    const v = asRecord(fr.response);
+    const failed = v.error != null;
+    call.status = failed ? "failed" : "ok";
+    if (failed) call.error = textOf(v.error);
+    else call.result = textOf(v.output ?? v);
+    changed = true;
+  }
+  return changed ? copy : null;
+}
+
+// ── entry ────────────────────────────────────────────────────────────────────────────────────────
+
+/**
+ * The timeline of a turn from its rows, in order. `rows` holds the turn's rows and, for a socket that began in an earlier
+ * turn and needs its deflate context, the socket's earlier rows. Never throws: an exchange that cannot be read gives one
+ * `unreadable request` error item and the rest of the turn is still built.
+ */
+export async function buildTimeline(tool: TimelineTool, rows: CaptureRow[], ctx: TimelineContext): Promise<TimelineResult> {
+  const c = new Collector();
+  const unreadable = new Map<string, { ex: string; reason: string }>();
+  let failed = 0;
+  const groups = groupByExchange(rows);
+  const guard = async (group: CaptureRow[], run: () => void | Promise<void>) => {
+    try {
+      await run();
+    } catch {
+      failed += 1;
+      c.error(group[0]?.seq ?? 0, group[0]?.t ?? 0, "unreadable", "unreadable request");
+    }
+  };
+  if (tool === "agy") await guard(groups[0] ?? [], () => agyTurn(c, groups, ctx));
+  else {
+    for (const group of groups) {
+      const socket = group.some((r) => r.kind.startsWith("ws-"));
+      await guard(group, () => {
+        if (tool === "claude") return claudeExchange(c, group, ctx);
+        if (!socket) return codexHttp(c, group, ctx);
+        return codexSocket(c, group, ctx, (seq, t, reason) => {
+          // One item per socket and reason in a turn.
+          const key = `${group[0]?.ex}\u0000${reason}`;
+          if (unreadable.has(key)) return;
+          unreadable.set(key, { ex: group[0]?.ex ?? "", reason });
+          c.error(seq, t, "unreadable", reason);
+        });
+      });
+    }
+  }
+  return { items: c.items, unreadable: [...unreadable.values()], failed };
+}

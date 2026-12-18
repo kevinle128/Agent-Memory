@@ -101,3 +101,20 @@ export function claudeExchangeRows(seq: number, agent: string, question: string,
     { seq: seq + 2, t: t + 5, kind: "res", ex: exId, tool: "claude" as const, agent, pid: null, status: 200, raw: res.toString("base64") },
   ];
 }
+
+/** A decoded WebSocket message row (`ws-msg`), as the recorder writes it from the plugin that decodes sockets. */
+export const wsMsgRow = (seq: number, dir: "c2s" | "s2c", message: unknown, o: { ex?: string; tool?: "codex"; t?: number } = {}) => ({
+  seq, t: o.t ?? 1_700_000_000_000 + seq, kind: "ws-msg", ex: o.ex ?? "sock", tool: o.tool ?? ("codex" as const), dir, op: 1,
+  raw: Buffer.from(typeof message === "string" ? message : JSON.stringify(message)).toString("base64"),
+});
+
+/** The upgrade row of a socket, with or without the compression extension. */
+export const wsOpenRow = (seq: number, o: { ex?: string; deflate?: boolean } = {}) => ({
+  seq, t: 1_700_000_000_000 + seq, kind: "ws-open", ex: o.ex ?? "sock", tool: "codex" as const,
+  req: "", res: Buffer.from(`HTTP/1.1 101 x\r\n${o.deflate ? "sec-websocket-extensions: permessage-deflate\r\n" : ""}\r\n`).toString("base64"),
+});
+
+/** A raw WebSocket frame row (`ws-frame`). */
+export const wsFrameRow = (seq: number, dir: "c2s" | "s2c", frame: Buffer, o: { ex?: string; undecoded?: boolean } = {}) => ({
+  seq, t: 1_700_000_000_000 + seq, kind: "ws-frame", ex: o.ex ?? "sock", tool: "codex" as const, dir, raw: frame.toString("base64"), ...(o.undecoded ? { undecoded: true } : {}),
+});

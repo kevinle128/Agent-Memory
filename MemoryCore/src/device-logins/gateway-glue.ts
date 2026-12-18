@@ -13,7 +13,8 @@
 
 import type http from "node:http";
 import type { Duplex } from "node:stream";
-import { CaptureError, type CaptureBatch, type DeviceCaptureService } from "../device-capture/service.js";
+import type { ReadScope, Viewer } from "../device-capture/read-access.js";
+import { CaptureError, type CaptureBatch, type CaptureReceiveMeta, type DeviceCaptureService } from "../device-capture/service.js";
 import { authenticateV3, extractUserKeyHeader } from "../metadata/router/auth.js";
 import type { MetadataService } from "../metadata/service/metadata-service.js";
 import { DEVICE_CHANNEL_PATH, DEVICE_HTTP_PREFIX, DEVICE_REVOKE_PATH } from "./constants.js";
@@ -24,9 +25,6 @@ export { DEVICE_HTTP_PREFIX, DEVICE_REVOKE_PATH };
 
 /** The routes a device key may call, each for its own device. */
 const DEVICE_SELF_ROUTES = new Set(["current", "assign", "move", "capture"]);
-
-/** Reading the history is the owner's alone: a user key with the gateway token, never a device key and never an admin acting for the owner. */
-const HISTORY_ROUTES = new Set(["history", "export", "history-info"]);
 
 const KEY_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
@@ -140,6 +138,7 @@ export class DeviceGateway {
     res: http.ServerResponse,
     body: unknown,
     send: (res: http.ServerResponse, status: number, body: unknown) => void,
+    receive?: CaptureReceiveMeta,
   ): Promise<void> {
     const reply = (status: number, code: string, text: string, data: unknown = null): void =>
       send(res, status, { code: status, message: `${code}: ${text}`, data });
@@ -164,7 +163,6 @@ export class DeviceGateway {
       // and the owner), whoever owns the device key.
       if (isDeviceCaller && !DEVICE_SELF_ROUTES.has(path)) return reply(403, "forbidden", "a device key acts for its own device only");
       if (!isDeviceCaller && !this.deps.checkBearer(req)) return reply(401, "unauthorized", "missing or wrong gateway token");
-      if (HISTORY_ROUTES.has(path) && str("acting_user_id")) return reply(403, "forbidden", "history is read by its owner's own key only");
       // The user whose data this call may touch.
       const acting = str("acting_user_id");
       if (acting && !auth.ctx.isSystemAdmin) return reply(403, "forbidden", "acting_user_id is for system admins");
@@ -194,6 +192,25 @@ export class DeviceGateway {
         if (target.userId !== effectiveUser) { reply(403, "forbidden", "not a device of this user"); return null; }
         if (target.revokedAt !== null) { reply(403, "device_revoked", "this device was revoked"); return null; }
         return { deviceId: named };
+      };
+      // History is read by a user key with the gateway token, never a device key. The viewer is the key's user, or the user a
+      // system admin (the Panel) acts for; the admin's own right does not count then. Null: the 403 is already sent.
+      const callerId = auth.ctx.userId;
+      const historyRead = async (): Promise<{ owner: string; scope: ReadScope } | null> => {
+        let viewer: Viewer = { userId: callerId, isSystemAdmin: auth.ctx!.isSystemAdmin };
+        if (acting) {
+          const user = await meta.getUserById(acting);
+          if (!user || user.status !== "active") return (reply(403, "forbidden", "acting_user_id names no active user"), null);
+          viewer = { userId: user.user_id, isSystemAdmin: user.user_type === "system_admin" };
+        }
+        const owner = str("user_id") || viewer.userId;
+        const roleOf = async (teamId: string, userId: string) => {
+          const member = await meta.getTeamMember(teamId, userId);
+          return member?.status === "active" ? member.role : null;
+        };
+        const scope = await this.deps.capture!.readScope(viewer, owner, str("task_id"), roleOf);
+        if (scope === "forbidden") return (reply(403, "forbidden", "no permission to read this history"), null);
+        return { owner, scope };
       };
       const toolOf = (): "claude" | "codex" | "agy" | null => {
         const t = str("tool");
@@ -234,7 +251,7 @@ export class DeviceGateway {
           const d = await deviceScoped();
           if (!d) return;
           try {
-            const out = await this.deps.capture.ingest({ deviceId: d.deviceId, userId: effectiveUser }, input as unknown as CaptureBatch);
+            const out = await this.deps.capture.ingest({ deviceId: d.deviceId, userId: effectiveUser }, input as unknown as CaptureBatch, receive, { userKey, serviceId: instanceId });
             return ok({ ack: true, batch_id: String(input.batch_id), duplicate: out.duplicate, stored: out.stored, turns_completed: out.turnsCompleted, through: out.through });
           } catch (err) {
             if (err instanceof CaptureError) return err.code === "gap" ? reply(409, "gap", err.message, { through: err.through }) : reply(400, "invalid_param", err.message);
@@ -243,16 +260,22 @@ export class DeviceGateway {
         }
         case "history": {
           if (!this.deps.capture) return reply(404, "not_found", "capture is not enabled");
+          const read = await historyRead();
+          if (!read) return;
           const n = (k: string, d0: number) => (typeof input[k] === "number" && Number.isFinite(input[k]) ? (input[k] as number) : d0);
-          return ok(await this.deps.capture.history(auth.ctx.userId, { limit: n("limit", 20), offset: n("offset", 0), sessionId: str("session_id") || undefined, turnId: str("turn_id") || undefined }));
+          return ok(await this.deps.capture.history(read.owner, read.scope, { limit: n("limit", 20), offset: n("offset", 0), sessionId: str("session_id") || undefined, turnId: str("turn_id") || undefined }));
         }
         case "export": {
           if (!this.deps.capture) return reply(404, "not_found", "capture is not enabled");
-          return ok(await this.deps.capture.exportAll(auth.ctx.userId, { offset: typeof input.offset === "number" && Number.isFinite(input.offset) ? (input.offset as number) : 0 }));
+          const read = await historyRead();
+          if (!read) return;
+          return ok(await this.deps.capture.exportAll(read.owner, read.scope, { offset: typeof input.offset === "number" && Number.isFinite(input.offset) ? (input.offset as number) : 0 }));
         }
         case "history-info": {
           if (!this.deps.capture) return reply(404, "not_found", "capture is not enabled");
-          return ok({ oldest_turn_at: this.deps.capture.oldestTurnAt(auth.ctx.userId) });
+          const read = await historyRead();
+          if (!read) return;
+          return ok({ oldest_turn_at: this.deps.capture.oldestTurnAt(read.owner, read.scope) });
         }
         case "status":
           return ok({ enabled: true });

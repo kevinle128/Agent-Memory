@@ -426,6 +426,15 @@ export class SqliteMetadataStore implements IMetadataStore {
       );
       CREATE INDEX IF NOT EXISTS idx_meta_task_sessions_task ON meta_task_sessions(task_id, started_at);
       CREATE INDEX IF NOT EXISTS idx_meta_task_sessions_team ON meta_task_sessions(team_id, updated_at);
+      CREATE TABLE IF NOT EXISTS meta_task_session_binds (
+        session_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        team_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        bound_from INTEGER NOT NULL,
+        bound_to INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_meta_task_session_binds_at ON meta_task_session_binds(session_id, user_id, bound_from);
       CREATE TABLE IF NOT EXISTS meta_webhook_outbox (
         id TEXT PRIMARY KEY,
         webhook_id TEXT NOT NULL,
@@ -597,6 +606,41 @@ export class SqliteMetadataStore implements IMetadataStore {
     this.migrateInstanceUpstreamSourceColumns();
     this.backfillSubscriptionPoolTeam();
     this.migrateTaskSourceKeyColumn();
+    this.seedTaskSessionBinds();
+  }
+
+  /**
+   * A session bound before the history existed gets one open row from its last update. That time is not earlier than the
+   * real bind, so a turn before it gets no task instead of a wrong one. A session with a history row is left alone.
+   */
+  private seedTaskSessionBinds(): void {
+    const rows = this.all<Record<string, unknown>>(
+      "SELECT session_id, user_id, team_id, task_id, updated_at FROM meta_task_sessions s WHERE NOT EXISTS (SELECT 1 FROM meta_task_session_binds b WHERE b.session_id = s.session_id)",
+    );
+    for (const r of rows) this.openBind(String(r.session_id), String(r.user_id), String(r.team_id), String(r.task_id), Date.parse(String(r.updated_at)));
+  }
+
+  private openBind(sessionId: string, userId: string, teamId: string, taskId: string, at: number): void {
+    this.run(
+      "INSERT INTO meta_task_session_binds (session_id, user_id, team_id, task_id, bound_from, bound_to) VALUES (?,?,?,?,?,NULL)",
+      sessionId,
+      userId,
+      teamId,
+      taskId,
+      at,
+    );
+  }
+
+  sessionBindingAt(sessionId: string, userId: string, atMs: number): { task_id: string; team_id: string } | null {
+    return (
+      this.get<{ task_id: string; team_id: string }>(
+        "SELECT task_id, team_id FROM meta_task_session_binds WHERE session_id = ? AND user_id = ? AND bound_from <= ? AND (bound_to IS NULL OR ? < bound_to) ORDER BY bound_from DESC LIMIT 1",
+        sessionId,
+        userId,
+        atMs,
+        atMs,
+      ) ?? null
+    );
   }
 
   /**
@@ -1469,6 +1513,7 @@ export class SqliteMetadataStore implements IMetadataStore {
           ...result.deleted_ids,
         );
         this.run(`DELETE FROM meta_webhooks WHERE team_id IN (${ph})`, ...result.deleted_ids);
+        this.run(`DELETE FROM meta_task_session_binds WHERE team_id IN (${ph})`, ...result.deleted_ids);
         this.run(`DELETE FROM meta_task_sessions WHERE team_id IN (${ph})`, ...result.deleted_ids);
         this.run(`DELETE FROM meta_assets WHERE team_id IN (${ph})`, ...result.deleted_ids);
         // Read the account ids first: the foreign key cascade deletes the accounts with the groups.
@@ -1850,9 +1895,14 @@ export class SqliteMetadataStore implements IMetadataStore {
           now,
           now,
         );
+        this.openBind(input.session_id, input.user_id, input.team_id, input.task_id, Date.parse(now));
       } else if (existing.user_id !== input.user_id) {
         return { denied: true };
       } else {
+        if (existing.task_id !== input.task_id || existing.team_id !== input.team_id) {
+          this.run("UPDATE meta_task_session_binds SET bound_to = ? WHERE session_id = ? AND bound_to IS NULL", Date.parse(now), input.session_id);
+          this.openBind(input.session_id, input.user_id, input.team_id, input.task_id, Date.parse(now));
+        }
         this.run(
           "UPDATE meta_task_sessions SET task_id = ?, team_id = ?, updated_at = ? WHERE session_id = ?",
           input.task_id,
@@ -2135,6 +2185,7 @@ export class SqliteMetadataStore implements IMetadataStore {
           `DELETE FROM meta_webhook_outbox WHERE session_id IN (SELECT session_id FROM meta_task_sessions WHERE task_id IN (${ph}))`,
           ...result.deleted_ids,
         );
+        this.run(`DELETE FROM meta_task_session_binds WHERE session_id IN (SELECT session_id FROM meta_task_sessions WHERE task_id IN (${ph}))`, ...result.deleted_ids);
         this.run(`DELETE FROM meta_task_sessions WHERE task_id IN (${ph})`, ...result.deleted_ids);
       }
       return result;
