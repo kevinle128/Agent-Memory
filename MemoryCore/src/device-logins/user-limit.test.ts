@@ -68,6 +68,13 @@ describe("User limit in the selection", () => {
     expect(t.assigner.assign("d1", t.userA, "claude")).toEqual({ kind: "none", earliestResetAt: soon, reason: "exhausted" });
   });
 
+  it("gives exhausted without a reset time when the account is above the limit and its weekly reset is unknown", async () => {
+    const t = await build();
+    await t.seedLogin("a", A, "claude", { windows: week(90), userLimitPct: 80 });
+    t.device("d1", t.userA);
+    expect(t.assigner.assign("d1", t.userA, "claude")).toEqual({ kind: "none", earliestResetAt: null, reason: "exhausted" });
+  });
+
   it("measures an Antigravity account on its Gemini windows", async () => {
     const t = await build();
     const quota = (scope: string, usedPct: number) => ({ name: "quota", model_scope: scope, used_pct: usedPct, resets_at: null, observed_at: 1, source: "t" });

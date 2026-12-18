@@ -204,6 +204,14 @@ describe("none available", () => {
     expect(t.assigner.assign("m1", t.OWNER, "agy")).toEqual({ kind: "none", earliestResetAt: null, reason: "none_usable" });
   });
 
+  it("answers exhausted without a reset time when the only account is Exhausted with no known reset", async () => {
+    const t = await build();
+    await t.add("claude:a@x.com");
+    t.device("m1");
+    t.setAccount("claude:a@x.com", { status: "exhausted", exhausted_until: null });
+    expect(t.assigner.assign("m1", t.OWNER, "claude")).toEqual({ kind: "none", earliestResetAt: null, reason: "exhausted" });
+  });
+
   it("ignores accounts that are disabled or need a login when it reports the earliest reset", async () => {
     const t = await build();
     await t.add("claude:a@x.com");

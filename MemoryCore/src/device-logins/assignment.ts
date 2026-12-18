@@ -162,16 +162,19 @@ export class AccountAssigner {
     // Nothing usable: a pending automatic move has no valid target any more.
     if (pending) this.store.clearPendingMove(deviceId, tool);
     // An account kept for service members frees up when its weekly window resets.
-    const resets = accounts.filter((a) => a.enabled && a.state !== "needs_login").flatMap((a) => {
+    const live = accounts.filter((a) => a.enabled && a.state !== "needs_login");
+    const resets = live.flatMap((a) => {
       if (accountExhausted(a, nowMs) && a.exhaustedUntilMs > nowMs) return [a.exhaustedUntilMs];
       const weeklyReset = this.blockedByUserLimit(a, ownerUserId, nowMs) ? accountWeeklyResetAt(a, nowMs) : null;
       return weeklyReset === null ? [] : [weeklyReset];
     });
     const earliestResetAt = resets.length > 0 ? Math.min(...resets) : null;
+    // Quota or the User limit is the reason even when the reset time is unknown.
+    const quotaBlocked = live.some((a) => accountExhausted(a, nowMs) || this.blockedByUserLimit(a, ownerUserId, nowMs));
     // An account that only the refusal keeps from this device is the reason when nothing else is left.
     const reason: NoneReason = accounts.some((a) => refused.has(a.id) && this.usableFor(a, ownerUserId, nowMs))
       ? "refused"
-      : earliestResetAt !== null ? "exhausted" : "none_usable";
+      : quotaBlocked ? "exhausted" : "none_usable";
     return { kind: "none", earliestResetAt, reason };
   }
 
