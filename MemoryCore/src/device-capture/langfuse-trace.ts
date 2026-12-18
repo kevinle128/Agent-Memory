@@ -16,7 +16,7 @@ const str = (key: string, value: string): Attr => ({ key, value: { stringValue: 
 const nano = (ms: number) => (BigInt(Math.max(0, Math.trunc(ms))) * 1_000_000n).toString();
 const rec = (v: unknown): Record<string, unknown> => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
 
-export const turnTraceId = (turn: Pick<TurnRecord, "deviceId" | "sessionId" | "turnId">): string => sha(`${turn.deviceId}\u0000${turn.sessionId}\u0000${turn.turnId}`).slice(0, 32);
+export const turnTraceId = (turn: Pick<TurnRecord, "deviceId" | "streamId" | "sessionId" | "turnId">): string => sha(`${turn.deviceId}\u0000${turn.streamId}\u0000${turn.sessionId}\u0000${turn.turnId}`).slice(0, 32);
 const spanIdOf = (traceId: string, name: string) => sha(`${traceId}:${name}`).slice(0, 16);
 
 function tryJson(text: string): unknown {

@@ -9,6 +9,7 @@
  */
 
 import type {
+  AnyBulkWriteOperation,
   MongoClient,
   Db,
   Collection,
@@ -269,6 +270,7 @@ export class MongoMetadataStore implements IMetadataStore {
     // These steps change data or drop an index, so they run before the parallel index block.
     await this.migrateSubscriptionPoolTeam();
     await this.migrateSubscriptionAccountPlanLabels();
+    await this.seedTaskSessionBinds();
 
     // 25 个 ensureIndex 全部并行:createIndex 幂等,不同 collection/index 互不冲突,
     // 服务器侧原来就是各自 create,唯一开销是 RTT。串行 25 × ~70ms ≈ 1.8s,
@@ -318,6 +320,7 @@ export class MongoMetadataStore implements IMetadataStore {
       this.ensureIndex("meta_task_sessions", { session_id: 1 }, { unique: true }),
       this.ensureIndex("meta_task_sessions", { task_id: 1, started_at: -1 }),
       this.ensureIndex("meta_task_sessions", { team_id: 1, updated_at: -1 }),
+      this.ensureIndex("meta_task_session_binds", { session_id: 1, user_id: 1, bound_from: 1 }),
 
       // ── meta_webhook_outbox ──
       this.ensureIndex("meta_webhook_outbox", { id: 1 }, { unique: true }),
@@ -1125,6 +1128,7 @@ export class MongoMetadataStore implements IMetadataStore {
           await this.col("meta_webhook_outbox").deleteMany({ webhook_id: { $in: hookIds } } as Document, { session });
         }
         await this.col("meta_webhooks").deleteMany({ team_id: { $in: ids } } as Document, { session });
+        await this.col("meta_task_session_binds").deleteMany({ team_id: { $in: ids } } as Document, { session });
         await this.col("meta_task_sessions").deleteMany({ team_id: { $in: ids } } as Document, { session });
         await this.col("meta_assets").deleteMany({ team_id: { $in: ids } } as Document, { session });
         // Members go last before the team row: the team admin check reads them, so a failed
@@ -1453,6 +1457,43 @@ export class MongoMetadataStore implements IMetadataStore {
     };
   }
 
+  /**
+   * A session bound before the history existed gets one open row from its last update. That time is not earlier than the
+   * real bind, so a turn before it gets no task instead of a wrong one. A session with a history row is left alone.
+   */
+  private async seedTaskSessionBinds(): Promise<void> {
+    // The lookup by session id needs its index before the seed, or each upsert scans the history.
+    await this.ensureIndex("meta_task_session_binds", { session_id: 1, user_id: 1, bound_from: 1 });
+    const binds = this.col("meta_task_session_binds");
+    const sessions = this.col("meta_task_sessions").find({}, { projection: { _id: 0, session_id: 1, user_id: 1, team_id: 1, task_id: 1, updated_at: 1 } });
+    // One round trip per 1000 sessions, not one per session.
+    let ops: AnyBulkWriteOperation[] = [];
+    const flush = async () => {
+      if (ops.length > 0) await binds.bulkWrite(ops, { ordered: false });
+      ops = [];
+    };
+    for await (const d of sessions) {
+      const r = d as Document;
+      ops.push({
+        updateOne: {
+          filter: { session_id: r.session_id },
+          update: { $setOnInsert: { session_id: r.session_id, user_id: r.user_id, team_id: r.team_id, task_id: r.task_id, bound_from: Date.parse(String(r.updated_at)), bound_to: null } },
+          upsert: true,
+        },
+      });
+      if (ops.length >= 1000) await flush();
+    }
+    await flush();
+  }
+
+  async sessionBindingAt(sessionId: string, userId: string, atMs: number): Promise<{ task_id: string; team_id: string } | null> {
+    const row = await this.col("meta_task_session_binds").findOne(
+      { session_id: sessionId, user_id: userId, bound_from: { $lte: atMs }, $or: [{ bound_to: null }, { bound_to: { $gt: atMs } }] } as Document,
+      { projection: { _id: 0, task_id: 1, team_id: 1 }, sort: { bound_from: -1 } },
+    );
+    return row ? { task_id: String((row as Document).task_id), team_id: String((row as Document).team_id) } : null;
+  }
+
   async bindSession(input: BindSessionInput): Promise<BindSessionResult> {
     // Two binds of a new session id race on the unique session id. The loser's insert fails with a
     // duplicate key (which also aborts its transaction), so it runs once more and finds the row.
@@ -1465,12 +1506,20 @@ export class MongoMetadataStore implements IMetadataStore {
         if (await this.col("meta_tasks").findOne({ task_id: input.task_id } as Document, { projection: { _id: 1 } })) return result;
         await this.col("meta_webhook_outbox").deleteMany({ session_id: input.session_id } as Document);
         await this.col("meta_task_sessions").deleteOne({ session_id: input.session_id, task_id: input.task_id } as Document);
+        await this.col("meta_task_session_binds").deleteMany({ session_id: input.session_id } as Document);
         return { missing: "task" };
       } catch (err) {
         if (attempt === 0 && isDuplicateOnFields(err, ["session_id"])) continue;
         throw err;
       }
     }
+  }
+
+  private async openBind(b: { session_id: string; user_id: string; team_id: string; task_id: string }, at: number, session?: ClientSession): Promise<void> {
+    await this.col("meta_task_session_binds").insertOne(
+      { session_id: b.session_id, user_id: b.user_id, team_id: b.team_id, task_id: b.task_id, bound_from: at, bound_to: null },
+      { session },
+    );
   }
 
   private async bindSessionOnce(input: BindSessionInput, session?: ClientSession): Promise<BindSessionResult> {
@@ -1501,10 +1550,15 @@ export class MongoMetadataStore implements IMetadataStore {
         updated_at: now,
       };
       await sessions.insertOne({ ...created }, { session });
+      await this.openBind(created, Date.parse(now), session);
       await this.enqueueSessionEvent(created, session);
       return { session: created };
     }
     if ((existing as Document).user_id !== input.user_id) return { denied: true };
+    if ((existing as Document).task_id !== input.task_id || (existing as Document).team_id !== input.team_id) {
+      await this.col("meta_task_session_binds").updateMany({ session_id: input.session_id, bound_to: null } as Document, { $set: { bound_to: Date.parse(now) } }, { session });
+      await this.openBind(input, Date.parse(now), session);
+    }
     const moved = await sessions.findOneAndUpdate(
       { session_id: input.session_id, user_id: input.user_id } as Document,
       [{ $set: { task_id: { $literal: input.task_id }, team_id: { $literal: input.team_id }, updated_at: MongoMetadataStore.nextSessionUpdatedAt(now) } }],
@@ -1726,6 +1780,7 @@ export class MongoMetadataStore implements IMetadataStore {
     if (sessionIds.length === 0) return;
     await this.col("meta_webhook_outbox").deleteMany({ session_id: { $in: sessionIds } } as Document, { session });
     await this.col("meta_task_sessions").deleteMany({ session_id: { $in: sessionIds }, task_id: { $in: taskIds } } as Document, { session });
+    await this.col("meta_task_session_binds").deleteMany({ session_id: { $in: sessionIds } } as Document, { session });
   }
 
   async listTasksByTeam(teamId: string, pagination?: PaginationParams | null, filter?: TaskFilter): Promise<ListPage<TaskEntity>> {

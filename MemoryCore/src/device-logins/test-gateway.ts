@@ -18,6 +18,8 @@ import { MetadataService } from "../metadata/service/metadata-service.js";
 import { SqliteMetadataStore } from "../metadata/store/sqlite-adapter.js";
 import { DeviceCaptureService, type L0Row } from "../device-capture/service.js";
 import { DeviceCaptureStore, captureDbPath } from "../device-capture/store.js";
+import { parseJsonBody } from "../gateway/server.js";
+import { resolveCaptureBodyLimits } from "../utils/env-config.js";
 import type { DeviceLoginConfig } from "./config.js";
 import { DeviceGateway } from "./gateway-glue.js";
 import { deviceIdOf } from "./identity.js";
@@ -125,6 +127,7 @@ export async function setup(opts: { pool?: (real: PoolPort) => PoolPort; keys?: 
     adminDevice: await deviceKey(adminId, "admin-laptop"),
     aDefault: (await metaStore.getDefaultUserKey(userA))!,
     bDefault: (await metaStore.getDefaultUserKey(userB))!,
+    cDefault: (await metaStore.getDefaultUserKey(userC))!,
     admin: (await metaStore.getDefaultUserKey(adminId))!,
     // An ordinary user key that only carries the device name.
     aNamed: await meta.createUserKey(userA, { name: "paseo:evil" }),
@@ -136,14 +139,14 @@ export async function setup(opts: { pool?: (real: PoolPort) => PoolPort; keys?: 
   const realPool = poolPortOf(meta);
   const service = new DeviceLoginService(store, opts.keys ?? new MemoryRefreshKeys(), config, { info: (m) => void logs.push(m), warn: () => {} }, opts.pool ? opts.pool(realPool) : realPool);
   await service.start();
-  // The capture history shares the file, as in Core; the L0 sink is a map here.
-  const captureStore = new DeviceCaptureStore(captureDbPath(file), config.keyring);
+  // The capture history has its own file beside it, as in Core; the L0 sink is a map here.
+  const captureStore = new DeviceCaptureStore(captureDbPath(file));
   captureStore.init();
   const l0 = new Map<string, L0Row>();
   const capture = new DeviceCaptureService({
     store: captureStore,
     sink: { upsert: async (rs) => void rs.forEach((r) => l0.set(r.id, r)), deleteIds: async (ids) => void ids.forEach((i) => l0.delete(i)) },
-    resolveIdentity: async () => ({ teamId: "team-1", agentId: "agent-1", taskId: "default" }),
+    resolveIdentity: async () => ({ teamId: "team-1", identity: { teamId: "team-1", agentId: "agent-1", taskId: "default" }, reason: null }),
     now: Date.now,
     log: { info: () => {}, warn: () => {} },
   });
@@ -157,12 +160,12 @@ export async function setup(opts: { pool?: (real: PoolPort) => PoolPort; keys?: 
   });
   const server = http.createServer((req, res) => {
     if (req.url?.startsWith("/v1/devices/") && req.method === "POST") {
-      let raw = "";
-      req.on("data", (c) => { raw += c; });
-      req.on("end", () => void gateway.handleHttp(req, res, JSON.parse(raw), (r, status, body) => {
+      // The real parser, with the capture limits, so a compressed upload takes the path it takes in Core.
+      const limits = resolveCaptureBodyLimits();
+      void parseJsonBody(req, limits.wire, limits.decoded).then((body) => gateway.handleHttp(req, res, body, (r, status, out) => {
         r.writeHead(status, { "content-type": "application/json" });
-        r.end(JSON.stringify(body));
-      }));
+        r.end(JSON.stringify(out));
+      })).catch(() => { res.writeHead(400); res.end(); });
     } else { res.writeHead(404); res.end(); }
   });
   gateway.attach(server);
@@ -282,6 +285,10 @@ export async function setup(opts: { pool?: (real: PoolPort) => PoolPort; keys?: 
   const setRole = async (userId: string, role: "admin" | "member" | "service") => {
     await metaStore.updateTeamMemberRole(teams.a, userId, role);
   };
+  /** Removes a user from team A, like an admin of the team would. */
+  const removeMember = async (userId: string) => {
+    await metaStore.removeTeamMember(teams.a, userId);
+  };
   const account = (id: string) => raw.prepare("SELECT * FROM meta_upstream_subscription_account WHERE account_id = ?").get(id) as Record<string, unknown> | undefined;
   /** The Device id of a user key's own install. */
   const dev = (userKey: string): string => {
@@ -290,7 +297,7 @@ export async function setup(opts: { pool?: (real: PoolPort) => PoolPort; keys?: 
   };
   const devices = { a1: dev(keys.a1.key_value), a2: dev(keys.a2.key_value), b1: dev(keys.b1.key_value), c1: dev(keys.c1.key_value), admin: dev(keys.adminDevice.key_value) };
 
-  return { service, store, meta, usageReadings, usageCalls, usageStatus, refreshCalls, logs, file, config, keys, userA, userB, userC, teams, devices, port, connect, revoke, api, capture, captureStore, l0, seedLogin, setAccount, setRole, account, dev, raw };
+  return { service, store, meta, usageReadings, usageCalls, usageStatus, refreshCalls, logs, file, config, keys, userA, userB, userC, teams, devices, port, connect, revoke, api, capture, captureStore, l0, seedLogin, setAccount, setRole, removeMember, account, dev, raw };
 }
 
 /** A full shared usage window that resets at `resetsAt`, as the provider's usage API reads it. */

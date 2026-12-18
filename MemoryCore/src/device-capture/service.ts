@@ -1,19 +1,30 @@
 /**
- * Device capture: what the recorder of a device kept, stored sealed per session and turn, and the L0 rows made from it.
+ * Device capture: what the recorder of a device kept, stored plain (rows gzip) per session and turn, and the L0 rows made from it.
  *
  * A batch holds queue rows (numbered by the recorder) and turn marks (a turn ended for a key: an agent or a process, up to
  * a queue number). A turn is complete when its mark is here and every row up to its end number is here. Then the exchanges
- * of the turn are parsed (one parser per provider format) into L0 rows, which are written under ids that depend on the
- * turn alone, so a second write of the same turn changes nothing.
+ * of the turn are read (one builder per provider format) into its timeline, and the timeline gives the L0 rows, which are
+ * written under ids that depend on the turn alone, so a second write of the same turn changes nothing.
  */
 
 import { createHash } from "node:crypto";
-import { parseExchanges, type ExchangeRaw } from "./parse.js";
 import { buildTurnPayload, groupByExchange } from "./langfuse-trace.js";
+import { buildTimeline, fillPendingFromNextTurn, isCompressedFrame, type TimelineItem } from "./timeline.js";
 import type { LangfuseSender } from "./langfuse-export.js";
-import { DeviceCaptureStore, LANGFUSE_MAX_TRIES, type CaptureRow, type CaptureTurnMark, type TurnRecord } from "./store.js";
+import type { IdentityResult, TaskClaim } from "./identity.js";
+import type { Provisioner } from "./default-agent.js";
+import { readScope, type ReadAccessDeps, type ReadScope, type Viewer } from "./read-access.js";
+import { DEFAULT_TASK_SENTINEL } from "../metadata/types.js";
+import { DeviceCaptureStore, LANGFUSE_MAX_TRIES, packRow, type CaptureRow, type CaptureTurnMark, type TurnRecord } from "./store.js";
 
 export type { CaptureRow, CaptureTurnMark } from "./store.js";
+
+/** What the HTTP layer measured while it read the upload: it goes to the log line of the batch. */
+export interface CaptureReceiveMeta {
+  wireBytes: number;
+  decodedBytes: number;
+  receiveMs: number;
+}
 
 export interface CaptureBatch {
   batch_id: string;
@@ -61,9 +72,13 @@ export class CaptureError extends Error {
 export interface DeviceCaptureDeps {
   store: DeviceCaptureStore;
   sink: L0Sink;
-  /** The owner's default team, agent and task, or null when none is set (the L0 waits for it). */
-  resolveIdentity(userId: string): Promise<{ teamId: string; agentId: string; taskId: string } | null>;
-  /** After the L0 of a turn is written: the pipeline of L1 extraction is told, as for any other L0 write. */
+  /** The team and agent of a user's turns: those of the turn's task team, else the session default, else the user's only team. */
+  resolveIdentity(userId: string, taskTeamId: string | null): Promise<IdentityResult>;
+  /** The task a mark may carry, checked against the session's binding history. Without it no claim counts. */
+  checkTask?(claim: TaskClaim): Promise<{ taskId: string | null; teamId: string | null; refused: boolean }>;
+  /** Makes the default agents that the turns of an upload need; it gets the uploader's key for the call only. */
+  provisioner?: Provisioner;
+  /** After the L0 of a turn is written: the pipeline of L1 extraction is told, as for any other L0 write. `rounds` counts only the new ones. */
   afterL0?(info: { sessionId: string; teamId: string; agentId: string; userId: string; rounds: number }): Promise<void>;
   now(): number;
   log: { info(msg: string): void; warn(msg: string): void };
@@ -76,6 +91,8 @@ export interface DeviceCaptureDeps {
 const MAX_ROWS = 5000;
 const MAX_MARKS = 500;
 const DAY_MS = 86_400_000;
+/** A provisioning job that has not started within this time is dropped with its key. */
+const JOB_MAX_WAIT_MS = 2 * 60_000;
 /** A pass sends at most this many turns and this many bytes (the first turn of a pass goes whole, however large). */
 const LANGFUSE_PASS_TURNS = 50;
 const LANGFUSE_PASS_BYTES = 32 * 1024 * 1024;
@@ -88,7 +105,8 @@ const MAX_REPLY_BYTES = 8 * 1024 * 1024;
 /** A remote URL or a folder path; longer values are not real. */
 const MAX_GIT_VALUE = 2048;
 
-const isInt = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0;
+/** Safe integers only: past 2^53 `n + 1 === n`, and the stream cursor walk in the store would never end. */
+const isInt = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 
 function validate(b: CaptureBatch): void {
   const bad = (why: string): never => {
@@ -106,37 +124,16 @@ function validate(b: CaptureBatch): void {
   for (const m of b.turns) {
     if (!m || typeof m.turn_id !== "string" || m.turn_id.length > 100 || typeof m.session_id !== "string" || m.session_id.length > 200) bad("mark");
     if (!["claude", "codex", "agy"].includes(m.tool) || !isInt(m.end_seq) || !isInt(m.ended_at) || !m.key || (!m.key.agent && !isInt(m.key.pid))) bad("mark");
+    if (m.task_id !== undefined && m.task_id !== null && (typeof m.task_id !== "string" || m.task_id.length > 100)) bad("task_id");
     if (m.injected != null && (typeof m.injected !== "string" || m.injected.length > 200_000)) bad("injected");
     for (const v of [m.git_remote, m.git_toplevel]) if (v != null && (typeof v !== "string" || v.length > MAX_GIT_VALUE)) bad("git identity");
   }
 }
 
-const turnKey = (t: TurnRecord) => `${t.deviceId}\u0000${t.turnId}`;
+const turnKey = (t: TurnRecord) => `${t.deviceId}\u0000${t.streamId}\u0000${t.turnId}`;
 
-const l0Id = (device: string, session: string, turn: string, index: number) =>
-  `l0-${createHash("sha256").update(`${device}\u0000${session}\u0000${turn}\u0000${index}`).digest("hex").slice(0, 40)}`;
-
-/** The exchanges of a run of rows, in the order they began. */
-function exchangesOf(rows: CaptureRow[]): ExchangeRaw[] {
-  const out: ExchangeRaw[] = [];
-  for (const group of groupByExchange(rows)) {
-    const tool = group.find((r) => r.tool)?.tool;
-    if (!tool) continue;
-    const x: ExchangeRaw = { tool, c2s: [], s2c: [], c2sSeq: [], s2cSeq: [] };
-    for (const r of group) {
-      if (r.kind === "req" && r.raw) x.req = Buffer.from(r.raw, "base64");
-      else if (r.kind === "res" && r.raw && !r.hidden) x.res = Buffer.from(r.raw, "base64");
-      else if (r.kind === "ws-open") x.wsOpenRes = r.res ? Buffer.from(r.res, "base64") : undefined;
-      else if (r.kind === "ws-frame" && r.raw && !r.hidden) {
-        const c2s = r.dir === "c2s";
-        (c2s ? x.c2s : x.s2c).push(Buffer.from(r.raw, "base64"));
-        (c2s ? x.c2sSeq : x.s2cSeq)!.push(r.seq);
-      }
-    }
-    out.push(x);
-  }
-  return out;
-}
+const l0Id = (device: string, stream: string, session: string, turn: string, index: number) =>
+  `l0-${createHash("sha256").update(`${device}\u0000${stream}\u0000${session}\u0000${turn}\u0000${index}`).digest("hex").slice(0, 40)}`;
 
 export class DeviceCaptureService {
   private timer: NodeJS.Timeout | undefined;
@@ -146,114 +143,326 @@ export class DeviceCaptureService {
   /** The pass that runs now: a second ask joins it instead of starting another. */
   private langfuseRun: Promise<void> | undefined;
   private langfuseBlockedUntil = 0;
+  /** The drain that runs now, and whether it is asked for again while it runs. */
+  private drainRun: Promise<void> | undefined;
+  private drainAgain = false;
+  /** Sockets already reported as unreadable (device, stream, exchange, reason): each is logged once. */
+  private readonly reportedSockets = new Set<string>();
+  /** The uploader's key and the turns of its last upload, per user, until the drain has made the user's default agents. Memory only. */
+  private readonly jobs = new Map<string, { userKey: string; serviceId: string; turns: TurnRecord[]; at: number }>();
+  /** Identity per user and task team for the pass that runs now: one lookup, not one per turn. */
+  private identities = new Map<string, Promise<IdentityResult>>();
 
   constructor(private readonly d: DeviceCaptureDeps) {}
 
-  /** Stores a batch and finishes the turns it completed. Throws CaptureError for a bad batch or a gap. */
-  async ingest(device: { deviceId: string; userId: string }, batch: CaptureBatch): Promise<{ duplicate: boolean; stored: number; turnsCompleted: number; through: number }> {
-    validate(batch);
-    const { store } = this.d;
+  /** Stores a batch and answers. Its L0 and Langfuse work runs afterwards in the drain. Throws CaptureError for a bad batch or a gap. */
+  async ingest(device: { deviceId: string; userId: string }, batch: CaptureBatch, meta?: CaptureReceiveMeta, caller?: { userKey: string; serviceId: string }): Promise<{ duplicate: boolean; stored: number; turnsCompleted: number; through: number }> {
+    const { store, log } = this.d;
     const id = device.deviceId;
-    if (store.batchSeen(id, batch.batch_id)) return { duplicate: true, stored: 0, turnsCompleted: 0, through: store.throughSeq(id, batch.stream_id) };
-    const through = store.throughSeq(id, batch.stream_id);
-    if (batch.rows.length > 0 && batch.from_seq > through + 1) throw new CaptureError("gap", "rows are missing before this batch", through);
-    const result = store.insertBatch({ deviceId: id, userId: device.userId, streamId: batch.stream_id, batchId: batch.batch_id, fromSeq: batch.from_seq, toSeq: batch.to_seq, rows: batch.rows, marks: batch.turns, now: this.d.now() });
-    // Every ready turn is marked complete before the first await: a concurrent upload or retry tick must not pick
-    // the same turns again and recompute their start from a half-finished state.
-    const ready = store.readyTurns(id, batch.stream_id, result.through).map((turn) => {
-      const startSeq = store.previousEnd(turn);
-      store.markComplete(turn, startSeq);
-      return { ...turn, startSeq, complete: true };
-    });
-    const tried = new Set<string>();
-    for (const turn of ready) {
-      tried.add(turnKey(turn));
-      await this.writeL0(turn).catch((e: Error) => this.d.log.warn(`device-capture: L0 of a turn failed: ${e.name}`));
+    const named = `device=${id} stream=${String(batch?.stream_id).slice(0, 100)} batch=${String(batch?.batch_id).slice(0, 100)}`;
+    try {
+      validate(batch);
+    } catch (e) {
+      if (e instanceof CaptureError) log.warn(`device-capture: refused ${named} reason=${e.message}`);
+      throw e;
     }
-    const completed = ready.length;
-    // A turn whose L0 could not be written (the store was busy, the owner had no default yet) is tried again with every upload.
-    await this.retryPending(tried).catch(() => 0);
-    // Last, so the upload never waits for Langfuse and building a turn does not run before the reply is made.
-    if (completed > 0) this.triggerLangfuse();
-    return { duplicate: false, stored: result.stored, turnsCompleted: completed, through: result.through };
+    const early = this.checkNew(id, batch, named);
+    if (early) return early;
+    const started = performance.now();
+    // Compressed before the transaction opens, so the write lock is not held while zlib runs.
+    const bodies = await Promise.all(batch.rows.map(packRow));
+    // The same batch can arrive twice while this one compresses (a retry after a timeout): look again before the write.
+    const late = this.checkNew(id, batch, named);
+    if (late) return late;
+    const result = store.insertBatch({ deviceId: id, userId: device.userId, streamId: batch.stream_id, batchId: batch.batch_id, fromSeq: batch.from_seq, toSeq: batch.to_seq, rows: batch.rows, bodies, marks: batch.turns, now: this.d.now() });
+    if (result.missing > 0) log.warn(`device-capture: hole device=${id} stream=${batch.stream_id} range=${batch.from_seq}-${batch.to_seq} missing=${result.missing}`);
+    log.info(`device-capture: stored batch device=${id} stream=${batch.stream_id} range=${batch.from_seq}-${batch.to_seq} rows=${batch.rows.length} marks=${batch.turns.length} through=${result.through} completed=${result.completedCount} ms=${Math.round(performance.now() - started)}${meta ? ` bytes=${meta.wireBytes} decoded=${meta.decodedBytes} receive_ms=${meta.receiveMs}` : ""}`);
+    // The turns this batch completed are already stored complete; the drain writes their L0 after the reply.
+    if (caller && this.d.provisioner && result.completed.length > 0) {
+      const waiting = this.jobs.get(device.userId);
+      this.jobs.set(device.userId, { ...caller, turns: [...(waiting?.turns ?? []), ...result.completed], at: this.d.now() });
+    }
+    // Every accepted upload also retries the turns that waited (no identity yet, a busy store).
+    this.requestDrain();
+    return { duplicate: false, stored: result.stored, turnsCompleted: result.completedCount, through: result.through };
   }
 
-  /** Writes the L0 of complete turns that have none yet. Returns how many turns it finished. */
-  async retryPending(skip: ReadonlySet<string> = new Set()): Promise<number> {
-    let n = 0;
-    for (const turn of this.d.store.turnsWithoutL0(200)) {
-      if (skip.has(turnKey(turn))) continue;
-      if (await this.writeL0(turn).catch(() => false)) n += 1;
+  /** The answer for a batch that was stored already, or null; throws the gap error for a known stream that lacks rows before this batch. */
+  private checkNew(id: string, batch: CaptureBatch, named: string): { duplicate: true; stored: 0; turnsCompleted: 0; through: number } | null {
+    const { store, log } = this.d;
+    const known = store.throughSeq(id, batch.stream_id);
+    if (store.batchSeen(id, batch.batch_id)) return { duplicate: true, stored: 0, turnsCompleted: 0, through: known ?? 0 };
+    // A stream that Core does not know is taken from its first batch; a known one must not skip rows that are still to come.
+    if (batch.rows.length > 0 && known !== null && batch.from_seq > known + 1) {
+      log.warn(`device-capture: gap ${named} through=${known}`);
+      throw new CaptureError("gap", "rows are missing before this batch", known);
     }
-    return n;
+    return null;
   }
 
-  private async writeL0(turn: TurnRecord): Promise<boolean> {
+  /**
+   * Writes the L0 of complete turns that have none yet, one turn at a time with a yield in between, so a long backlog never
+   * blocks the event loop for more than one turn. A turn that cannot be finished now (no identity, a busy store) is paged
+   * past, so it never hides a later turn that can be. Returns how many turns it finished.
+   */
+  async retryPending(): Promise<number> {
+    await this.buildTimelines();
+    await this.resolveTurns();
+    let done = 0;
+    let last: TurnRecord | null = null;
+    const withoutIdentity = new Map<string, { userId: string; reason: string; turns: number }>();
+    try {
+      for (;;) {
+        const page = this.d.store.turnsWithoutL0(200, last);
+        if (page.length === 0) break;
+        for (const turn of page) {
+          if (await this.writeL0(turn, withoutIdentity).catch((e: Error) => (this.d.log.warn(`device-capture: L0 of a turn failed: ${e.name}`), false))) done += 1;
+          await new Promise<void>((r) => setImmediate(r));
+        }
+        last = page.at(-1)!;
+      }
+    } finally {
+      for (const n of withoutIdentity.values()) this.d.log.warn(`device-capture: no L0 identity user=${n.userId} reason=${n.reason} turns=${n.turns}`);
+      this.identities.clear();
+    }
+    return done;
+  }
+
+  /** The identity of a user's turns, looked up once per user and task team in a pass. A failed lookup is not kept. */
+  private identityOf(userId: string, taskTeamId: string | null): Promise<IdentityResult> {
+    const key = `${userId}\u0000${taskTeamId ?? ""}`;
+    let p = this.identities.get(key);
+    if (!p) {
+      p = this.d.resolveIdentity(userId, taskTeamId);
+      this.identities.set(key, p);
+      p.catch(() => this.identities.delete(key));
+    }
+    return p;
+  }
+
+  /**
+   * Sets the task and the team of every complete turn that has none, oldest first. The task is the mark's claim when the
+   * session was bound to it at the turn's end; otherwise there is none. A turn is done whatever the outcome, so a user with
+   * several teams is not looked at again. A lookup that fails stops the pass; the next drain starts there.
+   */
+  async resolveTurns(): Promise<number> {
+    const { store, log } = this.d;
+    let resolved = 0;
+    const refused = new Map<string, number>();
+    try {
+      for (;;) {
+        const page = store.turnsWithoutResolve(200);
+        if (page.length === 0) break;
+        for (const turn of page) {
+          try {
+            if ((await this.resolveTurn(turn)).refused) refused.set(turn.userId, (refused.get(turn.userId) ?? 0) + 1);
+          } catch (e) {
+            log.warn(`device-capture: task of a turn failed: ${(e as Error).name}`);
+            return resolved;
+          }
+          resolved += 1;
+          await new Promise<void>((r) => setImmediate(r));
+        }
+      }
+    } finally {
+      for (const [userId, n] of refused) log.warn(`device-capture: task claim not accepted user=${userId} reason=task_not_bound turns=${n}`);
+    }
+    return resolved;
+  }
+
+  private async resolveTurn(turn: TurnRecord): Promise<{ refused: boolean }> {
+    const checked = this.d.checkTask
+      ? await this.d.checkTask({ sessionId: turn.sessionId, userId: turn.userId, endedAt: turn.endedAt, claim: turn.taskClaim, kind: turn.taskClaimKind })
+      : { taskId: null, teamId: null, refused: turn.taskClaimKind === "id" };
+    const who = await this.identityOf(turn.userId, checked.taskId ? checked.teamId : null);
+    this.d.store.setTaskAndTeam(turn, checked.taskId, who.teamId);
+    return { refused: checked.refused };
+  }
+
+  /** Makes the default agents of the users who uploaded, before any backlog work, then forgets their keys. */
+  private async runJobs(): Promise<void> {
+    const { log } = this.d;
+    const jobs = [...this.jobs.entries()];
+    this.jobs.clear();
+    for (const [userId, job] of jobs) {
+      if (this.d.now() - job.at > JOB_MAX_WAIT_MS) {
+        log.warn(`device-capture: default agent job of user=${userId} waited too long and was dropped`);
+        continue;
+      }
+      try {
+        const taskTeams = new Set<string>();
+        for (const turn of job.turns) {
+          await this.resolveTurn(turn);
+          const now = this.d.store.turnOfKey(turn);
+          if (now?.taskId && now.teamId) taskTeams.add(now.teamId);
+        }
+        this.identities.clear();
+        await this.d.provisioner?.run({ userId, taskTeamIds: [...taskTeams], userKey: job.userKey, serviceId: job.serviceId });
+      } catch (e) {
+        log.warn(`device-capture: default agent job of user=${userId} failed: ${(e as Error).name}`);
+      }
+      this.identities.clear();
+    }
+  }
+
+  /**
+   * Builds the timeline of every complete turn that has none, one turn at a time with a yield in between. A key's turns go in
+   * order. A read error on the rows of a turn stores an unreadable item for it, so it does not hold back the turns behind it;
+   * a failed write stops the pass (the next drain starts there). Returns how many turns it built.
+   */
+  async buildTimelines(): Promise<number> {
+    const { store, log } = this.d;
+    let built = 0;
+    let failed = 0;
+    for (;;) {
+      const page = store.turnsWithoutTimeline(200);
+      if (page.length === 0) break;
+      for (const turn of page) {
+        try {
+          failed += await this.buildTimelineOf(turn);
+        } catch (e) {
+          log.warn(`device-capture: timeline of a turn failed: ${(e as Error).name}`);
+          return built;
+        }
+        built += 1;
+        await new Promise<void>((r) => setImmediate(r));
+      }
+    }
+    if (built > 0) log.info(`device-capture: timelines built=${built} unreadable_requests=${failed}`);
+    return built;
+  }
+
+  /** Builds and stores one turn's timeline. Returns the count of exchanges it could not read. */
+  private async buildTimelineOf(turn: TurnRecord): Promise<number> {
+    const { store, log } = this.d;
+    let rows: CaptureRow[];
+    try {
+      rows = await this.rowsForTurn(turn);
+    } catch (e) {
+      // Rows that cannot be opened stay so; the turn gets a mark of it and the turns behind it go on.
+      log.warn(`device-capture: rows of a turn are unreadable device=${turn.deviceId} stream=${turn.streamId} turn=${turn.turnId}: ${(e as Error).name}`);
+      const item: TimelineItem = { id: "s0.0", type: "error", ts: turn.endedAt, status: "unreadable", text: "unreadable request" };
+      store.setTimeline(turn, [item]);
+      return 1;
+    }
+    const built = await buildTimeline(turn.tool, rows, { injected: turn.injected, startSeq: turn.startSeq });
+    for (const u of built.unreadable) {
+      const key = `${turn.deviceId}\u0000${turn.streamId}\u0000${u.ex}\u0000${u.reason}`;
+      if (this.reportedSockets.has(key)) continue;
+      this.reportedSockets.add(key);
+      log.warn(`device-capture: unreadable socket device=${turn.deviceId} stream=${turn.streamId} ex=${u.ex} reason=${u.reason}`);
+    }
+    // agy answers the calls of a turn's last reply in the next turn's first request: fill them into the turn before.
+    const before = turn.tool === "agy" ? store.previousTurnOfKey(turn) : null;
+    const filled = before ? fillPendingFromNextTurn(store.itemsOf(before), rows) : null;
+    store.setTimeline(turn, built.items, before && filled ? { turn: before, items: filled } : undefined);
+    return built.failed;
+  }
+
+  // ── background drain ─────────────────────────────────────────────────────────────────────────
+
+  private requestDrain(): void {
+    setImmediate(() => void this.drain().catch(() => undefined));
+  }
+
+  /** One drain runs at a time; a second ask makes the running one go round once more. Resolves when the drain is idle. */
+  private drain(): Promise<void> {
+    if (this.drainRun) this.drainAgain = true;
+    else {
+      this.drainRun = this.runDrain().finally(() => {
+        this.drainRun = undefined;
+      });
+    }
+    return this.drainRun;
+  }
+
+  private async runDrain(): Promise<void> {
+    const started = performance.now();
+    let turns = 0;
+    do {
+      this.drainAgain = false;
+      await this.runJobs();
+      turns += await this.retryPending().catch(() => 0);
+      await this.exportPass().catch(() => undefined);
+    } while (this.drainAgain);
+    if (turns > 0) this.d.log.info(`device-capture: drain finished turns=${turns} ms=${Math.round(performance.now() - started)}`);
+  }
+
+  /** Resolves when the drain that an earlier ingest asked for has finished (for tests). */
+  async settle(): Promise<void> {
+    await new Promise<void>((r) => setImmediate(r));
+    while (this.drainRun) await this.drainRun;
+  }
+
+  private async writeL0(turn: TurnRecord, without: Map<string, { userId: string; reason: string; turns: number }>): Promise<boolean> {
     const key = turnKey(turn);
     if (this.inFlight.has(key)) return false;
     this.inFlight.add(key);
     try {
-      return await this.writeL0Once(turn);
+      return await this.writeL0Once(turn, without);
     } finally {
       this.inFlight.delete(key);
     }
   }
 
   /**
-   * The rows of a turn. A socket that began in an earlier turn is read from its upgrade on (the deflate context runs from its
-   * first frame); only the requests after startSeq belong to this turn.
+   * The rows of a turn. A socket of deflated frames that began in an earlier turn is read from its upgrade on (the deflate
+   * context runs from its first frame); only the requests after startSeq belong to this turn.
    */
-  private rowsForTurn(turn: TurnRecord): CaptureRow[] {
+  private async rowsForTurn(turn: TurnRecord): Promise<CaptureRow[]> {
     const { store } = this.d;
-    const turnRows = store.rowsOfTurn(turn, turn.startSeq);
-    const sockets = [...new Set(turnRows.filter((r) => r.kind === "ws-frame" && r.ex).map((r) => r.ex!))];
-    const earlier = store.rowsOfExchanges(turn, sockets, turn.startSeq);
+    const turnRows = await store.rowsOfTurn(turn, turn.startSeq);
+    // Only frames packed with a shared deflate context need the socket's earlier frames; decoded messages and plain frames stand alone.
+    const sockets = [...new Set(turnRows.filter((r) => r.kind === "ws-frame" && !r.undecoded && r.ex && isCompressedFrame(r)).map((r) => r.ex!))];
+    const earlier = await store.rowsOfExchanges(turn, sockets, turn.startSeq);
     return earlier.length > 0 ? [...earlier, ...turnRows] : turnRows;
   }
 
-  private async writeL0Once(turn: TurnRecord): Promise<boolean> {
+  private async writeL0Once(turn: TurnRecord, without: Map<string, { userId: string; reason: string; turns: number }>): Promise<boolean> {
     const { store, sink } = this.d;
     // Another caller may have finished this turn since the list was read.
     if (store.isL0Done(turn)) return false;
-    const identity = await this.d.resolveIdentity(turn.userId);
-    if (!identity) return false;
-    const rows = this.rowsForTurn(turn);
+    // The turn's stored team is where its history lives: its L0 goes there or waits, never into another team.
+    const who = await this.identityOf(turn.userId, turn.teamId);
+    if (!who.identity) {
+      const reason = who.reason ?? "unknown";
+      const n = without.get(`${turn.userId}\u0000${reason}`) ?? { userId: turn.userId, reason, turns: 0 };
+      n.turns += 1;
+      without.set(`${turn.userId}\u0000${reason}`, n);
+      return false;
+    }
+    // A checked task of the turn is its task; a turn without one carries no task.
+    const identity = { ...who.identity, taskId: turn.taskId ?? DEFAULT_TASK_SENTINEL };
     const messages: { role: "user" | "assistant"; content: string }[] = [];
     let human = "";
-    for (const x of exchangesOf(rows)) {
-      for (const parsed of await parseExchanges(x, { injected: turn.injected, fromSeq: turn.startSeq })) {
-        // One human message is one row, however many tool-loop steps repeat it.
-        if (parsed.user && parsed.user.content !== human) {
-          human = parsed.user.content;
-          messages.push({ role: "user", content: human });
-        }
-        // An answer is kept with its question, or as a step of a tool loop; the answer to an internal prompt is neither.
-        if (parsed.assistant.trim() && (parsed.user || parsed.toolStep)) messages.push({ role: "assistant", content: parsed.assistant });
-      }
+    for (const item of store.itemsOf(turn)) {
+      // One human message is one row, however many tool-loop steps repeat it.
+      if (item.type === "user_message" && item.text !== human) {
+        human = item.text;
+        messages.push({ role: "user", content: human });
+      } else if (item.type === "assistant_message" && item.text.trim()) messages.push({ role: "assistant", content: item.text });
     }
     if (messages.length > 0) {
       const base = turn.endedAt - messages.length;
       await sink.upsert(
         messages.map((m, i) => ({
-          id: l0Id(turn.deviceId, turn.sessionId, turn.turnId, i),
+          id: l0Id(turn.deviceId, turn.streamId, turn.sessionId, turn.turnId, i),
           sessionKey: turn.sessionId, sessionId: turn.sessionId, teamId: identity.teamId, userId: turn.userId, agentId: identity.agentId, taskId: identity.taskId,
           role: m.role, messageText: m.content, recordedAt: new Date(base + i).toISOString(), timestamp: base + i,
           ...(turn.project ? { projectKey: turn.project.key, projectHash: turn.project.hash, ...(turn.project.name ? { projectName: turn.project.name } : {}) } : {}),
         })),
       );
     }
-    store.setL0(turn, messages.map((_, i) => l0Id(turn.deviceId, turn.sessionId, turn.turnId, i)));
-    const rounds = messages.filter((m) => m.role === "user").length;
+    const total = messages.filter((m) => m.role === "user").length;
+    // A late reply that reopened the turn meanwhile leaves it pending: the next pass writes it with the reply.
+    if (!store.setL0(turn, messages.map((_, i) => l0Id(turn.deviceId, turn.streamId, turn.sessionId, turn.turnId, i)), total)) return false;
+    // A turn written again (a late reply reopened it) tells the pipeline only the rounds it did not tell before.
+    const rounds = total - turn.l0Rounds;
     if (rounds > 0) await this.d.afterL0?.({ sessionId: turn.sessionId, teamId: identity.teamId, agentId: identity.agentId, userId: turn.userId, rounds }).catch(() => undefined);
     return true;
   }
 
   // ── Langfuse export ──────────────────────────────────────────────────────────────────────────
-
-  private triggerLangfuse(): void {
-    if (!this.d.langfuse) return;
-    setImmediate(() => void this.exportPass().catch(() => undefined));
-  }
 
   /**
    * Sends complete turns that Langfuse does not have yet, oldest first, one at a time. It does not depend on the L0 or on the
@@ -276,7 +485,7 @@ export class DeviceCaptureService {
       for (const turn of store.turnsWithoutLangfuse(LANGFUSE_PASS_TURNS, this.d.now())) {
         let json: string;
         try {
-          json = (await buildTurnPayload(turn, groupByExchange(this.rowsForTurn(turn)))).json;
+          json = (await buildTurnPayload(turn, groupByExchange(await this.rowsForTurn(turn)))).json;
         } catch (e) {
           // Rows that cannot be opened stay unreadable: it counts like a refusal.
           this.refused(turn, 0, `unreadable: ${(e as Error).name}`);
@@ -307,19 +516,19 @@ export class DeviceCaptureService {
     if (tries >= LANGFUSE_MAX_TRIES) this.d.log.warn(`device-capture: Langfuse refused turn ${turn.turnId} ${tries} times (${why}, ${size} bytes); it is not sent again`);
   }
 
-  // ── reads: the owner's, each one audited (the log holds counts, never content) ──────────────────
+  // ── reads: the owner's ───────────────────────────────────────────────────────────────────────
 
-  /** Turns of the owner from `offset`, until `maxBytes` of answer (the first turn always goes): the next offset, or null at the end. */
-  private page(userId: string, o: { offset: number; limit: number; maxBytes: number; sessionId?: string; turnId?: string }) {
-    const turns: { turn_id: string; session_id: string; tool: string; ended_at: number; rows: CaptureRow[] }[] = [];
+  /** Turns of the owner inside `scope` from `offset`, until `maxBytes` of answer (the first turn always goes): the next offset, or null at the end. */
+  private async page(userId: string, scope: ReadScope, o: { offset: number; limit: number; maxBytes: number; withRows: boolean; sessionId?: string; turnId?: string }) {
+    const turns: { turn_id: string; stream_id: string; session_id: string; tool: string; ended_at: number; recorded: boolean; task_id: string | null; team_id: string | null; items: TimelineItem[]; rows?: CaptureRow[] }[] = [];
     let bytes = 0;
     let taken = 0;
     for (;;) {
-      const batch = this.d.store.turnsOf(userId, 25, o.offset + taken, { sessionId: o.sessionId, turnId: o.turnId });
+      const batch = this.d.store.turnsOf(userId, 25, o.offset + taken, { sessionId: o.sessionId, turnId: o.turnId, scope });
       if (batch.length === 0) return { turns, next: null as number | null };
       for (const t of batch) {
         if (turns.length >= o.limit) return { turns, next: o.offset + taken };
-        const item = { turn_id: t.turnId, session_id: t.sessionId, tool: t.tool, ended_at: t.endedAt, rows: this.d.store.rowsOfTurnFor(userId, t) };
+        const item = { turn_id: t.turnId, stream_id: t.streamId, session_id: t.sessionId, tool: t.tool, ended_at: t.endedAt, recorded: t.recorded, task_id: t.taskId, team_id: t.teamId, items: this.d.store.itemsOf(t), ...(o.withRows ? { rows: await this.d.store.rowsOfTurnFor(userId, t) } : {}) };
         const size = JSON.stringify(item).length;
         if (turns.length > 0 && bytes + size > o.maxBytes) return { turns, next: o.offset + taken };
         turns.push(item);
@@ -329,22 +538,26 @@ export class DeviceCaptureService {
     }
   }
 
-  async history(userId: string, q: { limit: number; offset: number; sessionId?: string; turnId?: string; maxBytes?: number }) {
-    const out = this.page(userId, { offset: Math.max(q.offset, 0), limit: Math.min(Math.max(q.limit, 1), 200), maxBytes: q.maxBytes ?? MAX_REPLY_BYTES, sessionId: q.sessionId, turnId: q.turnId });
-    this.d.store.audit(userId, userId, "history-read", JSON.stringify({ turns: out.turns.length, session: q.sessionId ?? null }), this.d.now());
+  /** The turns of the owner that the scope opens, with their timeline items. */
+  async history(userId: string, scope: ReadScope, q: { limit: number; offset: number; sessionId?: string; turnId?: string; maxBytes?: number }) {
+    const out = await this.page(userId, scope, { offset: Math.max(q.offset, 0), limit: Math.min(Math.max(q.limit, 1), 200), maxBytes: q.maxBytes ?? MAX_REPLY_BYTES, withRows: false, sessionId: q.sessionId, turnId: q.turnId });
     return { turns: out.turns, next_offset: out.next };
   }
 
-  /** The owner's turns as JSON lines, newest first, one page at a time (follow `next_offset`). */
-  async exportAll(userId: string, q: { offset: number; maxBytes?: number }): Promise<{ lines: string[]; next_offset: number | null }> {
-    const out = this.page(userId, { offset: Math.max(q.offset, 0), limit: 200, maxBytes: q.maxBytes ?? MAX_REPLY_BYTES });
-    this.d.store.audit(userId, userId, "history-export", JSON.stringify({ turns: out.turns.length, offset: q.offset }), this.d.now());
+  /** Like `history`, as JSON lines that also hold each turn's raw rows (follow `next_offset`). */
+  async exportAll(userId: string, scope: ReadScope, q: { offset: number; maxBytes?: number }): Promise<{ lines: string[]; next_offset: number | null }> {
+    const out = await this.page(userId, scope, { offset: Math.max(q.offset, 0), limit: 200, maxBytes: q.maxBytes ?? MAX_REPLY_BYTES, withRows: true });
     return { lines: out.turns.map((t) => JSON.stringify(t)), next_offset: out.next };
   }
 
-  /** The end time of the oldest stored turn of the owner (for the Panel), or null. */
-  oldestTurnAt(userId: string): number | null {
-    return this.d.store.oldestTurnAt(userId);
+  /** The end time of the oldest stored turn of the owner inside the scope (for the Panel), or null. */
+  oldestTurnAt(userId: string, scope: ReadScope): number | null {
+    return this.d.store.oldestTurnAt(userId, scope);
+  }
+
+  /** What `viewer` may read of `ownerId`'s turns: the scope, or "forbidden". `roleOf` reads the live team membership. */
+  readScope(viewer: Viewer, ownerId: string, taskId: string, roleOf: ReadAccessDeps["roleOf"]): Promise<ReadScope | "forbidden"> {
+    return readScope(viewer, ownerId, taskId, { roleOf, teamIdsOf: (u, t) => this.d.store.teamIdsOf(u, t) });
   }
 
   // ── retention ────────────────────────────────────────────────────────────────────────────────
@@ -389,14 +602,13 @@ export class DeviceCaptureService {
 
   /** Retention once at start and then every `everyMs` (a day); also finishes L0 that waited for an identity. */
   startRetention(everyMs = DAY_MS): void {
-    const tick = () => void this.runRetention().then(() => this.retryPending()).catch(() => undefined);
+    const tick = () => void this.runRetention().then(() => this.requestDrain()).catch(() => undefined);
     tick();
     this.timer = setInterval(tick, everyMs);
     this.timer.unref?.();
     if (this.d.langfuse) {
-      // Turns that were complete when Core stopped, and turns that no upload comes to send, still go up.
-      this.triggerLangfuse();
-      this.langfuseTimer = setInterval(() => this.triggerLangfuse(), LANGFUSE_TICK_MS);
+      // Turns that no upload comes to send still go up.
+      this.langfuseTimer = setInterval(() => this.requestDrain(), LANGFUSE_TICK_MS);
       this.langfuseTimer.unref?.();
     }
   }

@@ -77,6 +77,31 @@ export function resolveSessionMaxBodyBytes(): number {
   return n;
 }
 
+export const DEFAULT_CAPTURE_MAX_WIRE_BYTES = 72 * 1024 * 1024;
+export const DEFAULT_CAPTURE_MAX_DECODED_BYTES = 96 * 1024 * 1024;
+
+const positiveInt = (raw: string | undefined, fallback: number): number => {
+  const n = Number.parseInt(raw ?? "", 10);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+};
+
+/**
+ * Body limits of `POST /v1/devices/capture`. The recorder keeps a body of up to 64 MiB: as base64 in JSON that is about
+ * 85 MiB (decoded limit), and a body that is already compressed stays about 65 MiB on the wire (wire limit).
+ * Sources: `CAPTURE_MAX_WIRE_BYTES`, `CAPTURE_MAX_DECODED_BYTES`.
+ */
+export function resolveCaptureBodyLimits(): { wire: number; decoded: number } {
+  return {
+    wire: positiveInt(ENV.CAPTURE_MAX_WIRE_BYTES, DEFAULT_CAPTURE_MAX_WIRE_BYTES),
+    decoded: positiveInt(ENV.CAPTURE_MAX_DECODED_BYTES, DEFAULT_CAPTURE_MAX_DECODED_BYTES),
+  };
+}
+
+/** Address of the Panel service that makes a user's default agent. Empty when not set. Source: `PANEL_BASE_URL`. */
+export function resolvePanelBaseUrl(): string {
+  return (ENV.PANEL_BASE_URL ?? "").trim();
+}
+
 /** Connection details for the per-instance vector store. */
 export interface VdbEnvConfig {
   url: string;

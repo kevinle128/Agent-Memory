@@ -93,17 +93,40 @@ HOOK_FILE="$AM_DIR/hook.sh"
 DEVICE_FILE="$AM_DIR/device.json"
 AGY_URL_FILE="$AM_DIR/antigravity.url"
 AGY_LAUNCHER="$AM_DIR/hook.cmd"
+CODEX_LAUNCHER="$AM_DIR/hook-codex.cmd"
+# Seconds Codex lets a hook run. A hook through Git Bash on Windows takes about
+# 4 seconds, so 5 would kill it before it reports; main raises this there.
+CODEX_HOOK_TIMEOUT=5
 TMP_FILE=""
 BACKED_UP_FILE=""
 LAST_BACKUP=""
+# CODEX_UNDO is 1 while a codex install can still be undone. CODEX_CREATED is 1
+# when this run created config.toml. CODEX_SNAP is the folder with the copies
+# made before the first write.
+CODEX_UNDO=0
+CODEX_CREATED=0
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/am-install.XXXXXX")"
+CODEX_SNAP="$WORK_DIR/codex-snapshot"
 
+# On a failed run, undo a codex install first. Keep the work folder when the
+# undo itself fails: it holds the only copy of the old config.toml.
 cleanup() {
+  local rc=$?
   if [ -n "$TMP_FILE" ]; then rm -f "$TMP_FILE"; fi
+  if [ "$rc" != "0" ] && [ "$CODEX_UNDO" = "1" ]; then
+    undo_codex_install || {
+      echo "agent-memory install: could not put back $CODEX_CONFIG. The old copy is in $CODEX_SNAP" >&2
+      return
+    }
+  fi
   rm -rf "$WORK_DIR"
 }
 trap cleanup EXIT
+# A signal ends the script with 128 plus its number, so the EXIT trap runs.
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 fail() {
   echo "agent-memory install: $*" >&2
@@ -481,7 +504,7 @@ backup_file() {
     n=$((n + 1))
     dest="$src.agent-memory-backup-$ts-$n"
   done
-  cp -p "$src" "$dest"
+  cp -p "$src" "$dest" || { rm -f "$dest"; fail "cannot back up $src to $dest. The file is not changed."; }
   LAST_BACKUP="$dest"
 }
 
@@ -492,7 +515,12 @@ remove_hook_file_if_unused() {
   if [ -f "$AGY_HOOKS_FILE" ] && grep -qF "$HOOK_FILE" "$AGY_HOOKS_FILE"; then return; fi
   # On Windows the agy entry points at hook.cmd, which runs hook.sh.
   if [ -f "$AGY_HOOKS_FILE" ] && grep -qF "hook.cmd" "$AGY_HOOKS_FILE"; then return; fi
-  rm -f "$HOOK_FILE"
+  # A client plugin can move the codex hooks from config.toml into hooks.json.
+  if [ -f "$CODEX_DIR/hooks.json" ] && grep -qF "$HOOK_FILE" "$CODEX_DIR/hooks.json"; then return; fi
+  # On Windows the codex entry points at hook-codex.cmd, in config.toml or hooks.json.
+  if [ -f "$CODEX_CONFIG" ] && grep -qF "hook-codex.cmd" "$CODEX_CONFIG"; then return; fi
+  if [ -f "$CODEX_DIR/hooks.json" ] && grep -qF "hook-codex.cmd" "$CODEX_DIR/hooks.json"; then return; fi
+  rm -f "$HOOK_FILE" "$CODEX_LAUNCHER"
 }
 
 # ---------------------------------------------------------------------------
@@ -703,7 +731,9 @@ check_block() {
     fi
     fail "$CODEX_CONFIG: the $name block between \"$begin\" and \"$end\" holds lines that the installer does not write. Nothing was changed. Move those lines out of the block by hand (or delete the whole block), then run this command again."
   fi
-  if ! cmp -s "$actual" "$expected"; then
+  # A run stopped between the config write and the copy rename leaves the new
+  # block in config.toml and in "<copy>.new"; that block is ours too.
+  if ! cmp -s "$actual" "$expected" && ! { [ "$expected" = "$saved" ] && [ -f "$saved.new" ] && cmp -s "$actual" "$saved.new"; }; then
     echo "agent-memory install: $CODEX_CONFIG: the $name block between \"$begin\" and \"$end\" was changed after the installer wrote it." >&2
     echo "Lines marked < are expected, lines marked > were added or changed:" >&2
     diff "$expected" "$actual" | grep '^[<>]' >&2 || true
@@ -731,9 +761,9 @@ codex_hooks_block() {
   printf '%s\n' "$HOOKS_BEGIN"
   printf '%s\n' '# Managed by the Agent-Memory installer. Remove it with --uninstall.'
   printf '%s\n' '[[hooks.SessionStart]]' 'matcher = "startup|resume|clear|fork"' '[[hooks.SessionStart.hooks]]' \
-    'type = "command"' "command = \"$cmd\"" 'timeout = 5' ''
+    'type = "command"' "command = \"$cmd\"" "timeout = $CODEX_HOOK_TIMEOUT" ''
   printf '%s\n' '[[hooks.UserPromptSubmit]]' '[[hooks.UserPromptSubmit.hooks]]' \
-    'type = "command"' "command = \"$cmd\"" 'timeout = 5'
+    'type = "command"' "command = \"$cmd\"" "timeout = $CODEX_HOOK_TIMEOUT"
   printf '%s\n' "$HOOKS_END"
 }
 
@@ -742,43 +772,48 @@ codex_hooks_block() {
 # the codex command is missing or gives no answer within 15 seconds.
 codex_hooks_list() {
   command -v codex >/dev/null 2>&1 || return 0
-  local dir fifo out pid i
+  local dir out pid wpid="" i cwd
   dir=$(mktemp -d "${TMPDIR:-/tmp}/am-codex.XXXXXX") || return 0
-  fifo="$dir/in"
   out="$dir/out"
-  mkfifo "$fifo" || { rm -rf "$dir"; return 0; }
   : > "$out"
+  cwd=$(printf '%s' "$PWD" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
   # Codex puts the config path in each hook key, resolved differently when
   # CODEX_HOME is set. Run app-server with the same environment the user runs
   # Codex with, so the trusted keys match: never set CODEX_HOME ourselves.
-  codex app-server < "$fifo" > "$out" 2>/dev/null &
-  pid=$!
-  # Open the pipe for reading and writing here, so this shell never blocks
-  # when codex fails to start. Closing it later gives codex the end of input.
-  exec 7<>"$fifo"
-  printf '%s\n' \
+  # Its stdin is an anonymous pipe, not a named one: under Git Bash codex reads
+  # end of input at once from a named pipe. The writer keeps the pipe open after
+  # the requests, because codex stops at end of input. It records its own pid
+  # (sleep takes over that pid with exec), and its output goes only into the
+  # pipe, so a caller that reads our output through $(...) never waits for it.
+  sh -c 'echo $$ > "$1"; shift; printf "%s\n" "$@"; exec sleep 16' sh "$dir/writer.pid" \
     '{"id":1,"method":"initialize","params":{"clientInfo":{"name":"agent-memory-install","version":"1"}}}' \
     '{"method":"initialized"}' \
-    "{\"id\":2,\"method\":\"hooks/list\",\"params\":{\"cwds\":[\"$(printf '%s' "$PWD" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')\"]}}" >&7
+    "{\"id\":2,\"method\":\"hooks/list\",\"params\":{\"cwds\":[\"$cwd\"]}}" \
+    </dev/null 2>/dev/null | codex app-server > "$out" 2>/dev/null &
+  pid=$!
   for i in $(seq 1 150); do
     if grep -q '"id":2' "$out" 2>/dev/null; then break; fi
     if ! kill -0 "$pid" 2>/dev/null; then break; fi
     sleep 0.1
   done
-  exec 7>&-
+  [ ! -s "$dir/writer.pid" ] || wpid=$(cat "$dir/writer.pid")
+  case "$wpid" in '' | *[!0-9]*) ;; *) kill "$wpid" 2>/dev/null || true ;; esac
   kill "$pid" 2>/dev/null || true
-  wait "$pid" 2>/dev/null || true
+  wait 2>/dev/null || true
   cat "$out"
   rm -rf "$dir"
 }
 
 # Read hooks/list output on stdin. Print "errors<TAB>N" and, for each of our
 # hooks, "hook<TAB>key<TAB>hash<TAB>trustStatus". Print nothing when there is no
-# answer.
+# answer. Git Bash would turn the hook command argument (/c/Users/...) into a
+# Windows path for a native program, so it never equals the command Codex
+# reports: MSYS2_ARG_CONV_EXCL stops that for these calls only (set for the whole
+# script it breaks curl).
 codex_hooks_summary() {
   case "$JSON_TOOL" in
     jq)
-      jq -r --arg cmd "$HOOK_CMD" '
+      MSYS2_ARG_CONV_EXCL='*' jq -r --arg cmd "$HOOK_CMD" '
         select(.id? == 2)
         | if .error then "errors\t1"
           else (.result.data // [])[]
@@ -787,7 +822,7 @@ codex_hooks_summary() {
           end' 2>/dev/null || true
       ;;
     python3)
-      run_python -c '
+      MSYS2_ARG_CONV_EXCL='*' run_python -c '
 import json, sys
 cmd = sys.argv[1]
 for line in sys.stdin:
@@ -808,7 +843,7 @@ for line in sys.stdin:
 ' "$HOOK_CMD" 2>/dev/null || true
       ;;
     node)
-      node -e '
+      MSYS2_ARG_CONV_EXCL='*' node -e '
 const cmd = process.argv[1];
 for (const line of require("fs").readFileSync(0, "utf8").split("\n")) {
   let d;
@@ -826,24 +861,57 @@ for (const line of require("fs").readFileSync(0, "utf8").split("\n")) {
   esac
 }
 
+# Replace file $2 with the content of file $1, in one step: write a temp file
+# in the same folder as the target, then rename it over the target. A reader
+# sees the old file or the new one, never a part. A symbolic link stays a link
+# (the file it points to is replaced) and the mode stays. Stop with a message
+# when a step fails; the target is then unchanged and no temp file is left.
+replace_file() {
+  local src="$1" dest="$2" real new mode n=0 link
+  real="$dest"
+  while [ -L "$real" ]; do
+    n=$((n + 1))
+    [ "$n" -le 40 ] || fail "too many symbolic links in $dest. The file is not changed."
+    link=$(readlink "$real") || fail "cannot read the link $real. The file is not changed."
+    case "$link" in
+      /*) real="$link" ;;
+      *) real="$(dirname "$real")/$link" ;;
+    esac
+  done
+  new=$(mktemp "$(dirname "$real")/.am-write.XXXXXX") \
+    || fail "cannot create a temp file next to $real. The file is not changed."
+  TMP_FILE="$new"
+  if [ -f "$real" ]; then
+    cp -p "$real" "$new" || { rm -f "$new"; TMP_FILE=""; fail "cannot copy the mode of $real. The file is not changed."; }
+  else
+    # A new file gets the mode a plain redirect would give it.
+    mode=$(printf '%o' $((0666 & ~$(umask))))
+    chmod "$mode" "$new" || { rm -f "$new"; TMP_FILE=""; fail "cannot set the mode of $new. The file is not changed."; }
+  fi
+  cat "$src" > "$new" || { rm -f "$new"; TMP_FILE=""; fail "cannot write $new. The file $real is not changed."; }
+  mv -f "$new" "$real" || { rm -f "$new"; TMP_FILE=""; fail "cannot replace $real. The file is not changed."; }
+  TMP_FILE=""
+}
+
 # Write file $1 from stdin only when the content changes. Make a backup first
-# when the file exists. Write in place, to keep the file mode and any link.
+# when the file exists. Return 0 when the file is unchanged and when it was
+# written. Stop the script with a message when the backup or the write fails;
+# a caller in a pipeline runs this in a subshell, so it must add "|| exit 1".
 write_if_changed() {
   local dest="$1" tmp
-  tmp=$(mktemp "${TMPDIR:-/tmp}/am-write.XXXXXX")
-  cat > "$tmp"
+  tmp=$(mktemp "$WORK_DIR/write.XXXXXX") || fail "cannot create a temp file for $dest"
+  cat > "$tmp" || { rm -f "$tmp"; fail "cannot read the new content of $dest. The file is not changed."; }
   if [ -f "$dest" ] && cmp -s "$tmp" "$dest"; then
     rm -f "$tmp"
-    return 1
+    return 0
   fi
   # One backup per run and file: it holds the content from before this run.
   if [ -f "$dest" ] && [ "$BACKED_UP_FILE" != "$dest" ]; then
     backup_file "$dest"
     BACKED_UP_FILE="$dest"
   fi
-  cat "$tmp" > "$dest"
+  replace_file "$tmp" "$dest"
   rm -f "$tmp"
-  return 0
 }
 
 # Print config.toml without the blocks of this installer. The trust block goes
@@ -852,11 +920,46 @@ codex_config_plain() {
   strip_block "$TRUST_BEGIN" "$TRUST_END" < "$CODEX_CONFIG" | strip_block "$HOOKS_BEGIN" "$HOOKS_END"
 }
 
-# Put the config.toml copy $1 back and stop.
+# Copy config.toml and the two block copies into CODEX_SNAP, before the first
+# write of a codex install, and note whether this run created config.toml. The
+# EXIT trap puts them back when the run fails, until codex_install_done.
+snapshot_codex() {
+  mkdir -p "$CODEX_SNAP" || fail "cannot create $CODEX_SNAP"
+  cp -p "$CODEX_CONFIG" "$CODEX_SNAP/config" || fail "cannot copy $CODEX_CONFIG. Nothing was changed."
+  if [ -f "$HOOKS_SAVED" ]; then cp -p "$HOOKS_SAVED" "$CODEX_SNAP/hooks" || fail "cannot copy $HOOKS_SAVED. Nothing was changed."; fi
+  if [ -f "$TRUST_SAVED" ]; then cp -p "$TRUST_SAVED" "$CODEX_SNAP/trust" || fail "cannot copy $TRUST_SAVED. Nothing was changed."; fi
+  # A staged copy of an earlier stopped run is part of the state to keep: it is
+  # the block that config.toml holds then.
+  if [ -f "$HOOKS_SAVED.new" ]; then cp -p "$HOOKS_SAVED.new" "$CODEX_SNAP/hooks.new" || fail "cannot copy $HOOKS_SAVED.new. Nothing was changed."; fi
+  if [ -f "$TRUST_SAVED.new" ]; then cp -p "$TRUST_SAVED.new" "$CODEX_SNAP/trust.new" || fail "cannot copy $TRUST_SAVED.new. Nothing was changed."; fi
+  CODEX_UNDO=1
+}
+
+# Put config.toml and the two block copies back as snapshot_codex found them,
+# or delete what this run created. Runs in the EXIT trap, so it must not stop
+# at the first error: it returns 1 when something could not be put back.
+undo_codex_install() {
+  local rc=0 f saved
+  [ "$CODEX_UNDO" = "1" ] || return 0
+  CODEX_UNDO=0
+  if [ "$CODEX_CREATED" = "1" ]; then
+    rm -f "$CODEX_CONFIG" || rc=1
+  elif ! cmp -s "$CODEX_SNAP/config" "$CODEX_CONFIG"; then
+    (replace_file "$CODEX_SNAP/config" "$CODEX_CONFIG") || rc=1
+  fi
+  for f in hooks trust; do
+    case "$f" in hooks) saved="$HOOKS_SAVED" ;; *) saved="$TRUST_SAVED" ;; esac
+    if [ -f "$CODEX_SNAP/$f" ]; then (replace_file "$CODEX_SNAP/$f" "$saved") || rc=1; else rm -f "$saved"; fi
+    if [ -f "$CODEX_SNAP/$f.new" ]; then (replace_file "$CODEX_SNAP/$f.new" "$saved.new") || rc=1; else rm -f "$saved.new"; fi
+  done
+  if [ "$rc" != "0" ]; then CODEX_UNDO=1; fi
+  return "$rc"
+}
+
+# Put the config back and stop. $1 is the reason.
 restore_codex_config() {
-  cat "$1" > "$CODEX_CONFIG"
-  rm -f "$1"
-  fail "$2 The file is restored."
+  undo_codex_install || fail "$1 The file could not be restored."
+  fail "$1 The file is restored."
 }
 
 # Write config.toml as the plain config (without our blocks) plus the hooks
@@ -869,34 +972,49 @@ write_codex_config() {
   : > "$hooks"
   if ! grep -qF "$HOOK_CMD" "$plain"; then codex_hooks_block > "$hooks"; fi
   insert_blocks "$plain" "$hooks" "$trust_file" > "$new"
-  write_if_changed "$CODEX_CONFIG" < "$new" || true
+  stage_saved_blocks "$new"
+  write_if_changed "$CODEX_CONFIG" < "$new" || exit 1
+  commit_saved_blocks
 }
 
-# Save an exact copy of each block that is now in config.toml.
-save_codex_blocks() {
+# Save an exact copy of each block of the config text file $1 as "<copy>.new",
+# before the config is written. If the run stops before the rename in
+# commit_saved_blocks, the next install accepts the block of either copy.
+stage_saved_blocks() {
   mkdir -p "$AM_DIR"
-  rm -f "$HOOKS_SAVED" "$TRUST_SAVED"
-  if [ "$(block_state "$CODEX_CONFIG" "$HOOKS_BEGIN" "$HOOKS_END")" = "ok" ]; then
-    block_text "$CODEX_CONFIG" "$HOOKS_BEGIN" "$HOOKS_END" > "$HOOKS_SAVED"
+  rm -f "$HOOKS_SAVED.new" "$TRUST_SAVED.new"
+  if [ "$(block_state "$1" "$HOOKS_BEGIN" "$HOOKS_END")" = "ok" ]; then
+    block_text "$1" "$HOOKS_BEGIN" "$HOOKS_END" > "$HOOKS_SAVED.new" || fail "cannot write $HOOKS_SAVED.new"
   fi
-  if [ "$(block_state "$CODEX_CONFIG" "$TRUST_BEGIN" "$TRUST_END")" = "ok" ]; then
-    block_text "$CODEX_CONFIG" "$TRUST_BEGIN" "$TRUST_END" > "$TRUST_SAVED"
+  if [ "$(block_state "$1" "$TRUST_BEGIN" "$TRUST_END")" = "ok" ]; then
+    block_text "$1" "$TRUST_BEGIN" "$TRUST_END" > "$TRUST_SAVED.new" || fail "cannot write $TRUST_SAVED.new"
   fi
+}
+
+# After the config write: make each staged copy the saved copy. A block that is
+# not in the config has no saved copy.
+commit_saved_blocks() {
+  local f
+  for f in "$HOOKS_SAVED" "$TRUST_SAVED"; do
+    if [ -f "$f.new" ]; then mv -f "$f.new" "$f" || fail "cannot save $f"; else rm -f "$f"; fi
+  done
 }
 
 # Install the hooks block and the hook trust state in config.toml.
 codex_install() {
-  local list summary line key hash status errs restore plain n=0 sep="" trust_text="" trust_file
+  local list summary line key hash status errs plain n=0 sep="" trust_text="" trust_file
+  # The block checks and the block reads need the file, so an empty one is made
+  # first. A failed run deletes it again.
   if [ ! -f "$CODEX_CONFIG" ]; then
     mkdir -p "$CODEX_DIR"
-    (umask 077; : > "$CODEX_CONFIG")
+    (umask 077; : > "$CODEX_CONFIG") || fail "cannot create $CODEX_CONFIG"
+    CODEX_CREATED=1
+    CODEX_UNDO=1
   fi
+  snapshot_codex
 
   # Check first: a changed block stops the install before any write.
   check_codex_blocks
-
-  restore=$(mktemp "${TMPDIR:-/tmp}/am-restore.XXXXXX")
-  cat "$CODEX_CONFIG" > "$restore"
 
   # First write: the hooks block with the trust block of the last install, so a
   # repeated install changes nothing. The file is written from a temp file, not
@@ -909,8 +1027,6 @@ codex_install() {
   write_codex_config "$trust_file"
 
   if ! command -v codex >/dev/null 2>&1; then
-    rm -f "$restore"
-    save_codex_blocks
     echo "Note: the codex command was not found, so the hooks are not trusted yet." >&2
     echo "      Start Codex, run /hooks and trust the two Agent-Memory hooks." >&2
     return
@@ -920,11 +1036,11 @@ codex_install() {
   summary=$(printf '%s\n' "$list" | codex_hooks_summary)
   errs=$(printf '%s\n' "$summary" | awk -F'\t' '$1 == "errors" { s += $2 } END { print s + 0 }')
   if [ -z "$summary" ] || [ "$errs" != "0" ]; then
-    restore_codex_config "$restore" "Codex could not load $CODEX_CONFIG with the new hooks (or gave no answer)."
+    restore_codex_config "Codex could not load $CODEX_CONFIG with the new hooks (or gave no answer)."
   fi
   n=$(printf '%s\n' "$summary" | awk -F'\t' '$1 == "hook" { n++ } END { print n + 0 }')
   if [ "$n" -eq 0 ]; then
-    restore_codex_config "$restore" "Codex does not list the Agent-Memory hooks. Is hooks = false in $CODEX_CONFIG?"
+    restore_codex_config "Codex does not list the Agent-Memory hooks. Is hooks = false in $CODEX_CONFIG?"
   fi
 
   plain=$(codex_config_plain; printf x)
@@ -951,8 +1067,6 @@ EOF
     } > "$trust_file"
   fi
   write_codex_config "$trust_file"
-  rm -f "$restore"
-  save_codex_blocks
 
   summary=$(codex_hooks_list | codex_hooks_summary)
   if printf '%s\n' "$summary" | awk -F'\t' '$1 == "hook" && $4 != "trusted" { bad = 1 } END { exit !bad }'; then
@@ -964,7 +1078,7 @@ EOF
 # Codex wrote itself, from config.toml.
 codex_uninstall() {
   local summary keys key tmp
-  [ -f "$CODEX_CONFIG" ] || { rm -f "$HOOKS_SAVED" "$TRUST_SAVED"; return 0; }
+  [ -f "$CODEX_CONFIG" ] || { rm -f "$HOOKS_SAVED" "$TRUST_SAVED" "$HOOKS_SAVED.new" "$TRUST_SAVED.new"; return 0; }
   check_codex_blocks
   summary=$(codex_hooks_list | codex_hooks_summary)
   keys=$(printf '%s\n' "$summary" | awk -F'\t' '$1 == "hook" { print $2 }')
@@ -980,8 +1094,8 @@ codex_uninstall() {
   done <<EOF
 $keys
 EOF
-  write_if_changed "$CODEX_CONFIG" < "$tmp" || true
-  rm -f "$HOOKS_SAVED" "$TRUST_SAVED"
+  write_if_changed "$CODEX_CONFIG" < "$tmp" || exit 1
+  rm -f "$HOOKS_SAVED" "$TRUST_SAVED" "$HOOKS_SAVED.new" "$TRUST_SAVED.new"
 }
 
 # ---------------------------------------------------------------------------
@@ -1194,7 +1308,7 @@ omp_install() {
     echo "Note: a compat value in $models is not in block style (for example compat: { ... }). Set compat.supportsPromptCacheKey: true there by hand. That provider is not changed." >&2
   fi
   if [ -n "$new" ]; then
-    printf '%s\n' "$new" | write_if_changed "$models" || true
+    printf '%s\n' "$new" | write_if_changed "$models" || exit 1
   fi
   if [ -z "$(omp_provider_info "$models")" ]; then
     echo "Note: no provider in $models has a baseUrl like .../omp/<space>. omp sends no session id to the proxy until one exists." >&2
@@ -1297,7 +1411,7 @@ update_agy_hooks() {
   new=$(edit_agy_hooks "$mode" < "$AGY_HOOKS_FILE") \
     || fail "cannot update $AGY_HOOKS_FILE. Is it valid JSON? The file is not changed."
   if [ -n "$new" ]; then
-    printf '%s\n' "$new" | write_if_changed "$AGY_HOOKS_FILE" || true
+    printf '%s\n' "$new" | write_if_changed "$AGY_HOOKS_FILE" || exit 1
   fi
 }
 
@@ -1312,20 +1426,24 @@ agy_profile() {
 # Write the gateway block with the URL $1 into the profile $2, or replace the block
 # that is there. A block with broken markers stops the install.
 agy_profile_add() {
-  local url="$1" profile="$2" plain="$WORK_DIR/profile-plain"
+  local url="$1" profile="$2" plain="$WORK_DIR/profile-plain" new="$WORK_DIR/profile-new"
   if [ -f "$profile" ]; then
     [ "$(block_state "$profile" "$AGY_BEGIN" "$AGY_END")" != "bad" ] \
       || fail "$profile has a damaged agent-memory block (a marker is missing or repeated). Fix it by hand, then run this command again."
-    strip_block "$AGY_BEGIN" "$AGY_END" < "$profile" > "$plain"
+    strip_block "$AGY_BEGIN" "$AGY_END" < "$profile" > "$plain" || fail "cannot read $profile. The file is not changed."
   else
     : > "$plain"
   fi
-  {
-    cat "$plain"
-    # A blank line before the block, unless the file is empty or ends with one.
-    if [ -s "$plain" ] && [ -n "$(tail -n 1 "$plain")" ]; then printf '\n'; fi
-    printf '%s\n' "$AGY_BEGIN" "export AGY_LLM_GATEWAY_URL='$url'" "$AGY_END"
-  } | write_if_changed "$profile" || true
+  # Build the new profile in a file and check each step: a step that fails
+  # half way must not reach the writer.
+  cat "$plain" > "$new" || fail "cannot build the new $profile. The file is not changed."
+  # A blank line before the block, unless the file is empty or ends with one.
+  if [ -s "$plain" ] && [ -n "$(tail -n 1 "$plain")" ]; then
+    printf '\n' >> "$new" || fail "cannot build the new $profile. The file is not changed."
+  fi
+  printf '%s\n' "$AGY_BEGIN" "export AGY_LLM_GATEWAY_URL='$url'" "$AGY_END" >> "$new" \
+    || fail "cannot build the new $profile. The file is not changed."
+  write_if_changed "$profile" < "$new" || exit 1
 }
 
 # Remove the gateway block from the profile $1. Nothing else changes.
@@ -1336,7 +1454,9 @@ agy_profile_remove() {
     none) return 0 ;;
     bad) echo "Note: $profile has a damaged agent-memory block. It is left as is." >&2; return 0 ;;
   esac
-  strip_block "$AGY_BEGIN" "$AGY_END" < "$profile" | write_if_changed "$profile" || true
+  strip_block "$AGY_BEGIN" "$AGY_END" < "$profile" > "$WORK_DIR/profile-new" \
+    || fail "cannot read $profile. The file is not changed."
+  write_if_changed "$profile" < "$WORK_DIR/profile-new" || exit 1
 }
 
 # Print the key of the gateway URL in AGY_LLM_GATEWAY_URL or in the file of an earlier install,
@@ -1384,15 +1504,29 @@ is_windows() {
   return 1
 }
 
-# Write the Windows launcher hook.cmd and set AGY_WIN_CMD to the hooks.json command.
-# agy on Windows hands the command to cmd.exe as written, and cmd.exe cannot run a .sh
-# file. The launcher starts Git's bin\bash.exe (not usr\bin\bash.exe): that wrapper sets up
+# Set WIN_CMD to the hook command that runs the Windows launcher $1 with the argument $2.
+# Quote only the path, and only when it needs it: a command that starts with a quote
+# and does not end with one keeps its quotes under cmd /c.
+win_launcher_cmd() {
+  local launcher_win
+  command -v cygpath >/dev/null 2>&1 || fail "cygpath not found. Run this installer from Git Bash on Windows."
+  launcher_win=$(cygpath -w "$1") || fail "cannot convert $1 with cygpath"
+  case "$launcher_win" in
+    *[!A-Za-z0-9_.\\/+@:-]*) WIN_CMD="\"$launcher_win\" $2" ;;
+    *) WIN_CMD="$launcher_win $2" ;;
+  esac
+}
+
+# Write the Windows launcher $1 and set WIN_CMD to the hook command (the argument is $2).
+# agy and codex on Windows hand the command to cmd.exe as written, and cmd.exe cannot run a
+# .sh file. The launcher starts Git's bin\bash.exe (not usr\bin\bash.exe): that wrapper sets up
 # the MSYS PATH, so curl, jq and python3 are found even when only node is on the Windows
-# PATH. Arguments and stdin pass straight through, so agy's JSON reaches hook.sh and
+# PATH. Arguments and stdin pass straight through, so the client's JSON reaches hook.sh and
 # its stdout and exit code come back unchanged. hook.sh is passed by its POSIX path, so
 # its $0 equals "$AM_DIR/hook.sh" and self_update still runs (a Windows path would not).
-write_agy_launcher() {
-  local root bash_win launcher_win
+# Each client has its own launcher file: removing one client must not break the other.
+write_win_launcher() {
+  local root bash_win
   command -v cygpath >/dev/null 2>&1 || fail "cygpath not found. Run this installer from Git Bash on Windows."
   root=$(cygpath -w /) || fail "cannot resolve the Git root with cygpath"
   bash_win="$root\\bin\\bash.exe"
@@ -1403,14 +1537,9 @@ write_agy_launcher() {
   case "$bash_win" in *'"'* | *'%'*) fail "the bash path has a character the launcher cannot hold: $bash_win" ;; esac
   case "$HOOK_FILE" in *'"'* | *'%'*) fail "the hook path has a character the launcher cannot hold: $HOOK_FILE" ;; esac
   # CRLF only here: cmd.exe needs it, hook.sh must keep LF.
-  printf '@echo off\r\n"%s" "%s" %%*\r\nexit /b %%ERRORLEVEL%%\r\n' "$bash_win" "$HOOK_FILE" > "$AGY_LAUNCHER"
-  launcher_win=$(cygpath -w "$AGY_LAUNCHER") || fail "cannot convert $AGY_LAUNCHER with cygpath"
-  # Quote only the path, and only when it needs it: a command that starts with a quote
-  # and does not end with one keeps its quotes under cmd /c.
-  case "$launcher_win" in
-    *[!A-Za-z0-9_.\\/+@:-]*) AGY_WIN_CMD="\"$launcher_win\" antigravity" ;;
-    *) AGY_WIN_CMD="$launcher_win antigravity" ;;
-  esac
+  printf '@echo off\r\n"%s" "%s" %%*\r\nexit /b %%ERRORLEVEL%%\r\n' "$bash_win" "$HOOK_FILE" > "$1" \
+    || fail "cannot write $1"
+  win_launcher_cmd "$1" "$2"
 }
 
 # Install for agy. $1 is --base-url, $2 --key, $3 --session.
@@ -1442,8 +1571,8 @@ AGYEOF
   device=$(ensure_device_id)
 
   if is_windows; then
-    write_agy_launcher
-    HOOK_CMD="$AGY_WIN_CMD"
+    write_win_launcher "$AGY_LAUNCHER" antigravity
+    HOOK_CMD="$WIN_CMD"
   fi
   update_agy_hooks add
   (umask 077; printf '%s\n' "$url" > "$AGY_URL_FILE")
@@ -1537,7 +1666,7 @@ install_sub_shortcut() {
   fi
   mkdir -p "$(dirname "$dest")"
   "$2" | sed -e "s|@@ORIGIN@@|$origin|g" -e "s|@@SPACE@@|$space|g" > "$text"
-  write_if_changed "$dest" < "$text" || true
+  write_if_changed "$dest" < "$text" || exit 1
 }
 
 # Remove the shortcut file $1 only when it holds SUB_MARKER.
@@ -1578,6 +1707,13 @@ main() {
     *[!A-Za-z0-9_./+@:-]*) HOOK_CMD="\"$HOOK_FILE\" $client" ;;
     *) HOOK_CMD="$HOOK_FILE $client" ;;
   esac
+  # Codex on Windows hands the hook command to cmd.exe, which cannot run a .sh file:
+  # the entry runs a launcher instead.
+  if [ "$client" = "codex" ] && is_windows; then
+    win_launcher_cmd "$CODEX_LAUNCHER" codex
+    HOOK_CMD="$WIN_CMD"
+    CODEX_HOOK_TIMEOUT=20
+  fi
 
   detect_json_tool
 
@@ -1678,6 +1814,7 @@ main() {
   device=$(ensure_device_id)
 
   if [ "$client" = "codex" ]; then
+    if is_windows; then write_win_launcher "$CODEX_LAUNCHER" codex; fi
     codex_install
     install_sub_shortcut "$CODEX_SUB_FILE" codex_sub_text "$origin" "$space"
     if [ -n "$session" ]; then
@@ -1685,6 +1822,8 @@ main() {
         | AGENT_MEMORY_HOOK_STRICT=1 "$HOOK_FILE" codex \
         || exit 1
     fi
+    # Until here a failure puts the codex files back as they were.
+    CODEX_UNDO=0
     echo "Agent-Memory hooks installed for codex (device $device)."
     return
   fi

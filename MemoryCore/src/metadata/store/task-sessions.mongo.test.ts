@@ -86,6 +86,29 @@ if (!mongodPath) {
       }
     });
 
+    it("an existing session gets one open binding from its last update, and a second start adds none", async () => {
+      dbSeq += 1;
+      const dbName = `task_sessions_binds_${dbSeq}`;
+      await client.db(dbName).collection("meta_task_sessions").insertOne({
+        session_id: "s1", team_id: "t1", task_id: "k1", user_id: "u1", state: "active", harness: null, repo: null, turns: 0,
+        started_at: "2026-12-14T08:00:00.000Z", ended_at: null, created_at: "2026-12-14T08:00:00.000Z", updated_at: "2026-12-14T09:00:00.000Z",
+      });
+      for (let i = 0; i < 2; i++) {
+        const store = new MongoMetadataStore(client, dbName, { useTransactions: true, ownsClient: false });
+        await store.init();
+        await store.close();
+      }
+      const store = new MongoMetadataStore(client, dbName, { useTransactions: true, ownsClient: false });
+      try {
+        await store.init();
+        expect(await client.db(dbName).collection("meta_task_session_binds").countDocuments({ session_id: "s1" })).toBe(1);
+        expect(await store.sessionBindingAt("s1", "u1", Date.parse("2026-12-14T09:00:00.000Z"))).toEqual({ task_id: "k1", team_id: "t1" });
+        expect(await store.sessionBindingAt("s1", "u1", Date.parse("2026-12-14T08:59:59.999Z"))).toBeNull();
+      } finally {
+        await store.close();
+      }
+    });
+
     it("refuses webhook registration when transactions are off", async () => {
       dbSeq += 1;
       const store = new MongoMetadataStore(client, `task_sessions_notx_${dbSeq}`, { useTransactions: false, ownsClient: false });

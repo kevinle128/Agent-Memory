@@ -93,6 +93,11 @@ function mkTmp(prefix: string): string {
 // trusted_hash, and one error when the file holds the text BREAK-THE-CONFIG.
 const FAKE_CODEX = `#!/usr/bin/env bash
 [ "$1" = "app-server" ] || exit 1
+[ -z "$FAKE_CODEX_MARK" ] || : > "$FAKE_CODEX_MARK"
+case "$FAKE_CODEX_MODE" in
+  silent) exit 0 ;;
+  hang) exec sleep 60 ;;
+esac
 [ -z "$FAKE_CODEX_ENV_LOG" ] || echo "CODEX_HOME=\${CODEX_HOME-<unset>}" >> "$FAKE_CODEX_ENV_LOG"
 cfg="\${CODEX_HOME:-$HOME/.codex}/config.toml"
 while IFS= read -r line; do
@@ -109,7 +114,7 @@ while IFS= read -r line; do
         [ -z "$FAKE_CODEX_NO_HOOKS" ] || cmd=""
         [ -n "$cmd" ] || continue
         [ -z "$hooks" ] || hooks="$hooks,"
-        hooks="$hooks{\\"key\\":\\"$cfg:$ev:0:0\\",\\"command\\":\\"$cmd\\",\\"currentHash\\":\\"sha256:hash-$ev\\",\\"trustStatus\\":\\"$status\\"}"
+        hooks="$hooks{\\"key\\":\\"$cfg:$ev:0:0\\",\\"command\\":\\"$cmd\\",\\"currentHash\\":\\"sha256:hash-$ev$FAKE_CODEX_HASH\\",\\"trustStatus\\":\\"$status\\"}"
         i=$((i + 1))
       done
       printf '{"id":2,"result":{"data":[{"cwd":"/","hooks":[%s],"warnings":[],"errors":[%s]}]}}\\n' "$hooks" "$errors"
@@ -956,5 +961,322 @@ describe("omp extension", () => {
     await expect(
       handlers.get("session_start")?.({}, ctxFor("http://127.0.0.1:1/omp/default/v1", work)),
     ).resolves.toBeUndefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Safe config writes and the codex install on Git Bash
+// ---------------------------------------------------------------------------
+
+const realTool = (name: string) => spawnSync("sh", ["-c", `command -v ${name}`], { encoding: "utf8" }).stdout.trim();
+
+// A wrapper script named $name in fakeBin. It runs `body` first (the tool name
+// and its path are in $REAL), then the real tool unless the body exited.
+function fakeTool(name: string, body: string): void {
+  fs.writeFileSync(path.join(fakeBin, name), `#!/bin/sh\nREAL=${realTool(name)}\n${body}\nexec "$REAL" "$@"\n`, { mode: 0o755 });
+}
+
+const procs = (needle: string) => spawnSync("ps", ["-eo", "args"], { encoding: "utf8" }).stdout.split("\n").filter((l) => l.includes(needle));
+const sleepMs = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const amDir = () => path.join(home, ".agent-memory");
+const savedCopies = () => ["codex-hooks.block", "codex-trust.block"].map((f) => {
+  const p = path.join(amDir(), f);
+  return fs.existsSync(p) ? fs.readFileSync(p, "utf8") : null;
+});
+const leftoverTemps = () => fs.readdirSync(path.join(home, ".codex")).filter((f) => f.startsWith(".am-write."));
+const hash = (suffix: string) => ({ FAKE_CODEX_HASH: suffix });
+const configText = () => fs.readFileSync(codexConfigPath(), "utf8");
+
+describe("install.sh --client codex under Git Bash", { timeout: 45_000 }, () => {
+  it("installs when mkfifo always fails, because codex gets an anonymous pipe", async () => {
+    fs.writeFileSync(path.join(fakeBin, "mkfifo"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    writeCodexConfig();
+    const r = await runInstaller(["--client", "codex"], withFakeCodex());
+    expect(r.code, r.stderr).toBe(0);
+    expect(configText()).toContain("trusted_hash");
+  });
+
+  it("returns at once and leaves no process when codex answers and exits", async () => {
+    const mark = `am-sleep-${path.basename(home)}`;
+    fs.writeFileSync(path.join(fakeBin, "sleep"), `#!/usr/bin/env bash\nexec -a ${mark} ${realTool("sleep")} "$@"\n`, { mode: 0o755 });
+    writeCodexConfig();
+    const started = Date.now();
+    const r = await runInstaller(["--client", "codex"], withFakeCodex());
+    expect(r.code, r.stderr).toBe(0);
+    // Two list calls and the short waits between checks; the 16 second writer must not be waited for.
+    expect(Date.now() - started).toBeLessThan(10_000);
+    await sleepMs(300);
+    expect(procs(mark).filter((l) => l.startsWith(mark + " 16"))).toEqual([]);
+    expect(procs(fakeBin)).toEqual([]);
+  });
+
+  it("fails within the time limit and leaves no process when codex never answers", async () => {
+    const mark = `am-sleep-${path.basename(home)}`;
+    fs.writeFileSync(path.join(fakeBin, "sleep"), `#!/usr/bin/env bash\nexec -a ${mark} ${realTool("sleep")} "$@"\n`, { mode: 0o755 });
+    writeCodexConfig();
+    const before = configText();
+    const started = Date.now();
+    const r = await runInstaller(["--client", "codex"], { ...withFakeCodex(), FAKE_CODEX_MODE: "hang" });
+    expect(r.code).toBe(1);
+    expect(Date.now() - started).toBeLessThan(30_000);
+    expect(configText()).toBe(before);
+    await sleepMs(300);
+    expect(procs(mark).filter((l) => l.includes(" 16") || l.includes(" 60"))).toEqual([]);
+    expect(procs(fakeBin)).toEqual([]);
+  }, 45_000);
+
+  it("sets MSYS2_ARG_CONV_EXCL for the hook list summary and for nothing else", async () => {
+    for (const tool of ["jq", "python3", "node"]) {
+      if (!realTool(tool)) continue;
+      const log = path.join(work, `env-${tool}.log`);
+      fakeTool(tool, `case "$*" in *currentHash*) echo "summary=\${MSYS2_ARG_CONV_EXCL-unset}" >> "${log}" ;; *) echo "other=\${MSYS2_ARG_CONV_EXCL-unset}" >> "${log}" ;; esac`);
+      writeCodexConfig();
+      const r = await runInstaller(["--client", "codex"], { ...withFakeCodex(), AGENT_MEMORY_JSON_TOOL: tool });
+      expect(r.code, `${tool}: ${r.stderr}`).toBe(0);
+      const lines = fs.readFileSync(log, "utf8").trim().split("\n");
+      expect(lines.filter((l) => l.startsWith("summary=")).length, tool).toBeGreaterThan(0);
+      expect(lines.filter((l) => l.startsWith("summary=") && l !== "summary=*"), tool).toEqual([]);
+      expect(lines.filter((l) => l.startsWith("other=") && l !== "other=unset"), tool).toEqual([]);
+      fs.rmSync(path.join(fakeBin, tool));
+      fs.rmSync(path.join(home, ".codex"), { recursive: true, force: true });
+      fs.rmSync(amDir(), { recursive: true, force: true });
+    }
+  }, 30_000);
+});
+
+describe("install.sh --client codex: failures leave the files as they were", { timeout: 45_000 }, () => {
+  const installOnce = async () => {
+    writeCodexConfig();
+    const r = await runInstaller(["--client", "codex"], withFakeCodex());
+    expect(r.code, r.stderr).toBe(0);
+  };
+
+  it("creates config.toml with mode 600 on a first install", async () => {
+    const r = await runInstaller(["--client", "codex", "--base-url", `${origin}/codex/default`], withFakeCodex());
+    expect(r.code, r.stderr).toBe(0);
+    expect(fs.statSync(codexConfigPath()).mode & 0o777).toBe(0o600);
+  });
+
+  it("leaves no config.toml when a first install fails", async () => {
+    const r = await runInstaller(["--client", "codex", "--base-url", `${origin}/codex/default`], { ...withFakeCodex(), FAKE_CODEX_MODE: "silent" });
+    expect(r.code).toBe(1);
+    expect(fs.existsSync(codexConfigPath())).toBe(false);
+    expect(savedCopies()).toEqual([null, null]);
+  });
+
+  it("puts back config.toml and the saved block copies when codex gives no answer", async () => {
+    await installOnce();
+    // Without the trust block the next install must write the file again before it asks codex.
+    fs.writeFileSync(codexConfigPath(), configText().replace(/# >>> agent-memory hook trust >>>[\s\S]*# <<< agent-memory hook trust <<<\n/, ""));
+    const config = fs.readFileSync(codexConfigPath());
+    const copies = savedCopies();
+    const r = await runInstaller(["--client", "codex"], { ...withFakeCodex(), FAKE_CODEX_MODE: "silent" });
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("restored");
+    expect(fs.readFileSync(codexConfigPath()).equals(config)).toBe(true);
+    expect(savedCopies()).toEqual(copies);
+    expect(fs.readdirSync(amDir()).filter((f) => f.endsWith(".new"))).toEqual([]);
+  });
+
+  it("puts everything back when a later step of the codex install fails", async () => {
+    await installOnce();
+    fs.writeFileSync(codexConfigPath(), configText().replace(/# >>> agent-memory hook trust >>>[\s\S]*# <<< agent-memory hook trust <<<\n/, ""));
+    fs.rmSync(codexSubPath(), { force: true });
+    const config = fs.readFileSync(codexConfigPath());
+    const copies = savedCopies();
+    fakeTool("mv", 'case "$*" in *SKILL.md) echo "mv: forced failure" >&2; exit 1 ;; esac');
+    const r = await runInstaller(["--client", "codex"], withFakeCodex());
+    expect(r.code).toBe(1);
+    expect(fs.readFileSync(codexConfigPath()).equals(config)).toBe(true);
+    expect(savedCopies()).toEqual(copies);
+  });
+
+  it("puts back config.toml when the installer gets SIGTERM while codex hangs", async () => {
+    writeCodexConfig();
+    const before = configText();
+    const mark = path.join(work, "codex-started");
+    const tmpRoot = mkTmp("am-tmproot-");
+    const child = spawn("bash", ["-s", "--", "--client", "codex"], {
+      env: { ...withFakeCodex(), FAKE_CODEX_MODE: "hang", FAKE_CODEX_MARK: mark, TMPDIR: tmpRoot },
+      cwd: work,
+    });
+    child.stdin.end(fs.readFileSync(INSTALL_SH, "utf8"));
+    const closed = new Promise<number | null>((resolve) => child.on("close", (code) => resolve(code)));
+    for (let i = 0; i < 100 && !fs.existsSync(mark); i++) await sleepMs(100);
+    expect(fs.existsSync(mark)).toBe(true);
+    // The config already holds the new hooks block here.
+    expect(configText()).toContain("agent-memory hooks");
+    child.kill("SIGTERM");
+    expect(await closed).toBe(143);
+    expect(configText()).toBe(before);
+    expect(savedCopies()).toEqual([null, null]);
+    expect(fs.readdirSync(tmpRoot).filter((f) => f.startsWith("am-install."))).toEqual([]);
+  }, 45_000);
+
+  it("lets the next install pass after a run was killed between the config write and the copy rename", async () => {
+    await installOnce();
+    const killer = 'for a; do last="$a"; done; case "$last" in */codex-trust.block) grep -q two "$2" && { kill -9 $PPID; exit 1; } ;; esac';
+    fakeTool("mv", killer);
+    const killed = await runInstaller(["--client", "codex"], { ...withFakeCodex(), ...hash("two") });
+    expect(killed.code).toBeNull();
+    // The new trust block is in config.toml, the saved copy is still the old one.
+    expect(configText()).toContain("hash-user_prompt_submit" + "two");
+    expect(fs.readFileSync(path.join(amDir(), "codex-trust.block"), "utf8")).not.toContain("two");
+    fs.rmSync(path.join(fakeBin, "mv"));
+    // A failed run after the kill must not make things worse: the next one still passes.
+    const failed = await runInstaller(["--client", "codex"], { ...withFakeCodex(), FAKE_CODEX_MODE: "silent" });
+    expect(failed.code).toBe(1);
+    const again = await runInstaller(["--client", "codex"], { ...withFakeCodex(), ...hash("two") });
+    expect(again.code, again.stderr).toBe(0);
+    expect(fs.readdirSync(amDir()).filter((f) => f.endsWith(".new"))).toEqual([]);
+    expect(fs.readFileSync(path.join(amDir(), "codex-trust.block"), "utf8")).toContain("two");
+  });
+
+  it("still refuses a block that was changed by hand", async () => {
+    await installOnce();
+    fs.writeFileSync(codexConfigPath(), configText().replace("trusted_hash", "# hand edit\ntrusted_hash"));
+    const r = await runInstaller(["--client", "codex"], withFakeCodex());
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("was changed after the installer wrote it");
+  });
+
+  it("fails with a message and leaves no temp file when the rename fails", async () => {
+    writeCodexConfig();
+    const before = configText();
+    fakeTool("mv", 'case "$*" in *.codex/config.toml) echo "mv: forced failure" >&2; exit 1 ;; esac');
+    const r = await runInstaller(["--client", "codex"], withFakeCodex());
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("cannot replace");
+    expect(configText()).toBe(before);
+    expect(leftoverTemps()).toEqual([]);
+  });
+
+  it("fails and leaves config.toml alone when the backup cannot be made", async () => {
+    writeCodexConfig();
+    const before = configText();
+    fakeTool("cp", 'case "$*" in *agent-memory-backup*) exit 1 ;; esac');
+    const r = await runInstaller(["--client", "codex"], withFakeCodex());
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("cannot back up");
+    expect(configText()).toBe(before);
+    expect(leftoverTemps()).toEqual([]);
+  });
+
+  it("fails and leaves config.toml alone when the new content cannot be written in full", async () => {
+    writeCodexConfig();
+    const before = configText();
+    fakeTool("cat", 'case "$1" in */write.*) echo partial; exit 1 ;; esac');
+    const r = await runInstaller(["--client", "codex"], withFakeCodex());
+    expect(r.code).toBe(1);
+    expect(configText()).toBe(before);
+    expect(leftoverTemps()).toEqual([]);
+  });
+
+  it("writes through a symbolic link and keeps the mode of the file", async () => {
+    const real = path.join(mkTmp("am-real-"), "real-config.toml");
+    fs.writeFileSync(real, USER_CONFIG.replaceAll("{ORIGIN}", origin), { mode: 0o600 });
+    fs.chmodSync(real, 0o600);
+    fs.mkdirSync(path.join(home, ".codex"), { recursive: true });
+    fs.symlinkSync(real, codexConfigPath());
+    const r = await runInstaller(["--client", "codex"], withFakeCodex());
+    expect(r.code, r.stderr).toBe(0);
+    expect(fs.lstatSync(codexConfigPath()).isSymbolicLink()).toBe(true);
+    expect(fs.readFileSync(real, "utf8")).toContain("agent-memory hooks");
+    expect(fs.statSync(real).mode & 0o777).toBe(0o600);
+    expect(leftoverTemps()).toEqual([]);
+    expect(fs.readdirSync(path.dirname(real)).filter((f) => f.startsWith(".am-write."))).toEqual([]);
+  });
+});
+
+describe("install.sh: other config writes stop on an error", { timeout: 45_000 }, () => {
+  it("leaves the shell profile alone when its new text cannot be built", async () => {
+    const profile = path.join(home, ".zshrc");
+    fs.writeFileSync(profile, "export A=1\n");
+    fakeTool("cat", 'case "$1" in */profile-plain) echo partial; exit 1 ;; esac');
+    const r = await runInstaller(
+      ["--client", "antigravity", "--base-url", `${origin}/antigravity/default/sk-agy`],
+      { ...withFakeCodex(), SHELL: "/bin/zsh", AGENT_MEMORY_JSON_TOOL: "node" },
+    );
+    expect(r.code).toBe(1);
+    expect(fs.readFileSync(profile, "utf8")).toBe("export A=1\n");
+  });
+});
+
+describe("install.sh keeps hook.sh and the codex launcher while codex uses them", { timeout: 45_000 }, () => {
+  const hookSh = () => path.join(amDir(), "hook.sh");
+
+  it("keeps hook.sh after a claude uninstall when codex hooks.json names it", async () => {
+    fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
+    fs.writeFileSync(path.join(home, ".claude", "settings.json"), JSON.stringify({ env: { ANTHROPIC_BASE_URL: `${origin}/claude-code/default` } }));
+    expect((await runInstaller(["--client", "claude-code"], withFakeCodex())).code).toBe(0);
+    fs.mkdirSync(path.join(home, ".codex"), { recursive: true });
+    fs.writeFileSync(path.join(home, ".codex", "hooks.json"), JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: "command", command: `${hookSh()} codex` }] }] } }));
+    const r = await runInstaller(["--client", "claude-code", "--uninstall"], withFakeCodex());
+    expect(r.code, r.stderr).toBe(0);
+    expect(fs.existsSync(hookSh())).toBe(true);
+  });
+
+  describe("on Windows", () => {
+    const FAKE_CYGPATH = `#!/bin/sh
+mode="$1"; p="$2"
+if [ "$mode" = "-w" ]; then
+  if [ "$p" = "/" ]; then printf '%s\\n' "$FAKE_GIT_WIN"; exit 0; fi
+  case "$p" in
+    "$HOME"*) rest=$(printf '%s' "\${p#"$HOME"}" | tr '/' '\\\\'); printf '%s%s\\n' "$FAKE_HOME_WIN" "$rest"; exit 0 ;;
+  esac
+  printf '%s\\n' "$p"; exit 0
+fi
+if [ "$mode" = "-u" ]; then
+  case "$p" in
+    "$FAKE_GIT_WIN"*) rest=$(printf '%s' "\${p#"$FAKE_GIT_WIN"}" | tr '\\\\' '/'); printf '%s%s\\n' "$FAKE_GIT_DIR" "$rest"; exit 0 ;;
+  esac
+  printf '%s\\n' "$p"; exit 0
+fi
+exit 1
+`;
+    let gitDir: string;
+    const winEnv = () => {
+      gitDir = mkTmp("am-gitroot-");
+      fs.mkdirSync(path.join(gitDir, "bin"));
+      fs.writeFileSync(path.join(gitDir, "bin", "bash.exe"), "");
+      fs.writeFileSync(path.join(fakeBin, "cygpath"), FAKE_CYGPATH, { mode: 0o755 });
+      return {
+        ...withFakeCodex(),
+        SHELL: "/bin/zsh",
+        AGENT_MEMORY_JSON_TOOL: "node",
+        AGENT_MEMORY_FAKE_WINDOWS: "1",
+        FAKE_HOME_WIN: "C:\\Users\\Admin",
+        FAKE_GIT_WIN: "C:\\Git",
+        FAKE_GIT_DIR: gitDir,
+      };
+    };
+    const codexLauncher = () => path.join(amDir(), "hook-codex.cmd");
+
+    it("runs codex through its own launcher with a longer hook timeout", async () => {
+      writeCodexConfig();
+      const r = await runInstaller(["--client", "codex"], winEnv());
+      expect(r.code, r.stderr).toBe(0);
+      expect(configText()).toContain('command = "C:\\\\Users\\\\Admin\\\\.agent-memory\\\\hook-codex.cmd codex"');
+      expect(configText()).toContain("timeout = 20");
+      expect(fs.readFileSync(codexLauncher(), "utf8")).toBe(`@echo off\r\n"C:\\Git\\bin\\bash.exe" "${hookSh()}" %*\r\nexit /b %ERRORLEVEL%\r\n`);
+      expect(configText()).toContain("trusted_hash");
+    });
+
+    it("keeps hook-codex.cmd and hook.sh when agy is uninstalled, and removes them with codex", async () => {
+      writeCodexConfig();
+      const env = winEnv();
+      expect((await runInstaller(["--client", "codex"], env)).code).toBe(0);
+      expect((await runInstaller(["--client", "antigravity", "--base-url", `${origin}/antigravity/default/sk-agy`], env)).code).toBe(0);
+      const u = await runInstaller(["--client", "antigravity", "--uninstall"], env);
+      expect(u.code, u.stderr).toBe(0);
+      expect(fs.existsSync(path.join(amDir(), "hook.cmd"))).toBe(false);
+      expect(fs.existsSync(codexLauncher())).toBe(true);
+      expect(fs.existsSync(hookSh())).toBe(true);
+      const c = await runInstaller(["--client", "codex", "--uninstall"], env);
+      expect(c.code, c.stderr).toBe(0);
+      expect(configText()).not.toContain("agent-memory");
+      expect(fs.existsSync(codexLauncher())).toBe(false);
+      expect(fs.existsSync(hookSh())).toBe(false);
+    });
   });
 });

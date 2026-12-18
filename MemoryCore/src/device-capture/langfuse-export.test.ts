@@ -53,7 +53,7 @@ function setup(over: { identity?: () => Promise<{ teamId: string; agentId: strin
   const dir = mkdtempSync(path.join(tmpdir(), "dc-lf-"));
   dirs.push(dir);
   const file = path.join(dir, "metadata.db");
-  const store = new DeviceCaptureStore(file, keyring);
+  const store = new DeviceCaptureStore(file);
   store.init();
   const sink: L0Sink = { upsert: async () => undefined, deleteIds: async () => undefined };
   const clock = { now: T0 };
@@ -61,11 +61,21 @@ function setup(over: { identity?: () => Promise<{ teamId: string; agentId: strin
   const service = new DeviceCaptureService({
     store,
     sink,
-    resolveIdentity: over.identity ?? (async () => ({ teamId: "team-1", agentId: "agent-1", taskId: "default" })),
+    resolveIdentity: async () => {
+      const i = await (over.identity ?? (async () => ({ teamId: "team-1", agentId: "agent-1", taskId: "default" })))();
+      return i ? { teamId: i.teamId, identity: i, reason: null } : { teamId: null, identity: null, reason: "no_team" };
+    },
     now: () => clock.now,
     log: { info: (m) => logs.push(m), warn: (m) => logs.push(m) },
     ...(over.sender ? { langfuse: over.sender } : {}),
   });
+  // The L0 and Langfuse work runs after the reply; most tests read it right after an upload, so their ingest waits for it.
+  const replyOnly = service.ingest.bind(service);
+  service.ingest = async (...args) => {
+    const out = await replyOnly(...args);
+    await service.settle();
+    return out;
+  };
   /** What the store holds for the Langfuse columns of a turn. */
   const lf = (turn: string) => {
     const db = new DatabaseSync(file);
@@ -105,7 +115,7 @@ describe("a completed turn goes to Langfuse as it was received", () => {
     await h.service.exportPass();
     expect(sent).toHaveLength(1);
     const [root, gen] = spansOf(sent[0]!);
-    const traceId = turnTraceId({ deviceId: "dev-a", sessionId: "sess-1", turnId: "t1" });
+    const traceId = turnTraceId({ deviceId: "dev-a", streamId: "s1", sessionId: "sess-1", turnId: "t1" });
     expect(traceId).toMatch(/^[0-9a-f]{32}$/);
     expect([root!.traceId, gen!.traceId]).toEqual([traceId, traceId]);
     expect(root!.spanId).toMatch(/^[0-9a-f]{16}$/);
@@ -138,7 +148,7 @@ describe("a completed turn goes to Langfuse as it was received", () => {
     await h.service.ingest(A, batch("b1", 1, 3, claudeExchange(1, "q", "a"), [mark("t1", 3)]));
     await h.service.exportPass();
     const turn = h.store.turnsOf("user-a", 10, 0)[0]!;
-    const rows = h.store.rowsOfTurn(turn, turn.startSeq);
+    const rows = await h.store.rowsOfTurn(turn, turn.startSeq);
     const again = JSON.parse((await buildTurnPayload(turn, groupByExchange(rows))).json) as Sent["json"];
     const ids = (spans: Span[]) => spans.map((s) => [s.traceId, s.spanId, s.parentSpanId]);
     expect(ids(again.resourceSpans[0]!.scopeSpans[0]!.spans)).toEqual(ids(spansOf(sent[0]!)));
@@ -301,16 +311,67 @@ describe("when Langfuse fails", () => {
     expect(warns[0]).toMatch(/HTTP 413, \d+ bytes/);
   });
 
+  it("a late reply gives a turn that was refused too often new tries, and a refusal of the old revision does not count", async () => {
+    let accept = false;
+    const { sender, sent } = fakeSender(() => (accept ? { outcome: "sent" } : { outcome: "permanent", status: 413 }));
+    const h = setup({ sender });
+    const [open, req, res] = claudeExchange(1, "q", "the late answer");
+    await h.service.ingest(A, batch("b1", 1, 2, [open!, req!], [mark("t1", 2)]));
+    for (let i = 0; i < 7; i++) await h.service.exportPass();
+    expect(h.lf("t1")).toMatchObject({ done: 0, tries: 5 });
+    const stale = h.store.turnOfKey({ deviceId: "dev-a", streamId: "s1", turnId: "t1" } as Parameters<typeof h.store.turnOfKey>[0])!;
+    // The reply arrives after the turn's end: the turn is reopened with fresh tries, and the drain after the upload tries it once.
+    const before = sent.length;
+    await h.service.ingest(A, batch("b2", 3, 3, [res!]));
+    expect(sent).toHaveLength(before + 1);
+    expect(h.lf("t1")).toMatchObject({ done: 0, tries: 1 });
+    // A refusal of the revision read before the reply came is not counted against the new one.
+    h.store.addLangfuseTry(stale);
+    expect(h.lf("t1")).toMatchObject({ tries: 1 });
+    accept = true;
+    await h.service.exportPass();
+    expect(h.lf("t1")).toMatchObject({ done: 1 });
+    expect(attr(spansOf(sent.at(-1)!)[0]!, "langfuse.trace.output")).toContain("message_stop");
+  });
+
   it("one refused turn does not hold back the turns after it", async () => {
-    let n = 0;
-    const { sender, sent } = fakeSender(() => (n++ === 0 ? { outcome: "permanent", status: 413 } : { outcome: "sent" }));
+    // Only the first turn is refused, whichever pass reaches it first.
+    const sentRef: { current: Sent[] } = { current: [] };
+    const { sender, sent } = fakeSender(() => (JSON.stringify(sentRef.current.at(-1)).includes("q one") ? { outcome: "permanent", status: 413 } : { outcome: "sent" }));
+    sentRef.current = sent;
     const h = setup({ sender });
     await h.service.ingest(A, batch("b1", 1, 3, claudeExchange(1, "q one", "a"), [mark("t1", 3, { ended_at: T0 + 1000 })]));
     await h.service.ingest(A, batch("b2", 4, 6, claudeExchange(4, "q two", "a"), [mark("t2", 6, { ended_at: T0 + 2000 })]));
     await h.service.exportPass();
     expect(sent.length).toBeGreaterThanOrEqual(2);
     expect(h.lf("t2").done).toBe(1);
-    expect(h.lf("t1")).toMatchObject({ done: 0, tries: 1 });
+    expect(h.lf("t1")).toMatchObject({ done: 0 });
+    expect(h.lf("t1").tries).toBeGreaterThanOrEqual(1);
+  });
+});
+
+describe("trace ids and decoded messages", () => {
+  it("two turns with the same turn id in two streams get two Langfuse traces", async () => {
+    const { sender, sent } = fakeSender();
+    const h = setup({ sender });
+    await h.service.ingest(A, batch("b1", 1, 3, claudeExchange(1, "q one", "a"), [mark("s:1", 3)]));
+    await h.service.ingest(A, { ...batch("b2", 1, 3, claudeExchange(1, "q two", "a"), [mark("s:1", 3)]), stream_id: "s2" });
+    await h.service.exportPass();
+    const ids = new Set(sent.map((s) => spansOf(s)[0]!.traceId));
+    expect(ids.size).toBe(2);
+  });
+
+  it("the Langfuse payload of a codex turn holds its decoded messages", async () => {
+    const { sender, sent } = fakeSender();
+    const h = setup({ sender });
+    const create = JSON.stringify({ type: "response.create", model: "gpt", input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hello codex" }] }] });
+    const reply = JSON.stringify({ type: "response.completed", response: { id: "r" } });
+    const msg = (seq: number, dir: "c2s" | "s2c", text: string): CaptureRow => ({ seq, t: T0 + seq, kind: "ws-msg", ex: "sock", tool: "codex", agent: "ag1", pid: null, dir, op: 1, raw: Buffer.from(text).toString("base64") });
+    await h.service.ingest(A, batch("b1", 1, 2, [msg(1, "c2s", create), msg(2, "s2c", reply)], [mark("t1", 2, { tool: "codex" })]));
+    await h.service.exportPass();
+    const gen = spansOf(sent[0]!)[1]!;
+    expect(attr(gen, "langfuse.observation.input")).toBe(create);
+    expect(attr(gen, "langfuse.observation.output")).toBe(reply);
   });
 });
 
@@ -325,7 +386,7 @@ describe("one pass at a time", () => {
     await h.service.ingest(A, batch("b2", 4, 6, claudeExchange(4, "q two", "a"), [mark("t2", 6, { ended_at: T0 + 2000 })]));
     await Promise.all([h.service.exportPass(), h.service.exportPass(), h.service.exportPass()]);
     await h.service.exportPass();
-    expect(sent.map((s) => spansOf(s)[0]!.traceId).sort()).toEqual([turnTraceId({ deviceId: "dev-a", sessionId: "sess-1", turnId: "t1" }), turnTraceId({ deviceId: "dev-a", sessionId: "sess-1", turnId: "t2" })].sort());
+    expect(sent.map((s) => spansOf(s)[0]!.traceId).sort()).toEqual([turnTraceId({ deviceId: "dev-a", streamId: "s1", sessionId: "sess-1", turnId: "t1" }), turnTraceId({ deviceId: "dev-a", streamId: "s1", sessionId: "sess-1", turnId: "t2" })].sort());
   });
 
   it("without a sender nothing is sent and nothing fails", async () => {
@@ -333,7 +394,7 @@ describe("one pass at a time", () => {
     const out = await h.service.ingest(A, batch("b1", 1, 3, claudeExchange(1, "q", "a"), [mark("t1", 3)]));
     expect(out.turnsCompleted).toBe(1);
     await expect(h.service.exportPass()).resolves.toBeUndefined();
-    expect(h.logs).toEqual([]);
+    expect(h.logs.filter((l) => !l.startsWith("device-capture: stored batch") && !l.startsWith("device-capture: drain finished") && !l.startsWith("device-capture: timelines built"))).toEqual([]);
   });
 
   it("the start of retention sends pending turns, the 5-minute timer sends them again, and stop clears the timers", async () => {
@@ -355,38 +416,6 @@ describe("one pass at a time", () => {
     expect(h.lf("t1").done).toBe(1);
     h.service.stop();
     expect(vi.getTimerCount()).toBe(0);
-  });
-});
-
-describe("store upgrade", () => {
-  it("a database without the Langfuse columns counts its complete turns as sent; a turn that completes later is pending", () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "dc-lf-"));
-    dirs.push(dir);
-    const file = path.join(dir, "metadata.db");
-    const old = new DatabaseSync(file);
-    old.exec(`CREATE TABLE device_capture_turns (
-        device_id TEXT NOT NULL, stream_id TEXT NOT NULL, turn_id TEXT NOT NULL, user_id TEXT NOT NULL,
-        session_id TEXT NOT NULL, tool TEXT NOT NULL, agent_key TEXT, pid INTEGER,
-        start_seq INTEGER NOT NULL DEFAULT 0, end_seq INTEGER NOT NULL, ended_at INTEGER NOT NULL,
-        key_id TEXT NOT NULL, injected BLOB, project BLOB,
-        complete INTEGER NOT NULL DEFAULT 0, l0_done INTEGER NOT NULL DEFAULT 0,
-        PRIMARY KEY (device_id, turn_id));
-      INSERT INTO device_capture_turns (device_id, stream_id, turn_id, user_id, session_id, tool, agent_key, end_seq, ended_at, key_id, complete) VALUES ('dev-a','s1','done','user-a','sess','claude','ag1',3,1,'k1',1);
-      INSERT INTO device_capture_turns (device_id, stream_id, turn_id, user_id, session_id, tool, agent_key, end_seq, ended_at, key_id, complete) VALUES ('dev-a','s1','open','user-a','sess','claude','ag1',9,2,'k1',0);`);
-    old.close();
-    // Opened twice: the second open must not mark anything again.
-    for (let i = 0; i < 2; i++) {
-      const store = new DeviceCaptureStore(file, keyring);
-      store.init();
-      if (i === 0) {
-        expect(store.turnsWithoutLangfuse(10, T0)).toEqual([]);
-        const open = store.readyTurns("dev-a", "s1", 100);
-        expect(open.map((t) => t.turnId)).toEqual(["open"]);
-        store.markComplete(open[0]!, 3);
-      }
-      expect(store.turnsWithoutLangfuse(10, T0).map((t) => t.turnId)).toEqual(["open"]);
-      store.close();
-    }
   });
 });
 

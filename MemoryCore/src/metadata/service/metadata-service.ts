@@ -2392,6 +2392,11 @@ export class MetadataService {
     return this.store.getSession(sessionId);
   }
 
+  /** For device capture only: the task a session had at a time. No route reaches it. */
+  async sessionBindingAt(sessionId: string, userId: string, atMs: number): Promise<{ task_id: string; team_id: string } | null> {
+    return this.store.sessionBindingAt(sessionId, userId, atMs);
+  }
+
   claimNextOutbox(now: string, leaseMs: number): Promise<ClaimedOutboxRow | null> {
     return Promise.resolve(this.store.claimNextOutbox(now, leaseMs));
   }
