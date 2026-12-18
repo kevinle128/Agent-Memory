@@ -531,6 +531,81 @@ describe("subscription pool provider calls", () => {
     expect(changes.at(-1)?.account?.status).toBe("auth_error");
   });
 
+  describe("a provider 401 on the stored token", () => {
+    const refused = () => new SubscriptionProviderError("refused", true, 401);
+
+    async function loginWithManyUsageFailures() {
+      await svc.enableSubscriptionPool(POOL_TEAM_ID, "codex", AGENTS);
+      await login();
+      const held = (await store.listSubscriptionAccounts())[0];
+      await store.updateSubscriptionAccount(held.account_id, { usage_fail_count: 5 });
+      return held;
+    }
+
+    const checksOf = (token: string) => adapter.fetchUsage.mock.calls.filter((call) => call[0] === token).length;
+
+    it("checks the token a refresh stored at once and sets auth_error when that is refused too", async () => {
+      const held = await loginWithManyUsageFailures();
+      adapter.fetchUsage.mockRejectedValueOnce(refused());
+      await svc.runSubscriptionUsageCheck(held.account_id, { refreshModels: false, refreshToken: false });
+      adapter.refresh.mockResolvedValueOnce(tokens({ accessToken: "access-3", expiresAt: Date.now() + 9 * 24 * 3600 * 1000 }));
+      adapter.fetchUsage.mockRejectedValueOnce(refused());
+
+      await svc.runSubscriptionTokenRefresh(held.account_id);
+
+      await vi.waitFor(async () => expect((await store.getSubscriptionAccount(held.account_id))?.status).toBe("auth_error"));
+      expect(checksOf("access-3")).toBe(1);
+    });
+
+    it("starts one usage check on a proxy 401 report, and no second one within a minute", async () => {
+      const held = await loginWithManyUsageFailures();
+      adapter.fetchUsage.mockClear();
+      adapter.refresh.mockResolvedValue(tokens({ accessToken: "access-3", expiresAt: Date.now() + 9 * 24 * 3600 * 1000 }));
+
+      const first = await svc.refreshSubscriptionAccount(held.account_id, held.token_expires_at);
+      await vi.waitFor(() => expect(adapter.fetchUsage).toHaveBeenCalled());
+      const calls = adapter.fetchUsage.mock.calls.length;
+      await svc.refreshSubscriptionAccount(held.account_id, held.token_expires_at);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      expect(Object.keys(first).sort()).toEqual(["access_token", "account_id", "provider_account_id", "token_expires_at"]);
+      expect(adapter.fetchUsage.mock.calls.length).toBe(calls);
+    });
+
+    it("clears the marker when the token a refresh stored reads fine", async () => {
+      const held = await loginWithManyUsageFailures();
+      adapter.fetchUsage.mockRejectedValueOnce(refused());
+      await svc.runSubscriptionUsageCheck(held.account_id, { refreshModels: false, refreshToken: false });
+      expect((await store.getSubscriptionAccount(held.account_id))?.last_error).toMatch(/^provider refused the access token /);
+      adapter.refresh.mockResolvedValueOnce(tokens({ accessToken: "access-3", expiresAt: Date.now() + 9 * 24 * 3600 * 1000 }));
+
+      await svc.runSubscriptionTokenRefresh(held.account_id);
+
+      await vi.waitFor(async () => expect((await store.getSubscriptionAccount(held.account_id))).toMatchObject({ status: "active", last_error: null }));
+    });
+
+    it.each([
+      ["refused", () => { adapter.fetchUsage.mockRejectedValueOnce(refused()); }, { status: "auth_error" }],
+      ["fine", () => {}, { status: "active", last_error: null }],
+    ])("checks the stored token once when the refresh finished before the old token's 401 arrived (%s)", async (_name, answerT2, expected) => {
+      const held = await loginWithManyUsageFailures();
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      adapter.fetchUsage.mockImplementationOnce(async () => { await gate; throw refused(); });
+      const slowCheck = svc.runSubscriptionUsageCheck(held.account_id, { refreshModels: false, refreshToken: false });
+      adapter.refresh.mockResolvedValueOnce(tokens({ accessToken: "access-3", expiresAt: Date.now() + 9 * 24 * 3600 * 1000 }));
+      const returned = await svc.refreshSubscriptionAccount(held.account_id, held.token_expires_at);
+      answerT2();
+
+      release();
+      await slowCheck;
+
+      await vi.waitFor(async () => expect(await store.getSubscriptionAccount(held.account_id)).toMatchObject(expected));
+      expect(returned).toMatchObject({ access_token: "access-3" });
+      expect(checksOf("access-3")).toBe(1);
+    });
+  });
+
   it("tells the scheduler about reports, updates and deletes", async () => {
     await svc.enableSubscriptionPool(POOL_TEAM_ID, "codex", AGENTS);
     await login();

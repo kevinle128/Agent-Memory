@@ -267,6 +267,7 @@ export class RefreshCoordinator {
     store.insertLease(lease);
     this.track(lease);
     store.setState(account.id, "refreshing");
+    this.deps.log.info(`device-logins: refresh lease account=${account.id} device=${next}`);
     this.deps.prepareDevice(next, account);
     this.deps.registry.send(next, {
       type: "refresh-now", account: account.id, version: account.version, lease_id: lease.leaseId,
@@ -391,6 +392,7 @@ export class RefreshCoordinator {
     const account = store.getAccount(attempt.lease.accountId);
     // A newer login arrived while the holder worked: its refresh token is the old one, so its failure says nothing.
     if (!account || !sameTokenPair(account, attempt.lease.baseVersion)) return;
+    this.deps.log.info(`device-logins: refresh failed account=${account.id} device=${deviceId} reason=${reason}`);
     if (reason === "invalid_grant") {
       store.clearPending(account.id);
       void this.deps.markNeedsLogin(account.id).catch((err) =>

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { SubscriptionProviderError } from "./providers/types.js";
 import { nextRetryDelayMs, refreshAccountTokens } from "./token-refresher.js";
+import { rejectedMarker } from "./usage-check.js";
 import { createPoolFixture, fakeAdapter, tokens, type PoolFixture } from "./test-support.js";
 
 const MIN = 60 * 1000;
@@ -122,6 +123,40 @@ describe("refreshAccountTokens", () => {
     await fx.store.updateSubscriptionAccount(account.account_id, { refresh_fail_count: 2, last_error: "refresh failed" });
     const result = await refreshAccountTokens(fx.store, account.account_id, fakeAdapter());
     expect(result.account).toMatchObject({ refresh_fail_count: 0, last_error: null });
+  });
+
+  it("keeps the refused-token marker through a temporary refresh failure", async () => {
+    const account = await fx.addAccount();
+    await fx.store.updateSubscriptionAccount(account.account_id, { last_error: rejectedMarker(account.access_token) });
+    const adapter = fakeAdapter({ refresh: async () => { throw new TypeError("fetch failed"); } });
+
+    const result = await refreshAccountTokens(fx.store, account.account_id, adapter);
+
+    expect(result).toMatchObject({ failed: true });
+    expect(result.account).toMatchObject({ status: "active", last_error: rejectedMarker(account.access_token) });
+  });
+
+  it.each([
+    ["no access token", { accessToken: "", expiresAt: null }],
+    ["the refused access token again", { accessToken: "access-1" }],
+  ])("needs a new login when the provider answers a refresh with %s", async (_name, reply) => {
+    const account = await fx.addAccount();
+    await fx.store.updateSubscriptionAccount(account.account_id, { last_error: rejectedMarker(account.access_token) });
+
+    const result = await refreshAccountTokens(fx.store, account.account_id, fakeAdapter({ refresh: async () => tokens({ ...reply, refreshToken: "refresh-rotated" }) }));
+
+    expect(result).toMatchObject({ refreshed: false, failed: true, retryAt: null });
+    expect(result.account).toMatchObject({ status: "auth_error", last_error: "re-login needed", refresh_token: "refresh-rotated" });
+  });
+
+  it("keeps the marker after a refresh stores a different access token", async () => {
+    const account = await fx.addAccount();
+    await fx.store.updateSubscriptionAccount(account.account_id, { last_error: rejectedMarker(account.access_token) });
+
+    const result = await refreshAccountTokens(fx.store, account.account_id, fakeAdapter());
+
+    expect(result).toMatchObject({ refreshed: true, failed: false });
+    expect(result.account).toMatchObject({ access_token: "access-new", last_error: rejectedMarker(account.access_token) });
   });
 
   it("caps the retry delay at 15 minutes", () => {

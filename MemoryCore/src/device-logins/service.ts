@@ -172,8 +172,9 @@ export class DeviceLoginService {
           this.armFor(account);
           await this.coordinator.schedule(account);
         }
-      } else if (known === undefined && account.enabled) {
+      } else if (account.enabled && (known === undefined || this.store.getPending(account.id) !== account.accessExpiresAtMs - this.config.refreshLeadMs)) {
         // First pass after a start: the stored due time may come from another lead, so it is computed again.
+        // The same holds when the expiry moved without a new token pair (the provider refused the token and Core expired it).
         this.armFor(account);
         await this.coordinator.rearm(account.id);
       }
@@ -351,6 +352,20 @@ export class DeviceLoginService {
         }
         // A running lease delivers its result to this Device as a `login`; with none, this Device refreshes.
         this.coordinator.requestRefresh(account.id, conn.deviceId);
+        return;
+      }
+      case "token-rejected": {
+        const account = this.served(msg.account, conn.userId);
+        if (!account || account.provider !== msg.tool || !this.holds(conn.deviceId, account)) {
+          conn.send({ type: "error", reason: "account_not_held" });
+          return;
+        }
+        if (account.state === "needs_login") {
+          conn.send({ type: "account-state", account: account.id, state: "needs_login" });
+          return;
+        }
+        this.log.info(`device-logins: token refusal reported account=${account.id} device=${conn.deviceId}`);
+        await this.pool.reportRefusal(account.id);
         return;
       }
       case "ack":

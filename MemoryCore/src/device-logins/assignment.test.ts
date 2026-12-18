@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { AccountAssigner } from "./assignment.js";
+import { rejectedMarker } from "../subscription-pool/usage-check.js";
 import { runCleanup, setup } from "./test-gateway.js";
 
 const HOUR = 3_600_000;
@@ -490,6 +491,16 @@ describe("an Only me account", () => {
     expect(t.store.getPendingMove("m1", "claude")).toMatchObject({ accountId: "claude:mine@x.com", manual: false });
   });
 
+  it("never prefers an own account that waits for a refresh after the provider refused its token", async () => {
+    const t = await ownedPool();
+    await t.add("claude:shared@x.com");
+    await t.add("claude:mine@x.com", { owner: t.ME });
+    t.setAccount("claude:mine@x.com", { last_error: rejectedMarker("old-token") });
+    t.device("m1", t.ME);
+    t.using("m1", "claude", "claude:shared@x.com");
+    expect(t.own.preferOwn("m1", t.ME, "claude")).toBeNull();
+  });
+
   it("does not move a Device that has a live session; it moves after the session count drops to zero", async () => {
     const busy = new Set(["m1"]);
     const t = await ownedPool(busy);
@@ -552,5 +563,61 @@ describe("an Only me account", () => {
     t.setAccount("claude:mine@x.com", { enabled: 1 });
     t.using("m1", "claude", "claude:mine@x.com");
     expect(t.own.preferOwn("m1", t.ME, "claude")).toBeNull();
+  });
+});
+
+describe("an account whose token the provider refused", () => {
+  const MARKED = "claude:marked@x.com";
+  const OK = "claude:ok@x.com";
+
+  it("is not usable, so no automatic choice hands it out", async () => {
+    const t = await build();
+    await t.add(MARKED, { windows: win(1) });
+    await t.add(OK, { windows: win(50) });
+    t.setAccount(MARKED, { last_error: rejectedMarker("old-token") });
+    expect(t.assigner.usable(t.store.getAccount(MARKED)!)).toBe(false);
+    t.device("m1");
+    expect(accountOf(t.assigner.assign("m1", t.OWNER, "claude"))).toBe(OK);
+  });
+
+  it("stays with a device that is bound to it until the refresh decides", async () => {
+    const t = await build();
+    await t.add(MARKED, { windows: win(50) });
+    await t.add(OK, { windows: win(1) });
+    t.setAccount(MARKED, { last_error: rejectedMarker("old-token") });
+    t.device("m1");
+    t.using("m1", "claude", MARKED);
+    expect(accountOf(t.assigner.assign("m1", t.OWNER, "claude"))).toBe(MARKED);
+  });
+
+  it("is usable again once the marker is cleared", async () => {
+    const t = await build();
+    await t.add(MARKED);
+    t.setAccount(MARKED, { last_error: rejectedMarker("old-token") });
+    t.setAccount(MARKED, { last_error: null });
+    expect(t.assigner.usable(t.store.getAccount(MARKED)!)).toBe(true);
+  });
+});
+
+describe("the exhausted fallback for a device above the User limit", () => {
+  const MARKED = "claude:marked@x.com";
+  const LATER = "claude:later@x.com";
+
+  it("skips an exhausted account whose token the provider refused, even when it frees up first", async () => {
+    const t = await build();
+    await t.add(MARKED);
+    await t.add(LATER);
+    t.exhaust(MARKED, t.clock.now + HOUR);
+    t.exhaust(LATER, t.clock.now + 2 * HOUR);
+    t.setAccount(MARKED, { last_error: rejectedMarker("old-token") });
+    expect(t.assigner.exhaustedFallbackFor(t.OWNER, "claude")?.id).toBe(LATER);
+  });
+
+  it("finds none when the only exhausted account is marked as refused", async () => {
+    const t = await build();
+    await t.add(MARKED);
+    t.exhaust(MARKED, t.clock.now + HOUR);
+    t.setAccount(MARKED, { last_error: rejectedMarker("old-token") });
+    expect(t.assigner.exhaustedFallbackFor(t.OWNER, "claude")).toBeNull();
   });
 });

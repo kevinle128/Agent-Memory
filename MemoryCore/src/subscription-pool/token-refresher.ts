@@ -4,6 +4,7 @@ import {
   type SubscriptionAccountEntity,
 } from "../metadata/types.js";
 import { SubscriptionProviderError, type SubscriptionProviderAdapter } from "./providers/types.js";
+import { refusedTokenKept, rejectedTag } from "./usage-check.js";
 
 const locks = new Map<string, Promise<unknown>>();
 
@@ -82,7 +83,8 @@ export async function refreshAccountTokens(
         refresh_fail_count: permanent ? undefined : failCount,
         last_error: permanent
           ? RELOGIN_NEEDED
-          : (current.status === "plan_error" && current.last_error && current.last_error !== REFRESH_FAILED ? undefined : REFRESH_FAILED),
+          // A temporary failure keeps the refused-token marker, so the account stays out of new choices until a refresh succeeds.
+          : (rejectedTag(current.last_error) !== null || (current.status === "plan_error" && current.last_error && current.last_error !== REFRESH_FAILED) ? undefined : REFRESH_FAILED),
       });
       return { account: saved, refreshed: false, failed: true, retryAt: permanent ? null : Date.now() + nextRetryDelayMs(failCount) };
     }
@@ -90,15 +92,18 @@ export async function refreshAccountTokens(
     // No version check: only the lock holder writes tokens, and the provider has already
     // revoked the old refresh token, so this pair must be stored whatever else changed.
     // Every field of a refresh response is optional; a missing one keeps the stored value.
+    // A reply that leaves the refused access token in place cannot repair the account: it needs a new login.
+    const kept = refusedTokenKept(current.last_error, next.accessToken || current.access_token);
     const saved = await store.updateSubscriptionAccount(accountId, {
       access_token: next.accessToken || undefined,
       refresh_token: next.refreshToken || undefined,
       token_expires_at: next.accessToken ? next.expiresAt : undefined,
       account_label: next.accountLabel || undefined,
-      status: current.status === "auth_error" ? "active" : undefined,
+      status: kept ? "auth_error" : current.status === "auth_error" ? "active" : undefined,
       refresh_fail_count: 0,
-      last_error: current.last_error === REFRESH_FAILED || current.last_error === RELOGIN_NEEDED ? null : undefined,
+      last_error: kept ? RELOGIN_NEEDED : current.last_error === REFRESH_FAILED || current.last_error === RELOGIN_NEEDED ? null : undefined,
     });
+    if (kept) return { account: saved, refreshed: false, failed: true, retryAt: null };
     return { account: saved, refreshed: true, failed: false, retryAt: null };
   });
 }

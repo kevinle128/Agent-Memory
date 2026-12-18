@@ -32,6 +32,11 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("sessions"), counts: sessionCounts }),
   /** The pushed access token is expired and a request is held. Core answers `refresh-now` or `login`. */
   z.object({ type: z.literal("need-refresh"), account: accountId, tool }),
+  /**
+   * The provider answered 401 to a request sent with this account's login. Core checks the account itself and
+   * acts on the provider's answer; the frame changes nothing on its own and carries no token.
+   */
+  z.object({ type: z.literal("token-rejected"), account: accountId, tool }),
   z.object({ type: z.literal("sync"), versions: z.record(accountId, version) }),
   /** Removed: the CLIs cannot refresh any more. Core answers it with `error` `upload_removed`. */
   z.object({
