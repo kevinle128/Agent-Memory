@@ -353,6 +353,33 @@ describe("agy", () => {
     expect(calls(first)[0]!.status).toBe("pending");
     expect(fillPendingFromNextTurn(filled, next)).toBeNull();
   });
+
+  const brokenAgy = (seq: number, ex: string): CaptureRow[] => {
+    const req = httpRequest("/v1internal:streamGenerateContent?alt=sse", null, { "content-encoding": "gzip" }, gzipSync(Buffer.from("{not json")));
+    return [{ seq, t: T + seq, kind: "req", ex, tool: "agy", raw: req.toString("base64") }];
+  };
+
+  it("an unreadable request gives one error item and the valid main request of the turn is still read", async () => {
+    const main = [human("list files"), agyContent("model", fcall("ls", {})), agyContent("user", fresp("ls", { output: "a.txt" }))];
+    const rows = [...agyRows(1, "e1", main, [chunk({ text: "Found a.txt." })]), ...brokenAgy(3, "e2")];
+    const out = await buildTimeline("agy", rows, ctx);
+    expect(shape(out.items)).toEqual(["error:unreadable:unreadable request", "user_message:list files", "tool_call:ls:ok", "assistant_message:Found a.txt."]);
+    expect(out.items[0]!.id.startsWith("s3.")).toBe(true);
+    expect(out.failed).toBe(1);
+  });
+
+  it("an unreadable request in the next turn does not stop the results of the turn before from being filled", async () => {
+    const first = (await buildTimeline("agy", agyRows(1, "e1", [human("read it")], [chunk(fcall("read", { path: "x" }))]), ctx)).items;
+    const next = [...brokenAgy(10, "e2"), ...agyRows(11, "e3", [human("read it"), agyContent("model", fcall("read", { path: "x" })), agyContent("user", fresp("read", { output: "content" })), human("thanks")], [chunk({ text: "welcome" })])];
+    expect(calls(fillPendingFromNextTurn(first, next)!)[0]).toMatchObject({ status: "ok", result: "content" });
+  });
+
+  it("two pending calls of the same name take the results of the next turn in order", async () => {
+    const first = (await buildTimeline("agy", agyRows(1, "e1", [human("two")], [chunk(fcall("read", { n: 1 }), fcall("read", { n: 2 }))]), ctx)).items;
+    const history = [human("two"), agyContent("model", fcall("read", { n: 1 }), fcall("read", { n: 2 })), agyContent("user", fresp("read", { output: "one" }), fresp("read", { error: "two failed" })), human("next")];
+    const filled = fillPendingFromNextTurn(first, agyRows(10, "e2", history, [chunk({ text: "ok" })]))!;
+    expect(calls(filled).map((c) => [c.status, c.result ?? c.error])).toEqual([["ok", "one"], ["failed", "two failed"]]);
+  });
 });
 
 describe("what the human typed", () => {

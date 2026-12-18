@@ -98,6 +98,8 @@ export interface TurnRecord {
   resolved: boolean;
   /** How many human messages of the turn the L1 pipeline was told about, so a rewrite of the turn tells only the new ones. */
   l0Rounds: number;
+  /** Goes up each time a late reply reopens the turn: a build that read an older revision does not mark the turn done. */
+  rev: number;
 }
 
 /**
@@ -183,6 +185,7 @@ export class DeviceCaptureStore {
       team_id: "TEXT",
       resolved: "INTEGER NOT NULL DEFAULT 0",
       l0_rounds: "INTEGER NOT NULL DEFAULT 0",
+      rev: "INTEGER NOT NULL DEFAULT 0",
     });
     this.db.exec("CREATE INDEX IF NOT EXISTS device_capture_turns_user_task ON device_capture_turns (user_id, task_id)");
     this.db.exec("CREATE INDEX IF NOT EXISTS device_capture_turns_user_team ON device_capture_turns (user_id, team_id, ended_at)");
@@ -264,7 +267,7 @@ export class DeviceCaptureStore {
       }
       const has = this.db.prepare("SELECT 1 FROM device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq = ?");
       // Rows stored after a hole count as soon as the hole is filled, even past this batch's range.
-      while (has.get(o.deviceId, o.streamId, through + 1)) through += 1;
+      while (Number.isSafeInteger(through + 1) && has.get(o.deviceId, o.streamId, through + 1)) through += 1;
       this.db.prepare("UPDATE device_capture_streams SET through_seq = ? WHERE device_id = ? AND stream_id = ?").run(through, o.deviceId, o.streamId);
       this.db.prepare("INSERT INTO device_capture_batches (device_id, batch_id, stream_id, user_id, from_seq, to_seq, received_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run(o.deviceId, o.batchId, o.streamId, o.userId, o.fromSeq, o.toSeq, o.now);
       // Completion shares the transaction: a crash cannot leave the batch stored with its turns open.
@@ -295,7 +298,7 @@ export class DeviceCaptureStore {
     const keyed = reply.agent ? "agent_key = ?" : "agent_key IS NULL AND pid IS ?";
     this.db
       .prepare(
-        `UPDATE device_capture_turns SET timeline_done = 0, l0_done = 0, langfuse_done = 0
+        `UPDATE device_capture_turns SET timeline_done = 0, l0_done = 0, langfuse_done = 0, rev = rev + 1
          WHERE device_id = ? AND stream_id = ? AND ${keyed} AND complete = 1 AND recorded = 1 AND start_seq < ? AND end_seq >= ? AND end_seq < ?`,
       )
       .run(deviceId, streamId, reply.agent ? reply.agent : (reply.pid ?? null), request.s, request.s, reply.seq);
@@ -312,6 +315,7 @@ export class DeviceCaptureStore {
       complete: !!r.complete, l0Done: !!r.l0_done, recorded: !!r.recorded,
       taskClaim: (r.task_claim as string | null) ?? null, taskClaimKind: (r.task_claim_kind as TurnRecord["taskClaimKind"] | null) ?? "absent",
       taskId: (r.task_id as string | null) ?? null, teamId: (r.team_id as string | null) ?? null, resolved: !!r.resolved, l0Rounds: Number(r.l0_rounds ?? 0),
+      rev: Number(r.rev ?? 0),
     };
   }
 
@@ -321,18 +325,20 @@ export class DeviceCaptureStore {
   }
 
   /** Complete turns with a timeline and a checked task whose L0 is not written yet (the owner had no default agent when it was complete). */
-  /** `offset` skips the turns that a pass could not finish, so they do not hide the ones behind them. */
-  turnsWithoutL0(limit: number, offset = 0): TurnRecord[] {
-    // Interleaved by owner: one owner without a default agent must not fill every batch.
+  /**
+   * `after` is the last turn of the previous page: the order is fixed (end time, then key), so a turn that a pass could not
+   * finish is paged past and a turn finished in the pass never shifts the ones behind it.
+   */
+  turnsWithoutL0(limit: number, after: TurnRecord | null = null): TurnRecord[] {
+    const cursor = after ? "AND (ended_at, device_id, stream_id, turn_id) > (?, ?, ?, ?)" : "";
+    const args = after ? [after.endedAt, after.deviceId, after.streamId, after.turnId] : [];
     return (
       this.db
         .prepare(
-          `SELECT * FROM (
-             SELECT *, ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY ended_at) AS rn
-             FROM device_capture_turns WHERE complete = 1 AND l0_done = 0 AND timeline_done = 1 AND resolved = 1
-           ) ORDER BY rn, ended_at LIMIT ? OFFSET ?`,
+          `SELECT * FROM device_capture_turns WHERE complete = 1 AND l0_done = 0 AND timeline_done = 1 AND resolved = 1 ${cursor}
+           ORDER BY ended_at, device_id, stream_id, turn_id LIMIT ?`,
         )
-        .all(limit, offset) as Record<string, unknown>[]
+        .all(...args, limit) as Record<string, unknown>[]
     ).map((r) => this.turnOf(r));
   }
 
@@ -409,8 +415,9 @@ export class DeviceCaptureStore {
     ).map((r) => this.turnOf(r));
   }
 
+  /** Marks the turn sent unless a late reply reopened it since `t` was read. */
   setLangfuseDone(t: TurnRecord): void {
-    this.db.prepare(`UPDATE device_capture_turns SET langfuse_done = 1 WHERE ${TURN}`).run(t.deviceId, t.streamId, t.turnId);
+    this.db.prepare(`UPDATE device_capture_turns SET langfuse_done = 1 WHERE ${TURN} AND rev = ?`).run(t.deviceId, t.streamId, t.turnId, t.rev);
   }
 
   /** Langfuse could not be reached: the turn waits until `nextAt` and no try is counted. */
@@ -447,12 +454,16 @@ export class DeviceCaptureStore {
     this.db.prepare(`UPDATE device_capture_turns SET task_id = ?, team_id = ?, resolved = 1 WHERE ${TURN}`).run(taskId, teamId, t.deviceId, t.streamId, t.turnId);
   }
 
-  /** `rounds` is how many human messages the turn holds now; the largest count seen stays, so a rewrite never counts a round twice. */
-  setL0(t: TurnRecord, ids: string[], rounds = 0): void {
-    this.tx(() => {
+  /**
+   * `rounds` is how many human messages the turn holds now; the largest count seen stays, so a rewrite never counts a round twice.
+   * The turn stays pending when a late reply reopened it since `t` was read; returns false then.
+   */
+  setL0(t: TurnRecord, ids: string[], rounds = 0): boolean {
+    return this.tx(() => {
       const ins = this.db.prepare("INSERT OR IGNORE INTO device_capture_turn_l0 (device_id, stream_id, turn_id, l0_id) VALUES (?, ?, ?, ?)");
       for (const id of ids) ins.run(t.deviceId, t.streamId, t.turnId, id);
-      this.db.prepare(`UPDATE device_capture_turns SET l0_done = 1, l0_rounds = MAX(l0_rounds, ?) WHERE ${TURN}`).run(rounds, t.deviceId, t.streamId, t.turnId);
+      const res = this.db.prepare(`UPDATE device_capture_turns SET l0_done = 1, l0_rounds = MAX(l0_rounds, ?) WHERE ${TURN} AND rev = ?`).run(rounds, t.deviceId, t.streamId, t.turnId, t.rev) as { changes: number | bigint };
+      return Number(res.changes) > 0;
     });
   }
 
@@ -497,12 +508,15 @@ export class DeviceCaptureStore {
     items.forEach((item, i) => ins.run(t.deviceId, t.streamId, t.turnId, i, JSON.stringify(item)));
   }
 
-  /** The turn's items replace any earlier ones, in one transaction; `previous` rewrites the items of the turn before it. */
+  /**
+   * The turn's items replace any earlier ones, in one transaction; `previous` rewrites the items of the turn before it. The turn
+   * stays pending when a late reply reopened it since `t` was read: the next drain builds it again from all its rows.
+   */
   setTimeline(t: TurnRecord, items: TimelineItem[], previous?: { turn: TurnRecord; items: TimelineItem[] }): void {
     this.tx(() => {
       this.replaceItems(t, items);
       if (previous) this.replaceItems(previous.turn, previous.items);
-      this.db.prepare(`UPDATE device_capture_turns SET timeline_done = 1 WHERE ${TURN}`).run(t.deviceId, t.streamId, t.turnId);
+      this.db.prepare(`UPDATE device_capture_turns SET timeline_done = 1 WHERE ${TURN} AND rev = ?`).run(t.deviceId, t.streamId, t.turnId, t.rev);
     });
   }
 
@@ -562,10 +576,20 @@ export class DeviceCaptureStore {
   /** The turn, its rows, its items, its L0 links, in one transaction. The L0 rows themselves are the caller's, and go first. */
   deleteTurn(t: TurnRecord): number {
     return this.tx(() => {
-      const sql = t.agentKey
-        ? "DELETE FROM device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq > ? AND seq <= ? AND agent_key = ?"
-        : "DELETE FROM device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq > ? AND seq <= ? AND agent_key IS NULL AND pid IS ?";
-      const removed = Number((this.db.prepare(sql).run(t.deviceId, t.streamId, t.startSeq, t.endSeq, t.agentKey ? t.agentKey : t.pid) as { changes: number | bigint }).changes);
+      // A reply that came after the turn's end belongs to it (see rowsOfTurn) and goes with it: left behind, a later turn would
+      // take it once its request is gone.
+      const keyedQ = t.agentKey ? "q.agent_key = ?" : "q.agent_key IS NULL AND q.pid IS ?";
+      const late = this.db
+        .prepare(
+          `DELETE FROM device_capture_rows WHERE device_id = ? AND stream_id = ? AND kind = 'res' AND seq > ? AND ex IN (
+             SELECT q.ex FROM device_capture_rows q WHERE q.device_id = ? AND q.stream_id = ? AND q.kind = 'req' AND q.ex IS NOT NULL AND q.seq > ? AND q.seq <= ? AND ${keyedQ})`,
+        )
+        .run(t.deviceId, t.streamId, t.endSeq, t.deviceId, t.streamId, t.startSeq, t.endSeq, t.agentKey ? t.agentKey : t.pid) as { changes: number | bigint };
+      // A reply in the turn's range whose request is in an earlier turn is that turn's, and stays while its request does.
+      const keyed = t.agentKey ? "r.agent_key = ?" : "r.agent_key IS NULL AND r.pid IS ?";
+      const sql = `DELETE FROM device_capture_rows AS r WHERE r.device_id = ? AND r.stream_id = ? AND r.seq > ? AND r.seq <= ? AND ${keyed}
+          AND NOT (r.kind = 'res' AND EXISTS (SELECT 1 FROM device_capture_rows q INDEXED BY device_capture_rows_ex WHERE q.device_id = r.device_id AND q.stream_id = r.stream_id AND q.ex = r.ex AND q.kind = 'req' AND q.seq <= ?))`;
+      const removed = Number(late.changes) + Number((this.db.prepare(sql).run(t.deviceId, t.streamId, t.startSeq, t.endSeq, t.agentKey ? t.agentKey : t.pid, t.startSeq) as { changes: number | bigint }).changes);
       this.db.prepare("DELETE FROM device_capture_turn_l0 WHERE device_id = ? AND stream_id = ? AND turn_id = ?").run(t.deviceId, t.streamId, t.turnId);
       this.db.prepare("DELETE FROM device_capture_items WHERE device_id = ? AND stream_id = ? AND turn_id = ?").run(t.deviceId, t.streamId, t.turnId);
       this.db.prepare(`DELETE FROM device_capture_turns WHERE ${TURN}`).run(t.deviceId, t.streamId, t.turnId);

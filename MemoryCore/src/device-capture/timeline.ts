@@ -336,15 +336,25 @@ interface AgyRequest {
 
 const partsOf = (content: Record<string, unknown>) => asArray(content.parts).map(asRecord);
 
-/** The model requests of a run of exchanges, oldest first. */
-function agyRequests(groups: CaptureRow[][]): AgyRequest[] {
+/** The model requests of a run of exchanges, oldest first. An exchange that cannot be read is left out and given to `unreadable`. */
+function agyRequests(groups: CaptureRow[][], unreadable: (group: CaptureRow[]) => void = () => undefined): AgyRequest[] {
   const out: AgyRequest[] = [];
   for (const group of groups) {
-    const row = lastOf(group, "req");
-    const req = readHttp(bytes(row));
-    if (!row || !req || !/^POST /.test(req.start) || !GENERATE.test(pathOf(req))) continue;
-    const body = jsonOf(req);
-    if (!body) throw new Error("unreadable request body");
+    let row: CaptureRow | undefined;
+    let req: ReturnType<typeof readHttp>;
+    let body: Record<string, unknown> | null;
+    try {
+      row = lastOf(group, "req");
+      req = readHttp(bytes(row));
+      if (!row || !req || !/^POST /.test(req.start) || !GENERATE.test(pathOf(req))) continue;
+      body = jsonOf(req);
+    } catch {
+      body = null;
+    }
+    if (!row || !body) {
+      unreadable(group);
+      continue;
+    }
     const contents = asArray(asRecord(body.request).contents ?? body.contents);
     if (contents.length > 0) out.push({ row, group, contents: contents.map(asRecord) });
   }
@@ -368,8 +378,8 @@ function agyCall(c: Collector, seq: number, ts: number, callId: string, fc: Reco
   else c.call(seq, ts, callId, str(fc.name), fc.args ?? null);
 }
 
-function agyTurn(c: Collector, groups: CaptureRow[][], ctx: TimelineContext): void {
-  const requests = agyRequests(groups);
+function agyTurn(c: Collector, groups: CaptureRow[][], ctx: TimelineContext, unreadable: (group: CaptureRow[]) => void): void {
+  const requests = agyRequests(groups, unreadable);
   const newest = requests.at(-1);
   if (!newest) return;
   // Each request carries the whole history: the newest of the last 6 requests with the most contents is read, question, items
@@ -459,13 +469,22 @@ export function fillPendingFromNextTurn(previous: TimelineItem[], nextTurnRows: 
   const parts = first.contents.flatMap(partsOf);
   const copy = structuredClone(previous);
   let changed = false;
+  // Each response answers one call: two calls of the same name without ids take the responses after them in order.
+  const used = new Set<number>();
   for (const call of copy.filter((i): i is ToolCallItem => i.type === "tool_call" && i.status === "pending")) {
     const at = parts.findLastIndex((p) => {
       const fc = asRecord(p.functionCall);
       return !!p.functionCall && (str(fc.id) ? str(fc.id) === call.call_id : fc.name === call.name && JSON.stringify(fc.args ?? null) === JSON.stringify(call.args ?? null));
     });
-    const fr = at < 0 ? undefined : parts.slice(at + 1).map((p) => asRecord(p.functionResponse)).find((r) => (str(r.id) ? r.id === call.call_id : r.name === call.name && Object.keys(r).length > 0));
-    if (!fr) continue;
+    if (at < 0) continue;
+    const k = parts.findIndex((p, i) => {
+      if (i <= at || used.has(i) || !p.functionResponse) return false;
+      const r = asRecord(p.functionResponse);
+      return str(r.id) ? r.id === call.call_id : r.name === call.name;
+    });
+    if (k < 0) continue;
+    used.add(k);
+    const fr = asRecord(parts[k]!.functionResponse);
     const v = asRecord(fr.response);
     const failed = v.error != null;
     call.status = failed ? "failed" : "ok";
@@ -496,7 +515,15 @@ export async function buildTimeline(tool: TimelineTool, rows: CaptureRow[], ctx:
       c.error(group[0]?.seq ?? 0, group[0]?.t ?? 0, "unreadable", "unreadable request");
     }
   };
-  if (tool === "agy") await guard(groups[0] ?? [], () => agyTurn(c, groups, ctx));
+  if (tool === "agy") {
+    // One unreadable model request is one error item on its own exchange; the rest of the turn is still built.
+    await guard(groups[0] ?? [], () =>
+      agyTurn(c, groups, ctx, (group) => {
+        failed += 1;
+        c.error(group[0]?.seq ?? 0, group[0]?.t ?? 0, "unreadable", "unreadable request");
+      }),
+    );
+  }
   else {
     for (const group of groups) {
       const socket = group.some((r) => r.kind.startsWith("ws-"));

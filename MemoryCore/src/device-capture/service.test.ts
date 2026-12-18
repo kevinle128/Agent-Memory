@@ -18,7 +18,7 @@ afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
-function setup(over: { identity?: () => Promise<{ teamId: string; agentId: string; taskId: string } | null>; failDelete?: boolean } = {}) {
+function setup(over: { identity?: (userId: string) => Promise<{ teamId: string; agentId: string; taskId: string } | null>; failDelete?: boolean } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), "dc-"));
   dirs.push(dir);
   const file = path.join(dir, "metadata.db");
@@ -41,8 +41,8 @@ function setup(over: { identity?: () => Promise<{ teamId: string; agentId: strin
   const service = new DeviceCaptureService({
     store,
     sink,
-    resolveIdentity: async () => {
-      const i = await (over.identity ?? (async () => ({ teamId: "team-1", agentId: "agent-1", taskId: "default" })))();
+    resolveIdentity: async (userId) => {
+      const i = await (over.identity ?? (async () => ({ teamId: "team-1", agentId: "agent-1", taskId: "default" })))(userId);
       return i ? { teamId: i.teamId, identity: i, reason: null } : { teamId: null, identity: null, reason: "no_team" };
     },
     afterL0: async (n) => void notified.push(n),
@@ -760,6 +760,24 @@ describe("the reply and the background drain", () => {
     await h.service.settle();
   });
 
+  it("an owner whose turns cannot be written does not make another owner's turns wait for the next drain", async () => {
+    let known = false;
+    const h = setup({ identity: async (userId) => (known && userId === B.userId ? { teamId: "t", agentId: "a", taskId: "default" } : null) });
+    await h.service.ingest(A, turns(100));
+    await h.service.ingest(B, turns(200));
+    expect(h.l0.size).toBe(0);
+    known = true;
+    expect(await h.service.retryPending()).toBe(200);
+    expect(h.l0.size).toBe(400);
+  }, 60_000);
+
+  it("a sequence number past the safe integer range is refused", async () => {
+    const h = setup();
+    const big = 2 ** 53;
+    const row = { ...claudeExchange(1, "ag1", "q", "a")[1]!, seq: big };
+    await expect(h.service.ingest(A, batch("big", big, big, [row], [mark("t1", "ag1", big)]))).rejects.toMatchObject({ code: "bad_request" });
+  });
+
   it("the batch log line carries the receive measurements when the HTTP layer gives them", async () => {
     const h = setup();
     await h.replyOnly(A, batch("b1", 1, 3, claudeExchange(1, "ag1", "q", "a")), { wireBytes: 10, decodedBytes: 40, receiveMs: 7 });
@@ -840,6 +858,44 @@ describe("the timeline of a turn", () => {
     expect(await service.buildTimelines()).toBe(1);
     expect(store.itemsOf(store.turnsOf("user-a", 10, 0)[0]!)).toEqual(before);
     store.close();
+  });
+
+  it("a late reply that comes while its turn's L0 is being written is not lost", async () => {
+    const h = setup();
+    const write = h.sink.upsert.bind(h.sink);
+    let release!: () => void;
+    let parked!: () => void;
+    const atGate = new Promise<void>((r) => (parked = r));
+    const gate = new Promise<void>((r) => (release = r));
+    let first = true;
+    h.sink.upsert = async (records) => {
+      if (first) {
+        first = false;
+        parked();
+        await gate;
+      }
+      return write(records);
+    };
+    await h.replyOnly(A, batch("b1", 1, 1, [claudeReq(1, "x1", "question one")], [mark("t1", "ag1", 1)]));
+    await atGate;
+    // The L0 of turn 1 is being written from its old items when its reply arrives.
+    await h.replyOnly(A, batch("b2", 2, 2, [claudeRes(2, "x1", "answer one")]));
+    release();
+    await h.service.settle();
+    expect(kinds(itemsOfTurn(h, "user-a", "t1"))).toContain("assistant_message:answer one");
+    expect(l0Texts(h.l0)).toEqual(["assistant:answer one", "user:question one"]);
+  });
+
+  it("retention takes an expired turn's late reply with it, so a kept turn never shows it", async () => {
+    const h = setup();
+    const old = T0 - 130 * DAY;
+    // Turn 1 (expired) asks x1 at seq 1; its reply comes at seq 4, inside turn 2's range, and has a recent time.
+    const rows = [{ ...claudeReq(1, "x1", "old question"), t: old }, claudeReq(2, "x2", "new question"), claudeRes(3, "x2", "new answer"), claudeRes(4, "x1", "old answer")];
+    await h.service.ingest(A, batch("b1", 1, 4, rows, [mark("t1", "ag1", 1, { ended_at: old + 1000 }), mark("t2", "ag1", 4)]));
+    expect((await h.service.runRetention()).turns).toBe(1);
+    const exported = (await h.service.exportAll("user-a", READ_ALL, { offset: 0 })).lines.map((l) => JSON.parse(l) as { turn_id: string; rows: { seq: number }[] });
+    expect(Object.fromEntries(exported.map((t) => [t.turn_id, t.rows.map((r) => r.seq)]))).toEqual({ t2: [2, 3] });
+    expect(h.store.countRows("dev-a")).toBe(2);
   });
 
   it("retention removes a turn's items with the turn", async () => {

@@ -277,6 +277,56 @@ describe("the team and identity of a turn", () => {
   });
 });
 
+describe("a session default with a task, an archived team and a changed team", () => {
+  const withTaskDefault = (w: World) => w.meta.userSessionDefault.set(w.user, { user_id: w.user, session_id: w.user, team_id: w.team, agent_id: w.agent.agent_id, task_id: w.taskA });
+
+  it("a turn whose task claim is refused does not take the session default's task", async () => {
+    const w = await world();
+    await withTaskDefault(w);
+    clock(T_BIND);
+    await bind(w, "sess-ag1", w.taskA);
+    const h = build(w);
+    await h.upload(turns(1, { mark: { task_id: w.taskB } }));
+    expect(turnsOf(h, w.user)[0]).toMatchObject({ taskId: null, resolved: true });
+    expect(rowsOf(h).length).toBeGreaterThan(0);
+    expect(rowsOf(h).every((r) => r.taskId === "default" && r.agentId === w.agent.agent_id)).toBe(true);
+  });
+
+  it("a mark with an explicit null task does not take the session default's task", async () => {
+    const w = await world();
+    await withTaskDefault(w);
+    const h = build(w);
+    await h.upload(turns(1, { mark: { task_id: null } }));
+    expect(rowsOf(h).length).toBeGreaterThan(0);
+    expect(rowsOf(h).every((r) => r.taskId === "default")).toBe(true);
+  });
+
+  it("a session default in an archived team is not used", async () => {
+    const w = await world();
+    const second = await secondTeam(w, true);
+    await w.meta.userSessionDefault.set(w.user, { user_id: w.user, session_id: w.user, team_id: second.team, agent_id: second.agent!.agent_id, task_id: "default" });
+    await w.store.updateTeam(second.team, { status: "archived" });
+    const h = build(w);
+    await h.upload(turns(1));
+    expect(turnsOf(h, w.user)[0]).toMatchObject({ teamId: w.team });
+    expect(rowsOf(h).length).toBeGreaterThan(0);
+    expect(rowsOf(h).every((r) => r.teamId === w.team && r.agentId === w.agent.agent_id)).toBe(true);
+  });
+
+  it("a turn stored under one team keeps waiting when the user's default moves to another team", async () => {
+    const w = await world();
+    await w.store.deleteAgents([w.agent.agent_id]);
+    const h = build(w, { panelUrl: "" });
+    await h.upload(turns(1));
+    expect(turnsOf(h, w.user)[0]).toMatchObject({ teamId: w.team });
+    expect(h.l0.size).toBe(0);
+    const second = await secondTeam(w, true);
+    await w.meta.userSessionDefault.set(w.user, { user_id: w.user, session_id: w.user, team_id: second.team, agent_id: second.agent!.agent_id, task_id: "default" });
+    await h.service.retryPending();
+    expect(h.l0.size).toBe(0);
+  });
+});
+
 describe("the default agent", () => {
   const caller = { userKey: "key-of-u1", serviceId: "svc" };
 

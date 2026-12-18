@@ -9,6 +9,7 @@
  */
 
 import type {
+  AnyBulkWriteOperation,
   MongoClient,
   Db,
   Collection,
@@ -1461,16 +1462,28 @@ export class MongoMetadataStore implements IMetadataStore {
    * real bind, so a turn before it gets no task instead of a wrong one. A session with a history row is left alone.
    */
   private async seedTaskSessionBinds(): Promise<void> {
+    // The lookup by session id needs its index before the seed, or each upsert scans the history.
+    await this.ensureIndex("meta_task_session_binds", { session_id: 1, user_id: 1, bound_from: 1 });
     const binds = this.col("meta_task_session_binds");
     const sessions = this.col("meta_task_sessions").find({}, { projection: { _id: 0, session_id: 1, user_id: 1, team_id: 1, task_id: 1, updated_at: 1 } });
+    // One round trip per 1000 sessions, not one per session.
+    let ops: AnyBulkWriteOperation[] = [];
+    const flush = async () => {
+      if (ops.length > 0) await binds.bulkWrite(ops, { ordered: false });
+      ops = [];
+    };
     for await (const d of sessions) {
       const r = d as Document;
-      await binds.updateOne(
-        { session_id: r.session_id } as Document,
-        { $setOnInsert: { session_id: r.session_id, user_id: r.user_id, team_id: r.team_id, task_id: r.task_id, bound_from: Date.parse(String(r.updated_at)), bound_to: null } },
-        { upsert: true },
-      );
+      ops.push({
+        updateOne: {
+          filter: { session_id: r.session_id },
+          update: { $setOnInsert: { session_id: r.session_id, user_id: r.user_id, team_id: r.team_id, task_id: r.task_id, bound_from: Date.parse(String(r.updated_at)), bound_to: null } },
+          upsert: true,
+        },
+      });
+      if (ops.length >= 1000) await flush();
     }
+    await flush();
   }
 
   async sessionBindingAt(sessionId: string, userId: string, atMs: number): Promise<{ task_id: string; team_id: string } | null> {

@@ -14,6 +14,7 @@ import type { LangfuseSender } from "./langfuse-export.js";
 import type { IdentityResult, TaskClaim } from "./identity.js";
 import type { Provisioner } from "./default-agent.js";
 import { readScope, type ReadAccessDeps, type ReadScope, type Viewer } from "./read-access.js";
+import { DEFAULT_TASK_SENTINEL } from "../metadata/types.js";
 import { DeviceCaptureStore, LANGFUSE_MAX_TRIES, packRow, type CaptureRow, type CaptureTurnMark, type TurnRecord } from "./store.js";
 
 export type { CaptureRow, CaptureTurnMark } from "./store.js";
@@ -104,7 +105,8 @@ const MAX_REPLY_BYTES = 8 * 1024 * 1024;
 /** A remote URL or a folder path; longer values are not real. */
 const MAX_GIT_VALUE = 2048;
 
-const isInt = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0;
+/** Safe integers only: past 2^53 `n + 1 === n`, and the stream cursor walk in the store would never end. */
+const isInt = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 
 function validate(b: CaptureBatch): void {
   const bad = (why: string): never => {
@@ -207,17 +209,17 @@ export class DeviceCaptureService {
     await this.buildTimelines();
     await this.resolveTurns();
     let done = 0;
-    let unresolved = 0;
+    let last: TurnRecord | null = null;
     const withoutIdentity = new Map<string, { userId: string; reason: string; turns: number }>();
     try {
       for (;;) {
-        const page = this.d.store.turnsWithoutL0(200, unresolved);
+        const page = this.d.store.turnsWithoutL0(200, last);
         if (page.length === 0) break;
         for (const turn of page) {
           if (await this.writeL0(turn, withoutIdentity).catch((e: Error) => (this.d.log.warn(`device-capture: L0 of a turn failed: ${e.name}`), false))) done += 1;
-          else unresolved += 1;
           await new Promise<void>((r) => setImmediate(r));
         }
+        last = page.at(-1)!;
       }
     } finally {
       for (const n of withoutIdentity.values()) this.d.log.warn(`device-capture: no L0 identity user=${n.userId} reason=${n.reason} turns=${n.turns}`);
@@ -420,7 +422,8 @@ export class DeviceCaptureService {
     const { store, sink } = this.d;
     // Another caller may have finished this turn since the list was read.
     if (store.isL0Done(turn)) return false;
-    const who = await this.identityOf(turn.userId, turn.taskId ? turn.teamId : null);
+    // The turn's stored team is where its history lives: its L0 goes there or waits, never into another team.
+    const who = await this.identityOf(turn.userId, turn.teamId);
     if (!who.identity) {
       const reason = who.reason ?? "unknown";
       const n = without.get(`${turn.userId}\u0000${reason}`) ?? { userId: turn.userId, reason, turns: 0 };
@@ -428,8 +431,8 @@ export class DeviceCaptureService {
       without.set(`${turn.userId}\u0000${reason}`, n);
       return false;
     }
-    // A checked task of the turn is its task; otherwise the task of the identity (the session default's, or none).
-    const identity = turn.taskId ? { ...who.identity, taskId: turn.taskId } : who.identity;
+    // A checked task of the turn is its task; a turn without one carries no task.
+    const identity = { ...who.identity, taskId: turn.taskId ?? DEFAULT_TASK_SENTINEL };
     const messages: { role: "user" | "assistant"; content: string }[] = [];
     let human = "";
     for (const item of store.itemsOf(turn)) {
@@ -451,7 +454,8 @@ export class DeviceCaptureService {
       );
     }
     const total = messages.filter((m) => m.role === "user").length;
-    store.setL0(turn, messages.map((_, i) => l0Id(turn.deviceId, turn.streamId, turn.sessionId, turn.turnId, i)), total);
+    // A late reply that reopened the turn meanwhile leaves it pending: the next pass writes it with the reply.
+    if (!store.setL0(turn, messages.map((_, i) => l0Id(turn.deviceId, turn.streamId, turn.sessionId, turn.turnId, i)), total)) return false;
     // A turn written again (a late reply reopened it) tells the pipeline only the rounds it did not tell before.
     const rounds = total - turn.l0Rounds;
     if (rounds > 0) await this.d.afterL0?.({ sessionId: turn.sessionId, teamId: identity.teamId, agentId: identity.agentId, userId: turn.userId, rounds }).catch(() => undefined);

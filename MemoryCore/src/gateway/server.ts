@@ -294,7 +294,8 @@ export async function parseJsonBody<T>(
     source.on("data", (chunk: Buffer) => {
       if (aborted) return;
       received += chunk.length;
-      const limit = source === req ? maxBytes : maxDecodedBytes;
+      // A plain body is wire and decoded bytes at once: both limits hold.
+      const limit = source === req ? Math.min(maxBytes, maxDecodedBytes) : maxDecodedBytes;
       if (received > limit) {
         aborted = true;
         reject(new PayloadTooLargeError(limit));

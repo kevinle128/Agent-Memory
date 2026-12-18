@@ -74,7 +74,9 @@ export function createIdentityResolver(getMeta: () => Promise<IdentityMeta>, log
     const meta = await getMeta();
     const def = await meta.userSessionDefault.get(userId, userId);
     if (!def || (inTeam && def.team_id !== inTeam)) return null;
-    // The default is checked when it is set, not when a team or agent changes later: membership and access are read now.
+    // The default is checked when it is set, not when a team or agent changes later: the team, membership and access are read now.
+    const team = await meta.getTeamById(def.team_id);
+    if (!team || team.status !== "active") return null;
     const member = await meta.getTeamMember(def.team_id, userId);
     if (!member || member.status !== "active") return null;
     const agent = await meta.getAgentById(def.agent_id);
@@ -102,7 +104,7 @@ export function createIdentityResolver(getMeta: () => Promise<IdentityMeta>, log
       return { taskId: null, teamId: null, refused: true };
     },
 
-    /** `taskTeamId` is the team of the turn's checked task, or null for a turn with no task. */
+    /** `taskTeamId` is the team of the turn's checked task or the team the turn is stored under, or null when none is known. */
     async resolve(userId: string, taskTeamId: string | null): Promise<IdentityResult> {
       const meta = await getMeta();
       if (taskTeamId) {
@@ -114,8 +116,9 @@ export function createIdentityResolver(getMeta: () => Promise<IdentityMeta>, log
         const agent = await newestAgent(taskTeamId, userId);
         return agent ? withAsset(taskTeamId, agent.agent_id, DEFAULT_TASK_SENTINEL) : noIdentity(taskTeamId, "no_agent");
       }
+      // A turn without a checked task carries no task: the default's task is not the binding at the turn's end.
       const def = await validDefault(userId, null);
-      if (def) return withAsset(def.team_id, def.agent_id, def.task_id);
+      if (def) return withAsset(def.team_id, def.agent_id, DEFAULT_TASK_SENTINEL);
       const teams = await activeTeams(userId);
       if (teams.length === 0) return noIdentity(null, "no_team");
       if (teams.length > 1) return noIdentity(null, "several_teams");

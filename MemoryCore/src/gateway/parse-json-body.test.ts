@@ -69,6 +69,13 @@ describe("the capture body limits", () => {
     expect((await post(body, { "content-encoding": "gzip" })).status).toBe(413);
   });
 
+  it("a plain capture body between the decoded and the wire limit gets 413", async () => {
+    const { post } = await serve({ wire: 100_000, decoded: 10_000 });
+    const body = json("a".repeat(50_000));
+    expect((await post(body)).status).toBe(413);
+    expect((await post(gzipSync(body), { "content-encoding": "gzip" })).status).toBe(413);
+  });
+
   it("a non-capture route keeps its single limit", async () => {
     const { post } = await serve({ wire: 10_000 });
     // Without a decoded limit the wire limit also holds after inflation.
