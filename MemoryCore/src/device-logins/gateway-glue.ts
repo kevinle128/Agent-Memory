@@ -231,7 +231,7 @@ export class DeviceGateway {
           const d = await deviceScoped();
           if (!d) return;
           const r = service.assign(d.deviceId, effectiveUser, tool);
-          if (r.kind === "none") return ok({ result: "none", tool, earliest_reset_at: r.earliestResetAt });
+          if (r.kind === "none") return ok({ result: "none", tool, earliest_reset_at: r.earliestResetAt, reason: r.reason });
           service.sendUse(d.deviceId, tool, r.account, r.deliveryId);
           return ok(useData(tool, r.account, r.deliveryId));
         }

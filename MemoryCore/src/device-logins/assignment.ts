@@ -27,6 +27,7 @@
  */
 
 import type { DeviceLoginProvider } from "./login-blob.js";
+import type { NoneReason } from "./messages.js";
 import { accountExhausted, accountUsage, accountUserLimitReached, accountWeeklyResetAt } from "./pool-accounts.js";
 import type { DeviceLoginStore, LoginAccount } from "./store.js";
 
@@ -34,7 +35,10 @@ export type AssignResult =
   /** `deliveryId` is set when the device must move; the device confirms with it. Absent when it already uses the account. */
   | { kind: "use"; account: LoginAccount; deliveryId?: string }
   /** No account has quota; the earliest reset time among the pool's usable-but-exhausted accounts. */
-  | { kind: "none"; earliestResetAt: number | null };
+  | { kind: "none"; earliestResetAt: number | null; reason: NoneReason };
+
+/** How long an account the provider refused stays away from the device that reported it. */
+export const REFUSAL_MS = 6 * 60 * 60 * 1000;
 
 export type MoveFailure = "account_not_found" | "account_disabled" | "account_needs_login" | "no_permission" | "account_user_limit";
 
@@ -63,6 +67,17 @@ export class AccountAssigner {
   /** `usable` for a given user: a user who is not a service member also needs the account to be below its User limit. */
   usableFor(a: LoginAccount, userId: string, nowMs = this.now()): boolean {
     return this.usable(a, nowMs) && (this.isService(userId) || !accountUserLimitReached(a, nowMs));
+  }
+
+  /** Keeps the account away from this device alone. A report of one device never changes what another device may use. */
+  refuse(deviceId: string, tool: DeviceLoginProvider, accountId: string): void {
+    const nowMs = this.now();
+    this.store.addRefusal(deviceId, tool, accountId, nowMs + REFUSAL_MS, nowMs);
+  }
+
+  /** The provider refused this account for this device and the refusal has not ended. */
+  isRefused(deviceId: string, tool: DeviceLoginProvider, accountId: string): boolean {
+    return this.store.refusedAccounts(deviceId, tool, this.now()).has(accountId);
   }
 
   isService(userId: string): boolean {
@@ -123,18 +138,19 @@ export class AccountAssigner {
   assign(deviceId: string, ownerUserId: string, tool: DeviceLoginProvider): AssignResult {
     const nowMs = this.now();
     const accounts = this.store.listAccountsOf(ownerUserId).filter((a) => a.provider === tool);
-    const usable = accounts.filter((a) => this.usableFor(a, ownerUserId, nowMs));
+    const refused = this.store.refusedAccounts(deviceId, tool, nowMs);
+    const usable = accounts.filter((a) => this.usableFor(a, ownerUserId, nowMs) && !refused.has(a.id));
 
     const pending = this.store.getPendingMove(deviceId, tool);
     // An admin's move may target an Exhausted account (the provider decides), so it is checked like `move`.
     const target = pending && (pending.manual
-      ? accounts.find((a) => a.id === pending.accountId && !this.moveFailure(a) && !this.blockedByUserLimit(a, ownerUserId, nowMs))
+      ? accounts.find((a) => a.id === pending.accountId && !refused.has(a.id) && !this.moveFailure(a) && !this.blockedByUserLimit(a, ownerUserId, nowMs))
       : usable.find((a) => a.id === pending.accountId));
     if (target) return { kind: "use", account: target, ...this.decide(deviceId, tool, target, pending.manual) };
 
     const used = this.store.getAssignments(deviceId).find((r) => r.tool === tool);
     // A bound device keeps an account whose refresh is pending: moving it would not help if the refresh works.
-    const keep = used && accounts.find((a) => a.id === used.accountId
+    const keep = used && accounts.find((a) => a.id === used.accountId && !refused.has(a.id)
       && this.servable(a, nowMs) && (this.isService(ownerUserId) || !accountUserLimitReached(a, nowMs)));
     if (keep) return { kind: "use", account: keep, ...this.decide(deviceId, tool, keep, false) };
 
@@ -151,7 +167,12 @@ export class AccountAssigner {
       const weeklyReset = this.blockedByUserLimit(a, ownerUserId, nowMs) ? accountWeeklyResetAt(a, nowMs) : null;
       return weeklyReset === null ? [] : [weeklyReset];
     });
-    return { kind: "none", earliestResetAt: resets.length > 0 ? Math.min(...resets) : null };
+    const earliestResetAt = resets.length > 0 ? Math.min(...resets) : null;
+    // An account that only the refusal keeps from this device is the reason when nothing else is left.
+    const reason: NoneReason = accounts.some((a) => refused.has(a.id) && this.usableFor(a, ownerUserId, nowMs))
+      ? "refused"
+      : earliestResetAt !== null ? "exhausted" : "none_usable";
+    return { kind: "none", earliestResetAt, reason };
   }
 
   /**
@@ -164,7 +185,8 @@ export class AccountAssigner {
     const nowMs = this.now();
     const used = this.store.getAssignments(deviceId).find((r) => r.tool === tool);
     if (!used || used.manual || this.store.getPendingMove(deviceId, tool)) return null;
-    const own = this.store.listAccountsOf(userId).filter((a) => a.provider === tool && a.ownerUserId === userId && this.usable(a, nowMs));
+    const refused = this.store.refusedAccounts(deviceId, tool, nowMs);
+    const own = this.store.listAccountsOf(userId).filter((a) => a.provider === tool && a.ownerUserId === userId && this.usable(a, nowMs) && !refused.has(a.id));
     if (own.length === 0 || own.some((a) => a.id === used.accountId)) return null;
     // A Device bound to an account that left the pool is the business of `assign`, not of this preference.
     const current = this.store.getAccount(used.accountId);
@@ -174,20 +196,25 @@ export class AccountAssigner {
     return { kind: "use", account: chosen, ...this.decide(deviceId, tool, chosen, false) };
   }
 
-  /** The accounts an automatic choice may give this user for the Client Type now. */
-  usableAccountsFor(userId: string, tool: DeviceLoginProvider): LoginAccount[] {
+  /**
+   * The accounts an automatic choice may give this user for the Client Type now. With a device, the accounts
+   * the provider refused for that device are left out; without one the shared list is returned.
+   */
+  usableAccountsFor(userId: string, tool: DeviceLoginProvider, deviceId?: string): LoginAccount[] {
     const nowMs = this.now();
-    return this.store.listAccountsOf(userId).filter((a) => a.provider === tool && this.usableFor(a, userId, nowMs));
+    const refused = deviceId === undefined ? new Set<string>() : this.store.refusedAccounts(deviceId, tool, nowMs);
+    return this.store.listAccountsOf(userId).filter((a) => a.provider === tool && this.usableFor(a, userId, nowMs) && !refused.has(a.id));
   }
 
   /**
    * The Exhausted account that serves the user for the Client Type and frees up first, or null. Pushing it to a
    * Device makes the provider refuse the user.
    */
-  exhaustedFallbackFor(userId: string, tool: DeviceLoginProvider): LoginAccount | null {
+  exhaustedFallbackFor(userId: string, tool: DeviceLoginProvider, deviceId: string): LoginAccount | null {
     const nowMs = this.now();
+    const refused = this.store.refusedAccounts(deviceId, tool, nowMs);
     const exhausted = this.store.listAccountsOf(userId)
-      .filter((a) => a.provider === tool && !this.moveFailure(a) && !a.tokenRejected && accountExhausted(a, nowMs));
+      .filter((a) => a.provider === tool && !this.moveFailure(a) && !a.tokenRejected && !refused.has(a.id) && accountExhausted(a, nowMs));
     const resetOf = (a: LoginAccount) => (a.exhaustedUntilMs > 0 ? a.exhaustedUntilMs : Number.POSITIVE_INFINITY);
     return exhausted.sort((x, y) => resetOf(x) - resetOf(y) || x.id.localeCompare(y.id))[0] ?? null;
   }
@@ -216,6 +243,8 @@ export class AccountAssigner {
     if (failure) return { ok: false, reason: failure };
     // An account above its User limit is kept for service members, who cannot switch by hand.
     if (this.blockedByUserLimit(account, userId, this.now())) return { ok: false, reason: "account_user_limit" };
+    // An admin's own choice ends the refusal of this account for this device.
+    this.store.clearRefusals(account.id, { deviceId, tool });
     return { ok: true, account, ...this.decide(deviceId, tool, account, true) };
   }
 }

@@ -179,7 +179,7 @@ describe("none available", () => {
     t.exhaust("claude:a@x.com", t.clock.now + 3 * HOUR);
     t.exhaust("claude:b@x.com", t.clock.now + 2 * HOUR);
     const r = t.assigner.assign("m1", t.OWNER, "claude");
-    expect(r).toEqual({ kind: "none", earliestResetAt: t.clock.now + 2 * HOUR });
+    expect(r).toEqual({ kind: "none", earliestResetAt: t.clock.now + 2 * HOUR, reason: "exhausted" });
     expect(t.store.getAssignments("m1")).toMatchObject([{ accountId: "claude:a@x.com" }]);
     expect(t.store.getPendingMoves("m1")).toEqual([]);
   });
@@ -201,7 +201,7 @@ describe("none available", () => {
   it("answers none without a reset time when the pool has no account for the tool", async () => {
     const t = await build();
     t.device("m1");
-    expect(t.assigner.assign("m1", t.OWNER, "agy")).toEqual({ kind: "none", earliestResetAt: null });
+    expect(t.assigner.assign("m1", t.OWNER, "agy")).toEqual({ kind: "none", earliestResetAt: null, reason: "none_usable" });
   });
 
   it("ignores accounts that are disabled or need a login when it reports the earliest reset", async () => {
@@ -212,7 +212,7 @@ describe("none available", () => {
     t.exhaust("claude:a@x.com", t.clock.now + 5 * HOUR);
     t.exhaust("claude:b@x.com", t.clock.now + HOUR);
     t.disable("claude:b@x.com");
-    expect(t.assigner.assign("m1", t.OWNER, "claude")).toEqual({ kind: "none", earliestResetAt: t.clock.now + 5 * HOUR });
+    expect(t.assigner.assign("m1", t.OWNER, "claude")).toEqual({ kind: "none", earliestResetAt: t.clock.now + 5 * HOUR, reason: "exhausted" });
   });
 });
 
@@ -610,7 +610,7 @@ describe("the exhausted fallback for a device above the User limit", () => {
     t.exhaust(MARKED, t.clock.now + HOUR);
     t.exhaust(LATER, t.clock.now + 2 * HOUR);
     t.setAccount(MARKED, { last_error: rejectedMarker("old-token") });
-    expect(t.assigner.exhaustedFallbackFor(t.OWNER, "claude")?.id).toBe(LATER);
+    expect(t.assigner.exhaustedFallbackFor(t.OWNER, "claude", "m1")?.id).toBe(LATER);
   });
 
   it("finds none when the only exhausted account is marked as refused", async () => {
@@ -618,6 +618,6 @@ describe("the exhausted fallback for a device above the User limit", () => {
     await t.add(MARKED);
     t.exhaust(MARKED, t.clock.now + HOUR);
     t.setAccount(MARKED, { last_error: rejectedMarker("old-token") });
-    expect(t.assigner.exhaustedFallbackFor(t.OWNER, "claude")).toBeNull();
+    expect(t.assigner.exhaustedFallbackFor(t.OWNER, "claude", "m1")).toBeNull();
   });
 });

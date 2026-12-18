@@ -117,6 +117,8 @@ export class DeviceLoginService {
 
   /** Resumes stored leases, arms every pool account and acts on refreshes that came due while Core was down. */
   async start(): Promise<void> {
+    // Refusals of accounts that left the pool while Core was stopped, and the ended ones, are dropped.
+    this.store.pruneRefusals(this.store.listAccounts().map((a) => a.id), Date.now());
     this.coordinator.restore();
     await this.syncPool();
     await this.coordinator.reconcile();
@@ -145,6 +147,8 @@ export class DeviceLoginService {
     const seen = new Set<string>();
     for (const account of accounts) {
       seen.add(account.id);
+      // An admin who turns the account off ends the refusals of devices: turned on again, it is a fresh account for them.
+      if (!account.enabled) this.store.clearRefusals(account.id);
       const known = this.knownVersions.get(account.id);
       if (known !== undefined && known !== account.version) {
         if (account.tokenVersion > known) {
@@ -183,6 +187,7 @@ export class DeviceLoginService {
       if (seen.has(id)) continue;
       this.knownVersions.delete(id);
       this.reassignSent.delete(id);
+      this.store.clearRefusals(id);
       this.store.clearPending(id);
       await this.keys.disarm(id).catch(() => {});
       this.moveBindingsOff(id);
@@ -195,6 +200,14 @@ export class DeviceLoginService {
     if (account.accessExpiresAtMs > 0 && account.enabled && account.state !== "needs_login") {
       this.store.setPending(account.id, account.accessExpiresAtMs - this.config.refreshLeadMs);
     } else this.store.clearPending(account.id);
+  }
+
+  /**
+   * The pool changed an account (called by the metadata service at the write). An account that was turned off or
+   * removed ends the refusals of every device for it, whether or not a sweep saw the change.
+   */
+  onAccountChanged(change: { accountId: string; account: { enabled: boolean } | null }): void {
+    if (change.account === null || !change.account.enabled) this.store.clearRefusals(change.accountId);
   }
 
   /** Takes over an authenticated upgrade request. */
@@ -364,8 +377,13 @@ export class DeviceLoginService {
           conn.send({ type: "account-state", account: account.id, state: "needs_login" });
           return;
         }
-        this.log.info(`device-logins: token refusal reported account=${account.id} device=${conn.deviceId}`);
-        await this.pool.reportRefusal(account.id);
+        this.log.info(`device-logins: token refusal reported account=${account.id} device=${conn.deviceId} reason=${msg.reason ?? "none"}`);
+        // A reason moves this device alone; the shared state changes only through Core's own check (401), never on a device's word.
+        if (msg.reason) {
+          this.assigner.refuse(conn.deviceId, msg.tool, account.id);
+          this.moveOffUnserved(conn.deviceId, conn.userId, msg.tool, account.id, `refused-${msg.reason}`);
+        }
+        if (msg.reason === undefined || msg.reason === "unauthorized") await this.pool.reportRefusal(account.id);
         return;
       }
       case "ack":
@@ -379,7 +397,7 @@ export class DeviceLoginService {
         return;
       case "assign": {
         const result = this.assign(conn.deviceId, conn.userId, msg.tool);
-        if (result.kind === "none") conn.send({ type: "assign-none", tool: msg.tool, earliest_reset_at: result.earliestResetAt, request_id: msg.request_id });
+        if (result.kind === "none") conn.send({ type: "assign-none", tool: msg.tool, earliest_reset_at: result.earliestResetAt, reason: result.reason, request_id: msg.request_id });
         else this.sendUse(conn.deviceId, msg.tool, result.account, result.deliveryId, msg.request_id);
         return;
       }
@@ -509,7 +527,7 @@ export class DeviceLoginService {
 
   /** The assignment of a device for a tool. Nothing is assigned for a Client Type the device does not have installed. */
   assign(deviceId: string, ownerUserId: string, tool: ToolName): AssignResult {
-    if (!this.toolsOf(deviceId).includes(tool)) return { kind: "none", earliestResetAt: null };
+    if (!this.toolsOf(deviceId).includes(tool)) return { kind: "none", earliestResetAt: null, reason: "none_usable" };
     return this.assigner.assign(deviceId, ownerUserId, tool);
   }
 
@@ -539,7 +557,9 @@ export class DeviceLoginService {
     for (const p of this.store.getPendingMoves(deviceId)) {
       if (!this.toolsOf(deviceId).includes(p.tool)) continue;
       const mine = this.served(p.accountId, userId);
-      if (p.manual) {
+      // A choice the provider refused for this device is chosen again, also when an admin made it.
+      const refused = mine !== null && this.assigner.isRefused(deviceId, p.tool, mine.id);
+      if (p.manual && !refused) {
         const failure = mine
           ? this.assigner.moveFailure(mine) ?? (this.assigner.blockedByUserLimit(mine, userId) ? "account_user_limit" : null)
           : "account_not_found";
@@ -547,12 +567,12 @@ export class DeviceLoginService {
           this.store.clearPendingMove(deviceId, p.tool);
           this.registry.send(deviceId, { type: "move-rejected", tool: p.tool, reason: failure ?? "account_not_found" });
         } else this.sendUse(deviceId, p.tool, mine, p.deliveryId);
-      } else if (mine && this.assigner.usableFor(mine, userId)) {
+      } else if (!p.manual && mine && this.assigner.usableFor(mine, userId) && !refused) {
         this.sendUse(deviceId, p.tool, mine, p.deliveryId);
       } else {
         const r = this.assigner.assign(deviceId, userId, p.tool);
         if (r.kind === "use") this.sendUse(deviceId, p.tool, r.account, r.deliveryId);
-        else this.registry.send(deviceId, { type: "assign-none", tool: p.tool, earliest_reset_at: r.earliestResetAt });
+        else this.registry.send(deviceId, { type: "assign-none", tool: p.tool, earliest_reset_at: r.earliestResetAt, reason: r.reason });
       }
     }
   }
@@ -575,6 +595,7 @@ export class DeviceLoginService {
     const pending = this.store.getPendingMove(deviceId, tool);
     const target = pending && this.served(pending.accountId, userId);
     if (!pending || !target) return false;
+    if (this.assigner.isRefused(deviceId, tool, target.id)) return false;
     return pending.manual
       ? this.assigner.moveFailure(target) === null && !this.assigner.blockedByUserLimit(target, userId)
       : this.assigner.usableFor(target, userId);
@@ -585,7 +606,7 @@ export class DeviceLoginService {
     const pending = this.store.getPendingMove(deviceId, tool);
     const target = pending && this.store.getAccount(pending.accountId);
     if (!target || !this.assigner.blockedByUserLimit(target, userId, now) || accountExhausted(target, now)) return false;
-    return this.assigner.usableAccountsFor(userId, tool).length === 0;
+    return this.assigner.usableAccountsFor(userId, tool, deviceId).length === 0;
   }
 
   /** Moves every online device bound to the account off it when the account can no longer serve that device. */
@@ -609,7 +630,7 @@ export class DeviceLoginService {
     if (next.kind === "use") this.sendUse(deviceId, tool, next.account, next.deliveryId);
     else {
       this.store.clearAssignment(deviceId, tool);
-      this.registry.send(deviceId, { type: "assign-none", tool, earliest_reset_at: next.earliestResetAt });
+      this.registry.send(deviceId, { type: "assign-none", tool, earliest_reset_at: next.earliestResetAt, reason: next.reason });
     }
     this.log.info(`device-logins: moved device=${deviceId} tool=${tool} off account=${oldAccountId} reason=${reason} to=${next.kind === "use" ? next.account.id : "none"}`);
   }
@@ -684,9 +705,11 @@ export class DeviceLoginService {
   ): void {
     for (const [tool, id] of Object.entries(accounts ?? {}) as Array<[ToolName, string]>) {
       const a = this.served(id, conn.userId);
-      if (a && a.provider === tool) this.store.setAssignment(conn.deviceId, tool, id, Date.now());
+      // A device that still reports an account the provider refused for it is not bound to it again; it is moved off.
+      const refused = a !== null && a.provider === tool && this.assigner.isRefused(conn.deviceId, tool, id);
+      if (a && a.provider === tool && !refused) this.store.setAssignment(conn.deviceId, tool, id, Date.now());
       // The device keeps a login nobody refreshes while its account is gone or unusable, so it is moved at once.
-      const reason = this.unservedReason(id, conn.userId);
+      const reason = this.unservedReason(id, conn.userId) ?? (refused ? "refused" : null);
       if (reason && this.toolsOf(conn.deviceId).includes(tool) && (!a || a.provider === tool)) {
         this.moveOffUnserved(conn.deviceId, conn.userId, tool, id, reason);
       }
@@ -824,14 +847,14 @@ export class DeviceLoginService {
         if (!device || this.assigner.isService(device.userId)) continue;
         const pending = this.store.getPendingMove(deviceId, tool);
         if (pending && pending.accountId !== account.id && this.pendingStillValid(deviceId, tool, device.userId, pending)) continue;
-        if (this.assigner.usableAccountsFor(device.userId, tool).length > 0) {
+        if (this.assigner.usableAccountsFor(device.userId, tool, deviceId).length > 0) {
           const next = this.assigner.assign(deviceId, device.userId, tool);
           if (next.kind === "use") this.sendUse(deviceId, tool, next.account, next.deliveryId);
           continue;
         }
         // Only a bound Device is parked; a first assignment with no usable account is told none.
         const bound = this.store.getAssignments(deviceId).some((r) => r.tool === tool);
-        const fallback = bound ? this.assigner.exhaustedFallbackFor(device.userId, tool) : null;
+        const fallback = bound ? this.assigner.exhaustedFallbackFor(device.userId, tool, deviceId) : null;
         if (fallback) {
           this.parked.set(`${deviceId}:${tool}`, { deviceId, tool, accountId: fallback.id });
           this.sendUse(deviceId, tool, fallback, this.assigner.moveTo(deviceId, tool, fallback).deliveryId);
@@ -855,13 +878,13 @@ export class DeviceLoginService {
     if (pending.accountId === usedId) return;
     // The confirmed account must still have a working login, or the Device is told none.
     const used = usedId ? this.served(usedId, userId) : null;
-    if (used && !this.assigner.moveFailure(used)) {
+    if (used && !this.assigner.moveFailure(used) && !this.assigner.isRefused(deviceId, tool, used.id)) {
       this.sendUse(deviceId, tool, used, this.assigner.moveTo(deviceId, tool, used).deliveryId);
       return;
     }
     const r = this.assigner.assign(deviceId, userId, tool);
     if (r.kind === "use") this.sendUse(deviceId, tool, r.account, r.deliveryId);
-    else this.registry.send(deviceId, { type: "assign-none", tool, earliest_reset_at: r.earliestResetAt });
+    else this.registry.send(deviceId, { type: "assign-none", tool, earliest_reset_at: r.earliestResetAt, reason: r.reason });
   }
 
   /**
@@ -871,7 +894,7 @@ export class DeviceLoginService {
   private pendingStillValid(deviceId: string, tool: ToolName, userId: string, pending: { accountId: string; manual: boolean }): boolean {
     if (this.parked.get(`${deviceId}:${tool}`)?.accountId === pending.accountId) return true;
     const dest = this.store.getAccount(pending.accountId);
-    if (!dest) return false;
+    if (!dest || this.assigner.isRefused(deviceId, tool, dest.id)) return false;
     if (pending.manual) return !this.assigner.moveFailure(dest) && !this.assigner.blockedByUserLimit(dest, userId);
     return this.assigner.usableFor(dest, userId);
   }
@@ -889,7 +912,7 @@ export class DeviceLoginService {
         this.parked.delete(key);
         continue;
       }
-      if (!this.registry.isOnline(p.deviceId, now) || this.assigner.usableAccountsFor(device.userId, p.tool).length === 0) continue;
+      if (!this.registry.isOnline(p.deviceId, now) || this.assigner.usableAccountsFor(device.userId, p.tool, p.deviceId).length === 0) continue;
       const next = this.assigner.assign(p.deviceId, device.userId, p.tool);
       if (next.kind !== "use") continue;
       this.parked.delete(key);
