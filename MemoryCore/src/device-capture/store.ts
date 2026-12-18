@@ -190,6 +190,8 @@ export class DeviceCaptureStore {
     this.db.exec("CREATE INDEX IF NOT EXISTS device_capture_turns_user_task ON device_capture_turns (user_id, task_id)");
     this.db.exec("CREATE INDEX IF NOT EXISTS device_capture_turns_user_team ON device_capture_turns (user_id, team_id, ended_at)");
     this.db.exec("CREATE INDEX IF NOT EXISTS device_capture_turns_unresolved ON device_capture_turns (ended_at) WHERE complete = 1 AND resolved = 0");
+    this.db.exec("CREATE INDEX IF NOT EXISTS device_capture_turns_agent_end ON device_capture_turns (device_id, stream_id, agent_key, end_seq) WHERE agent_key IS NOT NULL");
+    this.db.exec("CREATE INDEX IF NOT EXISTS device_capture_turns_pid_end ON device_capture_turns (device_id, stream_id, pid, end_seq) WHERE agent_key IS NULL");
     this.db.exec("CREATE INDEX IF NOT EXISTS device_capture_turns_pending_timeline ON device_capture_turns (device_id, stream_id, end_seq) WHERE complete = 1 AND recorded = 1 AND timeline_done = 0");
   }
 
@@ -603,9 +605,13 @@ export class DeviceCaptureStore {
    * late reply never moves to a later turn (see rowsOfTurn).
    */
   deleteRowsBefore(cutoffMs: number): number {
+    // One lookup per key kind, each on an index led by the key, so a row whose key has no turn costs one probe, not a scan of
+    // every later turn in the stream.
     const inTurn = (a: string) =>
-      `EXISTS (SELECT 1 FROM device_capture_turns u WHERE u.device_id = ${a}.device_id AND u.stream_id = ${a}.stream_id AND u.end_seq >= ${a}.seq AND u.start_seq < ${a}.seq
-         AND (u.agent_key = ${a}.agent_key OR (u.agent_key IS NULL AND ${a}.agent_key IS NULL AND u.pid IS ${a}.pid)))`;
+      `(EXISTS (SELECT 1 FROM device_capture_turns u INDEXED BY device_capture_turns_agent_end WHERE u.device_id = ${a}.device_id AND u.stream_id = ${a}.stream_id
+           AND u.agent_key = ${a}.agent_key AND u.end_seq >= ${a}.seq AND u.start_seq < ${a}.seq)
+        OR (${a}.agent_key IS NULL AND EXISTS (SELECT 1 FROM device_capture_turns u INDEXED BY device_capture_turns_pid_end WHERE u.device_id = ${a}.device_id
+           AND u.stream_id = ${a}.stream_id AND u.agent_key IS NULL AND u.pid IS ${a}.pid AND u.end_seq >= ${a}.seq AND u.start_seq < ${a}.seq)))`;
     const sql = `DELETE FROM device_capture_rows AS r WHERE r.t < ? AND NOT ${inTurn("r")}
         AND NOT (r.kind = 'res' AND EXISTS (SELECT 1 FROM device_capture_rows q INDEXED BY device_capture_rows_ex
           WHERE q.device_id = r.device_id AND q.stream_id = r.stream_id AND q.ex = r.ex AND q.kind = 'req' AND q.seq < r.seq AND (q.t >= ? OR ${inTurn("q")})))`;
