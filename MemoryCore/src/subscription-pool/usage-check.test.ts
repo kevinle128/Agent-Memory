@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { SubscriptionQuotaWindow } from "../metadata/types.js";
 import { SubscriptionProviderError } from "./providers/types.js";
 import { RELOGIN_NEEDED } from "./token-refresher.js";
-import { checkAccountUsage, USAGE_CHECK_FAILED } from "./usage-check.js";
+import { checkAccountUsage, rejectedMarker, USAGE_CHECK_FAILED } from "./usage-check.js";
 import { createPoolFixture, fakeAdapter, tokens, usageReading, type PoolFixture } from "./test-support.js";
 
 const MIN = 60 * 1000;
@@ -478,6 +478,153 @@ describe("checkAccountUsage", () => {
       status: "active",
       exhausted_until: null,
       usage_fail_count: 1,
+    });
+  });
+
+  describe("a provider 401", () => {
+    const refuse = (status = 401) => fakeAdapter({ fetchUsage: async () => { throw new SubscriptionProviderError("refused", status === 401, status); } });
+
+    it("marks the refused token and expires it so one refresh runs, keeping the account active", async () => {
+      const account = await fx.addAccount();
+
+      const result = await checkAccountUsage(fx.store, account.account_id, refuse(), 95, NOW);
+
+      expect(result.failed).toBe(true);
+      expect(result.account).toMatchObject({ status: "active", last_error: rejectedMarker(account.access_token), usage_fail_count: 1 });
+      expect(result.account.token_expires_at).toBeLessThanOrEqual(Date.now());
+    });
+
+    it("counts the same refused token again without touching the account further", async () => {
+      const account = await fx.addAccount();
+      await checkAccountUsage(fx.store, account.account_id, refuse(), 95, NOW);
+      const expires = (await fx.store.getSubscriptionAccount(account.account_id))!.token_expires_at;
+
+      const result = await checkAccountUsage(fx.store, account.account_id, refuse(), 95, NOW);
+
+      expect(result.account).toMatchObject({ status: "active", last_error: rejectedMarker(account.access_token), usage_fail_count: 2, token_expires_at: expires });
+    });
+
+    it("needs a new login when the token stored by the refresh is refused too", async () => {
+      const account = await fx.addAccount();
+      await checkAccountUsage(fx.store, account.account_id, refuse(), 95, NOW);
+      await fx.store.updateSubscriptionAccount(account.account_id, { access_token: "access-next", token_expires_at: Date.now() + 60 * MIN });
+
+      const result = await checkAccountUsage(fx.store, account.account_id, refuse(), 95, NOW);
+
+      expect(result.account).toMatchObject({ status: "auth_error", last_error: RELOGIN_NEEDED });
+    });
+
+    it("needs a new login at once when the account has no refresh token", async () => {
+      const account = await fx.addAccount({ refresh_token: "" });
+
+      const result = await checkAccountUsage(fx.store, account.account_id, refuse(), 95, NOW);
+
+      expect(result.account).toMatchObject({ status: "auth_error", last_error: RELOGIN_NEEDED });
+    });
+
+    it("does not set auth_error when two checks of the same token finish in reverse order", async () => {
+      const account = await fx.addAccount();
+      let releaseFirst!: () => void;
+      const gate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+      const first = fakeAdapter({ fetchUsage: async () => { await gate; throw new SubscriptionProviderError("refused", true, 401); } });
+      const slow = checkAccountUsage(fx.store, account.account_id, first, 95, NOW);
+      await checkAccountUsage(fx.store, account.account_id, refuse(), 95, NOW);
+      releaseFirst();
+
+      const result = await slow;
+
+      expect(result.account).toMatchObject({ status: "active", last_error: rejectedMarker(account.access_token) });
+    });
+
+    it("marks the old token and asks to check the stored one when a refresh stored a new token during the call", async () => {
+      const account = await fx.addAccount();
+      const expires = Date.now() + 60 * MIN;
+      const adapter = fakeAdapter({
+        fetchUsage: async () => {
+          await fx.store.updateSubscriptionAccount(account.account_id, { access_token: "access-next", token_expires_at: expires });
+          throw new SubscriptionProviderError("refused", true, 401);
+        },
+      });
+
+      const result = await checkAccountUsage(fx.store, account.account_id, adapter, 95, NOW);
+
+      expect(result.verifyStored).toBe(true);
+      expect(result.account).toMatchObject({ status: "active", last_error: rejectedMarker(account.access_token), token_expires_at: expires });
+    });
+
+    it("only counts the failure when a marker exists and a refresh stored a new token during the call", async () => {
+      const account = await fx.addAccount();
+      await fx.store.updateSubscriptionAccount(account.account_id, { last_error: rejectedMarker("older-token") });
+      const adapter = fakeAdapter({
+        fetchUsage: async () => {
+          await fx.store.updateSubscriptionAccount(account.account_id, { access_token: "access-next" });
+          throw new SubscriptionProviderError("refused", true, 401);
+        },
+      });
+
+      const result = await checkAccountUsage(fx.store, account.account_id, adapter, 95, NOW);
+
+      expect(result.verifyStored).toBeUndefined();
+      expect(result.account).toMatchObject({ status: "active", last_error: rejectedMarker("older-token"), usage_fail_count: 1 });
+    });
+
+    it("clears the marker when the stored token other than the refused one reads fine", async () => {
+      const account = await fx.addAccount();
+      await fx.store.updateSubscriptionAccount(account.account_id, { last_error: rejectedMarker("older-token") });
+
+      const result = await checkAccountUsage(fx.store, account.account_id, fakeAdapter(), 95, NOW);
+
+      expect(result.account.last_error).toBeNull();
+    });
+
+    it("keeps the marker when a check of the refused token reads fine after another check got the 401", async () => {
+      const account = await fx.addAccount();
+      let releaseOk!: () => void;
+      const gate = new Promise<void>((resolve) => { releaseOk = resolve; });
+      const late = fakeAdapter({ fetchUsage: async () => { await gate; return usageReading(); } });
+      const slow = checkAccountUsage(fx.store, account.account_id, late, 95, NOW);
+      await checkAccountUsage(fx.store, account.account_id, refuse(), 95, NOW);
+      releaseOk();
+
+      const result = await slow;
+
+      expect(result.failed).toBe(false);
+      expect(result.account.last_error).toBe(rejectedMarker(account.access_token));
+    });
+
+    it("keeps the marker through a failure that is not a 401", async () => {
+      const account = await fx.addAccount();
+      await checkAccountUsage(fx.store, account.account_id, refuse(), 95, NOW);
+
+      const result = await checkAccountUsage(fx.store, account.account_id, refuse(500), 95, NOW);
+
+      expect(result.account.last_error).toBe(rejectedMarker(account.access_token));
+    });
+
+    it("does not mark an account on a 403", async () => {
+      const account = await fx.addAccount();
+
+      const result = await checkAccountUsage(fx.store, account.account_id, refuse(403), 95, NOW);
+
+      expect(result.account).toMatchObject({ status: "active", last_error: USAGE_CHECK_FAILED });
+    });
+
+    it("keeps re-login needed when a later check fails", async () => {
+      const account = await fx.addAccount();
+      await fx.store.updateSubscriptionAccount(account.account_id, { status: "auth_error", last_error: RELOGIN_NEEDED });
+
+      const result = await checkAccountUsage(fx.store, account.account_id, refuse(500), 95, NOW);
+
+      expect(result.account).toMatchObject({ status: "auth_error", last_error: RELOGIN_NEEDED });
+    });
+
+    it("releases an exhausted account whose reset has passed and writes the marker", async () => {
+      const account = await fx.addAccount();
+      await fx.store.updateSubscriptionAccount(account.account_id, { status: "exhausted", exhausted_until: NOW - 30_000 });
+
+      const result = await checkAccountUsage(fx.store, account.account_id, refuse(), 95, NOW);
+
+      expect(result.account).toMatchObject({ status: "active", exhausted_until: null, last_error: rejectedMarker(account.access_token) });
     });
   });
 });

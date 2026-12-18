@@ -1408,7 +1408,7 @@ for the request timeline, concurrency and deadline behavior. Public member acces
 
 ### POST /v3/internal/meta/subscription-pool/refresh
 
-Body `{ account_id, held_expires_at? }`. Call it after a 401. `held_expires_at` is the `token_expires_at` of the token the proxy used. When the stored token is newer, Core returns it without a provider call; otherwise Core refreshes at once (one provider call for concurrent requests). Result `{ account_id, access_token, provider_account_id, token_expires_at }`. `502 token_refresh_failed` when the refresh fails; a refused refresh token also sets the account to `auth_error` (new login needed).
+Body `{ account_id, held_expires_at? }`. Call it after a 401. `held_expires_at` is the `token_expires_at` of the token the proxy used. When the stored token is newer, Core returns it without a provider call; otherwise Core refreshes at once (one provider call for concurrent requests). Result `{ account_id, access_token, provider_account_id, token_expires_at }`. `502 token_refresh_failed` when the refresh fails; a refused refresh token also sets the account to `auth_error` (new login needed). A call also starts a usage check of the account, at most once per 60 seconds, which decides whether the provider refused the stored token.
 
 ### Subscription pool timers
 

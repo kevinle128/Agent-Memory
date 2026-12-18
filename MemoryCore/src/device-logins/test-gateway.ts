@@ -24,7 +24,7 @@ import type { DeviceLoginConfig } from "./config.js";
 import { DeviceGateway } from "./gateway-glue.js";
 import { deviceIdOf } from "./identity.js";
 import type { ServerMessage } from "./messages.js";
-import type { SubscriptionProviderAdapter } from "../subscription-pool/providers/types.js";
+import { SubscriptionProviderError, type SubscriptionProviderAdapter } from "../subscription-pool/providers/types.js";
 import type { SubscriptionQuotaWindow } from "../metadata/types.js";
 import { poolPortOf, type PoolPort } from "./pool-port.js";
 import { MemoryRefreshKeys, type RefreshKeys } from "./refresh-keys.js";
@@ -63,7 +63,7 @@ export async function runCleanup(): Promise<void> {
   cleanup = [];
 }
 
-export async function setup(opts: { pool?: (real: PoolPort) => PoolPort; keys?: RefreshKeys; config?: Partial<DeviceLoginConfig> } = {}) {
+export async function setup(opts: { pool?: (real: PoolPort) => PoolPort; keys?: RefreshKeys; config?: Partial<DeviceLoginConfig>; devicesRefreshTokens?: boolean } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), "dl-gw-"));
   const file = path.join(dir, "metadata.db");
   const metaStore = new SqliteMetadataStore(file);
@@ -72,12 +72,23 @@ export async function setup(opts: { pool?: (real: PoolPort) => PoolPort; keys?: 
   // What the provider's usage API answers per pool account. An account with no entry makes the usage call fail.
   const usageReadings = new Map<string, SubscriptionQuotaWindow[]>();
   const usageCalls: string[] = [];
+  // An account with a status here makes the usage API answer with it (401: the provider refused the token).
+  const usageStatus = new Map<string, number>();
+  // Every provider refresh call Core made itself. Devices refresh the tokens when `devicesRefreshTokens` is on.
+  const refreshCalls: string[] = [];
   const logs: string[] = [];
   meta.setSubscriptionPoolHooks({
+    devicesRefreshTokens: opts.devicesRefreshTokens,
     adapterFor: (provider) => ({
       provider,
+      refresh: async (refreshToken: string) => {
+        refreshCalls.push(refreshToken);
+        throw new Error("refresh unavailable");
+      },
       fetchUsage: async (_token, _providerAccountId, options) => {
         usageCalls.push(options?.accountId ?? "");
+        const status = usageStatus.get(options?.accountId ?? "");
+        if (status !== undefined) throw new SubscriptionProviderError(`provider returned ${status}`, status === 401, status);
         const windows = usageReadings.get(options?.accountId ?? "");
         if (!windows) throw new Error("usage unavailable");
         return { windows, resetCredits: null };
@@ -286,7 +297,7 @@ export async function setup(opts: { pool?: (real: PoolPort) => PoolPort; keys?: 
   };
   const devices = { a1: dev(keys.a1.key_value), a2: dev(keys.a2.key_value), b1: dev(keys.b1.key_value), c1: dev(keys.c1.key_value), admin: dev(keys.adminDevice.key_value) };
 
-  return { service, store, meta, usageReadings, usageCalls, logs, file, config, keys, userA, userB, userC, teams, devices, port, connect, revoke, api, capture, captureStore, l0, seedLogin, setAccount, setRole, removeMember, account, dev, raw };
+  return { service, store, meta, usageReadings, usageCalls, usageStatus, refreshCalls, logs, file, config, keys, userA, userB, userC, teams, devices, port, connect, revoke, api, capture, captureStore, l0, seedLogin, setAccount, setRole, removeMember, account, dev, raw };
 }
 
 /** A full shared usage window that resets at `resetsAt`, as the provider's usage API reads it. */

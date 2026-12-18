@@ -25,12 +25,14 @@ export interface PoolPort {
   reportQuota(accountId: string, report: SubscriptionQuotaReport): Promise<void>;
   /** Reads the account's usage from the provider (it joins a running check, never a finished one). A thrown error is the same as a failed check. */
   checkUsage(accountId: string): Promise<CheckUsageResult>;
+  /** A device reports a 401 for the account: Core checks the stored token itself (throttled), and the check decides. */
+  reportRefusal(accountId: string): Promise<void>;
   /** The provider answered normally before the reset time. */
   clearExhausted(accountId: string): Promise<void>;
 }
 
 export function poolPortOf(meta: Pick<MetadataService,
-  "storeDeviceRefreshedTokens" | "markSubscriptionAccountNeedsLogin" | "reportSubscriptionAccount" | "clearSubscriptionAccountExhaustion" | "sharedSubscriptionUsageCheck">): PoolPort {
+  "storeDeviceRefreshedTokens" | "markSubscriptionAccountNeedsLogin" | "reportSubscriptionAccount" | "clearSubscriptionAccountExhaustion" | "sharedSubscriptionUsageCheck" | "checkAfterReportedRefusal">): PoolPort {
   return {
     storeTokens: (accountId, next, heldFingerprint) => meta.storeDeviceRefreshedTokens(
       accountId,
@@ -47,6 +49,7 @@ export function poolPortOf(meta: Pick<MetadataService,
         return { ok: false };
       }
     },
+    reportRefusal: (accountId) => meta.checkAfterReportedRefusal(accountId),
     clearExhausted: (accountId) => meta.clearSubscriptionAccountExhaustion(accountId),
   };
 }

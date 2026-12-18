@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { IMetadataStore } from "../metadata/store/interface.js";
 import {
   SubscriptionAccountWriteConflictError,
@@ -7,18 +8,50 @@ import {
   type SubscriptionResetCredits,
   type UpdateSubscriptionAccountPatch,
 } from "../metadata/types.js";
-import type { SubscriptionProviderAdapter } from "./providers/types.js";
+import { SubscriptionProviderError, type SubscriptionProviderAdapter } from "./providers/types.js";
 import { mergeUsageWindows } from "./quota-merge.js";
 import { sharedQuotaExhaustedUntil } from "./quota-exhaustion.js";
-import { withAccountLock } from "./token-refresher.js";
+import { RELOGIN_NEEDED, withAccountLock } from "./token-refresher.js";
 
 export const USAGE_CHECK_FAILED = "usage check failed";
 /** Next check for a window at the threshold whose reset time is unknown or already past. */
 export const RECHECK_MS = 15 * 60 * 1000;
 
+/**
+ * Written to `last_error` when the provider answers 401 to the stored access token. The provider refused
+ * the token, so Core treats it as expired and lets one refresh decide. The marker names the refused token
+ * by a short hash, so a later 401 can tell the same refusal seen twice from a refusal of the new token.
+ */
+export const TOKEN_REJECTED = "provider refused the access token";
+
+/** First 12 hex characters of the SHA-256 of an access token. A hash only: the token never leaves the row. */
+export function tokenTag(accessToken: string): string {
+  return createHash("sha256").update(accessToken).digest("hex").slice(0, 12);
+}
+
+export function rejectedMarker(accessToken: string): string {
+  return `${TOKEN_REJECTED} ${tokenTag(accessToken)}`;
+}
+
+/** The tag of the refused token, or null when `lastError` is not a marker. */
+export function rejectedTag(lastError: string | null | undefined): string | null {
+  return lastError?.startsWith(`${TOKEN_REJECTED} `) ? lastError.slice(TOKEN_REJECTED.length + 1) : null;
+}
+
+/** True when a refresh left the refused access token in place: nothing can recover this account but a new login. */
+export function refusedTokenKept(lastError: string | null | undefined, accessToken: string): boolean {
+  const tag = rejectedTag(lastError);
+  return tag !== null && tag === tokenTag(accessToken);
+}
+
 export interface UsageCheckResult {
   account: SubscriptionAccountEntity;
   failed: boolean;
+  /**
+   * A refresh stored a new token while this check ran and the provider refused the old one. The stored
+   * token has not been checked yet, so the caller checks it once.
+   */
+  verifyStored?: boolean;
 }
 
 /** A window that is still at the limit after its reset time is checked again in 15 minutes. */
@@ -52,6 +85,7 @@ export async function checkAccountUsage(
   let accountLabel: string | undefined;
   let planError: string | null | undefined;
   let plan: SubscriptionAccountPlan | undefined;
+  let refused = false;
   try {
     const usage = await adapter.fetchUsage(before.access_token, before.provider_account_id, {
       projectId: before.project_id,
@@ -63,8 +97,9 @@ export async function checkAccountUsage(
     accountLabel = usage.accountLabel;
     planError = usage.planError;
     plan = usage.plan;
-  } catch {
+  } catch (error) {
     reading = null;
+    refused = error instanceof SubscriptionProviderError && error.status === 401;
   }
 
   return withAccountLock(accountId, async () => {
@@ -72,16 +107,38 @@ export async function checkAccountUsage(
     if (!current) throw new SubscriptionAccountWriteConflictError("account_not_found", `subscription account not found: ${accountId}`);
     const exhausted = current.status === "exhausted" || current.exhausted_until !== null;
 
+    const marker = rejectedTag(current.last_error);
+    const sameToken = current.access_token === before.access_token;
+
     if (reading === null) {
-      const patch: UpdateSubscriptionAccountPatch = {
-        usage_fail_count: current.usage_fail_count + 1,
-        last_error: current.status === "plan_error" && current.last_error ? undefined : USAGE_CHECK_FAILED,
-      };
-      if (exhausted && (current.exhausted_until === null || current.exhausted_until <= now)) {
+      const patch: UpdateSubscriptionAccountPatch = { usage_fail_count: current.usage_fail_count + 1 };
+      let releaseExhausted = true;
+      let verifyStored: true | undefined;
+      if (refused && (current.status === "active" || current.status === "exhausted")) {
+        if (sameToken && (!current.refresh_token || (marker !== null && marker !== tokenTag(current.access_token)))) {
+          // Nothing can refresh the token, or the token a refresh stored is refused too.
+          patch.status = "auth_error";
+          patch.last_error = RELOGIN_NEEDED;
+          patch.exhausted_until = null;
+          releaseExhausted = false;
+        } else if (sameToken && marker === null) {
+          // Expiring the token starts the one refresh through the normal refresh paths.
+          patch.last_error = rejectedMarker(current.access_token);
+          patch.token_expires_at = Date.now();
+        } else if (!sameToken && marker === null) {
+          // A refresh stored a new token while this call ran, so the old one is the refused one.
+          patch.last_error = rejectedMarker(before.access_token);
+          verifyStored = true;
+          releaseExhausted = false;
+        }
+      } else if (marker === null && current.status !== "auth_error" && !(current.status === "plan_error" && current.last_error)) {
+        patch.last_error = USAGE_CHECK_FAILED;
+      }
+      if (releaseExhausted && exhausted && (current.exhausted_until === null || current.exhausted_until <= now)) {
         patch.exhausted_until = null;
         if (current.status === "exhausted") patch.status = "active";
       }
-      return { account: await store.updateSubscriptionAccount(accountId, patch), failed: true };
+      return { account: await store.updateSubscriptionAccount(accountId, patch), failed: true, ...(verifyStored && { verifyStored }) };
     }
 
     // Drop expired windows and old synthetic 429 windows absent from this provider reading.
@@ -116,7 +173,11 @@ export async function checkAccountUsage(
       reset_credits: resetCredits,
       usage_updated_at: now,
       usage_fail_count: 0,
-      last_error: current.last_error === USAGE_CHECK_FAILED || current.status === "plan_error" ? null : undefined,
+      // Only a reading of a stored token other than the refused one clears the marker.
+      last_error: current.last_error === USAGE_CHECK_FAILED || current.status === "plan_error"
+        || (marker !== null && sameToken && marker !== tokenTag(current.access_token))
+        ? null
+        : undefined,
     };
     if (planError) {
       if (current.status !== "disabled" && current.status !== "auth_error") {
