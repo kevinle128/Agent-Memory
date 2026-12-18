@@ -913,11 +913,12 @@ describe("the timeline of a turn", () => {
     const h = setup();
     const old = T0 - 130 * DAY;
     const byPid = (r: CaptureRow, pid: number): CaptureRow => ({ ...r, agent: null, pid, t: old });
-    const rows = [byPid(claudeReq(1, "x1", "old question"), 7), byPid(claudeRes(2, "x1", "old answer"), 7), byPid(claudeReq(3, "bg", "background call"), 8)];
-    await h.service.ingest(A, batch("b1", 1, 3, rows, [mark("t1", "", 2, { key: { agent: null, pid: 7 } })]));
+    // The pid 8 row sits inside t1's sequence range, so only the pid match keeps it out of the turn.
+    const rows = [byPid(claudeReq(1, "x1", "old question"), 7), byPid(claudeReq(2, "bg", "background call"), 8), byPid(claudeRes(3, "x1", "old answer"), 7)];
+    await h.service.ingest(A, batch("b1", 1, 3, rows, [mark("t1", "", 3, { key: { agent: null, pid: 7 } })]));
     expect(await h.service.runRetention()).toMatchObject({ turns: 0, rows: 1, ok: true });
     const exported = (await h.service.exportAll("user-a", READ_ALL, { offset: 0 })).lines.map((l) => JSON.parse(l) as { turn_id: string; rows: { seq: number }[] });
-    expect(Object.fromEntries(exported.map((t) => [t.turn_id, t.rows.map((r) => r.seq)]))).toEqual({ t1: [1, 2] });
+    expect(Object.fromEntries(exported.map((t) => [t.turn_id, t.rows.map((r) => r.seq)]))).toEqual({ t1: [1, 3] });
     const db = new DatabaseSync(h.file, { readOnly: true });
     const plan = (db.prepare("EXPLAIN QUERY PLAN SELECT 1 FROM device_capture_turns u WHERE u.device_id = 'd' AND u.stream_id = 's' AND u.agent_key IS NULL AND u.pid IS 8 AND u.end_seq >= 3 AND u.start_seq < 3").all() as { detail: string }[]).map((p) => p.detail).join("\n");
     db.close();

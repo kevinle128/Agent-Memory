@@ -83,7 +83,10 @@
     "!src/**/test-support.ts",
     "!src/**/test-gateway.ts",
     "!hermes-plugin/**/__pycache__/**",
-    "!hermes-plugin/**/*.pyc"
+    "!hermes-plugin/**/*.pyc",
+    "!src/**/__fixtures__/",
+    "!src/**/test-fixtures.ts",
+    "!src/device-capture/e2e-server.ts"
   ],
   "keywords": [
     "openclaw",
