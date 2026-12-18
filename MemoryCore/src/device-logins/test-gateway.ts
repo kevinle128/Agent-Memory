@@ -116,6 +116,7 @@ export async function setup(opts: { pool?: (real: PoolPort) => PoolPort; keys?: 
     adminDevice: await deviceKey(adminId, "admin-laptop"),
     aDefault: (await metaStore.getDefaultUserKey(userA))!,
     bDefault: (await metaStore.getDefaultUserKey(userB))!,
+    cDefault: (await metaStore.getDefaultUserKey(userC))!,
     admin: (await metaStore.getDefaultUserKey(adminId))!,
     // An ordinary user key that only carries the device name.
     aNamed: await meta.createUserKey(userA, { name: "paseo:evil" }),
@@ -273,6 +274,10 @@ export async function setup(opts: { pool?: (real: PoolPort) => PoolPort; keys?: 
   const setRole = async (userId: string, role: "admin" | "member" | "service") => {
     await metaStore.updateTeamMemberRole(teams.a, userId, role);
   };
+  /** Removes a user from team A, like an admin of the team would. */
+  const removeMember = async (userId: string) => {
+    await metaStore.removeTeamMember(teams.a, userId);
+  };
   const account = (id: string) => raw.prepare("SELECT * FROM meta_upstream_subscription_account WHERE account_id = ?").get(id) as Record<string, unknown> | undefined;
   /** The Device id of a user key's own install. */
   const dev = (userKey: string): string => {
@@ -281,7 +286,7 @@ export async function setup(opts: { pool?: (real: PoolPort) => PoolPort; keys?: 
   };
   const devices = { a1: dev(keys.a1.key_value), a2: dev(keys.a2.key_value), b1: dev(keys.b1.key_value), c1: dev(keys.c1.key_value), admin: dev(keys.adminDevice.key_value) };
 
-  return { service, store, meta, usageReadings, usageCalls, logs, file, config, keys, userA, userB, userC, teams, devices, port, connect, revoke, api, capture, captureStore, l0, seedLogin, setAccount, setRole, account, dev, raw };
+  return { service, store, meta, usageReadings, usageCalls, logs, file, config, keys, userA, userB, userC, teams, devices, port, connect, revoke, api, capture, captureStore, l0, seedLogin, setAccount, setRole, removeMember, account, dev, raw };
 }
 
 /** A full shared usage window that resets at `resetsAt`, as the provider's usage API reads it. */

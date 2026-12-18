@@ -11,6 +11,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { gunzip, gzip } from "node:zlib";
 import { buildProjectIdentity } from "./project-identity.js";
+import { READ_ALL, type ReadScope } from "./read-access.js";
 import type { TimelineItem } from "./timeline.js";
 
 // Async zlib only: a sync call on a row of tens of MiB would block the one event loop, and the proxy fails every agent request
@@ -109,6 +110,18 @@ export const captureDbPath = (metadataDbPath: string): string =>
 const nodeRequire = createRequire(import.meta.url);
 const TURN = "device_id = ? AND stream_id = ? AND turn_id = ?";
 
+const marks = (n: number) => Array(n).fill("?").join(",");
+
+/** The SQL condition of a read scope, on the turn columns; a scope that names nothing matches nothing. */
+function scopeCondition(scope: ReadScope): { sql: string; args: string[] } {
+  if ("all" in scope) return { sql: "1 = 1", args: [] };
+  const parts: string[] = [];
+  const args: string[] = [];
+  if (scope.teams.length > 0) (parts.push(`team_id IN (${marks(scope.teams.length)})`), args.push(...scope.teams));
+  if (scope.task && scope.task.teams.length > 0) (parts.push(`(task_id = ? AND team_id IN (${marks(scope.task.teams.length)}))`), args.push(scope.task.id, ...scope.task.teams));
+  return parts.length > 0 ? { sql: `(${parts.join(" OR ")})`, args } : { sql: "1 = 0", args };
+}
+
 export class DeviceCaptureStore {
   private db!: DatabaseSync;
 
@@ -171,6 +184,8 @@ export class DeviceCaptureStore {
       resolved: "INTEGER NOT NULL DEFAULT 0",
       l0_rounds: "INTEGER NOT NULL DEFAULT 0",
     });
+    this.db.exec("CREATE INDEX IF NOT EXISTS device_capture_turns_user_task ON device_capture_turns (user_id, task_id)");
+    this.db.exec("CREATE INDEX IF NOT EXISTS device_capture_turns_user_team ON device_capture_turns (user_id, team_id, ended_at)");
     this.db.exec("CREATE INDEX IF NOT EXISTS device_capture_turns_unresolved ON device_capture_turns (ended_at) WHERE complete = 1 AND resolved = 0");
     this.db.exec("CREATE INDEX IF NOT EXISTS device_capture_turns_pending_timeline ON device_capture_turns (device_id, stream_id, end_seq) WHERE complete = 1 AND recorded = 1 AND timeline_done = 0");
   }
@@ -493,13 +508,24 @@ export class DeviceCaptureStore {
 
   // ── reads ────────────────────────────────────────────────────────────────────────────────────
 
-  /** The turns of one owner, newest first. The owner is part of every query; a row of another owner never matches. */
-  turnsOf(userId: string, limit: number, offset: number, filter: { sessionId?: string; turnId?: string } = {}): TurnRecord[] {
+  /** The turns of one owner inside `scope`, newest first. The owner is part of every query; a row of another owner never matches. */
+  turnsOf(userId: string, limit: number, offset: number, filter: { sessionId?: string; turnId?: string; scope?: ReadScope } = {}): TurnRecord[] {
     const where = ["user_id = ?", "complete = 1"];
     const args: (string | number)[] = [userId];
     if (filter.sessionId) (where.push("session_id = ?"), args.push(filter.sessionId));
     if (filter.turnId) (where.push("turn_id = ?"), args.push(filter.turnId));
+    const scoped = scopeCondition(filter.scope ?? READ_ALL);
+    where.push(scoped.sql);
+    args.push(...scoped.args);
     return (this.db.prepare(`SELECT * FROM device_capture_turns WHERE ${where.join(" AND ")} ORDER BY ended_at DESC LIMIT ? OFFSET ?`).all(...args, limit, offset) as Record<string, unknown>[]).map((r) => this.turnOf(r));
+  }
+
+  /** The teams of a user's turns (a turn with no team has none), or only those of turns with this checked task. */
+  teamIdsOf(userId: string, taskId?: string): string[] {
+    const rows = taskId
+      ? this.db.prepare("SELECT DISTINCT team_id FROM device_capture_turns WHERE user_id = ? AND task_id = ? AND team_id IS NOT NULL").all(userId, taskId)
+      : this.db.prepare("SELECT DISTINCT team_id FROM device_capture_turns WHERE user_id = ? AND team_id IS NOT NULL").all(userId);
+    return (rows as { team_id: string }[]).map((r) => r.team_id);
   }
 
   /** The rows of a turn of this owner; none for a turn of another owner or a turn that was not recorded. */
@@ -508,8 +534,9 @@ export class DeviceCaptureStore {
     return this.rowsOfTurn(t, t.startSeq);
   }
 
-  oldestTurnAt(userId: string): number | null {
-    const r = this.db.prepare("SELECT MIN(ended_at) AS m FROM device_capture_turns WHERE user_id = ? AND complete = 1").get(userId) as { m: number | null };
+  oldestTurnAt(userId: string, scope: ReadScope = READ_ALL): number | null {
+    const scoped = scopeCondition(scope);
+    const r = this.db.prepare(`SELECT MIN(ended_at) AS m FROM device_capture_turns WHERE user_id = ? AND complete = 1 AND ${scoped.sql}`).get(userId, ...scoped.args) as { m: number | null };
     return r.m;
   }
 

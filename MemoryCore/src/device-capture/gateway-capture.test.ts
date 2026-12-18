@@ -34,22 +34,10 @@ describe("capture routes", () => {
     expect(bad.status).toBe(400);
   });
 
-  it("history and export are for the owner's user key only: not a device key, not another user, not an admin acting for the owner", async () => {
+  it("a device key cannot read history, and a user key needs the gateway token", async () => {
     const h = await setup();
     await h.api(h.keys.a1.key_value, "/v1/devices/capture", batch("b1"));
-    const owner = await h.api(h.keys.aDefault.key_value, "/v1/devices/history", { limit: 10 });
-    expect(owner.status).toBe(200);
-    expect(JSON.stringify(owner.body.data)).toContain("sess-1");
-    const other = await h.api(h.keys.bDefault.key_value, "/v1/devices/history", { limit: 10 });
-    expect(other.body.data.turns).toEqual([]);
     expect((await h.api(h.keys.a1.key_value, "/v1/devices/history", { limit: 10 })).status).toBe(403);
-    const acting = await h.api(h.keys.admin.key_value, "/v1/devices/history", { limit: 10, acting_user_id: h.userA });
-    expect(acting.status).toBe(403);
-    expect((await h.api(h.keys.admin.key_value, "/v1/devices/export", { acting_user_id: h.userA })).status).toBe(403);
-    const exported = await h.api(h.keys.aDefault.key_value, "/v1/devices/export", {});
-    expect(exported.body.data.lines).toHaveLength(1);
-    expect(exported.body.data.next_offset).toBeNull();
-    // Without the gateway token a user key gets nothing either.
     expect((await h.api(h.keys.aDefault.key_value, "/v1/devices/history", {}, { authorization: "" })).status).toBe(401);
   });
 
@@ -64,8 +52,187 @@ describe("capture routes", () => {
     const h = await setup();
     await h.api(h.keys.a1.key_value, "/v1/devices/capture", batch("b1"));
     await h.api(h.keys.b1.key_value, "/v1/devices/capture", batch("b1", claudeExchangeRows(1, "ag1", "bob question", "bob answer", T)));
+    await h.capture.settle();
     const bobs = await h.api(h.keys.bDefault.key_value, "/v1/devices/history", { limit: 10 });
     expect(JSON.stringify(bobs.body.data)).not.toContain("route question");
     expect([...h.l0.values()].filter((r) => r.userId === h.userB).length).toBe(2);
+  });
+});
+
+describe("reading history by role", () => {
+  type H = Awaited<ReturnType<typeof setup>>;
+  const FORBIDDEN = "forbidden: no permission to read this history";
+
+  /** Uploads one turn of a user's device, then stores the checked task and team on it, as the identity step would. */
+  async function turn(h: H, who: "a1" | "c1" | "b1", id: string, o: { team: string | null; task?: string | null; recorded?: boolean }) {
+    const agent = `ag-${id}`;
+    const rows = claudeExchangeRows(1, o.recorded === false ? "other" : agent, `q-${id}`, `a-${id}`, T);
+    const mark = { turn_id: id, session_id: `sess-${id}`, tool: "claude", key: { agent }, end_seq: 3, ended_at: T + 1000, injected: null };
+    const user = who === "a1" ? h.userA : who === "c1" ? h.userC : h.userB;
+    expect((await h.api(h.keys[who].key_value, "/v1/devices/capture", { batch_id: `b-${id}`, stream_id: `s-${id}`, from_seq: 1, to_seq: 3, rows, turns: [mark] })).status).toBe(200);
+    await h.capture.settle();
+    h.captureStore.setTaskAndTeam(h.captureStore.turnsOf(user, 10, 0, { turnId: id })[0]!, o.task ?? null, o.team);
+  }
+  const read = (h: H, key: string, body: Record<string, unknown>, route = "history") => h.api(key, `/v1/devices/${route}`, body);
+  const ids = (r: { body: { data?: { turns: { turn_id: string }[] } } }) => r.body.data!.turns.map((t) => t.turn_id).sort();
+
+  it("the owner reads their own history, and only that", async () => {
+    const h = await setup();
+    await turn(h, "c1", "t1", { team: h.teams.a });
+    await turn(h, "b1", "t2", { team: h.teams.b });
+    expect(ids(await read(h, h.keys.cDefault.key_value, {}))).toEqual(["t1"]);
+    expect(ids(await read(h, h.keys.bDefault.key_value, {}))).toEqual(["t2"]);
+  });
+
+  it("a team admin reads a member's history in that team", async () => {
+    const h = await setup();
+    await turn(h, "c1", "t1", { team: h.teams.a });
+    expect(ids(await read(h, h.keys.aDefault.key_value, { user_id: h.userC }))).toEqual(["t1"]);
+  });
+
+  it("an admin of another team gets 403", async () => {
+    const h = await setup();
+    await turn(h, "c1", "t1", { team: h.teams.a });
+    const r = await read(h, h.keys.bDefault.key_value, { user_id: h.userC });
+    expect(r.status).toBe(403);
+    expect(r.body.message).toBe(FORBIDDEN);
+    expect((await read(h, h.keys.bDefault.key_value, { user_id: h.userC }, "export")).status).toBe(403);
+    expect((await read(h, h.keys.bDefault.key_value, { user_id: h.userC }, "history-info")).status).toBe(403);
+  });
+
+  it("an admin of one team does not read the owner's turns of another team", async () => {
+    const h = await setup();
+    await turn(h, "c1", "in-a", { team: h.teams.a });
+    await turn(h, "c1", "in-b", { team: h.teams.b });
+    expect(ids(await read(h, h.keys.aDefault.key_value, { user_id: h.userC }))).toEqual(["in-a"]);
+    expect(ids(await read(h, h.keys.bDefault.key_value, { user_id: h.userC }))).toEqual(["in-b"]);
+    expect((await read(h, h.keys.aDefault.key_value, { user_id: h.userC }, "history-info")).body.data).toEqual({ oldest_turn_at: T + 1000 });
+  });
+
+  it("a turn without a team is read only by its owner and a system admin", async () => {
+    const h = await setup();
+    await turn(h, "c1", "t1", { team: null });
+    expect((await read(h, h.keys.aDefault.key_value, { user_id: h.userC })).status).toBe(403);
+    expect(ids(await read(h, h.keys.cDefault.key_value, {}))).toEqual(["t1"]);
+    expect(ids(await read(h, h.keys.admin.key_value, { user_id: h.userC }))).toEqual(["t1"]);
+  });
+
+  it("a system admin reads every team's history of an owner", async () => {
+    const h = await setup();
+    await turn(h, "c1", "in-a", { team: h.teams.a });
+    await turn(h, "c1", "in-b", { team: h.teams.b });
+    expect(ids(await read(h, h.keys.admin.key_value, { user_id: h.userC }))).toEqual(["in-a", "in-b"]);
+  });
+
+  describe("on the same task", () => {
+    /** Alice is a plain member here, so only the task joins her to Carol's turns. */
+    async function members(task = "task-1") {
+      const h = await setup();
+      await h.setRole(h.userA, "member");
+      await turn(h, "a1", "alice-1", { team: h.teams.a, task });
+      await turn(h, "c1", "carol-1", { team: h.teams.a, task });
+      await turn(h, "c1", "carol-2", { team: h.teams.a, task: "task-2" });
+      await turn(h, "c1", "carol-none", { team: h.teams.a });
+      return h;
+    }
+
+    it("a member reads another member's turns for a task both have checked turns on, raw rows included, and nothing outside that task", async () => {
+      const h = await members();
+      expect(ids(await read(h, h.keys.aDefault.key_value, { user_id: h.userC, task_id: "task-1" }))).toEqual(["carol-1"]);
+      const exported = await read(h, h.keys.aDefault.key_value, { user_id: h.userC, task_id: "task-1" }, "export");
+      expect(exported.body.data.lines).toHaveLength(1);
+      expect(JSON.parse(exported.body.data.lines[0]).rows).toHaveLength(3);
+    });
+
+    it("a member without a shared task gets 403", async () => {
+      const h = await members();
+      expect((await read(h, h.keys.aDefault.key_value, { user_id: h.userC })).status).toBe(403);
+      expect((await read(h, h.keys.aDefault.key_value, { user_id: h.userC, task_id: "task-9" })).status).toBe(403);
+    });
+
+    it("a reader on the task the pane moved to gets only the turns of that task", async () => {
+      const h = await setup();
+      await h.setRole(h.userA, "member");
+      await turn(h, "c1", "before-move", { team: h.teams.a, task: "task-a" });
+      await turn(h, "c1", "after-move", { team: h.teams.a, task: "task-b" });
+      await turn(h, "a1", "alice-b", { team: h.teams.a, task: "task-b" });
+      expect(ids(await read(h, h.keys.aDefault.key_value, { user_id: h.userC, task_id: "task-b" }))).toEqual(["after-move"]);
+      expect((await read(h, h.keys.aDefault.key_value, { user_id: h.userC, task_id: "task-a" })).status).toBe(403);
+    });
+
+    it("a mark that named a task without a binding does not make its user a participant", async () => {
+      const h = await setup();
+      await h.setRole(h.userA, "member");
+      await turn(h, "c1", "carol-1", { team: h.teams.a, task: "task-1" });
+      // The claim was never checked, so the turn stores no task.
+      await turn(h, "a1", "alice-claim", { team: h.teams.a, task: null });
+      expect((await read(h, h.keys.aDefault.key_value, { user_id: h.userC, task_id: "task-1" })).status).toBe(403);
+    });
+
+    it("a turn that is not recorded but has a checked task makes its user a participant", async () => {
+      const h = await setup();
+      await h.setRole(h.userA, "member");
+      await turn(h, "c1", "carol-1", { team: h.teams.a, task: "task-1" });
+      await turn(h, "a1", "alice-empty", { team: h.teams.a, task: "task-1", recorded: false });
+      expect(ids(await read(h, h.keys.aDefault.key_value, { user_id: h.userC, task_id: "task-1" }))).toEqual(["carol-1"]);
+    });
+
+    it("a member removed from the team loses the task history, and an owner still reads their own turns", async () => {
+      const h = await members();
+      expect((await read(h, h.keys.aDefault.key_value, { user_id: h.userC, task_id: "task-1" })).status).toBe(200);
+      await h.removeMember(h.userA);
+      expect((await read(h, h.keys.aDefault.key_value, { user_id: h.userC, task_id: "task-1" })).status).toBe(403);
+      expect(ids(await read(h, h.keys.aDefault.key_value, {}))).toEqual(["alice-1"]);
+    });
+  });
+
+  it("a removed admin no longer reads the team's history", async () => {
+    const h = await setup();
+    await turn(h, "c1", "t1", { team: h.teams.a });
+    expect((await read(h, h.keys.aDefault.key_value, { user_id: h.userC })).status).toBe(200);
+    await h.removeMember(h.userA);
+    expect((await read(h, h.keys.aDefault.key_value, { user_id: h.userC })).status).toBe(403);
+  });
+
+  describe("the Panel's call", () => {
+    // The Panel posts with its own system key and the gateway token: `acting_user_id` names the viewer, the rest is the body.
+    const panel = (h: H, viewer: string, body: Record<string, unknown>, route = "history") => read(h, h.keys.admin.key_value, { acting_user_id: viewer, ...body }, route);
+
+    it("reads as the viewer it names", async () => {
+      const h = await setup();
+      await turn(h, "c1", "t1", { team: h.teams.a });
+      expect(ids(await panel(h, h.userA, { user_id: h.userC }))).toEqual(["t1"]);
+      expect(ids(await panel(h, h.userC, {}))).toEqual(["t1"]);
+    });
+
+    it("gets 403 for a viewer without rights, though the Panel key is a system admin", async () => {
+      const h = await setup();
+      await turn(h, "c1", "t1", { team: h.teams.a });
+      expect((await panel(h, h.userB, { user_id: h.userC })).status).toBe(403);
+    });
+
+    it("is refused when the key is not a system admin's", async () => {
+      const h = await setup();
+      await turn(h, "c1", "t1", { team: h.teams.a });
+      expect((await read(h, h.keys.aDefault.key_value, { acting_user_id: h.userC })).status).toBe(403);
+    });
+
+    it("is refused when the viewer is no active user", async () => {
+      const h = await setup();
+      await turn(h, "c1", "t1", { team: h.teams.a });
+      expect((await panel(h, "usr-missing", { user_id: h.userC })).status).toBe(403);
+    });
+  });
+
+  it("history holds the timeline items, and export adds the raw rows", async () => {
+    const h = await setup();
+    await turn(h, "c1", "t1", { team: h.teams.a, task: "task-1" });
+    const hist = (await read(h, h.keys.cDefault.key_value, {})).body.data.turns[0];
+    expect(hist).toMatchObject({ turn_id: "t1", recorded: true, task_id: "task-1", team_id: h.teams.a });
+    expect(JSON.stringify(hist.items)).toContain("q-t1");
+    expect(hist.rows).toBeUndefined();
+    const line = JSON.parse((await read(h, h.keys.cDefault.key_value, {}, "export")).body.data.lines[0]);
+    expect(line.items).toEqual(hist.items);
+    expect(line.rows).toHaveLength(3);
   });
 });

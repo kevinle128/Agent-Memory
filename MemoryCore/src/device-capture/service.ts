@@ -13,6 +13,7 @@ import { buildTimeline, fillPendingFromNextTurn, isCompressedFrame, type Timelin
 import type { LangfuseSender } from "./langfuse-export.js";
 import type { IdentityResult, TaskClaim } from "./identity.js";
 import type { Provisioner } from "./default-agent.js";
+import { readScope, type ReadAccessDeps, type ReadScope, type Viewer } from "./read-access.js";
 import { DeviceCaptureStore, LANGFUSE_MAX_TRIES, packRow, type CaptureRow, type CaptureTurnMark, type TurnRecord } from "./store.js";
 
 export type { CaptureRow, CaptureTurnMark } from "./store.js";
@@ -513,17 +514,17 @@ export class DeviceCaptureService {
 
   // ── reads: the owner's ───────────────────────────────────────────────────────────────────────
 
-  /** Turns of the owner from `offset`, until `maxBytes` of answer (the first turn always goes): the next offset, or null at the end. */
-  private async page(userId: string, o: { offset: number; limit: number; maxBytes: number; sessionId?: string; turnId?: string }) {
-    const turns: { turn_id: string; stream_id: string; session_id: string; tool: string; ended_at: number; recorded: boolean; rows: CaptureRow[] }[] = [];
+  /** Turns of the owner inside `scope` from `offset`, until `maxBytes` of answer (the first turn always goes): the next offset, or null at the end. */
+  private async page(userId: string, scope: ReadScope, o: { offset: number; limit: number; maxBytes: number; withRows: boolean; sessionId?: string; turnId?: string }) {
+    const turns: { turn_id: string; stream_id: string; session_id: string; tool: string; ended_at: number; recorded: boolean; task_id: string | null; team_id: string | null; items: TimelineItem[]; rows?: CaptureRow[] }[] = [];
     let bytes = 0;
     let taken = 0;
     for (;;) {
-      const batch = this.d.store.turnsOf(userId, 25, o.offset + taken, { sessionId: o.sessionId, turnId: o.turnId });
+      const batch = this.d.store.turnsOf(userId, 25, o.offset + taken, { sessionId: o.sessionId, turnId: o.turnId, scope });
       if (batch.length === 0) return { turns, next: null as number | null };
       for (const t of batch) {
         if (turns.length >= o.limit) return { turns, next: o.offset + taken };
-        const item = { turn_id: t.turnId, stream_id: t.streamId, session_id: t.sessionId, tool: t.tool, ended_at: t.endedAt, recorded: t.recorded, rows: await this.d.store.rowsOfTurnFor(userId, t) };
+        const item = { turn_id: t.turnId, stream_id: t.streamId, session_id: t.sessionId, tool: t.tool, ended_at: t.endedAt, recorded: t.recorded, task_id: t.taskId, team_id: t.teamId, items: this.d.store.itemsOf(t), ...(o.withRows ? { rows: await this.d.store.rowsOfTurnFor(userId, t) } : {}) };
         const size = JSON.stringify(item).length;
         if (turns.length > 0 && bytes + size > o.maxBytes) return { turns, next: o.offset + taken };
         turns.push(item);
@@ -533,20 +534,26 @@ export class DeviceCaptureService {
     }
   }
 
-  async history(userId: string, q: { limit: number; offset: number; sessionId?: string; turnId?: string; maxBytes?: number }) {
-    const out = await this.page(userId, { offset: Math.max(q.offset, 0), limit: Math.min(Math.max(q.limit, 1), 200), maxBytes: q.maxBytes ?? MAX_REPLY_BYTES, sessionId: q.sessionId, turnId: q.turnId });
+  /** The turns of the owner that the scope opens, with their timeline items. */
+  async history(userId: string, scope: ReadScope, q: { limit: number; offset: number; sessionId?: string; turnId?: string; maxBytes?: number }) {
+    const out = await this.page(userId, scope, { offset: Math.max(q.offset, 0), limit: Math.min(Math.max(q.limit, 1), 200), maxBytes: q.maxBytes ?? MAX_REPLY_BYTES, withRows: false, sessionId: q.sessionId, turnId: q.turnId });
     return { turns: out.turns, next_offset: out.next };
   }
 
-  /** The owner's turns as JSON lines, newest first, one page at a time (follow `next_offset`). */
-  async exportAll(userId: string, q: { offset: number; maxBytes?: number }): Promise<{ lines: string[]; next_offset: number | null }> {
-    const out = await this.page(userId, { offset: Math.max(q.offset, 0), limit: 200, maxBytes: q.maxBytes ?? MAX_REPLY_BYTES });
+  /** Like `history`, as JSON lines that also hold each turn's raw rows (follow `next_offset`). */
+  async exportAll(userId: string, scope: ReadScope, q: { offset: number; maxBytes?: number }): Promise<{ lines: string[]; next_offset: number | null }> {
+    const out = await this.page(userId, scope, { offset: Math.max(q.offset, 0), limit: 200, maxBytes: q.maxBytes ?? MAX_REPLY_BYTES, withRows: true });
     return { lines: out.turns.map((t) => JSON.stringify(t)), next_offset: out.next };
   }
 
-  /** The end time of the oldest stored turn of the owner (for the Panel), or null. */
-  oldestTurnAt(userId: string): number | null {
-    return this.d.store.oldestTurnAt(userId);
+  /** The end time of the oldest stored turn of the owner inside the scope (for the Panel), or null. */
+  oldestTurnAt(userId: string, scope: ReadScope): number | null {
+    return this.d.store.oldestTurnAt(userId, scope);
+  }
+
+  /** What `viewer` may read of `ownerId`'s turns: the scope, or "forbidden". `roleOf` reads the live team membership. */
+  readScope(viewer: Viewer, ownerId: string, taskId: string, roleOf: ReadAccessDeps["roleOf"]): Promise<ReadScope | "forbidden"> {
+    return readScope(viewer, ownerId, taskId, { roleOf, teamIdsOf: (u, t) => this.d.store.teamIdsOf(u, t) });
   }
 
   // ── retention ────────────────────────────────────────────────────────────────────────────────

@@ -7,6 +7,7 @@ import { DeviceCaptureService, type CaptureBatch, type CaptureRow, type CaptureT
 import { DeviceCaptureStore, captureDbPath } from "./store.js";
 import { RECALL, claudeSse, httpRequest, httpResponse, sse, wsFramesShared } from "./test-support.js";
 import { buildProjectIdentity } from "./project-identity.js";
+import { READ_ALL } from "./read-access.js";
 import { DatabaseSync } from "node:sqlite";
 
 const DAY = 86_400_000;
@@ -396,24 +397,24 @@ describe("answers are bounded", () => {
   it("history and export stop at the byte limit and give the offset to go on from; following it gives every turn once", async () => {
     const h = setup();
     for (let i = 0; i < 5; i++) await h.service.ingest(A, batch(`b${i}`, i * 3 + 1, i * 3 + 3, claudeExchange(i * 3 + 1, `ag${i}`, `question ${i}`, "x".repeat(2000), T0 + i), [mark(`t${i}`, `ag${i}`, i * 3 + 3, { ended_at: T0 + 1000 + i, session_id: `s${i}` })]));
-    const small = { maxBytes: 12_000 };
-    const first = await h.service.history("user-a", { limit: 200, offset: 0, ...small });
+    const small = { maxBytes: 5_000 };
+    const first = await h.service.history("user-a", READ_ALL, { limit: 200, offset: 0, ...small });
     expect(first.turns.length).toBeGreaterThan(0);
     expect(first.turns.length).toBeLessThan(5);
     expect(first.next_offset).toBe(first.turns.length);
     const seen = new Set(first.turns.map((t) => t.turn_id));
     let offset = first.next_offset;
     while (offset !== null) {
-      const page = await h.service.history("user-a", { limit: 200, offset, ...small });
+      const page = await h.service.history("user-a", READ_ALL, { limit: 200, offset, ...small });
       for (const t of page.turns) seen.add(t.turn_id);
       offset = page.next_offset;
     }
     expect(seen.size).toBe(5);
-    const e1 = await h.service.exportAll("user-a", { offset: 0, ...small });
+    const e1 = await h.service.exportAll("user-a", READ_ALL, { offset: 0, ...small });
     expect(e1.lines.length).toBeGreaterThan(0);
     expect(e1.next_offset).not.toBeNull();
     // A turn bigger than the limit still goes alone, so the walk always moves on.
-    const tiny = await h.service.exportAll("user-a", { offset: 0, maxBytes: 1 });
+    const tiny = await h.service.exportAll("user-a", READ_ALL, { offset: 0, maxBytes: 1 });
     expect(tiny.lines).toHaveLength(1);
   });
 });
@@ -430,23 +431,23 @@ describe("who can read", () => {
     const h = setup();
     await h.service.ingest(A, batch("b1", 1, 3, claudeExchange(1, "ag1", "a-question", "a-answer"), [mark("t1", "ag1", 3)]));
     await h.service.ingest(B, batch("b1", 1, 3, claudeExchange(1, "ag9", "b-question", "b-answer"), [mark("t9", "ag9", 3, { session_id: "sess-b" })]));
-    const mine = await h.service.history("user-a", { limit: 10, offset: 0 });
+    const mine = await h.service.history("user-a", READ_ALL, { limit: 10, offset: 0 });
     expect(text(mine)).toContain("a-question");
     expect(text(mine)).not.toContain("b-question");
-    const exported = (await h.service.exportAll("user-a", { offset: 0 })).lines;
+    const exported = (await h.service.exportAll("user-a", READ_ALL, { offset: 0 })).lines;
     expect(text(exported.map((l) => JSON.parse(l)))).toContain("a-question");
     expect(text(exported.map((l) => JSON.parse(l)))).not.toContain("b-question");
     // A user key of someone else gets nothing of this one.
-    expect(text(await h.service.history("user-c", { limit: 10, offset: 0 }))).not.toContain("question");
+    expect(text(await h.service.history("user-c", READ_ALL, { limit: 10, offset: 0 }))).not.toContain("question");
   });
 
   it("the history of one owner never holds another owner's turns", async () => {
     const h = setup();
     await h.service.ingest(A, batch("b1", 1, 3, claudeExchange(1, "ag1", "secret-q", "secret-a"), [mark("t1", "ag1", 3)]));
     // Asking for the other owner's turn by id or by session gives nothing.
-    expect(text(await h.service.history("user-evil", { limit: 10, offset: 0, turnId: "t1" }))).not.toContain("secret-q");
-    expect(text(await h.service.history("user-evil", { limit: 10, offset: 0, sessionId: "sess-ag1" }))).not.toContain("secret-q");
-    expect((await h.service.history("user-evil", { limit: 10, offset: 0 })).turns).toEqual([]);
+    expect(text(await h.service.history("user-evil", READ_ALL, { limit: 10, offset: 0, turnId: "t1" }))).not.toContain("secret-q");
+    expect(text(await h.service.history("user-evil", READ_ALL, { limit: 10, offset: 0, sessionId: "sess-ag1" }))).not.toContain("secret-q");
+    expect((await h.service.history("user-evil", READ_ALL, { limit: 10, offset: 0 })).turns).toEqual([]);
   });
 });
 
@@ -602,8 +603,8 @@ describe("turns that were not recorded", () => {
   it("history returns a not recorded turn without rows", async () => {
     const h = setup();
     await h.service.ingest(A, batch("b1", 1, 3, claudeExchange(1, "ag2", "q", "a"), [mark("t1", "ag1", 3)]));
-    const out = await h.service.history("user-a", { limit: 10, offset: 0 });
-    expect(out.turns).toEqual([expect.objectContaining({ turn_id: "t1", stream_id: "s1", recorded: false, rows: [] })]);
+    const out = await h.service.history("user-a", READ_ALL, { limit: 10, offset: 0 });
+    expect(out.turns).toEqual([expect.objectContaining({ turn_id: "t1", stream_id: "s1", recorded: false, items: [] })]);
   });
 });
 
@@ -795,8 +796,8 @@ describe("the timeline of a turn", () => {
     await h.service.ingest(A, batch("b2", 4, 4, [claudeRes(4, "x1", "answer one")]));
     expect(kinds(itemsOfTurn(h, "user-a", "t1"))).toEqual(["user_message:question one", "reasoning:secret reasoning", "assistant_message:answer one"]);
     expect(kinds(itemsOfTurn(h, "user-a", "t2"))).toEqual(["user_message:question two", "reasoning:secret reasoning", "assistant_message:answer two"]);
-    const history = await h.service.history("user-a", { limit: 10, offset: 0 });
-    const seqs = Object.fromEntries(history.turns.map((t) => [t.turn_id, t.rows.map((r) => r.seq)]));
+    const exported = (await h.service.exportAll("user-a", READ_ALL, { offset: 0 })).lines.map((l) => JSON.parse(l) as { turn_id: string; rows: { seq: number }[] });
+    const seqs = Object.fromEntries(exported.map((t) => [t.turn_id, t.rows.map((r) => r.seq)]));
     expect(seqs).toEqual({ t1: [1, 4], t2: [2, 3] });
     expect(l0Texts(h.l0)).toEqual(["assistant:answer one", "assistant:answer two", "user:question one", "user:question two"]);
   });
