@@ -871,7 +871,7 @@ export class TdaiGateway {
     const meta = await this.ensureMetadataService(instanceId);
     const service = await startDeviceLogins({ dbPath, config, pool: poolPortOf(meta), log: this.logger });
     this.deviceLogins = service;
-    const capture = this.startDeviceCapture(dbPath, config.keyring, instanceId);
+    const capture = this.startDeviceCapture(dbPath, instanceId);
     this.deviceGateway = new DeviceGateway({
       service,
       capture,
@@ -884,11 +884,11 @@ export class TdaiGateway {
   }
 
   /**
-   * The capture history of the devices: it shares the file and the key ring of the device logins. L0 rows go to the store of
+   * The capture history of the devices: it has its own file beside the metadata file. L0 rows go to the store of
    * the instance (the one the proxy writes to), and the pipeline of L1 extraction is told as after any other L0 write.
    */
-  private startDeviceCapture(dbPath: string, keyring: import("../device-logins/config.js").DeviceLoginKeyring, instanceId: string): DeviceCaptureService {
-    const store = new DeviceCaptureStore(captureDbPath(dbPath), keyring);
+  private startDeviceCapture(dbPath: string, instanceId: string): DeviceCaptureService {
+    const store = new DeviceCaptureStore(captureDbPath(dbPath));
     store.init();
     this.deviceCaptureStore = store;
     const l0Store = async () => {

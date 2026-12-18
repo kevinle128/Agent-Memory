@@ -1,16 +1,24 @@
 /**
- * The capture history on the Core metadata SQLite file. Its own connection and its own tables, like the login store.
- * What a tool sent and received goes in sealed (AES-256-GCM, the key ring of the device logins); only the columns that
- * the queries need (device, stream, number, owner, kind, tool, exchange, key, time) are plain, and none of them holds content.
+ * The capture history on its own SQLite file beside the Core metadata file. Its own connection and its own tables, like the
+ * login store. Nothing here is encrypted: a row body is the gzip of the row JSON (any gzip tool opens it), and the injected
+ * recall and the project of a turn are plain text.
  */
 
 import { mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import type { DeviceLoginKeyring } from "../device-logins/config.js";
-import { openBlob, sealBlob } from "../device-logins/crypto.js";
+import { promisify } from "node:util";
+import { gunzip, gzip } from "node:zlib";
 import { buildProjectIdentity } from "./project-identity.js";
+
+// Async zlib only: a sync call on a row of tens of MiB would block the one event loop, and the proxy fails every agent request
+// with 401 when Core's auth check takes more than 5 s.
+const gzipAsync = promisify(gzip);
+const gunzipAsync = promisify(gunzip);
+
+/** The stored body of a row: the gzip of its JSON. */
+export const packRow = (r: CaptureRow): Promise<Buffer> => gzipAsync(JSON.stringify(r), { level: 6 });
 
 /** A turn that Langfuse refused this many times (not counting outages) is not sent again. */
 export const LANGFUSE_MAX_TRIES = 5;
@@ -28,6 +36,8 @@ export interface CaptureRow {
   account?: string | null;
   status?: number;
   dir?: "c2s" | "s2c";
+  /** ws-msg: 1 text, 2 binary, 8 close. */
+  op?: number;
   hidden?: boolean;
   retry?: boolean;
   truncated?: boolean;
@@ -71,26 +81,24 @@ export interface TurnRecord {
   project: { key: string; hash: string; name: string | null } | null;
   complete: boolean;
   l0Done: boolean;
+  /** False for a turn whose mark came with none of its rows: it is complete but holds nothing. */
+  recorded: boolean;
 }
 
 /**
- * The capture history has a file of its own beside the metadata file: it holds large sealed rows and takes write transactions
+ * The capture history has a file of its own beside the metadata file: it holds large rows and takes write transactions
  * that must never hold the file the login path reads (a slow metadata file made every agent request fail with 401 once).
  */
 export const captureDbPath = (metadataDbPath: string): string =>
-  metadataDbPath === ":memory:" ? metadataDbPath : metadataDbPath.replace(/(\.[A-Za-z0-9]+)?$/, ".capture.db");
+  metadataDbPath === ":memory:" ? metadataDbPath : metadataDbPath.replace(/(\.[A-Za-z0-9]+)?$/, ".history.db");
 
 const nodeRequire = createRequire(import.meta.url);
-const rowAad = (device: string, stream: string, seq: number, user: string) => `dc-row\u0000${device}\u0000${stream}\u0000${seq}\u0000${user}`;
-const turnAad = (device: string, turn: string, user: string) => `dc-turn\u0000${device}\u0000${turn}\u0000${user}`;
+const TURN = "device_id = ? AND stream_id = ? AND turn_id = ?";
 
 export class DeviceCaptureStore {
   private db!: DatabaseSync;
 
-  constructor(
-    private readonly dbPath: string,
-    private readonly keyring: DeviceLoginKeyring,
-  ) {}
+  constructor(private readonly dbPath: string) {}
 
   init(): void {
     const { DatabaseSync: Db } = nodeRequire("node:sqlite") as typeof import("node:sqlite");
@@ -110,47 +118,31 @@ export class DeviceCaptureStore {
       CREATE TABLE IF NOT EXISTS device_capture_rows (
         device_id TEXT NOT NULL, stream_id TEXT NOT NULL, seq INTEGER NOT NULL, user_id TEXT NOT NULL,
         kind TEXT NOT NULL, tool TEXT, ex TEXT, agent_key TEXT, pid INTEGER, t INTEGER NOT NULL,
-        key_id TEXT NOT NULL, sealed BLOB NOT NULL,
+        body BLOB NOT NULL,
         PRIMARY KEY (device_id, stream_id, seq)
       );
       CREATE INDEX IF NOT EXISTS device_capture_rows_t ON device_capture_rows (t);
       CREATE INDEX IF NOT EXISTS device_capture_rows_ex ON device_capture_rows (device_id, stream_id, ex, seq) WHERE ex IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS device_capture_rows_key ON device_capture_rows (device_id, stream_id, agent_key, pid, seq);
       CREATE TABLE IF NOT EXISTS device_capture_turns (
         device_id TEXT NOT NULL, stream_id TEXT NOT NULL, turn_id TEXT NOT NULL, user_id TEXT NOT NULL,
         session_id TEXT NOT NULL, tool TEXT NOT NULL, agent_key TEXT, pid INTEGER,
         start_seq INTEGER NOT NULL DEFAULT 0, end_seq INTEGER NOT NULL, ended_at INTEGER NOT NULL,
-        key_id TEXT NOT NULL, injected BLOB,
-        complete INTEGER NOT NULL DEFAULT 0, l0_done INTEGER NOT NULL DEFAULT 0,
-        PRIMARY KEY (device_id, turn_id)
+        injected TEXT, project TEXT,
+        complete INTEGER NOT NULL DEFAULT 0, l0_done INTEGER NOT NULL DEFAULT 0, recorded INTEGER NOT NULL DEFAULT 1,
+        langfuse_done INTEGER NOT NULL DEFAULT 0, langfuse_tries INTEGER NOT NULL DEFAULT 0, langfuse_next_at INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (device_id, stream_id, turn_id)
       );
       CREATE INDEX IF NOT EXISTS device_capture_turns_ended ON device_capture_turns (ended_at);
       CREATE INDEX IF NOT EXISTS device_capture_turns_pending_l0 ON device_capture_turns (ended_at) WHERE complete = 1 AND l0_done = 0;
       CREATE INDEX IF NOT EXISTS device_capture_turns_stream_end ON device_capture_turns (device_id, stream_id, end_seq);
       CREATE INDEX IF NOT EXISTS device_capture_turns_user_ended ON device_capture_turns (user_id, ended_at);
+      CREATE INDEX IF NOT EXISTS device_capture_turns_pending_langfuse ON device_capture_turns (ended_at) WHERE complete = 1 AND langfuse_done = 0;
       CREATE TABLE IF NOT EXISTS device_capture_turn_l0 (
-        device_id TEXT NOT NULL, turn_id TEXT NOT NULL, l0_id TEXT NOT NULL,
-        PRIMARY KEY (device_id, turn_id, l0_id)
-      );
-      CREATE TABLE IF NOT EXISTS device_capture_audit (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, user_id TEXT NOT NULL, actor TEXT NOT NULL,
-        action TEXT NOT NULL, detail TEXT NOT NULL DEFAULT ''
+        device_id TEXT NOT NULL, stream_id TEXT NOT NULL, turn_id TEXT NOT NULL, l0_id TEXT NOT NULL,
+        PRIMARY KEY (device_id, stream_id, turn_id, l0_id)
       );
     `);
-    // Default 1: every turn that exists at upgrade time counts as exported, so there is no backfill and no UPDATE a crash could skip.
-    // markComplete sets 0, so only turns that complete after the upgrade (also the ones open at that time) are pending.
-    this.addMissingColumns("device_capture_turns", {
-      project: "BLOB",
-      langfuse_done: "INTEGER NOT NULL DEFAULT 1",
-      langfuse_tries: "INTEGER NOT NULL DEFAULT 0",
-      langfuse_next_at: "INTEGER NOT NULL DEFAULT 0",
-    });
-    this.db.exec("CREATE INDEX IF NOT EXISTS device_capture_turns_pending_langfuse ON device_capture_turns (ended_at) WHERE complete = 1 AND langfuse_done = 0");
-  }
-
-  /** Adds the columns a database from an older version lacks. It is safe to run at every start and it keeps all rows. */
-  private addMissingColumns(table: string, columns: Record<string, string>): void {
-    const have = new Set((this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((c) => c.name));
-    for (const [name, type] of Object.entries(columns)) if (!have.has(name)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
   }
 
   close(): void {
@@ -175,59 +167,77 @@ export class DeviceCaptureStore {
     return !!this.db.prepare("SELECT 1 FROM device_capture_batches WHERE device_id = ? AND batch_id = ?").get(deviceId, batchId);
   }
 
-  throughSeq(deviceId: string, streamId: string): number {
+  /** The number up to which the stream is held, or null when Core does not know the stream. */
+  throughSeq(deviceId: string, streamId: string): number | null {
     const row = this.db.prepare("SELECT through_seq FROM device_capture_streams WHERE device_id = ? AND stream_id = ?").get(deviceId, streamId) as { through_seq: number } | undefined;
-    return row?.through_seq ?? 0;
+    return row ? row.through_seq : null;
   }
 
-  /** One transaction: the batch, its rows (a number already held is kept as it is), the new through number and the marks. */
-  insertBatch(o: { deviceId: string; userId: string; streamId: string; batchId: string; fromSeq: number; toSeq: number; rows: CaptureRow[]; marks: CaptureTurnMark[]; now: number }): { stored: number; through: number } {
+  /**
+   * One transaction: the batch, its rows (a number already held is kept as it is), the new through number, the marks, and the
+   * turns that this batch makes ready. `bodies[i]` is `packRow(rows[i])`, made before the transaction opens.
+   * Returns the ready turns that hold rows (the caller writes their L0), the count of all turns completed, and how many numbers
+   * of the batch range the batch does not hold.
+   */
+  insertBatch(o: { deviceId: string; userId: string; streamId: string; batchId: string; fromSeq: number; toSeq: number; rows: CaptureRow[]; bodies: Buffer[]; marks: CaptureTurnMark[]; now: number }): { stored: number; through: number; missing: number; completed: TurnRecord[]; completedCount: number } {
     return this.tx(() => {
-      this.db.prepare("INSERT OR IGNORE INTO device_capture_streams (device_id, stream_id, user_id, through_seq) VALUES (?, ?, ?, 0)").run(o.deviceId, o.streamId, o.userId);
+      // A stream that Core does not know starts at the first batch: what the device pruned before it is gone and never comes.
+      this.db.prepare("INSERT OR IGNORE INTO device_capture_streams (device_id, stream_id, user_id, through_seq) VALUES (?, ?, ?, ?)").run(o.deviceId, o.streamId, o.userId, Math.max(o.fromSeq - 1, 0));
       const insertRow = this.db.prepare(
-        "INSERT OR IGNORE INTO device_capture_rows (device_id, stream_id, seq, user_id, kind, tool, ex, agent_key, pid, t, key_id, sealed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR IGNORE INTO device_capture_rows (device_id, stream_id, seq, user_id, kind, tool, ex, agent_key, pid, t, body) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       );
       let stored = 0;
-      for (const r of o.rows) {
-        const sealed = sealBlob(this.keyring, JSON.stringify(r), rowAad(o.deviceId, o.streamId, r.seq, o.userId));
-        const res = insertRow.run(o.deviceId, o.streamId, r.seq, o.userId, r.kind, r.tool ?? null, r.ex ?? null, r.agent || null, r.pid ?? null, r.t, sealed.keyId, sealed.data) as { changes: number | bigint };
+      o.rows.forEach((r, i) => {
+        const res = insertRow.run(o.deviceId, o.streamId, r.seq, o.userId, r.kind, r.tool ?? null, r.ex ?? null, r.agent || null, r.pid ?? null, r.t, o.bodies[i]!) as { changes: number | bigint };
         stored += Number(res.changes);
-      }
+      });
       const insertTurn = this.db.prepare(
-        "INSERT OR IGNORE INTO device_capture_turns (device_id, stream_id, turn_id, user_id, session_id, tool, agent_key, pid, end_seq, ended_at, key_id, injected, project) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR IGNORE INTO device_capture_turns (device_id, stream_id, turn_id, user_id, session_id, tool, agent_key, pid, end_seq, ended_at, injected, project) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       );
       for (const m of o.marks) {
-        const sealed = m.injected ? sealBlob(this.keyring, m.injected, turnAad(o.deviceId, m.turn_id, o.userId)) : null;
-        // Only the derived project is kept, and sealed: the key still holds the remote path or the local folder.
+        // Only the derived project is kept: the key still holds the remote path or the local folder.
         const p = buildProjectIdentity({ gitRemote: m.git_remote, gitToplevel: m.git_toplevel, deviceId: o.deviceId });
-        const project = p.projectKey && p.projectHash
-          ? sealBlob(this.keyring, JSON.stringify({ key: p.projectKey, hash: p.projectHash, name: p.projectName }), turnAad(o.deviceId, m.turn_id, o.userId))
-          : null;
-        insertTurn.run(o.deviceId, o.streamId, m.turn_id, o.userId, m.session_id, m.tool, m.key.agent || null, m.key.pid ?? null, m.end_seq, m.ended_at, sealed?.keyId ?? this.keyring.activeId, sealed?.data ?? null, project?.data ?? null);
+        const project = p.projectKey && p.projectHash ? JSON.stringify({ key: p.projectKey, hash: p.projectHash, name: p.projectName }) : null;
+        insertTurn.run(o.deviceId, o.streamId, m.turn_id, o.userId, m.session_id, m.tool, m.key.agent || null, m.key.pid ?? null, m.end_seq, m.ended_at, m.injected || null, project);
       }
-      // The numbers are held up to the first hole.
-      let through = this.throughSeq(o.deviceId, o.streamId);
+      let through = this.throughSeq(o.deviceId, o.streamId)!;
+      let missing = 0;
+      if (o.rows.length > 0) {
+        // The batch range counts as held: a number of it that the batch lacks was pruned on the device or sat on a damaged line.
+        through = Math.max(through, o.toSeq);
+        missing = o.toSeq - o.fromSeq + 1 - new Set(o.rows.map((r) => r.seq)).size;
+      }
       const has = this.db.prepare("SELECT 1 FROM device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq = ?");
       // Rows stored after a hole count as soon as the hole is filled, even past this batch's range.
       while (has.get(o.deviceId, o.streamId, through + 1)) through += 1;
       this.db.prepare("UPDATE device_capture_streams SET through_seq = ? WHERE device_id = ? AND stream_id = ?").run(through, o.deviceId, o.streamId);
       this.db.prepare("INSERT INTO device_capture_batches (device_id, batch_id, stream_id, user_id, from_seq, to_seq, received_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run(o.deviceId, o.batchId, o.streamId, o.userId, o.fromSeq, o.toSeq, o.now);
-      return { stored, through };
+      // Completion shares the transaction: a crash cannot leave the batch stored with its turns open.
+      const completed: TurnRecord[] = [];
+      let completedCount = 0;
+      for (const t of this.readyTurns(o.deviceId, o.streamId, through)) {
+        const startSeq = this.previousEnd(t);
+        if (this.hasRowsOfKey(t, startSeq)) {
+          this.markComplete(t, startSeq);
+          completed.push({ ...t, startSeq, complete: true });
+        } else {
+          this.markNotRecorded(t, startSeq);
+        }
+        completedCount += 1;
+      }
+      return { stored, through, missing, completed, completedCount };
     });
   }
 
   // ── turns ────────────────────────────────────────────────────────────────────────────────────
 
   private turnOf(r: Record<string, unknown>): TurnRecord {
-    const aad = turnAad(String(r.device_id), String(r.turn_id), String(r.user_id));
-    const injected = r.injected ? openBlob(this.keyring, { keyId: String(r.key_id), data: r.injected as Buffer }, aad) : null;
-    const project = r.project ? (JSON.parse(openBlob(this.keyring, { keyId: String(r.key_id), data: r.project as Buffer }, aad)) as TurnRecord["project"]) : null;
     return {
       deviceId: String(r.device_id), streamId: String(r.stream_id), turnId: String(r.turn_id), userId: String(r.user_id), sessionId: String(r.session_id),
       tool: r.tool as TurnRecord["tool"], agentKey: (r.agent_key as string | null) || null, pid: r.pid === null ? null : Number(r.pid),
-      startSeq: Number(r.start_seq), endSeq: Number(r.end_seq), endedAt: Number(r.ended_at), injected,
-      project,
-      complete: !!r.complete, l0Done: !!r.l0_done,
+      startSeq: Number(r.start_seq), endSeq: Number(r.end_seq), endedAt: Number(r.ended_at), injected: r.injected ? String(r.injected) : null,
+      project: r.project ? (JSON.parse(String(r.project)) as TurnRecord["project"]) : null,
+      complete: !!r.complete, l0Done: !!r.l0_done, recorded: !!r.recorded,
     };
   }
 
@@ -262,31 +272,45 @@ export class DeviceCaptureStore {
     return r.m ?? 0;
   }
 
-  /** The rows of a turn, opened, in order. */
-  rowsOfTurn(t: TurnRecord, startSeq: number): CaptureRow[] {
+  /** True when the stream holds at least one row of the turn's key in `(startSeq, endSeq]`. */
+  hasRowsOfKey(t: TurnRecord, startSeq: number): boolean {
+    const keyed = t.agentKey ? "agent_key = ?" : "agent_key IS NULL AND pid IS ?";
+    const r = this.db.prepare(`SELECT 1 FROM device_capture_rows WHERE device_id = ? AND stream_id = ? AND ${keyed} AND seq > ? AND seq <= ? LIMIT 1`).get(t.deviceId, t.streamId, t.agentKey ? t.agentKey : t.pid, startSeq, t.endSeq);
+    return !!r;
+  }
+
+  private async open(rows: { body: Buffer }[]): Promise<CaptureRow[]> {
+    return Promise.all(rows.map(async (r) => JSON.parse((await gunzipAsync(r.body)).toString("utf8")) as CaptureRow));
+  }
+
+  /** The rows of a turn, in order. */
+  async rowsOfTurn(t: TurnRecord, startSeq: number): Promise<CaptureRow[]> {
     const sql = t.agentKey
-      ? "SELECT seq, user_id, key_id, sealed FROM device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq > ? AND seq <= ? AND agent_key = ? ORDER BY seq"
-      : "SELECT seq, user_id, key_id, sealed FROM device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq > ? AND seq <= ? AND agent_key IS NULL AND pid IS ? ORDER BY seq";
-    const rows = this.db.prepare(sql).all(t.deviceId, t.streamId, startSeq, t.endSeq, t.agentKey ? t.agentKey : t.pid) as { seq: number; user_id: string; key_id: string; sealed: Buffer }[];
-    return rows.map((r) => JSON.parse(openBlob(this.keyring, { keyId: r.key_id, data: r.sealed }, rowAad(t.deviceId, t.streamId, r.seq, r.user_id))) as CaptureRow);
+      ? "SELECT body FROM device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq > ? AND seq <= ? AND agent_key = ? ORDER BY seq"
+      : "SELECT body FROM device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq > ? AND seq <= ? AND agent_key IS NULL AND pid IS ? ORDER BY seq";
+    return this.open(this.db.prepare(sql).all(t.deviceId, t.streamId, startSeq, t.endSeq, t.agentKey ? t.agentKey : t.pid) as { body: Buffer }[]);
   }
 
   /**
-   * The rows of the given exchanges (sockets) of a turn's key up to `upToSeq`, opened, in order. A socket that lives over
+   * The rows of the given exchanges (sockets) of a turn's key up to `upToSeq`, in order. A socket that lives over
    * several turns needs its upgrade and its first frames to be read again: the deflate context runs from the first frame.
    */
-  rowsOfExchanges(t: TurnRecord, exchanges: string[], upToSeq: number): CaptureRow[] {
+  async rowsOfExchanges(t: TurnRecord, exchanges: string[], upToSeq: number): Promise<CaptureRow[]> {
     if (exchanges.length === 0 || upToSeq <= 0) return [];
     const marks = exchanges.map(() => "?").join(", ");
     const keyed = t.agentKey ? "agent_key = ?" : "agent_key IS NULL AND pid IS ?";
     // Without the hint SQLite walks the key's whole stream up to `upToSeq` to skip the ORDER BY sort.
-    const sql = `SELECT seq, user_id, key_id, sealed FROM device_capture_rows INDEXED BY device_capture_rows_ex WHERE device_id = ? AND stream_id = ? AND seq <= ? AND ex IN (${marks}) AND ${keyed} ORDER BY seq`;
-    const rows = this.db.prepare(sql).all(t.deviceId, t.streamId, upToSeq, ...exchanges, t.agentKey ? t.agentKey : t.pid) as { seq: number; user_id: string; key_id: string; sealed: Buffer }[];
-    return rows.map((r) => JSON.parse(openBlob(this.keyring, { keyId: r.key_id, data: r.sealed }, rowAad(t.deviceId, t.streamId, r.seq, r.user_id))) as CaptureRow);
+    const sql = `SELECT body FROM device_capture_rows INDEXED BY device_capture_rows_ex WHERE device_id = ? AND stream_id = ? AND seq <= ? AND ex IN (${marks}) AND ${keyed} ORDER BY seq`;
+    return this.open(this.db.prepare(sql).all(t.deviceId, t.streamId, upToSeq, ...exchanges, t.agentKey ? t.agentKey : t.pid) as { body: Buffer }[]);
   }
 
   markComplete(t: TurnRecord, startSeq: number): void {
-    this.db.prepare("UPDATE device_capture_turns SET complete = 1, start_seq = ?, langfuse_done = 0 WHERE device_id = ? AND turn_id = ?").run(startSeq, t.deviceId, t.turnId);
+    this.db.prepare(`UPDATE device_capture_turns SET complete = 1, start_seq = ?, langfuse_done = 0 WHERE ${TURN}`).run(startSeq, t.deviceId, t.streamId, t.turnId);
+  }
+
+  /** A turn whose rows never arrived is complete but empty: nothing to write to L0 or to send to Langfuse. */
+  private markNotRecorded(t: TurnRecord, startSeq: number): void {
+    this.db.prepare(`UPDATE device_capture_turns SET complete = 1, start_seq = ?, recorded = 0, l0_done = 1, langfuse_done = 1 WHERE ${TURN}`).run(startSeq, t.deviceId, t.streamId, t.turnId);
   }
 
   /** Complete turns not yet sent to Langfuse, oldest first: not waiting for a later time and not refused too often. */
@@ -299,32 +323,32 @@ export class DeviceCaptureStore {
   }
 
   setLangfuseDone(t: TurnRecord): void {
-    this.db.prepare("UPDATE device_capture_turns SET langfuse_done = 1 WHERE device_id = ? AND turn_id = ?").run(t.deviceId, t.turnId);
+    this.db.prepare(`UPDATE device_capture_turns SET langfuse_done = 1 WHERE ${TURN}`).run(t.deviceId, t.streamId, t.turnId);
   }
 
   /** Langfuse could not be reached: the turn waits until `nextAt` and no try is counted. */
   deferLangfuse(t: TurnRecord, nextAt: number): void {
-    this.db.prepare("UPDATE device_capture_turns SET langfuse_next_at = ? WHERE device_id = ? AND turn_id = ?").run(nextAt, t.deviceId, t.turnId);
+    this.db.prepare(`UPDATE device_capture_turns SET langfuse_next_at = ? WHERE ${TURN}`).run(nextAt, t.deviceId, t.streamId, t.turnId);
   }
 
   /** Langfuse refused the turn: counts one try and returns the tries so far. */
   addLangfuseTry(t: TurnRecord): number {
-    this.db.prepare("UPDATE device_capture_turns SET langfuse_tries = langfuse_tries + 1 WHERE device_id = ? AND turn_id = ?").run(t.deviceId, t.turnId);
-    const r = this.db.prepare("SELECT langfuse_tries AS n FROM device_capture_turns WHERE device_id = ? AND turn_id = ?").get(t.deviceId, t.turnId) as { n: number } | undefined;
+    this.db.prepare(`UPDATE device_capture_turns SET langfuse_tries = langfuse_tries + 1 WHERE ${TURN}`).run(t.deviceId, t.streamId, t.turnId);
+    const r = this.db.prepare(`SELECT langfuse_tries AS n FROM device_capture_turns WHERE ${TURN}`).get(t.deviceId, t.streamId, t.turnId) as { n: number } | undefined;
     return r?.n ?? LANGFUSE_MAX_TRIES;
   }
 
   /** True when the L0 of the turn is written. */
   isL0Done(t: TurnRecord): boolean {
-    const r = this.db.prepare("SELECT l0_done FROM device_capture_turns WHERE device_id = ? AND turn_id = ?").get(t.deviceId, t.turnId) as { l0_done: number } | undefined;
+    const r = this.db.prepare(`SELECT l0_done FROM device_capture_turns WHERE ${TURN}`).get(t.deviceId, t.streamId, t.turnId) as { l0_done: number } | undefined;
     return !!r?.l0_done;
   }
 
   setL0(t: TurnRecord, ids: string[]): void {
     this.tx(() => {
-      const ins = this.db.prepare("INSERT OR IGNORE INTO device_capture_turn_l0 (device_id, turn_id, l0_id) VALUES (?, ?, ?)");
-      for (const id of ids) ins.run(t.deviceId, t.turnId, id);
-      this.db.prepare("UPDATE device_capture_turns SET l0_done = 1 WHERE device_id = ? AND turn_id = ?").run(t.deviceId, t.turnId);
+      const ins = this.db.prepare("INSERT OR IGNORE INTO device_capture_turn_l0 (device_id, stream_id, turn_id, l0_id) VALUES (?, ?, ?, ?)");
+      for (const id of ids) ins.run(t.deviceId, t.streamId, t.turnId, id);
+      this.db.prepare(`UPDATE device_capture_turns SET l0_done = 1 WHERE ${TURN}`).run(t.deviceId, t.streamId, t.turnId);
     });
   }
 
@@ -339,14 +363,10 @@ export class DeviceCaptureStore {
     return (this.db.prepare(`SELECT * FROM device_capture_turns WHERE ${where.join(" AND ")} ORDER BY ended_at DESC LIMIT ? OFFSET ?`).all(...args, limit, offset) as Record<string, unknown>[]).map((r) => this.turnOf(r));
   }
 
-  /** Opens only rows that belong to this owner: a row copied to another owner fails the check of its own id. */
-  rowsOfTurnFor(userId: string, t: TurnRecord): CaptureRow[] {
-    if (t.userId !== userId) return [];
-    try {
-      return this.rowsOfTurn(t, t.startSeq);
-    } catch {
-      return [];
-    }
+  /** The rows of a turn of this owner; none for a turn of another owner or a turn that was not recorded. */
+  async rowsOfTurnFor(userId: string, t: TurnRecord): Promise<CaptureRow[]> {
+    if (t.userId !== userId || !t.recorded) return [];
+    return this.rowsOfTurn(t, t.startSeq);
   }
 
   oldestTurnAt(userId: string): number | null {
@@ -363,16 +383,6 @@ export class DeviceCaptureStore {
     return { rows: n("device_capture_rows"), turns: n("device_capture_turns"), turnL0: n("device_capture_turn_l0"), batches: n("device_capture_batches") };
   }
 
-  // ── audit ────────────────────────────────────────────────────────────────────────────────────
-
-  audit(userId: string, actor: string, action: string, detail: string, at: number): void {
-    this.db.prepare("INSERT INTO device_capture_audit (at, user_id, actor, action, detail) VALUES (?, ?, ?, ?, ?)").run(at, userId, actor, action, detail);
-  }
-
-  auditRows(userId: string): { at: number; actor: string; action: string; detail: string }[] {
-    return this.db.prepare("SELECT at, actor, action, detail FROM device_capture_audit WHERE user_id = ? ORDER BY id").all(userId) as { at: number; actor: string; action: string; detail: string }[];
-  }
-
   // ── retention ────────────────────────────────────────────────────────────────────────────────
 
   expiredTurns(cutoffMs: number, limit: number): TurnRecord[] {
@@ -380,7 +390,7 @@ export class DeviceCaptureStore {
   }
 
   l0IdsOfTurn(t: TurnRecord): string[] {
-    return (this.db.prepare("SELECT l0_id FROM device_capture_turn_l0 WHERE device_id = ? AND turn_id = ?").all(t.deviceId, t.turnId) as { l0_id: string }[]).map((r) => r.l0_id);
+    return (this.db.prepare("SELECT l0_id FROM device_capture_turn_l0 WHERE device_id = ? AND stream_id = ? AND turn_id = ?").all(t.deviceId, t.streamId, t.turnId) as { l0_id: string }[]).map((r) => r.l0_id);
   }
 
   /** The turn, its rows, its L0 links, in one transaction. The L0 rows themselves are the caller's, and go first. */
@@ -390,8 +400,8 @@ export class DeviceCaptureStore {
         ? "DELETE FROM device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq > ? AND seq <= ? AND agent_key = ?"
         : "DELETE FROM device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq > ? AND seq <= ? AND agent_key IS NULL AND pid IS ?";
       const removed = Number((this.db.prepare(sql).run(t.deviceId, t.streamId, t.startSeq, t.endSeq, t.agentKey ? t.agentKey : t.pid) as { changes: number | bigint }).changes);
-      this.db.prepare("DELETE FROM device_capture_turn_l0 WHERE device_id = ? AND turn_id = ?").run(t.deviceId, t.turnId);
-      this.db.prepare("DELETE FROM device_capture_turns WHERE device_id = ? AND turn_id = ?").run(t.deviceId, t.turnId);
+      this.db.prepare("DELETE FROM device_capture_turn_l0 WHERE device_id = ? AND stream_id = ? AND turn_id = ?").run(t.deviceId, t.streamId, t.turnId);
+      this.db.prepare(`DELETE FROM device_capture_turns WHERE ${TURN}`).run(t.deviceId, t.streamId, t.turnId);
       return removed;
     });
   }

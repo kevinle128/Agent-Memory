@@ -1,5 +1,5 @@
 /**
- * Device capture: what the recorder of a device kept, stored sealed per session and turn, and the L0 rows made from it.
+ * Device capture: what the recorder of a device kept, stored plain (rows gzip) per session and turn, and the L0 rows made from it.
  *
  * A batch holds queue rows (numbered by the recorder) and turn marks (a turn ended for a key: an agent or a process, up to
  * a queue number). A turn is complete when its mark is here and every row up to its end number is here. Then the exchanges
@@ -11,7 +11,7 @@ import { createHash } from "node:crypto";
 import { parseExchanges, type ExchangeRaw } from "./parse.js";
 import { buildTurnPayload, groupByExchange } from "./langfuse-trace.js";
 import type { LangfuseSender } from "./langfuse-export.js";
-import { DeviceCaptureStore, LANGFUSE_MAX_TRIES, type CaptureRow, type CaptureTurnMark, type TurnRecord } from "./store.js";
+import { DeviceCaptureStore, LANGFUSE_MAX_TRIES, packRow, type CaptureRow, type CaptureTurnMark, type TurnRecord } from "./store.js";
 
 export type { CaptureRow, CaptureTurnMark } from "./store.js";
 
@@ -111,10 +111,10 @@ function validate(b: CaptureBatch): void {
   }
 }
 
-const turnKey = (t: TurnRecord) => `${t.deviceId}\u0000${t.turnId}`;
+const turnKey = (t: TurnRecord) => `${t.deviceId}\u0000${t.streamId}\u0000${t.turnId}`;
 
-const l0Id = (device: string, session: string, turn: string, index: number) =>
-  `l0-${createHash("sha256").update(`${device}\u0000${session}\u0000${turn}\u0000${index}`).digest("hex").slice(0, 40)}`;
+const l0Id = (device: string, stream: string, session: string, turn: string, index: number) =>
+  `l0-${createHash("sha256").update(`${device}\u0000${stream}\u0000${session}\u0000${turn}\u0000${index}`).digest("hex").slice(0, 40)}`;
 
 /** The exchanges of a run of rows, in the order they began. */
 function exchangesOf(rows: CaptureRow[]): ExchangeRaw[] {
@@ -127,6 +127,10 @@ function exchangesOf(rows: CaptureRow[]): ExchangeRaw[] {
       if (r.kind === "req" && r.raw) x.req = Buffer.from(r.raw, "base64");
       else if (r.kind === "res" && r.raw && !r.hidden) x.res = Buffer.from(r.raw, "base64");
       else if (r.kind === "ws-open") x.wsOpenRes = r.res ? Buffer.from(r.res, "base64") : undefined;
+      else if (r.kind === "ws-msg" && r.raw && !r.hidden && (r.op === undefined || r.op === 1)) {
+        const c2s = r.dir === "c2s";
+        (c2s ? (x.c2sMsg ??= []) : (x.s2cMsg ??= [])).push({ bytes: Buffer.from(r.raw, "base64"), seq: r.seq });
+      }
       else if (r.kind === "ws-frame" && r.raw && !r.hidden) {
         const c2s = r.dir === "c2s";
         (c2s ? x.c2s : x.s2c).push(Buffer.from(r.raw, "base64"));
@@ -151,31 +155,49 @@ export class DeviceCaptureService {
 
   /** Stores a batch and finishes the turns it completed. Throws CaptureError for a bad batch or a gap. */
   async ingest(device: { deviceId: string; userId: string }, batch: CaptureBatch): Promise<{ duplicate: boolean; stored: number; turnsCompleted: number; through: number }> {
-    validate(batch);
-    const { store } = this.d;
+    const { store, log } = this.d;
     const id = device.deviceId;
-    if (store.batchSeen(id, batch.batch_id)) return { duplicate: true, stored: 0, turnsCompleted: 0, through: store.throughSeq(id, batch.stream_id) };
-    const through = store.throughSeq(id, batch.stream_id);
-    if (batch.rows.length > 0 && batch.from_seq > through + 1) throw new CaptureError("gap", "rows are missing before this batch", through);
-    const result = store.insertBatch({ deviceId: id, userId: device.userId, streamId: batch.stream_id, batchId: batch.batch_id, fromSeq: batch.from_seq, toSeq: batch.to_seq, rows: batch.rows, marks: batch.turns, now: this.d.now() });
-    // Every ready turn is marked complete before the first await: a concurrent upload or retry tick must not pick
-    // the same turns again and recompute their start from a half-finished state.
-    const ready = store.readyTurns(id, batch.stream_id, result.through).map((turn) => {
-      const startSeq = store.previousEnd(turn);
-      store.markComplete(turn, startSeq);
-      return { ...turn, startSeq, complete: true };
-    });
-    const tried = new Set<string>();
-    for (const turn of ready) {
-      tried.add(turnKey(turn));
-      await this.writeL0(turn).catch((e: Error) => this.d.log.warn(`device-capture: L0 of a turn failed: ${e.name}`));
+    const named = `device=${id} stream=${String(batch?.stream_id).slice(0, 100)} batch=${String(batch?.batch_id).slice(0, 100)}`;
+    try {
+      validate(batch);
+    } catch (e) {
+      if (e instanceof CaptureError) log.warn(`device-capture: refused ${named} reason=${e.message}`);
+      throw e;
     }
-    const completed = ready.length;
+    const early = this.checkNew(id, batch, named);
+    if (early) return early;
+    const started = performance.now();
+    // Compressed before the transaction opens, so the write lock is not held while zlib runs.
+    const bodies = await Promise.all(batch.rows.map(packRow));
+    // The same batch can arrive twice while this one compresses (a retry after a timeout): look again before the write.
+    const late = this.checkNew(id, batch, named);
+    if (late) return late;
+    const result = store.insertBatch({ deviceId: id, userId: device.userId, streamId: batch.stream_id, batchId: batch.batch_id, fromSeq: batch.from_seq, toSeq: batch.to_seq, rows: batch.rows, bodies, marks: batch.turns, now: this.d.now() });
+    if (result.missing > 0) log.warn(`device-capture: hole device=${id} stream=${batch.stream_id} range=${batch.from_seq}-${batch.to_seq} missing=${result.missing}`);
+    log.info(`device-capture: stored batch device=${id} stream=${batch.stream_id} range=${batch.from_seq}-${batch.to_seq} rows=${batch.rows.length} marks=${batch.turns.length} through=${result.through} completed=${result.completedCount} ms=${Math.round(performance.now() - started)}`);
+    const tried = new Set<string>();
+    for (const turn of result.completed) {
+      tried.add(turnKey(turn));
+      await this.writeL0(turn).catch((e: Error) => log.warn(`device-capture: L0 of a turn failed: ${e.name}`));
+    }
     // A turn whose L0 could not be written (the store was busy, the owner had no default yet) is tried again with every upload.
     await this.retryPending(tried).catch(() => 0);
     // Last, so the upload never waits for Langfuse and building a turn does not run before the reply is made.
-    if (completed > 0) this.triggerLangfuse();
-    return { duplicate: false, stored: result.stored, turnsCompleted: completed, through: result.through };
+    if (result.completed.length > 0) this.triggerLangfuse();
+    return { duplicate: false, stored: result.stored, turnsCompleted: result.completedCount, through: result.through };
+  }
+
+  /** The answer for a batch that was stored already, or null; throws the gap error for a known stream that lacks rows before this batch. */
+  private checkNew(id: string, batch: CaptureBatch, named: string): { duplicate: true; stored: 0; turnsCompleted: 0; through: number } | null {
+    const { store, log } = this.d;
+    const known = store.throughSeq(id, batch.stream_id);
+    if (store.batchSeen(id, batch.batch_id)) return { duplicate: true, stored: 0, turnsCompleted: 0, through: known ?? 0 };
+    // A stream that Core does not know is taken from its first batch; a known one must not skip rows that are still to come.
+    if (batch.rows.length > 0 && known !== null && batch.from_seq > known + 1) {
+      log.warn(`device-capture: gap ${named} through=${known}`);
+      throw new CaptureError("gap", "rows are missing before this batch", known);
+    }
+    return null;
   }
 
   /** Writes the L0 of complete turns that have none yet. Returns how many turns it finished. */
@@ -203,11 +225,11 @@ export class DeviceCaptureService {
    * The rows of a turn. A socket that began in an earlier turn is read from its upgrade on (the deflate context runs from its
    * first frame); only the requests after startSeq belong to this turn.
    */
-  private rowsForTurn(turn: TurnRecord): CaptureRow[] {
+  private async rowsForTurn(turn: TurnRecord): Promise<CaptureRow[]> {
     const { store } = this.d;
-    const turnRows = store.rowsOfTurn(turn, turn.startSeq);
-    const sockets = [...new Set(turnRows.filter((r) => r.kind === "ws-frame" && r.ex).map((r) => r.ex!))];
-    const earlier = store.rowsOfExchanges(turn, sockets, turn.startSeq);
+    const turnRows = await store.rowsOfTurn(turn, turn.startSeq);
+    const sockets = [...new Set(turnRows.filter((r) => (r.kind === "ws-frame" || r.kind === "ws-msg") && r.ex).map((r) => r.ex!))];
+    const earlier = await store.rowsOfExchanges(turn, sockets, turn.startSeq);
     return earlier.length > 0 ? [...earlier, ...turnRows] : turnRows;
   }
 
@@ -217,7 +239,7 @@ export class DeviceCaptureService {
     if (store.isL0Done(turn)) return false;
     const identity = await this.d.resolveIdentity(turn.userId);
     if (!identity) return false;
-    const rows = this.rowsForTurn(turn);
+    const rows = await this.rowsForTurn(turn);
     const messages: { role: "user" | "assistant"; content: string }[] = [];
     let human = "";
     for (const x of exchangesOf(rows)) {
@@ -235,14 +257,14 @@ export class DeviceCaptureService {
       const base = turn.endedAt - messages.length;
       await sink.upsert(
         messages.map((m, i) => ({
-          id: l0Id(turn.deviceId, turn.sessionId, turn.turnId, i),
+          id: l0Id(turn.deviceId, turn.streamId, turn.sessionId, turn.turnId, i),
           sessionKey: turn.sessionId, sessionId: turn.sessionId, teamId: identity.teamId, userId: turn.userId, agentId: identity.agentId, taskId: identity.taskId,
           role: m.role, messageText: m.content, recordedAt: new Date(base + i).toISOString(), timestamp: base + i,
           ...(turn.project ? { projectKey: turn.project.key, projectHash: turn.project.hash, ...(turn.project.name ? { projectName: turn.project.name } : {}) } : {}),
         })),
       );
     }
-    store.setL0(turn, messages.map((_, i) => l0Id(turn.deviceId, turn.sessionId, turn.turnId, i)));
+    store.setL0(turn, messages.map((_, i) => l0Id(turn.deviceId, turn.streamId, turn.sessionId, turn.turnId, i)));
     const rounds = messages.filter((m) => m.role === "user").length;
     if (rounds > 0) await this.d.afterL0?.({ sessionId: turn.sessionId, teamId: identity.teamId, agentId: identity.agentId, userId: turn.userId, rounds }).catch(() => undefined);
     return true;
@@ -276,7 +298,7 @@ export class DeviceCaptureService {
       for (const turn of store.turnsWithoutLangfuse(LANGFUSE_PASS_TURNS, this.d.now())) {
         let json: string;
         try {
-          json = (await buildTurnPayload(turn, groupByExchange(this.rowsForTurn(turn)))).json;
+          json = (await buildTurnPayload(turn, groupByExchange(await this.rowsForTurn(turn)))).json;
         } catch (e) {
           // Rows that cannot be opened stay unreadable: it counts like a refusal.
           this.refused(turn, 0, `unreadable: ${(e as Error).name}`);
@@ -307,11 +329,11 @@ export class DeviceCaptureService {
     if (tries >= LANGFUSE_MAX_TRIES) this.d.log.warn(`device-capture: Langfuse refused turn ${turn.turnId} ${tries} times (${why}, ${size} bytes); it is not sent again`);
   }
 
-  // ── reads: the owner's, each one audited (the log holds counts, never content) ──────────────────
+  // ── reads: the owner's ───────────────────────────────────────────────────────────────────────
 
   /** Turns of the owner from `offset`, until `maxBytes` of answer (the first turn always goes): the next offset, or null at the end. */
-  private page(userId: string, o: { offset: number; limit: number; maxBytes: number; sessionId?: string; turnId?: string }) {
-    const turns: { turn_id: string; session_id: string; tool: string; ended_at: number; rows: CaptureRow[] }[] = [];
+  private async page(userId: string, o: { offset: number; limit: number; maxBytes: number; sessionId?: string; turnId?: string }) {
+    const turns: { turn_id: string; stream_id: string; session_id: string; tool: string; ended_at: number; recorded: boolean; rows: CaptureRow[] }[] = [];
     let bytes = 0;
     let taken = 0;
     for (;;) {
@@ -319,7 +341,7 @@ export class DeviceCaptureService {
       if (batch.length === 0) return { turns, next: null as number | null };
       for (const t of batch) {
         if (turns.length >= o.limit) return { turns, next: o.offset + taken };
-        const item = { turn_id: t.turnId, session_id: t.sessionId, tool: t.tool, ended_at: t.endedAt, rows: this.d.store.rowsOfTurnFor(userId, t) };
+        const item = { turn_id: t.turnId, stream_id: t.streamId, session_id: t.sessionId, tool: t.tool, ended_at: t.endedAt, recorded: t.recorded, rows: await this.d.store.rowsOfTurnFor(userId, t) };
         const size = JSON.stringify(item).length;
         if (turns.length > 0 && bytes + size > o.maxBytes) return { turns, next: o.offset + taken };
         turns.push(item);
@@ -330,15 +352,13 @@ export class DeviceCaptureService {
   }
 
   async history(userId: string, q: { limit: number; offset: number; sessionId?: string; turnId?: string; maxBytes?: number }) {
-    const out = this.page(userId, { offset: Math.max(q.offset, 0), limit: Math.min(Math.max(q.limit, 1), 200), maxBytes: q.maxBytes ?? MAX_REPLY_BYTES, sessionId: q.sessionId, turnId: q.turnId });
-    this.d.store.audit(userId, userId, "history-read", JSON.stringify({ turns: out.turns.length, session: q.sessionId ?? null }), this.d.now());
+    const out = await this.page(userId, { offset: Math.max(q.offset, 0), limit: Math.min(Math.max(q.limit, 1), 200), maxBytes: q.maxBytes ?? MAX_REPLY_BYTES, sessionId: q.sessionId, turnId: q.turnId });
     return { turns: out.turns, next_offset: out.next };
   }
 
   /** The owner's turns as JSON lines, newest first, one page at a time (follow `next_offset`). */
   async exportAll(userId: string, q: { offset: number; maxBytes?: number }): Promise<{ lines: string[]; next_offset: number | null }> {
-    const out = this.page(userId, { offset: Math.max(q.offset, 0), limit: 200, maxBytes: q.maxBytes ?? MAX_REPLY_BYTES });
-    this.d.store.audit(userId, userId, "history-export", JSON.stringify({ turns: out.turns.length, offset: q.offset }), this.d.now());
+    const out = await this.page(userId, { offset: Math.max(q.offset, 0), limit: 200, maxBytes: q.maxBytes ?? MAX_REPLY_BYTES });
     return { lines: out.turns.map((t) => JSON.stringify(t)), next_offset: out.next };
   }
 

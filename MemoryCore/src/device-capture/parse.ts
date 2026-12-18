@@ -21,6 +21,9 @@ export interface ExchangeRaw {
   /** Queue number of each frame in `c2s` and `s2c`, when known. Frames of earlier turns come first and feed the deflate context. */
   c2sSeq?: number[];
   s2cSeq?: number[];
+  /** Whole text messages the recorder already decoded (`ws-msg` rows), with their queue number. */
+  c2sMsg?: { bytes: Buffer; seq: number }[];
+  s2cMsg?: { bytes: Buffer; seq: number }[];
 }
 
 export interface ParsedExchange {
@@ -321,13 +324,20 @@ function withToolStep(p: ParsedExchange, input: unknown[]): ParsedExchange {
   return /_output$/.test(str(last.type)) && !p.user ? { ...p, toolStep: true } : p;
 }
 
+/** The text messages of one direction: decoded `ws-msg` rows and, for a socket recorded as raw frames, the frames read here. */
+async function socketMessages(frames: Buffer[], seqs: number[] | undefined, msgs: { bytes: Buffer; seq: number }[] | undefined, deflated: boolean): Promise<{ text: string; seq: number | undefined }[]> {
+  const out = (await wsMessages(frames, deflated)).map((m) => ({ text: m.text, seq: seqs?.[m.frame] }));
+  for (const m of msgs ?? []) out.push({ text: m.bytes.toString("utf8"), seq: m.seq });
+  return out.sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
+}
+
 async function parseCodex(x: ExchangeRaw, injected: string | null | undefined, fromSeq: number): Promise<ParsedExchange[]> {
-  if (x.c2s.length > 0) {
+  if (x.c2s.length > 0 || x.c2sMsg?.length) {
     const deflated = /permessage-deflate/i.test(x.wsOpenRes?.toString("latin1") ?? "");
-    const sent = (await wsMessages(x.c2s, deflated))
-      .map((m) => ({ create: parseJson(m.text), seq: x.c2sSeq?.[m.frame] }))
+    const sent = (await socketMessages(x.c2s, x.c2sSeq, x.c2sMsg, deflated))
+      .map((m) => ({ create: parseJson(m.text), seq: m.seq }))
       .filter((m): m is { create: Record<string, unknown>; seq: number | undefined } => !!m.create && m.create.type === "response.create");
-    const got = codexResponses((await wsMessages(x.s2c, deflated)).map((m) => parseJson(m.text)).filter((m): m is Record<string, unknown> => !!m));
+    const got = codexResponses((await socketMessages(x.s2c, x.s2cSeq, x.s2cMsg, deflated)).map((m) => parseJson(m.text)).filter((m): m is Record<string, unknown> => !!m));
     // One socket carries many requests (the warm-up, then each step of a tool loop); the n-th reply belongs to the n-th request.
     // A request of an earlier turn is read (it keeps the count and the deflate context right) but not given back.
     const pairs: ParsedExchange[] = [];
@@ -464,6 +474,8 @@ export async function rawExchange(rows: CaptureRow[], fromSeq: number): Promise<
       const dir = r.dir === "c2s" ? "c2s" : "s2c";
       frames[dir].push(Buffer.from(r.raw, "base64"));
       seqs[dir].push(r.seq);
+    } else if (r.kind === "ws-msg" && r.raw && r.op !== 8 && r.seq > fromSeq) {
+      (r.dir === "c2s" ? input : output).push(partOf(Buffer.from(r.raw, "base64")));
     }
   }
   for (const dir of ["c2s", "s2c"] as const) {

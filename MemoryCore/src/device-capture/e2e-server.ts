@@ -1,6 +1,6 @@
 /**
  * End-to-end harness: the capture side of Core on its own port, for a run on a test machine. Real pieces: the metadata store
- * with real users and a device key, the device gateway, the capture service and its sealed history, and the real SQLite L0 store
+ * with real users and a device key, the device gateway, the capture service and its plain history, and the real SQLite L0 store
  * that extraction reads. Not in it: the rest of the gateway (search, LLM calls). `/_e2e/*` routes read the L0 store and move
  * the clock of the retention; they exist only in this file.
  *
@@ -8,7 +8,7 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
@@ -31,12 +31,21 @@ const BEARER = "Bearer e2e-gateway-token";
 const INSTANCE = "default";
 
 const metaFile = path.join(work, "metadata.db");
+// A work folder that a run left behind keeps its owner and keys, so Core of another revision can start on the same data.
+// Both files must be there: init() below creates the database, so the check has to come first.
+const coreFile = path.join(work, "core.json");
+const previous = existsSync(coreFile) && existsSync(metaFile) ? (JSON.parse(readFileSync(coreFile, "utf8")) as { deviceKey: string; ownerKey: string; userId: string }) : null;
 const metaStore = new SqliteMetadataStore(metaFile);
 await metaStore.init();
 const meta = new MetadataService(metaStore);
-const user = await metaStore.createUser({ auth_provider: "local", external_id: "owner", username: "owner" });
-const deviceKey = await (meta as unknown as { createUserKey(u: string, i: object, admin?: boolean): ReturnType<MetadataService["createUserKey"]> }).createUserKey(user.user_id, { name: "paseo:e2e", kind: "device" }, true);
-const ownerKey = (await metaStore.getDefaultUserKey(user.user_id))!;
+let identity: { userId: string; deviceKey: string; ownerKey: string };
+if (previous) identity = previous;
+else {
+  const user = await metaStore.createUser({ auth_provider: "local", external_id: "owner", username: "owner" });
+  const deviceKey = await (meta as unknown as { createUserKey(u: string, i: object, admin?: boolean): ReturnType<MetadataService["createUserKey"]> }).createUserKey(user.user_id, { name: "paseo:e2e", kind: "device" }, true);
+  const ownerKey = (await metaStore.getDefaultUserKey(user.user_id))!;
+  identity = { userId: user.user_id, deviceKey: deviceKey.key_value, ownerKey: ownerKey.key_value };
+}
 
 const config = testConfig({ keyring: { activeId: "k1", keys: new Map([["k1", randomBytes(32)]]) } });
 const loginStore = new DeviceLoginStore(metaFile);
@@ -48,7 +57,7 @@ const memory = new VectorStore(path.join(work, "memory.db"), 0);
 await memory.init();
 
 let offsetMs = 0;
-const captureStore = new DeviceCaptureStore(captureDbPath(metaFile), config.keyring);
+const captureStore = new DeviceCaptureStore(captureDbPath(metaFile));
 captureStore.init();
 const capture = new DeviceCaptureService({
   store: captureStore,
@@ -104,6 +113,6 @@ const server = http.createServer((req, res) => {
 gateway.attach(server);
 await new Promise<void>((r) => server.listen(Number(process.env.E2E_CORE_PORT ?? 0), "127.0.0.1", r));
 const port = (server.address() as AddressInfo).port;
-writeFileSync(path.join(work, "core.json"), JSON.stringify({ port, bearer: BEARER, instance: INSTANCE, deviceKey: deviceKey.key_value, ownerKey: ownerKey.key_value, userId: user.user_id, pid: process.pid }), { mode: 0o600 });
+writeFileSync(coreFile, JSON.stringify({ port, bearer: BEARER, instance: INSTANCE, ...identity, pid: process.pid }), { mode: 0o600 });
 console.log(`e2e core on ${port}`);
 process.on("SIGTERM", () => process.exit(0));

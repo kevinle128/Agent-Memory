@@ -125,8 +125,8 @@ export async function setup(opts: { pool?: (real: PoolPort) => PoolPort; keys?: 
   const realPool = poolPortOf(meta);
   const service = new DeviceLoginService(store, opts.keys ?? new MemoryRefreshKeys(), config, { info: (m) => void logs.push(m), warn: () => {} }, opts.pool ? opts.pool(realPool) : realPool);
   await service.start();
-  // The capture history shares the file, as in Core; the L0 sink is a map here.
-  const captureStore = new DeviceCaptureStore(captureDbPath(file), config.keyring);
+  // The capture history has its own file beside it, as in Core; the L0 sink is a map here.
+  const captureStore = new DeviceCaptureStore(captureDbPath(file));
   captureStore.init();
   const l0 = new Map<string, L0Row>();
   const capture = new DeviceCaptureService({

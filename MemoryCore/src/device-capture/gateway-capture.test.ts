@@ -50,7 +50,6 @@ describe("capture routes", () => {
     expect(exported.body.data.next_offset).toBeNull();
     // Without the gateway token a user key gets nothing either.
     expect((await h.api(h.keys.aDefault.key_value, "/v1/devices/history", {}, { authorization: "" })).status).toBe(401);
-    expect(h.captureStore.auditRows(h.userA).map((r) => r.action)).toEqual(["history-read", "history-export"]);
   });
 
   it("tells the oldest stored turn of the owner", async () => {
