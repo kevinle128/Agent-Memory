@@ -311,6 +311,29 @@ describe("when Langfuse fails", () => {
     expect(warns[0]).toMatch(/HTTP 413, \d+ bytes/);
   });
 
+  it("a late reply gives a turn that was refused too often new tries, and a refusal of the old revision does not count", async () => {
+    let accept = false;
+    const { sender, sent } = fakeSender(() => (accept ? { outcome: "sent" } : { outcome: "permanent", status: 413 }));
+    const h = setup({ sender });
+    const [open, req, res] = claudeExchange(1, "q", "the late answer");
+    await h.service.ingest(A, batch("b1", 1, 2, [open!, req!], [mark("t1", 2)]));
+    for (let i = 0; i < 7; i++) await h.service.exportPass();
+    expect(h.lf("t1")).toMatchObject({ done: 0, tries: 5 });
+    const stale = h.store.turnOfKey({ deviceId: "dev-a", streamId: "s1", turnId: "t1" } as Parameters<typeof h.store.turnOfKey>[0])!;
+    // The reply arrives after the turn's end: the turn is reopened with fresh tries, and the drain after the upload tries it once.
+    const before = sent.length;
+    await h.service.ingest(A, batch("b2", 3, 3, [res!]));
+    expect(sent).toHaveLength(before + 1);
+    expect(h.lf("t1")).toMatchObject({ done: 0, tries: 1 });
+    // A refusal of the revision read before the reply came is not counted against the new one.
+    h.store.addLangfuseTry(stale);
+    expect(h.lf("t1")).toMatchObject({ tries: 1 });
+    accept = true;
+    await h.service.exportPass();
+    expect(h.lf("t1")).toMatchObject({ done: 1 });
+    expect(attr(spansOf(sent.at(-1)!)[0]!, "langfuse.trace.output")).toContain("message_stop");
+  });
+
   it("one refused turn does not hold back the turns after it", async () => {
     // Only the first turn is refused, whichever pass reaches it first.
     const sentRef: { current: Sent[] } = { current: [] };

@@ -368,6 +368,20 @@ describe("agy", () => {
     expect(out.failed).toBe(1);
   });
 
+  it("a model request with corrupt gzip gives one error item, and a corrupt non-model request is skipped", async () => {
+    const corrupt = (path: string) => httpRequest(path, null, { "content-encoding": "gzip" }, gzipSync(Buffer.from("{}")).subarray(0, 8));
+    const main = [human("list files"), agyContent("model", fcall("ls", {})), agyContent("user", fresp("ls", { output: "a.txt" }))];
+    const rows: CaptureRow[] = [
+      ...agyRows(1, "e1", main, [chunk({ text: "Found a.txt." })]),
+      { seq: 3, t: T + 3, kind: "req", ex: "e2", tool: "agy", raw: corrupt("/v1internal:streamGenerateContent?alt=sse").toString("base64") },
+      { seq: 4, t: T + 4, kind: "req", ex: "e3", tool: "agy", raw: corrupt("/v1internal:loadCodeAssist").toString("base64") },
+    ];
+    const out = await buildTimeline("agy", rows, ctx);
+    expect(shape(out.items)).toEqual(["error:unreadable:unreadable request", "user_message:list files", "tool_call:ls:ok", "assistant_message:Found a.txt."]);
+    expect(out.items[0]!.id.startsWith("s3.")).toBe(true);
+    expect(out.failed).toBe(1);
+  });
+
   it("an unreadable request in the next turn does not stop the results of the turn before from being filled", async () => {
     const first = (await buildTimeline("agy", agyRows(1, "e1", [human("read it")], [chunk(fcall("read", { path: "x" }))]), ctx)).items;
     const next = [...brokenAgy(10, "e2"), ...agyRows(11, "e3", [human("read it"), agyContent("model", fcall("read", { path: "x" })), agyContent("user", fresp("read", { output: "content" })), human("thanks")], [chunk({ text: "welcome" })])];

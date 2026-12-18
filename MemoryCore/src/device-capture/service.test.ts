@@ -898,6 +898,17 @@ describe("the timeline of a turn", () => {
     expect(h.store.countRows("dev-a")).toBe(2);
   });
 
+  it("retention keeps the old request of a kept turn, so its late reply stays with it and an old background row still goes", async () => {
+    const h = setup();
+    const old = T0 - 130 * DAY;
+    // Turn 1 is kept (it ended recently) but asked x1 before the cutoff; its reply comes at seq 4, inside turn 2's range.
+    const rows = [{ ...claudeReq(1, "x1", "old question"), t: old }, claudeReq(2, "x2", "new question"), claudeRes(3, "x2", "new answer"), claudeRes(4, "x1", "old answer"), { ...claudeReq(5, "bg", "background call"), agent: "ag9", t: old }];
+    await h.service.ingest(A, batch("b1", 1, 5, rows, [mark("t1", "ag1", 1), mark("t2", "ag1", 4)]));
+    expect(await h.service.runRetention()).toMatchObject({ turns: 0, rows: 1, ok: true });
+    const exported = (await h.service.exportAll("user-a", READ_ALL, { offset: 0 })).lines.map((l) => JSON.parse(l) as { turn_id: string; rows: { seq: number }[] });
+    expect(Object.fromEntries(exported.map((t) => [t.turn_id, t.rows.map((r) => r.seq)]))).toEqual({ t1: [1, 4], t2: [2, 3] });
+  });
+
   it("retention removes a turn's items with the turn", async () => {
     const h = setup();
     const old = T0 - 130 * DAY;

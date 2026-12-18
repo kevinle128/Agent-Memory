@@ -345,9 +345,13 @@ function agyRequests(groups: CaptureRow[][], unreadable: (group: CaptureRow[]) =
     let body: Record<string, unknown> | null;
     try {
       row = lastOf(group, "req");
-      req = readHttp(bytes(row));
-      if (!row || !req || !/^POST /.test(req.start) || !GENERATE.test(pathOf(req))) continue;
-      body = jsonOf(req);
+      const raw = bytes(row);
+      req = readHttp(raw);
+      if (!row || !raw) continue;
+      // A model request whose framing or compression cannot be read is unreadable, not skipped: its start line still names it.
+      const start = req ? req.start : raw.subarray(0, Math.max(raw.indexOf("\r\n"), 0)).toString("latin1");
+      if (!/^POST /.test(start) || !GENERATE.test((start.split(" ")[1] ?? "").split("?")[0] ?? "")) continue;
+      body = req ? jsonOf(req) : null;
     } catch {
       body = null;
     }

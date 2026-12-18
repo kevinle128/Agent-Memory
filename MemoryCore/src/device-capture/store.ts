@@ -298,7 +298,7 @@ export class DeviceCaptureStore {
     const keyed = reply.agent ? "agent_key = ?" : "agent_key IS NULL AND pid IS ?";
     this.db
       .prepare(
-        `UPDATE device_capture_turns SET timeline_done = 0, l0_done = 0, langfuse_done = 0, rev = rev + 1
+        `UPDATE device_capture_turns SET timeline_done = 0, l0_done = 0, langfuse_done = 0, langfuse_tries = 0, langfuse_next_at = 0, rev = rev + 1
          WHERE device_id = ? AND stream_id = ? AND ${keyed} AND complete = 1 AND recorded = 1 AND start_seq < ? AND end_seq >= ? AND end_seq < ?`,
       )
       .run(deviceId, streamId, reply.agent ? reply.agent : (reply.pid ?? null), request.s, request.s, reply.seq);
@@ -420,14 +420,14 @@ export class DeviceCaptureStore {
     this.db.prepare(`UPDATE device_capture_turns SET langfuse_done = 1 WHERE ${TURN} AND rev = ?`).run(t.deviceId, t.streamId, t.turnId, t.rev);
   }
 
-  /** Langfuse could not be reached: the turn waits until `nextAt` and no try is counted. */
+  /** Langfuse could not be reached: the turn waits until `nextAt` and no try is counted. A turn reopened since `t` was read does not wait. */
   deferLangfuse(t: TurnRecord, nextAt: number): void {
-    this.db.prepare(`UPDATE device_capture_turns SET langfuse_next_at = ? WHERE ${TURN}`).run(nextAt, t.deviceId, t.streamId, t.turnId);
+    this.db.prepare(`UPDATE device_capture_turns SET langfuse_next_at = ? WHERE ${TURN} AND rev = ?`).run(nextAt, t.deviceId, t.streamId, t.turnId, t.rev);
   }
 
-  /** Langfuse refused the turn: counts one try and returns the tries so far. */
+  /** Langfuse refused the turn: counts one try and returns the tries so far. A refusal of a revision a late reply replaced counts nothing. */
   addLangfuseTry(t: TurnRecord): number {
-    this.db.prepare(`UPDATE device_capture_turns SET langfuse_tries = langfuse_tries + 1 WHERE ${TURN}`).run(t.deviceId, t.streamId, t.turnId);
+    this.db.prepare(`UPDATE device_capture_turns SET langfuse_tries = langfuse_tries + 1 WHERE ${TURN} AND rev = ?`).run(t.deviceId, t.streamId, t.turnId, t.rev);
     const r = this.db.prepare(`SELECT langfuse_tries AS n FROM device_capture_turns WHERE ${TURN}`).get(t.deviceId, t.streamId, t.turnId) as { n: number } | undefined;
     return r?.n ?? LANGFUSE_MAX_TRIES;
   }
@@ -597,9 +597,19 @@ export class DeviceCaptureStore {
     });
   }
 
-  /** Rows that no turn took (background calls) age out by their own time. */
+  /**
+   * Rows that no turn took (background calls) age out by their own time. A row in the range of a turn of its key stays with
+   * that turn, and so does a reply whose request stays: a retained turn that began before the cutoff keeps its request, so its
+   * late reply never moves to a later turn (see rowsOfTurn).
+   */
   deleteRowsBefore(cutoffMs: number): number {
-    return Number((this.db.prepare("DELETE FROM device_capture_rows WHERE t < ?").run(cutoffMs) as { changes: number | bigint }).changes);
+    const inTurn = (a: string) =>
+      `EXISTS (SELECT 1 FROM device_capture_turns u WHERE u.device_id = ${a}.device_id AND u.stream_id = ${a}.stream_id AND u.end_seq >= ${a}.seq AND u.start_seq < ${a}.seq
+         AND (u.agent_key = ${a}.agent_key OR (u.agent_key IS NULL AND ${a}.agent_key IS NULL AND u.pid IS ${a}.pid)))`;
+    const sql = `DELETE FROM device_capture_rows AS r WHERE r.t < ? AND NOT ${inTurn("r")}
+        AND NOT (r.kind = 'res' AND EXISTS (SELECT 1 FROM device_capture_rows q INDEXED BY device_capture_rows_ex
+          WHERE q.device_id = r.device_id AND q.stream_id = r.stream_id AND q.ex = r.ex AND q.kind = 'req' AND q.seq < r.seq AND (q.t >= ? OR ${inTurn("q")})))`;
+    return Number((this.db.prepare(sql).run(cutoffMs, cutoffMs) as { changes: number | bigint }).changes);
   }
 
   deleteBatchesBefore(cutoffMs: number): number {
