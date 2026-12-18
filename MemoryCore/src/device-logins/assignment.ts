@@ -50,9 +50,14 @@ export class AccountAssigner {
     private readonly hasLiveSession: (deviceId: string, tool: DeviceLoginProvider) => boolean = () => false,
   ) {}
 
-  /** An account an automatic choice may hand out: enabled, with a working login, and not Exhausted. */
-  usable(a: LoginAccount, nowMs = this.now()): boolean {
+  /** An account a device may stay on: enabled, with a working login, and not Exhausted. */
+  private servable(a: LoginAccount, nowMs: number): boolean {
     return a.enabled && a.state !== "needs_login" && !accountExhausted(a, nowMs);
+  }
+
+  /** An account an automatic choice may hand out: servable, and not waiting for a refresh after the provider refused its token. */
+  usable(a: LoginAccount, nowMs = this.now()): boolean {
+    return this.servable(a, nowMs) && !a.tokenRejected;
   }
 
   /** `usable` for a given user: a user who is not a service member also needs the account to be below its User limit. */
@@ -128,7 +133,9 @@ export class AccountAssigner {
     if (target) return { kind: "use", account: target, ...this.decide(deviceId, tool, target, pending.manual) };
 
     const used = this.store.getAssignments(deviceId).find((r) => r.tool === tool);
-    const keep = used && usable.find((a) => a.id === used.accountId);
+    // A bound device keeps an account whose refresh is pending: moving it would not help if the refresh works.
+    const keep = used && accounts.find((a) => a.id === used.accountId
+      && this.servable(a, nowMs) && (this.isService(ownerUserId) || !accountUserLimitReached(a, nowMs)));
     if (keep) return { kind: "use", account: keep, ...this.decide(deviceId, tool, keep, false) };
 
     if (usable.length > 0) {

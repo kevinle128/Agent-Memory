@@ -172,8 +172,9 @@ export class DeviceLoginService {
           this.armFor(account);
           await this.coordinator.schedule(account);
         }
-      } else if (known === undefined && account.enabled) {
+      } else if (account.enabled && (known === undefined || this.store.getPending(account.id) !== account.accessExpiresAtMs - this.config.refreshLeadMs)) {
         // First pass after a start: the stored due time may come from another lead, so it is computed again.
+        // The same holds when the expiry moved without a new token pair (the provider refused the token and Core expired it).
         this.armFor(account);
         await this.coordinator.rearm(account.id);
       }

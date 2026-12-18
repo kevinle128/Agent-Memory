@@ -20,6 +20,7 @@ import { parseStoredPlan } from "../metadata/store/account-plan-codec.js";
 import { accountUsagePct } from "../subscription-pool/pool-usage.js";
 import { userLimitReached, weeklyUserResetAt, weeklyUserUsagePct } from "../subscription-pool/weekly-user-usage.js";
 import { tokenFingerprint } from "../subscription-pool/token-fingerprint.js";
+import { rejectedTag } from "../subscription-pool/usage-check.js";
 import { POOL_PROVIDER_OF, buildLoginBlob, planBlobFields, toolOfPoolProvider, type DeviceLoginProvider } from "./login-blob.js";
 
 export type RefreshState = "fresh" | "refreshing" | "failed" | "needs_login";
@@ -44,6 +45,11 @@ export interface LoginAccount {
   /** Epoch ms from the pool row; 0 when none. With `statusExhausted` it tells the Exhausted state (see `accountExhausted`). */
   exhaustedUntilMs: number;
   statusExhausted: boolean;
+  /**
+   * The provider refused the access token and one refresh has not decided yet. No automatic choice hands the account
+   * out; a Device already bound to it keeps it until the refresh ends.
+   */
+  tokenRejected: boolean;
   /** The measure the proxy ranks by (see pool-usage.ts). */
   usage: SubscriptionAccountUsage;
   thresholdPct: number;
@@ -208,6 +214,7 @@ export class PoolAccounts {
       state: needsLogin ? "needs_login" : (this.roundState.get(id) ?? "fresh"),
       exhaustedUntilMs: typeof r.exhausted_until === "number" ? r.exhausted_until : 0,
       statusExhausted: status === "exhausted",
+      tokenRejected: (status === "active" || status === "exhausted") && rejectedTag(String(r.last_error ?? "")) !== null,
       usage,
       thresholdPct: typeof r.threshold_pct === "number" ? r.threshold_pct : 100,
       userLimitPct: r.owner_user_id == null && typeof r.user_limit_pct === "number" ? r.user_limit_pct : 100,
