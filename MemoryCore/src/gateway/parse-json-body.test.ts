@@ -83,3 +83,62 @@ describe("the capture body limits", () => {
     expect((await post(json("a".repeat(100)))).status).toBe(200);
   });
 });
+
+describe("a client that closes in the middle of a body", () => {
+  /** Posts `head` of a body that declares `total` bytes, then destroys the socket; resolves with how the parser settled and how long it took. */
+  async function abortAfter(head: Buffer, total: number, headers: Record<string, string>) {
+    let settled!: (v: string) => void;
+    const outcome = new Promise<string>((r) => (settled = r));
+    const server = http.createServer((req) => {
+      parseJsonBody(req).then(() => settled("resolved"), (e: Error) => settled(e.message));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    closers.push(() => new Promise((r) => { server.closeAllConnections(); server.close(() => r()); }));
+    const started = performance.now();
+    const req = http.request({ host: "127.0.0.1", port: (server.address() as AddressInfo).port, method: "POST", agent: false, headers: { "content-length": total, ...headers } });
+    req.on("error", () => undefined);
+    req.write(head, () => setTimeout(() => req.destroy(), 50));
+    const message = await Promise.race([outcome, new Promise<string>((r) => setTimeout(() => r("still pending"), 3000))]);
+    return { message, ms: performance.now() - started };
+  }
+
+  it("a gzip body cut halfway is rejected at once", async () => {
+    const body = gzipSync(json(randomBytes(200_000).toString("base64")));
+    const r = await abortAfter(body.subarray(0, body.length / 2), body.length, { "content-encoding": "gzip" });
+    expect(r.message).toBe("Invalid JSON body");
+    expect(r.ms).toBeLessThan(1000);
+  });
+
+  it("a plain body cut halfway is rejected at once", async () => {
+    const body = json("a".repeat(10_000));
+    const r = await abortAfter(body.subarray(0, body.length / 2), body.length, {});
+    expect(r.message).toBe("Invalid JSON body");
+    expect(r.ms).toBeLessThan(1000);
+  });
+
+  it("a complete gzip body that arrives in slow chunks is still read", async () => {
+    let status = 0;
+    const server = http.createServer((req, res) => {
+      parseJsonBody<{ raw: string }>(req).then(
+        (b) => { status = 200; res.writeHead(200).end(String(b.raw.length)); },
+        () => { status = 400; res.writeHead(400).end(); },
+      );
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    closers.push(() => new Promise((r) => { server.closeAllConnections(); server.close(() => r()); }));
+    const body = gzipSync(json(randomBytes(30_000).toString("base64")));
+    await new Promise<void>((resolve, reject) => {
+      const req = http.request({ host: "127.0.0.1", port: (server.address() as AddressInfo).port, method: "POST", agent: false, headers: { "content-encoding": "gzip", "content-length": body.length } }, (res) => (res.resume(), res.on("end", resolve)));
+      req.on("error", reject);
+      let at = 0;
+      const next = () => {
+        if (at >= body.length) return void req.end();
+        req.write(body.subarray(at, at + 8000));
+        at += 8000;
+        setTimeout(next, 30);
+      };
+      next();
+    });
+    expect(status).toBe(200);
+  });
+});

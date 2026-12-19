@@ -323,6 +323,17 @@ export async function parseJsonBody<T>(
       // Decompression errors (e.g. truncated gzip) are client-side faults
       reject(new Error("Invalid JSON body"));
     });
+    // A client that closes in the middle of a body never ends the gunzip stream, so neither "end" nor "error" would fire.
+    // `complete` is true after a normal end, when "close" fires too.
+    req.on("close", () => {
+      if (aborted || req.complete) return;
+      aborted = true;
+      if (source !== req) {
+        req.unpipe();
+        (source as unknown as { destroy: () => void }).destroy();
+      }
+      reject(new Error("Invalid JSON body"));
+    });
   });
 }
 

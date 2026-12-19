@@ -1,5 +1,8 @@
+import { createHash } from "node:crypto";
+import http from "node:http";
+import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
-import { runCleanup, setup } from "../device-logins/test-gateway.js";
+import { BEARER, INSTANCE, installOf, runCleanup, setup } from "../device-logins/test-gateway.js";
 import { claudeExchangeRows } from "./test-support.js";
 
 afterEach(runCleanup);
@@ -234,5 +237,57 @@ describe("reading history by role", () => {
     const line = JSON.parse((await read(h, h.keys.cDefault.key_value, {}, "export")).body.data.lines[0]);
     expect(line.items).toEqual(hist.items);
     expect(line.rows).toHaveLength(3);
+  });
+});
+
+describe("capture part route", () => {
+  const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+  const part = (text: string, over: Record<string, unknown> = {}) => ({ stream_id: "s1", seq: 1, upload_id: "u1", sha256: sha(text), total: 1, index: 0, data: text, ...over });
+  const rowText = (seq: number) => JSON.stringify({ seq, t: T, kind: "open", ex: "e1", tool: "claude", agent: "ag1" });
+  const ref = (text: string) => ({ upload_id: "u1", sha256: sha(text), size: Buffer.byteLength(text), total: 1 });
+  const refBatch = (id: string, text: string) => ({ batch_id: id, stream_id: "s1", from_seq: 1, to_seq: 1, rows: [{ seq: 1, parts: ref(text) }], turns: [] });
+
+  it("a device key posts a gzip part and gets an ack, and the batch that points to it is stored", async () => {
+    const h = await setup();
+    const text = rowText(1);
+    const gz = gzipSync(JSON.stringify(part(text)));
+    const sent = await new Promise<{ status: number; body: { data?: unknown } }>((resolve) => {
+      const req = http.request({ host: "127.0.0.1", port: h.port, path: "/v1/devices/capture/part", method: "POST", headers: { authorization: BEARER, "x-tdai-service-id": INSTANCE, "x-tdai-user-key": h.keys.a1.key_value, "x-tdai-install-id": installOf(h.keys.a1.key_value), "content-encoding": "gzip", "content-length": gz.length } }, (res) => {
+        let raw = "";
+        res.on("data", (c) => (raw += c));
+        res.on("end", () => resolve({ status: res.statusCode ?? 0, body: JSON.parse(raw) }));
+      });
+      req.end(gz);
+    });
+    expect(sent.status).toBe(200);
+    expect(sent.body.data).toEqual({ ack: true });
+    const stored = await h.api(h.keys.a1.key_value, "/v1/devices/capture", refBatch("b1", text));
+    expect(stored.body.data).toMatchObject({ ack: true, stored: 1, through: 1 });
+  });
+  it("a missing part is a 409 parts_missing, and a batch with a reference above 1 MiB is a 413 too_large", async () => {
+    const h = await setup();
+    const text = rowText(1);
+    const missing = await h.api(h.keys.a1.key_value, "/v1/devices/capture", refBatch("b1", text));
+    expect(missing.status).toBe(409);
+    expect(missing.body.message).toMatch(/^parts_missing: /);
+    await h.api(h.keys.a1.key_value, "/v1/devices/capture/part", part(text));
+    const padded = { ...refBatch("b3", text), turns: [{ turn_id: "t1", session_id: "s", tool: "claude", key: { agent: "ag1" }, end_seq: 1, ended_at: T, git_remote: "g".repeat(2048), git_toplevel: "t".repeat(2048) }], pad: "p".repeat(1_100_000) };
+    const tooLarge = await h.api(h.keys.a1.key_value, "/v1/devices/capture", padded);
+    expect(tooLarge.status).toBe(413);
+    expect(tooLarge.body.message).toMatch(/^too_large: /);
+    expect((await h.api(h.keys.a1.key_value, "/v1/devices/capture", refBatch("b4", text))).body.data).toMatchObject({ stored: 1 });
+  });
+
+  it("a user key without the gateway token gets 401 and a revoked device gets 403", async () => {
+    const h = await setup();
+    expect((await h.api(h.keys.aDefault.key_value, "/v1/devices/capture/part", part("x"), { authorization: "" })).status).toBe(401);
+    // A revoke whose Core key could not be removed still blocks the device.
+    const client = await h.connect(h.keys.a1.key_value);
+    h.meta.revokeUserKey = async () => { throw new Error("core down"); };
+    expect((await h.revoke(h.keys.aDefault.key_value, h.devices.a1)).status).toBe(502);
+    await client.closed;
+    const after = await h.api(h.keys.a1.key_value, "/v1/devices/capture/part", part("x"));
+    expect(after.body.message).toMatch(/^device_revoked/);
+    expect(after.status).toBe(403);
   });
 });

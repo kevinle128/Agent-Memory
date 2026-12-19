@@ -25,7 +25,19 @@ export const packRow = (r: CaptureRow): Promise<Buffer> => gzipAsync(JSON.string
 /** A turn that Langfuse refused this many times (not counting outages) is not sent again. */
 export const LANGFUSE_MAX_TRIES = 5;
 
+/** A value too large for one request: it went up as staged parts that Core joins and checks against this. */
+export interface PartsRef {
+  upload_id: string;
+  /** Lowercase hex SHA-256 of the whole value in UTF-8. */
+  sha256: string;
+  /** UTF-8 bytes of the whole value. */
+  size: number;
+  total: number;
+}
+
 export interface CaptureRow {
+  /** Set instead of every other field but `seq`: the row went up as parts. */
+  parts?: PartsRef;
   seq: number;
   t: number;
   kind: string;
@@ -61,8 +73,8 @@ export interface CaptureTurnMark {
   /** The turn holds the rows of its key up to this queue number. */
   end_seq: number;
   ended_at: number;
-  /** The exact recall text that the plugin added to the prompt of this turn. */
-  injected?: string | null;
+  /** The exact recall text that the plugin added to the prompt of this turn, or the reference to its staged parts (Core swaps it for the text). */
+  injected?: string | { parts: PartsRef } | null;
   /** Git remote and toplevel of the folder the tool ran in. Core turns them into the project of the turn; it never stores them. */
   git_remote?: string | null;
   git_toplevel?: string | null;
@@ -175,6 +187,13 @@ export class DeviceCaptureStore {
         device_id TEXT NOT NULL, stream_id TEXT NOT NULL, turn_id TEXT NOT NULL, idx INTEGER NOT NULL, item TEXT NOT NULL,
         PRIMARY KEY (device_id, stream_id, turn_id, idx)
       );
+      CREATE TABLE IF NOT EXISTS device_capture_parts (
+        device_id TEXT NOT NULL, stream_id TEXT NOT NULL, seq INTEGER NOT NULL, upload_id TEXT NOT NULL,
+        idx INTEGER NOT NULL, sha256 TEXT NOT NULL, total INTEGER NOT NULL, data TEXT NOT NULL, received_at INTEGER NOT NULL,
+        PRIMARY KEY (device_id, stream_id, seq, upload_id, idx)
+      );
+      CREATE INDEX IF NOT EXISTS device_capture_parts_received ON device_capture_parts (received_at);
+      CREATE INDEX IF NOT EXISTS device_capture_parts_upload ON device_capture_parts (device_id, stream_id, upload_id);
     `);
     // A file made before a column existed gets it here: its complete turns get a timeline, a task and a team from the drain.
     this.addMissingColumns("device_capture_turns", {
@@ -234,7 +253,7 @@ export class DeviceCaptureStore {
    * Returns the ready turns that hold rows (the caller writes their L0), the count of all turns completed, and how many numbers
    * of the batch range the batch does not hold.
    */
-  insertBatch(o: { deviceId: string; userId: string; streamId: string; batchId: string; fromSeq: number; toSeq: number; rows: CaptureRow[]; bodies: Buffer[]; marks: CaptureTurnMark[]; now: number }): { stored: number; through: number; missing: number; completed: TurnRecord[]; completedCount: number } {
+  insertBatch(o: { deviceId: string; userId: string; streamId: string; batchId: string; fromSeq: number; toSeq: number; rows: CaptureRow[]; bodies: Buffer[]; marks: CaptureTurnMark[]; now: number; usedUploads?: string[] }): { stored: number; through: number; missing: number; completed: TurnRecord[]; completedCount: number } {
     return this.tx(() => {
       // A stream that Core does not know starts at the first batch: what the device pruned before it is gone and never comes.
       this.db.prepare("INSERT OR IGNORE INTO device_capture_streams (device_id, stream_id, user_id, through_seq) VALUES (?, ?, ?, ?)").run(o.deviceId, o.streamId, o.userId, Math.max(o.fromSeq - 1, 0));
@@ -248,6 +267,8 @@ export class DeviceCaptureStore {
         stored += Number(res.changes);
         if (Number(res.changes) > 0 && r.kind === "res" && r.ex) replies.push(r);
       });
+      // The staged parts of a rebuilt value go with the batch that used them, so a crash leaves both or neither.
+      for (const u of o.usedUploads ?? []) this.db.prepare("DELETE FROM device_capture_parts WHERE device_id = ? AND stream_id = ? AND upload_id = ?").run(o.deviceId, o.streamId, u);
       for (const r of replies) this.reopenTurnOfReply(o.deviceId, o.streamId, r);
       const insertTurn = this.db.prepare(
         "INSERT OR IGNORE INTO device_capture_turns (device_id, stream_id, turn_id, user_id, session_id, tool, agent_key, pid, end_seq, ended_at, injected, project, task_claim, task_claim_kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -258,7 +279,7 @@ export class DeviceCaptureStore {
         const project = p.projectKey && p.projectHash ? JSON.stringify({ key: p.projectKey, hash: p.projectHash, name: p.projectName }) : null;
         const claim = m.task_id || null;
         const kind = m.task_id === undefined ? "absent" : claim ? "id" : "none";
-        insertTurn.run(o.deviceId, o.streamId, m.turn_id, o.userId, m.session_id, m.tool, m.key.agent || null, m.key.pid ?? null, m.end_seq, m.ended_at, m.injected || null, project, claim, kind);
+        insertTurn.run(o.deviceId, o.streamId, m.turn_id, o.userId, m.session_id, m.tool, m.key.agent || null, m.key.pid ?? null, m.end_seq, m.ended_at, typeof m.injected === "string" ? m.injected || null : null, project, claim, kind);
       }
       let through = this.throughSeq(o.deviceId, o.streamId)!;
       let missing = 0;
@@ -287,6 +308,37 @@ export class DeviceCaptureStore {
       }
       return { stored, through, missing, completed, completedCount };
     });
+  }
+
+  // ── staged parts of a value too large for one request ────────────────────────────────────────
+
+  /** A part that was put already is kept as it is, so a resend changes nothing. */
+  putPart(o: { deviceId: string; streamId: string; seq: number; uploadId: string; idx: number; sha256: string; total: number; data: string; now: number }): void {
+    this.db.prepare("INSERT OR IGNORE INTO device_capture_parts (device_id, stream_id, seq, upload_id, idx, sha256, total, data, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run(o.deviceId, o.streamId, o.seq, o.uploadId, o.idx, o.sha256, o.total, o.data, o.now);
+  }
+
+  /**
+   * What is staged for one cut, counted by SQL alone so no part body is read: how many parts, the lowest and highest index, their
+   * UTF-8 bytes, and how many carry another hash or total than the reference. `bytes` is a number even for 96 MiB (a double holds it).
+   */
+  partStats(deviceId: string, streamId: string, seq: number, uploadId: string, sha256: string, total: number): { n: number; minIdx: number | null; maxIdx: number | null; bytes: number; bad: number } {
+    const r = this.db
+      .prepare("SELECT COUNT(*) AS n, MIN(idx) AS minIdx, MAX(idx) AS maxIdx, COALESCE(SUM(LENGTH(CAST(data AS BLOB))), 0) AS bytes, COALESCE(SUM(sha256 <> ? OR total <> ?), 0) AS bad FROM device_capture_parts WHERE device_id = ? AND stream_id = ? AND seq = ? AND upload_id = ?")
+      .get(sha256, total, deviceId, streamId, seq, uploadId) as { n: number | bigint; minIdx: number | null; maxIdx: number | null; bytes: number | bigint; bad: number | bigint };
+    return { n: Number(r.n), minIdx: r.minIdx, maxIdx: r.maxIdx, bytes: Number(r.bytes), bad: Number(r.bad) };
+  }
+
+  /** The part bodies of one cut, in order. */
+  partsOf(deviceId: string, streamId: string, seq: number, uploadId: string): string[] {
+    return (this.db.prepare("SELECT data FROM device_capture_parts WHERE device_id = ? AND stream_id = ? AND seq = ? AND upload_id = ? ORDER BY idx").all(deviceId, streamId, seq, uploadId) as { data: string }[]).map((r) => r.data);
+  }
+
+  deleteUpload(deviceId: string, streamId: string, uploadId: string): void {
+    this.db.prepare("DELETE FROM device_capture_parts WHERE device_id = ? AND stream_id = ? AND upload_id = ?").run(deviceId, streamId, uploadId);
+  }
+
+  deletePartsBefore(cutoffMs: number): number {
+    return Number((this.db.prepare("DELETE FROM device_capture_parts WHERE received_at < ?").run(cutoffMs) as { changes: number | bigint }).changes);
   }
 
   /**

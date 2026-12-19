@@ -86,7 +86,9 @@
     "!hermes-plugin/**/*.pyc",
     "!src/**/__fixtures__/",
     "!src/**/test-fixtures.ts",
-    "!src/device-capture/e2e-server.ts"
+    "!src/device-capture/e2e-server.ts",
+    "!src/**/fixtures/",
+    "!src/**/*-e2e-helpers.ts"
   ],
   "keywords": [
     "openclaw",
