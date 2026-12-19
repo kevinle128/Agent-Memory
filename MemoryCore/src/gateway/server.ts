@@ -577,7 +577,11 @@ export class TdaiGateway {
       await configSvc.initDefaults(registry, this.config.metadata);
       rawSvc.setConfigParamService(configSvc);
       rawSvc.setSubscriptionPoolHooks({
-        onAccountChanged: (changedInstanceId, change) => this.subscriptionPoolScheduler?.syncAccount(changedInstanceId, change),
+        onAccountChanged: (changedInstanceId, change) => {
+          this.subscriptionPoolScheduler?.syncAccount(changedInstanceId, change);
+          // Refusals kept per device end at the write that turns an account off or removes it.
+          if (changedInstanceId === (this.config.instanceId ?? "default")) this.deviceLogins?.onAccountChanged(change);
+        },
         codexClientVersion: readSubscriptionPoolConfig().codexClientVersion,
         // The device logins serve one instance (see startDeviceLoginsIfEnabled); only its pool tokens are refreshed by Devices.
         devicesRefreshTokens: deviceLoginsFlagOn() && instanceId === (this.config.instanceId ?? "default"),

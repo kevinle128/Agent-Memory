@@ -65,7 +65,14 @@ describe("User limit in the selection", () => {
     await t.seedLogin("a", B, "claude", { windows: week(85, soon), userLimitPct: 80 });
     await t.seedLogin("a", "claude:c@x.com", "claude", { status: "exhausted", exhaustedUntil: soon + 5 * HOUR });
     t.device("d1", t.userA);
-    expect(t.assigner.assign("d1", t.userA, "claude")).toEqual({ kind: "none", earliestResetAt: soon });
+    expect(t.assigner.assign("d1", t.userA, "claude")).toEqual({ kind: "none", earliestResetAt: soon, reason: "exhausted" });
+  });
+
+  it("gives exhausted without a reset time when the account is above the limit and its weekly reset is unknown", async () => {
+    const t = await build();
+    await t.seedLogin("a", A, "claude", { windows: week(90), userLimitPct: 80 });
+    t.device("d1", t.userA);
+    expect(t.assigner.assign("d1", t.userA, "claude")).toEqual({ kind: "none", earliestResetAt: null, reason: "exhausted" });
   });
 
   it("measures an Antigravity account on its Gemini windows", async () => {
@@ -187,6 +194,20 @@ describe("sweep of the User limit", () => {
     expect(await waitFor(t.alice, (f) => f.type === "use" && f.account === "claude:soon@x.com")).toMatchObject({ tool: "claude" });
     await sleep(150);
     expect(t.carol.frames.filter((f) => f.type === "use")).toEqual([]); // the service Device is never parked
+  });
+
+  it("parks a Device when the only account under the limit is one the provider refused for that Device, and keeps the shared list", async () => {
+    const t = await bothOnA(true);
+    const E = "claude:soon@x.com";
+    await t.seedLogin("a", B, "claude", { windows: week(5), userLimitPct: 80 });
+    await t.seedLogin("a", E, "claude", { status: "exhausted", exhaustedUntil: Date.now() + 2 * HOUR });
+    t.store.addRefusal(t.devices.a1, "claude", B, Date.now() + HOUR, Date.now());
+    t.setAccount(A, { usage_json: JSON.stringify({ windows: week(85) }) });
+    await t.service.sweepChannels();
+
+    expect(await waitFor(t.alice, (f) => f.type === "use" && f.account === E)).toMatchObject({ tool: "claude" });
+    expect(t.service.assigner.usableAccountsFor(t.userA, "claude").map((a) => a.id)).toContain(B);
+    expect(t.service.assigner.usableAccountsFor(t.userA, "claude", t.devices.a1).map((a) => a.id)).not.toContain(B);
   });
 
   it("keeps the binding and sends nothing when no account under the limit and no Exhausted account is left", async () => {

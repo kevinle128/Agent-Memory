@@ -129,6 +129,13 @@ export class DeviceLoginStore {
         created_at INTEGER NOT NULL,
         PRIMARY KEY (device_id, tool)
       );
+      CREATE TABLE IF NOT EXISTS device_login_refusals (
+        device_id TEXT NOT NULL,
+        tool TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        until_at INTEGER NOT NULL,
+        PRIMARY KEY (device_id, tool, account_id)
+      );
     `);
     // A table made before manual choices were kept has no `manual` column; every row there was an automatic choice.
     const assignmentColumns = this.db.prepare("PRAGMA table_info(device_login_assignments)").all().map((c) => String(c.name));
@@ -360,6 +367,39 @@ export class DeviceLoginStore {
   /** Forgets the account a device uses for a tool (a binding the pool no longer serves to its user). */
   clearAssignment(deviceId: string, tool: DeviceLoginProvider): void {
     this.db.prepare("DELETE FROM device_login_assignments WHERE device_id=? AND tool=?").run(deviceId, tool);
+  }
+
+  // ---- refusals: an account the provider refused for one device ----
+
+  /** Keeps the account away from this device (every automatic choice) until `untilMs`. Other devices are not touched. */
+  addRefusal(deviceId: string, tool: DeviceLoginProvider, accountId: string, untilMs: number, nowMs: number): void {
+    this.db.prepare("DELETE FROM device_login_refusals WHERE until_at <= ?").run(nowMs);
+    this.db.prepare(
+      `INSERT INTO device_login_refusals (device_id, tool, account_id, until_at) VALUES (?,?,?,?)
+       ON CONFLICT(device_id, tool, account_id) DO UPDATE SET until_at=excluded.until_at`,
+    ).run(deviceId, tool, accountId, untilMs);
+  }
+
+  /** The accounts this device may not be given for the tool now. */
+  refusedAccounts(deviceId: string, tool: DeviceLoginProvider, nowMs: number): Set<string> {
+    return new Set(
+      this.db.prepare("SELECT account_id FROM device_login_refusals WHERE device_id=? AND tool=? AND until_at > ?")
+        .all(deviceId, tool, nowMs).map((r) => r.account_id as string),
+    );
+  }
+
+  /** Drops the ended refusals and those of accounts that are not in `accountIds` any more. */
+  pruneRefusals(accountIds: string[], nowMs: number): void {
+    this.db.prepare("DELETE FROM device_login_refusals WHERE until_at <= ?").run(nowMs);
+    const alive = new Set(accountIds);
+    const stored = this.db.prepare("SELECT DISTINCT account_id FROM device_login_refusals").all().map((r) => r.account_id as string);
+    for (const id of stored) if (!alive.has(id)) this.clearRefusals(id);
+  }
+
+  /** Ends the refusals of an account for every device, or for one device and tool. */
+  clearRefusals(accountId: string, only?: { deviceId: string; tool: DeviceLoginProvider }): void {
+    if (only) this.db.prepare("DELETE FROM device_login_refusals WHERE account_id=? AND device_id=? AND tool=?").run(accountId, only.deviceId, only.tool);
+    else this.db.prepare("DELETE FROM device_login_refusals WHERE account_id=?").run(accountId);
   }
 
   // ---- pending moves: a `use` sent and not confirmed yet ----

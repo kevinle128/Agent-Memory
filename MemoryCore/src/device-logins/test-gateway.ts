@@ -77,7 +77,12 @@ export async function setup(opts: { pool?: (real: PoolPort) => PoolPort; keys?: 
   // Every provider refresh call Core made itself. Devices refresh the tokens when `devicesRefreshTokens` is on.
   const refreshCalls: string[] = [];
   const logs: string[] = [];
+  // A usage check of an account with a gate here waits for it, so a test can keep a check running.
+  const usageGate = new Map<string, Promise<void>>();
+  // The pool tells the service about each account write, as the gateway wires it.
+  const live: { service?: DeviceLoginService } = {};
   meta.setSubscriptionPoolHooks({
+    onAccountChanged: (_instance, change) => live.service?.onAccountChanged(change),
     devicesRefreshTokens: opts.devicesRefreshTokens,
     adapterFor: (provider) => ({
       provider,
@@ -87,6 +92,7 @@ export async function setup(opts: { pool?: (real: PoolPort) => PoolPort; keys?: 
       },
       fetchUsage: async (_token, _providerAccountId, options) => {
         usageCalls.push(options?.accountId ?? "");
+        await usageGate.get(options?.accountId ?? "");
         const status = usageStatus.get(options?.accountId ?? "");
         if (status !== undefined) throw new SubscriptionProviderError(`provider returned ${status}`, status === 401, status);
         const windows = usageReadings.get(options?.accountId ?? "");
@@ -138,6 +144,7 @@ export async function setup(opts: { pool?: (real: PoolPort) => PoolPort; keys?: 
   store.init();
   const realPool = poolPortOf(meta);
   const service = new DeviceLoginService(store, opts.keys ?? new MemoryRefreshKeys(), config, { info: (m) => void logs.push(m), warn: () => {} }, opts.pool ? opts.pool(realPool) : realPool);
+  live.service = service;
   await service.start();
   // The capture history has its own file beside it, as in Core; the L0 sink is a map here.
   const captureStore = new DeviceCaptureStore(captureDbPath(file));
@@ -297,7 +304,7 @@ export async function setup(opts: { pool?: (real: PoolPort) => PoolPort; keys?: 
   };
   const devices = { a1: dev(keys.a1.key_value), a2: dev(keys.a2.key_value), b1: dev(keys.b1.key_value), c1: dev(keys.c1.key_value), admin: dev(keys.adminDevice.key_value) };
 
-  return { service, store, meta, usageReadings, usageCalls, usageStatus, refreshCalls, logs, file, config, keys, userA, userB, userC, teams, devices, port, connect, revoke, api, capture, captureStore, l0, seedLogin, setAccount, setRole, removeMember, account, dev, raw };
+  return { service, store, meta, usageGate, usageReadings, usageCalls, usageStatus, refreshCalls, logs, file, config, keys, userA, userB, userC, teams, devices, port, connect, revoke, api, capture, captureStore, l0, seedLogin, setAccount, setRole, removeMember, account, dev, raw };
 }
 
 /** A full shared usage window that resets at `resetsAt`, as the provider's usage API reads it. */
