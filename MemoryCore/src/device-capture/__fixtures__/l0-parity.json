@@ -26,6 +26,10 @@
       "expected": ""
     },
     {
+      "input": "Tool loaded.",
+      "expected": ""
+    },
+    {
       "input": "(Bash completed with no output)\nthen I typed this",
       "expected": "then I typed this"
     },

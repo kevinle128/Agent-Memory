@@ -70,6 +70,8 @@ const CC_INTERNAL_PROMPT_PATTERNS: RegExp[] = [
   /^\s*\d+\s*\{"parentUuid"|^\s*\{"parentUuid":\s*"[^"]+","isSidechain"/,
   // CC 用时间戳前缀重放对话日志（[2026-07-11T...][user] / [assistant]）
   /^\s*\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[^\]]*\]\[(?:user|assistant|system)\]/,
+  // Claude Code adds this text block to the tool-result message after a ToolSearch call; it is not typed by the human.
+  /^Tool loaded\.$/,
   // 注：<persisted-output> / (Bash completed with no output) 移到 2b/2c 的
   //     wrapper 剥离层处理 —— 它们经常和用户下一句拼在同一条 user 消息里，
   //     只应剥除自身、保留用户后续输入。
