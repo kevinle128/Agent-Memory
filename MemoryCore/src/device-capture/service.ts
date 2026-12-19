@@ -116,9 +116,12 @@ const MAX_REPLY_BYTES = 8 * 1024 * 1024;
 
 /** The largest row or mark text Core rebuilds from parts: the decoded limit of one capture request. */
 const MAX_ROW_BYTES = resolveCaptureBodyLimits().decoded;
-/** The largest part the plugin sends, and the most parts one cut can have (at its smallest part size, 16 KiB). */
+/**
+ * The largest part the plugin sends, and the most parts one cut can have (at its smallest part size, 16 KiB). The plugin never cuts
+ * inside a UTF-8 character, so a part that is not the last can hold up to 3 bytes less.
+ */
 const PART_MAX_BYTES = 256 * 1024;
-const PARTS_MAX = Math.ceil(MAX_ROW_BYTES / (16 * 1024));
+const PARTS_MAX = Math.ceil(MAX_ROW_BYTES / (16 * 1024 - 3));
 /** A batch that carries a reference stays small: the value it points to is not in the request. */
 const REF_BATCH_MAX_DECODED = 1024 * 1024;
 const MAX_INJECTED_CHARS = 200_000;
@@ -240,7 +243,7 @@ export class DeviceCaptureService {
     // The same batch can arrive twice while this one compresses (a retry after a timeout): look again before the write.
     const late = this.checkNew(id, batch, named);
     if (late) return late;
-    const result = store.insertBatch({ deviceId: id, userId: device.userId, streamId: batch.stream_id, batchId: batch.batch_id, fromSeq: batch.from_seq, toSeq: batch.to_seq, rows, bodies, marks, now: this.d.now(), usedUploads: ref ? [ref.ref.upload_id] : [] });
+    const result = store.insertBatch({ deviceId: id, userId: device.userId, streamId: batch.stream_id, batchId: batch.batch_id, fromSeq: batch.from_seq, toSeq: batch.to_seq, rows, bodies, marks, now: this.d.now(), usedUploads: ref ? [{ seq: ref.seq, uploadId: ref.ref.upload_id }] : [] });
     if (result.missing > 0) log.warn(`device-capture: hole device=${id} stream=${batch.stream_id} range=${batch.from_seq}-${batch.to_seq} missing=${result.missing}`);
     log.info(`device-capture: stored batch device=${id} stream=${batch.stream_id} range=${batch.from_seq}-${batch.to_seq} rows=${rows.length} marks=${marks.length}${ref ? " parts=1" : ""} through=${result.through} completed=${result.completedCount} ms=${Math.round(performance.now() - started)}${meta ? ` bytes=${meta.wireBytes} decoded=${meta.decodedBytes} receive_ms=${meta.receiveMs}` : ""}`);
     // The turns this batch completed are already stored complete; the drain writes their L0 after the reply.
@@ -265,15 +268,20 @@ export class DeviceCaptureService {
   private rebuild(id: string, stream: string, { ref, seq }: { ref: PartsRef; seq: number }, named: string): string {
     const { store } = this.d;
     const s = store.partStats(id, stream, seq, ref.upload_id, ref.sha256, ref.total);
-    // Parts may still be on their way: nothing is deleted.
+    // Parts of an earlier cut under this id (another hash or total) would block the resend forever, since a put part is kept: drop them.
+    if (s.bad > 0) {
+      store.deleteUpload(id, stream, seq, ref.upload_id);
+      this.refuse("parts_missing", named, "the staged parts do not match the reference");
+    }
+    // Every part left has this total and an index below it, so the cut is whole when the count is. Parts may still be on their way: nothing is deleted.
     if (s.n !== ref.total || s.minIdx !== 0 || s.maxIdx !== ref.total - 1) this.refuse("parts_missing", named, `${s.n} of ${ref.total} parts are staged`);
-    if (s.bad > 0 || s.bytes !== ref.size) {
-      store.deleteUpload(id, stream, ref.upload_id);
+    if (s.bytes !== ref.size) {
+      store.deleteUpload(id, stream, seq, ref.upload_id);
       this.refuse("parts_missing", named, "the staged parts do not match the reference");
     }
     const text = store.partsOf(id, stream, seq, ref.upload_id).join("");
     if (createHash("sha256").update(text).digest("hex") !== ref.sha256) {
-      store.deleteUpload(id, stream, ref.upload_id);
+      store.deleteUpload(id, stream, seq, ref.upload_id);
       this.refuse("parts_missing", named, "the staged parts do not match the hash");
     }
     return text;

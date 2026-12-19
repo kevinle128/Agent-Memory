@@ -1172,8 +1172,8 @@ export class TdaiGateway {
         return sendJson(res, 200, { code: 0, message: "ok", request_id: "", data: { enabled: this.deviceGateway !== null } });
       }
       if (method === "POST" && pathname.startsWith(DEVICE_HTTP_PREFIX) && this.deviceGateway) {
-        // An upload of the recorder carries whole requests and replies: it has its own wire and decoded limits.
-        if (pathname === `${DEVICE_HTTP_PREFIX}capture`) {
+        // An upload of the recorder carries whole requests and replies: it has its own wire and decoded limits, and so does one part of it.
+        if (pathname === `${DEVICE_HTTP_PREFIX}capture` || pathname === `${DEVICE_HTTP_PREFIX}capture/part`) {
           const stats = { wireBytes: 0, decodedBytes: 0 };
           const t0 = performance.now();
           const body = await parseJsonBody(req, CAPTURE_BODY_LIMITS.wire, CAPTURE_BODY_LIMITS.decoded, stats);

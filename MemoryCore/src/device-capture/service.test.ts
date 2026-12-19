@@ -1126,11 +1126,49 @@ describe("values that go up as staged parts", () => {
     expect(left).toEqual(["new"]);
   });
 
+  it("a resend with fewer parts under the same upload id drops the stale parts of the earlier cut and is then stored", async () => {
+    const h = setup();
+    const text = JSON.stringify(bigRow(1, 600_000));
+    // The earlier cut used small parts, so it has more of them than the resend.
+    stage(h, 1, text, { bytes: 64 * 1024 });
+    const ref = stage(h, 1, text);
+    expect(await code(h.service.ingest(A, batch("b1", 1, 1, [rowRef(1, ref)])))).toBe("parts_missing");
+    expect(staged(h)).toBe(0);
+    stage(h, 1, text);
+    expect((await h.service.ingest(A, batch("b1", 1, 1, [rowRef(1, ref)]))).stored).toBe(1);
+    expect(storedBodies(h)).toEqual([text]);
+  });
+
+  it("using or dropping the parts of one number keeps the parts of another number under the same upload id", async () => {
+    const h = setup();
+    const r1 = stage(h, 1, JSON.stringify(bigRow(1, 1000)), { upload: "same" });
+    const r2 = stage(h, 2, JSON.stringify(bigRow(2, 1000)), { upload: "same" });
+    await h.service.ingest(A, batch("b1", 1, 1, [rowRef(1, r1)]));
+    expect(staged(h)).toBe(r2.total);
+    expect(await code(h.service.ingest(A, batch("b2", 2, 2, [rowRef(2, { ...r2, size: 10 })])))).toBe("parts_missing");
+    expect(staged(h)).toBe(0);
+    stage(h, 2, JSON.stringify(bigRow(2, 1000)), { upload: "same" });
+    const r3 = stage(h, 3, JSON.stringify(bigRow(3, 1000)), { upload: "same" });
+    expect(await code(h.service.ingest(A, batch("b3", 2, 2, [rowRef(2, { ...r2, size: 10 })])))).toBe("parts_missing");
+    expect(staged(h)).toBe(r3.total);
+  });
+
+  it("the part limit leaves room for parts of 16 KiB that end before a UTF-8 character", async () => {
+    const h = setup();
+    const max = resolveCaptureBodyLimits().decoded;
+    const limit = Math.ceil(max / (16 * 1024 - 3));
+    const ok = { stream_id: "s1", seq: 1, upload_id: "u", sha256: sha("d"), total: limit, index: limit - 1, data: "d" };
+    // Parts of three-byte characters hold 16,383 bytes, so a value of the full size needs more parts than the size over 16 KiB.
+    expect(limit).toBeGreaterThan(Math.ceil(max / (16 * 1024)));
+    expect(() => h.service.ingestPart(A, ok)).not.toThrow();
+    expect(() => h.service.ingestPart(A, { ...ok, total: limit + 1 })).toThrow();
+  });
+
   it("a bad part is refused", async () => {
     const h = setup();
     const ok = { stream_id: "s1", seq: 1, upload_id: "u", sha256: sha("d"), total: 2, index: 0, data: "d" };
     const bad: Record<string, unknown>[] = [
-      { sha256: "ABC" }, { upload_id: "bad id!" }, { index: 2 }, { total: 6145 }, { data: "" }, { data: "a".repeat(256 * 1024 + 1) }, { seq: -1 }, { stream_id: "" },
+      { sha256: "ABC" }, { upload_id: "bad id!" }, { index: 2 }, { total: Math.ceil(resolveCaptureBodyLimits().decoded / (16 * 1024 - 3)) + 1 }, { data: "" }, { data: "a".repeat(256 * 1024 + 1) }, { seq: -1 }, { stream_id: "" },
     ];
     for (const o of bad) expect(() => h.service.ingestPart(A, { ...ok, ...o } as never), JSON.stringify(Object.keys(o))).toThrow();
     expect(() => h.service.ingestPart(A, ok)).not.toThrow();

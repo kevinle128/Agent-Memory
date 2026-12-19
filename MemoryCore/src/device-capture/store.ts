@@ -253,7 +253,7 @@ export class DeviceCaptureStore {
    * Returns the ready turns that hold rows (the caller writes their L0), the count of all turns completed, and how many numbers
    * of the batch range the batch does not hold.
    */
-  insertBatch(o: { deviceId: string; userId: string; streamId: string; batchId: string; fromSeq: number; toSeq: number; rows: CaptureRow[]; bodies: Buffer[]; marks: CaptureTurnMark[]; now: number; usedUploads?: string[] }): { stored: number; through: number; missing: number; completed: TurnRecord[]; completedCount: number } {
+  insertBatch(o: { deviceId: string; userId: string; streamId: string; batchId: string; fromSeq: number; toSeq: number; rows: CaptureRow[]; bodies: Buffer[]; marks: CaptureTurnMark[]; now: number; usedUploads?: { seq: number; uploadId: string }[] }): { stored: number; through: number; missing: number; completed: TurnRecord[]; completedCount: number } {
     return this.tx(() => {
       // A stream that Core does not know starts at the first batch: what the device pruned before it is gone and never comes.
       this.db.prepare("INSERT OR IGNORE INTO device_capture_streams (device_id, stream_id, user_id, through_seq) VALUES (?, ?, ?, ?)").run(o.deviceId, o.streamId, o.userId, Math.max(o.fromSeq - 1, 0));
@@ -268,7 +268,7 @@ export class DeviceCaptureStore {
         if (Number(res.changes) > 0 && r.kind === "res" && r.ex) replies.push(r);
       });
       // The staged parts of a rebuilt value go with the batch that used them, so a crash leaves both or neither.
-      for (const u of o.usedUploads ?? []) this.db.prepare("DELETE FROM device_capture_parts WHERE device_id = ? AND stream_id = ? AND upload_id = ?").run(o.deviceId, o.streamId, u);
+      for (const u of o.usedUploads ?? []) this.db.prepare("DELETE FROM device_capture_parts WHERE device_id = ? AND stream_id = ? AND seq = ? AND upload_id = ?").run(o.deviceId, o.streamId, u.seq, u.uploadId);
       for (const r of replies) this.reopenTurnOfReply(o.deviceId, o.streamId, r);
       const insertTurn = this.db.prepare(
         "INSERT OR IGNORE INTO device_capture_turns (device_id, stream_id, turn_id, user_id, session_id, tool, agent_key, pid, end_seq, ended_at, injected, project, task_claim, task_claim_kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -333,8 +333,8 @@ export class DeviceCaptureStore {
     return (this.db.prepare("SELECT data FROM device_capture_parts WHERE device_id = ? AND stream_id = ? AND seq = ? AND upload_id = ? ORDER BY idx").all(deviceId, streamId, seq, uploadId) as { data: string }[]).map((r) => r.data);
   }
 
-  deleteUpload(deviceId: string, streamId: string, uploadId: string): void {
-    this.db.prepare("DELETE FROM device_capture_parts WHERE device_id = ? AND stream_id = ? AND upload_id = ?").run(deviceId, streamId, uploadId);
+  deleteUpload(deviceId: string, streamId: string, seq: number, uploadId: string): void {
+    this.db.prepare("DELETE FROM device_capture_parts WHERE device_id = ? AND stream_id = ? AND seq = ? AND upload_id = ?").run(deviceId, streamId, seq, uploadId);
   }
 
   deletePartsBefore(cutoffMs: number): number {
