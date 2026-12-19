@@ -14,7 +14,7 @@
 import type http from "node:http";
 import type { Duplex } from "node:stream";
 import type { ReadScope, Viewer } from "../device-capture/read-access.js";
-import { CaptureError, type CaptureBatch, type CaptureReceiveMeta, type DeviceCaptureService } from "../device-capture/service.js";
+import { CaptureError, type CaptureBatch, type CapturePart, type CaptureReceiveMeta, type DeviceCaptureService } from "../device-capture/service.js";
 import { authenticateV3, extractUserKeyHeader } from "../metadata/router/auth.js";
 import type { MetadataService } from "../metadata/service/metadata-service.js";
 import { DEVICE_CHANNEL_PATH, DEVICE_HTTP_PREFIX, DEVICE_REVOKE_PATH } from "./constants.js";
@@ -24,7 +24,7 @@ import type { DeviceIdentity, DeviceLoginService } from "./service.js";
 export { DEVICE_HTTP_PREFIX, DEVICE_REVOKE_PATH };
 
 /** The routes a device key may call, each for its own device. */
-const DEVICE_SELF_ROUTES = new Set(["current", "assign", "move", "capture"]);
+const DEVICE_SELF_ROUTES = new Set(["current", "assign", "move", "capture", "capture/part"]);
 
 const KEY_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
@@ -143,6 +143,11 @@ export class DeviceGateway {
     const reply = (status: number, code: string, text: string, data: unknown = null): void =>
       send(res, status, { code: status, message: `${code}: ${text}`, data });
     const ok = (data: unknown): void => send(res, 200, { code: 0, message: "ok", data });
+    const captureFailure = (err: CaptureError): void =>
+      err.code === "gap" ? reply(409, "gap", err.message, { through: err.through })
+        : err.code === "parts_missing" ? reply(409, "parts_missing", err.message)
+        : err.code === "too_large" ? reply(413, "too_large", err.message)
+        : reply(400, "invalid_param", err.message);
     const { service, instanceId } = this.deps;
     try {
       const path = new URL(req.url ?? "/", "http://localhost").pathname.slice(DEVICE_HTTP_PREFIX.length);
@@ -254,7 +259,19 @@ export class DeviceGateway {
             const out = await this.deps.capture.ingest({ deviceId: d.deviceId, userId: effectiveUser }, input as unknown as CaptureBatch, receive, { userKey, serviceId: instanceId });
             return ok({ ack: true, batch_id: String(input.batch_id), duplicate: out.duplicate, stored: out.stored, turns_completed: out.turnsCompleted, through: out.through });
           } catch (err) {
-            if (err instanceof CaptureError) return err.code === "gap" ? reply(409, "gap", err.message, { through: err.through }) : reply(400, "invalid_param", err.message);
+            if (err instanceof CaptureError) return captureFailure(err);
+            throw err;
+          }
+        }
+        case "capture/part": {
+          if (!this.deps.capture) return reply(404, "not_found", "capture is not enabled");
+          const d = await deviceScoped();
+          if (!d) return;
+          try {
+            this.deps.capture.ingestPart({ deviceId: d.deviceId }, input as unknown as CapturePart);
+            return ok({ ack: true });
+          } catch (err) {
+            if (err instanceof CaptureError) return captureFailure(err);
             throw err;
           }
         }

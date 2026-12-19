@@ -323,6 +323,17 @@ export async function parseJsonBody<T>(
       // Decompression errors (e.g. truncated gzip) are client-side faults
       reject(new Error("Invalid JSON body"));
     });
+    // A client that closes in the middle of a body never ends the gunzip stream, so neither "end" nor "error" would fire.
+    // `complete` is true after a normal end, when "close" fires too.
+    req.on("close", () => {
+      if (aborted || req.complete) return;
+      aborted = true;
+      if (source !== req) {
+        req.unpipe();
+        (source as unknown as { destroy: () => void }).destroy();
+      }
+      reject(new Error("Invalid JSON body"));
+    });
   });
 }
 
@@ -1161,8 +1172,8 @@ export class TdaiGateway {
         return sendJson(res, 200, { code: 0, message: "ok", request_id: "", data: { enabled: this.deviceGateway !== null } });
       }
       if (method === "POST" && pathname.startsWith(DEVICE_HTTP_PREFIX) && this.deviceGateway) {
-        // An upload of the recorder carries whole requests and replies: it has its own wire and decoded limits.
-        if (pathname === `${DEVICE_HTTP_PREFIX}capture`) {
+        // An upload of the recorder carries whole requests and replies: it has its own wire and decoded limits, and so does one part of it.
+        if (pathname === `${DEVICE_HTTP_PREFIX}capture` || pathname === `${DEVICE_HTTP_PREFIX}capture/part`) {
           const stats = { wireBytes: 0, decodedBytes: 0 };
           const t0 = performance.now();
           const body = await parseJsonBody(req, CAPTURE_BODY_LIMITS.wire, CAPTURE_BODY_LIMITS.decoded, stats);

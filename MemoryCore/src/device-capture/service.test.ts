@@ -1,3 +1,4 @@
+import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -6,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { DeviceCaptureService, type CaptureBatch, type CaptureRow, type CaptureTurnMark, type L0Sink } from "./service.js";
 import { DeviceCaptureStore, captureDbPath } from "./store.js";
 import { RECALL, claudeSse, httpRequest, httpResponse, sse, wsFramesShared } from "./test-support.js";
+import { resolveCaptureBodyLimits } from "../utils/env-config.js";
 import { buildProjectIdentity } from "./project-identity.js";
 import { READ_ALL } from "./read-access.js";
 import { DatabaseSync } from "node:sqlite";
@@ -939,5 +941,237 @@ describe("the timeline of a turn", () => {
     expect(count()).toBe(2);
     await h.service.runRetention();
     expect(count()).toBe(1);
+  });
+});
+
+describe("values that go up as staged parts", () => {
+  const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+  /** Cuts `text` into parts of at most `bytes` UTF-8 bytes, never inside a surrogate pair, as the plugin does. */
+  function cut(text: string, bytes: number): string[] {
+    if (text.length === Buffer.byteLength(text)) return Array.from({ length: Math.ceil(text.length / bytes) }, (_, i) => text.slice(i * bytes, (i + 1) * bytes));
+    const out: string[] = [];
+    let cur = "";
+    let n = 0;
+    for (const ch of text) {
+      const b = Buffer.byteLength(ch);
+      if (n + b > bytes) (out.push(cur), (cur = ""), (n = 0));
+      cur += ch;
+      n += b;
+    }
+    return cur ? [...out, cur] : out;
+  }
+  /** Puts the parts of `text` (all but the indexes in `skip`) and returns the reference a batch carries. */
+  function stage(h: ReturnType<typeof setup>, seq: number, text: string, o: { upload?: string; bytes?: number; skip?: number[]; twice?: boolean } = {}) {
+    const upload_id = o.upload ?? "up-1";
+    const parts = cut(text, o.bytes ?? 256 * 1024);
+    const ref = { upload_id, sha256: sha(text), size: Buffer.byteLength(text), total: parts.length };
+    parts.forEach((data, index) => {
+      if (o.skip?.includes(index)) return;
+      for (let i = 0; i < (o.twice ? 2 : 1); i++) h.service.ingestPart(A, { stream_id: "s1", seq, upload_id, sha256: ref.sha256, total: parts.length, index, data });
+    });
+    return ref;
+  }
+  const bigRow = (seq: number, bytes: number): CaptureRow => ({ seq, t: T0, kind: "req", ex: "big", tool: "claude", host: "api.anthropic.com", agent: "ag1", pid: null, raw: randomBytes(bytes).toString("base64") });
+  const rowRef = (seq: number, parts: unknown): CaptureRow => ({ seq, parts } as unknown as CaptureRow);
+  const staged = (h: ReturnType<typeof setup>) => {
+    const db = new DatabaseSync(h.file, { readOnly: true });
+    const n = (db.prepare("SELECT COUNT(*) AS n FROM device_capture_parts").get() as { n: number }).n;
+    db.close();
+    return n;
+  };
+  const storedBodies = (h: ReturnType<typeof setup>) => {
+    const db = new DatabaseSync(h.file, { readOnly: true });
+    const rows = (db.prepare("SELECT body FROM device_capture_rows ORDER BY seq").all() as { body: Uint8Array }[]).map((r) => gunzipSync(r.body).toString("utf8"));
+    db.close();
+    return rows;
+  };
+  const code = async (p: Promise<unknown>) => ((await p.then(() => null, (e: unknown) => e)) as CaptureError | null)?.code;
+
+  it("a row of 5 MB is rebuilt from parts into the same stored body that the inline path gives", async () => {
+    const h = setup();
+    const row = bigRow(1, 5_265_984);
+    const text = JSON.stringify(row);
+    const ref = stage(h, 1, text);
+    expect(ref.total).toBeGreaterThanOrEqual(27);
+    await h.service.ingest(A, batch("b1", 1, 1, [rowRef(1, ref)]));
+    expect(storedBodies(h)).toEqual([text]);
+    expect(h.logs.some((l) => l.includes("stored batch") && l.includes("parts=1"))).toBe(true);
+    expect(staged(h)).toBe(0);
+  }, 60_000);
+
+  it("a mark text of 200,000 CJK characters is stored exactly, and 200,001 is refused", async () => {
+    const h = setup();
+    const cjk = "漢".repeat(200_000);
+    const ref = stage(h, 0, cjk);
+    // The turn ended before the first row: its number is 0, and the first row follows in the next batch.
+    await h.service.ingest(A, batch("b1", 1, 0, [], [mark("t1", "ag1", 0, { injected: { parts: ref } })]));
+    await h.service.ingest(A, batch("b2", 1, 1, [bigRow(1, 1000)]));
+    const db = new DatabaseSync(h.file, { readOnly: true });
+    const turn = db.prepare("SELECT injected FROM device_capture_turns").get() as { injected: string };
+    db.close();
+    expect(turn.injected).toBe(cjk);
+    expect(storedBodies(h)).toHaveLength(1);
+    const over = "漢".repeat(200_001);
+    expect(await code(h.service.ingest(A, batch("b3", 2, 1, [], [mark("t2", "ag1", 0, { injected: over })])))).toBe("bad_request");
+    expect(await code(h.service.ingest(A, batch("b4", 2, 1, [], [mark("t2", "ag1", 0, { injected: { parts: stage(h, 0, over, { upload: "up-2" }) } })])))).toBe("bad_request");
+  });
+
+  it("a part that is put twice is kept once, and the row is stored once", async () => {
+    const h = setup();
+    const ref = stage(h, 1, JSON.stringify(bigRow(1, 600_000)), { twice: true });
+    expect(staged(h)).toBe(ref.total);
+    expect((await h.service.ingest(A, batch("b1", 1, 1, [rowRef(1, ref)]))).stored).toBe(1);
+  });
+
+  it("a missing part stores nothing and keeps the stream where it was, and the batch is stored once the part arrives", async () => {
+    const h = setup();
+    const text = JSON.stringify(bigRow(1, 600_000));
+    const ref = stage(h, 1, text, { skip: [2] });
+    const b = batch("b1", 1, 1, [rowRef(1, ref)]);
+    expect(await code(h.service.ingest(A, b))).toBe("parts_missing");
+    expect(h.store.throughSeq(A.deviceId, "s1")).toBeNull();
+    expect(staged(h)).toBe(ref.total - 1);
+    const third = cut(text, 256 * 1024)[2]!;
+    h.service.ingestPart(A, { stream_id: "s1", seq: 1, upload_id: "up-1", sha256: ref.sha256, total: ref.total, index: 2, data: third });
+    expect((await h.service.ingest(A, b)).stored).toBe(1);
+  });
+
+  it("parts with the right size but wrong bytes are refused and dropped", async () => {
+    const h = setup();
+    const text = JSON.stringify(bigRow(1, 600_000));
+    const ref = stage(h, 1, text.slice(0, 100) + (text[100] === "A" ? "B" : "A") + text.slice(101));
+    ref.sha256 = sha(text);
+    expect(await code(h.service.ingest(A, batch("b1", 1, 1, [rowRef(1, ref)])))).toBe("parts_missing");
+    expect(staged(h)).toBe(0);
+    expect(h.store.throughSeq(A.deviceId, "s1")).toBeNull();
+  });
+
+  it("a reference that understates its size is refused from the counts alone, without reading a part", async () => {
+    const h = setup();
+    const text = JSON.stringify(bigRow(1, 3_000_000));
+    const ref = stage(h, 1, text);
+    const read = vi.spyOn(h.store, "partsOf");
+    expect(await code(h.service.ingest(A, batch("b1", 1, 1, [rowRef(1, { ...ref, size: 1000 })])))).toBe("parts_missing");
+    expect(read).not.toHaveBeenCalled();
+    expect(staged(h)).toBe(0);
+  });
+
+  it("a size above the limit is a bad request, and a value of exactly the limit is stored", async () => {
+    const h = setup();
+    const max = resolveCaptureBodyLimits().decoded;
+    const ref = stage(h, 1, "x");
+    expect(await code(h.service.ingest(A, batch("b1", 1, 1, [rowRef(1, { ...ref, size: max + 1 })])))).toBe("bad_request");
+    const head = JSON.stringify({ seq: 1, t: T0, kind: "req", raw: "" });
+    const fill = max - Buffer.byteLength(head);
+    const text = JSON.stringify({ seq: 1, t: T0, kind: "req", raw: "A".repeat(fill) });
+    expect(Buffer.byteLength(text)).toBe(max);
+    expect((await h.service.ingest(A, batch("b2", 1, 1, [rowRef(1, stage(h, 1, text, { upload: "up-max" }))]))).stored).toBe(1);
+  }, 120_000);
+
+  it("a batch with two references or with a reference and a large request is refused and nothing is deleted", async () => {
+    const h = setup();
+    const r1 = stage(h, 1, JSON.stringify(bigRow(1, 1000)), { upload: "up-1" });
+    const r2 = stage(h, 2, JSON.stringify(bigRow(2, 1000)), { upload: "up-2" });
+    expect(await code(h.service.ingest(A, batch("b1", 1, 2, [rowRef(1, r1), rowRef(2, r2)])))).toBe("bad_request");
+    expect(await code(h.service.ingest(A, batch("b2", 1, 1, [rowRef(1, r1)]), { wireBytes: 10, decodedBytes: 1024 * 1024 + 1, receiveMs: 1 }))).toBe("too_large");
+    expect(staged(h)).toBe(r1.total + r2.total);
+    expect(h.store.throughSeq(A.deviceId, "s1")).toBeNull();
+  });
+
+  it("two cuts with the same part count never mix, and parts of another cut stay when a batch used its own", async () => {
+    const h = setup();
+    const first = JSON.stringify({ ...bigRow(1, 1000), ex: "first" });
+    const second = JSON.stringify({ ...bigRow(1, 1000), ex: "second" });
+    const old = stage(h, 1, first, { upload: "old-cut" });
+    const used = stage(h, 1, second, { upload: "new-cut" });
+    expect(old.total).toBe(used.total);
+    await h.service.ingest(A, batch("b1", 1, 1, [rowRef(1, used)]));
+    expect(storedBodies(h)).toEqual([second]);
+    expect(staged(h)).toBe(old.total);
+  });
+
+  it("a batch with a new id over a stored row waits for its parts and is then acked, and the same id is acked as a duplicate", async () => {
+    const h = setup();
+    const text = JSON.stringify(bigRow(1, 400_000));
+    const ref = stage(h, 1, text);
+    await h.service.ingest(A, batch("b1", 1, 1, [rowRef(1, ref)]));
+    expect((await h.service.ingest(A, batch("b1", 1, 1, [rowRef(1, ref)]))).duplicate).toBe(true);
+    expect(await code(h.service.ingest(A, batch("b2", 1, 1, [rowRef(1, ref)])))).toBe("parts_missing");
+    stage(h, 1, text);
+    expect((await h.service.ingest(A, batch("b2", 1, 1, [rowRef(1, ref)]))).stored).toBe(0);
+    expect(staged(h)).toBe(0);
+  });
+
+  it("an emoji at a part boundary is stored whole, and a lone surrogate in a part is kept as U+FFFD", async () => {
+    const h = setup();
+    const text = JSON.stringify({ seq: 1, t: T0, kind: "req", raw: "😀".repeat(3000) });
+    const ref = stage(h, 1, text, { bytes: 1000 });
+    await h.service.ingest(A, batch("b1", 1, 1, [rowRef(1, ref)]));
+    expect(storedBodies(h)).toEqual([text]);
+    // node:sqlite writes UTF-8, so a half pair becomes U+FFFD, which is what the hash and the byte count see too: the plugin never cuts a pair for this reason.
+    const lone = "ab\ud83d";
+    h.service.ingestPart(A, { stream_id: "s1", seq: 2, upload_id: "lone", sha256: sha(lone), total: 1, index: 0, data: lone });
+    expect(h.store.partsOf(A.deviceId, "s1", 2, "lone")).toEqual(["ab\ufffd"]);
+  });
+
+  it("staged parts older than a day are removed by retention, newer ones stay", async () => {
+    const h = setup();
+    stage(h, 1, JSON.stringify(bigRow(1, 1000)), { upload: "old" });
+    h.clock.now += 25 * 3_600_000;
+    stage(h, 2, JSON.stringify(bigRow(2, 1000)), { upload: "new" });
+    await h.service.runRetention();
+    const db = new DatabaseSync(h.file, { readOnly: true });
+    const left = (db.prepare("SELECT DISTINCT upload_id AS u FROM device_capture_parts").all() as { u: string }[]).map((r) => r.u);
+    db.close();
+    expect(left).toEqual(["new"]);
+  });
+
+  it("a resend with fewer parts under the same upload id drops the stale parts of the earlier cut and is then stored", async () => {
+    const h = setup();
+    const text = JSON.stringify(bigRow(1, 600_000));
+    // The earlier cut used small parts, so it has more of them than the resend.
+    stage(h, 1, text, { bytes: 64 * 1024 });
+    const ref = stage(h, 1, text);
+    expect(await code(h.service.ingest(A, batch("b1", 1, 1, [rowRef(1, ref)])))).toBe("parts_missing");
+    expect(staged(h)).toBe(0);
+    stage(h, 1, text);
+    expect((await h.service.ingest(A, batch("b1", 1, 1, [rowRef(1, ref)]))).stored).toBe(1);
+    expect(storedBodies(h)).toEqual([text]);
+  });
+
+  it("using or dropping the parts of one number keeps the parts of another number under the same upload id", async () => {
+    const h = setup();
+    const r1 = stage(h, 1, JSON.stringify(bigRow(1, 1000)), { upload: "same" });
+    const r2 = stage(h, 2, JSON.stringify(bigRow(2, 1000)), { upload: "same" });
+    await h.service.ingest(A, batch("b1", 1, 1, [rowRef(1, r1)]));
+    expect(staged(h)).toBe(r2.total);
+    expect(await code(h.service.ingest(A, batch("b2", 2, 2, [rowRef(2, { ...r2, size: 10 })])))).toBe("parts_missing");
+    expect(staged(h)).toBe(0);
+    stage(h, 2, JSON.stringify(bigRow(2, 1000)), { upload: "same" });
+    const r3 = stage(h, 3, JSON.stringify(bigRow(3, 1000)), { upload: "same" });
+    expect(await code(h.service.ingest(A, batch("b3", 2, 2, [rowRef(2, { ...r2, size: 10 })])))).toBe("parts_missing");
+    expect(staged(h)).toBe(r3.total);
+  });
+
+  it("the part limit leaves room for parts of 16 KiB that end before a UTF-8 character", async () => {
+    const h = setup();
+    const max = resolveCaptureBodyLimits().decoded;
+    const limit = Math.ceil(max / (16 * 1024 - 3));
+    const ok = { stream_id: "s1", seq: 1, upload_id: "u", sha256: sha("d"), total: limit, index: limit - 1, data: "d" };
+    // Parts of three-byte characters hold 16,383 bytes, so a value of the full size needs more parts than the size over 16 KiB.
+    expect(limit).toBeGreaterThan(Math.ceil(max / (16 * 1024)));
+    expect(() => h.service.ingestPart(A, ok)).not.toThrow();
+    expect(() => h.service.ingestPart(A, { ...ok, total: limit + 1 })).toThrow();
+  });
+
+  it("a bad part is refused", async () => {
+    const h = setup();
+    const ok = { stream_id: "s1", seq: 1, upload_id: "u", sha256: sha("d"), total: 2, index: 0, data: "d" };
+    const bad: Record<string, unknown>[] = [
+      { sha256: "ABC" }, { upload_id: "bad id!" }, { index: 2 }, { total: Math.ceil(resolveCaptureBodyLimits().decoded / (16 * 1024 - 3)) + 1 }, { data: "" }, { data: "a".repeat(256 * 1024 + 1) }, { seq: -1 }, { stream_id: "" },
+    ];
+    for (const o of bad) expect(() => h.service.ingestPart(A, { ...ok, ...o } as never), JSON.stringify(Object.keys(o))).toThrow();
+    expect(() => h.service.ingestPart(A, ok)).not.toThrow();
+    expect(() => h.service.ingestPart(A, { ...ok, seq: 0, upload_id: "zero" })).not.toThrow();
   });
 });

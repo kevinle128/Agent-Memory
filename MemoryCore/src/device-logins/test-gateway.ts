@@ -169,10 +169,11 @@ export async function setup(opts: { pool?: (real: PoolPort) => PoolPort; keys?: 
     if (req.url?.startsWith("/v1/devices/") && req.method === "POST") {
       // The real parser, with the capture limits, so a compressed upload takes the path it takes in Core.
       const limits = resolveCaptureBodyLimits();
-      void parseJsonBody(req, limits.wire, limits.decoded).then((body) => gateway.handleHttp(req, res, body, (r, status, out) => {
+      const stats = { wireBytes: 0, decodedBytes: 0 };
+      void parseJsonBody(req, limits.wire, limits.decoded, stats).then((body) => gateway.handleHttp(req, res, body, (r, status, out) => {
         r.writeHead(status, { "content-type": "application/json" });
         r.end(JSON.stringify(out));
-      })).catch(() => { res.writeHead(400); res.end(); });
+      }, { ...stats, receiveMs: 0 })).catch(() => { res.writeHead(400); res.end(); });
     } else { res.writeHead(404); res.end(); }
   });
   gateway.attach(server);

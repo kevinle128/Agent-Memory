@@ -8,6 +8,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { resolveCaptureBodyLimits } from "../utils/env-config.js";
 import { buildTurnPayload, groupByExchange } from "./langfuse-trace.js";
 import { buildTimeline, fillPendingFromNextTurn, isCompressedFrame, type TimelineItem } from "./timeline.js";
 import type { LangfuseSender } from "./langfuse-export.js";
@@ -15,9 +16,9 @@ import type { IdentityResult, TaskClaim } from "./identity.js";
 import type { Provisioner } from "./default-agent.js";
 import { readScope, type ReadAccessDeps, type ReadScope, type Viewer } from "./read-access.js";
 import { DEFAULT_TASK_SENTINEL } from "../metadata/types.js";
-import { DeviceCaptureStore, LANGFUSE_MAX_TRIES, packRow, type CaptureRow, type CaptureTurnMark, type TurnRecord } from "./store.js";
+import { DeviceCaptureStore, LANGFUSE_MAX_TRIES, packRow, type CaptureRow, type CaptureTurnMark, type PartsRef, type TurnRecord } from "./store.js";
 
-export type { CaptureRow, CaptureTurnMark } from "./store.js";
+export type { CaptureRow, CaptureTurnMark, PartsRef } from "./store.js";
 
 /** What the HTTP layer measured while it read the upload: it goes to the log line of the batch. */
 export interface CaptureReceiveMeta {
@@ -59,9 +60,20 @@ export interface L0Sink {
   deleteIds(ids: string[]): Promise<void>;
 }
 
+/** One part of a value staged for a later batch. */
+export interface CapturePart {
+  stream_id: string;
+  seq: number;
+  upload_id: string;
+  sha256: string;
+  total: number;
+  index: number;
+  data: string;
+}
+
 export class CaptureError extends Error {
   constructor(
-    readonly code: "bad_request" | "gap",
+    readonly code: "bad_request" | "gap" | "parts_missing" | "too_large",
     message: string,
     readonly through?: number,
   ) {
@@ -102,13 +114,42 @@ const LANGFUSE_TICK_MS = 5 * 60_000;
 /** One answer of history or export stays under this many bytes (the first turn goes whole, however large). */
 const MAX_REPLY_BYTES = 8 * 1024 * 1024;
 
+/** The largest row or mark text Core rebuilds from parts: the decoded limit of one capture request. */
+const MAX_ROW_BYTES = resolveCaptureBodyLimits().decoded;
+/**
+ * The largest part the plugin sends, and the most parts one cut can have (at its smallest part size, 16 KiB). The plugin never cuts
+ * inside a UTF-8 character, so a part that is not the last can hold up to 3 bytes less.
+ */
+const PART_MAX_BYTES = 256 * 1024;
+const PARTS_MAX = Math.ceil(MAX_ROW_BYTES / (16 * 1024 - 3));
+/** A batch that carries a reference stays small: the value it points to is not in the request. */
+const REF_BATCH_MAX_DECODED = 1024 * 1024;
+const MAX_INJECTED_CHARS = 200_000;
+/** Staged parts that no batch used are dropped after this long. */
+const PART_TTL_MS = 86_400_000;
+const UPLOAD_ID = /^[A-Za-z0-9-]{1,64}$/;
+const SHA256 = /^[0-9a-f]{64}$/;
+
 /** A remote URL or a folder path; longer values are not real. */
 const MAX_GIT_VALUE = 2048;
 
 /** Safe integers only: past 2^53 `n + 1 === n`, and the stream cursor walk in the store would never end. */
 const isInt = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 
-function validate(b: CaptureBatch): void {
+function checkRef(p: unknown, maxSize: number, bad: (why: string) => never): PartsRef {
+  const r = p as Partial<PartsRef> | null;
+  if (!r || typeof r !== "object" || typeof r.upload_id !== "string" || !UPLOAD_ID.test(r.upload_id) || typeof r.sha256 !== "string" || !SHA256.test(r.sha256)) bad("parts");
+  if (!isInt(r!.size) || r!.size < 1 || r!.size > maxSize || !isInt(r!.total) || r!.total < 1 || r!.total > PARTS_MAX || r!.total > r!.size) bad("parts");
+  return r as PartsRef;
+}
+
+function validateRow(r: CaptureRow, b: { from_seq: number; to_seq: number }, bad: (why: string) => never): void {
+  if (!r || !isInt(r.seq) || r.seq < 1 || !isInt(r.t) || typeof r.kind !== "string") bad("row");
+  if (r.seq < b.from_seq || r.seq > b.to_seq) bad("row outside the range");
+}
+
+/** Throws for a bad batch; returns the one reference it holds (a row or a mark text that went up as parts), if any. */
+function validate(b: CaptureBatch): { ref: PartsRef; seq: number; row: boolean } | null {
   const bad = (why: string): never => {
     throw new CaptureError("bad_request", why);
   };
@@ -117,17 +158,27 @@ function validate(b: CaptureBatch): void {
   if (!isInt(b.from_seq) || !isInt(b.to_seq)) bad("range");
   if (!Array.isArray(b.rows) || b.rows.length > MAX_ROWS) bad("rows");
   if (!Array.isArray(b.turns) || b.turns.length > MAX_MARKS) bad("turns");
+  const refs: { ref: PartsRef; seq: number; row: boolean }[] = [];
   for (const r of b.rows) {
-    if (!r || !isInt(r.seq) || r.seq < 1 || !isInt(r.t) || typeof r.kind !== "string") bad("row");
-    if (r.seq < b.from_seq || r.seq > b.to_seq) bad("row outside the range");
+    // A reference has a number and its parts only; an older Core refuses it for the missing `t` and `kind`, never storing an empty row.
+    if (r && r.parts !== undefined) {
+      if (!isInt(r.seq) || r.seq < 1 || r.seq < b.from_seq || r.seq > b.to_seq) bad("row outside the range");
+      refs.push({ ref: checkRef(r.parts, MAX_ROW_BYTES, bad), seq: r.seq, row: true });
+    } else validateRow(r, b, bad);
   }
   for (const m of b.turns) {
     if (!m || typeof m.turn_id !== "string" || m.turn_id.length > 100 || typeof m.session_id !== "string" || m.session_id.length > 200) bad("mark");
     if (!["claude", "codex", "agy"].includes(m.tool) || !isInt(m.end_seq) || !isInt(m.ended_at) || !m.key || (!m.key.agent && !isInt(m.key.pid))) bad("mark");
     if (m.task_id !== undefined && m.task_id !== null && (typeof m.task_id !== "string" || m.task_id.length > 100)) bad("task_id");
-    if (m.injected != null && (typeof m.injected !== "string" || m.injected.length > 200_000)) bad("injected");
+    if (m.injected != null && typeof m.injected === "object") {
+      // Text of 200,000 characters is at most 600,000 bytes in UTF-8.
+      if (Object.keys(m.injected).length !== 1) bad("injected");
+      refs.push({ ref: checkRef(m.injected.parts, MAX_INJECTED_CHARS * 3, bad), seq: m.end_seq, row: false });
+    } else if (m.injected != null && (typeof m.injected !== "string" || m.injected.length > MAX_INJECTED_CHARS)) bad("injected");
     for (const v of [m.git_remote, m.git_toplevel]) if (v != null && (typeof v !== "string" || v.length > MAX_GIT_VALUE)) bad("git identity");
   }
+  if (refs.length > 1) bad("one reference per batch");
+  return refs[0] ?? null;
 }
 
 const turnKey = (t: TurnRecord) => `${t.deviceId}\u0000${t.streamId}\u0000${t.turnId}`;
@@ -160,8 +211,9 @@ export class DeviceCaptureService {
     const { store, log } = this.d;
     const id = device.deviceId;
     const named = `device=${id} stream=${String(batch?.stream_id).slice(0, 100)} batch=${String(batch?.batch_id).slice(0, 100)}`;
+    let ref: ReturnType<typeof validate>;
     try {
-      validate(batch);
+      ref = validate(batch);
     } catch (e) {
       if (e instanceof CaptureError) log.warn(`device-capture: refused ${named} reason=${e.message}`);
       throw e;
@@ -169,14 +221,31 @@ export class DeviceCaptureService {
     const early = this.checkNew(id, batch, named);
     if (early) return early;
     const started = performance.now();
-    // Compressed before the transaction opens, so the write lock is not held while zlib runs.
-    const bodies = await Promise.all(batch.rows.map(packRow));
+    if (ref && meta && meta.decodedBytes > REF_BATCH_MAX_DECODED) this.refuse("too_large", named, "a batch with a reference must be small");
+    // Compressed before the transaction opens, so the write lock is not held while zlib runs. A reference has no body yet.
+    let rows = batch.rows;
+    let marks = batch.turns;
+    const bodies = await Promise.all(rows.map((r) => (r.parts ? Buffer.alloc(0) : packRow(r))));
+    if (ref) {
+      // One value is rebuilt per batch, so memory holds at most that value plus a small request.
+      const text = this.rebuild(id, batch.stream_id, ref, named);
+      if (ref.row) {
+        const row = this.parseRebuilt(text, ref.seq, batch, named);
+        const at = rows.findIndex((r) => r.parts);
+        bodies[at] = await packRow(row);
+        // Only the columns the store reads stay: the body string is dropped with the rest.
+        rows = rows.map((r, i) => (i === at ? { seq: row.seq, t: row.t, kind: row.kind, tool: row.tool, ex: row.ex, agent: row.agent, pid: row.pid } : r));
+      } else {
+        if (text.length > MAX_INJECTED_CHARS) this.refuse("bad_request", named, "injected");
+        marks = marks.map((m) => (m.injected && typeof m.injected === "object" ? { ...m, injected: text } : m));
+      }
+    }
     // The same batch can arrive twice while this one compresses (a retry after a timeout): look again before the write.
     const late = this.checkNew(id, batch, named);
     if (late) return late;
-    const result = store.insertBatch({ deviceId: id, userId: device.userId, streamId: batch.stream_id, batchId: batch.batch_id, fromSeq: batch.from_seq, toSeq: batch.to_seq, rows: batch.rows, bodies, marks: batch.turns, now: this.d.now() });
+    const result = store.insertBatch({ deviceId: id, userId: device.userId, streamId: batch.stream_id, batchId: batch.batch_id, fromSeq: batch.from_seq, toSeq: batch.to_seq, rows, bodies, marks, now: this.d.now(), usedUploads: ref ? [{ seq: ref.seq, uploadId: ref.ref.upload_id }] : [] });
     if (result.missing > 0) log.warn(`device-capture: hole device=${id} stream=${batch.stream_id} range=${batch.from_seq}-${batch.to_seq} missing=${result.missing}`);
-    log.info(`device-capture: stored batch device=${id} stream=${batch.stream_id} range=${batch.from_seq}-${batch.to_seq} rows=${batch.rows.length} marks=${batch.turns.length} through=${result.through} completed=${result.completedCount} ms=${Math.round(performance.now() - started)}${meta ? ` bytes=${meta.wireBytes} decoded=${meta.decodedBytes} receive_ms=${meta.receiveMs}` : ""}`);
+    log.info(`device-capture: stored batch device=${id} stream=${batch.stream_id} range=${batch.from_seq}-${batch.to_seq} rows=${rows.length} marks=${marks.length}${ref ? " parts=1" : ""} through=${result.through} completed=${result.completedCount} ms=${Math.round(performance.now() - started)}${meta ? ` bytes=${meta.wireBytes} decoded=${meta.decodedBytes} receive_ms=${meta.receiveMs}` : ""}`);
     // The turns this batch completed are already stored complete; the drain writes their L0 after the reply.
     if (caller && this.d.provisioner && result.completed.length > 0) {
       const waiting = this.jobs.get(device.userId);
@@ -185,6 +254,72 @@ export class DeviceCaptureService {
     // Every accepted upload also retries the turns that waited (no identity yet, a busy store).
     this.requestDrain();
     return { duplicate: false, stored: result.stored, turnsCompleted: result.completedCount, through: result.through };
+  }
+
+  private refuse(code: CaptureError["code"], named: string, why: string): never {
+    this.d.log.warn(`device-capture: refused ${named} reason=${code}: ${why}`);
+    throw new CaptureError(code, why);
+  }
+
+  /**
+   * The text of a staged cut, joined and checked. Nothing is read from the bodies until SQL says the parts are all there and add up
+   * to the size the reference states, so a reference that understates its size cannot make Core read more than it admits.
+   */
+  private rebuild(id: string, stream: string, { ref, seq }: { ref: PartsRef; seq: number }, named: string): string {
+    const { store } = this.d;
+    const s = store.partStats(id, stream, seq, ref.upload_id, ref.sha256, ref.total);
+    // Parts of an earlier cut under this id (another hash or total) would block the resend forever, since a put part is kept: drop them.
+    if (s.bad > 0) {
+      store.deleteUpload(id, stream, seq, ref.upload_id);
+      this.refuse("parts_missing", named, "the staged parts do not match the reference");
+    }
+    // Every part left has this total and an index below it, so the cut is whole when the count is. Parts may still be on their way: nothing is deleted.
+    if (s.n !== ref.total || s.minIdx !== 0 || s.maxIdx !== ref.total - 1) this.refuse("parts_missing", named, `${s.n} of ${ref.total} parts are staged`);
+    if (s.bytes !== ref.size) {
+      store.deleteUpload(id, stream, seq, ref.upload_id);
+      this.refuse("parts_missing", named, "the staged parts do not match the reference");
+    }
+    const text = store.partsOf(id, stream, seq, ref.upload_id).join("");
+    if (createHash("sha256").update(text).digest("hex") !== ref.sha256) {
+      store.deleteUpload(id, stream, seq, ref.upload_id);
+      this.refuse("parts_missing", named, "the staged parts do not match the hash");
+    }
+    return text;
+  }
+
+  /** The row a reference stands for. It passes the same checks as an inline row, and keeps the number the reference gave. */
+  private parseRebuilt(text: string, seq: number, batch: CaptureBatch, named: string): CaptureRow {
+    let row: CaptureRow;
+    try {
+      row = JSON.parse(text) as CaptureRow;
+    } catch {
+      return this.refuse("bad_request", named, "rebuilt row");
+    }
+    if (!row || typeof row !== "object" || row.seq !== seq || row.parts !== undefined) this.refuse("bad_request", named, "rebuilt row");
+    try {
+      validateRow(row, batch, (why) => {
+        throw new CaptureError("bad_request", why);
+      });
+    } catch (e) {
+      return this.refuse("bad_request", named, (e as Error).message);
+    }
+    return row;
+  }
+
+  /** Stages one part of a value that is too large for one request. A part that was put already is a no-op. */
+  ingestPart(device: { deviceId: string }, p: CapturePart): void {
+    const bad = (why: string): never => {
+      throw new CaptureError("bad_request", why);
+    };
+    if (!p || typeof p.stream_id !== "string" || p.stream_id.length === 0 || p.stream_id.length > 100) bad("stream_id");
+    // A mark whose turn ended before the first row has number 0.
+    if (!isInt(p.seq)) bad("seq");
+    if (typeof p.upload_id !== "string" || !UPLOAD_ID.test(p.upload_id)) bad("upload_id");
+    if (typeof p.sha256 !== "string" || !SHA256.test(p.sha256)) bad("sha256");
+    if (!isInt(p.total) || p.total < 1 || p.total > PARTS_MAX) bad("total");
+    if (!isInt(p.index) || p.index >= p.total) bad("index");
+    if (typeof p.data !== "string" || p.data.length === 0 || Buffer.byteLength(p.data) > PART_MAX_BYTES) bad("data");
+    this.d.store.putPart({ deviceId: device.deviceId, streamId: p.stream_id, seq: p.seq, uploadId: p.upload_id, idx: p.index, sha256: p.sha256, total: p.total, data: p.data, now: this.d.now() });
   }
 
   /** The answer for a batch that was stored already, or null; throws the gap error for a known stream that lacks rows before this batch. */
@@ -592,6 +727,7 @@ export class DeviceCaptureService {
       }
       rows += store.deleteRowsBefore(cutoff);
       store.deleteBatchesBefore(cutoff);
+      store.deletePartsBefore(this.d.now() - PART_TTL_MS);
       if (turns > 0 || rows > 0) this.d.log.info(`device-capture: retention removed ${turns} turns and ${rows} rows`);
       return { turns, rows, ok: true };
     } catch (error) {

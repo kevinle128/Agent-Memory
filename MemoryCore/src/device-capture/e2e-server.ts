@@ -102,7 +102,7 @@ const send = (res: http.ServerResponse, status: number, body: unknown) => {
 const limits = resolveCaptureBodyLimits();
 const server = http.createServer((req, res) => {
   // The capture route goes through the real parser with its limits, as in Core.
-  if (req.method === "POST" && new URL(req.url ?? "/", "http://x").pathname === "/v1/devices/capture") {
+  if (req.method === "POST" && new URL(req.url ?? "/", "http://x").pathname.startsWith("/v1/devices/capture")) {
     void parseJsonBody(req, limits.wire, limits.decoded)
       .then((body) => gateway.handleHttp(req, res, body, send))
       .catch((e: Error) => send(res, 400, { error: e.message }));
