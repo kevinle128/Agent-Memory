@@ -46,6 +46,31 @@ describe("claude", () => {
     expect(items.map((i) => i.id)).toEqual(["s1.0", "s2.0", "s2.1", "s4.0"]);
   });
 
+  it("a server tool call and its result in one response give a tool call with its result, in wire order", async () => {
+    const start = (index: number, content_block: unknown) => ({ type: "content_block_start", index, content_block });
+    const reply = sse(
+      start(0, { type: "server_tool_use", id: "srv1", name: "advisor", input: {} }),
+      { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"q":"plan"}' } },
+      start(1, { type: "advisor_tool_result", tool_use_id: "srv1", content: { type: "advisor_result", text: "go ahead" } }),
+      start(2, { type: "server_tool_use", id: "srv2", name: "advisor", input: { q: "again" } }),
+      start(3, { type: "advisor_tool_result", tool_use_id: "srv2", content: { type: "advisor_tool_result_error", error_code: "overloaded" } }),
+      start(4, { type: "text", text: "" }),
+      { type: "content_block_delta", index: 4, delta: { type: "text_delta", text: "done" } },
+    );
+    const { items } = await buildTimeline("claude", claudeRows(1, "e1", [userText("ask the advisor")], [], { reply }), ctx);
+    expect(shape(items)).toEqual(["user_message:ask the advisor", "tool_call:advisor:ok", "tool_call:advisor:failed", "assistant_message:done"]);
+    expect(calls(items)[0]).toMatchObject({ call_id: "srv1", args: { q: "plan" }, result: expect.stringContaining("go ahead") });
+    expect(calls(items)[1]).toMatchObject({ call_id: "srv2", error: expect.stringContaining("overloaded") });
+  });
+
+  it("the Tool loaded notice of the client after a tool call is not a user message", async () => {
+    const rows = [
+      ...claudeRows(1, "e1", [userText("find a tool")], [{ type: "tool_use", id: "ts1", name: "ToolSearch", input: { query: "x" } }]),
+      ...claudeRows(3, "e2", [userText("find a tool"), toolUse("ts1", "ToolSearch", { query: "x" }), { role: "user", content: [{ type: "tool_result", tool_use_id: "ts1", content: "ok" }, { type: "text", text: "Tool loaded." }] }], [{ type: "text", text: "found" }]),
+    ];
+    expect(shape((await buildTimeline("claude", rows, ctx)).items)).toEqual(["user_message:find a tool", "tool_call:ToolSearch:ok", "assistant_message:found"]);
+  });
+
   it("a tool_result with is_error marks its call failed and keeps the error text", async () => {
     const rows = [
       ...claudeRows(1, "e1", [userText("read it")], [{ type: "tool_use", id: "tu1", name: "Read", input: { file: "x" } }]),

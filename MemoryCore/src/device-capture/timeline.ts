@@ -165,9 +165,9 @@ function claudeExchange(c: Collector, group: CaptureRow[], ctx: TimelineContext)
   const status = statusOf(res);
   const text = res.body.toString("utf8");
   if (status >= 400) return c.error(resRow.seq, resRow.t, status, text);
-  const blocks = new Map<number, { type: string; text: string; thinking: string; json: string; id: string; name: string; input: unknown }>();
+  const blocks = new Map<number, { type: string; text: string; thinking: string; json: string; id: string; name: string; input: unknown; useId: string; content: unknown }>();
   const add = (index: number, b: Record<string, unknown>) =>
-    blocks.set(index, { type: str(b.type), text: str(b.text), thinking: str(b.thinking), json: "", id: str(b.id), name: str(b.name), input: b.input });
+    blocks.set(index, { type: str(b.type), text: str(b.text), thinking: str(b.thinking), json: "", id: str(b.id), name: str(b.name), input: b.input, useId: str(b.tool_use_id), content: b.content });
   if (/event-stream/i.test(res.headers["content-type"] ?? "") || text.startsWith("event:") || text.startsWith("data:")) {
     for (const ev of sseEvents(text)) {
       if (ev.type === "content_block_start") add(Number(ev.index), asRecord(ev.content_block));
@@ -186,7 +186,9 @@ function claudeExchange(c: Collector, group: CaptureRow[], ctx: TimelineContext)
   for (const [, b] of [...blocks].sort((x, y) => x[0] - y[0])) {
     if (b.type === "text" && b.text.trim()) c.text("assistant_message", resRow.seq, resRow.t, b.text);
     else if (b.type === "thinking" && b.thinking.trim()) c.text("reasoning", resRow.seq, resRow.t, b.thinking);
-    else if (b.type === "tool_use") c.call(resRow.seq, resRow.t, b.id, b.name, b.json ? jsonValue(b.json) : (b.input ?? {}));
+    // A server tool (advisor, web search) runs on the API side: its call and its result both arrive in this response.
+    else if (b.type === "tool_use" || b.type === "server_tool_use") c.call(resRow.seq, resRow.t, b.id, b.name, b.json ? jsonValue(b.json) : (b.input ?? {}));
+    else if (/_tool_result$/.test(b.type)) c.result(b.useId, textOf(b.content), /_error$/.test(str(asRecord(b.content).type)));
   }
 }
 
