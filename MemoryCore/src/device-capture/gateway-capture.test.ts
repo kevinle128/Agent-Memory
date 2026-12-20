@@ -228,7 +228,7 @@ describe("reading history by role", () => {
     const total = 2;
     for (let index = 0; index < total; index++) h.capture.ingestPart(dev, { stream_id: "s-t1", seq: 0, upload_id: sha256, sha256, total, index, data: blob.subarray(index * 196_608, (index + 1) * 196_608).toString("base64") });
     const rows = claudeExchangeRows(1, "ag-t1", "q-t1", "a-t1", T);
-    const git = { pane: "p", changes: { repos: [{ path: ".", diff: { sha256, size: blob.length, total }, untracked: [] }] } };
+    const git = { pane: "p", tree_hash: "d".repeat(64), changes: { repos: [{ path: ".", diff: { sha256, size: blob.length, total }, untracked: [] }] } };
     const mark = { turn_id: "t1", session_id: "sess-t1", tool: "claude", key: { agent: "ag-t1" }, end_seq: 3, ended_at: T + 1000, injected: null, git };
     await h.capture.ingest(dev, { batch_id: "b-t1", stream_id: "s-t1", from_seq: 1, to_seq: 3, rows, turns: [mark] } as CaptureBatch);
     await h.capture.settle();

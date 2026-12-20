@@ -20,7 +20,7 @@ afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
-function setup(over: { identity?: (userId: string) => Promise<{ teamId: string; agentId: string; taskId: string } | null>; failDelete?: boolean } = {}) {
+function setup(over: { identity?: (userId: string) => Promise<{ teamId: string; agentId: string; taskId: string } | null>} = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), "dc-"));
   dirs.push(dir);
   const file = path.join(dir, "metadata.db");
@@ -33,7 +33,6 @@ function setup(over: { identity?: (userId: string) => Promise<{ teamId: string; 
       for (const r of records) (l0.set(r.id, { ...r }), upserts++);
     },
     deleteIds: async (ids) => {
-      if (over.failDelete) throw new Error("store down");
       for (const id of ids) l0.delete(id);
     },
   };
@@ -50,7 +49,6 @@ function setup(over: { identity?: (userId: string) => Promise<{ teamId: string; 
     afterL0: async (n) => void notified.push(n),
     now: () => clock.now,
     log: { info: (m) => logs.push(m), warn: (m) => logs.push(m) },
-    retentionBatch: 2,
   });
   // The L0 and Langfuse work runs after the reply; most tests read it right after an upload, so their ingest waits for it.
   const replyOnly = service.ingest.bind(service);
@@ -453,10 +451,12 @@ describe("who can read", () => {
   });
 });
 
-describe("retention", () => {
+describe("history is not deleted by age", () => {
+  const claudeReq = (seq: number, id: string, question: string): CaptureRow => ({ seq, t: T0 + seq, kind: "req", ex: id, tool: "claude", agent: "ag1", pid: null, raw: httpRequest("/v1/messages", { model: "m", max_tokens: 100, messages: [{ role: "user", content: question }] }).toString("base64") });
+  const claudeRes = (seq: number, id: string, answer: string): CaptureRow => ({ seq, t: T0 + seq, kind: "res", ex: id, tool: "claude", agent: "ag1", pid: null, status: 200, raw: httpResponse(200, claudeSse(answer), { chunk: true }).toString("base64") });
   async function fill(h: ReturnType<typeof setup>) {
-    // Four turns: two old (older than 4 months), two recent.
-    const old = T0 - 130 * DAY;
+    // Four turns: two from long ago, two recent.
+    const old = T0 - 400 * DAY;
     const recent = T0 - 10 * DAY;
     let seq = 1;
     for (const [i, when] of [old, old + DAY, recent, recent + DAY].entries()) {
@@ -466,47 +466,37 @@ describe("retention", () => {
     }
   }
 
-  it("deletes turns older than 4 months from the history, the turn table, the L0 link table and the L0 rows; keeps the rest", async () => {
+  it("keeps every turn, row, item and L0 row however old, and every run is the same", async () => {
     const h = setup();
     await fill(h);
+    const before = h.store.counts();
     expect(h.l0.size).toBe(8);
-    const out = await h.service.runRetention();
-    expect(out).toMatchObject({ turns: 2, ok: true });
-    expect([...h.l0.values()].map((r) => r.sessionId).sort()).toEqual(["sess-2", "sess-2", "sess-3", "sess-3"]);
-    expect(h.store.counts()).toEqual({ rows: 6, turns: 2, turnL0: 4, batches: expect.any(Number) });
-    expect(h.store.oldestTurnAt("user-a")).toBe(T0 - 10 * DAY + 1000);
+    expect(await h.service.runRetention()).toMatchObject({ ok: true });
+    expect(await h.service.runRetention()).toMatchObject({ ok: true });
+    expect(h.store.counts()).toEqual(before);
+    expect(h.store.counts()).toMatchObject({ rows: 12, turns: 4, turnL0: 8 });
+    expect(h.l0.size).toBe(8);
+    expect(h.store.oldestTurnAt("user-a")).toBe(T0 - 400 * DAY + 1000);
   });
 
-  it("works in batches of the size given, and a second run finds nothing to do", async () => {
+  it("keeps a background row, an old late reply and a pid-keyed old row", async () => {
     const h = setup();
-    await fill(h);
+    const old = T0 - 130 * DAY;
+    const rows = [{ ...claudeReq(1, "x1", "old question"), t: old }, claudeReq(2, "x2", "new question"), claudeRes(3, "x2", "new answer"), claudeRes(4, "x1", "old answer"), { ...claudeReq(5, "bg", "background call"), agent: "ag9", t: old }];
+    await h.service.ingest(A, batch("b1", 1, 5, rows, [mark("t1", "ag1", 1), mark("t2", "ag1", 4)]));
     await h.service.runRetention();
-    expect(await h.service.runRetention()).toMatchObject({ turns: 0, ok: true });
+    expect(h.store.countRows("dev-a")).toBe(5);
+    const exported = (await h.service.exportAll("user-a", READ_ALL, { offset: 0 })).lines.map((l) => JSON.parse(l) as { turn_id: string; rows: { seq: number }[] });
+    expect(Object.fromEntries(exported.map((t) => [t.turn_id, t.rows.map((r) => r.seq)]))).toEqual({ t1: [1, 4], t2: [2, 3] });
   });
 
-  it("a run that fails leaves everything it did not finish, says so in the log, and the next run finishes it", async () => {
-    const h = setup({ failDelete: true });
-    await fill(h);
-    const failed = await h.service.runRetention();
-    expect(failed.ok).toBe(false);
-    expect(h.logs.join("\n")).toMatch(/retention failed/);
-    // Nothing of an old turn is half gone: its history and its L0 are both still there.
-    expect(h.store.counts().turns).toBe(4);
-    expect(h.l0.size).toBe(8);
-    const fine = setup();
-    await fill(fine);
-    expect((await fine.service.runRetention()).ok).toBe(true);
-  });
-
-  it("four months are counted in calendar months from the UTC end time of the turn", async () => {
+  it("batch ids are kept too", async () => {
     const h = setup();
-    h.clock.now = Date.parse("2027-04-30T12:00:00Z");
-    const ended = Date.parse("2026-12-30T11:59:59Z"); // a little more than four months before: gone
-    const kept = Date.parse("2026-12-31T00:00:00Z"); // just under four months: kept
-    await h.service.ingest(A, batch("b1", 1, 6, [...claudeExchange(1, "ag1", "old", "x", ended), ...claudeExchange(4, "ag2", "new", "y", kept)], [mark("t1", "ag1", 3, { ended_at: ended }), mark("t2", "ag2", 6, { ended_at: kept })]));
-    const out = await h.service.runRetention();
-    expect(out.turns).toBe(1);
-    expect([...h.l0.values()].every((r) => r.sessionId === "sess-ag2")).toBe(true);
+    const old = T0 - 400 * DAY;
+    await h.service.ingest(A, batch("b1", 1, 3, claudeExchange(1, "ag1", "q", "a", old), [mark("t1", "ag1", 3, { ended_at: old + 1000 })]));
+    await h.service.runRetention();
+    expect(h.store.counts().batches).toBe(1);
+    expect(h.store.batchSeen("dev-a", "b1")).toBe(true);
   });
 });
 
@@ -882,61 +872,6 @@ describe("the timeline of a turn", () => {
     expect(kinds(itemsOfTurn(h, "user-a", "t1"))).toContain("assistant_message:answer one");
     expect(l0Texts(h.l0)).toEqual(["assistant:answer one", "user:question one"]);
   });
-
-  it("retention takes an expired turn's late reply with it, so a kept turn never shows it", async () => {
-    const h = setup();
-    const old = T0 - 130 * DAY;
-    // Turn 1 (expired) asks x1 at seq 1; its reply comes at seq 4, inside turn 2's range, and has a recent time.
-    const rows = [{ ...claudeReq(1, "x1", "old question"), t: old }, claudeReq(2, "x2", "new question"), claudeRes(3, "x2", "new answer"), claudeRes(4, "x1", "old answer")];
-    await h.service.ingest(A, batch("b1", 1, 4, rows, [mark("t1", "ag1", 1, { ended_at: old + 1000 }), mark("t2", "ag1", 4)]));
-    expect((await h.service.runRetention()).turns).toBe(1);
-    const exported = (await h.service.exportAll("user-a", READ_ALL, { offset: 0 })).lines.map((l) => JSON.parse(l) as { turn_id: string; rows: { seq: number }[] });
-    expect(Object.fromEntries(exported.map((t) => [t.turn_id, t.rows.map((r) => r.seq)]))).toEqual({ t2: [2, 3] });
-    expect(h.store.countRows("dev-a")).toBe(2);
-  });
-
-  it("retention keeps the old request of a kept turn, so its late reply stays with it and an old background row still goes", async () => {
-    const h = setup();
-    const old = T0 - 130 * DAY;
-    // Turn 1 is kept (it ended recently) but asked x1 before the cutoff; its reply comes at seq 4, inside turn 2's range.
-    const rows = [{ ...claudeReq(1, "x1", "old question"), t: old }, claudeReq(2, "x2", "new question"), claudeRes(3, "x2", "new answer"), claudeRes(4, "x1", "old answer"), { ...claudeReq(5, "bg", "background call"), agent: "ag9", t: old }];
-    await h.service.ingest(A, batch("b1", 1, 5, rows, [mark("t1", "ag1", 1), mark("t2", "ag1", 4)]));
-    expect(await h.service.runRetention()).toMatchObject({ turns: 0, rows: 1, ok: true });
-    const exported = (await h.service.exportAll("user-a", READ_ALL, { offset: 0 })).lines.map((l) => JSON.parse(l) as { turn_id: string; rows: { seq: number }[] });
-    expect(Object.fromEntries(exported.map((t) => [t.turn_id, t.rows.map((r) => r.seq)]))).toEqual({ t1: [1, 4], t2: [2, 3] });
-  });
-
-  it("retention keeps an old row of a kept pid-keyed turn, drops an old row of another pid, and looks turns up by their key", async () => {
-    const h = setup();
-    const old = T0 - 130 * DAY;
-    const byPid = (r: CaptureRow, pid: number): CaptureRow => ({ ...r, agent: null, pid, t: old });
-    // The pid 8 row sits inside t1's sequence range, so only the pid match keeps it out of the turn.
-    const rows = [byPid(claudeReq(1, "x1", "old question"), 7), byPid(claudeReq(2, "bg", "background call"), 8), byPid(claudeRes(3, "x1", "old answer"), 7)];
-    await h.service.ingest(A, batch("b1", 1, 3, rows, [mark("t1", "", 3, { key: { agent: null, pid: 7 } })]));
-    expect(await h.service.runRetention()).toMatchObject({ turns: 0, rows: 1, ok: true });
-    const exported = (await h.service.exportAll("user-a", READ_ALL, { offset: 0 })).lines.map((l) => JSON.parse(l) as { turn_id: string; rows: { seq: number }[] });
-    expect(Object.fromEntries(exported.map((t) => [t.turn_id, t.rows.map((r) => r.seq)]))).toEqual({ t1: [1, 3] });
-    const db = new DatabaseSync(h.file, { readOnly: true });
-    const plan = (db.prepare("EXPLAIN QUERY PLAN SELECT 1 FROM device_capture_turns u WHERE u.device_id = 'd' AND u.stream_id = 's' AND u.agent_key IS NULL AND u.pid IS 8 AND u.end_seq >= 3 AND u.start_seq < 3").all() as { detail: string }[]).map((p) => p.detail).join("\n");
-    db.close();
-    expect(plan).toMatch(/device_capture_turns_pid_end \(device_id=\? AND stream_id=\? AND pid=\? AND end_seq>\?\)/);
-  });
-
-  it("retention removes a turn's items with the turn", async () => {
-    const h = setup();
-    const old = T0 - 130 * DAY;
-    await h.service.ingest(A, batch("b1", 1, 3, claudeExchange(1, "ag1", "old question", "old answer", old), [mark("t1", "ag1", 3, { ended_at: old + 1000 })]));
-    await h.service.ingest(A, batch("b2", 4, 6, claudeExchange(4, "ag2", "new question", "new answer"), [mark("t2", "ag2", 6, { session_id: "sess-2" })]));
-    const count = () => {
-      const db = new DatabaseSync(h.file, { readOnly: true });
-      const n = (db.prepare("SELECT COUNT(DISTINCT turn_id) AS n FROM device_capture_items").get() as { n: number }).n;
-      db.close();
-      return n;
-    };
-    expect(count()).toBe(2);
-    await h.service.runRetention();
-    expect(count()).toBe(1);
-  });
 });
 
 describe("values that go up as staged parts", () => {
@@ -1107,7 +1042,7 @@ describe("values that go up as staged parts", () => {
     expect(h.store.partsOf(A.deviceId, "s1", 2, "lone")).toEqual(["ab\ufffd"]);
   });
 
-  it("staged parts older than a day are removed by retention, newer ones stay", async () => {
+  it("staged parts older than a day are removed by the cleanup, newer ones stay", async () => {
     const h = setup();
     stage(h, 1, JSON.stringify(bigRow(1, 1000)), { upload: "old" });
     h.clock.now += 25 * 3_600_000;

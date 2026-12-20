@@ -2,7 +2,7 @@
  * End-to-end harness: the capture side of Core on its own port, for a run on a test machine. Real pieces: the metadata store
  * with real users and a device key, the device gateway, the capture service and its plain history, and the real SQLite L0 store
  * that extraction reads. Not in it: the rest of the gateway (search, LLM calls). `/_e2e/*` routes read the L0 store and move
- * the clock of the retention; they exist only in this file.
+ * the clock of the staged-part cleanup; they exist only in this file.
  *
  *   npx tsx src/device-capture/e2e-server.ts <work dir>      (writes <work dir>/core.json with the port and the keys)
  */

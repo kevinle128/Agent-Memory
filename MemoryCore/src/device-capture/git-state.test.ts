@@ -5,12 +5,14 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
+import { setTimeout as sleep } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { DeviceCaptureService, type CaptureBatch, type CaptureError, type L0Sink } from "./service.js";
-import { DeviceCaptureStore, type GitBlobRef, type GitMark, type CaptureTurnMark } from "./store.js";
+import { gzipSync } from "node:zlib";
+import { DeviceCaptureStore, GitBlobMissing, type GitBlobRef, type GitMark, type CaptureTurnMark } from "./store.js";
 import { READ_ALL, type ReadScope } from "./read-access.js";
 import { captureFrame, claudeExchangeRows } from "./test-support.js";
 
@@ -19,6 +21,7 @@ const T0 = Date.parse("2026-12-09T04:00:00Z");
 const A = { deviceId: "dev-a", userId: "user-a" };
 const HEAD = "a".repeat(40);
 const CHUNK = 192 * 1024;
+const TREE = "d".repeat(64);
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -38,7 +41,6 @@ function setup() {
     resolveIdentity: async () => ({ teamId: "team-1", identity: { teamId: "team-1", agentId: "agent-1", taskId: "default" }, reason: null }),
     now: () => T0,
     log: { info: () => undefined, warn: () => undefined },
-    retentionBatch: 2,
   });
   const count = (table: string) => {
     const db = new DatabaseSync(file, { readOnly: true });
@@ -78,7 +80,9 @@ const checkpoint = (patch: GitMark["checkpoint"] extends infer C ? C extends { r
 
 let n = 0;
 /** One turn: its exchange rows, and the mark with the git state. */
-function turn(id: string, git: GitMark | undefined, over: Partial<CaptureTurnMark> = {}, endedAt = T0 + 1000): CaptureBatch {
+function turn(id: string, git0: GitMark | undefined, over: Partial<CaptureTurnMark> = {}, endedAt = T0 + 1000): CaptureBatch {
+  // Every checkpoint or changes comes with the tree hash of the workspace; a test that wants none or a bad one sets its own.
+  const git = git0 && (git0.checkpoint || git0.changes) && !("tree_hash" in git0) ? { ...git0, tree_hash: TREE } : git0;
   const seq = ++n * 3 - 2;
   const rows = claudeExchangeRows(seq, "ag1", `question ${id}`, `answer ${id}`, endedAt - 500) as CaptureBatch["rows"];
   const mark = withDigest<CaptureTurnMark>({ turn_id: id, session_id: "sess-ag1", tool: "claude", key: { agent: "ag1", pid: null }, end_seq: seq + 2, ended_at: endedAt, injected: null, ...(git ? { git } : {}), ...over });
@@ -87,7 +91,7 @@ function turn(id: string, git: GitMark | undefined, over: Partial<CaptureTurnMar
 
 const code = async (p: Promise<unknown>) => ((await p.then(() => null, (e: unknown) => e)) as CaptureError | null)?.code;
 const failure = async (p: Promise<unknown>) => (await p.then(() => null, (e: unknown) => e)) as CaptureError;
-const gitOf = async (h: H, id: string) => (await h.service.history("user-a", READ_ALL, { limit: 10, offset: 0, turnId: id })).turns[0] as unknown as { git?: { pane: string; checkpoint?: Record<string, unknown>; changes?: Record<string, unknown>; error?: string } };
+const gitOf = async (h: H, id: string) => (await h.service.history("user-a", READ_ALL, { limit: 10, offset: 0, turnId: id })).turns[0] as unknown as { git?: { pane: string; tree_hash?: string; checkpoint?: Record<string, unknown>; changes?: Record<string, unknown>; error?: string } };
 
 describe("git state stored with a turn", () => {
   it("a checkpoint and the changes are stored raw and read back with the turn, small values inline", async () => {
@@ -99,7 +103,7 @@ describe("git state stored with a turn", () => {
     };
     await h.service.ingest(A, turn("t1", git));
     const out = await gitOf(h, "t1");
-    expect(out.git).toEqual({ pane: "agent-1", checkpoint: git.checkpoint, changes: git.changes });
+    expect(out.git).toEqual({ pane: "agent-1", tree_hash: TREE, checkpoint: git.checkpoint, changes: git.changes });
   });
 
   it("a turn without git state has no git field, as before", async () => {
@@ -129,14 +133,32 @@ describe("git state stored with a turn", () => {
   it("over the device channel, the same turn id with another mark digest is a conflict and the stored git state stays", async () => {
     const h = setup();
     const rows = claudeExchangeRows(1, "ag1", "question", "answer", T0) as CaptureBatch["rows"];
-    const mark = withDigest<CaptureTurnMark>({ turn_id: "t1", session_id: "sess-ag1", tool: "claude", key: { agent: "ag1", pid: null }, end_seq: 3, ended_at: T0 + 1000, injected: null, git: { pane: "p", checkpoint: checkpoint(small("one")) } });
+    const mark = withDigest<CaptureTurnMark>({ turn_id: "t1", session_id: "sess-ag1", tool: "claude", key: { agent: "ag1", pid: null }, end_seq: 3, ended_at: T0 + 1000, injected: null, git: { pane: "p", tree_hash: TREE, checkpoint: checkpoint(small("one")) } });
     const batch = (id: string, m: CaptureTurnMark): CaptureBatch => ({ batch_id: id, stream_id: "s1", from_seq: 1, to_seq: 3, rows, turns: [m] });
     const send = (b: CaptureBatch, n: number) => h.service.receiveFrame(A, captureFrame(1, String(n).padStart(32, "0"), b), { userKey: "k", serviceId: "default" });
     expect(await send(batch("b1", mark), 1)).toMatchObject({ status: 200 });
-    const other = withDigest<CaptureTurnMark>({ ...mark, git: { pane: "p", checkpoint: checkpoint(small("two")) }, d: undefined });
+    const other = withDigest<CaptureTurnMark>({ ...mark, git: { pane: "p", tree_hash: TREE, checkpoint: checkpoint(small("two")) }, d: undefined });
     expect(await send(batch("b2", other), 2)).toMatchObject({ status: 409, code: "conflict" });
     expect((await gitOf(h, "t1")).git!.checkpoint).toEqual(mark.git!.checkpoint);
     expect(h.count("device_capture_git")).toBe(1);
+  });
+
+  it("the tree hash is returned with the git state, and must be 64 hex characters whenever there is a checkpoint or changes", async () => {
+    const h = setup();
+    const cp = checkpoint(small("p"));
+    await h.service.ingest(A, turn("t1", { pane: "p", checkpoint: cp, tree_hash: "0123456789abcdef".repeat(4) }));
+    expect((await gitOf(h, "t1")).git).toMatchObject({ tree_hash: "0123456789abcdef".repeat(4), checkpoint: cp });
+    await h.service.ingest(A, turn("t2", { pane: "p", changes: { repos: [] } }));
+    expect((await gitOf(h, "t2")).git!.tree_hash).toBe(TREE);
+    for (const bad of [undefined, "", "abc", "G".repeat(64), "A".repeat(64), "a".repeat(63), "a".repeat(65), 7]) {
+      const git = { pane: "p", checkpoint: cp, ...(bad === undefined ? {} : { tree_hash: bad }) } as unknown as GitMark;
+      expect(await code(h.service.ingest(A, turn(`bad-${n}`, bad === undefined ? { ...git, tree_hash: undefined } : git)))).toBe("bad_request");
+      n--; // a refused batch takes no queue numbers
+    }
+    // A snapshot error needs none; one that is given is still checked.
+    await h.service.ingest(A, turn("t3", { pane: "p", error: "timeout" }));
+    expect((await gitOf(h, "t3")).git).toEqual({ pane: "p", error: "timeout" });
+    expect(await code(h.service.ingest(A, turn("t4", { pane: "p", error: "x", tree_hash: "zz" })))).toBe("bad_request");
   });
 
   it("a mark with a malformed git state is refused", async () => {
@@ -277,6 +299,123 @@ describe("git blobs that go up as chunks", () => {
   });
 });
 
+describe("moving a blob does not hold the event loop", () => {
+  const gitWith = (ref: GitBlobRef): GitMark => ({ pane: "p", changes: { repos: [{ path: ".", diff: ref, untracked: [] }] } });
+
+  it("a blob of 200 MB is moved while other requests and timers keep running with a small delay", async () => {
+    const h = setup();
+    const chunks = Array.from({ length: Math.ceil((200 * 1024 * 1024) / CHUNK) }, () => randomBytes(CHUNK));
+    const hash = createHash("sha256");
+    for (const c of chunks) hash.update(c);
+    const size = chunks.length * CHUNK;
+    const ref: GitBlobRef = { sha256: hash.digest("hex"), size, total: chunks.length };
+    chunks.forEach((c, index) => h.service.ingestPart(A, { stream_id: "s1", seq: 0, upload_id: ref.sha256, sha256: ref.sha256, total: ref.total, index, data: c.toString("base64") }));
+    // A turn of an earlier upload gives the reads something to answer.
+    await h.service.ingest(A, turn("earlier", undefined));
+
+    // Delay of a 10 ms timer, as the largest gap between ticks beyond 10 ms.
+    const watch = async (ms: number, work?: () => Promise<void>) => {
+      const lags: number[] = [];
+      let last = performance.now();
+      const timer = setInterval(() => {
+        const now = performance.now();
+        lags.push(now - last - 10);
+        last = now;
+      }, 10);
+      await (work ? work() : sleep(ms));
+      clearInterval(timer);
+      return lags;
+    };
+    // A quiet stretch first: on a busy machine (a full parallel test run) the timer itself is late, and that is not Core's doing.
+    const quiet = Math.max(...(await watch(1500)));
+
+    const answers: number[] = [];
+    const writes: number[] = [];
+    const realPut = h.store.putGitBlobChunk.bind(h.store);
+    h.store.putGitBlobChunk = (...a) => {
+      const t0 = performance.now();
+      realPut(...a);
+      writes.push(performance.now() - t0);
+    };
+    const lags = await watch(0, async () => {
+      let done = false;
+      const upload = h.service.ingest(A, turn("big", gitWith(ref))).finally(() => (done = true));
+      while (!done) {
+        const t0 = performance.now();
+        await h.service.history("user-a", READ_ALL, { limit: 10, offset: 0 });
+        answers.push(performance.now() - t0);
+        await sleep(20);
+      }
+      await upload;
+    });
+    expect(answers.length).toBeGreaterThan(20);
+    // One chunk is one write of its own, and a single write of 192 KB can stall for a while when many test files hit the disk at once.
+    // That stall is the size of a chunk, not of the blob, so it is taken out: everything else (hashing, compressing, the reads
+    // that ran meanwhile, clearing the staged chunks) must keep the loop free to within 200 ms beyond an idle timer.
+    expect(writes).toHaveLength(ref.total);
+    const slowestWrite = Math.max(...writes);
+    const longest = Math.max(...lags, ...answers);
+    expect(longest - slowestWrite - quiet, `longest delay ${longest} ms, idle ${quiet} ms, slowest chunk write ${slowestWrite} ms`).toBeLessThan(200);
+    expect(h.count("device_capture_git_blob_chunks")).toBe(ref.total);
+    expect(h.count("device_capture_parts")).toBe(0);
+    const tail = h.service.gitBlobSlice("user-a", READ_ALL, { turnId: "big", sha256: ref.sha256, offset: size - 100, length: 100 })!;
+    expect(Buffer.from(tail.data, "base64").equals(chunks.at(-1)!.subarray(CHUNK - 100))).toBe(true);
+  }, 900_000);
+
+  it("chunks a crash left half moved are replaced when the batch is sent again, and the blob is stored right", async () => {
+    const h = setup();
+    const blob = randomBytes(CHUNK * 4 + 9);
+    const ref = stage(h, blob);
+    // The first chunk is in, the second holds wrong bytes, and the blob is not marked stored: the state of a crash.
+    h.store.putGitBlobChunk(ref.sha256, 0, 0, CHUNK, gzipSync(blob.subarray(0, CHUNK)));
+    h.store.putGitBlobChunk(ref.sha256, 1, CHUNK, CHUNK, gzipSync(randomBytes(CHUNK)));
+    expect(h.store.hasGitBlob(ref.sha256)).toBe(false);
+    await h.service.ingest(A, turn("t1", gitWith(ref)));
+    const got: Buffer[] = [];
+    for (let offset = 0; offset < blob.length; ) {
+      const s = h.service.gitBlobSlice("user-a", READ_ALL, { turnId: "t1", sha256: ref.sha256, offset, length: 1 << 20 })!;
+      got.push(Buffer.from(s.data, "base64"));
+      offset += s.length;
+    }
+    expect(Buffer.concat(got).equals(blob)).toBe(true);
+    expect(h.count("device_capture_git_blob_chunks")).toBe(ref.total);
+  });
+
+  it("chunks of a blob that never finished are removed when the store opens", () => {
+    const h = setup();
+    h.store.putGitBlobChunk("f".repeat(64), 0, 0, 3, gzipSync(Buffer.from("abc")));
+    expect(h.count("device_capture_git_blob_chunks")).toBe(1);
+    h.store.close();
+    const again = new DeviceCaptureStore(h.file);
+    again.init();
+    again.close();
+    expect(h.count("device_capture_git_blob_chunks")).toBe(0);
+  });
+
+  it("a blob that the store loses between the move and the write is asked for again, and nothing is half stored", async () => {
+    const h = setup();
+    const blob = randomBytes(CHUNK + 1);
+    const ref = stage(h, blob);
+    const real = h.store.insertBatch.bind(h.store);
+    let calls = 0;
+    h.store.insertBatch = (o) => {
+      if (calls++ > 0) return real(o);
+      // As if retention removed it after the move.
+      const db = new DatabaseSync(h.file);
+      db.exec("DELETE FROM device_capture_git_blobs; DELETE FROM device_capture_git_blob_chunks");
+      db.close();
+      throw new GitBlobMissing(ref.sha256);
+    };
+    const e = await failure(h.service.ingest(A, turn("t1", gitWith(ref))));
+    expect(e.code).toBe("parts_missing");
+    expect(e.data).toEqual({ blobs: [{ sha256: ref.sha256, missing: [0, 1] }] });
+    expect(h.count("device_capture_turns")).toBe(0);
+    stage(h, blob);
+    await h.service.ingest(A, turn("t1", gitWith(ref)));
+    expect(h.store.hasGitBlob(ref.sha256)).toBe(true);
+  });
+});
+
 describe("who may read a blob", () => {
   const named = (ref: GitBlobRef): GitMark => ({ pane: "p", changes: { repos: [{ path: ".", diff: ref, untracked: [] }] } });
 
@@ -301,24 +440,36 @@ describe("who may read a blob", () => {
   });
 });
 
-describe("retention of git state", () => {
-  it("deletes git rows and blobs of expired turns, and keeps a blob that a kept turn still names", async () => {
+describe("removal of git state", () => {
+  const git = (...refs: GitBlobRef[]): GitMark => ({ pane: "p", changes: { repos: [{ path: ".", diff: "", untracked: refs.map((r, i) => ({ path: `f${i}`, mode: 0o100644, data: r })) }] } });
+
+  it("the age cleanup keeps old turns, their git rows and their blobs", async () => {
+    const h = setup();
+    const blob = randomBytes(CHUNK + 1);
+    await h.service.ingest(A, turn("old", git(stage(h, blob)), {}, T0 - 400 * DAY));
+    expect(await h.service.runRetention()).toMatchObject({ ok: true });
+    expect(h.count("device_capture_turns")).toBe(1);
+    expect(h.count("device_capture_git")).toBe(1);
+    expect(h.store.hasGitBlob(sha(blob))).toBe(true);
+    expect(h.service.gitBlobSlice("user-a", READ_ALL, { turnId: "old", sha256: sha(blob), offset: 0, length: 4 })).not.toBeNull();
+  });
+
+  it("removing a turn deletes its git rows and the blobs no other turn names, and keeps a shared blob", () => {
+    // The blobs and rows are written by hand: only the removal is under test.
     const h = setup();
     const shared = randomBytes(CHUNK + 1);
     const onlyOld = randomBytes(CHUNK + 2);
-    const git = (...refs: GitBlobRef[]): GitMark => ({ pane: "p", changes: { repos: [{ path: ".", diff: "", untracked: refs.map((r, i) => ({ path: `f${i}`, mode: 0o100644, data: r })) }] } });
-    const old = T0 - 130 * DAY;
-    await h.service.ingest(A, turn("old", git(stage(h, shared), stage(h, onlyOld)), {}, old));
-    await h.service.ingest(A, turn("new", git({ sha256: sha(shared), size: shared.length, total: 2 }), {}, T0 - DAY));
-    expect(await h.service.runRetention()).toMatchObject({ turns: 1, ok: true });
-    expect(h.count("device_capture_git")).toBe(1);
-    expect(h.count("device_capture_git_blob_refs")).toBe(1);
-    expect(h.count("device_capture_git_blobs")).toBe(1);
-    expect(h.service.gitBlobSlice("user-a", READ_ALL, { turnId: "new", sha256: sha(shared), offset: 0, length: 4 })).not.toBeNull();
-    expect(h.store.hasGitBlob(sha(onlyOld))).toBe(false);
-    await h.service.ingest(A, turn("later", undefined, {}, T0));
-    // The last turn naming the shared blob expires: nothing of git state is left.
-    h.store.deleteTurn(h.store.turnsOf("user-a", 10, 0, { turnId: "new" })[0]!);
-    expect(h.count("device_capture_git_blobs") + h.count("device_capture_git_blob_chunks") + h.count("device_capture_git_blob_refs") + h.count("device_capture_git")).toBe(0);
+    return (async () => {
+      await h.service.ingest(A, turn("old", git(stage(h, shared), stage(h, onlyOld)), {}, T0 - 130 * DAY));
+      await h.service.ingest(A, turn("new", git({ sha256: sha(shared), size: shared.length, total: 2 }), {}, T0 - DAY));
+      h.store.deleteTurn(h.store.turnsOf("user-a", 10, 0, { turnId: "old" })[0]!);
+      expect(h.count("device_capture_git")).toBe(1);
+      expect(h.count("device_capture_git_blob_refs")).toBe(1);
+      expect(h.count("device_capture_git_blobs")).toBe(1);
+      expect(h.service.gitBlobSlice("user-a", READ_ALL, { turnId: "new", sha256: sha(shared), offset: 0, length: 4 })).not.toBeNull();
+      expect(h.store.hasGitBlob(sha(onlyOld))).toBe(false);
+      h.store.deleteTurn(h.store.turnsOf("user-a", 10, 0, { turnId: "new" })[0]!);
+      expect(h.count("device_capture_git_blobs") + h.count("device_capture_git_blob_chunks") + h.count("device_capture_git_blob_refs") + h.count("device_capture_git")).toBe(0);
+    })();
   });
 });
