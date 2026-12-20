@@ -473,3 +473,141 @@ describe("removal of git state", () => {
     })();
   });
 });
+
+describe("git state sent as a manifest blob", () => {
+  type Content = { checkpoint?: unknown; changes?: unknown };
+  const asManifest = (h: H, content: unknown, o: Parameters<typeof stage>[2] = {}) => stage(h, Buffer.from(typeof content === "string" ? content : JSON.stringify(content)), o);
+  const markOf = (ref: GitBlobRef, pane = "agent-1"): GitMark => ({ pane, tree_hash: TREE, manifest: ref });
+  const changesWith = (untracked: unknown[], diff: unknown = ""): Content => ({ changes: { repos: [{ path: ".", diff, untracked }] } });
+  const slice = (h: H, turnId: string, sha256: string, scope: ReadScope = READ_ALL, offset = 0, length = 1 << 20) => h.service.gitBlobSlice("user-a", scope, { turnId, sha256, offset, length });
+
+  it("a state with 50,000 untracked files is stored, and the manifest and the blobs it names are read back through the blob route", async () => {
+    const h = setup();
+    const data = randomBytes(CHUNK + 7);
+    const dataRef = stage(h, data);
+    const untracked = Array.from({ length: 50_000 }, (_, i) => ({ path: `src/generated/file-${i}.txt`, mode: 0o100644, data: small(`content ${i}`) }));
+    untracked.push({ path: "big.bin", mode: 0o100644, data: dataRef as unknown as string });
+    const content = changesWith(untracked);
+    const ref = asManifest(h, content);
+    expect(ref.size).toBeGreaterThan(3_000_000);
+    const started = performance.now();
+    await h.service.ingest(A, turn("t1", markOf(ref)));
+    console.info(`manifest of ${ref.size} bytes, ${ref.total} chunks, stored in ${Math.round(performance.now() - started)} ms`);
+    // The history read returns the manifest reference and no merged list.
+    expect((await gitOf(h, "t1")).git).toEqual({ pane: "agent-1", tree_hash: TREE, manifest: { sha256: ref.sha256, size: ref.size } });
+    const parts: Buffer[] = [];
+    for (let off = 0; off < ref.size; ) {
+      const s = slice(h, "t1", ref.sha256, READ_ALL, off)!;
+      parts.push(Buffer.from(s.data, "base64"));
+      off += s.length;
+    }
+    const back = JSON.parse(Buffer.concat(parts).toString()) as { changes: { repos: { untracked: unknown[] }[] } };
+    expect(back.changes.repos[0]!.untracked).toHaveLength(50_001);
+    expect(Buffer.from(slice(h, "t1", dataRef.sha256)!.data, "base64").equals(data.subarray(0, 1 << 20))).toBe(true);
+    expect(h.count("device_capture_git")).toBe(1);
+    expect(h.count("device_capture_parts")).toBe(0);
+  }, 120_000);
+
+  it("a manifest that names blobs not staged yet is answered with the missing blobs, nothing is stored, and the batch goes through once they are supplied", async () => {
+    const h = setup();
+    const data = randomBytes(CHUNK * 3 + 1);
+    const dataRef = stage(h, data, { skip: [1, 2] });
+    const ref = asManifest(h, changesWith([{ path: "big.bin", mode: 0o100644, data: dataRef }]));
+    const e = await failure(h.service.ingest(A, turn("t1", markOf(ref))));
+    expect(e.code).toBe("parts_missing");
+    expect(e.data).toEqual({ blobs: [{ sha256: dataRef.sha256, missing: [1, 2] }] });
+    expect(h.count("device_capture_turns")).toBe(0);
+    expect(h.store.hasGitBlob(dataRef.sha256)).toBe(false);
+    stage(h, data);
+    await h.service.ingest(A, turn("t1", markOf(ref)));
+    expect(h.store.hasGitBlob(dataRef.sha256)).toBe(true);
+    expect(slice(h, "t1", dataRef.sha256)).not.toBeNull();
+  });
+
+  it("a manifest with chunks missing is answered like any blob", async () => {
+    const h = setup();
+    const ref = asManifest(h, changesWith(Array.from({ length: 20_000 }, (_, i) => ({ path: `f${i}`, mode: 0o100644 }))), { skip: [0] });
+    const e = await failure(h.service.ingest(A, turn("t1", markOf(ref))));
+    expect(e.code).toBe("parts_missing");
+    expect(e.data).toEqual({ blobs: [{ sha256: ref.sha256, missing: [0] }] });
+  });
+
+  it("a manifest staged under a hash that is not its own is refused with a restart, and nothing is stored", async () => {
+    const h = setup();
+    const claim = sha("another manifest");
+    const ref = asManifest(h, changesWith([]), { claim });
+    const e = await failure(h.service.ingest(A, turn("t1", markOf(ref))));
+    expect(e.code).toBe("parts_missing");
+    expect(e.data).toEqual({ blobs: [{ sha256: claim, restart: true }] });
+    expect(h.count("device_capture_turns")).toBe(0);
+    expect(h.count("device_capture_parts")).toBe(0);
+  });
+
+  it("a manifest whose content has a bad shape is refused, and its chunks are dropped", async () => {
+    const h = setup();
+    const badContents: unknown[] = [
+      "not json",
+      [],
+      null,
+      { other: 1 },
+      { changes: { repos: [{ path: ".", diff: { sha256: "x", size: 1, total: 1 }, untracked: [] }] } },
+      { changes: { repos: [{ path: ".", diff: "", untracked: [{ path: "a", mode: -1 }] }] } },
+      { checkpoint: { taken_at: 1, top_remote: "x", repos: [{ path: ".", head: "nothex", patch: "" }], submodules: {} } },
+    ];
+    for (const content of badContents) {
+      const ref = asManifest(h, content);
+      expect(await code(h.service.ingest(A, turn(`bad-${n}`, markOf(ref))))).toBe("bad_request");
+      n--; // a refused batch takes no queue numbers
+    }
+    expect(h.count("device_capture_turns")).toBe(0);
+    expect(h.count("device_capture_parts")).toBe(0);
+  });
+
+  it("a mark that holds a manifest and an inline state at once, or a manifest without a tree hash, is refused", async () => {
+    const h = setup();
+    const ref = asManifest(h, changesWith([]));
+    const inline = checkpoint(small("p"));
+    for (const git of [{ ...markOf(ref), checkpoint: inline }, { pane: "p", manifest: ref }, { ...markOf(ref), error: "x" }, { ...markOf(ref), manifest: small("x") }] as unknown as GitMark[]) {
+      expect(await code(h.service.ingest(A, turn(`bad-${n}`, git)))).toBe("bad_request");
+      n--;
+    }
+  });
+
+  it("a manifest stored for one turn serves a second turn that names it, with no chunks sent again", async () => {
+    const h = setup();
+    const data = randomBytes(CHUNK + 5);
+    const content = changesWith([{ path: "big.bin", mode: 0o100644, data: stage(h, data) }]);
+    const ref = asManifest(h, content);
+    await h.service.ingest(A, turn("t1", markOf(ref)));
+    await h.service.ingest(A, turn("t2", markOf(ref)));
+    expect(h.count("device_capture_git")).toBe(2);
+    expect(h.count("device_capture_git_blobs")).toBe(2);
+    expect(slice(h, "t2", sha(data))).not.toBeNull();
+    // Removing one turn keeps what the other still names.
+    h.store.deleteTurn(h.store.turnsOf("user-a", 10, 0, { turnId: "t1" })[0]!);
+    expect(slice(h, "t2", sha(data))).not.toBeNull();
+    expect(slice(h, "t2", ref.sha256)).not.toBeNull();
+  });
+
+  it("a blob named only in the manifest is served under the read scope of its turn, and to nobody else", async () => {
+    const h = setup();
+    const secret = randomBytes(CHUNK + 1);
+    const ref = asManifest(h, changesWith([{ path: "s.bin", mode: 0o100644, data: stage(h, secret) }]));
+    await h.service.ingest(A, turn("with-manifest", markOf(ref)));
+    await h.service.ingest(A, turn("without", { pane: "p", error: "x" }));
+    expect(slice(h, "with-manifest", sha(secret))).not.toBeNull();
+    expect(slice(h, "with-manifest", ref.sha256)).not.toBeNull();
+    expect(slice(h, "without", sha(secret))).toBeNull();
+    expect(slice(h, "with-manifest", sha(secret), { teams: [], task: null })).toBeNull();
+    expect(h.service.gitBlobSlice("user-b", READ_ALL, { turnId: "with-manifest", sha256: sha(secret), offset: 0, length: 10 })).toBeNull();
+  });
+
+  it("the inline form is stored and returned as before, with no manifest field", async () => {
+    const h = setup();
+    const git: GitMark = { pane: "agent-1", checkpoint: checkpoint(small("p")), changes: { repos: [{ path: ".", diff: small("d"), untracked: [] }] } };
+    await h.service.ingest(A, turn("t1", git));
+    const out = (await gitOf(h, "t1")).git!;
+    expect(out).toEqual({ pane: "agent-1", tree_hash: TREE, checkpoint: git.checkpoint, changes: git.changes });
+    expect(out).not.toHaveProperty("manifest");
+  });
+});

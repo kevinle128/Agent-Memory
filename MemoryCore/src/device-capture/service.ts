@@ -204,7 +204,13 @@ function checkGit(g: unknown, bad: (why: string) => never): GitMark {
   if (!m || typeof m !== "object" || !isText(m.pane, 200) || m.pane.length === 0) bad("git");
   if (m!.tree_hash !== undefined && (typeof m!.tree_hash !== "string" || !SHA256.test(m!.tree_hash))) bad("git tree_hash");
   if (m!.error !== undefined) {
-    if (typeof m!.error !== "string" || m!.checkpoint !== undefined || m!.changes !== undefined) bad("git error");
+    if (typeof m!.error !== "string" || m!.checkpoint !== undefined || m!.changes !== undefined || m!.manifest !== undefined) bad("git error");
+    return m!;
+  }
+  if (m!.manifest !== undefined) {
+    // The content is in the manifest blob; inline copies beside it would be two sources for one state.
+    if (m!.checkpoint !== undefined || m!.changes !== undefined || m!.tree_hash === undefined || typeof m!.manifest === "string") bad("git manifest");
+    checkGitBlob(m!.manifest, bad);
     return m!;
   }
   if ((m!.checkpoint !== undefined || m!.changes !== undefined) && m!.tree_hash === undefined) bad("git tree_hash");
@@ -230,6 +236,12 @@ function checkGit(g: unknown, bad: (why: string) => never): GitMark {
     }
   }
   return m!;
+}
+
+/** The content of a manifest blob passes the rules of an inline state; the result is the state as if it had been sent inline. */
+function checkManifestContent(content: unknown, pane: string, treeHash: string, bad: (why: string) => never): GitMark {
+  if (!content || typeof content !== "object" || Array.isArray(content) || Object.keys(content).some((k) => k !== "checkpoint" && k !== "changes")) bad("git manifest content");
+  return checkGit({ pane, tree_hash: treeHash, ...(content as object) }, bad);
 }
 
 /** The blobs a batch names, once each, in the order the marks name them. Marks are checked already. */
@@ -591,12 +603,13 @@ export class DeviceCaptureService {
     // A blob is moved into the blob store in small steps before the batch is written, so the write holds the file for a moment only.
     // One that the store lost in between (removed with the last turn that named it) is staged and moved again, once.
     let gitBlobs: GitBlobRef[] = [];
+    let manifestBlobs = new Map<string, string[]>();
     let result: ReturnType<typeof store.insertBatch> | undefined;
     for (let attempt = 0; !result; attempt++) {
-      gitBlobs = await this.stagedGitBlobs(id, batch.stream_id, marks, named);
+      ({ blobs: gitBlobs, inner: manifestBlobs } = await this.stagedGitBlobs(id, batch.stream_id, marks, named));
       await this.moveGitBlobs(id, batch.stream_id, gitBlobs, named);
       try {
-        result = store.insertBatch({ deviceId: id, userId: device.userId, streamId: batch.stream_id, batchId: batch.batch_id, fromSeq: batch.from_seq, toSeq: batch.to_seq, rows, bodies, marks, lostMarks: batch.lost_marks, now: this.d.now(), usedUploads: ref ? [{ seq: ref.seq, uploadId: ref.ref.upload_id }] : [], gitBlobs, ordered: o.ordered });
+        result = store.insertBatch({ deviceId: id, userId: device.userId, streamId: batch.stream_id, batchId: batch.batch_id, fromSeq: batch.from_seq, toSeq: batch.to_seq, rows, bodies, marks, lostMarks: batch.lost_marks, now: this.d.now(), usedUploads: ref ? [{ seq: ref.seq, uploadId: ref.ref.upload_id }] : [], gitBlobs, manifestBlobs, ordered: o.ordered });
       } catch (e) {
         if (!(e instanceof GitBlobMissing) || attempt > 0) throw e;
       }
@@ -664,12 +677,36 @@ export class DeviceCaptureService {
   }
 
   /**
-   * The blobs the marks of a batch name. A blob stored already needs no chunks; every other one must be fully staged, or the answer
-   * names the missing chunk indexes (or asks for a restart when staged chunks belong to another cut). Nothing is read from a chunk body.
+   * The blobs the marks of a batch name, those inside a manifest too. A blob stored already needs no chunks; every other one must be
+   * fully staged, or the answer names the missing chunk indexes (or asks for a restart when staged chunks belong to another cut).
+   * The manifests come first, because the blobs they name are known only after a manifest is read. `inner` holds, per turn, the blobs
+   * its manifest names, to link to the turn.
    */
-  private async stagedGitBlobs(id: string, stream: string, marks: CaptureTurnMark[], named: string): Promise<GitBlobRef[]> {
+  private async stagedGitBlobs(id: string, stream: string, marks: CaptureTurnMark[], named: string): Promise<{ blobs: GitBlobRef[]; inner: Map<string, string[]> }> {
+    const manifests = gitBlobsOf(marks.filter((m) => m.git?.manifest).map((m) => ({ ...m, git: { pane: m.git!.pane, manifest: m.git!.manifest } })));
+    await this.requireStaged(id, stream, manifests, named);
+    const blobs = new Map(gitBlobsOf(marks).map((b) => [b.sha256, b]));
+    const inner = new Map<string, string[]>();
+    const read = new Map<string, GitMark>();
+    for (const m of marks) {
+      const ref = m.git?.manifest;
+      if (!ref) continue;
+      let content = read.get(ref.sha256);
+      if (!content) {
+        content = await this.readManifest(id, stream, ref, m.git!, named);
+        read.set(ref.sha256, content);
+      }
+      const names = gitBlobsOf([{ ...m, git: content }]);
+      for (const b of names) blobs.set(b.sha256, b);
+      inner.set(m.turn_id, names.map((b) => b.sha256));
+    }
+    const all = [...blobs.values()];
+    await this.requireStaged(id, stream, all, named);
+    return { blobs: all, inner };
+  }
+
+  private async requireStaged(id: string, stream: string, blobs: GitBlobRef[], named: string): Promise<void> {
     const { store } = this.d;
-    const blobs = gitBlobsOf(marks);
     const report: { sha256: string; missing?: number[]; restart?: true }[] = [];
     for (const b of blobs) {
       if (store.hasGitBlob(b.sha256)) continue;
@@ -680,7 +717,45 @@ export class DeviceCaptureService {
       } else if (s.missing.length > 0) report.push({ sha256: b.sha256, missing: s.missing });
     }
     if (report.length > 0) this.refuse("parts_missing", named, `${report.length} git blobs are not fully staged`, { blobs: report });
-    return blobs;
+  }
+
+  /**
+   * Reads a manifest, from the blob store when it is stored, else from its staged chunks (checking the hash and size of the whole),
+   * and checks its content like an inline state. The manifest is the one blob held whole in memory; it is read chunk by chunk with the
+   * loop given back between chunks, so only the parse itself runs in one step.
+   */
+  private async readManifest(id: string, stream: string, ref: GitBlobRef, mark: GitMark, named: string): Promise<GitMark> {
+    const { store } = this.d;
+    const pieces: Buffer[] = [];
+    if (store.hasGitBlob(ref.sha256)) {
+      for (let off = 0; off < ref.size; ) {
+        const slice = store.gitBlobSlice(ref.sha256, off, BLOB_SLICE_MAX);
+        if (!slice || slice.data.length === 0) break;
+        pieces.push(slice.data);
+        off += slice.data.length;
+        await new Promise<void>((r) => setImmediate(r));
+      }
+    } else {
+      for (let idx = 0; idx < ref.total; idx++) {
+        const part = store.gitBlobPart(id, stream, ref.sha256, idx);
+        if (part !== undefined) pieces.push(Buffer.from(part, "base64"));
+        await new Promise<void>((r) => setImmediate(r));
+      }
+    }
+    const raw = Buffer.concat(pieces);
+    if (raw.length !== ref.size || createHash("sha256").update(raw).digest("hex") !== ref.sha256) {
+      await this.clearStagedBlob(id, stream, ref.sha256);
+      return this.refuse("parts_missing", named, "the staged git manifest does not match its reference", { blobs: [{ sha256: ref.sha256, restart: true }] });
+    }
+    try {
+      return checkManifestContent(JSON.parse(raw.toString("utf8")), mark.pane, mark.tree_hash!, (why) => {
+        throw new CaptureError("bad_request", why);
+      });
+    } catch (e) {
+      // A manifest that is not valid stays refused whatever is sent again; its chunks are not kept.
+      await this.clearStagedBlob(id, stream, ref.sha256);
+      return this.refuse("bad_request", named, e instanceof CaptureError ? e.message : "git manifest content");
+    }
   }
 
   /** Deletes the staged chunks of a blob a few at a time, letting other work run in between: a blob has no size limit. */
