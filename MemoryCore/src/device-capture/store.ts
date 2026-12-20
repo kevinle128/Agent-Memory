@@ -71,6 +71,11 @@ export interface GitMark {
   tree_hash?: string;
   /** The snapshot failed; nothing else is set then. */
   error?: string;
+  /**
+   * The checkpoint and the changes as one JSON blob `{ checkpoint?, changes? }`, for a state too large for one message. Set instead of
+   * both of them; the blobs the content names are staged and linked to the turn like the ones of an inline state.
+   */
+  manifest?: GitBlobRef;
 }
 
 export interface CaptureRow {
@@ -194,6 +199,7 @@ export function mapGitBlobs(g: GitMark, f: (b: GitBlob) => GitBlob): GitMark {
   const out: GitMark = { pane: g.pane };
   if (g.tree_hash !== undefined) out.tree_hash = g.tree_hash;
   if (g.error !== undefined) out.error = g.error;
+  if (g.manifest) out.manifest = f(g.manifest) as GitBlobRef;
   if (g.checkpoint) out.checkpoint = { ...g.checkpoint, repos: g.checkpoint.repos.map((r) => ({ ...r, patch: f(r.patch) })) };
   if (g.changes) out.changes = { repos: g.changes.repos.map((r) => ({ ...r, diff: f(r.diff), untracked: r.untracked.map((u) => (u.data === undefined ? u : { ...u, data: f(u.data) })) })) };
   return out;
@@ -455,7 +461,7 @@ export class DeviceCaptureStore {
    * one stores nothing and answers `conflict`. The legacy path (`ordered` off) takes an unknown stream from its first batch,
    * keeps what it holds on a digest clash, and records the numbers a batch lacks as `missing` gaps.
    */
-  insertBatch(o: { deviceId: string; userId: string; streamId: string; batchId: string; fromSeq: number; toSeq: number; rows: CaptureRow[]; bodies: Buffer[]; marks: CaptureTurnMark[]; lostMarks?: LostMark[]; now: number; usedUploads?: { seq: number; uploadId: string }[]; gitBlobs?: GitBlobRef[]; ordered?: boolean }): {
+  insertBatch(o: { deviceId: string; userId: string; streamId: string; batchId: string; fromSeq: number; toSeq: number; rows: CaptureRow[]; bodies: Buffer[]; marks: CaptureTurnMark[]; lostMarks?: LostMark[]; now: number; usedUploads?: { seq: number; uploadId: string }[]; gitBlobs?: GitBlobRef[]; manifestBlobs?: Map<string, string[]>; ordered?: boolean }): {
     stored: number; through: number; missing: number; completed: TurnRecord[]; completedCount: number; conflict?: { seq: number; turnId?: string }; clash: boolean; lateMarks: number;
   } {
     return this.tx(() => {
@@ -523,7 +529,7 @@ export class DeviceCaptureStore {
         const res = insertTurn.run(dev, st, m.turn_id, o.userId, m.session_id, m.tool, m.key.agent || null, m.key.pid ?? null, m.end_seq, m.ended_at, typeof m.injected === "string" ? m.injected || null : null, project, claim, kind, m.d ?? null) as { changes: number | bigint };
         if (Number(res.changes) > 0 && this.reopenSuccessor(dev, st, m)) lateMarks += 1;
         // The git rows belong to the turn row: a turn stored already keeps the git state it has.
-        if (Number(res.changes) > 0 && m.git) this.storeGit(dev, st, m, m.git);
+        if (Number(res.changes) > 0 && m.git) this.storeGit(dev, st, m, m.git, o.manifestBlobs?.get(m.turn_id));
       }
       // Chunks staged for this batch are used or not needed (a turn stored already): either way they go with it.
       for (const b of o.gitBlobs ?? []) this.db.prepare("DELETE FROM device_capture_parts WHERE device_id = ? AND stream_id = ? AND upload_id = ?").run(dev, st, b.sha256);
@@ -555,9 +561,12 @@ export class DeviceCaptureStore {
    * Stores the git state of a new turn: one row per kind and the links to its blobs. The blobs are in the blob store already (the
    * caller moved them in small steps before this transaction), so this write stays short whatever the size of a blob.
    */
-  private storeGit(dev: string, st: string, m: CaptureTurnMark, g: GitMark): void {
-    const used = new Set<string>();
+  private storeGit(dev: string, st: string, m: CaptureTurnMark, g: GitMark, inner: string[] = []): void {
+    // `inner` are the blobs a manifest names: linked to the turn as well, so the blob route serves them under the turn's read scope.
+    const used = new Set<string>(inner);
     mapGitBlobs(g, (b) => (typeof b !== "string" && used.add(b.sha256), b));
+    const sizeCheck = this.db.prepare("SELECT 1 FROM device_capture_git_blobs WHERE sha256 = ?");
+    for (const sha of inner) if (!sizeCheck.get(sha)) throw new GitBlobMissing(sha);
     // The size comes from the stored blob, not from the reference: a later reference may claim another size for the same hash.
     const sizeOf = this.db.prepare("SELECT size FROM device_capture_git_blobs WHERE sha256 = ?");
     const stored = mapGitBlobs(g, (b) => {
@@ -567,11 +576,12 @@ export class DeviceCaptureStore {
       return { sha256: b.sha256, size: Number(meta.size) } as unknown as GitBlob;
     });
     const put = this.db.prepare("INSERT OR IGNORE INTO device_capture_git (device_id, stream_id, turn_id, kind, pane, taken_at, body, digest, tree_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
-    const row = (kind: "checkpoint" | "changes" | "error", takenAt: number, body: unknown) =>
+    const row = (kind: "checkpoint" | "changes" | "error" | "manifest", takenAt: number, body: unknown) =>
       put.run(dev, st, m.turn_id, kind, g.pane, takenAt, gzipSync(JSON.stringify(body)), m.d ?? null, g.tree_hash ?? null);
     if (stored.checkpoint) row("checkpoint", stored.checkpoint.taken_at, stored.checkpoint);
     if (stored.changes) row("changes", m.ended_at, stored.changes);
     if (stored.error !== undefined) row("error", m.ended_at, { error: stored.error });
+    if (stored.manifest) row("manifest", m.ended_at, { manifest: stored.manifest });
     const link = this.db.prepare("INSERT OR IGNORE INTO device_capture_git_blob_refs (device_id, stream_id, turn_id, sha256) VALUES (?, ?, ?, ?)");
     for (const sha of used) link.run(dev, st, m.turn_id, sha);
   }
@@ -611,14 +621,15 @@ export class DeviceCaptureStore {
   }
 
   /** The git state of a turn as stored, or null when it has none. */
-  gitOf(t: TurnRecord): { pane: string; tree_hash?: string; checkpoint?: unknown; changes?: unknown; error?: string } | null {
+  gitOf(t: TurnRecord): { pane: string; tree_hash?: string; checkpoint?: unknown; changes?: unknown; error?: string; manifest?: unknown } | null {
     const rows = this.db.prepare("SELECT kind, pane, tree_hash, body FROM device_capture_git WHERE device_id = ? AND stream_id = ? AND turn_id = ?").all(t.deviceId, t.streamId, t.turnId) as { kind: string; pane: string; tree_hash: string | null; body: Uint8Array }[];
     if (rows.length === 0) return null;
-    const out: { pane: string; tree_hash?: string; checkpoint?: unknown; changes?: unknown; error?: string } = { pane: rows[0]!.pane };
+    const out: { pane: string; tree_hash?: string; checkpoint?: unknown; changes?: unknown; error?: string; manifest?: unknown } = { pane: rows[0]!.pane };
     for (const r of rows) {
       if (r.tree_hash) out.tree_hash = r.tree_hash;
       const body = JSON.parse(gunzipSync(r.body).toString("utf8")) as Record<string, unknown>;
       if (r.kind === "error") out.error = String(body.error);
+      else if (r.kind === "manifest") out.manifest = body.manifest;
       else out[r.kind as "checkpoint" | "changes"] = body;
     }
     return out;
