@@ -184,6 +184,7 @@ export class StatefulPipelineManager {
     rounds?: number,
     teamId?: string,
     agentId?: string,
+    opts?: { idempotencyKey?: string },
   ): Promise<void> {
     if (this.destroyed) return;
     if (this.sessionFilter.shouldSkip(sessionKey)) return;
@@ -222,7 +223,11 @@ export class StatefulPipelineManager {
       taskPayload,
       nowMs: now,
       rounds: effectiveRounds,
+      idempotencyKey: opts?.idempotencyKey,
     });
+
+    // A repeated key counted nothing: the first call already did what follows.
+    if (result.duplicate) return;
 
     if (result.triggered) {
       this.logger?.debug?.(

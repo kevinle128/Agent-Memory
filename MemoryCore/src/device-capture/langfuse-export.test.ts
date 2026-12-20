@@ -334,7 +334,7 @@ describe("when Langfuse fails", () => {
     expect(attr(spansOf(sent.at(-1)!)[0]!, "langfuse.trace.output")).toContain("message_stop");
   });
 
-  it("one refused turn does not hold back the turns after it", async () => {
+  it("a turn refused five times does not hold back the turns after it, and until then it does", async () => {
     // Only the first turn is refused, whichever pass reaches it first.
     const sentRef: { current: Sent[] } = { current: [] };
     const { sender, sent } = fakeSender(() => (JSON.stringify(sentRef.current.at(-1)).includes("q one") ? { outcome: "permanent", status: 413 } : { outcome: "sent" }));
@@ -342,11 +342,13 @@ describe("when Langfuse fails", () => {
     const h = setup({ sender });
     await h.service.ingest(A, batch("b1", 1, 3, claudeExchange(1, "q one", "a"), [mark("t1", 3, { ended_at: T0 + 1000 })]));
     await h.service.ingest(A, batch("b2", 4, 6, claudeExchange(4, "q two", "a"), [mark("t2", 6, { ended_at: T0 + 2000 })]));
+    while (h.lf("t1").tries < 5) {
+      expect(h.lf("t2").done).toBe(0);
+      await h.service.exportPass();
+    }
     await h.service.exportPass();
-    expect(sent.length).toBeGreaterThanOrEqual(2);
+    expect(h.lf("t1")).toMatchObject({ done: 0, tries: 5 });
     expect(h.lf("t2").done).toBe(1);
-    expect(h.lf("t1")).toMatchObject({ done: 0 });
-    expect(h.lf("t1").tries).toBeGreaterThanOrEqual(1);
   });
 });
 

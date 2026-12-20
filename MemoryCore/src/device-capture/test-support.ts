@@ -1,4 +1,5 @@
 /** Builders for the capture tests: what the recorder keeps of an exchange, byte for byte. */
+import type { RedisBinary } from "./capture-buffer.js";
 import { brotliCompressSync, constants, createDeflateRaw, deflateRawSync, gzipSync } from "node:zlib";
 
 // ── builders: what the recorder keeps, byte for byte ─────────────────────────────────────────────
@@ -118,3 +119,33 @@ export const wsOpenRow = (seq: number, o: { ex?: string; deflate?: boolean } = {
 export const wsFrameRow = (seq: number, dir: "c2s" | "s2c", frame: Buffer, o: { ex?: string; undecoded?: boolean } = {}) => ({
   seq, t: 1_700_000_000_000 + seq, kind: "ws-frame", ex: o.ex ?? "sock", tool: "codex" as const, dir, raw: frame.toString("base64"), ...(o.undecoded ? { undecoded: true } : {}),
 });
+
+/** One capture message of the device channel: version, kind (1 batch, 2 part), the 32 character request id, then the gzip of the JSON. */
+export const captureFrame = (kind: 1 | 2, requestId: string, body: unknown): Buffer =>
+  Buffer.concat([Buffer.from([1, kind]), Buffer.from(requestId, "latin1"), gzipSync(Buffer.from(JSON.stringify(body)))]);
+
+/** Redis as the capture buffer sees it: the same bytes out as in, a switch to go down, and the TTL of each key kept for a test to read. */
+export class FakeRedis implements RedisBinary {
+  readonly map = new Map<string, Buffer>();
+  readonly ttl = new Map<string, number>();
+  down = false;
+  async set(key: string, value: Buffer, _mode: "PX", ttl: number): Promise<unknown> {
+    if (this.down) throw new Error("down");
+    this.map.set(key, Buffer.from(value));
+    this.ttl.set(key, ttl);
+    return "OK";
+  }
+  async getBuffer(key: string): Promise<Buffer | null> {
+    if (this.down) throw new Error("down");
+    const v = this.map.get(key);
+    return v ? Buffer.from(v) : null;
+  }
+  async del(key: string): Promise<unknown> {
+    this.map.delete(key);
+    return 1;
+  }
+  async quit(): Promise<unknown> {
+    return "OK";
+  }
+  disconnect(): void {}
+}

@@ -149,7 +149,8 @@ export async function buildTurnPayload(turn: TurnRecord, groups: CaptureRow[][])
     ];
     spans.push({
       traceId,
-      spanId: spanIdOf(traceId, String(spans.length)),
+      // From the exchange, not from the position: rows only ever join a turn, so a resend names the spans it sent before and leaves none behind.
+      spanId: spanIdOf(traceId, `ex:${group[0]!.ex}`),
       parentSpanId: spanIdOf(traceId, "root"),
       name: model ?? turn.tool,
       kind: 1,

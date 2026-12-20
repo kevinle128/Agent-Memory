@@ -8,6 +8,9 @@
  */
 
 import { createHash } from "node:crypto";
+import { promisify } from "node:util";
+import { gunzip } from "node:zlib";
+import { MemoryCaptureBuffer, pieceKey, type CaptureBuffer } from "./capture-buffer.js";
 import { resolveCaptureBodyLimits } from "../utils/env-config.js";
 import { buildTurnPayload, groupByExchange } from "./langfuse-trace.js";
 import { buildTimeline, fillPendingFromNextTurn, isCompressedFrame, type TimelineItem } from "./timeline.js";
@@ -16,16 +19,11 @@ import type { IdentityResult, TaskClaim } from "./identity.js";
 import type { Provisioner } from "./default-agent.js";
 import { readScope, type ReadAccessDeps, type ReadScope, type Viewer } from "./read-access.js";
 import { DEFAULT_TASK_SENTINEL } from "../metadata/types.js";
-import { DeviceCaptureStore, LANGFUSE_MAX_TRIES, packRow, type CaptureRow, type CaptureTurnMark, type PartsRef, type TurnRecord } from "./store.js";
+import { DeviceCaptureStore, LANGFUSE_MAX_TRIES, packRow, type CaptureRow, type CaptureTurnMark, type GapRecord, type LostMark, type PartsRef, type StreamRef, type TurnRecord } from "./store.js";
 
-export type { CaptureRow, CaptureTurnMark, PartsRef } from "./store.js";
+export type { CaptureRow, CaptureTurnMark, LostMark, PartsRef } from "./store.js";
 
-/** What the HTTP layer measured while it read the upload: it goes to the log line of the batch. */
-export interface CaptureReceiveMeta {
-  wireBytes: number;
-  decodedBytes: number;
-  receiveMs: number;
-}
+const gunzipAsync = promisify(gunzip);
 
 export interface CaptureBatch {
   batch_id: string;
@@ -34,6 +32,23 @@ export interface CaptureBatch {
   to_seq: number;
   rows: CaptureRow[];
   turns: CaptureTurnMark[];
+  /** Marks the plugin gave up on: their turns are lost, and the history shows where. */
+  lost_marks?: LostMark[];
+}
+
+/** The reply to one capture message of the device channel. */
+export interface CaptureResult {
+  type: "capture-result";
+  request_id: string;
+  status: number;
+  code?: string;
+  data?: unknown;
+}
+
+/** The identity of the connection that sent a capture message: the key goes to the provisioner for the call only. */
+export interface CaptureCaller {
+  userKey: string;
+  serviceId: string;
 }
 
 /** The L0 row, in the fields Core's store takes. */
@@ -73,9 +88,11 @@ export interface CapturePart {
 
 export class CaptureError extends Error {
   constructor(
-    readonly code: "bad_request" | "gap" | "parts_missing" | "too_large",
+    readonly code: "bad_request" | "gap" | "parts_missing" | "too_large" | "invalid_batch" | "conflict",
     message: string,
     readonly through?: number,
+    /** What the reply carries for the plugin: the missing part indexes, a restart, or where the content differs. */
+    readonly data?: Record<string, unknown>,
   ) {
     super(message);
   }
@@ -90,14 +107,19 @@ export interface DeviceCaptureDeps {
   checkTask?(claim: TaskClaim): Promise<{ taskId: string | null; teamId: string | null; refused: boolean }>;
   /** Makes the default agents that the turns of an upload need; it gets the uploader's key for the call only. */
   provisioner?: Provisioner;
-  /** After the L0 of a turn is written: the pipeline of L1 extraction is told, as for any other L0 write. `rounds` counts only the new ones. */
-  afterL0?(info: { sessionId: string; teamId: string; agentId: string; userId: string; rounds: number }): Promise<void>;
+  /**
+   * After the L0 of a turn is written: the pipeline of L1 extraction is told, as for any other L0 write. `rounds` counts only the new ones.
+   * `key` names this notice and never changes between tries: the pipeline counts a key once, so a notice sent again after a crash adds nothing.
+   */
+  afterL0?(info: { sessionId: string; teamId: string; agentId: string; userId: string; rounds: number; key: string }): Promise<void>;
   now(): number;
   log: { info(msg: string): void; warn(msg: string): void };
   /** Turns per retention step (1000). */
   retentionBatch?: number;
   /** Sends each completed turn to Langfuse as it was received. Without it nothing is sent. */
   langfuse?: LangfuseSender;
+  /** Holds the pieces that arrive ahead of a hole. Without it they wait in this process only. */
+  buffer?: CaptureBuffer;
 }
 
 const MAX_ROWS = 5000;
@@ -110,7 +132,13 @@ const LANGFUSE_PASS_TURNS = 50;
 const LANGFUSE_PASS_BYTES = 32 * 1024 * 1024;
 /** After Langfuse could not be reached, no pass asks it again for this long. */
 const LANGFUSE_BACKOFF_MS = 2 * 60_000;
-const LANGFUSE_TICK_MS = 5 * 60_000;
+/** The drain asks again this often with no upload: it retries what a block held back and has no part in the rule for holes. */
+const DRAIN_TICK_MS = 60_000;
+/** A blocked stream is logged when it first blocks and then once per this time. */
+const BLOCK_LOG_EVERY_MS = 3_600_000;
+/** Streams read per page of heads, and turns of one stream a round runs before the next stream gets its turn. */
+const HEAD_PAGE = 200;
+const HEAD_SLICE = 20;
 /** One answer of history or export stays under this many bytes (the first turn goes whole, however large). */
 const MAX_REPLY_BYTES = 8 * 1024 * 1024;
 
@@ -122,9 +150,16 @@ const MAX_ROW_BYTES = resolveCaptureBodyLimits().decoded;
  */
 const PART_MAX_BYTES = 256 * 1024;
 const PARTS_MAX = Math.ceil(MAX_ROW_BYTES / (16 * 1024 - 3));
-/** A batch that carries a reference stays small: the value it points to is not in the request. */
-const REF_BATCH_MAX_DECODED = 1024 * 1024;
-const MAX_INJECTED_CHARS = 200_000;
+/** The frame of a capture message: version, kind, a 32 character request id, then the gzip of the JSON body. */
+const FRAME_VERSION = 1;
+const FRAME_HEADER_BYTES = 34;
+/** The JSON of one capture message inflates to at most this much; a larger one is refused before it is read. */
+const INFLATE_CAP_BYTES = 1024 * 1024;
+const REQUEST_ID = /^[\x21-\x7e]{32}$/;
+/** After this many pieces behind a hole, the reply names the missing range; at this many, Core processes past it. */
+const NOTICE_AT_PIECES = 5;
+const FORCE_AT_PIECES = 10;
+const GAP_REASONS = new Set(["damaged_line", "not_in_queue", "invalid_row"]);
 /** Staged parts that no batch used are dropped after this long. */
 const PART_TTL_MS = 86_400_000;
 const UPLOAD_ID = /^[A-Za-z0-9-]{1,64}$/;
@@ -143,9 +178,26 @@ function checkRef(p: unknown, maxSize: number, bad: (why: string) => never): Par
   return r as PartsRef;
 }
 
+const checkDigest = (d: unknown, bad: (why: string) => never): void => {
+  if (d !== undefined && (typeof d !== "string" || !SHA256.test(d))) bad("digest");
+};
+
 function validateRow(r: CaptureRow, b: { from_seq: number; to_seq: number }, bad: (why: string) => never): void {
   if (!r || !isInt(r.seq) || r.seq < 1 || !isInt(r.t) || typeof r.kind !== "string") bad("row");
   if (r.seq < b.from_seq || r.seq > b.to_seq) bad("row outside the range");
+  checkDigest(r.d, bad);
+  if (r.kind === "gap" && (!isInt(r.gap_to) || r.gap_to < r.seq || r.gap_to > b.to_seq || !GAP_REASONS.has(r.reason ?? ""))) bad("gap marker");
+}
+
+/** The socket takes a batch whose rows cover `from_seq..to_seq` one after the other, a gap marker standing for the numbers it names. */
+function checkOrdered(b: CaptureBatch): void {
+  if (b.rows.length === 0) return;
+  let next = b.from_seq;
+  for (const r of b.rows) {
+    if (r?.seq !== next) throw new CaptureError("invalid_batch", "rows are not contiguous");
+    next = (r.kind === "gap" ? r.gap_to! : r.seq) + 1;
+  }
+  if (next !== b.to_seq + 1) throw new CaptureError("invalid_batch", "rows do not reach the end of the range");
 }
 
 /** Throws for a bad batch; returns the one reference it holds (a row or a mark text that went up as parts), if any. */
@@ -163,6 +215,7 @@ function validate(b: CaptureBatch): { ref: PartsRef; seq: number; row: boolean }
     // A reference has a number and its parts only; an older Core refuses it for the missing `t` and `kind`, never storing an empty row.
     if (r && r.parts !== undefined) {
       if (!isInt(r.seq) || r.seq < 1 || r.seq < b.from_seq || r.seq > b.to_seq) bad("row outside the range");
+      checkDigest(r.d, bad);
       refs.push({ ref: checkRef(r.parts, MAX_ROW_BYTES, bad), seq: r.seq, row: true });
     } else validateRow(r, b, bad);
   }
@@ -171,11 +224,15 @@ function validate(b: CaptureBatch): { ref: PartsRef; seq: number; row: boolean }
     if (!["claude", "codex", "agy"].includes(m.tool) || !isInt(m.end_seq) || !isInt(m.ended_at) || !m.key || (!m.key.agent && !isInt(m.key.pid))) bad("mark");
     if (m.task_id !== undefined && m.task_id !== null && (typeof m.task_id !== "string" || m.task_id.length > 100)) bad("task_id");
     if (m.injected != null && typeof m.injected === "object") {
-      // Text of 200,000 characters is at most 600,000 bytes in UTF-8.
       if (Object.keys(m.injected).length !== 1) bad("injected");
-      refs.push({ ref: checkRef(m.injected.parts, MAX_INJECTED_CHARS * 3, bad), seq: m.end_seq, row: false });
-    } else if (m.injected != null && (typeof m.injected !== "string" || m.injected.length > MAX_INJECTED_CHARS)) bad("injected");
+      refs.push({ ref: checkRef(m.injected.parts, MAX_ROW_BYTES, bad), seq: m.end_seq, row: false });
+    } else if (m.injected != null && typeof m.injected !== "string") bad("injected");
+    checkDigest(m.d, bad);
     for (const v of [m.git_remote, m.git_toplevel]) if (v != null && (typeof v !== "string" || v.length > MAX_GIT_VALUE)) bad("git identity");
+  }
+  if (b.lost_marks !== undefined) {
+    if (!Array.isArray(b.lost_marks) || b.lost_marks.length > MAX_MARKS) bad("lost_marks");
+    for (const l of b.lost_marks) if (!l || typeof l.turn_id !== "string" || l.turn_id.length > 100 || !isInt(l.end_seq) || !isInt(l.ended_at) || typeof l.reason !== "string" || l.reason.length > 50) bad("lost_marks");
   }
   if (refs.length > 1) bad("one reference per batch");
   return refs[0] ?? null;
@@ -190,7 +247,9 @@ export class DeviceCaptureService {
   private timer: NodeJS.Timeout | undefined;
   /** Turns whose L0 is being written now: a second writer (an upload, the retry tick) skips them. */
   private readonly inFlight = new Set<string>();
-  private langfuseTimer: NodeJS.Timeout | undefined;
+  private tickTimer: NodeJS.Timeout | undefined;
+  /** When each blocked stream and step was last logged (memory only: a restart logs the block again once). */
+  private readonly blockLogged = new Map<string, number>();
   /** The pass that runs now: a second ask joins it instead of starting another. */
   private langfuseRun: Promise<void> | undefined;
   private langfuseBlockedUntil = 0;
@@ -204,28 +263,249 @@ export class DeviceCaptureService {
   /** Identity per user and task team for the pass that runs now: one lookup, not one per turn. */
   private identities = new Map<string, Promise<IdentityResult>>();
 
-  constructor(private readonly d: DeviceCaptureDeps) {}
+  /** The tail of each stream's chain of receive work: a batch, a part and the catch-up of one stream never run at the same time. */
+  private readonly locks = new Map<string, Promise<unknown>>();
+  private readonly buffer: CaptureBuffer;
 
-  /** Stores a batch and answers. Its L0 and Langfuse work runs afterwards in the drain. Throws CaptureError for a bad batch or a gap. */
-  async ingest(device: { deviceId: string; userId: string }, batch: CaptureBatch, meta?: CaptureReceiveMeta, caller?: { userKey: string; serviceId: string }): Promise<{ duplicate: boolean; stored: number; turnsCompleted: number; through: number }> {
+  constructor(private readonly d: DeviceCaptureDeps) {
+    this.buffer = d.buffer ?? new MemoryCaptureBuffer();
+  }
+
+  // ── the device channel ───────────────────────────────────────────────────────────────────────
+
+  /**
+   * One capture message of the device channel: a 34 byte header (version, kind 1 for a batch or 2 for a part, the request id)
+   * and the gzip of the JSON body. Every message gets exactly one reply that carries its request id; a frame whose header cannot
+   * be read has no id to answer to, so it is dropped (null).
+   */
+  async receiveFrame(device: { deviceId: string; userId: string }, frame: Buffer, caller: CaptureCaller): Promise<CaptureResult | null> {
+    const kind = frame[1];
+    if (frame.length <= FRAME_HEADER_BYTES || frame[0] !== FRAME_VERSION || (kind !== 1 && kind !== 2)) {
+      this.d.log.warn(`device-capture: dropped a frame with an unreadable header device=${device.deviceId} bytes=${frame.length}`);
+      return null;
+    }
+    const id = frame.toString("latin1", 2, FRAME_HEADER_BYTES);
+    if (!REQUEST_ID.test(id)) {
+      this.d.log.warn(`device-capture: dropped a frame with an unreadable request id device=${device.deviceId}`);
+      return null;
+    }
+    const reply = (status: number, code?: string, data?: unknown): CaptureResult => ({ type: "capture-result", request_id: id, status, ...(code ? { code } : {}), ...(data !== undefined ? { data } : {}) });
+    const payload = frame.subarray(FRAME_HEADER_BYTES);
+    let body: unknown;
+    try {
+      body = JSON.parse((await gunzipAsync(payload, { maxOutputLength: INFLATE_CAP_BYTES })).toString("utf8"));
+    } catch (e) {
+      // zlib reports a body over the cap with this code; anything else is bytes that are not gzip of JSON.
+      if ((e as NodeJS.ErrnoException).code === "ERR_BUFFER_TOO_LARGE") return reply(413, "too_large");
+      return reply(400, "invalid_batch");
+    }
+    try {
+      if (kind === 1) {
+        const out = await this.receiveBatch(device, body as CaptureBatch, payload, caller);
+        return reply(out.status, out.status === 202 ? "buffered" : undefined, out.data);
+      }
+      await this.receivePart(device, body as CapturePart);
+      return reply(200, undefined, { ack: true });
+    } catch (e) {
+      if (e instanceof CaptureError) {
+        if (e.code === "parts_missing") return reply(409, "parts_missing", e.data);
+        if (e.code === "conflict") return reply(409, "conflict", e.data);
+        if (e.code === "too_large") return reply(413, "too_large");
+        if (e.code === "invalid_batch") return reply(400, "invalid_batch");
+        if (e.code === "gap") return reply(409, "gap", { through: e.through });
+        return reply(400, "invalid_param");
+      }
+      this.d.log.warn(`device-capture: receive failed device=${device.deviceId} err=${(e as Error).name}`);
+      return reply(500, "internal_error");
+    }
+  }
+
+  private locked<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const run = (this.locks.get(key) ?? Promise.resolve()).then(fn);
+    const tail = run.catch(() => undefined);
+    this.locks.set(key, tail);
+    void tail.then(() => {
+      if (this.locks.get(key) === tail) this.locks.delete(key);
+    });
+    return run;
+  }
+
+  private receivePart(device: { deviceId: string }, p: CapturePart): Promise<void> {
+    const stream = typeof p?.stream_id === "string" ? p.stream_id : "";
+    return this.locked(`${device.deviceId}\u0000${stream}`, async () => this.ingestPart(device, p));
+  }
+
+  /**
+   * A batch over the socket (rules of the receive side): a batch at or below `through + 1` is stored, one ahead of it waits as a
+   * piece, and after either the pieces that the stream has reached are applied. Replies with both cursors.
+   */
+  private async receiveBatch(device: { deviceId: string; userId: string }, batch: CaptureBatch, raw: Buffer, caller: CaptureCaller): Promise<{ status: number; data: Record<string, unknown> }> {
+    const named = `device=${device.deviceId} stream=${String(batch?.stream_id).slice(0, 100)} batch=${String(batch?.batch_id).slice(0, 100)}`;
+    let ref: ReturnType<typeof validate>;
+    try {
+      // The rows are laid out first: a number outside the range or out of order is `invalid_batch`, not a bad field.
+      if (batch && Array.isArray(batch.rows) && isInt(batch.from_seq) && isInt(batch.to_seq)) checkOrdered(batch);
+      ref = validate(batch);
+    } catch (e) {
+      if (e instanceof CaptureError) this.d.log.warn(`device-capture: refused ${named} reason=${e.message}`);
+      throw e;
+    }
+    const dev = device.deviceId;
+    const st = batch.stream_id;
+    return this.locked(`${dev}\u0000${st}`, async () => {
+      const { store, log } = this.d;
+      const duplicate = store.batchSeen(dev, batch.batch_id);
+      const ahead = batch.rows.length > 0 && batch.from_seq > (store.throughSeq(dev, st) ?? 0) + 1;
+      if (ahead) {
+        // The parts of a row are checked now, so a missing part is asked for before the batch waits.
+        if (ref) this.rebuild(dev, st, ref, named);
+        const key = pieceKey(dev, st, batch.batch_id);
+        const kept = await this.buffer.put(key, raw);
+        const added = store.addPiece({ deviceId: dev, streamId: st, pieceId: batch.batch_id, startSeq: batch.from_seq, endSeq: batch.to_seq, payload: kept, now: this.d.now() });
+        if (added) log.info(`device-capture: buffered batch ${named} range=${batch.from_seq}-${batch.to_seq} payload=${kept ? 1 : 0}`);
+      } else {
+        await this.commit(device, batch, ref, named, { ordered: true, caller });
+        // A piece that waited under this id (sent again, and reached now) is stored by the batch itself.
+        if (store.pieceState(dev, st).count > 0) {
+          store.deletePiece(dev, st, batch.batch_id);
+          await this.buffer.del(pieceKey(dev, st, batch.batch_id));
+        }
+      }
+      await this.catchUp(device, st, caller);
+      // 202 only while the batch still waits: the 10th piece behind a hole is applied before its reply.
+      const waiting = ahead && store.hasPiece(dev, st, batch.batch_id);
+      return { status: waiting ? 202 : 200, data: { ack: true, batch_id: batch.batch_id, duplicate, ...this.cursorsOf(dev, st) } };
+    });
+  }
+
+  /** Both cursors, the pending gaps, what waits in the buffer, the ranges to send again, and, from the 5th piece behind a hole, the range that is missing. */
+  private cursorsOf(dev: string, st: string) {
+    const { store } = this.d;
+    const c = store.cursors(dev, st);
+    const pieces = store.pieceState(dev, st);
+    const hole = store.hole(dev, st);
+    return {
+      stored_through: c.stored,
+      through: c.through,
+      gaps: store.pendingGaps(dev, st),
+      buffered: pieces.count,
+      resend: pieces.resend,
+      ...(hole && hole.pieces >= NOTICE_AT_PIECES ? { missing: [{ from: hole.from, to: hole.to }] } : {}),
+    };
+  }
+
+  /**
+   * Applies the pieces the stream has reached, in order, and processes past a hole once FORCE_AT_PIECES pieces wait behind it.
+   * It repeats until a pass makes no progress. A piece whose payload is gone stops it: the piece stays indexed and is asked for again.
+   * Runs inside the stream's lock, in the receive listener, with no timer.
+   */
+  private async catchUp(device: { deviceId: string; userId: string }, st: string, caller: CaptureCaller): Promise<void> {
     const { store, log } = this.d;
+    const dev = device.deviceId;
+    for (;;) {
+      const piece = store.nextReadyPiece(dev, st);
+      if (piece) {
+        if (!piece.payload) {
+          // Rows another batch has stored already leave nothing to ask for.
+          if (piece.endSeq > store.cursors(dev, st).through) break;
+          store.deletePiece(dev, st, piece.pieceId);
+          continue;
+        }
+        if (!(await this.applyPiece(device, st, piece.pieceId, caller))) break;
+        continue;
+      }
+      const hole = store.hole(dev, st);
+      if (!hole || hole.pieces < FORCE_AT_PIECES) break;
+      const forced = store.forceHole({ deviceId: dev, userId: device.userId, streamId: st, now: this.d.now() });
+      for (const e of store.takeEvents()) log.info(e);
+      if (!forced) break;
+      log.warn(`device-capture: processed past a hole device=${dev} stream=${st} range=${forced.from}-${forced.to} pieces=${hole.pieces}`);
+      this.queueJobs(device, caller, forced.completed);
+      this.requestDrain();
+    }
+  }
+
+  /** Reads one waiting batch back from the buffer and stores it. False when it could not be applied now: it waits for a resend. */
+  private async applyPiece(device: { deviceId: string; userId: string }, st: string, pieceId: string, caller: CaptureCaller): Promise<boolean> {
+    const { store, log } = this.d;
+    const dev = device.deviceId;
+    const key = pieceKey(dev, st, pieceId);
+    const named = `device=${dev} stream=${st} batch=${pieceId.slice(0, 100)}`;
+    const raw = await this.buffer.get(key);
+    if (!raw) {
+      store.setPayload(dev, st, pieceId, false);
+      log.warn(`device-capture: buffered batch is gone ${named}; the device sends it again`);
+      return false;
+    }
+    try {
+      const batch = JSON.parse((await gunzipAsync(raw, { maxOutputLength: INFLATE_CAP_BYTES })).toString("utf8")) as CaptureBatch;
+      await this.commit(device, batch, validate(batch), named, { ordered: true, caller });
+    } catch (e) {
+      // Content that differs from what is stored stays out; its gap item says so. Anything else is tried again from a resend.
+      if (e instanceof CaptureError && e.code === "conflict") {
+        // Its range becomes a pending gap, so the loss shows and the pieces behind it are not held for rows that will never match.
+        const skipped = store.skipPiece({ deviceId: dev, streamId: st, pieceId, reason: "conflict", now: this.d.now() });
+        await this.buffer.del(key);
+        for (const ev of store.takeEvents()) log.info(ev);
+        if (skipped) {
+          log.warn(`device-capture: a waiting batch differs from the stored rows ${named} range=${skipped.from}-${skipped.to}`);
+          this.queueJobs(device, caller, skipped.completed);
+          this.requestDrain();
+        }
+        return true;
+      }
+      store.setPayload(dev, st, pieceId, false);
+      log.warn(`device-capture: buffered batch could not be stored ${named} err=${e instanceof CaptureError ? e.code : (e as Error).name}`);
+      return false;
+    }
+    store.deletePiece(dev, st, pieceId);
+    await this.buffer.del(key);
+    return true;
+  }
+
+  /**
+   * Stores one batch and answers, without the buffer of the socket path: a batch ahead of the stream is refused with `gap`. Its L0
+   * and Langfuse work runs afterwards in the drain. Throws CaptureError for a bad batch or a gap.
+   */
+  ingest(device: { deviceId: string; userId: string }, batch: CaptureBatch, caller?: { userKey: string; serviceId: string }): Promise<{ duplicate: boolean; stored: number; turnsCompleted: number; through: number }> {
+    // The same lock as the socket: this write never runs between the steps of one over the channel.
+    return this.locked(`${device.deviceId}\u0000${String(batch?.stream_id)}`, () => this.ingestLocked(device, batch, caller));
+  }
+
+  private async ingestLocked(device: { deviceId: string; userId: string }, batch: CaptureBatch, caller?: { userKey: string; serviceId: string }): Promise<{ duplicate: boolean; stored: number; turnsCompleted: number; through: number }> {
     const id = device.deviceId;
     const named = `device=${id} stream=${String(batch?.stream_id).slice(0, 100)} batch=${String(batch?.batch_id).slice(0, 100)}`;
     let ref: ReturnType<typeof validate>;
     try {
       ref = validate(batch);
     } catch (e) {
-      if (e instanceof CaptureError) log.warn(`device-capture: refused ${named} reason=${e.message}`);
+      if (e instanceof CaptureError) this.d.log.warn(`device-capture: refused ${named} reason=${e.message}`);
       throw e;
     }
     const early = this.checkNew(id, batch, named);
     if (early) return early;
+    // The same batch can arrive twice while this one compresses (a retry after a timeout): look again before the write.
+    return this.commit(device, batch, ref, named, { ordered: false, caller, recheck: () => this.checkNew(id, batch, named) });
+  }
+
+  /**
+   * Packs, rebuilds and writes one batch in a single store transaction. `ordered` is the socket path: the caller has put the batch
+   * at or below `through + 1`, and a digest that differs from the stored row is a conflict.
+   */
+  private async commit(
+    device: { deviceId: string; userId: string },
+    batch: CaptureBatch,
+    ref: ReturnType<typeof validate>,
+    named: string,
+    o: { ordered: boolean; caller?: CaptureCaller; recheck?: () => { duplicate: true; stored: 0; turnsCompleted: 0; through: number } | null },
+  ): Promise<{ duplicate: boolean; stored: number; turnsCompleted: number; through: number }> {
+    const { store, log } = this.d;
+    const id = device.deviceId;
     const started = performance.now();
-    if (ref && meta && meta.decodedBytes > REF_BATCH_MAX_DECODED) this.refuse("too_large", named, "a batch with a reference must be small");
     // Compressed before the transaction opens, so the write lock is not held while zlib runs. A reference has no body yet.
     let rows = batch.rows;
     let marks = batch.turns;
-    const bodies = await Promise.all(rows.map((r) => (r.parts ? Buffer.alloc(0) : packRow(r))));
+    const bodies = await Promise.all(rows.map((r) => (r.parts || r.kind === "gap" ? Buffer.alloc(0) : packRow(r))));
     if (ref) {
       // One value is rebuilt per batch, so memory holds at most that value plus a small request.
       const text = this.rebuild(id, batch.stream_id, ref, named);
@@ -234,55 +514,72 @@ export class DeviceCaptureService {
         const at = rows.findIndex((r) => r.parts);
         bodies[at] = await packRow(row);
         // Only the columns the store reads stay: the body string is dropped with the rest.
-        rows = rows.map((r, i) => (i === at ? { seq: row.seq, t: row.t, kind: row.kind, tool: row.tool, ex: row.ex, agent: row.agent, pid: row.pid } : r));
+        rows = rows.map((r, i) => (i === at ? { seq: row.seq, t: row.t, kind: row.kind, tool: row.tool, ex: row.ex, agent: row.agent, pid: row.pid, d: r.d ?? row.d } : r));
       } else {
-        if (text.length > MAX_INJECTED_CHARS) this.refuse("bad_request", named, "injected");
         marks = marks.map((m) => (m.injected && typeof m.injected === "object" ? { ...m, injected: text } : m));
       }
     }
-    // The same batch can arrive twice while this one compresses (a retry after a timeout): look again before the write.
-    const late = this.checkNew(id, batch, named);
+    const late = o.recheck?.();
     if (late) return late;
-    const result = store.insertBatch({ deviceId: id, userId: device.userId, streamId: batch.stream_id, batchId: batch.batch_id, fromSeq: batch.from_seq, toSeq: batch.to_seq, rows, bodies, marks, now: this.d.now(), usedUploads: ref ? [{ seq: ref.seq, uploadId: ref.ref.upload_id }] : [] });
-    if (result.missing > 0) log.warn(`device-capture: hole device=${id} stream=${batch.stream_id} range=${batch.from_seq}-${batch.to_seq} missing=${result.missing}`);
-    log.info(`device-capture: stored batch device=${id} stream=${batch.stream_id} range=${batch.from_seq}-${batch.to_seq} rows=${rows.length} marks=${marks.length}${ref ? " parts=1" : ""} through=${result.through} completed=${result.completedCount} ms=${Math.round(performance.now() - started)}${meta ? ` bytes=${meta.wireBytes} decoded=${meta.decodedBytes} receive_ms=${meta.receiveMs}` : ""}`);
-    // The turns this batch completed are already stored complete; the drain writes their L0 after the reply.
-    if (caller && this.d.provisioner && result.completed.length > 0) {
-      const waiting = this.jobs.get(device.userId);
-      this.jobs.set(device.userId, { ...caller, turns: [...(waiting?.turns ?? []), ...result.completed], at: this.d.now() });
+    const result = store.insertBatch({ deviceId: id, userId: device.userId, streamId: batch.stream_id, batchId: batch.batch_id, fromSeq: batch.from_seq, toSeq: batch.to_seq, rows, bodies, marks, lostMarks: batch.lost_marks, now: this.d.now(), usedUploads: ref ? [{ seq: ref.seq, uploadId: ref.ref.upload_id }] : [], ordered: o.ordered });
+    for (const e of store.takeEvents()) log.info(e);
+    if (result.conflict) {
+      // The conflict is a gap item now: the turns that show it are built again.
+      this.requestDrain();
+      log.warn(`device-capture: conflict ${named} ${result.conflict.turnId ? `turn=${result.conflict.turnId}` : `seq=${result.conflict.seq}`}`);
+      throw new CaptureError("conflict", "the stored content differs", undefined, { seq: result.conflict.seq, ...(result.conflict.turnId ? { turn_id: result.conflict.turnId } : {}) });
     }
+    if (result.clash) log.warn(`device-capture: digest differs from the stored content ${named}; the stored content is kept`);
+    if (result.lateMarks > 0) log.warn(`device-capture: late mark ${named} marks=${result.lateMarks}`);
+    if (result.missing > 0 && !o.ordered) log.warn(`device-capture: hole device=${id} stream=${batch.stream_id} range=${batch.from_seq}-${batch.to_seq} missing=${result.missing}`);
+    log.info(`device-capture: stored batch device=${id} stream=${batch.stream_id} via=socket range=${batch.from_seq}-${batch.to_seq} rows=${rows.length} marks=${marks.length}${ref ? " parts=1" : ""} through=${result.through} completed=${result.completedCount} ms=${Math.round(performance.now() - started)}`);
+    // The turns this batch completed are already stored complete; the drain writes their L0 after the reply.
+    this.queueJobs(device, o.caller, result.completed);
     // Every accepted upload also retries the turns that waited (no identity yet, a busy store).
     this.requestDrain();
     return { duplicate: false, stored: result.stored, turnsCompleted: result.completedCount, through: result.through };
   }
 
-  private refuse(code: CaptureError["code"], named: string, why: string): never {
+  private queueJobs(device: { userId: string }, caller: CaptureCaller | undefined, completed: TurnRecord[]): void {
+    if (!caller || !this.d.provisioner || completed.length === 0) return;
+    const waiting = this.jobs.get(device.userId);
+    this.jobs.set(device.userId, { ...caller, turns: [...(waiting?.turns ?? []), ...completed], at: this.d.now() });
+  }
+
+  private refuse(code: CaptureError["code"], named: string, why: string, data?: Record<string, unknown>): never {
     this.d.log.warn(`device-capture: refused ${named} reason=${code}: ${why}`);
-    throw new CaptureError(code, why);
+    throw new CaptureError(code, why, undefined, data);
   }
 
   /**
    * The text of a staged cut, joined and checked. Nothing is read from the bodies until SQL says the parts are all there and add up
    * to the size the reference states, so a reference that understates its size cannot make Core read more than it admits.
+   * A cut that lacks parts answers with their indexes; a cut that cannot be right answers with a restart.
    */
   private rebuild(id: string, stream: string, { ref, seq }: { ref: PartsRef; seq: number }, named: string): string {
     const { store } = this.d;
+    const restart = { restart: true };
     const s = store.partStats(id, stream, seq, ref.upload_id, ref.sha256, ref.total);
     // Parts of an earlier cut under this id (another hash or total) would block the resend forever, since a put part is kept: drop them.
     if (s.bad > 0) {
       store.deleteUpload(id, stream, seq, ref.upload_id);
-      this.refuse("parts_missing", named, "the staged parts do not match the reference");
+      this.refuse("parts_missing", named, "the staged parts do not match the reference", restart);
     }
     // Every part left has this total and an index below it, so the cut is whole when the count is. Parts may still be on their way: nothing is deleted.
-    if (s.n !== ref.total || s.minIdx !== 0 || s.maxIdx !== ref.total - 1) this.refuse("parts_missing", named, `${s.n} of ${ref.total} parts are staged`);
+    if (s.n !== ref.total) {
+      const have = new Set(store.partIndexes(id, stream, seq, ref.upload_id));
+      const missing: number[] = [];
+      for (let i = 0; i < ref.total; i++) if (!have.has(i)) missing.push(i);
+      this.refuse("parts_missing", named, `${s.n} of ${ref.total} parts are staged`, { missing });
+    }
     if (s.bytes !== ref.size) {
       store.deleteUpload(id, stream, seq, ref.upload_id);
-      this.refuse("parts_missing", named, "the staged parts do not match the reference");
+      this.refuse("parts_missing", named, "the staged parts do not match the reference", restart);
     }
     const text = store.partsOf(id, stream, seq, ref.upload_id).join("");
     if (createHash("sha256").update(text).digest("hex") !== ref.sha256) {
       store.deleteUpload(id, stream, seq, ref.upload_id);
-      this.refuse("parts_missing", named, "the staged parts do not match the hash");
+      this.refuse("parts_missing", named, "the staged parts do not match the hash", restart);
     }
     return text;
   }
@@ -306,7 +603,10 @@ export class DeviceCaptureService {
     return row;
   }
 
-  /** Stages one part of a value that is too large for one request. A part that was put already is a no-op. */
+  /**
+   * Stages one part of a value that is too large for one request. A part that was put already is a no-op. It runs whole in one
+   * step, so it never splits a step of the work that holds the stream's lock.
+   */
   ingestPart(device: { deviceId: string }, p: CapturePart): void {
     const bad = (why: string): never => {
       throw new CaptureError("bad_request", why);
@@ -336,31 +636,99 @@ export class DeviceCaptureService {
   }
 
   /**
-   * Writes the L0 of complete turns that have none yet, one turn at a time with a yield in between, so a long backlog never
-   * blocks the event loop for more than one turn. A turn that cannot be finished now (no identity, a busy store) is paged
-   * past, so it never hides a later turn that can be. Returns how many turns it finished.
+   * Runs `run` on the first waiting turn of each stream, a few turns of a stream at a time, and goes round again while any stream
+   * moved on. A stream is read by its head only, so a turn never runs before an earlier one of its stream, and a blocked head
+   * holds back its own stream alone. Streams are paged by name, never by time: a blocked stream cannot hide a ready one.
+   * `run` answers true when the step is done for the turn, false to leave the stream for the next pass without a block, or
+   * the reason the head is blocked (a thrown error is a reason too). A head that did not finish is left out until the next pass (`skip`).
+   * Returns how many turns it finished.
+   */
+  private async eachHead<T extends StreamRef & { turnId: string }>(
+    step: string,
+    heads: (o: { after: StreamRef | null; stream?: StreamRef }) => T[],
+    run: (t: T) => Promise<boolean | string>,
+    o: { skip: Set<string>; halt?: () => boolean },
+  ): Promise<number> {
+    let done = 0;
+    for (let progress = 1; progress > 0 && !o.halt?.(); ) {
+      progress = 0;
+      for (let after: StreamRef | null = null; ; ) {
+        const page = heads({ after });
+        if (page.length === 0) break;
+        after = { deviceId: page.at(-1)!.deviceId, streamId: page.at(-1)!.streamId };
+        for (const first of page) {
+          const stream = { deviceId: first.deviceId, streamId: first.streamId };
+          const key = `${step}\u0000${stream.deviceId}\u0000${stream.streamId}`;
+          let turn: T | undefined = first;
+          for (let n = 0; turn && n < HEAD_SLICE && !o.skip.has(key) && !o.halt?.(); n++) {
+            let out: boolean | string;
+            try {
+              out = await run(turn);
+            } catch (e) {
+              out = (e as Error).name || "error";
+            }
+            await new Promise<void>((r) => setImmediate(r));
+            if (out === true) {
+              this.d.store.clearBlock(stream, step);
+              this.blockLogged.delete(key);
+              done += 1;
+              progress += 1;
+              turn = heads({ after: null, stream })[0];
+              continue;
+            }
+            o.skip.add(key);
+            if (typeof out === "string") this.noteBlock(step, turn, out);
+          }
+        }
+      }
+    }
+    return done;
+  }
+
+  /** A head that could not go on is recorded, and logged at the first failure and once per hour after that. */
+  private noteBlock(step: string, turn: StreamRef & { turnId: string }, reason: string): void {
+    const now = this.d.now();
+    const b = this.d.store.recordBlock({ deviceId: turn.deviceId, streamId: turn.streamId, step, turnId: turn.turnId, reason, now });
+    const key = `${step}\u0000${turn.deviceId}\u0000${turn.streamId}`;
+    const last = this.blockLogged.get(key);
+    if (last !== undefined && now - last < BLOCK_LOG_EVERY_MS) return;
+    this.blockLogged.set(key, now);
+    this.d.log.warn(`device-capture: stream blocked device=${turn.deviceId} stream=${turn.streamId} turn=${turn.turnId} step=${step} since=${new Date(b.since).toISOString()} tries=${b.tries} reason=${reason}`);
+  }
+
+  /**
+   * Finishes the L0 of complete turns, each stream in turn order, one turn at a time with a yield in between, so a long backlog
+   * never blocks the event loop for more than one turn. A turn that cannot be finished now (no identity, a busy store) holds back
+   * only the turns after it in its own stream. Returns how many turns it finished.
    */
   async retryPending(): Promise<number> {
-    await this.buildTimelines();
-    await this.resolveTurns();
-    let done = 0;
-    let last: TurnRecord | null = null;
+    const skip = new Set<string>();
     const withoutIdentity = new Map<string, { userId: string; reason: string; turns: number }>();
     try {
-      for (;;) {
-        const page = this.d.store.turnsWithoutL0(200, last);
-        if (page.length === 0) break;
-        for (const turn of page) {
-          if (await this.writeL0(turn, withoutIdentity).catch((e: Error) => (this.d.log.warn(`device-capture: L0 of a turn failed: ${e.name}`), false))) done += 1;
-          await new Promise<void>((r) => setImmediate(r));
-        }
-        last = page.at(-1)!;
-      }
+      await this.buildTimelines(skip);
+      await this.resolveTurns(skip);
+      const { store } = this.d;
+      const done = await this.eachHead("l0", (o) => store.headTurns("l0", HEAD_PAGE, o), (turn) => this.writeL0(turn, withoutIdentity), { skip });
+      await this.sendNotices(skip);
+      return done;
     } finally {
       for (const n of withoutIdentity.values()) this.d.log.warn(`device-capture: no L0 identity user=${n.userId} reason=${n.reason} turns=${n.turns}`);
       this.identities.clear();
     }
-    return done;
+  }
+
+  /**
+   * Tells the L1 pipeline the rounds that each L0 write added, in turn order per stream. A notice is marked sent only after the
+   * pipeline took it, and carries a fixed key, so one that is sent again after a crash is counted once.
+   */
+  private sendNotices(skip: Set<string>): Promise<number> {
+    const { store, afterL0 } = this.d;
+    if (!afterL0) return Promise.resolve(0);
+    return this.eachHead("notice", (o) => store.nextNotices(HEAD_PAGE, o), async (n) => {
+      await afterL0({ sessionId: n.sessionId, teamId: n.teamId, agentId: n.agentId, userId: n.userId, rounds: n.rounds, key: `capture:${n.deviceId}:${n.streamId}:${n.turnId}:${n.roundTotal}` });
+      store.markNoticeSent(n);
+      return true;
+    }, { skip });
   }
 
   /** The identity of a user's turns, looked up once per user and task team in a pass. A failed lookup is not kept. */
@@ -376,33 +744,21 @@ export class DeviceCaptureService {
   }
 
   /**
-   * Sets the task and the team of every complete turn that has none, oldest first. The task is the mark's claim when the
-   * session was bound to it at the turn's end; otherwise there is none. A turn is done whatever the outcome, so a user with
-   * several teams is not looked at again. A lookup that fails stops the pass; the next drain starts there.
+   * Sets the task and the team of every complete turn that has none, each stream in turn order. The task is the mark's claim when
+   * the session was bound to it at the turn's end; otherwise there is none. A turn is done whatever the outcome, so a user with
+   * several teams is not looked at again. A lookup that fails blocks its own stream; the next drain starts there.
    */
-  async resolveTurns(): Promise<number> {
-    const { store, log } = this.d;
-    let resolved = 0;
+  async resolveTurns(skip = new Set<string>()): Promise<number> {
+    const { store } = this.d;
     const refused = new Map<string, number>();
     try {
-      for (;;) {
-        const page = store.turnsWithoutResolve(200);
-        if (page.length === 0) break;
-        for (const turn of page) {
-          try {
-            if ((await this.resolveTurn(turn)).refused) refused.set(turn.userId, (refused.get(turn.userId) ?? 0) + 1);
-          } catch (e) {
-            log.warn(`device-capture: task of a turn failed: ${(e as Error).name}`);
-            return resolved;
-          }
-          resolved += 1;
-          await new Promise<void>((r) => setImmediate(r));
-        }
-      }
+      return await this.eachHead("task", (o) => store.headTurns("task", HEAD_PAGE, o), async (turn) => {
+        if ((await this.resolveTurn(turn)).refused) refused.set(turn.userId, (refused.get(turn.userId) ?? 0) + 1);
+        return true;
+      }, { skip });
     } finally {
-      for (const [userId, n] of refused) log.warn(`device-capture: task claim not accepted user=${userId} reason=task_not_bound turns=${n}`);
+      for (const [userId, n] of refused) this.d.log.warn(`device-capture: task claim not accepted user=${userId} reason=task_not_bound turns=${n}`);
     }
-    return resolved;
   }
 
   private async resolveTurn(turn: TurnRecord): Promise<{ refused: boolean }> {
@@ -441,28 +797,17 @@ export class DeviceCaptureService {
   }
 
   /**
-   * Builds the timeline of every complete turn that has none, one turn at a time with a yield in between. A key's turns go in
-   * order. A read error on the rows of a turn stores an unreadable item for it, so it does not hold back the turns behind it;
-   * a failed write stops the pass (the next drain starts there). Returns how many turns it built.
+   * Builds the timeline of every complete turn that has none, each stream in turn order, one turn at a time with a yield in
+   * between. A read error on the rows of a turn stores an unreadable item for it, so it does not hold back the turns behind it;
+   * a failed write blocks its own stream (the next drain starts there). Returns how many turns it built.
    */
-  async buildTimelines(): Promise<number> {
+  async buildTimelines(skip = new Set<string>()): Promise<number> {
     const { store, log } = this.d;
-    let built = 0;
     let failed = 0;
-    for (;;) {
-      const page = store.turnsWithoutTimeline(200);
-      if (page.length === 0) break;
-      for (const turn of page) {
-        try {
-          failed += await this.buildTimelineOf(turn);
-        } catch (e) {
-          log.warn(`device-capture: timeline of a turn failed: ${(e as Error).name}`);
-          return built;
-        }
-        built += 1;
-        await new Promise<void>((r) => setImmediate(r));
-      }
-    }
+    const built = await this.eachHead("timeline", (o) => store.headTurns("timeline", HEAD_PAGE, o), async (turn) => {
+      failed += await this.buildTimelineOf(turn);
+      return true;
+    }, { skip });
     if (built > 0) log.info(`device-capture: timelines built=${built} unreadable_requests=${failed}`);
     return built;
   }
@@ -490,8 +835,27 @@ export class DeviceCaptureService {
     // agy answers the calls of a turn's last reply in the next turn's first request: fill them into the turn before.
     const before = turn.tool === "agy" ? store.previousTurnOfKey(turn) : null;
     const filled = before ? fillPendingFromNextTurn(store.itemsOf(before), rows) : null;
-    store.setTimeline(turn, built.items, before && filled ? { turn: before, items: filled } : undefined);
+    store.setTimeline(turn, [...built.items, ...this.gapItems(turn, rows)], before && filled ? { turn: before, items: filled } : undefined);
     return built.failed;
+  }
+
+  /** One error item for each gap in the range of the turn, and for each row the plugin replaced with a note: the history shows what is not in it. */
+  private gapItems(turn: TurnRecord, rows: CaptureRow[]): TimelineItem[] {
+    const status = { pending: "gap_pending", missing: "gap_missing", conflict: "gap_conflict", filled: "gap_missing" } as const;
+    const items: TimelineItem[] = this.d.store.gapsOf(turn).map((g: GapRecord) => ({
+      id: `gap.${g.kind}.${g.fromSeq}.${g.turnId}`,
+      type: "error",
+      ts: turn.endedAt,
+      status: status[g.state],
+      text: g.kind === "mark" ? `the end of turn ${g.turnId} was lost: ${g.reason}`
+        : g.state === "pending" ? `rows ${g.fromSeq}-${g.toSeq} have not arrived`
+        : g.state === "conflict" ? `row ${g.fromSeq} came with other content than the stored row`
+        : `rows ${g.fromSeq}-${g.toSeq} are gone: ${g.reason}`,
+    }));
+    for (const r of rows) {
+      if (r.kind === "skipped" && r.seq > turn.startSeq) items.push({ id: `gap.skipped.${r.seq}`, type: "error", ts: r.t, status: "gap_missing", text: `row ${r.seq} is gone: invalid_row` });
+    }
+    return items;
   }
 
   // ── background drain ─────────────────────────────────────────────────────────────────────────
@@ -529,7 +893,7 @@ export class DeviceCaptureService {
     while (this.drainRun) await this.drainRun;
   }
 
-  private async writeL0(turn: TurnRecord, without: Map<string, { userId: string; reason: string; turns: number }>): Promise<boolean> {
+  private async writeL0(turn: TurnRecord, without: Map<string, { userId: string; reason: string; turns: number }>): Promise<boolean | string> {
     const key = turnKey(turn);
     if (this.inFlight.has(key)) return false;
     this.inFlight.add(key);
@@ -553,7 +917,8 @@ export class DeviceCaptureService {
     return earlier.length > 0 ? [...earlier, ...turnRows] : turnRows;
   }
 
-  private async writeL0Once(turn: TurnRecord, without: Map<string, { userId: string; reason: string; turns: number }>): Promise<boolean> {
+  /** True when the turn's L0 is written; the reason when it cannot be now; false when it is left for the next pass (reopened meanwhile). */
+  private async writeL0Once(turn: TurnRecord, without: Map<string, { userId: string; reason: string; turns: number }>): Promise<boolean | string> {
     const { store, sink } = this.d;
     // Another caller may have finished this turn since the list was read.
     if (store.isL0Done(turn)) return false;
@@ -564,7 +929,7 @@ export class DeviceCaptureService {
       const n = without.get(`${turn.userId}\u0000${reason}`) ?? { userId: turn.userId, reason, turns: 0 };
       n.turns += 1;
       without.set(`${turn.userId}\u0000${reason}`, n);
-      return false;
+      return `no L0 identity: ${reason}`;
     }
     // A checked task of the turn is its task; a turn without one carries no task.
     const identity = { ...who.identity, taskId: turn.taskId ?? DEFAULT_TASK_SENTINEL };
@@ -577,24 +942,26 @@ export class DeviceCaptureService {
         messages.push({ role: "user", content: human });
       } else if (item.type === "assistant_message" && item.text.trim()) messages.push({ role: "assistant", content: item.text });
     }
+    const ids = messages.map((_, i) => l0Id(turn.deviceId, turn.streamId, turn.sessionId, turn.turnId, i));
     if (messages.length > 0) {
       const base = turn.endedAt - messages.length;
       await sink.upsert(
         messages.map((m, i) => ({
-          id: l0Id(turn.deviceId, turn.streamId, turn.sessionId, turn.turnId, i),
+          id: ids[i]!,
           sessionKey: turn.sessionId, sessionId: turn.sessionId, teamId: identity.teamId, userId: turn.userId, agentId: identity.agentId, taskId: identity.taskId,
           role: m.role, messageText: m.content, recordedAt: new Date(base + i).toISOString(), timestamp: base + i,
           ...(turn.project ? { projectKey: turn.project.key, projectHash: turn.project.hash, ...(turn.project.name ? { projectName: turn.project.name } : {}) } : {}),
         })),
       );
     }
+    // A write after a fill can hold fewer messages than the one before: the rows of the old write that the new one lacks go.
+    const keep = new Set(ids);
+    const stale = store.l0IdsOfTurn(turn).filter((id) => !keep.has(id));
+    if (stale.length > 0) await sink.deleteIds(stale);
     const total = messages.filter((m) => m.role === "user").length;
     // A late reply that reopened the turn meanwhile leaves it pending: the next pass writes it with the reply.
-    if (!store.setL0(turn, messages.map((_, i) => l0Id(turn.deviceId, turn.streamId, turn.sessionId, turn.turnId, i)), total)) return false;
-    // A turn written again (a late reply reopened it) tells the pipeline only the rounds it did not tell before.
-    const rounds = total - turn.l0Rounds;
-    if (rounds > 0) await this.d.afterL0?.({ sessionId: turn.sessionId, teamId: identity.teamId, agentId: identity.agentId, userId: turn.userId, rounds }).catch(() => undefined);
-    return true;
+    // The rounds this write adds are queued for L1 in the same step as the turn's state, and told to the pipeline afterwards in turn order.
+    return store.setL0(turn, ids, total, { stale, notice: this.d.afterL0 ? { teamId: identity.teamId, agentId: identity.agentId } : undefined });
   }
 
   // ── Langfuse export ──────────────────────────────────────────────────────────────────────────
@@ -617,38 +984,47 @@ export class DeviceCaptureService {
       if (this.d.now() < this.langfuseBlockedUntil) return;
       let tried = 0;
       let bytes = 0;
-      for (const turn of store.turnsWithoutLangfuse(LANGFUSE_PASS_TURNS, this.d.now())) {
+      let halted = false;
+      await this.eachHead("langfuse", (o) => store.headTurns("langfuse", HEAD_PAGE, { ...o, now: this.d.now() }), async (turn) => {
+        if (tried >= LANGFUSE_PASS_TURNS) {
+          halted = true;
+          return false;
+        }
         let json: string;
         try {
           json = (await buildTurnPayload(turn, groupByExchange(await this.rowsForTurn(turn)))).json;
         } catch (e) {
           // Rows that cannot be opened stay unreadable: it counts like a refusal.
-          this.refused(turn, 0, `unreadable: ${(e as Error).name}`);
-          continue;
+          return this.refused(turn, 0, `unreadable: ${(e as Error).name}`);
         }
-        if (tried > 0 && bytes + json.length > LANGFUSE_PASS_BYTES) break;
+        if (tried > 0 && bytes + json.length > LANGFUSE_PASS_BYTES) {
+          halted = true;
+          return false;
+        }
         tried += 1;
         bytes += json.length;
         const r = await sender.send(json);
-        if (r.outcome === "sent") store.setLangfuseDone(turn);
-        else if (r.outcome === "permanent") this.refused(turn, json.length, `HTTP ${r.status}`);
-        else {
-          // Langfuse is down or the keys are wrong: nothing is lost, the turn waits and no try is counted.
-          const next = this.d.now() + LANGFUSE_BACKOFF_MS;
-          store.deferLangfuse(turn, next);
-          this.langfuseBlockedUntil = next;
-          log.warn(`device-capture: Langfuse export waits (${r.status ? `HTTP ${r.status}` : (r.error ?? "error")})`);
-          break;
-        }
-      }
+        if (r.outcome === "sent") return (store.setLangfuseDone(turn), true);
+        if (r.outcome === "permanent") return this.refused(turn, json.length, `HTTP ${r.status}`);
+        // Langfuse is down or the keys are wrong: nothing is lost, the turn waits, no try is counted, and the stream waits with it.
+        const next = this.d.now() + LANGFUSE_BACKOFF_MS;
+        store.deferLangfuse(turn, next);
+        this.langfuseBlockedUntil = next;
+        halted = true;
+        log.warn(`device-capture: Langfuse export waits (${r.status ? `HTTP ${r.status}` : (r.error ?? "error")})`);
+        return `Langfuse unavailable: ${r.status ? `HTTP ${r.status}` : (r.error ?? "error")}`;
+      }, { skip: new Set(), halt: () => halted });
     } catch (e) {
       log.warn(`device-capture: Langfuse export failed: ${(e as Error).name}`);
     }
   }
 
-  private refused(turn: TurnRecord, size: number, why: string): void {
+  /** A refusal counts a try. The last one ends the turn in place (true), so the turns behind it go on; before that it blocks its stream. */
+  private refused(turn: TurnRecord, size: number, why: string): boolean | string {
     const tries = this.d.store.addLangfuseTry(turn);
-    if (tries >= LANGFUSE_MAX_TRIES) this.d.log.warn(`device-capture: Langfuse refused turn ${turn.turnId} ${tries} times (${why}, ${size} bytes); it is not sent again`);
+    if (tries < LANGFUSE_MAX_TRIES) return `Langfuse refused: ${why}`;
+    this.d.log.warn(`device-capture: Langfuse refused turn ${turn.turnId} ${tries} times (${why}, ${size} bytes); it is not sent again`);
+    return true;
   }
 
   // ── reads: the owner's ───────────────────────────────────────────────────────────────────────
@@ -727,6 +1103,7 @@ export class DeviceCaptureService {
       }
       rows += store.deleteRowsBefore(cutoff);
       store.deleteBatchesBefore(cutoff);
+      store.deleteGapsAndPiecesBefore(cutoff);
       store.deletePartsBefore(this.d.now() - PART_TTL_MS);
       if (turns > 0 || rows > 0) this.d.log.info(`device-capture: retention removed ${turns} turns and ${rows} rows`);
       return { turns, rows, ok: true };
@@ -742,17 +1119,16 @@ export class DeviceCaptureService {
     tick();
     this.timer = setInterval(tick, everyMs);
     this.timer.unref?.();
-    if (this.d.langfuse) {
-      // Turns that no upload comes to send still go up.
-      this.langfuseTimer = setInterval(() => this.requestDrain(), LANGFUSE_TICK_MS);
-      this.langfuseTimer.unref?.();
-    }
+    // Work that a block held back (no identity yet, Langfuse down, a busy store) runs again with no upload to ask for it.
+    this.tickTimer = setInterval(() => this.requestDrain(), DRAIN_TICK_MS);
+    this.tickTimer.unref?.();
   }
 
   stop(): void {
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
-    if (this.langfuseTimer) clearInterval(this.langfuseTimer);
-    this.langfuseTimer = undefined;
+    if (this.tickTimer) clearInterval(this.tickTimer);
+    this.tickTimer = undefined;
+    void this.buffer.close().catch(() => undefined);
   }
 }

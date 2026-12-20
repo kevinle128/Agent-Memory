@@ -198,7 +198,7 @@ describe("capture ingest", () => {
     expect(l0Texts(h.l0)).toEqual(["assistant:A big bird.", "user:what is a pelican?"]);
     const record = [...h.l0.values()][0]!;
     expect(record).toMatchObject({ sessionKey: "sess-ag1", sessionId: "sess-ag1", teamId: "team-1", agentId: "agent-1", taskId: "default", userId: "user-a" });
-    expect(h.notified).toEqual([{ sessionId: "sess-ag1", teamId: "team-1", agentId: "agent-1", userId: "user-a", rounds: 1 }]);
+    expect(h.notified).toEqual([{ sessionId: "sess-ag1", teamId: "team-1", agentId: "agent-1", userId: "user-a", rounds: 1, key: "capture:dev-a:s1:t1:1" }]);
   });
 
   it("stores a captured row as gzip of its JSON", async () => {
@@ -550,7 +550,7 @@ describe("stream rule", () => {
     await h.service.ingest(A, { ...batch("b3", 4, 6, []), turns: "x" as never }).catch(() => undefined);
     expect(h.logs).toContain("device-capture: gap device=dev-a stream=s1 batch=b2 through=3");
     expect(h.logs).toContain("device-capture: refused device=dev-a stream=s1 batch=b3 reason=turns");
-    expect(h.logs.some((l) => /^device-capture: stored batch device=dev-a stream=s1 range=1-3 rows=3 marks=0 through=3 completed=0 ms=\d+$/.test(l))).toBe(true);
+    expect(h.logs.some((l) => /^device-capture: stored batch device=dev-a stream=s1 via=socket range=1-3 rows=3 marks=0 through=3 completed=0 ms=\d+$/.test(l))).toBe(true);
   });
 
   it("a lost state file and another turn of a captured session keep both turns", async () => {
@@ -718,7 +718,7 @@ describe("the reply and the background drain", () => {
     expect(h.l0.size).toBe(0);
   });
 
-  it("200 turns that cannot be finished do not hide a later turn that can", async () => {
+  it("a turn that cannot be finished holds back the later turns of its own stream, however many", async () => {
     const h = setup();
     const write = h.sink.upsert.bind(h.sink);
     h.sink.upsert = async (records) => {
@@ -727,7 +727,8 @@ describe("the reply and the background drain", () => {
     };
     await h.replyOnly(A, turns(201));
     await h.service.settle();
-    expect([...h.l0.values()].map((r) => r.messageText).sort()).toEqual(["a200", "q200"]);
+    expect(h.l0.size).toBe(0);
+    expect(h.store.blockCount()).toBe(1);
   });
 
   it("the daily tick writes the L0 that waited", async () => {
@@ -778,12 +779,6 @@ describe("the reply and the background drain", () => {
     const big = 2 ** 53;
     const row = { ...claudeExchange(1, "ag1", "q", "a")[1]!, seq: big };
     await expect(h.service.ingest(A, batch("big", big, big, [row], [mark("t1", "ag1", big)]))).rejects.toMatchObject({ code: "bad_request" });
-  });
-
-  it("the batch log line carries the receive measurements when the HTTP layer gives them", async () => {
-    const h = setup();
-    await h.replyOnly(A, batch("b1", 1, 3, claudeExchange(1, "ag1", "q", "a")), { wireBytes: 10, decodedBytes: 40, receiveMs: 7 });
-    expect(h.logs.some((l) => / ms=\d+ bytes=10 decoded=40 receive_ms=7$/.test(l))).toBe(true);
   });
 });
 
@@ -852,7 +847,7 @@ describe("the timeline of a turn", () => {
     const before = itemsOfTurn(h, "user-a", "t1");
     h.store.close();
     const db = new DatabaseSync(h.file);
-    db.exec("DROP INDEX device_capture_turns_pending_timeline; ALTER TABLE device_capture_turns DROP COLUMN timeline_done; DROP TABLE device_capture_items");
+    db.exec("DROP INDEX device_capture_turns_pending_timeline; DROP INDEX device_capture_turns_waiting_timeline; ALTER TABLE device_capture_turns DROP COLUMN timeline_done; DROP TABLE device_capture_items");
     db.close();
     const store = new DeviceCaptureStore(h.file);
     store.init();
@@ -999,21 +994,20 @@ describe("values that go up as staged parts", () => {
     expect(staged(h)).toBe(0);
   }, 60_000);
 
-  it("a mark text of 200,000 CJK characters is stored exactly, and 200,001 is refused", async () => {
+  it("a mark text of 200,000 CJK characters is stored exactly, and so is one of 200,001, which has no character limit", async () => {
     const h = setup();
     const cjk = "漢".repeat(200_000);
     const ref = stage(h, 0, cjk);
     // The turn ended before the first row: its number is 0, and the first row follows in the next batch.
     await h.service.ingest(A, batch("b1", 1, 0, [], [mark("t1", "ag1", 0, { injected: { parts: ref } })]));
     await h.service.ingest(A, batch("b2", 1, 1, [bigRow(1, 1000)]));
-    const db = new DatabaseSync(h.file, { readOnly: true });
-    const turn = db.prepare("SELECT injected FROM device_capture_turns").get() as { injected: string };
-    db.close();
-    expect(turn.injected).toBe(cjk);
-    expect(storedBodies(h)).toHaveLength(1);
     const over = "漢".repeat(200_001);
-    expect(await code(h.service.ingest(A, batch("b3", 2, 1, [], [mark("t2", "ag1", 0, { injected: over })])))).toBe("bad_request");
-    expect(await code(h.service.ingest(A, batch("b4", 2, 1, [], [mark("t2", "ag1", 0, { injected: { parts: stage(h, 0, over, { upload: "up-2" }) } })])))).toBe("bad_request");
+    await h.service.ingest(A, batch("b3", 2, 1, [], [mark("t2", "ag1", 0, { injected: { parts: stage(h, 0, over, { upload: "up-2" }) } })]));
+    const db = new DatabaseSync(h.file, { readOnly: true });
+    const turns = db.prepare("SELECT turn_id, injected FROM device_capture_turns ORDER BY turn_id").all() as { turn_id: string; injected: string }[];
+    db.close();
+    expect(turns.map((t) => t.injected)).toEqual([cjk, over]);
+    expect(storedBodies(h)).toHaveLength(1);
   });
 
   it("a part that is put twice is kept once, and the row is stored once", async () => {
@@ -1068,12 +1062,11 @@ describe("values that go up as staged parts", () => {
     expect((await h.service.ingest(A, batch("b2", 1, 1, [rowRef(1, stage(h, 1, text, { upload: "up-max" }))]))).stored).toBe(1);
   }, 120_000);
 
-  it("a batch with two references or with a reference and a large request is refused and nothing is deleted", async () => {
+  it("a batch with two references is refused and nothing is deleted", async () => {
     const h = setup();
     const r1 = stage(h, 1, JSON.stringify(bigRow(1, 1000)), { upload: "up-1" });
     const r2 = stage(h, 2, JSON.stringify(bigRow(2, 1000)), { upload: "up-2" });
     expect(await code(h.service.ingest(A, batch("b1", 1, 2, [rowRef(1, r1), rowRef(2, r2)])))).toBe("bad_request");
-    expect(await code(h.service.ingest(A, batch("b2", 1, 1, [rowRef(1, r1)]), { wireBytes: 10, decodedBytes: 1024 * 1024 + 1, receiveMs: 1 }))).toBe("too_large");
     expect(staged(h)).toBe(r1.total + r2.total);
     expect(h.store.throughSeq(A.deviceId, "s1")).toBeNull();
   });

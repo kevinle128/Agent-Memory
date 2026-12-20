@@ -4,6 +4,7 @@
  */
 
 import { z } from "zod";
+import type { CaptureResult } from "../device-capture/service.js";
 
 const accountId = z.string().min(1).max(256);
 const version = z.number().int().min(0);
@@ -118,4 +119,6 @@ export type ServerMessage =
   | { type: "current-result"; accounts: Partial<Record<"claude" | "codex" | "agy", { account: string; email: string; version: number }>>; request_id?: string }
   /** The account this device uses is exhausted: ask `assign`. */
   | { type: "reassign"; tool: "claude" | "codex" | "agy"; account: string; reset_at: number }
+  /** The one reply to a binary capture message (see `device-capture/service.ts`). */
+  | CaptureResult
   | { type: "error"; reason: string };
