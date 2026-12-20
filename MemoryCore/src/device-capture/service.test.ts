@@ -198,7 +198,7 @@ describe("capture ingest", () => {
     expect(l0Texts(h.l0)).toEqual(["assistant:A big bird.", "user:what is a pelican?"]);
     const record = [...h.l0.values()][0]!;
     expect(record).toMatchObject({ sessionKey: "sess-ag1", sessionId: "sess-ag1", teamId: "team-1", agentId: "agent-1", taskId: "default", userId: "user-a" });
-    expect(h.notified).toEqual([{ sessionId: "sess-ag1", teamId: "team-1", agentId: "agent-1", userId: "user-a", rounds: 1 }]);
+    expect(h.notified).toEqual([{ sessionId: "sess-ag1", teamId: "team-1", agentId: "agent-1", userId: "user-a", rounds: 1, key: "capture:dev-a:s1:t1:1" }]);
   });
 
   it("stores a captured row as gzip of its JSON", async () => {
@@ -718,7 +718,7 @@ describe("the reply and the background drain", () => {
     expect(h.l0.size).toBe(0);
   });
 
-  it("200 turns that cannot be finished do not hide a later turn that can", async () => {
+  it("a turn that cannot be finished holds back the later turns of its own stream, however many", async () => {
     const h = setup();
     const write = h.sink.upsert.bind(h.sink);
     h.sink.upsert = async (records) => {
@@ -727,7 +727,8 @@ describe("the reply and the background drain", () => {
     };
     await h.replyOnly(A, turns(201));
     await h.service.settle();
-    expect([...h.l0.values()].map((r) => r.messageText).sort()).toEqual(["a200", "q200"]);
+    expect(h.l0.size).toBe(0);
+    expect(h.store.blockCount()).toBe(1);
   });
 
   it("the daily tick writes the L0 that waited", async () => {
@@ -852,7 +853,7 @@ describe("the timeline of a turn", () => {
     const before = itemsOfTurn(h, "user-a", "t1");
     h.store.close();
     const db = new DatabaseSync(h.file);
-    db.exec("DROP INDEX device_capture_turns_pending_timeline; ALTER TABLE device_capture_turns DROP COLUMN timeline_done; DROP TABLE device_capture_items");
+    db.exec("DROP INDEX device_capture_turns_pending_timeline; DROP INDEX device_capture_turns_waiting_timeline; ALTER TABLE device_capture_turns DROP COLUMN timeline_done; DROP TABLE device_capture_items");
     db.close();
     const store = new DeviceCaptureStore(h.file);
     store.init();

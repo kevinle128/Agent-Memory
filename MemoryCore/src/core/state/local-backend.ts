@@ -37,6 +37,8 @@ interface ConsumeWaiter {
   timer: ReturnType<typeof setTimeout>;
 }
 
+const CAPTURE_KEY_TTL_MS = 7 * 86_400_000;
+
 export class LocalStateBackend implements IStateBackend {
   private sessionStates = new Map<string, PipelineSessionState>();
   private buffers = new Map<string, string[]>();
@@ -45,6 +47,8 @@ export class LocalStateBackend implements IStateBackend {
   private pendingTasks = new Map<string, PendingTask>();
   private nextTaskMessageId = 1;
   private locks = new Map<string, { ownerId: string; expireAt: number }>();
+  /** Idempotency keys of capture calls, with the time they stop counting. */
+  private captureKeys = new Map<string, number>();
   private consumeWaiters: ConsumeWaiter[] = [];
   private onTimerExpired?: (entry: TimerEntry) => void;
   private destroyed = false;
@@ -308,7 +312,16 @@ export class LocalStateBackend implements IStateBackend {
   // ═══ Atomic Capture ═══
 
   async captureAtomic(params: CaptureAtomicParams): Promise<CaptureAtomicResult> {
-    const { instanceId, sessionId, teamId, agentId, messageJson, threshold, fireAtMs, timerMember, taskPayload, nowMs, rounds } = params;
+    const { instanceId, sessionId, teamId, agentId, messageJson, threshold, fireAtMs, timerMember, taskPayload, nowMs, rounds, idempotencyKey } = params;
+
+    // Checked and recorded before any await: the key and the count belong to one step of the event loop.
+    if (idempotencyKey) {
+      for (const [k, until] of this.captureKeys) if (until <= nowMs) this.captureKeys.delete(k);
+      if (this.captureKeys.has(idempotencyKey)) {
+        return { triggered: false, conversationCount: this.sessionStates.get(this.k(instanceId, sessionId, teamId, agentId))?.conversation_count ?? 0, duplicate: true };
+      }
+      this.captureKeys.set(idempotencyKey, nowMs + CAPTURE_KEY_TTL_MS);
+    }
 
     if (messageJson) {
       await this.appendBuffer(instanceId, sessionId, messageJson, teamId, agentId);
@@ -392,6 +405,7 @@ export class LocalStateBackend implements IStateBackend {
     this.taskQueue = [];
     this.pendingTasks.clear();
     this.locks.clear();
+    this.captureKeys.clear();
   }
 
   getSnapshot() {

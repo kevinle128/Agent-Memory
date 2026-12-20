@@ -19,7 +19,7 @@ import type { IdentityResult, TaskClaim } from "./identity.js";
 import type { Provisioner } from "./default-agent.js";
 import { readScope, type ReadAccessDeps, type ReadScope, type Viewer } from "./read-access.js";
 import { DEFAULT_TASK_SENTINEL } from "../metadata/types.js";
-import { DeviceCaptureStore, LANGFUSE_MAX_TRIES, packRow, type CaptureRow, type CaptureTurnMark, type GapRecord, type LostMark, type PartsRef, type TurnRecord } from "./store.js";
+import { DeviceCaptureStore, LANGFUSE_MAX_TRIES, packRow, type CaptureRow, type CaptureTurnMark, type GapRecord, type LostMark, type PartsRef, type StreamRef, type TurnRecord } from "./store.js";
 
 export type { CaptureRow, CaptureTurnMark, LostMark, PartsRef } from "./store.js";
 
@@ -114,8 +114,11 @@ export interface DeviceCaptureDeps {
   checkTask?(claim: TaskClaim): Promise<{ taskId: string | null; teamId: string | null; refused: boolean }>;
   /** Makes the default agents that the turns of an upload need; it gets the uploader's key for the call only. */
   provisioner?: Provisioner;
-  /** After the L0 of a turn is written: the pipeline of L1 extraction is told, as for any other L0 write. `rounds` counts only the new ones. */
-  afterL0?(info: { sessionId: string; teamId: string; agentId: string; userId: string; rounds: number }): Promise<void>;
+  /**
+   * After the L0 of a turn is written: the pipeline of L1 extraction is told, as for any other L0 write. `rounds` counts only the new ones.
+   * `key` names this notice and never changes between tries: the pipeline counts a key once, so a notice sent again after a crash adds nothing.
+   */
+  afterL0?(info: { sessionId: string; teamId: string; agentId: string; userId: string; rounds: number; key: string }): Promise<void>;
   now(): number;
   log: { info(msg: string): void; warn(msg: string): void };
   /** Turns per retention step (1000). */
@@ -136,7 +139,13 @@ const LANGFUSE_PASS_TURNS = 50;
 const LANGFUSE_PASS_BYTES = 32 * 1024 * 1024;
 /** After Langfuse could not be reached, no pass asks it again for this long. */
 const LANGFUSE_BACKOFF_MS = 2 * 60_000;
-const LANGFUSE_TICK_MS = 5 * 60_000;
+/** The drain asks again this often with no upload: it retries what a block held back and has no part in the rule for holes. */
+const DRAIN_TICK_MS = 60_000;
+/** A blocked stream is logged when it first blocks and then once per this time. */
+const BLOCK_LOG_EVERY_MS = 3_600_000;
+/** Streams read per page of heads, and turns of one stream a round runs before the next stream gets its turn. */
+const HEAD_PAGE = 200;
+const HEAD_SLICE = 20;
 /** One answer of history or export stays under this many bytes (the first turn goes whole, however large). */
 const MAX_REPLY_BYTES = 8 * 1024 * 1024;
 
@@ -247,7 +256,9 @@ export class DeviceCaptureService {
   private timer: NodeJS.Timeout | undefined;
   /** Turns whose L0 is being written now: a second writer (an upload, the retry tick) skips them. */
   private readonly inFlight = new Set<string>();
-  private langfuseTimer: NodeJS.Timeout | undefined;
+  private tickTimer: NodeJS.Timeout | undefined;
+  /** When each blocked stream and step was last logged (memory only: a restart logs the block again once). */
+  private readonly blockLogged = new Map<string, number>();
   /** The pass that runs now: a second ask joins it instead of starting another. */
   private langfuseRun: Promise<void> | undefined;
   private langfuseBlockedUntil = 0;
@@ -441,8 +452,15 @@ export class DeviceCaptureService {
     } catch (e) {
       // Content that differs from what is stored stays out; its gap item says so. Anything else is tried again from a resend.
       if (e instanceof CaptureError && e.code === "conflict") {
-        store.deletePiece(dev, st, pieceId);
+        // Its range becomes a pending gap, so the loss shows and the pieces behind it are not held for rows that will never match.
+        const skipped = store.skipPiece({ deviceId: dev, streamId: st, pieceId, reason: "conflict", now: this.d.now() });
         await this.buffer.del(key);
+        for (const ev of store.takeEvents()) log.info(ev);
+        if (skipped) {
+          log.warn(`device-capture: a waiting batch differs from the stored rows ${named} range=${skipped.from}-${skipped.to}`);
+          this.queueJobs(device, caller, skipped.completed);
+          this.requestDrain();
+        }
         return true;
       }
       store.setPayload(dev, st, pieceId, false);
@@ -629,31 +647,99 @@ export class DeviceCaptureService {
   }
 
   /**
-   * Writes the L0 of complete turns that have none yet, one turn at a time with a yield in between, so a long backlog never
-   * blocks the event loop for more than one turn. A turn that cannot be finished now (no identity, a busy store) is paged
-   * past, so it never hides a later turn that can be. Returns how many turns it finished.
+   * Runs `run` on the first waiting turn of each stream, a few turns of a stream at a time, and goes round again while any stream
+   * moved on. A stream is read by its head only, so a turn never runs before an earlier one of its stream, and a blocked head
+   * holds back its own stream alone. Streams are paged by name, never by time: a blocked stream cannot hide a ready one.
+   * `run` answers true when the step is done for the turn, false to leave the stream for the next pass without a block, or
+   * the reason the head is blocked (a thrown error is a reason too). A head that did not finish is left out until the next pass (`skip`).
+   * Returns how many turns it finished.
+   */
+  private async eachHead<T extends StreamRef & { turnId: string }>(
+    step: string,
+    heads: (o: { after: StreamRef | null; stream?: StreamRef }) => T[],
+    run: (t: T) => Promise<boolean | string>,
+    o: { skip: Set<string>; halt?: () => boolean },
+  ): Promise<number> {
+    let done = 0;
+    for (let progress = 1; progress > 0 && !o.halt?.(); ) {
+      progress = 0;
+      for (let after: StreamRef | null = null; ; ) {
+        const page = heads({ after });
+        if (page.length === 0) break;
+        after = { deviceId: page.at(-1)!.deviceId, streamId: page.at(-1)!.streamId };
+        for (const first of page) {
+          const stream = { deviceId: first.deviceId, streamId: first.streamId };
+          const key = `${step}\u0000${stream.deviceId}\u0000${stream.streamId}`;
+          let turn: T | undefined = first;
+          for (let n = 0; turn && n < HEAD_SLICE && !o.skip.has(key) && !o.halt?.(); n++) {
+            let out: boolean | string;
+            try {
+              out = await run(turn);
+            } catch (e) {
+              out = (e as Error).name || "error";
+            }
+            await new Promise<void>((r) => setImmediate(r));
+            if (out === true) {
+              this.d.store.clearBlock(stream, step);
+              this.blockLogged.delete(key);
+              done += 1;
+              progress += 1;
+              turn = heads({ after: null, stream })[0];
+              continue;
+            }
+            o.skip.add(key);
+            if (typeof out === "string") this.noteBlock(step, turn, out);
+          }
+        }
+      }
+    }
+    return done;
+  }
+
+  /** A head that could not go on is recorded, and logged at the first failure and once per hour after that. */
+  private noteBlock(step: string, turn: StreamRef & { turnId: string }, reason: string): void {
+    const now = this.d.now();
+    const b = this.d.store.recordBlock({ deviceId: turn.deviceId, streamId: turn.streamId, step, turnId: turn.turnId, reason, now });
+    const key = `${step}\u0000${turn.deviceId}\u0000${turn.streamId}`;
+    const last = this.blockLogged.get(key);
+    if (last !== undefined && now - last < BLOCK_LOG_EVERY_MS) return;
+    this.blockLogged.set(key, now);
+    this.d.log.warn(`device-capture: stream blocked device=${turn.deviceId} stream=${turn.streamId} turn=${turn.turnId} step=${step} since=${new Date(b.since).toISOString()} tries=${b.tries} reason=${reason}`);
+  }
+
+  /**
+   * Finishes the L0 of complete turns, each stream in turn order, one turn at a time with a yield in between, so a long backlog
+   * never blocks the event loop for more than one turn. A turn that cannot be finished now (no identity, a busy store) holds back
+   * only the turns after it in its own stream. Returns how many turns it finished.
    */
   async retryPending(): Promise<number> {
-    await this.buildTimelines();
-    await this.resolveTurns();
-    let done = 0;
-    let last: TurnRecord | null = null;
+    const skip = new Set<string>();
     const withoutIdentity = new Map<string, { userId: string; reason: string; turns: number }>();
     try {
-      for (;;) {
-        const page = this.d.store.turnsWithoutL0(200, last);
-        if (page.length === 0) break;
-        for (const turn of page) {
-          if (await this.writeL0(turn, withoutIdentity).catch((e: Error) => (this.d.log.warn(`device-capture: L0 of a turn failed: ${e.name}`), false))) done += 1;
-          await new Promise<void>((r) => setImmediate(r));
-        }
-        last = page.at(-1)!;
-      }
+      await this.buildTimelines(skip);
+      await this.resolveTurns(skip);
+      const { store } = this.d;
+      const done = await this.eachHead("l0", (o) => store.headTurns("l0", HEAD_PAGE, o), (turn) => this.writeL0(turn, withoutIdentity), { skip });
+      await this.sendNotices(skip);
+      return done;
     } finally {
       for (const n of withoutIdentity.values()) this.d.log.warn(`device-capture: no L0 identity user=${n.userId} reason=${n.reason} turns=${n.turns}`);
       this.identities.clear();
     }
-    return done;
+  }
+
+  /**
+   * Tells the L1 pipeline the rounds that each L0 write added, in turn order per stream. A notice is marked sent only after the
+   * pipeline took it, and carries a fixed key, so one that is sent again after a crash is counted once.
+   */
+  private sendNotices(skip: Set<string>): Promise<number> {
+    const { store, afterL0 } = this.d;
+    if (!afterL0) return Promise.resolve(0);
+    return this.eachHead("notice", (o) => store.nextNotices(HEAD_PAGE, o), async (n) => {
+      await afterL0({ sessionId: n.sessionId, teamId: n.teamId, agentId: n.agentId, userId: n.userId, rounds: n.rounds, key: `capture:${n.deviceId}:${n.streamId}:${n.turnId}:${n.roundTotal}` });
+      store.markNoticeSent(n);
+      return true;
+    }, { skip });
   }
 
   /** The identity of a user's turns, looked up once per user and task team in a pass. A failed lookup is not kept. */
@@ -669,33 +755,21 @@ export class DeviceCaptureService {
   }
 
   /**
-   * Sets the task and the team of every complete turn that has none, oldest first. The task is the mark's claim when the
-   * session was bound to it at the turn's end; otherwise there is none. A turn is done whatever the outcome, so a user with
-   * several teams is not looked at again. A lookup that fails stops the pass; the next drain starts there.
+   * Sets the task and the team of every complete turn that has none, each stream in turn order. The task is the mark's claim when
+   * the session was bound to it at the turn's end; otherwise there is none. A turn is done whatever the outcome, so a user with
+   * several teams is not looked at again. A lookup that fails blocks its own stream; the next drain starts there.
    */
-  async resolveTurns(): Promise<number> {
-    const { store, log } = this.d;
-    let resolved = 0;
+  async resolveTurns(skip = new Set<string>()): Promise<number> {
+    const { store } = this.d;
     const refused = new Map<string, number>();
     try {
-      for (;;) {
-        const page = store.turnsWithoutResolve(200);
-        if (page.length === 0) break;
-        for (const turn of page) {
-          try {
-            if ((await this.resolveTurn(turn)).refused) refused.set(turn.userId, (refused.get(turn.userId) ?? 0) + 1);
-          } catch (e) {
-            log.warn(`device-capture: task of a turn failed: ${(e as Error).name}`);
-            return resolved;
-          }
-          resolved += 1;
-          await new Promise<void>((r) => setImmediate(r));
-        }
-      }
+      return await this.eachHead("task", (o) => store.headTurns("task", HEAD_PAGE, o), async (turn) => {
+        if ((await this.resolveTurn(turn)).refused) refused.set(turn.userId, (refused.get(turn.userId) ?? 0) + 1);
+        return true;
+      }, { skip });
     } finally {
-      for (const [userId, n] of refused) log.warn(`device-capture: task claim not accepted user=${userId} reason=task_not_bound turns=${n}`);
+      for (const [userId, n] of refused) this.d.log.warn(`device-capture: task claim not accepted user=${userId} reason=task_not_bound turns=${n}`);
     }
-    return resolved;
   }
 
   private async resolveTurn(turn: TurnRecord): Promise<{ refused: boolean }> {
@@ -734,28 +808,17 @@ export class DeviceCaptureService {
   }
 
   /**
-   * Builds the timeline of every complete turn that has none, one turn at a time with a yield in between. A key's turns go in
-   * order. A read error on the rows of a turn stores an unreadable item for it, so it does not hold back the turns behind it;
-   * a failed write stops the pass (the next drain starts there). Returns how many turns it built.
+   * Builds the timeline of every complete turn that has none, each stream in turn order, one turn at a time with a yield in
+   * between. A read error on the rows of a turn stores an unreadable item for it, so it does not hold back the turns behind it;
+   * a failed write blocks its own stream (the next drain starts there). Returns how many turns it built.
    */
-  async buildTimelines(): Promise<number> {
+  async buildTimelines(skip = new Set<string>()): Promise<number> {
     const { store, log } = this.d;
-    let built = 0;
     let failed = 0;
-    for (;;) {
-      const page = store.turnsWithoutTimeline(200);
-      if (page.length === 0) break;
-      for (const turn of page) {
-        try {
-          failed += await this.buildTimelineOf(turn);
-        } catch (e) {
-          log.warn(`device-capture: timeline of a turn failed: ${(e as Error).name}`);
-          return built;
-        }
-        built += 1;
-        await new Promise<void>((r) => setImmediate(r));
-      }
-    }
+    const built = await this.eachHead("timeline", (o) => store.headTurns("timeline", HEAD_PAGE, o), async (turn) => {
+      failed += await this.buildTimelineOf(turn);
+      return true;
+    }, { skip });
     if (built > 0) log.info(`device-capture: timelines built=${built} unreadable_requests=${failed}`);
     return built;
   }
@@ -841,7 +904,7 @@ export class DeviceCaptureService {
     while (this.drainRun) await this.drainRun;
   }
 
-  private async writeL0(turn: TurnRecord, without: Map<string, { userId: string; reason: string; turns: number }>): Promise<boolean> {
+  private async writeL0(turn: TurnRecord, without: Map<string, { userId: string; reason: string; turns: number }>): Promise<boolean | string> {
     const key = turnKey(turn);
     if (this.inFlight.has(key)) return false;
     this.inFlight.add(key);
@@ -865,7 +928,8 @@ export class DeviceCaptureService {
     return earlier.length > 0 ? [...earlier, ...turnRows] : turnRows;
   }
 
-  private async writeL0Once(turn: TurnRecord, without: Map<string, { userId: string; reason: string; turns: number }>): Promise<boolean> {
+  /** True when the turn's L0 is written; the reason when it cannot be now; false when it is left for the next pass (reopened meanwhile). */
+  private async writeL0Once(turn: TurnRecord, without: Map<string, { userId: string; reason: string; turns: number }>): Promise<boolean | string> {
     const { store, sink } = this.d;
     // Another caller may have finished this turn since the list was read.
     if (store.isL0Done(turn)) return false;
@@ -876,7 +940,7 @@ export class DeviceCaptureService {
       const n = without.get(`${turn.userId}\u0000${reason}`) ?? { userId: turn.userId, reason, turns: 0 };
       n.turns += 1;
       without.set(`${turn.userId}\u0000${reason}`, n);
-      return false;
+      return `no L0 identity: ${reason}`;
     }
     // A checked task of the turn is its task; a turn without one carries no task.
     const identity = { ...who.identity, taskId: turn.taskId ?? DEFAULT_TASK_SENTINEL };
@@ -889,24 +953,26 @@ export class DeviceCaptureService {
         messages.push({ role: "user", content: human });
       } else if (item.type === "assistant_message" && item.text.trim()) messages.push({ role: "assistant", content: item.text });
     }
+    const ids = messages.map((_, i) => l0Id(turn.deviceId, turn.streamId, turn.sessionId, turn.turnId, i));
     if (messages.length > 0) {
       const base = turn.endedAt - messages.length;
       await sink.upsert(
         messages.map((m, i) => ({
-          id: l0Id(turn.deviceId, turn.streamId, turn.sessionId, turn.turnId, i),
+          id: ids[i]!,
           sessionKey: turn.sessionId, sessionId: turn.sessionId, teamId: identity.teamId, userId: turn.userId, agentId: identity.agentId, taskId: identity.taskId,
           role: m.role, messageText: m.content, recordedAt: new Date(base + i).toISOString(), timestamp: base + i,
           ...(turn.project ? { projectKey: turn.project.key, projectHash: turn.project.hash, ...(turn.project.name ? { projectName: turn.project.name } : {}) } : {}),
         })),
       );
     }
+    // A write after a fill can hold fewer messages than the one before: the rows of the old write that the new one lacks go.
+    const keep = new Set(ids);
+    const stale = store.l0IdsOfTurn(turn).filter((id) => !keep.has(id));
+    if (stale.length > 0) await sink.deleteIds(stale);
     const total = messages.filter((m) => m.role === "user").length;
     // A late reply that reopened the turn meanwhile leaves it pending: the next pass writes it with the reply.
-    if (!store.setL0(turn, messages.map((_, i) => l0Id(turn.deviceId, turn.streamId, turn.sessionId, turn.turnId, i)), total)) return false;
-    // A turn written again (a late reply reopened it) tells the pipeline only the rounds it did not tell before.
-    const rounds = total - turn.l0Rounds;
-    if (rounds > 0) await this.d.afterL0?.({ sessionId: turn.sessionId, teamId: identity.teamId, agentId: identity.agentId, userId: turn.userId, rounds }).catch(() => undefined);
-    return true;
+    // The rounds this write adds are queued for L1 in the same step as the turn's state, and told to the pipeline afterwards in turn order.
+    return store.setL0(turn, ids, total, { stale, notice: this.d.afterL0 ? { teamId: identity.teamId, agentId: identity.agentId } : undefined });
   }
 
   // ── Langfuse export ──────────────────────────────────────────────────────────────────────────
@@ -929,38 +995,47 @@ export class DeviceCaptureService {
       if (this.d.now() < this.langfuseBlockedUntil) return;
       let tried = 0;
       let bytes = 0;
-      for (const turn of store.turnsWithoutLangfuse(LANGFUSE_PASS_TURNS, this.d.now())) {
+      let halted = false;
+      await this.eachHead("langfuse", (o) => store.headTurns("langfuse", HEAD_PAGE, { ...o, now: this.d.now() }), async (turn) => {
+        if (tried >= LANGFUSE_PASS_TURNS) {
+          halted = true;
+          return false;
+        }
         let json: string;
         try {
           json = (await buildTurnPayload(turn, groupByExchange(await this.rowsForTurn(turn)))).json;
         } catch (e) {
           // Rows that cannot be opened stay unreadable: it counts like a refusal.
-          this.refused(turn, 0, `unreadable: ${(e as Error).name}`);
-          continue;
+          return this.refused(turn, 0, `unreadable: ${(e as Error).name}`);
         }
-        if (tried > 0 && bytes + json.length > LANGFUSE_PASS_BYTES) break;
+        if (tried > 0 && bytes + json.length > LANGFUSE_PASS_BYTES) {
+          halted = true;
+          return false;
+        }
         tried += 1;
         bytes += json.length;
         const r = await sender.send(json);
-        if (r.outcome === "sent") store.setLangfuseDone(turn);
-        else if (r.outcome === "permanent") this.refused(turn, json.length, `HTTP ${r.status}`);
-        else {
-          // Langfuse is down or the keys are wrong: nothing is lost, the turn waits and no try is counted.
-          const next = this.d.now() + LANGFUSE_BACKOFF_MS;
-          store.deferLangfuse(turn, next);
-          this.langfuseBlockedUntil = next;
-          log.warn(`device-capture: Langfuse export waits (${r.status ? `HTTP ${r.status}` : (r.error ?? "error")})`);
-          break;
-        }
-      }
+        if (r.outcome === "sent") return (store.setLangfuseDone(turn), true);
+        if (r.outcome === "permanent") return this.refused(turn, json.length, `HTTP ${r.status}`);
+        // Langfuse is down or the keys are wrong: nothing is lost, the turn waits, no try is counted, and the stream waits with it.
+        const next = this.d.now() + LANGFUSE_BACKOFF_MS;
+        store.deferLangfuse(turn, next);
+        this.langfuseBlockedUntil = next;
+        halted = true;
+        log.warn(`device-capture: Langfuse export waits (${r.status ? `HTTP ${r.status}` : (r.error ?? "error")})`);
+        return `Langfuse unavailable: ${r.status ? `HTTP ${r.status}` : (r.error ?? "error")}`;
+      }, { skip: new Set(), halt: () => halted });
     } catch (e) {
       log.warn(`device-capture: Langfuse export failed: ${(e as Error).name}`);
     }
   }
 
-  private refused(turn: TurnRecord, size: number, why: string): void {
+  /** A refusal counts a try. The last one ends the turn in place (true), so the turns behind it go on; before that it blocks its stream. */
+  private refused(turn: TurnRecord, size: number, why: string): boolean | string {
     const tries = this.d.store.addLangfuseTry(turn);
-    if (tries >= LANGFUSE_MAX_TRIES) this.d.log.warn(`device-capture: Langfuse refused turn ${turn.turnId} ${tries} times (${why}, ${size} bytes); it is not sent again`);
+    if (tries < LANGFUSE_MAX_TRIES) return `Langfuse refused: ${why}`;
+    this.d.log.warn(`device-capture: Langfuse refused turn ${turn.turnId} ${tries} times (${why}, ${size} bytes); it is not sent again`);
+    return true;
   }
 
   // ── reads: the owner's ───────────────────────────────────────────────────────────────────────
@@ -1039,6 +1114,7 @@ export class DeviceCaptureService {
       }
       rows += store.deleteRowsBefore(cutoff);
       store.deleteBatchesBefore(cutoff);
+      store.deleteGapsAndPiecesBefore(cutoff);
       store.deletePartsBefore(this.d.now() - PART_TTL_MS);
       if (turns > 0 || rows > 0) this.d.log.info(`device-capture: retention removed ${turns} turns and ${rows} rows`);
       return { turns, rows, ok: true };
@@ -1054,18 +1130,16 @@ export class DeviceCaptureService {
     tick();
     this.timer = setInterval(tick, everyMs);
     this.timer.unref?.();
-    if (this.d.langfuse) {
-      // Turns that no upload comes to send still go up.
-      this.langfuseTimer = setInterval(() => this.requestDrain(), LANGFUSE_TICK_MS);
-      this.langfuseTimer.unref?.();
-    }
+    // Work that a block held back (no identity yet, Langfuse down, a busy store) runs again with no upload to ask for it.
+    this.tickTimer = setInterval(() => this.requestDrain(), DRAIN_TICK_MS);
+    this.tickTimer.unref?.();
   }
 
   stop(): void {
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
-    if (this.langfuseTimer) clearInterval(this.langfuseTimer);
-    this.langfuseTimer = undefined;
+    if (this.tickTimer) clearInterval(this.tickTimer);
+    this.tickTimer = undefined;
     void this.buffer.close().catch(() => undefined);
   }
 }

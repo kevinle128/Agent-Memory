@@ -96,11 +96,18 @@ export interface CaptureAtomicParams {
   nowMs: number;
   /** 本次增加的对话轮数（每个 role=user 的消息算一轮）。默认 1。 */
   rounds: number;
+  /**
+   * A call that repeats a key the backend has seen counts nothing, atomically with the count. Keys are kept for 7 days.
+   * Callers that can be retried after a crash pass one; without it nothing changes.
+   */
+  idempotencyKey?: string;
 }
 
 export interface CaptureAtomicResult {
   triggered: boolean;
   conversationCount: number;
+  /** True when `idempotencyKey` was seen before: nothing was counted. */
+  duplicate?: boolean;
 }
 
 // ============================

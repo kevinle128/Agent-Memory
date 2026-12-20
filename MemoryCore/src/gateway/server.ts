@@ -963,8 +963,8 @@ export class TdaiGateway {
       resolveIdentity: (userId, taskTeamId) => identity.resolve(userId, taskTeamId),
       checkTask: (claim) => identity.checkTask(claim),
       provisioner,
-      afterL0: async ({ sessionId, teamId, agentId, rounds }) => {
-        await this.statefulPipelineManager?.notifyConversation(sessionId, [], instanceId, rounds, teamId, agentId);
+      afterL0: async ({ sessionId, teamId, agentId, rounds, key }) => {
+        await this.statefulPipelineManager?.notifyConversation(sessionId, [], instanceId, rounds, teamId, agentId, { idempotencyKey: key });
       },
       now: Date.now,
       log: this.logger,
