@@ -6,7 +6,7 @@
  * pool of every provider. `seedLogin` adds a pool account to the team of a client.
  */
 
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import http from "node:http";
@@ -16,12 +16,13 @@ import path from "node:path";
 import { WebSocket } from "ws";
 import { MetadataService } from "../metadata/service/metadata-service.js";
 import { SqliteMetadataStore } from "../metadata/store/sqlite-adapter.js";
-import { DeviceCaptureService, type L0Row } from "../device-capture/service.js";
+import type { Provisioner } from "../device-capture/default-agent.js";
+import { DeviceCaptureService, type CaptureResult, type L0Row } from "../device-capture/service.js";
+import { captureFrame } from "../device-capture/test-support.js";
 import { DeviceCaptureStore, captureDbPath } from "../device-capture/store.js";
 import { parseJsonBody } from "../gateway/server.js";
-import { resolveCaptureBodyLimits } from "../utils/env-config.js";
 import type { DeviceLoginConfig } from "./config.js";
-import { DeviceGateway } from "./gateway-glue.js";
+import { answerRetiredCaptureRoute, DeviceGateway, isRetiredCaptureRoute } from "./gateway-glue.js";
 import { deviceIdOf } from "./identity.js";
 import type { ServerMessage } from "./messages.js";
 import { SubscriptionProviderError, type SubscriptionProviderAdapter } from "../subscription-pool/providers/types.js";
@@ -53,6 +54,8 @@ export interface Client {
   frames: ServerMessage[];
   send(m: unknown): void;
   waitFor(type: string): Promise<ServerMessage>;
+  /** Sends one capture message (kind 1 batch, 2 part) and resolves with the `capture-result` that carries its request id. */
+  capture(kind: 1 | 2, body: unknown, requestId?: string): Promise<CaptureResult>;
   closed: Promise<{ code: number; reason: string }>;
 }
 
@@ -63,7 +66,7 @@ export async function runCleanup(): Promise<void> {
   cleanup = [];
 }
 
-export async function setup(opts: { pool?: (real: PoolPort) => PoolPort; keys?: RefreshKeys; config?: Partial<DeviceLoginConfig>; devicesRefreshTokens?: boolean } = {}) {
+export async function setup(opts: { pool?: (real: PoolPort) => PoolPort; keys?: RefreshKeys; config?: Partial<DeviceLoginConfig>; devicesRefreshTokens?: boolean; provisioner?: Provisioner } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), "dl-gw-"));
   const file = path.join(dir, "metadata.db");
   const metaStore = new SqliteMetadataStore(file);
@@ -154,6 +157,7 @@ export async function setup(opts: { pool?: (real: PoolPort) => PoolPort; keys?: 
     store: captureStore,
     sink: { upsert: async (rs) => void rs.forEach((r) => l0.set(r.id, r)), deleteIds: async (ids) => void ids.forEach((i) => l0.delete(i)) },
     resolveIdentity: async () => ({ teamId: "team-1", identity: { teamId: "team-1", agentId: "agent-1", taskId: "default" }, reason: null }),
+    provisioner: opts.provisioner,
     now: Date.now,
     log: { info: () => {}, warn: () => {} },
   });
@@ -166,14 +170,12 @@ export async function setup(opts: { pool?: (real: PoolPort) => PoolPort; keys?: 
     log: { warn: () => {} },
   });
   const server = http.createServer((req, res) => {
-    if (req.url?.startsWith("/v1/devices/") && req.method === "POST") {
-      // The real parser, with the capture limits, so a compressed upload takes the path it takes in Core.
-      const limits = resolveCaptureBodyLimits();
-      const stats = { wireBytes: 0, decodedBytes: 0 };
-      void parseJsonBody(req, limits.wire, limits.decoded, stats).then((body) => gateway.handleHttp(req, res, body, (r, status, out) => {
+    if (isRetiredCaptureRoute(new URL(req.url ?? "/", "http://x").pathname)) answerRetiredCaptureRoute(req, res);
+    else if (req.url?.startsWith("/v1/devices/") && req.method === "POST") {
+      void parseJsonBody(req, 1024 * 1024).then((body) => gateway.handleHttp(req, res, body, (r, status, out) => {
         r.writeHead(status, { "content-type": "application/json" });
         r.end(JSON.stringify(out));
-      }, { ...stats, receiveMs: 0 })).catch(() => { res.writeHead(400); res.end(); });
+      })).catch(() => { res.writeHead(400); res.end(); });
     } else { res.writeHead(404); res.end(); }
   });
   gateway.attach(server);
@@ -200,6 +202,8 @@ export async function setup(opts: { pool?: (real: PoolPort) => PoolPort; keys?: 
     const waiters: Array<{ type: string; fn: (m: ServerMessage) => void }> = [];
     ws.on("message", (d) => {
       const m = JSON.parse(d.toString()) as ServerMessage;
+      // A capture reply belongs to the `capture` call that sent the request, not to `waitFor`.
+      if (m.type === "capture-result") return;
       const w = waiters.findIndex((x) => x.type === m.type);
       if (w >= 0) waiters.splice(w, 1)[0]!.fn(m);
       else frames.push(m);
@@ -214,6 +218,18 @@ export async function setup(opts: { pool?: (real: PoolPort) => PoolPort; keys?: 
         userId: record?.userId ?? "", deviceId: record ? deviceIdOf(record.userId, install) : "",
         ws, frames, closed,
         send: (m) => ws.send(JSON.stringify(m)),
+        capture: (kind, body, requestId = randomBytes(16).toString("hex")) => new Promise((res, rej) => {
+          const t = setTimeout(() => rej(new Error("no capture-result")), 5000);
+          const on = (d: Buffer) => {
+            const m = JSON.parse(d.toString()) as ServerMessage;
+            if (m.type !== "capture-result" || m.request_id !== requestId) return;
+            clearTimeout(t);
+            ws.off("message", on);
+            res(m);
+          };
+          ws.on("message", on);
+          ws.send(captureFrame(kind, requestId, body));
+        }),
         waitFor: (type) => new Promise((res, rej) => {
           const hit = frames.findIndex((f) => f.type === type);
           if (hit >= 0) return res(frames.splice(hit, 1)[0]!);

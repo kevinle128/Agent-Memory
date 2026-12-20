@@ -4,7 +4,6 @@ import type { AddressInfo } from "node:net";
 import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 import { PayloadTooLargeError, parseJsonBody } from "./server.js";
-import { resolveCaptureBodyLimits } from "../utils/env-config.js";
 
 const closers: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -37,12 +36,13 @@ async function serve(limits: { wire: number; decoded?: number }) {
 }
 
 const MiB = 1024 * 1024;
+// The limits of a large gzip body: 72 MiB on the wire, 96 MiB decoded.
+const LARGE = { wire: 72 * MiB, decoded: 96 * MiB };
 const json = (raw: string) => Buffer.from(JSON.stringify({ raw }));
 
 describe("the capture body limits", () => {
   it("a gzip capture body with a 64 MiB text row is accepted", async () => {
-    const lim = resolveCaptureBodyLimits();
-    const { post, stats } = await serve(lim);
+    const { post, stats } = await serve(LARGE);
     const r = await post(gzipSync(json(Buffer.alloc(64 * MiB, "a").toString("base64"))), { "content-encoding": "gzip" });
     expect(r.status).toBe(200);
     expect(JSON.parse(r.text).length).toBe(Math.ceil((64 * MiB) / 3) * 4);
@@ -50,7 +50,7 @@ describe("the capture body limits", () => {
   }, 120_000);
 
   it("a gzip capture body with a 64 MiB random row is accepted", async () => {
-    const { post } = await serve(resolveCaptureBodyLimits());
+    const { post } = await serve(LARGE);
     const r = await post(gzipSync(json(randomBytes(64 * MiB).toString("base64"))), { "content-encoding": "gzip" });
     expect(r.status).toBe(200);
   }, 120_000);

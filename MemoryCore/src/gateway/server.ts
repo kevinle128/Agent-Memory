@@ -70,12 +70,13 @@ import { handleV2Route, errorEnvelope, makeRequestId } from "./v2-router.js";
 import type { V2RouterDeps } from "./v2-router.js";
 import { handleV3MetaRoute, V3_PREFIX } from "../metadata/router/v3-meta-router.js";
 import { deviceLoginsFlagOn, poolPortOf, readDeviceLoginConfig, startDeviceLogins, type DeviceLoginService } from "../device-logins/index.js";
+import { createRedisCaptureBuffer, type CaptureBuffer } from "../device-capture/capture-buffer.js";
 import { DeviceCaptureService } from "../device-capture/service.js";
 import { createIdentityResolver } from "../device-capture/identity.js";
 import { createProvisioner } from "../device-capture/default-agent.js";
 import { createLangfuseSender } from "../device-capture/langfuse-export.js";
 import { DeviceCaptureStore, captureDbPath } from "../device-capture/store.js";
-import { DEVICE_HTTP_PREFIX, DeviceGateway } from "../device-logins/gateway-glue.js";
+import { answerRetiredCaptureRoute, DEVICE_HTTP_PREFIX, DeviceGateway, isRetiredCaptureRoute } from "../device-logins/gateway-glue.js";
 import { handleV3TaskSourceRoute } from "../metadata/router/v3-task-source-router.js";
 import { handleV3SessionRoute, V3_SESSION_ADD_PATH } from "./v3-session-router.js";
 import { handleInternalMetaRoute, V3_INTERNAL_PREFIX } from "../metadata/router/internal-meta-router.js";
@@ -197,11 +198,10 @@ function createConsoleLogger(): Logger {
  * triggered by the combination of env reads and the documented route
  * comments above.
  */
-import { resolveCaptureBodyLimits, resolveMaxBodyBytes, resolvePanelBaseUrl, resolveSessionMaxBodyBytes } from "../utils/env-config.js";
+import { resolveMaxBodyBytes, resolvePanelBaseUrl, resolveSessionMaxBodyBytes } from "../utils/env-config.js";
 
 const MAX_BODY_BYTES = resolveMaxBodyBytes();
 const SESSION_MAX_BODY_BYTES = resolveSessionMaxBodyBytes();
-const CAPTURE_BODY_LIMITS = resolveCaptureBodyLimits();
 
 /**
  * Thrown by `parseJsonBody` when the incoming body exceeds `MAX_BODY_BYTES`.
@@ -911,7 +911,9 @@ export class TdaiGateway {
     const meta = await this.ensureMetadataService(instanceId);
     const service = await startDeviceLogins({ dbPath, config, pool: poolPortOf(meta), log: this.logger });
     this.deviceLogins = service;
-    const capture = this.startDeviceCapture(dbPath, instanceId);
+    // Pieces that arrive ahead of a hole wait in the same Redis as the device logins; without one they wait in this process.
+    const buffer = config.redisUrl ? await createRedisCaptureBuffer(config.redisUrl, this.logger) : undefined;
+    const capture = this.startDeviceCapture(dbPath, instanceId, buffer);
     this.deviceGateway = new DeviceGateway({
       service,
       capture,
@@ -927,7 +929,7 @@ export class TdaiGateway {
    * The capture history of the devices: it has its own file beside the metadata file. L0 rows go to the store of
    * the instance (the one the proxy writes to), and the pipeline of L1 extraction is told as after any other L0 write.
    */
-  private startDeviceCapture(dbPath: string, instanceId: string): DeviceCaptureService {
+  private startDeviceCapture(dbPath: string, instanceId: string, buffer?: CaptureBuffer): DeviceCaptureService {
     const store = new DeviceCaptureStore(captureDbPath(dbPath));
     store.init();
     this.deviceCaptureStore = store;
@@ -960,11 +962,12 @@ export class TdaiGateway {
       resolveIdentity: (userId, taskTeamId) => identity.resolve(userId, taskTeamId),
       checkTask: (claim) => identity.checkTask(claim),
       provisioner,
-      afterL0: async ({ sessionId, teamId, agentId, rounds }) => {
-        await this.statefulPipelineManager?.notifyConversation(sessionId, [], instanceId, rounds, teamId, agentId);
+      afterL0: async ({ sessionId, teamId, agentId, rounds, key }) => {
+        await this.statefulPipelineManager?.notifyConversation(sessionId, [], instanceId, rounds, teamId, agentId, { idempotencyKey: key });
       },
       now: Date.now,
       log: this.logger,
+      buffer,
       // The history goes to Langfuse as it was received; it needs no L0 and no session default. Off without host and keys.
       langfuse: createLangfuseSender(this.config.observability.langfuse) ?? undefined,
     });
@@ -1164,6 +1167,13 @@ export class TdaiGateway {
       return;
     }
 
+    // Capture goes over the device channel. This answer comes before any body is read or key is checked, so an old plugin that posts
+    // here backs off and keeps its queue.
+    if (isRetiredCaptureRoute(pathname)) {
+      this.logger.warn(`device-capture: retired HTTP route called method=${method} path=${pathname}`);
+      return answerRetiredCaptureRoute(req, res);
+    }
+
     try {
       // ── /v1/devices/* — device login routes: current, assign, move, overview, account, revoke (only when the feature is on).
       // The Panel asks whether the feature is on, so it can hide the Accounts page when it is off.
@@ -1172,13 +1182,6 @@ export class TdaiGateway {
         return sendJson(res, 200, { code: 0, message: "ok", request_id: "", data: { enabled: this.deviceGateway !== null } });
       }
       if (method === "POST" && pathname.startsWith(DEVICE_HTTP_PREFIX) && this.deviceGateway) {
-        // An upload of the recorder carries whole requests and replies: it has its own wire and decoded limits, and so does one part of it.
-        if (pathname === `${DEVICE_HTTP_PREFIX}capture` || pathname === `${DEVICE_HTTP_PREFIX}capture/part`) {
-          const stats = { wireBytes: 0, decodedBytes: 0 };
-          const t0 = performance.now();
-          const body = await parseJsonBody(req, CAPTURE_BODY_LIMITS.wire, CAPTURE_BODY_LIMITS.decoded, stats);
-          return await this.deviceGateway.handleHttp(req, res, body, sendJson, { ...stats, receiveMs: Math.round(performance.now() - t0) });
-        }
         return await this.deviceGateway.handleHttp(req, res, await parseJsonBody(req, MAX_BODY_BYTES), sendJson);
       }
 

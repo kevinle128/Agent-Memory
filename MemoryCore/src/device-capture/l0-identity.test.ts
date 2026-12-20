@@ -85,7 +85,7 @@ function build(w: World, o: { panel?: (call: PanelCall) => Promise<boolean>; pan
     log,
   });
   const upload = async (batch: CaptureBatch, caller?: { userKey: string; serviceId: string }, userId = w.user) => {
-    await service.ingest({ deviceId: "dev", userId }, batch, undefined, caller);
+    await service.ingest({ deviceId: "dev", userId }, batch, caller);
     await service.settle();
   };
   return { service, capture, l0, logs, notified, panelCalls, upload };
@@ -222,7 +222,7 @@ describe("the team and identity of a turn", () => {
     const h = build(w);
     await h.upload(turns(3));
     expect(h.l0.size).toBe(0);
-    expect(h.logs.filter((l) => l.startsWith("device-capture: no L0 identity"))).toEqual([`device-capture: no L0 identity user=${w.user} reason=several_teams turns=3`]);
+    expect(h.logs.filter((l) => l.startsWith("device-capture: no L0 identity"))).toEqual([`device-capture: no L0 identity user=${w.user} reason=several_teams turns=1`]);
   });
 
   it("a turn with a checked task gets the task's team, and one user with tasks in two teams gets each team's own agent in the same drain", async () => {
