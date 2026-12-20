@@ -77,7 +77,6 @@ export function resolveSessionMaxBodyBytes(): number {
   return n;
 }
 
-export const DEFAULT_CAPTURE_MAX_WIRE_BYTES = 72 * 1024 * 1024;
 export const DEFAULT_CAPTURE_MAX_DECODED_BYTES = 96 * 1024 * 1024;
 
 const positiveInt = (raw: string | undefined, fallback: number): number => {
@@ -86,13 +85,11 @@ const positiveInt = (raw: string | undefined, fallback: number): number => {
 };
 
 /**
- * Body limits of `POST /v1/devices/capture`. The recorder keeps a body of up to 64 MiB: as base64 in JSON that is about
- * 85 MiB (decoded limit), and a body that is already compressed stays about 65 MiB on the wire (wire limit).
- * Sources: `CAPTURE_MAX_WIRE_BYTES`, `CAPTURE_MAX_DECODED_BYTES`.
+ * Size limit of one captured row after it is decoded. The recorder keeps a row of up to 64 MiB: as base64 in JSON that is about
+ * 85 MiB. Source: `CAPTURE_MAX_DECODED_BYTES`.
  */
-export function resolveCaptureBodyLimits(): { wire: number; decoded: number } {
+export function resolveCaptureBodyLimits(): { decoded: number } {
   return {
-    wire: positiveInt(ENV.CAPTURE_MAX_WIRE_BYTES, DEFAULT_CAPTURE_MAX_WIRE_BYTES),
     decoded: positiveInt(ENV.CAPTURE_MAX_DECODED_BYTES, DEFAULT_CAPTURE_MAX_DECODED_BYTES),
   };
 }

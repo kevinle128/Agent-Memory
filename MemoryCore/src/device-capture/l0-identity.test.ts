@@ -85,7 +85,7 @@ function build(w: World, o: { panel?: (call: PanelCall) => Promise<boolean>; pan
     log,
   });
   const upload = async (batch: CaptureBatch, caller?: { userKey: string; serviceId: string }, userId = w.user) => {
-    await service.ingest({ deviceId: "dev", userId }, batch, undefined, caller);
+    await service.ingest({ deviceId: "dev", userId }, batch, caller);
     await service.settle();
   };
   return { service, capture, l0, logs, notified, panelCalls, upload };

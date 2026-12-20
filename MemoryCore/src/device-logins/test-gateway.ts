@@ -21,9 +21,8 @@ import { DeviceCaptureService, type CaptureResult, type L0Row } from "../device-
 import { captureFrame } from "../device-capture/test-support.js";
 import { DeviceCaptureStore, captureDbPath } from "../device-capture/store.js";
 import { parseJsonBody } from "../gateway/server.js";
-import { resolveCaptureBodyLimits } from "../utils/env-config.js";
 import type { DeviceLoginConfig } from "./config.js";
-import { DeviceGateway } from "./gateway-glue.js";
+import { answerRetiredCaptureRoute, DeviceGateway, isRetiredCaptureRoute } from "./gateway-glue.js";
 import { deviceIdOf } from "./identity.js";
 import type { ServerMessage } from "./messages.js";
 import { SubscriptionProviderError, type SubscriptionProviderAdapter } from "../subscription-pool/providers/types.js";
@@ -171,14 +170,12 @@ export async function setup(opts: { pool?: (real: PoolPort) => PoolPort; keys?: 
     log: { warn: () => {} },
   });
   const server = http.createServer((req, res) => {
-    if (req.url?.startsWith("/v1/devices/") && req.method === "POST") {
-      // The real parser, with the capture limits, so a compressed upload takes the path it takes in Core.
-      const limits = resolveCaptureBodyLimits();
-      const stats = { wireBytes: 0, decodedBytes: 0 };
-      void parseJsonBody(req, limits.wire, limits.decoded, stats).then((body) => gateway.handleHttp(req, res, body, (r, status, out) => {
+    if (isRetiredCaptureRoute(new URL(req.url ?? "/", "http://x").pathname)) answerRetiredCaptureRoute(req, res);
+    else if (req.url?.startsWith("/v1/devices/") && req.method === "POST") {
+      void parseJsonBody(req, 1024 * 1024).then((body) => gateway.handleHttp(req, res, body, (r, status, out) => {
         r.writeHead(status, { "content-type": "application/json" });
         r.end(JSON.stringify(out));
-      }, { ...stats, receiveMs: 0 })).catch(() => { res.writeHead(400); res.end(); });
+      })).catch(() => { res.writeHead(400); res.end(); });
     } else { res.writeHead(404); res.end(); }
   });
   gateway.attach(server);

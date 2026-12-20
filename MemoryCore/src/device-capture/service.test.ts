@@ -550,7 +550,7 @@ describe("stream rule", () => {
     await h.service.ingest(A, { ...batch("b3", 4, 6, []), turns: "x" as never }).catch(() => undefined);
     expect(h.logs).toContain("device-capture: gap device=dev-a stream=s1 batch=b2 through=3");
     expect(h.logs).toContain("device-capture: refused device=dev-a stream=s1 batch=b3 reason=turns");
-    expect(h.logs.some((l) => /^device-capture: stored batch device=dev-a stream=s1 via=http range=1-3 rows=3 marks=0 through=3 completed=0 ms=\d+$/.test(l))).toBe(true);
+    expect(h.logs.some((l) => /^device-capture: stored batch device=dev-a stream=s1 via=socket range=1-3 rows=3 marks=0 through=3 completed=0 ms=\d+$/.test(l))).toBe(true);
   });
 
   it("a lost state file and another turn of a captured session keep both turns", async () => {
@@ -779,12 +779,6 @@ describe("the reply and the background drain", () => {
     const big = 2 ** 53;
     const row = { ...claudeExchange(1, "ag1", "q", "a")[1]!, seq: big };
     await expect(h.service.ingest(A, batch("big", big, big, [row], [mark("t1", "ag1", big)]))).rejects.toMatchObject({ code: "bad_request" });
-  });
-
-  it("the batch log line carries the receive measurements when the HTTP layer gives them", async () => {
-    const h = setup();
-    await h.replyOnly(A, batch("b1", 1, 3, claudeExchange(1, "ag1", "q", "a")), { wireBytes: 10, decodedBytes: 40, receiveMs: 7 });
-    expect(h.logs.some((l) => / ms=\d+ bytes=10 decoded=40 receive_ms=7$/.test(l))).toBe(true);
   });
 });
 
@@ -1068,12 +1062,11 @@ describe("values that go up as staged parts", () => {
     expect((await h.service.ingest(A, batch("b2", 1, 1, [rowRef(1, stage(h, 1, text, { upload: "up-max" }))]))).stored).toBe(1);
   }, 120_000);
 
-  it("a batch with two references or with a reference and a large request is refused and nothing is deleted", async () => {
+  it("a batch with two references is refused and nothing is deleted", async () => {
     const h = setup();
     const r1 = stage(h, 1, JSON.stringify(bigRow(1, 1000)), { upload: "up-1" });
     const r2 = stage(h, 2, JSON.stringify(bigRow(2, 1000)), { upload: "up-2" });
     expect(await code(h.service.ingest(A, batch("b1", 1, 2, [rowRef(1, r1), rowRef(2, r2)])))).toBe("bad_request");
-    expect(await code(h.service.ingest(A, batch("b2", 1, 1, [rowRef(1, r1)]), { wireBytes: 10, decodedBytes: 1024 * 1024 + 1, receiveMs: 1 }))).toBe("too_large");
     expect(staged(h)).toBe(r1.total + r2.total);
     expect(h.store.throughSeq(A.deviceId, "s1")).toBeNull();
   });

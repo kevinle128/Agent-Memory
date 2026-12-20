@@ -25,13 +25,6 @@ export type { CaptureRow, CaptureTurnMark, LostMark, PartsRef } from "./store.js
 
 const gunzipAsync = promisify(gunzip);
 
-/** What the HTTP layer measured while it read the upload: it goes to the log line of the batch. */
-export interface CaptureReceiveMeta {
-  wireBytes: number;
-  decodedBytes: number;
-  receiveMs: number;
-}
-
 export interface CaptureBatch {
   batch_id: string;
   stream_id: string;
@@ -157,8 +150,6 @@ const MAX_ROW_BYTES = resolveCaptureBodyLimits().decoded;
  */
 const PART_MAX_BYTES = 256 * 1024;
 const PARTS_MAX = Math.ceil(MAX_ROW_BYTES / (16 * 1024 - 3));
-/** A batch that carries a reference stays small: the value it points to is not in the request. */
-const REF_BATCH_MAX_DECODED = 1024 * 1024;
 /** The frame of a capture message: version, kind, a 32 character request id, then the gzip of the JSON body. */
 const FRAME_VERSION = 1;
 const FRAME_HEADER_BYTES = 34;
@@ -373,7 +364,7 @@ export class DeviceCaptureService {
         const added = store.addPiece({ deviceId: dev, streamId: st, pieceId: batch.batch_id, startSeq: batch.from_seq, endSeq: batch.to_seq, payload: kept, now: this.d.now() });
         if (added) log.info(`device-capture: buffered batch ${named} range=${batch.from_seq}-${batch.to_seq} payload=${kept ? 1 : 0}`);
       } else {
-        await this.commit(device, batch, ref, named, { ordered: true, via: "socket", caller });
+        await this.commit(device, batch, ref, named, { ordered: true, caller });
         // A piece that waited under this id (sent again, and reached now) is stored by the batch itself.
         if (store.pieceState(dev, st).count > 0) {
           store.deletePiece(dev, st, batch.batch_id);
@@ -448,7 +439,7 @@ export class DeviceCaptureService {
     }
     try {
       const batch = JSON.parse((await gunzipAsync(raw, { maxOutputLength: INFLATE_CAP_BYTES })).toString("utf8")) as CaptureBatch;
-      await this.commit(device, batch, validate(batch), named, { ordered: true, via: "socket", caller });
+      await this.commit(device, batch, validate(batch), named, { ordered: true, caller });
     } catch (e) {
       // Content that differs from what is stored stays out; its gap item says so. Anything else is tried again from a resend.
       if (e instanceof CaptureError && e.code === "conflict") {
@@ -473,16 +464,15 @@ export class DeviceCaptureService {
   }
 
   /**
-   * Stores a batch that came over HTTP and answers (the legacy path of plugins that have no socket capture: a batch ahead of the
-   * stream is refused with `gap`, and nothing is buffered). Its L0 and Langfuse work runs afterwards in the drain. Throws
-   * CaptureError for a bad batch or a gap.
+   * Stores one batch and answers, without the buffer of the socket path: a batch ahead of the stream is refused with `gap`. Its L0
+   * and Langfuse work runs afterwards in the drain. Throws CaptureError for a bad batch or a gap.
    */
-  ingest(device: { deviceId: string; userId: string }, batch: CaptureBatch, meta?: CaptureReceiveMeta, caller?: { userKey: string; serviceId: string }): Promise<{ duplicate: boolean; stored: number; turnsCompleted: number; through: number }> {
-    // The same lock as the socket: a batch over HTTP never runs between the steps of one over the channel.
-    return this.locked(`${device.deviceId}\u0000${String(batch?.stream_id)}`, () => this.ingestLocked(device, batch, meta, caller));
+  ingest(device: { deviceId: string; userId: string }, batch: CaptureBatch, caller?: { userKey: string; serviceId: string }): Promise<{ duplicate: boolean; stored: number; turnsCompleted: number; through: number }> {
+    // The same lock as the socket: this write never runs between the steps of one over the channel.
+    return this.locked(`${device.deviceId}\u0000${String(batch?.stream_id)}`, () => this.ingestLocked(device, batch, caller));
   }
 
-  private async ingestLocked(device: { deviceId: string; userId: string }, batch: CaptureBatch, meta?: CaptureReceiveMeta, caller?: { userKey: string; serviceId: string }): Promise<{ duplicate: boolean; stored: number; turnsCompleted: number; through: number }> {
+  private async ingestLocked(device: { deviceId: string; userId: string }, batch: CaptureBatch, caller?: { userKey: string; serviceId: string }): Promise<{ duplicate: boolean; stored: number; turnsCompleted: number; through: number }> {
     const id = device.deviceId;
     const named = `device=${id} stream=${String(batch?.stream_id).slice(0, 100)} batch=${String(batch?.batch_id).slice(0, 100)}`;
     let ref: ReturnType<typeof validate>;
@@ -495,7 +485,7 @@ export class DeviceCaptureService {
     const early = this.checkNew(id, batch, named);
     if (early) return early;
     // The same batch can arrive twice while this one compresses (a retry after a timeout): look again before the write.
-    return this.commit(device, batch, ref, named, { ordered: false, via: "http", meta, caller, recheck: () => this.checkNew(id, batch, named) });
+    return this.commit(device, batch, ref, named, { ordered: false, caller, recheck: () => this.checkNew(id, batch, named) });
   }
 
   /**
@@ -507,12 +497,11 @@ export class DeviceCaptureService {
     batch: CaptureBatch,
     ref: ReturnType<typeof validate>,
     named: string,
-    o: { ordered: boolean; via: "socket" | "http"; meta?: CaptureReceiveMeta; caller?: CaptureCaller; recheck?: () => { duplicate: true; stored: 0; turnsCompleted: 0; through: number } | null },
+    o: { ordered: boolean; caller?: CaptureCaller; recheck?: () => { duplicate: true; stored: 0; turnsCompleted: 0; through: number } | null },
   ): Promise<{ duplicate: boolean; stored: number; turnsCompleted: number; through: number }> {
     const { store, log } = this.d;
     const id = device.deviceId;
     const started = performance.now();
-    if (ref && o.meta && o.meta.decodedBytes > REF_BATCH_MAX_DECODED) this.refuse("too_large", named, "a batch with a reference must be small");
     // Compressed before the transaction opens, so the write lock is not held while zlib runs. A reference has no body yet.
     let rows = batch.rows;
     let marks = batch.turns;
@@ -543,7 +532,7 @@ export class DeviceCaptureService {
     if (result.clash) log.warn(`device-capture: digest differs from the stored content ${named}; the stored content is kept`);
     if (result.lateMarks > 0) log.warn(`device-capture: late mark ${named} marks=${result.lateMarks}`);
     if (result.missing > 0 && !o.ordered) log.warn(`device-capture: hole device=${id} stream=${batch.stream_id} range=${batch.from_seq}-${batch.to_seq} missing=${result.missing}`);
-    log.info(`device-capture: stored batch device=${id} stream=${batch.stream_id} via=${o.via} range=${batch.from_seq}-${batch.to_seq} rows=${rows.length} marks=${marks.length}${ref ? " parts=1" : ""} through=${result.through} completed=${result.completedCount} ms=${Math.round(performance.now() - started)}${o.meta ? ` bytes=${o.meta.wireBytes} decoded=${o.meta.decodedBytes} receive_ms=${o.meta.receiveMs}` : ""}`);
+    log.info(`device-capture: stored batch device=${id} stream=${batch.stream_id} via=socket range=${batch.from_seq}-${batch.to_seq} rows=${rows.length} marks=${marks.length}${ref ? " parts=1" : ""} through=${result.through} completed=${result.completedCount} ms=${Math.round(performance.now() - started)}`);
     // The turns this batch completed are already stored complete; the drain writes their L0 after the reply.
     this.queueJobs(device, o.caller, result.completed);
     // Every accepted upload also retries the turns that waited (no identity yet, a busy store).

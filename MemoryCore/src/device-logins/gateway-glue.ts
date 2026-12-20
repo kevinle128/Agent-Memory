@@ -14,7 +14,7 @@
 import type http from "node:http";
 import type { Duplex } from "node:stream";
 import type { ReadScope, Viewer } from "../device-capture/read-access.js";
-import { CaptureError, type CaptureBatch, type CapturePart, type CaptureReceiveMeta, type DeviceCaptureService } from "../device-capture/service.js";
+import type { DeviceCaptureService } from "../device-capture/service.js";
 import { authenticateV3, extractUserKeyHeader } from "../metadata/router/auth.js";
 import type { MetadataService } from "../metadata/service/metadata-service.js";
 import { DEVICE_CHANNEL_PATH, DEVICE_HTTP_PREFIX, DEVICE_REVOKE_PATH } from "./constants.js";
@@ -24,7 +24,26 @@ import type { DeviceIdentity, DeviceLoginService } from "./service.js";
 export { DEVICE_HTTP_PREFIX, DEVICE_REVOKE_PATH };
 
 /** The routes a device key may call, each for its own device. */
-const DEVICE_SELF_ROUTES = new Set(["current", "assign", "move", "capture", "capture/part"]);
+const DEVICE_SELF_ROUTES = new Set(["current", "assign", "move"]);
+
+/**
+ * The two upload routes that capture left for the device channel. Plugins that still post to them must get a plain 404 before
+ * anything is read or checked: they back off and keep their queue, where a 400 or 413 would make them drop it for a placeholder.
+ */
+export function isRetiredCaptureRoute(pathname: string): boolean {
+  return pathname === `${DEVICE_HTTP_PREFIX}capture` || pathname === `${DEVICE_HTTP_PREFIX}capture/part`;
+}
+
+/**
+ * Answers a request to a retired capture route without parsing its body. The body is drained, not closed on: a reset would reach
+ * the client before the answer while it is still sending, and it would never see the 404.
+ */
+export function answerRetiredCaptureRoute(req: http.IncomingMessage, res: http.ServerResponse): void {
+  req.resume();
+  const json = JSON.stringify({ code: 404, message: "not_found: capture moved to the device channel" });
+  res.writeHead(404, { "content-type": "application/json", "content-length": Buffer.byteLength(json) });
+  res.end(json);
+}
 
 const KEY_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
@@ -33,7 +52,7 @@ const CLOSE_INSTALL_ID = 4400;
 
 export interface DeviceGatewayDeps {
   service: DeviceLoginService;
-  /** The capture history (the recorder's uploads). Without it the capture routes answer 404. */
+  /** The capture history (the recorder's uploads). Without it the history routes answer 404. */
   capture?: DeviceCaptureService;
   /** The one instance whose metadata file holds the pool and the device state. */
   instanceId: string;
@@ -128,7 +147,7 @@ export class DeviceGateway {
   }
 
   /**
-   * The HTTP routes under /v1/devices/ (all POST): current, assign, move, capture, overview, revoke.
+   * The HTTP routes under /v1/devices/ (all POST): current, assign, move, overview, revoke.
    * Every answer is the standard envelope {code, message, data}; an error reads "<error_code>: <text>".
    *
    * The caller is a device (its device key: the device is the key) or a user key. A user key must name
@@ -140,16 +159,10 @@ export class DeviceGateway {
     res: http.ServerResponse,
     body: unknown,
     send: (res: http.ServerResponse, status: number, body: unknown) => void,
-    receive?: CaptureReceiveMeta,
   ): Promise<void> {
     const reply = (status: number, code: string, text: string, data: unknown = null): void =>
       send(res, status, { code: status, message: `${code}: ${text}`, data });
     const ok = (data: unknown): void => send(res, 200, { code: 0, message: "ok", data });
-    const captureFailure = (err: CaptureError): void =>
-      err.code === "gap" ? reply(409, "gap", err.message, { through: err.through })
-        : err.code === "parts_missing" ? reply(409, "parts_missing", err.message)
-        : err.code === "too_large" ? reply(413, "too_large", err.message)
-        : reply(400, "invalid_param", err.message);
     const { service, instanceId } = this.deps;
     try {
       const path = new URL(req.url ?? "/", "http://localhost").pathname.slice(DEVICE_HTTP_PREFIX.length);
@@ -165,7 +178,7 @@ export class DeviceGateway {
       // The key must still resolve to the same user; otherwise a device key could pass as an ordinary user key.
       if (!callerKey || callerKey.userId !== auth.ctx.userId) return reply(401, "unauthorized", "invalid user key");
       const isDeviceCaller = callerKey.isDevice;
-      // A device key acts for its own device and nothing more: current, assign, move and capture (and the channel).
+      // A device key acts for its own device and nothing more: current, assign and move (and the channel).
       // Revoking a device and the overview are for a user key that also presents the gateway Bearer (the Panel
       // and the owner), whoever owns the device key.
       if (isDeviceCaller && !DEVICE_SELF_ROUTES.has(path)) return reply(403, "forbidden", "a device key acts for its own device only");
@@ -252,30 +265,6 @@ export class DeviceGateway {
           if (!r.ok) return reply(r.reason === "account_not_found" ? 404 : r.reason === "no_permission" ? 403 : 409, r.reason, "cannot move to that account");
           service.sendUse(d.deviceId, tool, r.account, r.deliveryId);
           return ok(useData(tool, r.account, r.deliveryId));
-        }
-        case "capture": {
-          if (!this.deps.capture) return reply(404, "not_found", "capture is not enabled");
-          const d = await deviceScoped();
-          if (!d) return;
-          try {
-            const out = await this.deps.capture.ingest({ deviceId: d.deviceId, userId: effectiveUser }, input as unknown as CaptureBatch, receive, { userKey, serviceId: instanceId });
-            return ok({ ack: true, batch_id: String(input.batch_id), duplicate: out.duplicate, stored: out.stored, turns_completed: out.turnsCompleted, through: out.through });
-          } catch (err) {
-            if (err instanceof CaptureError) return captureFailure(err);
-            throw err;
-          }
-        }
-        case "capture/part": {
-          if (!this.deps.capture) return reply(404, "not_found", "capture is not enabled");
-          const d = await deviceScoped();
-          if (!d) return;
-          try {
-            this.deps.capture.ingestPart({ deviceId: d.deviceId }, input as unknown as CapturePart);
-            return ok({ ack: true });
-          } catch (err) {
-            if (err instanceof CaptureError) return captureFailure(err);
-            throw err;
-          }
         }
         case "history": {
           if (!this.deps.capture) return reply(404, "not_found", "capture is not enabled");
