@@ -19,7 +19,7 @@ import type { IdentityResult, TaskClaim } from "./identity.js";
 import type { Provisioner } from "./default-agent.js";
 import { readScope, type ReadAccessDeps, type ReadScope, type Viewer } from "./read-access.js";
 import { DEFAULT_TASK_SENTINEL } from "../metadata/types.js";
-import { DeviceCaptureStore, LANGFUSE_MAX_TRIES, packRow, type CaptureRow, type CaptureTurnMark, type GapRecord, type LostMark, type PartsRef, type StreamRef, type TurnRecord } from "./store.js";
+import { DeviceCaptureStore, GitBlobMismatch, LANGFUSE_MAX_TRIES, mapGitBlobs, packRow, type CaptureRow, type CaptureTurnMark, type GapRecord, type GitBlob, type GitBlobRef, type GitMark, type LostMark, type PartsRef, type StreamRef, type TurnRecord } from "./store.js";
 
 export type { CaptureRow, CaptureTurnMark, LostMark, PartsRef } from "./store.js";
 
@@ -168,6 +168,15 @@ const SHA256 = /^[0-9a-f]{64}$/;
 /** A remote URL or a folder path; longer values are not real. */
 const MAX_GIT_VALUE = 2048;
 
+/** A blob is cut into chunks of one part each; this only keeps the chunk count a safe integer, a blob has no size limit. */
+const BLOB_PARTS_MAX = 10_000_000;
+const GIT_SHA = /^[0-9a-f]{40,64}$/;
+const MAX_GIT_PATH = 4096;
+/** At most this many missing chunk indexes are named in one answer. */
+const MISSING_LISTED = 1000;
+/** One answer of the blob route carries at most this many bytes of the blob (base64 makes it a third larger). */
+const BLOB_SLICE_MAX = 4 * 1024 * 1024;
+
 /** Safe integers only: past 2^53 `n + 1 === n`, and the stream cursor walk in the store would never end. */
 const isInt = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 
@@ -176,6 +185,57 @@ function checkRef(p: unknown, maxSize: number, bad: (why: string) => never): Par
   if (!r || typeof r !== "object" || typeof r.upload_id !== "string" || !UPLOAD_ID.test(r.upload_id) || typeof r.sha256 !== "string" || !SHA256.test(r.sha256)) bad("parts");
   if (!isInt(r!.size) || r!.size < 1 || r!.size > maxSize || !isInt(r!.total) || r!.total < 1 || r!.total > PARTS_MAX || r!.total > r!.size) bad("parts");
   return r as PartsRef;
+}
+
+function checkGitBlob(b: unknown, bad: (why: string) => never): GitBlob {
+  if (typeof b === "string") return b;
+  const r = b as Partial<GitBlobRef> | null;
+  if (!r || typeof r !== "object" || typeof r.sha256 !== "string" || !SHA256.test(r.sha256)) bad("git blob");
+  if (!isInt(r!.size) || r!.size < 1 || !isInt(r!.total) || r!.total < 1 || r!.total > BLOB_PARTS_MAX || r!.total > r!.size) bad("git blob");
+  return { sha256: r!.sha256!, size: r!.size!, total: r!.total! };
+}
+
+const isText = (v: unknown, max: number): v is string => typeof v === "string" && v.length <= max;
+
+/** Checks the shape of the git state of a mark; Core never reads inside a patch or a file, so only the structure and the blob references count. */
+function checkGit(g: unknown, bad: (why: string) => never): GitMark {
+  const m = g as GitMark | null;
+  if (!m || typeof m !== "object" || !isText(m.pane, 200) || m.pane.length === 0) bad("git");
+  if (m!.error !== undefined) {
+    if (typeof m!.error !== "string" || m!.checkpoint !== undefined || m!.changes !== undefined) bad("git error");
+    return m!;
+  }
+  const c = m!.checkpoint;
+  if (c !== undefined) {
+    if (!c || typeof c !== "object" || !isInt(c.taken_at) || !isText(c.top_remote, MAX_GIT_VALUE) || !Array.isArray(c.repos) || !c.submodules || typeof c.submodules !== "object") bad("git checkpoint");
+    for (const r of c.repos) {
+      if (!r || !isText(r.path, MAX_GIT_PATH) || typeof r.head !== "string" || !GIT_SHA.test(r.head) || (r.anchor !== undefined && (typeof r.anchor !== "string" || !GIT_SHA.test(r.anchor)))) bad("git repo");
+      checkGitBlob(r.patch, bad);
+    }
+    for (const [path, sha] of Object.entries(c.submodules)) if (path.length > MAX_GIT_PATH || typeof sha !== "string" || !GIT_SHA.test(sha)) bad("git submodules");
+  }
+  const ch = m!.changes;
+  if (ch !== undefined) {
+    if (!ch || typeof ch !== "object" || !Array.isArray(ch.repos)) bad("git changes");
+    for (const r of ch.repos) {
+      if (!r || !isText(r.path, MAX_GIT_PATH) || !Array.isArray(r.untracked)) bad("git repo changes");
+      checkGitBlob(r.diff, bad);
+      for (const u of r.untracked) {
+        if (!u || !isText(u.path, MAX_GIT_PATH) || !isInt(u.mode) || (u.link !== undefined && !isText(u.link, MAX_GIT_PATH)) || (u.link !== undefined && u.data !== undefined)) bad("git untracked");
+        if (u.data !== undefined) checkGitBlob(u.data, bad);
+      }
+    }
+  }
+  return m!;
+}
+
+/** The blobs a batch names, once each, in the order the marks name them. Marks are checked already. */
+function gitBlobsOf(marks: CaptureTurnMark[]): GitBlobRef[] {
+  const found = new Map<string, GitBlobRef>();
+  for (const m of marks) {
+    if (m.git) mapGitBlobs(m.git, (b) => (typeof b !== "string" && !found.has(b.sha256) && found.set(b.sha256, b), b));
+  }
+  return [...found.values()];
 }
 
 const checkDigest = (d: unknown, bad: (why: string) => never): void => {
@@ -228,6 +288,7 @@ function validate(b: CaptureBatch): { ref: PartsRef; seq: number; row: boolean }
       refs.push({ ref: checkRef(m.injected.parts, MAX_ROW_BYTES, bad), seq: m.end_seq, row: false });
     } else if (m.injected != null && typeof m.injected !== "string") bad("injected");
     checkDigest(m.d, bad);
+    if (m.git !== undefined) checkGit(m.git, bad);
     for (const v of [m.git_remote, m.git_toplevel]) if (v != null && (typeof v !== "string" || v.length > MAX_GIT_VALUE)) bad("git identity");
   }
   if (b.lost_marks !== undefined) {
@@ -237,6 +298,8 @@ function validate(b: CaptureBatch): { ref: PartsRef; seq: number; row: boolean }
   if (refs.length > 1) bad("one reference per batch");
   return refs[0] ?? null;
 }
+
+const gitField = (g: unknown) => (g ? { git: g } : {});
 
 const turnKey = (t: TurnRecord) => `${t.deviceId}\u0000${t.streamId}\u0000${t.turnId}`;
 
@@ -359,6 +422,7 @@ export class DeviceCaptureService {
       if (ahead) {
         // The parts of a row are checked now, so a missing part is asked for before the batch waits.
         if (ref) this.rebuild(dev, st, ref, named);
+        this.stagedGitBlobs(dev, st, batch.turns, named);
         const key = pieceKey(dev, st, batch.batch_id);
         const kept = await this.buffer.put(key, raw);
         const added = store.addPiece({ deviceId: dev, streamId: st, pieceId: batch.batch_id, startSeq: batch.from_seq, endSeq: batch.to_seq, payload: kept, now: this.d.now() });
@@ -521,7 +585,18 @@ export class DeviceCaptureService {
     }
     const late = o.recheck?.();
     if (late) return late;
-    const result = store.insertBatch({ deviceId: id, userId: device.userId, streamId: batch.stream_id, batchId: batch.batch_id, fromSeq: batch.from_seq, toSeq: batch.to_seq, rows, bodies, marks, lostMarks: batch.lost_marks, now: this.d.now(), usedUploads: ref ? [{ seq: ref.seq, uploadId: ref.ref.upload_id }] : [], ordered: o.ordered });
+    const gitBlobs = this.stagedGitBlobs(id, batch.stream_id, marks, named);
+    let result: ReturnType<typeof store.insertBatch>;
+    try {
+      result = store.insertBatch({ deviceId: id, userId: device.userId, streamId: batch.stream_id, batchId: batch.batch_id, fromSeq: batch.from_seq, toSeq: batch.to_seq, rows, bodies, marks, lostMarks: batch.lost_marks, now: this.d.now(), usedUploads: ref ? [{ seq: ref.seq, uploadId: ref.ref.upload_id }] : [], gitBlobs, ordered: o.ordered });
+    } catch (e) {
+      // The chunks that were staged do not add up to the blob they stand for: they are dropped, and the device sends the blob again.
+      if (e instanceof GitBlobMismatch) {
+        store.deleteGitBlobUpload(id, batch.stream_id, e.sha256);
+        this.refuse("parts_missing", named, "the staged git blob does not match its reference", { blobs: [{ sha256: e.sha256, restart: true }] });
+      }
+      throw e;
+    }
     for (const e of store.takeEvents()) log.info(e);
     if (result.conflict) {
       // The conflict is a gap item now: the turns that show it are built again.
@@ -584,6 +659,26 @@ export class DeviceCaptureService {
     return text;
   }
 
+  /**
+   * The blobs the marks of a batch name. A blob stored already needs no chunks; every other one must be fully staged, or the answer
+   * names the missing chunk indexes (or asks for a restart when staged chunks belong to another cut). Nothing is read from a chunk body.
+   */
+  private stagedGitBlobs(id: string, stream: string, marks: CaptureTurnMark[], named: string): GitBlobRef[] {
+    const { store } = this.d;
+    const blobs = gitBlobsOf(marks);
+    const report: { sha256: string; missing?: number[]; restart?: true }[] = [];
+    for (const b of blobs) {
+      if (store.hasGitBlob(b.sha256)) continue;
+      const s = store.gitBlobStaged(id, stream, b, MISSING_LISTED);
+      if (s.bad > 0) {
+        store.deleteGitBlobUpload(id, stream, b.sha256);
+        report.push({ sha256: b.sha256, restart: true });
+      } else if (s.missing.length > 0) report.push({ sha256: b.sha256, missing: s.missing });
+    }
+    if (report.length > 0) this.refuse("parts_missing", named, `${report.length} git blobs are not fully staged`, { blobs: report });
+    return blobs;
+  }
+
   /** The row a reference stands for. It passes the same checks as an inline row, and keeps the number the reference gave. */
   private parseRebuilt(text: string, seq: number, batch: CaptureBatch, named: string): CaptureRow {
     let row: CaptureRow;
@@ -616,7 +711,8 @@ export class DeviceCaptureService {
     if (!isInt(p.seq)) bad("seq");
     if (typeof p.upload_id !== "string" || !UPLOAD_ID.test(p.upload_id)) bad("upload_id");
     if (typeof p.sha256 !== "string" || !SHA256.test(p.sha256)) bad("sha256");
-    if (!isInt(p.total) || p.total < 1 || p.total > PARTS_MAX) bad("total");
+    // A chunk of a git blob is staged under its own hash as upload id; a blob has no size limit, so its chunk count is not held to the row limit.
+    if (!isInt(p.total) || p.total < 1 || p.total > (p.upload_id === p.sha256 ? BLOB_PARTS_MAX : PARTS_MAX)) bad("total");
     if (!isInt(p.index) || p.index >= p.total) bad("index");
     if (typeof p.data !== "string" || p.data.length === 0 || Buffer.byteLength(p.data) > PART_MAX_BYTES) bad("data");
     this.d.store.putPart({ deviceId: device.deviceId, streamId: p.stream_id, seq: p.seq, uploadId: p.upload_id, idx: p.index, sha256: p.sha256, total: p.total, data: p.data, now: this.d.now() });
@@ -1031,7 +1127,7 @@ export class DeviceCaptureService {
 
   /** Turns of the owner inside `scope` from `offset`, until `maxBytes` of answer (the first turn always goes): the next offset, or null at the end. */
   private async page(userId: string, scope: ReadScope, o: { offset: number; limit: number; maxBytes: number; withRows: boolean; sessionId?: string; turnId?: string }) {
-    const turns: { turn_id: string; stream_id: string; session_id: string; tool: string; ended_at: number; recorded: boolean; task_id: string | null; team_id: string | null; items: TimelineItem[]; rows?: CaptureRow[] }[] = [];
+    const turns: { turn_id: string; stream_id: string; session_id: string; tool: string; ended_at: number; recorded: boolean; task_id: string | null; team_id: string | null; items: TimelineItem[]; git?: unknown; rows?: CaptureRow[] }[] = [];
     let bytes = 0;
     let taken = 0;
     for (;;) {
@@ -1039,7 +1135,7 @@ export class DeviceCaptureService {
       if (batch.length === 0) return { turns, next: null as number | null };
       for (const t of batch) {
         if (turns.length >= o.limit) return { turns, next: o.offset + taken };
-        const item = { turn_id: t.turnId, stream_id: t.streamId, session_id: t.sessionId, tool: t.tool, ended_at: t.endedAt, recorded: t.recorded, task_id: t.taskId, team_id: t.teamId, items: this.d.store.itemsOf(t), ...(o.withRows ? { rows: await this.d.store.rowsOfTurnFor(userId, t) } : {}) };
+        const item = { turn_id: t.turnId, stream_id: t.streamId, session_id: t.sessionId, tool: t.tool, ended_at: t.endedAt, recorded: t.recorded, task_id: t.taskId, team_id: t.teamId, items: this.d.store.itemsOf(t), ...gitField(this.d.store.gitOf(t)), ...(o.withRows ? { rows: await this.d.store.rowsOfTurnFor(userId, t) } : {}) };
         const size = JSON.stringify(item).length;
         if (turns.length > 0 && bytes + size > o.maxBytes) return { turns, next: o.offset + taken };
         turns.push(item);
@@ -1059,6 +1155,21 @@ export class DeviceCaptureService {
   async exportAll(userId: string, scope: ReadScope, q: { offset: number; maxBytes?: number }): Promise<{ lines: string[]; next_offset: number | null }> {
     const out = await this.page(userId, scope, { offset: Math.max(q.offset, 0), limit: 200, maxBytes: q.maxBytes ?? MAX_REPLY_BYTES, withRows: true });
     return { lines: out.turns.map((t) => JSON.stringify(t)), next_offset: out.next };
+  }
+
+  /**
+   * A slice of a git blob that the named turn references, inside the read scope. A hash alone opens nothing: blobs are shared by hash
+   * across users, so the turn must be one the caller may read and must name the blob. Null when it is not.
+   */
+  gitBlobSlice(userId: string, scope: ReadScope, q: { turnId: string; sha256: string; offset: number; length?: number }): { sha256: string; size: number; offset: number; length: number; data: string } | null {
+    const { store } = this.d;
+    if (!SHA256.test(q.sha256) || !q.turnId) return null;
+    const turn = store.turnsOf(userId, 25, 0, { turnId: q.turnId, scope }).find((t) => store.turnNamesGitBlob(t, q.sha256));
+    if (!turn) return null;
+    const offset = Math.max(Math.floor(q.offset), 0);
+    const length = Math.min(Math.max(Math.floor(q.length ?? BLOB_SLICE_MAX), 1), BLOB_SLICE_MAX);
+    const out = store.gitBlobSlice(q.sha256, offset, length);
+    return out ? { sha256: q.sha256, size: out.size, offset, length: out.data.length, data: out.data.toString("base64") } : null;
   }
 
   /** The end time of the oldest stored turn of the owner inside the scope (for the Panel), or null. */

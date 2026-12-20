@@ -279,6 +279,18 @@ export class DeviceGateway {
           if (!read) return;
           return ok(await this.deps.capture.exportAll(read.owner, read.scope, { offset: typeof input.offset === "number" && Number.isFinite(input.offset) ? (input.offset as number) : 0 }));
         }
+        case "history-git-blob": {
+          if (!this.deps.capture) return reply(404, "not_found", "capture is not enabled");
+          const read = await historyRead();
+          if (!read) return;
+          const turnId = str("turn_id");
+          const sha256 = str("sha256");
+          if (!turnId || !sha256) return reply(400, "invalid_param", "turn_id and sha256 are required");
+          const num = (k: string): number | undefined => (typeof input[k] === "number" && Number.isFinite(input[k]) ? (input[k] as number) : undefined);
+          const slice = this.deps.capture.gitBlobSlice(read.owner, read.scope, { turnId, sha256, offset: num("offset") ?? 0, length: num("length") });
+          if (!slice) return reply(404, "not_found", "this turn names no such blob");
+          return ok(slice);
+        }
         case "history-info": {
           if (!this.deps.capture) return reply(404, "not_found", "capture is not enabled");
           const read = await historyRead();

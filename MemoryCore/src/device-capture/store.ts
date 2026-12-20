@@ -9,7 +9,8 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
-import { gunzip, gzip } from "node:zlib";
+import { createHash } from "node:crypto";
+import { gunzip, gunzipSync, gzip, gzipSync } from "node:zlib";
 import { buildProjectIdentity } from "./project-identity.js";
 import { READ_ALL, type ReadScope } from "./read-access.js";
 import type { TimelineItem } from "./timeline.js";
@@ -33,6 +34,42 @@ export interface PartsRef {
   /** UTF-8 bytes of the whole value. */
   size: number;
   total: number;
+}
+
+/** A git value too large for one request: its chunks are staged as parts under `upload_id = sha256`, and Core streams them into the blob store. */
+export interface GitBlobRef {
+  /** Lowercase hex SHA-256 of the whole blob. */
+  sha256: string;
+  /** Bytes of the whole blob. */
+  size: number;
+  /** Number of staged chunks (each at most one part of base64 text). */
+  total: number;
+}
+
+/** A git value: base64 inline when small, else a reference to a stored blob. */
+export type GitBlob = string | GitBlobRef;
+
+export interface GitUntracked {
+  path: string;
+  mode: number;
+  /** Set for a symlink: its target, with no data. */
+  link?: string;
+  data?: GitBlob;
+}
+
+/** The git state a turn mark may carry. Core stores it as it is and never reads inside a patch or a file. */
+export interface GitMark {
+  /** The Paseo agent id: the chain of checkpoints is per pane. */
+  pane: string;
+  checkpoint?: {
+    taken_at: number;
+    top_remote: string;
+    repos: { path: string; head: string; anchor?: string; patch: GitBlob }[];
+    submodules: Record<string, string>;
+  };
+  changes?: { repos: { path: string; diff: GitBlob; untracked: GitUntracked[] }[] };
+  /** The snapshot failed; nothing else is set then. */
+  error?: string;
 }
 
 export interface CaptureRow {
@@ -85,6 +122,8 @@ export interface CaptureTurnMark {
   git_toplevel?: string | null;
   /** The Plane task of the pane, `null` when the pane had none; a missing field is an older plugin. Core checks it before it counts. */
   task_id?: string | null;
+  /** Git checkpoint, uncommitted changes or snapshot error of the turn. A mark of an older plugin has none. */
+  git?: GitMark;
   /** Lowercase hex SHA-256 of the mark JSON without this field. */
   d?: string;
 }
@@ -137,6 +176,25 @@ export interface TurnRecord {
   l0Rounds: number;
   /** Goes up each time a late reply reopens the turn: a build that read an older revision does not mark the turn done. */
   rev: number;
+}
+
+/** Staged chunks of a git blob do not add up to the reference (hash, size or a chunk is wrong). Raised inside the write transaction, so nothing is kept. */
+export class GitBlobMismatch extends Error {
+  constructor(readonly sha256: string) {
+    super("git blob does not match its reference");
+  }
+}
+
+/** The blobs a git mark names, stored form: a reference keeps its hash and size only. */
+export type StoredGitBlob = string | { sha256: string; size: number };
+
+/** Applies `f` to every blob of a git mark and returns a copy that holds the results. */
+export function mapGitBlobs(g: GitMark, f: (b: GitBlob) => GitBlob): GitMark {
+  const out: GitMark = { pane: g.pane };
+  if (g.error !== undefined) out.error = g.error;
+  if (g.checkpoint) out.checkpoint = { ...g.checkpoint, repos: g.checkpoint.repos.map((r) => ({ ...r, patch: f(r.patch) })) };
+  if (g.changes) out.changes = { repos: g.changes.repos.map((r) => ({ ...r, diff: f(r.diff), untracked: r.untracked.map((u) => (u.data === undefined ? u : { ...u, data: f(u.data) })) })) };
+  return out;
 }
 
 /**
@@ -300,6 +358,24 @@ export class DeviceCaptureStore {
         PRIMARY KEY (device_id, stream_id, turn_id, round_total)
       );
       CREATE INDEX IF NOT EXISTS device_capture_l1_outbox_unsent ON device_capture_l1_outbox (device_id, stream_id) WHERE sent = 0;
+      CREATE TABLE IF NOT EXISTS device_capture_git (
+        device_id TEXT NOT NULL, stream_id TEXT NOT NULL, turn_id TEXT NOT NULL, kind TEXT NOT NULL,
+        pane TEXT NOT NULL, taken_at INTEGER NOT NULL, body BLOB NOT NULL, digest TEXT,
+        PRIMARY KEY (device_id, stream_id, turn_id, kind)
+      );
+      CREATE TABLE IF NOT EXISTS device_capture_git_blob_refs (
+        device_id TEXT NOT NULL, stream_id TEXT NOT NULL, turn_id TEXT NOT NULL, sha256 TEXT NOT NULL,
+        PRIMARY KEY (device_id, stream_id, turn_id, sha256)
+      );
+      CREATE INDEX IF NOT EXISTS device_capture_git_blob_refs_sha ON device_capture_git_blob_refs (sha256);
+      CREATE TABLE IF NOT EXISTS device_capture_git_blobs (
+        sha256 TEXT PRIMARY KEY, size INTEGER NOT NULL, total INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS device_capture_git_blob_chunks (
+        sha256 TEXT NOT NULL, idx INTEGER NOT NULL, off INTEGER NOT NULL, len INTEGER NOT NULL, data BLOB NOT NULL,
+        PRIMARY KEY (sha256, idx)
+      );
+      CREATE INDEX IF NOT EXISTS device_capture_git_blob_chunks_off ON device_capture_git_blob_chunks (sha256, off);
     `);
     // A turn or a row stored before digests existed has none; a missing digest is "unknown" and never a conflict.
     this.addMissingColumns("device_capture_rows", { digest: "TEXT" });
@@ -374,7 +450,7 @@ export class DeviceCaptureStore {
    * one stores nothing and answers `conflict`. The legacy path (`ordered` off) takes an unknown stream from its first batch,
    * keeps what it holds on a digest clash, and records the numbers a batch lacks as `missing` gaps.
    */
-  insertBatch(o: { deviceId: string; userId: string; streamId: string; batchId: string; fromSeq: number; toSeq: number; rows: CaptureRow[]; bodies: Buffer[]; marks: CaptureTurnMark[]; lostMarks?: LostMark[]; now: number; usedUploads?: { seq: number; uploadId: string }[]; ordered?: boolean }): {
+  insertBatch(o: { deviceId: string; userId: string; streamId: string; batchId: string; fromSeq: number; toSeq: number; rows: CaptureRow[]; bodies: Buffer[]; marks: CaptureTurnMark[]; lostMarks?: LostMark[]; now: number; usedUploads?: { seq: number; uploadId: string }[]; gitBlobs?: GitBlobRef[]; ordered?: boolean }): {
     stored: number; through: number; missing: number; completed: TurnRecord[]; completedCount: number; conflict?: { seq: number; turnId?: string }; clash: boolean; lateMarks: number;
   } {
     return this.tx(() => {
@@ -441,7 +517,11 @@ export class DeviceCaptureStore {
         const kind = m.task_id === undefined ? "absent" : claim ? "id" : "none";
         const res = insertTurn.run(dev, st, m.turn_id, o.userId, m.session_id, m.tool, m.key.agent || null, m.key.pid ?? null, m.end_seq, m.ended_at, typeof m.injected === "string" ? m.injected || null : null, project, claim, kind, m.d ?? null) as { changes: number | bigint };
         if (Number(res.changes) > 0 && this.reopenSuccessor(dev, st, m)) lateMarks += 1;
+        // The git rows belong to the turn row: a turn stored already keeps the git state it has.
+        if (Number(res.changes) > 0 && m.git) this.storeGit(dev, st, m, m.git, o.gitBlobs ?? []);
       }
+      // Chunks staged for this batch are used or not needed (a turn stored already): either way they go with it.
+      for (const b of o.gitBlobs ?? []) this.db.prepare("DELETE FROM device_capture_parts WHERE device_id = ? AND stream_id = ? AND upload_id = ?").run(dev, st, b.sha256);
       let through = through0;
       let missing = 0;
       if (o.rows.length > 0) {
@@ -466,6 +546,111 @@ export class DeviceCaptureStore {
     });
   }
 
+  /**
+   * Stores the git state of a new turn: one row per kind, the links to its blobs, and the blobs it names that are not stored yet,
+   * moved from the staged chunks one chunk at a time. A wrong chunk, hash or size throws and the whole batch is rolled back.
+   */
+  private storeGit(dev: string, st: string, m: CaptureTurnMark, g: GitMark, named: GitBlobRef[]): void {
+    const byHash = new Map(named.map((b) => [b.sha256, b]));
+    const used = new Set<string>();
+    mapGitBlobs(g, (b) => (typeof b !== "string" && used.add(b.sha256), b));
+    for (const sha of used) {
+      const ref = byHash.get(sha);
+      if (ref) this.moveBlob(dev, st, ref);
+    }
+    // The size comes from the stored blob, not from the reference: a later reference may claim another size for the same hash.
+    const sizeOf = this.db.prepare("SELECT size FROM device_capture_git_blobs WHERE sha256 = ?");
+    const stored = mapGitBlobs(g, (b) => {
+      if (typeof b === "string") return b;
+      const meta = sizeOf.get(b.sha256) as { size: number | bigint } | undefined;
+      if (!meta) throw new GitBlobMismatch(b.sha256);
+      return { sha256: b.sha256, size: Number(meta.size) } as unknown as GitBlob;
+    });
+    const put = this.db.prepare("INSERT OR IGNORE INTO device_capture_git (device_id, stream_id, turn_id, kind, pane, taken_at, body, digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+    const row = (kind: "checkpoint" | "changes" | "error", takenAt: number, body: unknown) =>
+      put.run(dev, st, m.turn_id, kind, g.pane, takenAt, gzipSync(JSON.stringify(body)), m.d ?? null);
+    if (stored.checkpoint) row("checkpoint", stored.checkpoint.taken_at, stored.checkpoint);
+    if (stored.changes) row("changes", m.ended_at, stored.changes);
+    if (stored.error !== undefined) row("error", m.ended_at, { error: stored.error });
+    const link = this.db.prepare("INSERT OR IGNORE INTO device_capture_git_blob_refs (device_id, stream_id, turn_id, sha256) VALUES (?, ?, ?, ?)");
+    for (const sha of used) link.run(dev, st, m.turn_id, sha);
+  }
+
+  /** Moves the staged chunks of a blob into the blob store, checking every chunk and the hash and size of the whole. A blob stored already is left alone. */
+  private moveBlob(dev: string, st: string, ref: GitBlobRef): void {
+    if (this.db.prepare("SELECT 1 FROM device_capture_git_blobs WHERE sha256 = ?").get(ref.sha256)) return;
+    const hash = createHash("sha256");
+    const read = this.db.prepare("SELECT data FROM device_capture_parts WHERE device_id = ? AND stream_id = ? AND upload_id = ? AND idx = ? LIMIT 1");
+    const write = this.db.prepare("INSERT INTO device_capture_git_blob_chunks (sha256, idx, off, len, data) VALUES (?, ?, ?, ?, ?)");
+    let off = 0;
+    for (let idx = 0; idx < ref.total; idx++) {
+      const part = read.get(dev, st, ref.sha256, idx) as { data: string } | undefined;
+      if (!part) throw new GitBlobMismatch(ref.sha256);
+      const bytes = Buffer.from(part.data, "base64");
+      if (bytes.length === 0) throw new GitBlobMismatch(ref.sha256);
+      hash.update(bytes);
+      write.run(ref.sha256, idx, off, bytes.length, gzipSync(bytes));
+      off += bytes.length;
+    }
+    if (off !== ref.size || hash.digest("hex") !== ref.sha256) throw new GitBlobMismatch(ref.sha256);
+    this.db.prepare("INSERT INTO device_capture_git_blobs (sha256, size, total) VALUES (?, ?, ?)").run(ref.sha256, ref.size, ref.total);
+  }
+
+  /** True when the blob is stored whole. */
+  hasGitBlob(sha256: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM device_capture_git_blobs WHERE sha256 = ?").get(sha256);
+  }
+
+  /** The git state of a turn as stored, or null when it has none. */
+  gitOf(t: TurnRecord): { pane: string; checkpoint?: unknown; changes?: unknown; error?: string } | null {
+    const rows = this.db.prepare("SELECT kind, pane, body FROM device_capture_git WHERE device_id = ? AND stream_id = ? AND turn_id = ?").all(t.deviceId, t.streamId, t.turnId) as { kind: string; pane: string; body: Uint8Array }[];
+    if (rows.length === 0) return null;
+    const out: { pane: string; checkpoint?: unknown; changes?: unknown; error?: string } = { pane: rows[0]!.pane };
+    for (const r of rows) {
+      const body = JSON.parse(gunzipSync(r.body).toString("utf8")) as Record<string, unknown>;
+      if (r.kind === "error") out.error = String(body.error);
+      else out[r.kind as "checkpoint" | "changes"] = body;
+    }
+    return out;
+  }
+
+  /** True when the turn names this blob. */
+  turnNamesGitBlob(t: TurnRecord, sha256: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM device_capture_git_blob_refs WHERE device_id = ? AND stream_id = ? AND turn_id = ? AND sha256 = ?").get(t.deviceId, t.streamId, t.turnId, sha256);
+  }
+
+  /** A slice of a stored blob: the bytes from `offset`, at most `length`, reading only the chunks that overlap it. Null when the blob is not stored. */
+  gitBlobSlice(sha256: string, offset: number, length: number): { size: number; data: Buffer } | null {
+    const meta = this.db.prepare("SELECT size FROM device_capture_git_blobs WHERE sha256 = ?").get(sha256) as { size: number | bigint } | undefined;
+    if (!meta) return null;
+    const size = Number(meta.size);
+    const end = Math.min(size, offset + length);
+    if (offset >= end) return { size, data: Buffer.alloc(0) };
+    const chunks = this.db
+      .prepare("SELECT off, len, data FROM device_capture_git_blob_chunks WHERE sha256 = ? AND off < ? AND off + len > ? ORDER BY idx")
+      .all(sha256, end, offset) as { off: number | bigint; len: number | bigint; data: Uint8Array }[];
+    const parts = chunks.map((c) => {
+      const raw = gunzipSync(c.data);
+      const from = Math.max(offset - Number(c.off), 0);
+      const to = Math.min(end - Number(c.off), Number(c.len));
+      return raw.subarray(from, to);
+    });
+    return { size, data: Buffer.concat(parts) };
+  }
+
+  /** Drops the git rows and links of a turn, and every blob that no turn names any more. Runs inside the turn's delete transaction. */
+  private deleteGit(t: TurnRecord): void {
+    const shas = (this.db.prepare("SELECT sha256 FROM device_capture_git_blob_refs WHERE device_id = ? AND stream_id = ? AND turn_id = ?").all(t.deviceId, t.streamId, t.turnId) as { sha256: string }[]).map((r) => r.sha256);
+    this.db.prepare("DELETE FROM device_capture_git WHERE device_id = ? AND stream_id = ? AND turn_id = ?").run(t.deviceId, t.streamId, t.turnId);
+    this.db.prepare("DELETE FROM device_capture_git_blob_refs WHERE device_id = ? AND stream_id = ? AND turn_id = ?").run(t.deviceId, t.streamId, t.turnId);
+    const left = this.db.prepare("SELECT 1 FROM device_capture_git_blob_refs WHERE sha256 = ? LIMIT 1");
+    for (const sha of shas) {
+      if (left.get(sha)) continue;
+      this.db.prepare("DELETE FROM device_capture_git_blob_chunks WHERE sha256 = ?").run(sha);
+      this.db.prepare("DELETE FROM device_capture_git_blobs WHERE sha256 = ?").run(sha);
+    }
+  }
+
   /** The first row or mark whose digest differs from the stored one under the same number or turn id. A missing digest on either side is no clash. */
   private digestClash(o: { deviceId: string; streamId: string; rows: CaptureRow[]; marks: CaptureTurnMark[] }): { seq: number; turnId?: string } | null {
     const row = this.db.prepare("SELECT digest FROM device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq = ?");
@@ -475,10 +660,16 @@ export class DeviceCaptureStore {
       if (have?.digest && have.digest !== r.d) return { seq: r.seq };
     }
     const turn = this.db.prepare(`SELECT digest FROM device_capture_turns WHERE ${TURN}`);
+    const gitRow = this.db.prepare("SELECT digest FROM device_capture_git WHERE device_id = ? AND stream_id = ? AND turn_id = ? LIMIT 1");
     for (const m of o.marks) {
       if (!m.d) continue;
       const have = turn.get(o.deviceId, o.streamId, m.turn_id) as { digest: string | null } | undefined;
       if (have?.digest && have.digest !== m.d) return { seq: m.end_seq, turnId: m.turn_id };
+      // A turn stored before it carried a digest can still hold git rows under another one.
+      if (m.git) {
+        const g = gitRow.get(o.deviceId, o.streamId, m.turn_id) as { digest: string | null } | undefined;
+        if (g?.digest && g.digest !== m.d) return { seq: m.end_seq, turnId: m.turn_id };
+      }
     }
     return null;
   }
@@ -702,6 +893,22 @@ export class DeviceCaptureStore {
   /** The indexes staged for one cut, with no body read. */
   partIndexes(deviceId: string, streamId: string, seq: number, uploadId: string): number[] {
     return (this.db.prepare("SELECT idx FROM device_capture_parts WHERE device_id = ? AND stream_id = ? AND seq = ? AND upload_id = ?").all(deviceId, streamId, seq, uploadId) as { idx: number }[]).map((r) => r.idx);
+  }
+
+  /**
+   * The chunks of a git blob that are not staged yet, by SQL alone (no body read), at most `limit` indexes; `bad` counts chunks that
+   * claim another hash or total than the reference.
+   */
+  gitBlobStaged(deviceId: string, streamId: string, ref: GitBlobRef, limit = 1000): { missing: number[]; bad: number } {
+    const have = new Set((this.db.prepare("SELECT DISTINCT idx FROM device_capture_parts WHERE device_id = ? AND stream_id = ? AND upload_id = ?").all(deviceId, streamId, ref.sha256) as { idx: number }[]).map((r) => r.idx));
+    const missing: number[] = [];
+    for (let i = 0; i < ref.total && missing.length < limit; i++) if (!have.has(i)) missing.push(i);
+    const bad = this.db.prepare("SELECT COUNT(*) AS n FROM device_capture_parts WHERE device_id = ? AND stream_id = ? AND upload_id = ? AND (sha256 <> ? OR total <> ?)").get(deviceId, streamId, ref.sha256, ref.sha256, ref.total) as { n: number | bigint };
+    return { missing, bad: Number(bad.n) };
+  }
+
+  deleteGitBlobUpload(deviceId: string, streamId: string, sha256: string): void {
+    this.db.prepare("DELETE FROM device_capture_parts WHERE device_id = ? AND stream_id = ? AND upload_id = ?").run(deviceId, streamId, sha256);
   }
 
   /** The part bodies of one cut, in order. */
@@ -1060,6 +1267,7 @@ export class DeviceCaptureStore {
       const sql = `DELETE FROM device_capture_rows AS r WHERE r.device_id = ? AND r.stream_id = ? AND r.seq > ? AND r.seq <= ? AND ${keyed}
           AND NOT (r.kind = 'res' AND EXISTS (SELECT 1 FROM device_capture_rows q INDEXED BY device_capture_rows_ex WHERE q.device_id = r.device_id AND q.stream_id = r.stream_id AND q.ex = r.ex AND q.kind = 'req' AND q.seq <= ?))`;
       const removed = Number(late.changes) + Number((this.db.prepare(sql).run(t.deviceId, t.streamId, t.startSeq, t.endSeq, t.agentKey ? t.agentKey : t.pid, t.startSeq) as { changes: number | bigint }).changes);
+      this.deleteGit(t);
       this.db.prepare("DELETE FROM device_capture_turn_l0 WHERE device_id = ? AND stream_id = ? AND turn_id = ?").run(t.deviceId, t.streamId, t.turnId);
       this.db.prepare("DELETE FROM device_capture_items WHERE device_id = ? AND stream_id = ? AND turn_id = ?").run(t.deviceId, t.streamId, t.turnId);
       this.db.prepare("DELETE FROM device_capture_l1_outbox WHERE device_id = ? AND stream_id = ? AND turn_id = ?").run(t.deviceId, t.streamId, t.turnId);
