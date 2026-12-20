@@ -553,10 +553,18 @@ export class DeviceCaptureStore {
   private storeGit(dev: string, st: string, m: CaptureTurnMark, g: GitMark, named: GitBlobRef[]): void {
     const byHash = new Map(named.map((b) => [b.sha256, b]));
     const used = new Set<string>();
+    mapGitBlobs(g, (b) => (typeof b !== "string" && used.add(b.sha256), b));
+    for (const sha of used) {
+      const ref = byHash.get(sha);
+      if (ref) this.moveBlob(dev, st, ref);
+    }
+    // The size comes from the stored blob, not from the reference: a later reference may claim another size for the same hash.
+    const sizeOf = this.db.prepare("SELECT size FROM device_capture_git_blobs WHERE sha256 = ?");
     const stored = mapGitBlobs(g, (b) => {
       if (typeof b === "string") return b;
-      used.add(b.sha256);
-      return { sha256: b.sha256, size: b.size } as unknown as GitBlob;
+      const meta = sizeOf.get(b.sha256) as { size: number | bigint } | undefined;
+      if (!meta) throw new GitBlobMismatch(b.sha256);
+      return { sha256: b.sha256, size: Number(meta.size) } as unknown as GitBlob;
     });
     const put = this.db.prepare("INSERT OR IGNORE INTO device_capture_git (device_id, stream_id, turn_id, kind, pane, taken_at, body, digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
     const row = (kind: "checkpoint" | "changes" | "error", takenAt: number, body: unknown) =>
@@ -565,11 +573,7 @@ export class DeviceCaptureStore {
     if (stored.changes) row("changes", m.ended_at, stored.changes);
     if (stored.error !== undefined) row("error", m.ended_at, { error: stored.error });
     const link = this.db.prepare("INSERT OR IGNORE INTO device_capture_git_blob_refs (device_id, stream_id, turn_id, sha256) VALUES (?, ?, ?, ?)");
-    for (const sha of used) {
-      link.run(dev, st, m.turn_id, sha);
-      const ref = byHash.get(sha);
-      if (ref) this.moveBlob(dev, st, ref);
-    }
+    for (const sha of used) link.run(dev, st, m.turn_id, sha);
   }
 
   /** Moves the staged chunks of a blob into the blob store, checking every chunk and the hash and size of the whole. A blob stored already is left alone. */

@@ -252,6 +252,20 @@ describe("git blobs that go up as chunks", () => {
     expect(readAll(h, blob, "t2", 1 << 20).equals(blob)).toBe(true);
   });
 
+  it("history gives the stored size of a blob, even when a later reference to the same hash claims another size", async () => {
+    const h = setup();
+    const blob = randomBytes(CHUNK + 1);
+    const ref = stage(h, blob);
+    const sizeIn = async (id: string) => ((await gitOf(h, id)).git!.changes as { repos: { untracked: { data: { size: number } }[] }[] }).repos[0]!.untracked[0]!.data.size;
+    // Within one batch: two marks name the same hash, the second with a wrong size.
+    const a = turn("t1", gitWith(ref));
+    const b = turn("t2", gitWith({ ...ref, size: blob.length + 100 }));
+    await h.service.ingest(A, { ...a, batch_id: "b-both", to_seq: b.to_seq, rows: [...a.rows, ...b.rows], turns: [...a.turns!, ...b.turns!] });
+    // In a later turn, after the blob is stored.
+    await h.service.ingest(A, turn("t3", gitWith({ ...ref, size: 7, total: 1 })));
+    for (const id of ["t1", "t2", "t3"]) expect(await sizeIn(id)).toBe(blob.length);
+  });
+
   it("a mark may name several blobs", async () => {
     const h = setup();
     const x = randomBytes(CHUNK + 1);
