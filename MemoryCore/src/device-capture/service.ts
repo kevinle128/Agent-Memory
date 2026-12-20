@@ -9,7 +9,7 @@
 
 import { createHash } from "node:crypto";
 import { promisify } from "node:util";
-import { gunzip } from "node:zlib";
+import { gunzip, gzip } from "node:zlib";
 import { MemoryCaptureBuffer, pieceKey, type CaptureBuffer } from "./capture-buffer.js";
 import { resolveCaptureBodyLimits } from "../utils/env-config.js";
 import { buildTurnPayload, groupByExchange } from "./langfuse-trace.js";
@@ -19,11 +19,12 @@ import type { IdentityResult, TaskClaim } from "./identity.js";
 import type { Provisioner } from "./default-agent.js";
 import { readScope, type ReadAccessDeps, type ReadScope, type Viewer } from "./read-access.js";
 import { DEFAULT_TASK_SENTINEL } from "../metadata/types.js";
-import { DeviceCaptureStore, GitBlobMismatch, LANGFUSE_MAX_TRIES, mapGitBlobs, packRow, type CaptureRow, type CaptureTurnMark, type GapRecord, type GitBlob, type GitBlobRef, type GitMark, type LostMark, type PartsRef, type StreamRef, type TurnRecord } from "./store.js";
+import { DeviceCaptureStore, GitBlobMissing, LANGFUSE_MAX_TRIES, mapGitBlobs, packRow, type CaptureRow, type CaptureTurnMark, type GapRecord, type GitBlob, type GitBlobRef, type GitMark, type LostMark, type PartsRef, type StreamRef, type TurnRecord } from "./store.js";
 
 export type { CaptureRow, CaptureTurnMark, LostMark, PartsRef } from "./store.js";
 
 const gunzipAsync = promisify(gunzip);
+const gzipAsync = promisify(gzip);
 
 export interface CaptureBatch {
   batch_id: string;
@@ -114,8 +115,6 @@ export interface DeviceCaptureDeps {
   afterL0?(info: { sessionId: string; teamId: string; agentId: string; userId: string; rounds: number; key: string }): Promise<void>;
   now(): number;
   log: { info(msg: string): void; warn(msg: string): void };
-  /** Turns per retention step (1000). */
-  retentionBatch?: number;
   /** Sends each completed turn to Langfuse as it was received. Without it nothing is sent. */
   langfuse?: LangfuseSender;
   /** Holds the pieces that arrive ahead of a hole. Without it they wait in this process only. */
@@ -172,6 +171,8 @@ const MAX_GIT_VALUE = 2048;
 const BLOB_PARTS_MAX = 10_000_000;
 const GIT_SHA = /^[0-9a-f]{40,64}$/;
 const MAX_GIT_PATH = 4096;
+/** Staged chunks deleted per statement while a blob is cleared, so no single delete holds the loop for long. */
+const CLEAR_STEP = 16;
 /** At most this many missing chunk indexes are named in one answer. */
 const MISSING_LISTED = 1000;
 /** One answer of the blob route carries at most this many bytes of the blob (base64 makes it a third larger). */
@@ -201,10 +202,12 @@ const isText = (v: unknown, max: number): v is string => typeof v === "string" &
 function checkGit(g: unknown, bad: (why: string) => never): GitMark {
   const m = g as GitMark | null;
   if (!m || typeof m !== "object" || !isText(m.pane, 200) || m.pane.length === 0) bad("git");
+  if (m!.tree_hash !== undefined && (typeof m!.tree_hash !== "string" || !SHA256.test(m!.tree_hash))) bad("git tree_hash");
   if (m!.error !== undefined) {
     if (typeof m!.error !== "string" || m!.checkpoint !== undefined || m!.changes !== undefined) bad("git error");
     return m!;
   }
+  if ((m!.checkpoint !== undefined || m!.changes !== undefined) && m!.tree_hash === undefined) bad("git tree_hash");
   const c = m!.checkpoint;
   if (c !== undefined) {
     if (!c || typeof c !== "object" || !isInt(c.taken_at) || !isText(c.top_remote, MAX_GIT_VALUE) || !Array.isArray(c.repos) || !c.submodules || typeof c.submodules !== "object") bad("git checkpoint");
@@ -422,7 +425,7 @@ export class DeviceCaptureService {
       if (ahead) {
         // The parts of a row are checked now, so a missing part is asked for before the batch waits.
         if (ref) this.rebuild(dev, st, ref, named);
-        this.stagedGitBlobs(dev, st, batch.turns, named);
+        await this.stagedGitBlobs(dev, st, batch.turns, named);
         const key = pieceKey(dev, st, batch.batch_id);
         const kept = await this.buffer.put(key, raw);
         const added = store.addPiece({ deviceId: dev, streamId: st, pieceId: batch.batch_id, startSeq: batch.from_seq, endSeq: batch.to_seq, payload: kept, now: this.d.now() });
@@ -585,17 +588,18 @@ export class DeviceCaptureService {
     }
     const late = o.recheck?.();
     if (late) return late;
-    const gitBlobs = this.stagedGitBlobs(id, batch.stream_id, marks, named);
-    let result: ReturnType<typeof store.insertBatch>;
-    try {
-      result = store.insertBatch({ deviceId: id, userId: device.userId, streamId: batch.stream_id, batchId: batch.batch_id, fromSeq: batch.from_seq, toSeq: batch.to_seq, rows, bodies, marks, lostMarks: batch.lost_marks, now: this.d.now(), usedUploads: ref ? [{ seq: ref.seq, uploadId: ref.ref.upload_id }] : [], gitBlobs, ordered: o.ordered });
-    } catch (e) {
-      // The chunks that were staged do not add up to the blob they stand for: they are dropped, and the device sends the blob again.
-      if (e instanceof GitBlobMismatch) {
-        store.deleteGitBlobUpload(id, batch.stream_id, e.sha256);
-        this.refuse("parts_missing", named, "the staged git blob does not match its reference", { blobs: [{ sha256: e.sha256, restart: true }] });
+    // A blob is moved into the blob store in small steps before the batch is written, so the write holds the file for a moment only.
+    // One that the store lost in between (removed with the last turn that named it) is staged and moved again, once.
+    let gitBlobs: GitBlobRef[] = [];
+    let result: ReturnType<typeof store.insertBatch> | undefined;
+    for (let attempt = 0; !result; attempt++) {
+      gitBlobs = await this.stagedGitBlobs(id, batch.stream_id, marks, named);
+      await this.moveGitBlobs(id, batch.stream_id, gitBlobs, named);
+      try {
+        result = store.insertBatch({ deviceId: id, userId: device.userId, streamId: batch.stream_id, batchId: batch.batch_id, fromSeq: batch.from_seq, toSeq: batch.to_seq, rows, bodies, marks, lostMarks: batch.lost_marks, now: this.d.now(), usedUploads: ref ? [{ seq: ref.seq, uploadId: ref.ref.upload_id }] : [], gitBlobs, ordered: o.ordered });
+      } catch (e) {
+        if (!(e instanceof GitBlobMissing) || attempt > 0) throw e;
       }
-      throw e;
     }
     for (const e of store.takeEvents()) log.info(e);
     if (result.conflict) {
@@ -663,7 +667,7 @@ export class DeviceCaptureService {
    * The blobs the marks of a batch name. A blob stored already needs no chunks; every other one must be fully staged, or the answer
    * names the missing chunk indexes (or asks for a restart when staged chunks belong to another cut). Nothing is read from a chunk body.
    */
-  private stagedGitBlobs(id: string, stream: string, marks: CaptureTurnMark[], named: string): GitBlobRef[] {
+  private async stagedGitBlobs(id: string, stream: string, marks: CaptureTurnMark[], named: string): Promise<GitBlobRef[]> {
     const { store } = this.d;
     const blobs = gitBlobsOf(marks);
     const report: { sha256: string; missing?: number[]; restart?: true }[] = [];
@@ -671,12 +675,71 @@ export class DeviceCaptureService {
       if (store.hasGitBlob(b.sha256)) continue;
       const s = store.gitBlobStaged(id, stream, b, MISSING_LISTED);
       if (s.bad > 0) {
-        store.deleteGitBlobUpload(id, stream, b.sha256);
+        await this.clearStagedBlob(id, stream, b.sha256);
         report.push({ sha256: b.sha256, restart: true });
       } else if (s.missing.length > 0) report.push({ sha256: b.sha256, missing: s.missing });
     }
     if (report.length > 0) this.refuse("parts_missing", named, `${report.length} git blobs are not fully staged`, { blobs: report });
     return blobs;
+  }
+
+  /** Deletes the staged chunks of a blob a few at a time, letting other work run in between: a blob has no size limit. */
+  private async clearStagedBlob(id: string, stream: string, sha256: string): Promise<void> {
+    while (this.d.store.deleteGitBlobUploadStep(id, stream, sha256, CLEAR_STEP) > 0) await new Promise<void>((r) => setImmediate(r));
+  }
+
+  /** Blobs being moved now, by hash: a second batch that names the same blob waits for the first instead of writing the same chunks. */
+  private readonly blobMoves = new Map<string, Promise<void>>();
+
+  private async moveGitBlobs(id: string, stream: string, blobs: GitBlobRef[], named: string): Promise<void> {
+    for (const b of blobs) {
+      for (let running = this.blobMoves.get(b.sha256); running; running = this.blobMoves.get(b.sha256)) await running.catch(() => undefined);
+      if (this.d.store.hasGitBlob(b.sha256)) {
+        // Chunks a crash left staged after the blob was stored are not needed.
+        await this.clearStagedBlob(id, stream, b.sha256);
+        continue;
+      }
+      const job = this.moveGitBlob(id, stream, b, named);
+      this.blobMoves.set(b.sha256, job);
+      try {
+        await job;
+      } finally {
+        this.blobMoves.delete(b.sha256);
+      }
+    }
+  }
+
+  /**
+   * Moves one blob from its staged chunks into the blob store: each chunk is read, hashed, compressed off the event loop and written
+   * in its own small write, and the loop is given back after every chunk. A chunk written again after a crash replaces the earlier one.
+   * The blob counts as stored only when every chunk is in and the hash and size of the whole match; otherwise its chunks go, and the
+   * device is asked to send it again.
+   */
+  private async moveGitBlob(id: string, stream: string, ref: GitBlobRef, named: string): Promise<void> {
+    const { store } = this.d;
+    const hash = createHash("sha256");
+    let off = 0;
+    let ok = true;
+    for (let idx = 0; idx < ref.total && ok; idx++) {
+      const part = store.gitBlobPart(id, stream, ref.sha256, idx);
+      const bytes = part === undefined ? undefined : Buffer.from(part, "base64");
+      if (!bytes || bytes.length === 0) {
+        ok = false;
+        break;
+      }
+      hash.update(bytes);
+      store.putGitBlobChunk(ref.sha256, idx, off, bytes.length, await gzipAsync(bytes));
+      off += bytes.length;
+      await new Promise<void>((r) => setImmediate(r));
+    }
+    if (ok && off === ref.size && hash.digest("hex") === ref.sha256) {
+      store.finishGitBlob(ref);
+      await this.clearStagedBlob(id, stream, ref.sha256);
+      return;
+    }
+    store.dropGitBlobChunks(ref.sha256);
+    await this.clearStagedBlob(id, stream, ref.sha256);
+    this.refuse("parts_missing", named, "the staged git blob does not match its reference", { blobs: [{ sha256: ref.sha256, restart: true }] });
   }
 
   /** The row a reference stands for. It passes the same checks as an inline row, and keeps the number the reference gave. */
@@ -1182,49 +1245,24 @@ export class DeviceCaptureService {
     return readScope(viewer, ownerId, taskId, { roleOf, teamIdsOf: (u, t) => this.d.store.teamIdsOf(u, t) });
   }
 
-  // ── retention ────────────────────────────────────────────────────────────────────────────────
-
-  /** Four calendar months before now, in UTC. */
-  cutoff(): number {
-    const d = new Date(this.d.now());
-    d.setUTCMonth(d.getUTCMonth() - 4);
-    return d.getTime();
-  }
+  // ── cleanup ──────────────────────────────────────────────────────────────────────────────────
 
   /**
-   * Deletes turns that ended more than four months ago, `retentionBatch` at a time: the L0 rows first, then the history, the
-   * turn and its links in one transaction. A failure stops the run with the turn still whole; the next run starts there.
+   * Drops the staged parts that no batch used within `PART_TTL_MS`. Turns, rows, batches and git state are kept: history is never
+   * deleted by age.
    */
-  async runRetention(): Promise<{ turns: number; rows: number; ok: boolean }> {
-    const { store, sink } = this.d;
-    const cutoff = this.cutoff();
-    const batch = this.d.retentionBatch ?? 1000;
-    let turns = 0;
-    let rows = 0;
+  async runRetention(): Promise<{ parts: number; ok: boolean }> {
     try {
-      for (;;) {
-        const expired = store.expiredTurns(cutoff, batch);
-        if (expired.length === 0) break;
-        for (const t of expired) {
-          const ids = store.l0IdsOfTurn(t);
-          if (ids.length > 0) await sink.deleteIds(ids);
-          rows += store.deleteTurn(t);
-          turns += 1;
-        }
-      }
-      rows += store.deleteRowsBefore(cutoff);
-      store.deleteBatchesBefore(cutoff);
-      store.deleteGapsAndPiecesBefore(cutoff);
-      store.deletePartsBefore(this.d.now() - PART_TTL_MS);
-      if (turns > 0 || rows > 0) this.d.log.info(`device-capture: retention removed ${turns} turns and ${rows} rows`);
-      return { turns, rows, ok: true };
+      const parts = this.d.store.deletePartsBefore(this.d.now() - PART_TTL_MS);
+      if (parts > 0) this.d.log.info(`device-capture: dropped ${parts} staged parts that no batch used`);
+      return { parts, ok: true };
     } catch (error) {
-      this.d.log.warn(`device-capture: retention failed (${(error as Error).name}); it runs again at the next step`);
-      return { turns, rows, ok: false };
+      this.d.log.warn(`device-capture: cleanup of staged parts failed (${(error as Error).name}); it runs again at the next step`);
+      return { parts: 0, ok: false };
     }
   }
 
-  /** Retention once at start and then every `everyMs` (a day); also finishes L0 that waited for an identity. */
+  /** The staged-part cleanup once at start and then every `everyMs` (a day); also finishes L0 that waited for an identity. */
   startRetention(everyMs = DAY_MS): void {
     const tick = () => void this.runRetention().then(() => this.requestDrain()).catch(() => undefined);
     tick();
