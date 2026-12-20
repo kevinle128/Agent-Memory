@@ -8,6 +8,9 @@
  */
 
 import { createHash } from "node:crypto";
+import { promisify } from "node:util";
+import { gunzip } from "node:zlib";
+import { MemoryCaptureBuffer, pieceKey, type CaptureBuffer } from "./capture-buffer.js";
 import { resolveCaptureBodyLimits } from "../utils/env-config.js";
 import { buildTurnPayload, groupByExchange } from "./langfuse-trace.js";
 import { buildTimeline, fillPendingFromNextTurn, isCompressedFrame, type TimelineItem } from "./timeline.js";
@@ -16,9 +19,11 @@ import type { IdentityResult, TaskClaim } from "./identity.js";
 import type { Provisioner } from "./default-agent.js";
 import { readScope, type ReadAccessDeps, type ReadScope, type Viewer } from "./read-access.js";
 import { DEFAULT_TASK_SENTINEL } from "../metadata/types.js";
-import { DeviceCaptureStore, LANGFUSE_MAX_TRIES, packRow, type CaptureRow, type CaptureTurnMark, type PartsRef, type TurnRecord } from "./store.js";
+import { DeviceCaptureStore, LANGFUSE_MAX_TRIES, packRow, type CaptureRow, type CaptureTurnMark, type GapRecord, type LostMark, type PartsRef, type TurnRecord } from "./store.js";
 
-export type { CaptureRow, CaptureTurnMark, PartsRef } from "./store.js";
+export type { CaptureRow, CaptureTurnMark, LostMark, PartsRef } from "./store.js";
+
+const gunzipAsync = promisify(gunzip);
 
 /** What the HTTP layer measured while it read the upload: it goes to the log line of the batch. */
 export interface CaptureReceiveMeta {
@@ -34,6 +39,23 @@ export interface CaptureBatch {
   to_seq: number;
   rows: CaptureRow[];
   turns: CaptureTurnMark[];
+  /** Marks the plugin gave up on: their turns are lost, and the history shows where. */
+  lost_marks?: LostMark[];
+}
+
+/** The reply to one capture message of the device channel. */
+export interface CaptureResult {
+  type: "capture-result";
+  request_id: string;
+  status: number;
+  code?: string;
+  data?: unknown;
+}
+
+/** The identity of the connection that sent a capture message: the key goes to the provisioner for the call only. */
+export interface CaptureCaller {
+  userKey: string;
+  serviceId: string;
 }
 
 /** The L0 row, in the fields Core's store takes. */
@@ -73,9 +95,11 @@ export interface CapturePart {
 
 export class CaptureError extends Error {
   constructor(
-    readonly code: "bad_request" | "gap" | "parts_missing" | "too_large",
+    readonly code: "bad_request" | "gap" | "parts_missing" | "too_large" | "invalid_batch" | "conflict",
     message: string,
     readonly through?: number,
+    /** What the reply carries for the plugin: the missing part indexes, a restart, or where the content differs. */
+    readonly data?: Record<string, unknown>,
   ) {
     super(message);
   }
@@ -98,6 +122,8 @@ export interface DeviceCaptureDeps {
   retentionBatch?: number;
   /** Sends each completed turn to Langfuse as it was received. Without it nothing is sent. */
   langfuse?: LangfuseSender;
+  /** Holds the pieces that arrive ahead of a hole. Without it they wait in this process only. */
+  buffer?: CaptureBuffer;
 }
 
 const MAX_ROWS = 5000;
@@ -124,7 +150,16 @@ const PART_MAX_BYTES = 256 * 1024;
 const PARTS_MAX = Math.ceil(MAX_ROW_BYTES / (16 * 1024 - 3));
 /** A batch that carries a reference stays small: the value it points to is not in the request. */
 const REF_BATCH_MAX_DECODED = 1024 * 1024;
-const MAX_INJECTED_CHARS = 200_000;
+/** The frame of a capture message: version, kind, a 32 character request id, then the gzip of the JSON body. */
+const FRAME_VERSION = 1;
+const FRAME_HEADER_BYTES = 34;
+/** The JSON of one capture message inflates to at most this much; a larger one is refused before it is read. */
+const INFLATE_CAP_BYTES = 1024 * 1024;
+const REQUEST_ID = /^[\x21-\x7e]{32}$/;
+/** After this many pieces behind a hole, the reply names the missing range; at this many, Core processes past it. */
+const NOTICE_AT_PIECES = 5;
+const FORCE_AT_PIECES = 10;
+const GAP_REASONS = new Set(["damaged_line", "not_in_queue", "invalid_row"]);
 /** Staged parts that no batch used are dropped after this long. */
 const PART_TTL_MS = 86_400_000;
 const UPLOAD_ID = /^[A-Za-z0-9-]{1,64}$/;
@@ -143,9 +178,26 @@ function checkRef(p: unknown, maxSize: number, bad: (why: string) => never): Par
   return r as PartsRef;
 }
 
+const checkDigest = (d: unknown, bad: (why: string) => never): void => {
+  if (d !== undefined && (typeof d !== "string" || !SHA256.test(d))) bad("digest");
+};
+
 function validateRow(r: CaptureRow, b: { from_seq: number; to_seq: number }, bad: (why: string) => never): void {
   if (!r || !isInt(r.seq) || r.seq < 1 || !isInt(r.t) || typeof r.kind !== "string") bad("row");
   if (r.seq < b.from_seq || r.seq > b.to_seq) bad("row outside the range");
+  checkDigest(r.d, bad);
+  if (r.kind === "gap" && (!isInt(r.gap_to) || r.gap_to < r.seq || r.gap_to > b.to_seq || !GAP_REASONS.has(r.reason ?? ""))) bad("gap marker");
+}
+
+/** The socket takes a batch whose rows cover `from_seq..to_seq` one after the other, a gap marker standing for the numbers it names. */
+function checkOrdered(b: CaptureBatch): void {
+  if (b.rows.length === 0) return;
+  let next = b.from_seq;
+  for (const r of b.rows) {
+    if (r?.seq !== next) throw new CaptureError("invalid_batch", "rows are not contiguous");
+    next = (r.kind === "gap" ? r.gap_to! : r.seq) + 1;
+  }
+  if (next !== b.to_seq + 1) throw new CaptureError("invalid_batch", "rows do not reach the end of the range");
 }
 
 /** Throws for a bad batch; returns the one reference it holds (a row or a mark text that went up as parts), if any. */
@@ -163,6 +215,7 @@ function validate(b: CaptureBatch): { ref: PartsRef; seq: number; row: boolean }
     // A reference has a number and its parts only; an older Core refuses it for the missing `t` and `kind`, never storing an empty row.
     if (r && r.parts !== undefined) {
       if (!isInt(r.seq) || r.seq < 1 || r.seq < b.from_seq || r.seq > b.to_seq) bad("row outside the range");
+      checkDigest(r.d, bad);
       refs.push({ ref: checkRef(r.parts, MAX_ROW_BYTES, bad), seq: r.seq, row: true });
     } else validateRow(r, b, bad);
   }
@@ -171,11 +224,15 @@ function validate(b: CaptureBatch): { ref: PartsRef; seq: number; row: boolean }
     if (!["claude", "codex", "agy"].includes(m.tool) || !isInt(m.end_seq) || !isInt(m.ended_at) || !m.key || (!m.key.agent && !isInt(m.key.pid))) bad("mark");
     if (m.task_id !== undefined && m.task_id !== null && (typeof m.task_id !== "string" || m.task_id.length > 100)) bad("task_id");
     if (m.injected != null && typeof m.injected === "object") {
-      // Text of 200,000 characters is at most 600,000 bytes in UTF-8.
       if (Object.keys(m.injected).length !== 1) bad("injected");
-      refs.push({ ref: checkRef(m.injected.parts, MAX_INJECTED_CHARS * 3, bad), seq: m.end_seq, row: false });
-    } else if (m.injected != null && (typeof m.injected !== "string" || m.injected.length > MAX_INJECTED_CHARS)) bad("injected");
+      refs.push({ ref: checkRef(m.injected.parts, MAX_ROW_BYTES, bad), seq: m.end_seq, row: false });
+    } else if (m.injected != null && typeof m.injected !== "string") bad("injected");
+    checkDigest(m.d, bad);
     for (const v of [m.git_remote, m.git_toplevel]) if (v != null && (typeof v !== "string" || v.length > MAX_GIT_VALUE)) bad("git identity");
+  }
+  if (b.lost_marks !== undefined) {
+    if (!Array.isArray(b.lost_marks) || b.lost_marks.length > MAX_MARKS) bad("lost_marks");
+    for (const l of b.lost_marks) if (!l || typeof l.turn_id !== "string" || l.turn_id.length > 100 || !isInt(l.end_seq) || !isInt(l.ended_at) || typeof l.reason !== "string" || l.reason.length > 50) bad("lost_marks");
   }
   if (refs.length > 1) bad("one reference per batch");
   return refs[0] ?? null;
@@ -204,28 +261,244 @@ export class DeviceCaptureService {
   /** Identity per user and task team for the pass that runs now: one lookup, not one per turn. */
   private identities = new Map<string, Promise<IdentityResult>>();
 
-  constructor(private readonly d: DeviceCaptureDeps) {}
+  /** The tail of each stream's chain of receive work: a batch, a part and the catch-up of one stream never run at the same time. */
+  private readonly locks = new Map<string, Promise<unknown>>();
+  private readonly buffer: CaptureBuffer;
 
-  /** Stores a batch and answers. Its L0 and Langfuse work runs afterwards in the drain. Throws CaptureError for a bad batch or a gap. */
-  async ingest(device: { deviceId: string; userId: string }, batch: CaptureBatch, meta?: CaptureReceiveMeta, caller?: { userKey: string; serviceId: string }): Promise<{ duplicate: boolean; stored: number; turnsCompleted: number; through: number }> {
+  constructor(private readonly d: DeviceCaptureDeps) {
+    this.buffer = d.buffer ?? new MemoryCaptureBuffer();
+  }
+
+  // ── the device channel ───────────────────────────────────────────────────────────────────────
+
+  /**
+   * One capture message of the device channel: a 34 byte header (version, kind 1 for a batch or 2 for a part, the request id)
+   * and the gzip of the JSON body. Every message gets exactly one reply that carries its request id; a frame whose header cannot
+   * be read has no id to answer to, so it is dropped (null).
+   */
+  async receiveFrame(device: { deviceId: string; userId: string }, frame: Buffer, caller: CaptureCaller): Promise<CaptureResult | null> {
+    const kind = frame[1];
+    if (frame.length <= FRAME_HEADER_BYTES || frame[0] !== FRAME_VERSION || (kind !== 1 && kind !== 2)) {
+      this.d.log.warn(`device-capture: dropped a frame with an unreadable header device=${device.deviceId} bytes=${frame.length}`);
+      return null;
+    }
+    const id = frame.toString("latin1", 2, FRAME_HEADER_BYTES);
+    if (!REQUEST_ID.test(id)) {
+      this.d.log.warn(`device-capture: dropped a frame with an unreadable request id device=${device.deviceId}`);
+      return null;
+    }
+    const reply = (status: number, code?: string, data?: unknown): CaptureResult => ({ type: "capture-result", request_id: id, status, ...(code ? { code } : {}), ...(data !== undefined ? { data } : {}) });
+    const payload = frame.subarray(FRAME_HEADER_BYTES);
+    let body: unknown;
+    try {
+      body = JSON.parse((await gunzipAsync(payload, { maxOutputLength: INFLATE_CAP_BYTES })).toString("utf8"));
+    } catch (e) {
+      // zlib reports a body over the cap with this code; anything else is bytes that are not gzip of JSON.
+      if ((e as NodeJS.ErrnoException).code === "ERR_BUFFER_TOO_LARGE") return reply(413, "too_large");
+      return reply(400, "invalid_batch");
+    }
+    try {
+      if (kind === 1) {
+        const out = await this.receiveBatch(device, body as CaptureBatch, payload, caller);
+        return reply(out.status, out.status === 202 ? "buffered" : undefined, out.data);
+      }
+      await this.receivePart(device, body as CapturePart);
+      return reply(200, undefined, { ack: true });
+    } catch (e) {
+      if (e instanceof CaptureError) {
+        if (e.code === "parts_missing") return reply(409, "parts_missing", e.data);
+        if (e.code === "conflict") return reply(409, "conflict", e.data);
+        if (e.code === "too_large") return reply(413, "too_large");
+        if (e.code === "invalid_batch") return reply(400, "invalid_batch");
+        if (e.code === "gap") return reply(409, "gap", { through: e.through });
+        return reply(400, "invalid_param");
+      }
+      this.d.log.warn(`device-capture: receive failed device=${device.deviceId} err=${(e as Error).name}`);
+      return reply(500, "internal_error");
+    }
+  }
+
+  private locked<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const run = (this.locks.get(key) ?? Promise.resolve()).then(fn);
+    const tail = run.catch(() => undefined);
+    this.locks.set(key, tail);
+    void tail.then(() => {
+      if (this.locks.get(key) === tail) this.locks.delete(key);
+    });
+    return run;
+  }
+
+  private receivePart(device: { deviceId: string }, p: CapturePart): Promise<void> {
+    const stream = typeof p?.stream_id === "string" ? p.stream_id : "";
+    return this.locked(`${device.deviceId}\u0000${stream}`, async () => this.ingestPart(device, p));
+  }
+
+  /**
+   * A batch over the socket (rules of the receive side): a batch at or below `through + 1` is stored, one ahead of it waits as a
+   * piece, and after either the pieces that the stream has reached are applied. Replies with both cursors.
+   */
+  private async receiveBatch(device: { deviceId: string; userId: string }, batch: CaptureBatch, raw: Buffer, caller: CaptureCaller): Promise<{ status: number; data: Record<string, unknown> }> {
+    const named = `device=${device.deviceId} stream=${String(batch?.stream_id).slice(0, 100)} batch=${String(batch?.batch_id).slice(0, 100)}`;
+    let ref: ReturnType<typeof validate>;
+    try {
+      // The rows are laid out first: a number outside the range or out of order is `invalid_batch`, not a bad field.
+      if (batch && Array.isArray(batch.rows) && isInt(batch.from_seq) && isInt(batch.to_seq)) checkOrdered(batch);
+      ref = validate(batch);
+    } catch (e) {
+      if (e instanceof CaptureError) this.d.log.warn(`device-capture: refused ${named} reason=${e.message}`);
+      throw e;
+    }
+    const dev = device.deviceId;
+    const st = batch.stream_id;
+    return this.locked(`${dev}\u0000${st}`, async () => {
+      const { store, log } = this.d;
+      const duplicate = store.batchSeen(dev, batch.batch_id);
+      const ahead = batch.rows.length > 0 && batch.from_seq > (store.throughSeq(dev, st) ?? 0) + 1;
+      if (ahead) {
+        // The parts of a row are checked now, so a missing part is asked for before the batch waits.
+        if (ref) this.rebuild(dev, st, ref, named);
+        const key = pieceKey(dev, st, batch.batch_id);
+        const kept = await this.buffer.put(key, raw);
+        const added = store.addPiece({ deviceId: dev, streamId: st, pieceId: batch.batch_id, startSeq: batch.from_seq, endSeq: batch.to_seq, payload: kept, now: this.d.now() });
+        if (added) log.info(`device-capture: buffered batch ${named} range=${batch.from_seq}-${batch.to_seq} payload=${kept ? 1 : 0}`);
+      } else {
+        await this.commit(device, batch, ref, named, { ordered: true, via: "socket", caller });
+        // A piece that waited under this id (sent again, and reached now) is stored by the batch itself.
+        if (store.pieceState(dev, st).count > 0) {
+          store.deletePiece(dev, st, batch.batch_id);
+          await this.buffer.del(pieceKey(dev, st, batch.batch_id));
+        }
+      }
+      await this.catchUp(device, st, caller);
+      // 202 only while the batch still waits: the 10th piece behind a hole is applied before its reply.
+      const waiting = ahead && store.hasPiece(dev, st, batch.batch_id);
+      return { status: waiting ? 202 : 200, data: { ack: true, batch_id: batch.batch_id, duplicate, ...this.cursorsOf(dev, st) } };
+    });
+  }
+
+  /** Both cursors, the pending gaps, what waits in the buffer, the ranges to send again, and, from the 5th piece behind a hole, the range that is missing. */
+  private cursorsOf(dev: string, st: string) {
+    const { store } = this.d;
+    const c = store.cursors(dev, st);
+    const pieces = store.pieceState(dev, st);
+    const hole = store.hole(dev, st);
+    return {
+      stored_through: c.stored,
+      through: c.through,
+      gaps: store.pendingGaps(dev, st),
+      buffered: pieces.count,
+      resend: pieces.resend,
+      ...(hole && hole.pieces >= NOTICE_AT_PIECES ? { missing: [{ from: hole.from, to: hole.to }] } : {}),
+    };
+  }
+
+  /**
+   * Applies the pieces the stream has reached, in order, and processes past a hole once FORCE_AT_PIECES pieces wait behind it.
+   * It repeats until a pass makes no progress. A piece whose payload is gone stops it: the piece stays indexed and is asked for again.
+   * Runs inside the stream's lock, in the receive listener, with no timer.
+   */
+  private async catchUp(device: { deviceId: string; userId: string }, st: string, caller: CaptureCaller): Promise<void> {
     const { store, log } = this.d;
+    const dev = device.deviceId;
+    for (;;) {
+      const piece = store.nextReadyPiece(dev, st);
+      if (piece) {
+        if (!piece.payload) {
+          // Rows another batch has stored already leave nothing to ask for.
+          if (piece.endSeq > store.cursors(dev, st).through) break;
+          store.deletePiece(dev, st, piece.pieceId);
+          continue;
+        }
+        if (!(await this.applyPiece(device, st, piece.pieceId, caller))) break;
+        continue;
+      }
+      const hole = store.hole(dev, st);
+      if (!hole || hole.pieces < FORCE_AT_PIECES) break;
+      const forced = store.forceHole({ deviceId: dev, userId: device.userId, streamId: st, now: this.d.now() });
+      for (const e of store.takeEvents()) log.info(e);
+      if (!forced) break;
+      log.warn(`device-capture: processed past a hole device=${dev} stream=${st} range=${forced.from}-${forced.to} pieces=${hole.pieces}`);
+      this.queueJobs(device, caller, forced.completed);
+      this.requestDrain();
+    }
+  }
+
+  /** Reads one waiting batch back from the buffer and stores it. False when it could not be applied now: it waits for a resend. */
+  private async applyPiece(device: { deviceId: string; userId: string }, st: string, pieceId: string, caller: CaptureCaller): Promise<boolean> {
+    const { store, log } = this.d;
+    const dev = device.deviceId;
+    const key = pieceKey(dev, st, pieceId);
+    const named = `device=${dev} stream=${st} batch=${pieceId.slice(0, 100)}`;
+    const raw = await this.buffer.get(key);
+    if (!raw) {
+      store.setPayload(dev, st, pieceId, false);
+      log.warn(`device-capture: buffered batch is gone ${named}; the device sends it again`);
+      return false;
+    }
+    try {
+      const batch = JSON.parse((await gunzipAsync(raw, { maxOutputLength: INFLATE_CAP_BYTES })).toString("utf8")) as CaptureBatch;
+      await this.commit(device, batch, validate(batch), named, { ordered: true, via: "socket", caller });
+    } catch (e) {
+      // Content that differs from what is stored stays out; its gap item says so. Anything else is tried again from a resend.
+      if (e instanceof CaptureError && e.code === "conflict") {
+        store.deletePiece(dev, st, pieceId);
+        await this.buffer.del(key);
+        return true;
+      }
+      store.setPayload(dev, st, pieceId, false);
+      log.warn(`device-capture: buffered batch could not be stored ${named} err=${e instanceof CaptureError ? e.code : (e as Error).name}`);
+      return false;
+    }
+    store.deletePiece(dev, st, pieceId);
+    await this.buffer.del(key);
+    return true;
+  }
+
+  /**
+   * Stores a batch that came over HTTP and answers (the legacy path of plugins that have no socket capture: a batch ahead of the
+   * stream is refused with `gap`, and nothing is buffered). Its L0 and Langfuse work runs afterwards in the drain. Throws
+   * CaptureError for a bad batch or a gap.
+   */
+  ingest(device: { deviceId: string; userId: string }, batch: CaptureBatch, meta?: CaptureReceiveMeta, caller?: { userKey: string; serviceId: string }): Promise<{ duplicate: boolean; stored: number; turnsCompleted: number; through: number }> {
+    // The same lock as the socket: a batch over HTTP never runs between the steps of one over the channel.
+    return this.locked(`${device.deviceId}\u0000${String(batch?.stream_id)}`, () => this.ingestLocked(device, batch, meta, caller));
+  }
+
+  private async ingestLocked(device: { deviceId: string; userId: string }, batch: CaptureBatch, meta?: CaptureReceiveMeta, caller?: { userKey: string; serviceId: string }): Promise<{ duplicate: boolean; stored: number; turnsCompleted: number; through: number }> {
     const id = device.deviceId;
     const named = `device=${id} stream=${String(batch?.stream_id).slice(0, 100)} batch=${String(batch?.batch_id).slice(0, 100)}`;
     let ref: ReturnType<typeof validate>;
     try {
       ref = validate(batch);
     } catch (e) {
-      if (e instanceof CaptureError) log.warn(`device-capture: refused ${named} reason=${e.message}`);
+      if (e instanceof CaptureError) this.d.log.warn(`device-capture: refused ${named} reason=${e.message}`);
       throw e;
     }
     const early = this.checkNew(id, batch, named);
     if (early) return early;
+    // The same batch can arrive twice while this one compresses (a retry after a timeout): look again before the write.
+    return this.commit(device, batch, ref, named, { ordered: false, via: "http", meta, caller, recheck: () => this.checkNew(id, batch, named) });
+  }
+
+  /**
+   * Packs, rebuilds and writes one batch in a single store transaction. `ordered` is the socket path: the caller has put the batch
+   * at or below `through + 1`, and a digest that differs from the stored row is a conflict.
+   */
+  private async commit(
+    device: { deviceId: string; userId: string },
+    batch: CaptureBatch,
+    ref: ReturnType<typeof validate>,
+    named: string,
+    o: { ordered: boolean; via: "socket" | "http"; meta?: CaptureReceiveMeta; caller?: CaptureCaller; recheck?: () => { duplicate: true; stored: 0; turnsCompleted: 0; through: number } | null },
+  ): Promise<{ duplicate: boolean; stored: number; turnsCompleted: number; through: number }> {
+    const { store, log } = this.d;
+    const id = device.deviceId;
     const started = performance.now();
-    if (ref && meta && meta.decodedBytes > REF_BATCH_MAX_DECODED) this.refuse("too_large", named, "a batch with a reference must be small");
+    if (ref && o.meta && o.meta.decodedBytes > REF_BATCH_MAX_DECODED) this.refuse("too_large", named, "a batch with a reference must be small");
     // Compressed before the transaction opens, so the write lock is not held while zlib runs. A reference has no body yet.
     let rows = batch.rows;
     let marks = batch.turns;
-    const bodies = await Promise.all(rows.map((r) => (r.parts ? Buffer.alloc(0) : packRow(r))));
+    const bodies = await Promise.all(rows.map((r) => (r.parts || r.kind === "gap" ? Buffer.alloc(0) : packRow(r))));
     if (ref) {
       // One value is rebuilt per batch, so memory holds at most that value plus a small request.
       const text = this.rebuild(id, batch.stream_id, ref, named);
@@ -234,55 +507,72 @@ export class DeviceCaptureService {
         const at = rows.findIndex((r) => r.parts);
         bodies[at] = await packRow(row);
         // Only the columns the store reads stay: the body string is dropped with the rest.
-        rows = rows.map((r, i) => (i === at ? { seq: row.seq, t: row.t, kind: row.kind, tool: row.tool, ex: row.ex, agent: row.agent, pid: row.pid } : r));
+        rows = rows.map((r, i) => (i === at ? { seq: row.seq, t: row.t, kind: row.kind, tool: row.tool, ex: row.ex, agent: row.agent, pid: row.pid, d: r.d ?? row.d } : r));
       } else {
-        if (text.length > MAX_INJECTED_CHARS) this.refuse("bad_request", named, "injected");
         marks = marks.map((m) => (m.injected && typeof m.injected === "object" ? { ...m, injected: text } : m));
       }
     }
-    // The same batch can arrive twice while this one compresses (a retry after a timeout): look again before the write.
-    const late = this.checkNew(id, batch, named);
+    const late = o.recheck?.();
     if (late) return late;
-    const result = store.insertBatch({ deviceId: id, userId: device.userId, streamId: batch.stream_id, batchId: batch.batch_id, fromSeq: batch.from_seq, toSeq: batch.to_seq, rows, bodies, marks, now: this.d.now(), usedUploads: ref ? [{ seq: ref.seq, uploadId: ref.ref.upload_id }] : [] });
-    if (result.missing > 0) log.warn(`device-capture: hole device=${id} stream=${batch.stream_id} range=${batch.from_seq}-${batch.to_seq} missing=${result.missing}`);
-    log.info(`device-capture: stored batch device=${id} stream=${batch.stream_id} range=${batch.from_seq}-${batch.to_seq} rows=${rows.length} marks=${marks.length}${ref ? " parts=1" : ""} through=${result.through} completed=${result.completedCount} ms=${Math.round(performance.now() - started)}${meta ? ` bytes=${meta.wireBytes} decoded=${meta.decodedBytes} receive_ms=${meta.receiveMs}` : ""}`);
-    // The turns this batch completed are already stored complete; the drain writes their L0 after the reply.
-    if (caller && this.d.provisioner && result.completed.length > 0) {
-      const waiting = this.jobs.get(device.userId);
-      this.jobs.set(device.userId, { ...caller, turns: [...(waiting?.turns ?? []), ...result.completed], at: this.d.now() });
+    const result = store.insertBatch({ deviceId: id, userId: device.userId, streamId: batch.stream_id, batchId: batch.batch_id, fromSeq: batch.from_seq, toSeq: batch.to_seq, rows, bodies, marks, lostMarks: batch.lost_marks, now: this.d.now(), usedUploads: ref ? [{ seq: ref.seq, uploadId: ref.ref.upload_id }] : [], ordered: o.ordered });
+    for (const e of store.takeEvents()) log.info(e);
+    if (result.conflict) {
+      // The conflict is a gap item now: the turns that show it are built again.
+      this.requestDrain();
+      log.warn(`device-capture: conflict ${named} ${result.conflict.turnId ? `turn=${result.conflict.turnId}` : `seq=${result.conflict.seq}`}`);
+      throw new CaptureError("conflict", "the stored content differs", undefined, { seq: result.conflict.seq, ...(result.conflict.turnId ? { turn_id: result.conflict.turnId } : {}) });
     }
+    if (result.clash) log.warn(`device-capture: digest differs from the stored content ${named}; the stored content is kept`);
+    if (result.lateMarks > 0) log.warn(`device-capture: late mark ${named} marks=${result.lateMarks}`);
+    if (result.missing > 0 && !o.ordered) log.warn(`device-capture: hole device=${id} stream=${batch.stream_id} range=${batch.from_seq}-${batch.to_seq} missing=${result.missing}`);
+    log.info(`device-capture: stored batch device=${id} stream=${batch.stream_id} via=${o.via} range=${batch.from_seq}-${batch.to_seq} rows=${rows.length} marks=${marks.length}${ref ? " parts=1" : ""} through=${result.through} completed=${result.completedCount} ms=${Math.round(performance.now() - started)}${o.meta ? ` bytes=${o.meta.wireBytes} decoded=${o.meta.decodedBytes} receive_ms=${o.meta.receiveMs}` : ""}`);
+    // The turns this batch completed are already stored complete; the drain writes their L0 after the reply.
+    this.queueJobs(device, o.caller, result.completed);
     // Every accepted upload also retries the turns that waited (no identity yet, a busy store).
     this.requestDrain();
     return { duplicate: false, stored: result.stored, turnsCompleted: result.completedCount, through: result.through };
   }
 
-  private refuse(code: CaptureError["code"], named: string, why: string): never {
+  private queueJobs(device: { userId: string }, caller: CaptureCaller | undefined, completed: TurnRecord[]): void {
+    if (!caller || !this.d.provisioner || completed.length === 0) return;
+    const waiting = this.jobs.get(device.userId);
+    this.jobs.set(device.userId, { ...caller, turns: [...(waiting?.turns ?? []), ...completed], at: this.d.now() });
+  }
+
+  private refuse(code: CaptureError["code"], named: string, why: string, data?: Record<string, unknown>): never {
     this.d.log.warn(`device-capture: refused ${named} reason=${code}: ${why}`);
-    throw new CaptureError(code, why);
+    throw new CaptureError(code, why, undefined, data);
   }
 
   /**
    * The text of a staged cut, joined and checked. Nothing is read from the bodies until SQL says the parts are all there and add up
    * to the size the reference states, so a reference that understates its size cannot make Core read more than it admits.
+   * A cut that lacks parts answers with their indexes; a cut that cannot be right answers with a restart.
    */
   private rebuild(id: string, stream: string, { ref, seq }: { ref: PartsRef; seq: number }, named: string): string {
     const { store } = this.d;
+    const restart = { restart: true };
     const s = store.partStats(id, stream, seq, ref.upload_id, ref.sha256, ref.total);
     // Parts of an earlier cut under this id (another hash or total) would block the resend forever, since a put part is kept: drop them.
     if (s.bad > 0) {
       store.deleteUpload(id, stream, seq, ref.upload_id);
-      this.refuse("parts_missing", named, "the staged parts do not match the reference");
+      this.refuse("parts_missing", named, "the staged parts do not match the reference", restart);
     }
     // Every part left has this total and an index below it, so the cut is whole when the count is. Parts may still be on their way: nothing is deleted.
-    if (s.n !== ref.total || s.minIdx !== 0 || s.maxIdx !== ref.total - 1) this.refuse("parts_missing", named, `${s.n} of ${ref.total} parts are staged`);
+    if (s.n !== ref.total) {
+      const have = new Set(store.partIndexes(id, stream, seq, ref.upload_id));
+      const missing: number[] = [];
+      for (let i = 0; i < ref.total; i++) if (!have.has(i)) missing.push(i);
+      this.refuse("parts_missing", named, `${s.n} of ${ref.total} parts are staged`, { missing });
+    }
     if (s.bytes !== ref.size) {
       store.deleteUpload(id, stream, seq, ref.upload_id);
-      this.refuse("parts_missing", named, "the staged parts do not match the reference");
+      this.refuse("parts_missing", named, "the staged parts do not match the reference", restart);
     }
     const text = store.partsOf(id, stream, seq, ref.upload_id).join("");
     if (createHash("sha256").update(text).digest("hex") !== ref.sha256) {
       store.deleteUpload(id, stream, seq, ref.upload_id);
-      this.refuse("parts_missing", named, "the staged parts do not match the hash");
+      this.refuse("parts_missing", named, "the staged parts do not match the hash", restart);
     }
     return text;
   }
@@ -306,7 +596,10 @@ export class DeviceCaptureService {
     return row;
   }
 
-  /** Stages one part of a value that is too large for one request. A part that was put already is a no-op. */
+  /**
+   * Stages one part of a value that is too large for one request. A part that was put already is a no-op. It runs whole in one
+   * step, so it never splits a step of the work that holds the stream's lock.
+   */
   ingestPart(device: { deviceId: string }, p: CapturePart): void {
     const bad = (why: string): never => {
       throw new CaptureError("bad_request", why);
@@ -490,8 +783,27 @@ export class DeviceCaptureService {
     // agy answers the calls of a turn's last reply in the next turn's first request: fill them into the turn before.
     const before = turn.tool === "agy" ? store.previousTurnOfKey(turn) : null;
     const filled = before ? fillPendingFromNextTurn(store.itemsOf(before), rows) : null;
-    store.setTimeline(turn, built.items, before && filled ? { turn: before, items: filled } : undefined);
+    store.setTimeline(turn, [...built.items, ...this.gapItems(turn, rows)], before && filled ? { turn: before, items: filled } : undefined);
     return built.failed;
+  }
+
+  /** One error item for each gap in the range of the turn, and for each row the plugin replaced with a note: the history shows what is not in it. */
+  private gapItems(turn: TurnRecord, rows: CaptureRow[]): TimelineItem[] {
+    const status = { pending: "gap_pending", missing: "gap_missing", conflict: "gap_conflict", filled: "gap_missing" } as const;
+    const items: TimelineItem[] = this.d.store.gapsOf(turn).map((g: GapRecord) => ({
+      id: `gap.${g.kind}.${g.fromSeq}.${g.turnId}`,
+      type: "error",
+      ts: turn.endedAt,
+      status: status[g.state],
+      text: g.kind === "mark" ? `the end of turn ${g.turnId} was lost: ${g.reason}`
+        : g.state === "pending" ? `rows ${g.fromSeq}-${g.toSeq} have not arrived`
+        : g.state === "conflict" ? `row ${g.fromSeq} came with other content than the stored row`
+        : `rows ${g.fromSeq}-${g.toSeq} are gone: ${g.reason}`,
+    }));
+    for (const r of rows) {
+      if (r.kind === "skipped" && r.seq > turn.startSeq) items.push({ id: `gap.skipped.${r.seq}`, type: "error", ts: r.t, status: "gap_missing", text: `row ${r.seq} is gone: invalid_row` });
+    }
+    return items;
   }
 
   // ── background drain ─────────────────────────────────────────────────────────────────────────
@@ -754,5 +1066,6 @@ export class DeviceCaptureService {
     this.timer = undefined;
     if (this.langfuseTimer) clearInterval(this.langfuseTimer);
     this.langfuseTimer = undefined;
+    void this.buffer.close().catch(() => undefined);
   }
 }

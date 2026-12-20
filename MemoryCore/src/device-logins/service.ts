@@ -61,11 +61,16 @@ export interface DeviceIdentity {
   keyId: string;
   /** The key's name in Core, shown in the overview. */
   keyName: string;
+  /** The device key of this connect. It stays in memory for the life of the connection and goes to the capture provisioner for one call; it is never logged. */
+  userKey: string;
   /** Checks the device key again. False closes the channel (key expired) or revokes the device (key removed). */
   reverify: () => Promise<boolean>;
 }
 
 type Logger = { info(msg: string): void; warn(msg: string): void };
+
+/** Handles one binary capture frame of a device; the answer is the one `capture-result` for it, or null when the frame has no request id to answer to. */
+export type CaptureHandler = (identity: DeviceIdentity, frame: Buffer) => Promise<ServerMessage | null>;
 
 export class DeviceLoginService {
   readonly registry: DeviceRegistry;
@@ -211,13 +216,13 @@ export class DeviceLoginService {
   }
 
   /** Takes over an authenticated upgrade request. */
-  handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, identity: DeviceIdentity): void {
+  handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, identity: DeviceIdentity, capture?: CaptureHandler): void {
     if (this.store.isRevoked(identity.deviceId, identity.keyId)) {
       socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
       socket.destroy();
       return;
     }
-    this.wss.handleUpgrade(req, socket, head, (ws) => this.attach(ws, identity));
+    this.wss.handleUpgrade(req, socket, head, (ws) => this.attach(ws, identity, capture));
   }
 
   /** Completes the upgrade and closes the socket with a reason, so the client can read it (an HTTP error carries none). */
@@ -238,7 +243,7 @@ export class DeviceLoginService {
     this.mirrorSessionsOf(conn.deviceId);
   }
 
-  private attach(ws: WebSocket, identity: DeviceIdentity): void {
+  private attach(ws: WebSocket, identity: DeviceIdentity, capture?: CaptureHandler): void {
     const conn: DeviceConnection = {
       deviceId: identity.deviceId,
       userId: identity.userId,
@@ -263,9 +268,14 @@ export class DeviceLoginService {
     void this.coordinator.reconcile().catch(() => {});
     this.resendPendingMoves(conn.deviceId, conn.userId);
 
-    ws.on("message", (data) => {
+    ws.on("message", (data, isBinary) => {
       // A frame from a socket that is no longer the registered one (revoked, replaced) is dropped.
       if (this.registry.get(conn.deviceId)?.conn !== conn) return;
+      if (isBinary) {
+        // A capture message runs on its own, so an account frame is never held up behind it.
+        void this.onCapture(conn, identity, data as Buffer, capture);
+        return;
+      }
       let parsed: ClientMessage;
       try {
         parsed = clientMessageSchema.parse(JSON.parse(data.toString()));
@@ -281,6 +291,21 @@ export class DeviceLoginService {
     });
     ws.on("close", () => this.detach(conn));
     ws.on("error", () => ws.terminate());
+  }
+
+  /** One reply for every capture frame that has a request id, also when the handler fails or capture is off. */
+  private async onCapture(conn: DeviceConnection, identity: DeviceIdentity, frame: Buffer, capture?: CaptureHandler): Promise<void> {
+    if (!capture) {
+      conn.send({ type: "error", reason: "capture_not_enabled" });
+      return;
+    }
+    try {
+      const reply = await capture(identity, frame);
+      if (reply) conn.send(reply);
+    } catch (err) {
+      this.log.warn(`device-logins: capture failed device=${conn.deviceId} err=${(err as Error).name}`);
+      conn.send({ type: "error", reason: "internal_error" });
+    }
   }
 
   /** Notes the device row for a connect or a heartbeat. */

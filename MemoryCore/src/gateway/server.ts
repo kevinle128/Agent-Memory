@@ -70,6 +70,7 @@ import { handleV2Route, errorEnvelope, makeRequestId } from "./v2-router.js";
 import type { V2RouterDeps } from "./v2-router.js";
 import { handleV3MetaRoute, V3_PREFIX } from "../metadata/router/v3-meta-router.js";
 import { deviceLoginsFlagOn, poolPortOf, readDeviceLoginConfig, startDeviceLogins, type DeviceLoginService } from "../device-logins/index.js";
+import { createRedisCaptureBuffer, type CaptureBuffer } from "../device-capture/capture-buffer.js";
 import { DeviceCaptureService } from "../device-capture/service.js";
 import { createIdentityResolver } from "../device-capture/identity.js";
 import { createProvisioner } from "../device-capture/default-agent.js";
@@ -911,7 +912,9 @@ export class TdaiGateway {
     const meta = await this.ensureMetadataService(instanceId);
     const service = await startDeviceLogins({ dbPath, config, pool: poolPortOf(meta), log: this.logger });
     this.deviceLogins = service;
-    const capture = this.startDeviceCapture(dbPath, instanceId);
+    // Pieces that arrive ahead of a hole wait in the same Redis as the device logins; without one they wait in this process.
+    const buffer = config.redisUrl ? await createRedisCaptureBuffer(config.redisUrl, this.logger) : undefined;
+    const capture = this.startDeviceCapture(dbPath, instanceId, buffer);
     this.deviceGateway = new DeviceGateway({
       service,
       capture,
@@ -927,7 +930,7 @@ export class TdaiGateway {
    * The capture history of the devices: it has its own file beside the metadata file. L0 rows go to the store of
    * the instance (the one the proxy writes to), and the pipeline of L1 extraction is told as after any other L0 write.
    */
-  private startDeviceCapture(dbPath: string, instanceId: string): DeviceCaptureService {
+  private startDeviceCapture(dbPath: string, instanceId: string, buffer?: CaptureBuffer): DeviceCaptureService {
     const store = new DeviceCaptureStore(captureDbPath(dbPath));
     store.init();
     this.deviceCaptureStore = store;
@@ -965,6 +968,7 @@ export class TdaiGateway {
       },
       now: Date.now,
       log: this.logger,
+      buffer,
       // The history goes to Langfuse as it was received; it needs no L0 and no session default. Off without host and keys.
       langfuse: createLangfuseSender(this.config.observability.langfuse) ?? undefined,
     });

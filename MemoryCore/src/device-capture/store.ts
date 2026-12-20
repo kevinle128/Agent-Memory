@@ -62,6 +62,11 @@ export interface CaptureRow {
   /** ws-open: the upgrade request and its answer, base64. */
   req?: string;
   res?: string;
+  /** Lowercase hex SHA-256 of the redacted row JSON, set by the plugin: a second row under the same number must carry the same digest. */
+  d?: string;
+  /** kind "gap": the plugin proves the numbers `seq` to `gap_to` are gone, and why. */
+  gap_to?: number;
+  reason?: string;
 }
 
 export interface CaptureTurnMark {
@@ -80,6 +85,26 @@ export interface CaptureTurnMark {
   git_toplevel?: string | null;
   /** The Plane task of the pane, `null` when the pane had none; a missing field is an older plugin. Core checks it before it counts. */
   task_id?: string | null;
+  /** Lowercase hex SHA-256 of the mark JSON without this field. */
+  d?: string;
+}
+
+/** A mark the plugin gave up on: its turn is lost, and the history shows where. */
+export interface LostMark {
+  turn_id: string;
+  end_seq: number;
+  ended_at: number;
+  reason: string;
+}
+
+/** A range of queue numbers that is not stored: `pending` waits for the rows, `missing` is proven gone, `conflict` holds other content than the stored row. */
+export interface GapRecord {
+  kind: "row" | "mark" | "conflict";
+  fromSeq: number;
+  toSeq: number;
+  turnId: string;
+  state: "pending" | "missing" | "filled" | "conflict";
+  reason: string;
 }
 
 export interface TurnRecord {
@@ -123,6 +148,31 @@ export const captureDbPath = (metadataDbPath: string): string =>
 
 const nodeRequire = createRequire(import.meta.url);
 const TURN = "device_id = ? AND stream_id = ? AND turn_id = ?";
+/** What a turn gets when its rows changed after it was built: every step runs again, and a build that read the older rows does not mark it done. */
+const REOPEN = "timeline_done = 0, l0_done = 0, langfuse_done = 0, langfuse_tries = 0, langfuse_next_at = 0, rev = rev + 1, recorded = 1";
+
+/** The runs of consecutive numbers in `seqs`, as [first, last] pairs. */
+function runsOf(seqs: number[]): [number, number][] {
+  const out: [number, number][] = [];
+  for (const n of [...new Set(seqs)].sort((x, y) => x - y)) {
+    const last = out.at(-1);
+    if (last && last[1] === n - 1) last[1] = n;
+    else out.push([n, n]);
+  }
+  return out;
+}
+
+/** The runs of numbers in `lo..hi` that `seqs` does not hold. Walks `seqs`, never the range, so a wild range costs nothing. */
+function absentRuns(seqs: number[], lo: number, hi: number): [number, number][] {
+  const out: [number, number][] = [];
+  let next = lo;
+  for (const n of [...new Set(seqs)].filter((x) => x >= lo && x <= hi).sort((x, y) => x - y)) {
+    if (n > next) out.push([next, n - 1]);
+    next = n + 1;
+  }
+  if (next <= hi) out.push([next, hi]);
+  return out;
+}
 
 const marks = (n: number) => Array(n).fill("?").join(",");
 
@@ -138,6 +188,7 @@ function scopeCondition(scope: ReadScope): { sql: string; args: string[] } {
 
 export class DeviceCaptureStore {
   private db!: DatabaseSync;
+  private readonly events: string[] = [];
 
   constructor(private readonly dbPath: string) {}
 
@@ -194,7 +245,20 @@ export class DeviceCaptureStore {
       );
       CREATE INDEX IF NOT EXISTS device_capture_parts_received ON device_capture_parts (received_at);
       CREATE INDEX IF NOT EXISTS device_capture_parts_upload ON device_capture_parts (device_id, stream_id, upload_id);
+      CREATE TABLE IF NOT EXISTS device_capture_gaps (
+        device_id TEXT NOT NULL, stream_id TEXT NOT NULL, kind TEXT NOT NULL, from_seq INTEGER NOT NULL, to_seq INTEGER NOT NULL,
+        turn_id TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, reason TEXT NOT NULL, first_seen_at INTEGER NOT NULL, closed_at INTEGER,
+        PRIMARY KEY (device_id, stream_id, kind, from_seq, turn_id)
+      );
+      CREATE INDEX IF NOT EXISTS device_capture_gaps_state ON device_capture_gaps (device_id, stream_id, state, from_seq);
+      CREATE TABLE IF NOT EXISTS device_capture_pieces (
+        device_id TEXT NOT NULL, stream_id TEXT NOT NULL, piece_id TEXT NOT NULL, kind TEXT NOT NULL, start_seq INTEGER NOT NULL,
+        end_seq INTEGER NOT NULL, payload INTEGER NOT NULL, received_at INTEGER NOT NULL,
+        PRIMARY KEY (device_id, stream_id, piece_id)
+      );
     `);
+    // A turn or a row stored before digests existed has none; a missing digest is "unknown" and never a conflict.
+    this.addMissingColumns("device_capture_rows", { digest: "TEXT" });
     // A file made before a column existed gets it here: its complete turns get a timeline, a task and a team from the drain.
     this.addMissingColumns("device_capture_turns", {
       timeline_done: "INTEGER NOT NULL DEFAULT 0",
@@ -205,6 +269,7 @@ export class DeviceCaptureStore {
       resolved: "INTEGER NOT NULL DEFAULT 0",
       l0_rounds: "INTEGER NOT NULL DEFAULT 0",
       rev: "INTEGER NOT NULL DEFAULT 0",
+      digest: "TEXT",
     });
     this.db.exec("CREATE INDEX IF NOT EXISTS device_capture_turns_user_task ON device_capture_turns (user_id, task_id)");
     this.db.exec("CREATE INDEX IF NOT EXISTS device_capture_turns_user_team ON device_capture_turns (user_id, team_id, ended_at)");
@@ -252,61 +317,298 @@ export class DeviceCaptureStore {
    * turns that this batch makes ready. `bodies[i]` is `packRow(rows[i])`, made before the transaction opens.
    * Returns the ready turns that hold rows (the caller writes their L0), the count of all turns completed, and how many numbers
    * of the batch range the batch does not hold.
+   *
+   * `ordered` is the socket path: the caller has checked that the rows start at or below `through + 1` and cover their range
+   * with rows or gap markers, so `through` only moves to the end of the range, and a row whose digest differs from the stored
+   * one stores nothing and answers `conflict`. The legacy path (`ordered` off) takes an unknown stream from its first batch,
+   * keeps what it holds on a digest clash, and records the numbers a batch lacks as `missing` gaps.
    */
-  insertBatch(o: { deviceId: string; userId: string; streamId: string; batchId: string; fromSeq: number; toSeq: number; rows: CaptureRow[]; bodies: Buffer[]; marks: CaptureTurnMark[]; now: number; usedUploads?: { seq: number; uploadId: string }[] }): { stored: number; through: number; missing: number; completed: TurnRecord[]; completedCount: number } {
+  insertBatch(o: { deviceId: string; userId: string; streamId: string; batchId: string; fromSeq: number; toSeq: number; rows: CaptureRow[]; bodies: Buffer[]; marks: CaptureTurnMark[]; lostMarks?: LostMark[]; now: number; usedUploads?: { seq: number; uploadId: string }[]; ordered?: boolean }): {
+    stored: number; through: number; missing: number; completed: TurnRecord[]; completedCount: number; conflict?: { seq: number; turnId?: string }; clash: boolean; lateMarks: number;
+  } {
     return this.tx(() => {
-      // A stream that Core does not know starts at the first batch: what the device pruned before it is gone and never comes.
-      this.db.prepare("INSERT OR IGNORE INTO device_capture_streams (device_id, stream_id, user_id, through_seq) VALUES (?, ?, ?, ?)").run(o.deviceId, o.streamId, o.userId, Math.max(o.fromSeq - 1, 0));
+      const { deviceId: dev, streamId: st, now } = o;
+      let through0 = this.throughSeq(dev, st);
+      if (through0 === null) {
+        // A legacy stream that Core does not know starts at the first batch: what the device pruned before it is gone and never comes.
+        through0 = o.ordered ? 0 : Math.max(o.fromSeq - 1, 0);
+        this.db.prepare("INSERT INTO device_capture_streams (device_id, stream_id, user_id, through_seq) VALUES (?, ?, ?, ?)").run(dev, st, o.userId, through0);
+        if (!o.ordered && o.rows.length > 0 && through0 > 0) this.addGap(dev, st, "row", 1, through0, "", "missing", "before_first_batch", now);
+      }
+      const clash = this.digestClash(o);
+      if (clash && o.ordered) {
+        this.addGap(dev, st, "conflict", clash.seq, clash.seq, clash.turnId ?? "", "conflict", "conflict", now);
+        this.reopenRange(dev, st, clash.seq, clash.seq, []);
+        return { stored: 0, through: through0, missing: 0, completed: [], completedCount: 0, conflict: clash, clash: true, lateMarks: 0 };
+      }
       const insertRow = this.db.prepare(
-        "INSERT OR IGNORE INTO device_capture_rows (device_id, stream_id, seq, user_id, kind, tool, ex, agent_key, pid, t, body) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR IGNORE INTO device_capture_rows (device_id, stream_id, seq, user_id, kind, tool, ex, agent_key, pid, t, body, digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       );
       let stored = 0;
       const replies: CaptureRow[] = [];
+      // Rows that land at or below `through`: a fill of a gap or of an old hole. The turns that read them are built again.
+      const late: CaptureRow[] = [];
       o.rows.forEach((r, i) => {
-        const res = insertRow.run(o.deviceId, o.streamId, r.seq, o.userId, r.kind, r.tool ?? null, r.ex ?? null, r.agent || null, r.pid ?? null, r.t, o.bodies[i]!) as { changes: number | bigint };
+        if (r.kind === "gap") return;
+        const res = insertRow.run(dev, st, r.seq, o.userId, r.kind, r.tool ?? null, r.ex ?? null, r.agent || null, r.pid ?? null, r.t, o.bodies[i]!, r.d ?? null) as { changes: number | bigint };
         stored += Number(res.changes);
-        if (Number(res.changes) > 0 && r.kind === "res" && r.ex) replies.push(r);
+        if (Number(res.changes) > 0) {
+          if (r.kind === "res" && r.ex) replies.push(r);
+          if (r.seq <= through0) late.push(r);
+        }
       });
       // The staged parts of a rebuilt value go with the batch that used them, so a crash leaves both or neither.
-      for (const u of o.usedUploads ?? []) this.db.prepare("DELETE FROM device_capture_parts WHERE device_id = ? AND stream_id = ? AND seq = ? AND upload_id = ?").run(o.deviceId, o.streamId, u.seq, u.uploadId);
-      for (const r of replies) this.reopenTurnOfReply(o.deviceId, o.streamId, r);
+      for (const u of o.usedUploads ?? []) this.db.prepare("DELETE FROM device_capture_parts WHERE device_id = ? AND stream_id = ? AND seq = ? AND upload_id = ?").run(dev, st, u.seq, u.uploadId);
+      for (const r of replies) this.reopenTurnOfReply(dev, st, r);
+      const reopen: [number, number][] = [];
+      for (const run of runsOf(late.map((r) => r.seq))) {
+        this.carve(dev, st, run[0], run[1], "filled", "", now);
+        reopen.push(run);
+      }
+      for (const m of o.rows) {
+        if (m.kind !== "gap") continue;
+        const reason = m.reason ?? "not_in_queue";
+        this.carve(dev, st, m.seq, m.gap_to!, "missing", reason, now);
+        // The part above `through` is new ground: it is lost in sequence, and `through` moves over it with the batch.
+        const lo = Math.max(m.seq, through0 + 1);
+        if (lo <= m.gap_to!) this.addGap(dev, st, "row", lo, m.gap_to!, "", "missing", reason, now);
+        reopen.push([m.seq, m.gap_to!]);
+      }
+      for (const l of o.lostMarks ?? []) {
+        this.addGap(dev, st, "mark", l.end_seq, l.end_seq, l.turn_id, "missing", l.reason, now);
+        reopen.push([l.end_seq, l.end_seq]);
+      }
       const insertTurn = this.db.prepare(
-        "INSERT OR IGNORE INTO device_capture_turns (device_id, stream_id, turn_id, user_id, session_id, tool, agent_key, pid, end_seq, ended_at, injected, project, task_claim, task_claim_kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR IGNORE INTO device_capture_turns (device_id, stream_id, turn_id, user_id, session_id, tool, agent_key, pid, end_seq, ended_at, injected, project, task_claim, task_claim_kind, digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       );
+      let lateMarks = 0;
       for (const m of o.marks) {
         // Only the derived project is kept: the key still holds the remote path or the local folder.
-        const p = buildProjectIdentity({ gitRemote: m.git_remote, gitToplevel: m.git_toplevel, deviceId: o.deviceId });
+        const p = buildProjectIdentity({ gitRemote: m.git_remote, gitToplevel: m.git_toplevel, deviceId: dev });
         const project = p.projectKey && p.projectHash ? JSON.stringify({ key: p.projectKey, hash: p.projectHash, name: p.projectName }) : null;
         const claim = m.task_id || null;
         const kind = m.task_id === undefined ? "absent" : claim ? "id" : "none";
-        insertTurn.run(o.deviceId, o.streamId, m.turn_id, o.userId, m.session_id, m.tool, m.key.agent || null, m.key.pid ?? null, m.end_seq, m.ended_at, typeof m.injected === "string" ? m.injected || null : null, project, claim, kind);
+        const res = insertTurn.run(dev, st, m.turn_id, o.userId, m.session_id, m.tool, m.key.agent || null, m.key.pid ?? null, m.end_seq, m.ended_at, typeof m.injected === "string" ? m.injected || null : null, project, claim, kind, m.d ?? null) as { changes: number | bigint };
+        if (Number(res.changes) > 0 && this.reopenSuccessor(dev, st, m)) lateMarks += 1;
       }
-      let through = this.throughSeq(o.deviceId, o.streamId)!;
+      let through = through0;
       let missing = 0;
       if (o.rows.length > 0) {
-        // The batch range counts as held: a number of it that the batch lacks was pruned on the device or sat on a damaged line.
-        through = Math.max(through, o.toSeq);
-        missing = o.toSeq - o.fromSeq + 1 - new Set(o.rows.map((r) => r.seq)).size;
+        // The batch range counts as held: a number of it that the batch lacks was pruned on the device, sat on a damaged line, or is a gap now.
+        through = Math.max(through0, o.toSeq);
+        const seqs = o.rows.filter((r) => r.kind !== "gap").map((r) => r.seq);
+        missing = o.toSeq - o.fromSeq + 1 - new Set(seqs).size;
+        if (!o.ordered) for (const [lo, hi] of absentRuns(seqs, Math.max(o.fromSeq, through0 + 1), o.toSeq)) this.addGap(dev, st, "row", lo, hi, "", "missing", "missing_in_batch", now);
       }
-      const has = this.db.prepare("SELECT 1 FROM device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq = ?");
-      // Rows stored after a hole count as soon as the hole is filled, even past this batch's range.
-      while (Number.isSafeInteger(through + 1) && has.get(o.deviceId, o.streamId, through + 1)) through += 1;
-      this.db.prepare("UPDATE device_capture_streams SET through_seq = ? WHERE device_id = ? AND stream_id = ?").run(through, o.deviceId, o.streamId);
-      this.db.prepare("INSERT INTO device_capture_batches (device_id, batch_id, stream_id, user_id, from_seq, to_seq, received_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run(o.deviceId, o.batchId, o.streamId, o.userId, o.fromSeq, o.toSeq, o.now);
+      this.setThrough(dev, st, through);
+      if (o.ordered) {
+        // A mark that proves rows above `through` counts as a piece of its own: it is stored already and waits for the rows.
+        const piece = this.db.prepare("INSERT OR IGNORE INTO device_capture_pieces (device_id, stream_id, piece_id, kind, start_seq, end_seq, payload, received_at) VALUES (?, ?, ?, 'mark', ?, ?, 1, ?)");
+        for (const m of o.marks) if (m.end_seq > through) piece.run(dev, st, `mark:${m.turn_id}`, m.end_seq, m.end_seq, now);
+      }
+      this.db.prepare("INSERT OR IGNORE INTO device_capture_batches (device_id, batch_id, stream_id, user_id, from_seq, to_seq, received_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run(dev, o.batchId, st, o.userId, o.fromSeq, o.toSeq, now);
+      const exs = [...new Set(late.map((r) => r.ex).filter((e): e is string => !!e))];
+      for (const [lo, hi] of reopen) this.reopenRange(dev, st, lo, hi, exs);
       // Completion shares the transaction: a crash cannot leave the batch stored with its turns open.
-      const completed: TurnRecord[] = [];
-      let completedCount = 0;
-      for (const t of this.readyTurns(o.deviceId, o.streamId, through)) {
-        const startSeq = this.previousEnd(t);
-        if (this.hasRowsOfKey(t, startSeq)) {
-          this.markComplete(t, startSeq);
-          completed.push({ ...t, startSeq, complete: true });
-        } else {
-          this.markNotRecorded(t, startSeq);
-        }
-        completedCount += 1;
+      const done = this.completeReady(dev, st, through);
+      return { stored, through, missing, completed: done.completed, completedCount: done.count, clash: !!clash, lateMarks };
+    });
+  }
+
+  /** The first row or mark whose digest differs from the stored one under the same number or turn id. A missing digest on either side is no clash. */
+  private digestClash(o: { deviceId: string; streamId: string; rows: CaptureRow[]; marks: CaptureTurnMark[] }): { seq: number; turnId?: string } | null {
+    const row = this.db.prepare("SELECT digest FROM device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq = ?");
+    for (const r of o.rows) {
+      if (r.kind === "gap" || !r.d) continue;
+      const have = row.get(o.deviceId, o.streamId, r.seq) as { digest: string | null } | undefined;
+      if (have?.digest && have.digest !== r.d) return { seq: r.seq };
+    }
+    const turn = this.db.prepare(`SELECT digest FROM device_capture_turns WHERE ${TURN}`);
+    for (const m of o.marks) {
+      if (!m.d) continue;
+      const have = turn.get(o.deviceId, o.streamId, m.turn_id) as { digest: string | null } | undefined;
+      if (have?.digest && have.digest !== m.d) return { seq: m.end_seq, turnId: m.turn_id };
+    }
+    return null;
+  }
+
+  /** Completes the marks whose rows are all here, oldest end first. A turn with no rows of its key is empty, unless a gap covers its range. */
+  private completeReady(dev: string, st: string, through: number): { completed: TurnRecord[]; count: number } {
+    const completed: TurnRecord[] = [];
+    let count = 0;
+    for (const t of this.readyTurns(dev, st, through)) {
+      const startSeq = this.previousEnd(t);
+      if (this.hasRowsOfKey(t, startSeq) || this.hasGap(dev, st, startSeq, t.endSeq)) {
+        this.markComplete(t, startSeq);
+        completed.push({ ...t, startSeq, complete: true });
+      } else {
+        this.markNotRecorded(t, startSeq);
       }
-      return { stored, through, missing, completed, completedCount };
+      count += 1;
+    }
+    return { completed, count };
+  }
+
+  /** A turn that arrives with a lower end than a complete turn of its key takes its place before it: the successor starts at the new end and is built again. */
+  private reopenSuccessor(dev: string, st: string, m: CaptureTurnMark): boolean {
+    const keyed = m.key.agent ? "agent_key = ?" : "agent_key IS NULL AND pid IS ?";
+    const next = this.db
+      .prepare(`SELECT turn_id FROM device_capture_turns WHERE device_id = ? AND stream_id = ? AND ${keyed} AND complete = 1 AND end_seq > ? ORDER BY end_seq, ended_at, turn_id LIMIT 1`)
+      .get(dev, st, m.key.agent ? m.key.agent : (m.key.pid ?? null), m.end_seq) as { turn_id: string } | undefined;
+    if (!next) return false;
+    this.db.prepare(`UPDATE device_capture_turns SET start_seq = ?, ${REOPEN} WHERE ${TURN}`).run(m.end_seq, dev, st, next.turn_id);
+    return true;
+  }
+
+  /** Builds again every complete turn that holds a number of `lo..hi`, or reads an exchange of `exs` from its own rows, and the turn after an agy turn that is built again. */
+  private reopenRange(dev: string, st: string, lo: number, hi: number, exs: string[]): void {
+    const marks = exs.map(() => "?").join(", ");
+    const reads = exs.length === 0 ? "" : ` OR EXISTS (SELECT 1 FROM device_capture_rows r INDEXED BY device_capture_rows_ex WHERE r.device_id = t.device_id AND r.stream_id = t.stream_id AND r.ex IN (${marks})
+        AND r.seq > t.start_seq AND r.seq <= t.end_seq AND r.agent_key IS t.agent_key AND (t.agent_key IS NOT NULL OR r.pid IS t.pid))`;
+    const hit = this.db
+      .prepare(`SELECT turn_id, tool, agent_key, pid, end_seq FROM device_capture_turns t WHERE device_id = ? AND stream_id = ? AND complete = 1 AND ((start_seq < ? AND end_seq >= ?)${reads})`)
+      .all(dev, st, hi, lo, ...exs) as { turn_id: string; tool: string; agent_key: string | null; pid: number | null; end_seq: number }[];
+    const ids = new Set(hit.map((h) => h.turn_id));
+    for (const h of hit) {
+      if (h.tool !== "agy") continue;
+      const keyed = h.agent_key ? "agent_key = ?" : "agent_key IS NULL AND pid IS ?";
+      const next = this.db
+        .prepare(`SELECT turn_id FROM device_capture_turns WHERE device_id = ? AND stream_id = ? AND ${keyed} AND complete = 1 AND end_seq > ? ORDER BY end_seq, ended_at, turn_id LIMIT 1`)
+        .get(dev, st, h.agent_key ? h.agent_key : h.pid, h.end_seq) as { turn_id: string } | undefined;
+      if (next) ids.add(next.turn_id);
+    }
+    const up = this.db.prepare(`UPDATE device_capture_turns SET ${REOPEN} WHERE ${TURN}`);
+    for (const id of ids) up.run(dev, st, id);
+  }
+
+  // ── gaps, pieces and the two cursors ─────────────────────────────────────────────────────────
+
+  /** Lines for the log, one per gap change of the last write: the store has no logger. */
+  takeEvents(): string[] {
+    return this.events.splice(0);
+  }
+
+  private addGap(dev: string, st: string, kind: GapRecord["kind"], from: number, to: number, turnId: string, state: GapRecord["state"], reason: string, now: number, firstSeen = now): void {
+    this.db
+      .prepare("INSERT OR REPLACE INTO device_capture_gaps (device_id, stream_id, kind, from_seq, to_seq, turn_id, state, reason, first_seen_at, closed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(dev, st, kind, from, to, turnId, state, reason, firstSeen, state === "pending" ? null : now);
+    this.events.push(`device-capture: gap device=${dev} stream=${st} kind=${kind} range=${from}-${to} state=${state} reason=${reason}`);
+  }
+
+  /** Turns the part of every pending row gap inside `a..b` into `state`; what lies outside stays pending (a split). */
+  private carve(dev: string, st: string, a: number, b: number, state: "filled" | "missing", reason: string, now: number): void {
+    const hit = this.db
+      .prepare("SELECT from_seq, to_seq, reason, first_seen_at FROM device_capture_gaps WHERE device_id = ? AND stream_id = ? AND kind = 'row' AND state = 'pending' AND from_seq <= ? AND to_seq >= ? ORDER BY from_seq")
+      .all(dev, st, b, a) as { from_seq: number; to_seq: number; reason: string; first_seen_at: number }[];
+    for (const g of hit) {
+      this.db.prepare("DELETE FROM device_capture_gaps WHERE device_id = ? AND stream_id = ? AND kind = 'row' AND from_seq = ? AND turn_id = ''").run(dev, st, g.from_seq);
+      if (g.from_seq < a) this.addGap(dev, st, "row", g.from_seq, a - 1, "", "pending", g.reason, now, g.first_seen_at);
+      if (b < g.to_seq) this.addGap(dev, st, "row", b + 1, g.to_seq, "", "pending", g.reason, now, g.first_seen_at);
+      this.addGap(dev, st, "row", Math.max(a, g.from_seq), Math.min(b, g.to_seq), "", state, state === "filled" ? g.reason : reason, now, g.first_seen_at);
+    }
+  }
+
+  /**
+   * True when a gap that is not filled lies in the number range `(start, end]`: a turn with no rows there is not empty, its rows
+   * are lost or on their way. Numbers before the first batch of a legacy stream are not counted: the device pruned them before
+   * Core knew the stream, so a turn in them held nothing Core could have had.
+   */
+  private hasGap(dev: string, st: string, start: number, end: number): boolean {
+    return !!this.db.prepare("SELECT 1 FROM device_capture_gaps WHERE device_id = ? AND stream_id = ? AND state <> 'filled' AND reason <> 'before_first_batch' AND from_seq <= ? AND to_seq > ? LIMIT 1").get(dev, st, end, start);
+  }
+
+  /** The gaps that show in a turn, oldest first: those that lie in its range, and a lost mark whose end is in it. */
+  gapsOf(t: TurnRecord): GapRecord[] {
+    const rows = this.db
+      .prepare("SELECT kind, from_seq, to_seq, turn_id, state, reason FROM device_capture_gaps WHERE device_id = ? AND stream_id = ? AND state <> 'filled' AND from_seq <= ? AND to_seq > ? ORDER BY from_seq, kind")
+      .all(t.deviceId, t.streamId, t.endSeq, t.startSeq) as { kind: GapRecord["kind"]; from_seq: number; to_seq: number; turn_id: string; state: GapRecord["state"]; reason: string }[];
+    return rows.map((r) => ({ kind: r.kind, fromSeq: r.from_seq, toSeq: r.to_seq, turnId: r.turn_id, state: r.state, reason: r.reason }));
+  }
+
+  /** Moves the processing cursor. A mark piece the cursor reached has nothing left to wait for. */
+  private setThrough(dev: string, st: string, through: number): void {
+    this.db.prepare("UPDATE device_capture_streams SET through_seq = ? WHERE device_id = ? AND stream_id = ?").run(through, dev, st);
+    this.db.prepare("DELETE FROM device_capture_pieces WHERE device_id = ? AND stream_id = ? AND kind = 'mark' AND end_seq <= ?").run(dev, st, through);
+  }
+
+  /**
+   * The two cursors. `through` is where processing stands: every number up to it is a stored row or covered by a gap.
+   * `stored` is where delivery is confirmed: it stops below the first pending gap, so the device keeps every row above it.
+   */
+  cursors(dev: string, st: string): { through: number; stored: number } {
+    const through = this.throughSeq(dev, st) ?? 0;
+    const g = this.db.prepare("SELECT MIN(from_seq) AS m FROM device_capture_gaps WHERE device_id = ? AND stream_id = ? AND kind = 'row' AND state = 'pending'").get(dev, st) as { m: number | null };
+    return { through, stored: g.m === null ? through : Math.min(through, g.m - 1) };
+  }
+
+  pendingGaps(dev: string, st: string): { from: number; to: number }[] {
+    return (this.db.prepare("SELECT from_seq, to_seq FROM device_capture_gaps WHERE device_id = ? AND stream_id = ? AND kind = 'row' AND state = 'pending' ORDER BY from_seq").all(dev, st) as { from_seq: number; to_seq: number }[]).map((r) => ({ from: r.from_seq, to: r.to_seq }));
+  }
+
+  /** Records a piece that arrived ahead of a hole. Returns true when the piece is new; a piece seen before is not counted again, and gets its payload back. */
+  addPiece(o: { deviceId: string; streamId: string; pieceId: string; startSeq: number; endSeq: number; payload: boolean; now: number }): boolean {
+    const res = this.db
+      .prepare("INSERT OR IGNORE INTO device_capture_pieces (device_id, stream_id, piece_id, kind, start_seq, end_seq, payload, received_at) VALUES (?, ?, ?, 'batch', ?, ?, ?, ?)")
+      .run(o.deviceId, o.streamId, o.pieceId, o.startSeq, o.endSeq, o.payload ? 1 : 0, o.now) as { changes: number | bigint };
+    if (Number(res.changes) === 0 && o.payload) this.setPayload(o.deviceId, o.streamId, o.pieceId, true);
+    return Number(res.changes) > 0;
+  }
+
+  setPayload(dev: string, st: string, pieceId: string, held: boolean): void {
+    this.db.prepare("UPDATE device_capture_pieces SET payload = ? WHERE device_id = ? AND stream_id = ? AND piece_id = ?").run(held ? 1 : 0, dev, st, pieceId);
+  }
+
+  hasPiece(dev: string, st: string, pieceId: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM device_capture_pieces WHERE device_id = ? AND stream_id = ? AND piece_id = ?").get(dev, st, pieceId);
+  }
+
+  deletePiece(dev: string, st: string, pieceId: string): void {
+    this.db.prepare("DELETE FROM device_capture_pieces WHERE device_id = ? AND stream_id = ? AND piece_id = ?").run(dev, st, pieceId);
+  }
+
+  /** The lowest piece the cursor has reached: a batch that starts at or below `through + 1`. */
+  nextReadyPiece(dev: string, st: string): { pieceId: string; startSeq: number; endSeq: number; payload: boolean } | null {
+    const through = this.throughSeq(dev, st) ?? 0;
+    const r = this.db
+      .prepare("SELECT piece_id, start_seq, end_seq, payload FROM device_capture_pieces WHERE device_id = ? AND stream_id = ? AND kind = 'batch' AND start_seq <= ? ORDER BY start_seq, piece_id LIMIT 1")
+      .get(dev, st, through + 1) as { piece_id: string; start_seq: number; end_seq: number; payload: number } | undefined;
+    return r ? { pieceId: r.piece_id, startSeq: r.start_seq, endSeq: r.end_seq, payload: r.payload === 1 } : null;
+  }
+
+  /** How many pieces the stream holds, and the ranges whose payload is gone and must be sent again. */
+  pieceState(dev: string, st: string): { count: number; resend: { from: number; to: number }[] } {
+    const n = this.db.prepare("SELECT COUNT(*) AS n FROM device_capture_pieces WHERE device_id = ? AND stream_id = ?").get(dev, st) as { n: number | bigint };
+    const lost = this.db.prepare("SELECT start_seq, end_seq FROM device_capture_pieces WHERE device_id = ? AND stream_id = ? AND kind = 'batch' AND payload = 0 ORDER BY start_seq").all(dev, st) as { start_seq: number; end_seq: number }[];
+    return { count: Number(n.n), resend: lost.map((r) => ({ from: r.start_seq, to: r.end_seq })) };
+  }
+
+  /**
+   * The open hole: the numbers after `through` up to the lowest piece, with the count of pieces that wait behind it. A batch
+   * piece ends the range at its start minus one; a mark piece at its own end, when that is lower. Null when no piece waits.
+   */
+  hole(dev: string, st: string): { from: number; to: number; pieces: number } | null {
+    const through = this.throughSeq(dev, st) ?? 0;
+    const r = this.db
+      .prepare(
+        `SELECT COUNT(*) AS n, MIN(CASE WHEN kind = 'batch' THEN start_seq END) AS rs, MIN(CASE WHEN kind = 'mark' THEN end_seq END) AS me FROM device_capture_pieces
+         WHERE device_id = ? AND stream_id = ? AND ((kind = 'batch' AND start_seq > ?) OR (kind = 'mark' AND end_seq > ?))`,
+      )
+      .get(dev, st, through + 1, through) as { n: number | bigint; rs: number | null; me: number | null };
+    if (Number(r.n) === 0) return null;
+    const to = Math.min(r.rs === null ? Infinity : r.rs - 1, r.me ?? Infinity);
+    return { from: through + 1, to, pieces: Number(r.n) };
+  }
+
+  /** Processes past the open hole: it becomes a pending gap, `through` moves to its end, and the marks that reach it complete. */
+  forceHole(o: { deviceId: string; userId: string; streamId: string; now: number }): { from: number; to: number; completed: TurnRecord[]; completedCount: number } | null {
+    return this.tx(() => {
+      const h = this.hole(o.deviceId, o.streamId);
+      if (!h) return null;
+      this.db.prepare("INSERT OR IGNORE INTO device_capture_streams (device_id, stream_id, user_id, through_seq) VALUES (?, ?, ?, 0)").run(o.deviceId, o.streamId, o.userId);
+      this.addGap(o.deviceId, o.streamId, "row", h.from, h.to, "", "pending", "not_received", o.now);
+      this.setThrough(o.deviceId, o.streamId, h.to);
+      const done = this.completeReady(o.deviceId, o.streamId, h.to);
+      return { from: h.from, to: h.to, completed: done.completed, completedCount: done.count };
     });
   }
 
@@ -326,6 +628,11 @@ export class DeviceCaptureStore {
       .prepare("SELECT COUNT(*) AS n, MIN(idx) AS minIdx, MAX(idx) AS maxIdx, COALESCE(SUM(LENGTH(CAST(data AS BLOB))), 0) AS bytes, COALESCE(SUM(sha256 <> ? OR total <> ?), 0) AS bad FROM device_capture_parts WHERE device_id = ? AND stream_id = ? AND seq = ? AND upload_id = ?")
       .get(sha256, total, deviceId, streamId, seq, uploadId) as { n: number | bigint; minIdx: number | null; maxIdx: number | null; bytes: number | bigint; bad: number | bigint };
     return { n: Number(r.n), minIdx: r.minIdx, maxIdx: r.maxIdx, bytes: Number(r.bytes), bad: Number(r.bad) };
+  }
+
+  /** The indexes staged for one cut, with no body read. */
+  partIndexes(deviceId: string, streamId: string, seq: number, uploadId: string): number[] {
+    return (this.db.prepare("SELECT idx FROM device_capture_parts WHERE device_id = ? AND stream_id = ? AND seq = ? AND upload_id = ?").all(deviceId, streamId, seq, uploadId) as { idx: number }[]).map((r) => r.idx);
   }
 
   /** The part bodies of one cut, in order. */
@@ -375,7 +682,7 @@ export class DeviceCaptureStore {
 
   /** Marks whose rows have all arrived and that are not complete yet, oldest end first. */
   readyTurns(deviceId: string, streamId: string, through: number): TurnRecord[] {
-    return (this.db.prepare("SELECT * FROM device_capture_turns WHERE device_id = ? AND stream_id = ? AND complete = 0 AND end_seq <= ? ORDER BY end_seq, ended_at").all(deviceId, streamId, through) as Record<string, unknown>[]).map((r) => this.turnOf(r));
+    return (this.db.prepare("SELECT * FROM device_capture_turns WHERE device_id = ? AND stream_id = ? AND complete = 0 AND end_seq <= ? ORDER BY end_seq, ended_at, turn_id").all(deviceId, streamId, through) as Record<string, unknown>[]).map((r) => this.turnOf(r));
   }
 
   /** Complete turns with a timeline and a checked task whose L0 is not written yet (the owner had no default agent when it was complete). */

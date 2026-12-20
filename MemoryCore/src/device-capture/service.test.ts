@@ -550,7 +550,7 @@ describe("stream rule", () => {
     await h.service.ingest(A, { ...batch("b3", 4, 6, []), turns: "x" as never }).catch(() => undefined);
     expect(h.logs).toContain("device-capture: gap device=dev-a stream=s1 batch=b2 through=3");
     expect(h.logs).toContain("device-capture: refused device=dev-a stream=s1 batch=b3 reason=turns");
-    expect(h.logs.some((l) => /^device-capture: stored batch device=dev-a stream=s1 range=1-3 rows=3 marks=0 through=3 completed=0 ms=\d+$/.test(l))).toBe(true);
+    expect(h.logs.some((l) => /^device-capture: stored batch device=dev-a stream=s1 via=http range=1-3 rows=3 marks=0 through=3 completed=0 ms=\d+$/.test(l))).toBe(true);
   });
 
   it("a lost state file and another turn of a captured session keep both turns", async () => {
@@ -999,21 +999,20 @@ describe("values that go up as staged parts", () => {
     expect(staged(h)).toBe(0);
   }, 60_000);
 
-  it("a mark text of 200,000 CJK characters is stored exactly, and 200,001 is refused", async () => {
+  it("a mark text of 200,000 CJK characters is stored exactly, and so is one of 200,001, which has no character limit", async () => {
     const h = setup();
     const cjk = "漢".repeat(200_000);
     const ref = stage(h, 0, cjk);
     // The turn ended before the first row: its number is 0, and the first row follows in the next batch.
     await h.service.ingest(A, batch("b1", 1, 0, [], [mark("t1", "ag1", 0, { injected: { parts: ref } })]));
     await h.service.ingest(A, batch("b2", 1, 1, [bigRow(1, 1000)]));
-    const db = new DatabaseSync(h.file, { readOnly: true });
-    const turn = db.prepare("SELECT injected FROM device_capture_turns").get() as { injected: string };
-    db.close();
-    expect(turn.injected).toBe(cjk);
-    expect(storedBodies(h)).toHaveLength(1);
     const over = "漢".repeat(200_001);
-    expect(await code(h.service.ingest(A, batch("b3", 2, 1, [], [mark("t2", "ag1", 0, { injected: over })])))).toBe("bad_request");
-    expect(await code(h.service.ingest(A, batch("b4", 2, 1, [], [mark("t2", "ag1", 0, { injected: { parts: stage(h, 0, over, { upload: "up-2" }) } })])))).toBe("bad_request");
+    await h.service.ingest(A, batch("b3", 2, 1, [], [mark("t2", "ag1", 0, { injected: { parts: stage(h, 0, over, { upload: "up-2" }) } })]));
+    const db = new DatabaseSync(h.file, { readOnly: true });
+    const turns = db.prepare("SELECT turn_id, injected FROM device_capture_turns ORDER BY turn_id").all() as { turn_id: string; injected: string }[];
+    db.close();
+    expect(turns.map((t) => t.injected)).toEqual([cjk, over]);
+    expect(storedBodies(h)).toHaveLength(1);
   });
 
   it("a part that is put twice is kept once, and the row is stored once", async () => {

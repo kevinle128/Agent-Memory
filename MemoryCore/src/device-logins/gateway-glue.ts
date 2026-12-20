@@ -94,6 +94,7 @@ export class DeviceGateway {
         installId,
         keyId: record.keyId,
         keyName: record.name,
+        userKey,
         reverify: async () =>
           (await authenticateV3(userKey, meta)).ok && service.store.resolveDeviceKey(userKey, Date.now())?.keyId === record.keyId,
       },
@@ -113,7 +114,8 @@ export class DeviceGateway {
       }
       return reject(socket, 401, "Unauthorized");
     }
-    this.deps.service.handleUpgrade(req, socket, head, identity);
+    const { capture, instanceId } = this.deps;
+    this.deps.service.handleUpgrade(req, socket, head, identity, capture && ((who, frame) => capture.receiveFrame({ deviceId: who.deviceId, userId: who.userId }, frame, { userKey: who.userKey, serviceId: instanceId })));
   }
 
   private async hasDeviceKey(req: http.IncomingMessage): Promise<boolean> {

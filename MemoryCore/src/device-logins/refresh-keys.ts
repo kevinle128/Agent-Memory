@@ -177,26 +177,33 @@ export class RedisRefreshKeys implements RefreshKeys {
   }
 }
 
+/**
+ * An ioredis client with the connect options every Core Redis user shares. Until `started()` is called a failed connection is
+ * final (no endless offline queue), so an unreachable Redis makes the start fail instead of hanging it. After that, ioredis reconnects.
+ */
+export async function newRedisClient(url: string, log: { warn(msg: string): void }): Promise<{ client: import("ioredis").Redis; started: () => void }> {
+  const { Redis } = await import("ioredis");
+  let up = false;
+  const client = new Redis(url, {
+    lazyConnect: true,
+    retryStrategy: (times: number) => (up ? Math.min(times * 200, 2_000) : null),
+  });
+  client.on("error", (err: Error) => log.warn(`device-logins: redis error err=${err.message}`));
+  return { client, started: () => void (up = true) };
+}
+
 /** Builds the Redis variant from a URL. ioredis is loaded only when a URL is set. */
 export async function createRedisRefreshKeys(
   url: string,
   prefix: string,
   log: { warn(msg: string): void },
 ): Promise<RedisRefreshKeys> {
-  const { Redis } = await import("ioredis");
-  // Until the first start succeeds a failed connection is final (no endless offline queue), so an
-  // unreachable Redis makes the start fail instead of hanging it. After that, ioredis reconnects.
-  let started = false;
-  const client = new Redis(url, {
-    lazyConnect: true,
-    retryStrategy: (times: number) => (started ? Math.min(times * 200, 2_000) : null),
-  });
-  client.on("error", (err: Error) => log.warn(`device-logins: redis error err=${err.message}`));
+  const { client, started } = await newRedisClient(url, log);
   const keys = new RedisRefreshKeys(client as unknown as RedisLike, prefix, log);
   try {
     await client.connect();
     await keys.start();
-    started = true;
+    started();
     return keys;
   } catch (err) {
     await keys.close().catch(() => {});
