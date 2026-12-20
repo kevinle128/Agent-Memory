@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import http from "node:http";
 import { afterEach, describe, expect, it } from "vitest";
 import { BEARER, INSTANCE, installOf, runCleanup, setup } from "../device-logins/test-gateway.js";
@@ -218,6 +218,34 @@ describe("reading history by role", () => {
       await turn(h, "c1", "t1", { team: h.teams.a });
       expect((await panel(h, "usr-missing", { user_id: h.userC })).status).toBe(403);
     });
+  });
+
+  it("a git blob is read in slices through the turn that names it, by the owner and a team admin, and by nobody else", async () => {
+    const h = await setup();
+    const blob = randomBytes(300_000);
+    const sha256 = createHash("sha256").update(blob).digest("hex");
+    const dev = { deviceId: h.devices.c1, userId: h.userC };
+    const total = 2;
+    for (let index = 0; index < total; index++) h.capture.ingestPart(dev, { stream_id: "s-t1", seq: 0, upload_id: sha256, sha256, total, index, data: blob.subarray(index * 196_608, (index + 1) * 196_608).toString("base64") });
+    const rows = claudeExchangeRows(1, "ag-t1", "q-t1", "a-t1", T);
+    const git = { pane: "p", changes: { repos: [{ path: ".", diff: { sha256, size: blob.length, total }, untracked: [] }] } };
+    const mark = { turn_id: "t1", session_id: "sess-t1", tool: "claude", key: { agent: "ag-t1" }, end_seq: 3, ended_at: T + 1000, injected: null, git };
+    await h.capture.ingest(dev, { batch_id: "b-t1", stream_id: "s-t1", from_seq: 1, to_seq: 3, rows, turns: [mark] } as CaptureBatch);
+    await h.capture.settle();
+    h.captureStore.setTaskAndTeam(h.captureStore.turnsOf(h.userC, 10, 0, { turnId: "t1" })[0]!, null, h.teams.a);
+    const route = (key: string, body: Record<string, unknown>) => h.api(key, "/v1/devices/history-git-blob", { turn_id: "t1", sha256, ...body });
+
+    const own = await route(h.keys.cDefault.key_value, { offset: 196_600, length: 20 });
+    expect(own.status).toBe(200);
+    expect(own.body.data).toMatchObject({ sha256, size: blob.length, offset: 196_600, length: 20 });
+    expect(Buffer.from(own.body.data.data, "base64").equals(blob.subarray(196_600, 196_620))).toBe(true);
+    expect((await route(h.keys.aDefault.key_value, { user_id: h.userC, length: 5 })).status).toBe(200);
+    expect((await route(h.keys.bDefault.key_value, { user_id: h.userC })).status).toBe(403);
+    expect((await route(h.keys.c1.key_value, {})).status).toBe(403);
+    // A blob that this turn does not name is not found, whoever asks.
+    expect((await route(h.keys.cDefault.key_value, { sha256: "0".repeat(64) })).status).toBe(404);
+    expect((await route(h.keys.cDefault.key_value, { turn_id: "other" })).status).toBe(404);
+    expect((await route(h.keys.cDefault.key_value, { sha256: "" })).status).toBe(400);
   });
 
   it("history holds the timeline items, and export adds the raw rows", async () => {
