@@ -52,11 +52,13 @@ export function write(path: string, text: string | Buffer): void {
   writeFileSync(path, text);
 }
 
-/** A bare remote with one commit on `main`, and the clone that made it. */
-export function bare(root: string, name: string, files: Record<string, string> = { readme: `${name}\n`, ".gitignore": "node_modules/\n*.local\nbuild/\n" }): { remote: string; seed: string } {
+/** A bare remote with one commit on `main`, and the clone that made it. It filters and gives any commit, like a hosted server. */
+export function bare(root: string, name: string, files: Record<string, string> = { readme: `${name}\n`, ".gitignore": "node_modules/\n*.local\nbuild/\n" }, strict = false): { remote: string; seed: string } {
   const remote = join(root, `${name}.git`);
   const seed = join(root, `seed-${name}`);
   git(root, "init", "-q", "--bare", remote);
+  // A strict remote is a server that cannot filter and does not give a commit by its id.
+  if (!strict) git(remote, "config", "uploadpack.allowFilter", "true"), git(remote, "config", "uploadpack.allowAnySHA1InWant", "true");
   git(root, "clone", "-q", remote, seed);
   for (const [p, t] of Object.entries(files)) write(join(seed, p), t);
   git(seed, "add", "-A");
