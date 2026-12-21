@@ -6,7 +6,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { MemoryTdaiConfig } from "../../config.js";
 
 const mocks = vi.hoisted(() => ({
-  createEmbeddingService: vi.fn(() => ({})),
+  createEmbeddingService: vi.fn((config: { provider: string; model: string }) => ({
+    getProviderInfo: () => ({ provider: config.provider, model: config.model }),
+  })),
+  storeInit: vi.fn((_providerInfo?: unknown) => ({ needsReindex: false })),
 }));
 
 vi.mock("./embedding.js", () => ({
@@ -16,6 +19,7 @@ vi.mock("./embedding.js", () => ({
 vi.mock("./bm25-local.js", () => ({ createBM25Encoder: () => undefined }));
 vi.mock("./sqlite/memory-store.js", () => ({
   VectorStore: class {
+    init(providerInfo?: unknown) { return mocks.storeInit(providerInfo); }
     async close(): Promise<void> {}
   },
 }));
@@ -48,6 +52,7 @@ describe("StorePool sqlite embedding service", () => {
 
   afterEach(() => {
     mocks.createEmbeddingService.mockClear();
+    mocks.storeInit.mockClear();
     for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
   });
 
@@ -88,6 +93,32 @@ describe("StorePool sqlite embedding service", () => {
     await pool.getStore("tenant-runtime", null);
     expect(mocks.createEmbeddingService).toHaveBeenCalledTimes(2);
     expect(mocks.createEmbeddingService.mock.calls[1]?.[0]).toMatchObject({ model });
+    expect(mocks.storeInit.mock.calls[0]?.[0]).toEqual({ provider: "openai", model: "text-embedding-3-small" });
+    expect(mocks.storeInit.mock.calls[1]?.[0]).toEqual({ provider: "openai", model: "text-embedding-3-large" });
+  });
+
+  it("recreates the web-managed store when only the API key changes", async () => {
+    const dataDir = mkdtempSync(path.join(tmpdir(), "store-pool-"));
+    dirs.push(dataDir);
+    let apiKey = "old-key";
+    const pool = new StorePool({
+      mode: "sqlite",
+      memoryCfg: memoryCfg(true),
+      dataDir,
+      logger,
+      resolveEmbeddingConfig: async () => ({
+        provider: "openai", baseUrl: "https://api.openai.com/v1", apiKey,
+        model: "text-embedding-3-small", dimensions: 3,
+      }),
+    });
+
+    await pool.getStore("tenant-key", null);
+    await pool.getStore("tenant-key", null);
+    expect(mocks.createEmbeddingService).toHaveBeenCalledTimes(1);
+    apiKey = "new-key";
+    await pool.getStore("tenant-key", null);
+    expect(mocks.createEmbeddingService).toHaveBeenCalledTimes(2);
+    expect(mocks.createEmbeddingService.mock.calls[1]?.[0]).toMatchObject({ apiKey: "new-key" });
   });
 
   it("keeps sendDimensions enabled when the config says so", async () => {

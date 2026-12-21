@@ -16,6 +16,7 @@
  */
 
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import type { MemoryTdaiConfig } from "../../config.js";
 import type { IMemoryStore, StoreLogger } from "./types.js";
@@ -196,6 +197,8 @@ export class StorePool {
       : undefined;
     const embeddingFingerprint = runtimeEmbedding
       ? `|embedding:${runtimeEmbedding.provider}|${runtimeEmbedding.baseUrl}|${runtimeEmbedding.model}|${runtimeEmbedding.dimensions}`
+        // Hash of the key so a key rotation recreates the cached service without exposing the secret.
+        + `|key:${createHash("sha256").update(runtimeEmbedding.apiKey).digest("hex").slice(0, 16)}`
       : "|embedding:none";
     const fingerprint =
       backend === "mongodb" && mongoConfig ? this.computeMongoFingerprint(mongoConfig)
@@ -242,7 +245,13 @@ export class StorePool {
 
     // 初始化 Store (建表/检查连接)
     try {
-      await pooledStore.store.init();
+      // Runtime-configured stores pass the provider info so the VectorStore drops
+      // vectors created by another provider, model or dimension size.
+      const providerInfo = runtimeEmbedding ? pooledStore.embedding.getProviderInfo() : undefined;
+      const initResult = await pooledStore.store.init(providerInfo);
+      if (initResult?.needsReindex) {
+        this.logger.warn(`${TAG} Embedding vectors reset for ${instanceId}: ${initResult.reason ?? "embedding config changed"}`);
+      }
     } catch (e) {
       this.logger.warn(`${TAG} Store init failed for ${instanceId}: ${e}`);
     }
