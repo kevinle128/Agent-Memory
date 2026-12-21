@@ -43,6 +43,8 @@ export interface OpenAIEmbeddingConfig {
   maxInputChars?: number;
   /** Timeout per API call in milliseconds (default: 10000). */
   timeoutMs?: number;
+  /** Called after a runtime 401 or 403 response. */
+  onAuthRejected?: () => void | Promise<void>;
 }
 
 export interface LocalEmbeddingConfig {
@@ -54,6 +56,23 @@ export interface LocalEmbeddingConfig {
 }
 
 export type EmbeddingConfig = OpenAIEmbeddingConfig | LocalEmbeddingConfig;
+
+export interface EmbeddingProviderAdapter {
+  readonly provider: string;
+  create(config: OpenAIEmbeddingConfig, logger?: Logger): EmbeddingService;
+  probe(config: OpenAIEmbeddingConfig, logger?: Logger): Promise<EmbeddingProviderInfo>;
+}
+
+const embeddingProviders = new Map<string, EmbeddingProviderAdapter>();
+
+export function registerEmbeddingProvider(adapter: EmbeddingProviderAdapter): void {
+  if (!adapter.provider.trim()) throw new Error("Embedding provider name is required");
+  embeddingProviders.set(adapter.provider, adapter);
+}
+
+export function getEmbeddingProvider(provider: string): EmbeddingProviderAdapter | undefined {
+  return embeddingProviders.get(provider);
+}
 
 /** Identifies the embedding provider + model for change detection. */
 export interface EmbeddingProviderInfo {
@@ -434,6 +453,7 @@ export class OpenAIEmbeddingService implements EmbeddingService {
   private readonly maxInputChars?: number;
   private readonly timeoutMs: number;
   private readonly logger?: Logger;
+  private readonly onAuthRejected?: () => void | Promise<void>;
 
   constructor(config: OpenAIEmbeddingConfig, logger?: Logger) {
     if (!config.apiKey) {
@@ -458,6 +478,7 @@ export class OpenAIEmbeddingService implements EmbeddingService {
     this.maxInputChars = config.maxInputChars && config.maxInputChars > 0 ? config.maxInputChars : undefined;
     this.timeoutMs = config.timeoutMs && config.timeoutMs > 0 ? config.timeoutMs : DEFAULT_API_TIMEOUT_MS;
     this.logger = logger;
+    this.onAuthRejected = config.onAuthRejected;
   }
 
   getDimensions(): number {
@@ -556,9 +577,11 @@ export class OpenAIEmbeddingService implements EmbeddingService {
           });
 
           if (!resp.ok) {
-            const errBody = await resp.text().catch(() => "(unable to read body)");
+            if (resp.status === 401 || resp.status === 403) {
+              await this.onAuthRejected?.();
+            }
             const err = new EmbeddingApiError(
-              `Embedding API error: HTTP ${resp.status} ${resp.statusText} — ${errBody.slice(0, 500)}`,
+              `Embedding API error: HTTP ${resp.status} ${resp.statusText}`,
               resp.status,
             );
             // Don't retry on 4xx client errors (except 429 rate limit)
@@ -621,10 +644,12 @@ export function createEmbeddingService(
   config: EmbeddingConfig | undefined,
   logger?: Logger,
 ): EmbeddingService {
-  // Remote OpenAI-compatible provider: any provider value other than "local"
+  // Remote provider from the registry.
   if (config && config.provider !== "local" && "apiKey" in config && config.apiKey) {
+    const adapter = getEmbeddingProvider(config.provider);
+    if (!adapter) throw new Error(`Unknown embedding provider: ${config.provider}`);
     logger?.debug?.(`${TAG} Using remote embedding (provider=${config.provider}, model=${config.model})`);
-    return new OpenAIEmbeddingService(config as OpenAIEmbeddingConfig, logger);
+    return adapter.create(config as OpenAIEmbeddingConfig, logger);
   }
 
   // Explicit local config
@@ -637,6 +662,30 @@ export function createEmbeddingService(
   // Fallback: no config or empty apiKey → use local
   logger?.debug?.(`${TAG} No remote embedding configured, falling back to local embedding (node-llama-cpp)`);
   return new LocalEmbeddingService(undefined, logger);
+}
+
+const openAIEmbeddingProvider: EmbeddingProviderAdapter = {
+  provider: "openai",
+  create: (config, logger) => new OpenAIEmbeddingService(config, logger),
+  async probe(config, logger) {
+    const service = new OpenAIEmbeddingService(config, logger);
+    const vector = await service.embed("Agent-Memory embedding provider probe");
+    if (vector.length !== config.dimensions) {
+      throw new Error(`Embedding probe returned ${vector.length} dimensions, expected ${config.dimensions}`);
+    }
+    return service.getProviderInfo();
+  },
+};
+
+registerEmbeddingProvider(openAIEmbeddingProvider);
+
+export async function probeEmbeddingProvider(
+  config: OpenAIEmbeddingConfig,
+  logger?: Logger,
+): Promise<EmbeddingProviderInfo> {
+  const adapter = getEmbeddingProvider(config.provider);
+  if (!adapter) throw new Error(`Unknown embedding provider: ${config.provider}`);
+  return adapter.probe(config, logger);
 }
 
 // ============================
