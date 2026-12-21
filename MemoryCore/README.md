@@ -74,6 +74,10 @@ npm test         # vitest run: src/**/*.test.ts and __tests__/**/*.test.ts, excl
 
 Install with npm 11 through `npx -y npm@11 install`, which needs no global install (with npm 11 already on the path, plain `npm install` is enough). npm 10 fails on a clean install with `Cannot read properties of null (reading 'edgesOut')`. To run one area, pass a path: `npx vitest run src/core/skill`. The full suite takes more than 8 minutes (120 s test timeout). `npm run test:standalone:*` and `npm run test:e2e:bm25` need a running gateway and are not unit tests.
 
+### Replay a captured turn
+
+`npm run replay-turn -- --turn <turn_id> --into <empty folder>` rebuilds the files of one captured turn (the top repo and every submodule at the stored commits, plus the uncommitted changes) from the git state kept in the capture history, then compares the hash of the folder with the hash the plugin recorded. Read-only against Core. Set `AM_URL`, `AM_USER_KEY`, `AM_GATEWAY_TOKEN` (when the gateway has a token) and optionally `AM_SERVICE_ID`; `--acting-user <id>` is for system-admin keys. Exit code 0 = match, 1 = mismatch, 2 = refused or failed (the folder is left empty). The remotes of the repos must still be reachable with the credentials of the machine that runs the command. Tests: `npx vitest run scripts/replay-turn`.
+
 ### 2. Start the Standalone Gateway
 
 ```bash
