@@ -4,10 +4,10 @@ import { isAbsolute, join, resolve } from "node:path";
 import { git, ReplayError } from "./git.js";
 
 /**
- * Small repos for a replay. A repo is opened empty and gets only what the replay needs: the commits it asks for, one at a time and
- * without history (`--depth=1`), with no file contents (`--filter=blob:none`); git then loads the files of the checked-out commit
- * and of the patches when it needs them. A server that does not take a commit by its id gets one ordinary fetch of its branches
- * (still without file contents); a server that cannot filter sends the files too, for the requested commits only.
+ * Small repos for a replay. A repo is opened empty and gets only the commits the replay needs, one at a time and without history
+ * (`--depth=1`). The commit that is checked out needs every file of its tree, so it comes in one pack, never as a partial clone
+ * that fetches missing files in many small requests. A server that does not give a commit by its id gets one ordinary fetch of
+ * its branches. git is told never to fetch on its own (`GIT_NO_LAZY_FETCH`), so a missing object fails at once.
  */
 
 export interface Repo {
@@ -18,12 +18,9 @@ export interface Repo {
   full: boolean;
 }
 
-/** Where a commit is looked for in the clone only: git must not fetch it behind our back (an older git ignores this and may). */
-const LOCAL_ONLY = { GIT_NO_LAZY_FETCH: "1" };
-
 export async function hasCommit(dir: string, sha: string): Promise<boolean> {
   // The commit-graph file can list a commit whose objects a gc removed, so ask for its tree without it.
-  return (await git(dir, ["ls-tree", sha], { ok: true, extra: ["-c", "core.commitGraph=false"], vars: LOCAL_ONLY })).code === 0;
+  return (await git(dir, ["ls-tree", sha], { ok: true, extra: ["-c", "core.commitGraph=false"] })).code === 0;
 }
 
 /**
@@ -54,11 +51,11 @@ export async function openRepo(dir: string, url: string, reference?: string): Pr
 export async function ensureCommit(repo: Repo, sha: string): Promise<boolean> {
   if (await hasCommit(repo.dir, sha)) return true;
   if (!repo.url || repo.full) return false;
-  const one = await git(repo.dir, ["fetch", "-q", "--depth=1", "--filter=blob:none", "origin", sha], { ok: true });
+  const one = await git(repo.dir, ["fetch", "-q", "--depth=1", "origin", sha], { ok: true });
   if (one.code === 0 && (await hasCommit(repo.dir, sha))) return true;
   // The server did not give that commit: it may not take commits by id, or it does not have it. Look at its branches once.
   repo.full = true;
-  await git(repo.dir, ["fetch", "-q", "--filter=blob:none", "origin"]);
+  await git(repo.dir, ["fetch", "-q", "origin"]);
   return hasCommit(repo.dir, sha);
 }
 
