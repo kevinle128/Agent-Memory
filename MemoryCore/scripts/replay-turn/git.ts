@@ -9,7 +9,7 @@ export class ReplayError extends Error {}
  * remote or submodule address must not start `ext::` or `fd::` helpers).
  */
 const BASE = ["-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false", "-c", "advice.detachedHead=false"];
-const env = () => ({ ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_ALLOW_PROTOCOL: process.env.GIT_ALLOW_PROTOCOL ?? "file:git:http:https:ssh" });
+const env = () => ({ ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_ALLOW_PROTOCOL: "file:git:http:https:ssh" });
 
 /** The abort signal of the replay that is running: every git call, blob read and request in it stops when it fires. */
 const running = new AsyncLocalStorage<AbortSignal | undefined>();
