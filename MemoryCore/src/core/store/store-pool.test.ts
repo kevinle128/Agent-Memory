@@ -67,6 +67,29 @@ describe("StorePool sqlite embedding service", () => {
     });
   });
 
+  it("uses the web-managed configuration and recreates on model changes", async () => {
+    const dataDir = mkdtempSync(path.join(tmpdir(), "store-pool-"));
+    dirs.push(dataDir);
+    let model = "text-embedding-3-small";
+    const pool = new StorePool({
+      mode: "sqlite",
+      memoryCfg: memoryCfg(true),
+      dataDir,
+      logger,
+      resolveEmbeddingConfig: async () => ({
+        provider: "openai", baseUrl: "https://api.openai.com/v1", apiKey: "runtime-key",
+        model, dimensions: 3,
+      }),
+    });
+
+    await pool.getStore("tenant-runtime", null);
+    expect(mocks.createEmbeddingService.mock.calls[0]?.[0]).toMatchObject({ apiKey: "runtime-key", dimensions: 3 });
+    model = "text-embedding-3-large";
+    await pool.getStore("tenant-runtime", null);
+    expect(mocks.createEmbeddingService).toHaveBeenCalledTimes(2);
+    expect(mocks.createEmbeddingService.mock.calls[1]?.[0]).toMatchObject({ model });
+  });
+
   it("keeps sendDimensions enabled when the config says so", async () => {
     const dataDir = mkdtempSync(path.join(tmpdir(), "store-pool-"));
     dirs.push(dataDir);

@@ -19,7 +19,7 @@ import path from "node:path";
 import { existsSync, mkdirSync } from "node:fs";
 import type { MemoryTdaiConfig } from "../../config.js";
 import type { IMemoryStore, StoreLogger } from "./types.js";
-import type { EmbeddingService } from "./embedding.js";
+import type { EmbeddingService, OpenAIEmbeddingConfig } from "./embedding.js";
 import { createEmbeddingService, NoopEmbeddingService } from "./embedding.js";
 import { VectorStore } from "./sqlite/memory-store.js";
 import { TcvdbMemoryStore } from "./tcvdb/memory-store.js";
@@ -85,6 +85,8 @@ export interface StorePoolOptions {
   /** Kafka 指标上报配置 (可选, 不配置则不上报) */
   kafka?: KafkaMetricOptions;
   logger: Logger;
+  /** Resolve the web-managed embedding configuration for an instance. */
+  resolveEmbeddingConfig?: (instanceId: string) => Promise<OpenAIEmbeddingConfig | null>;
 }
 
 // ════════════════════════════════════════════════════════
@@ -98,6 +100,7 @@ export class StorePool {
   private memoryCfg: MemoryTdaiConfig;
   private dataDir: string;
   private logger: Logger;
+  private readonly resolveEmbeddingConfig?: (instanceId: string) => Promise<OpenAIEmbeddingConfig | null>;
   /** 全局共享的 BM25 编码器 (避免重复加载 jieba 词典导致 OOM) */
   private sharedBm25Encoder: BM25LocalEncoder | undefined;
   /** 共享 MongoClient 连接池 (mongodb 后端；按 endpoint 复用一个 client)。 */
@@ -128,6 +131,7 @@ export class StorePool {
     this.memoryCfg = opts.memoryCfg;
     this.dataDir = opts.dataDir ?? ".";
     this.logger = opts.logger;
+    this.resolveEmbeddingConfig = opts.resolveEmbeddingConfig;
 
     // 初始化时创建一次 BM25 编码器, 所有 Store 共享
     this.sharedBm25Encoder = createBM25Encoder(this.memoryCfg.bm25, this.logger as StoreLogger);
@@ -187,10 +191,16 @@ export class StorePool {
     const backend: StoreMode = mongoConfig
       ? "mongodb"
       : (this.mode === "tcvdb" && vdbConfig ? "tcvdb" : "sqlite");
+    const runtimeEmbedding = backend === "sqlite" && this.resolveEmbeddingConfig
+      ? await this.resolveEmbeddingConfig(instanceId)
+      : undefined;
+    const embeddingFingerprint = runtimeEmbedding
+      ? `|embedding:${runtimeEmbedding.provider}|${runtimeEmbedding.baseUrl}|${runtimeEmbedding.model}|${runtimeEmbedding.dimensions}`
+      : "|embedding:none";
     const fingerprint =
       backend === "mongodb" && mongoConfig ? this.computeMongoFingerprint(mongoConfig)
       : backend === "tcvdb" && vdbConfig ? this.computeFingerprint(vdbConfig)
-      : `sqlite:${instanceId}`;
+      : `sqlite:${instanceId}${this.resolveEmbeddingConfig ? embeddingFingerprint : ""}`;
     const cached = this.pool.get(instanceId);
 
     // 命中且配置未变
@@ -214,7 +224,7 @@ export class StorePool {
     const pooledStore =
       backend === "mongodb" && mongoConfig ? this.createMongoStore(mongoConfig)
       : backend === "tcvdb" && vdbConfig ? this.createTcvdbStore(vdbConfig)
-      : this.createSqliteStore(instanceId);
+      : this.createSqliteStore(instanceId, runtimeEmbedding);
 
     this.pool.set(instanceId, {
       pooledStore,
@@ -452,23 +462,23 @@ export class StorePool {
   // Internal — SQLite Store
   // ════════════════════════════════════════════════════════
 
-  private createSqliteStore(instanceId: string): PooledStore {
+  private createSqliteStore(instanceId: string, runtimeEmbedding?: OpenAIEmbeddingConfig | null): PooledStore {
     // Embedding service (远端 API, 如 OpenAI text-embedding)
     let embeddingService: EmbeddingService | undefined;
     const embCfg = this.memoryCfg.embedding;
-    if (embCfg.enabled && embCfg.provider !== "local" && embCfg.provider !== "none" && embCfg.apiKey) {
-      embeddingService = createEmbeddingService({
-        provider: embCfg.provider,
-        baseUrl: embCfg.baseUrl,
-        apiKey: embCfg.apiKey,
-        model: embCfg.model,
-        dimensions: embCfg.dimensions,
-        sendDimensions: embCfg.sendDimensions,
-        maxInputChars: embCfg.maxInputChars,
-      }, this.logger as StoreLogger);
+    const config = runtimeEmbedding === undefined
+      ? (embCfg.enabled && embCfg.provider !== "local" && embCfg.provider !== "none" && embCfg.apiKey
+        ? {
+            provider: embCfg.provider, baseUrl: embCfg.baseUrl, apiKey: embCfg.apiKey, model: embCfg.model,
+            dimensions: embCfg.dimensions, sendDimensions: embCfg.sendDimensions, maxInputChars: embCfg.maxInputChars,
+          }
+        : null)
+      : runtimeEmbedding;
+    if (config) {
+      embeddingService = createEmbeddingService(config, this.logger as StoreLogger);
     }
 
-    const dims = embCfg.dimensions ?? 0;
+    const dims = config?.dimensions ?? 0;
     const dbPath = this.getSqlitePath(instanceId);
     // 确保数据库目录存在（对于非 default instance）
     const dbDir = path.dirname(dbPath);

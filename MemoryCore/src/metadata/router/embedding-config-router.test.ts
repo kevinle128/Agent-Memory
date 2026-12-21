@@ -66,7 +66,7 @@ describe("embedding provider routes", () => {
     await call("/v3/meta/instance-upstream/embedding/create", {
       provider: "openai", endpoint: "https://api.openai.com/v1", model: "m", api_key: "secret-key", dimensions: 3,
     });
-    const config = service.getEmbeddingRuntimeConfig()!;
+    const config = (await service.getEmbeddingRuntimeConfig())!;
     await service.disableEmbeddingIfVersion(config.version);
     expect((await call("/v3/meta/instance-upstream/embedding/get", {})).body.data.enabled).toBe(false);
   });

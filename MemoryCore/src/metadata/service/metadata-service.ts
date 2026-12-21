@@ -4174,8 +4174,8 @@ export class MetadataService {
     }
   }
 
-  getEmbeddingRuntimeConfig(): (OpenAIEmbeddingConfig & { version: number }) | null {
-    const row = this.store.listInstanceUpstreamGroups({ group_type: "embedding" })[0];
+  async getEmbeddingRuntimeConfig(): Promise<(OpenAIEmbeddingConfig & { version: number }) | null> {
+    const row = (await this.store.listInstanceUpstreamGroups({ group_type: "embedding" }))[0];
     if (!row || !row.enabled || !row.api_key) return null;
     return { ...this.embeddingConfigFromRow(row), version: row.version };
   }
