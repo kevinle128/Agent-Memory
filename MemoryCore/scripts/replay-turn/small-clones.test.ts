@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -121,4 +121,52 @@ describe("small clones", () => {
     expect(lines.some((l) => /^1 repo to open/.test(l))).toBe(true);
     expect(lines.some((l) => /^\[1\/1\] \.: [\d.]+ s, [\d.]+ [MG]B, [\d.]+ [MG]B free$/.test(l))).toBe(true);
   });
+});
+
+describe("one pack per repo", () => {
+  /** Counts the packs a server builds (one per fetch) through a hook in the global git config, and can make each of them slow. */
+  function packCounter() {
+    const count = join(sb.root, "packs.log");
+    const slow = join(sb.root, "slow.flag");
+    const hook = join(sb.root, "pack-hook.sh");
+    writeFileSync(count, "");
+    writeFileSync(hook, `#!/bin/sh\necho x >> "${count}"\n[ -f "${slow}" ] && sleep 20\nexec "$@"\n`);
+    chmodSync(hook, 0o755);
+    appendFileSync(process.env.GIT_CONFIG_GLOBAL!, `[uploadpack]\n\tpackObjectsHook = ${hook}\n`);
+    return {
+      reset: () => writeFileSync(count, ""),
+      packs: () => readFileSync(count, "utf8").split("\n").filter(Boolean).length,
+      slow: (on: boolean) => (on ? writeFileSync(slow, "") : rmSync(slow, { force: true })),
+    };
+  }
+
+  function wide(name: string) {
+    const { remote, seed } = bare(sb.root, name);
+    for (let i = 0; i < 300; i++) write(join(seed, `src/d${i % 20}/file${i}.txt`), `file ${i}\n${"x".repeat(200)}\n`);
+    git(seed, "add", "-A");
+    git(seed, "commit", "-qm", "many files");
+    git(seed, "push", "-q", "origin", "HEAD:main");
+    return remote;
+  }
+
+  it("a tree of 300 files is checked out from one fetch, not from many small ones", async () => {
+    const remote = wide("wide");
+    const { id } = await capture(remote, "wide");
+    const hooks = packCounter();
+    hooks.reset();
+    const r = await replayTurn({ source: core.source, turnId: id, into: target() });
+    expect(r.match).toBe(true);
+    expect(hooks.packs()).toBe(1);
+  });
+
+  it("a fetch that runs longer than the step limit stops the replay, names the repo and empties the folder", async () => {
+    const remote = wide("slow");
+    const { id } = await capture(remote, "slow");
+    const hooks = packCounter();
+    hooks.slow(true);
+    const into = target();
+    await expect(replayTurn({ source: core.source, turnId: id, into, stepTimeoutMs: 700 })).rejects.toThrow(/git fetch in .*ran longer than/);
+    expect(entries(into)).toEqual([]);
+    hooks.slow(false);
+  }, 20_000);
 });

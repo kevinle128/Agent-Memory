@@ -216,6 +216,8 @@ export interface ReplayOptions {
   minFreeGb?: number;
   /** Free bytes of the drive that holds a path; a test can replace it. */
   freeSpace?: FreeSpace;
+  /** One git call may run this long (ms); a longer one is stopped and the replay fails, naming the repo. 0 = no limit. */
+  stepTimeoutMs?: number;
 }
 
 /** The folder, or the nearest parent of it that exists: the drive that will hold the replay. */
@@ -256,7 +258,7 @@ export async function replayTurn(o: ReplayOptions): Promise<ReplayResult> {
     }, POLL_MS);
   }
   try {
-    return await withSignal(inner.signal, () => replay({ ...o, limit, free }));
+    return await withSignal(inner.signal, () => replay({ ...o, limit, free }), o.stepTimeoutMs ?? 0);
   } catch (e) {
     if (low) throw new ReplayError(low);
     throw e;
