@@ -14,29 +14,10 @@
  * Exit code: 0 hashes match, 1 hashes differ, 2 refused, failed or interrupted by SIGINT/SIGTERM (the folder is left empty).
  */
 import { parseArgs } from "node:util";
-import { currentSignal, ReplayError } from "./git.js";
+import { ReplayError } from "./git.js";
+import { httpApi } from "./http-api.js";
 import { replayTurn } from "./replay.js";
-import { sourceOf, type HistoryApi } from "./source.js";
-
-function httpApi(o: { url: string; userKey: string; token?: string; serviceId: string; acting?: string }): HistoryApi {
-  const post = async (route: string, body: Record<string, unknown>) => {
-    const res = await fetch(`${o.url.replace(/\/+$/, "")}/v1/devices/${route}`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-tdai-service-id": o.serviceId,
-        "x-tdai-user-key": o.userKey,
-        ...(o.token ? { authorization: `Bearer ${o.token}` } : {}),
-      },
-      signal: currentSignal(),
-      body: JSON.stringify({ ...body, ...(o.acting ? { acting_user_id: o.acting } : {}) }),
-    });
-    const json = (await res.json().catch(() => null)) as { code?: number; message?: string; data?: unknown } | null;
-    if (!res.ok || !json || json.code !== 0) throw new ReplayError(`${route}: ${json?.message ?? `HTTP ${res.status}`}`);
-    return json.data as never;
-  };
-  return { history: (q) => post("history", q), blob: (q) => post("history-git-blob", q) };
-}
+import { sourceOf } from "./source.js";
 
 async function main(): Promise<number> {
   const { values } = parseArgs({ options: { turn: { type: "string" }, into: { type: "string" }, "acting-user": { type: "string" }, quiet: { type: "boolean" } } });
