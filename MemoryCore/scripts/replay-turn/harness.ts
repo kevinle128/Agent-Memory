@@ -87,8 +87,10 @@ export function coreStore() {
     for (let index = 0; index < total; index++) service.ingestPart(A, { stream_id: "s1", seq: 0, upload_id: sha256, sha256, total, index, data: blob.subarray(index * CHUNK, (index + 1) * CHUNK).toString("base64") });
     return { sha256, size: blob.length, total };
   };
+  /** Every history query a replay made, to check what it asked for. */
+  const calls: { turn_id?: string; session_id?: string }[] = [];
   const source: ReplaySource = sourceOf({
-    history: async (q) => (await service.history("user-a", READ_ALL, { limit: q.limit, offset: q.offset, turnId: q.turn_id })) as unknown as { turns: CapturedTurn[]; next_offset: number | null },
+    history: async (q) => (calls.push(q), await service.history("user-a", READ_ALL, { limit: q.limit, offset: q.offset, turnId: q.turn_id })) as unknown as { turns: CapturedTurn[]; next_offset: number | null },
     blob: async (q) => {
       const s = service.gitBlobSlice("user-a", READ_ALL, { turnId: q.turn_id, sha256: q.sha256, offset: q.offset, length: q.length });
       if (!s) throw new Error(`no such blob ${q.sha256} in turn ${q.turn_id}`);
@@ -97,13 +99,25 @@ export function coreStore() {
   });
   return {
     source,
+    calls,
     service,
     close: () => {
       store.close?.();
       rmSync(dir, { recursive: true, force: true });
     },
-    /** One turn of a pane: its git snapshot goes up as the plugin sends it (manifest and blobs as staged chunks). Returns the turn id, or null for a quiet turn. */
-    async turn(pane: Pane, label: string): Promise<string | null> {
+    /** A turn that carries no git field, of a session that never had a snapshot (a pane with no task link, or a native turn). */
+    async turnWithoutGit(session: string): Promise<string> {
+      const n = ++seq;
+      const id = `${session}-${n}-plain`;
+      const endedAt = T0 + ++clock * 1000;
+      const from = n * 3 - 2;
+      const rows = claudeExchangeRows(from, "ag1", `question ${id}`, `answer ${id}`, endedAt - 500) as CaptureBatch["rows"];
+      const body = { turn_id: id, session_id: session, tool: "claude", key: { agent: session, pid: null }, end_seq: from + 2, ended_at: endedAt, injected: null };
+      await service.ingest(A, { batch_id: `b-${id}`, stream_id: "s1", from_seq: from, to_seq: from + 2, rows, turns: [{ ...body, d: sha(JSON.stringify(body)) } as never] });
+      return id;
+    },
+    /** One turn of a pane: its git snapshot goes up as the plugin sends it (manifest and blobs as staged chunks). `stored` is false for a quiet turn, which carries no git field. The session of the turn is the pane, as for a Paseo hook turn. */
+    async turn(pane: Pane, label: string): Promise<{ id: string; stored: boolean }> {
       const snap = await pane.take();
       const n = ++seq;
       const id = `${pane.id}-${n}-${label.replace(/\W+/g, "-").slice(0, 30)}`;
@@ -116,10 +130,10 @@ export function coreStore() {
       }
       const from = n * 3 - 2;
       const rows = claudeExchangeRows(from, "ag1", `question ${id}`, `answer ${id}`, endedAt - 500) as CaptureBatch["rows"];
-      const body = { turn_id: id, session_id: "sess-ag1", tool: "claude", key: { agent: "ag1", pid: null }, end_seq: from + 2, ended_at: endedAt, injected: null, ...(git ? { git } : {}) };
+      const body = { turn_id: id, session_id: pane.id, tool: "claude", key: { agent: pane.id, pid: null }, end_seq: from + 2, ended_at: endedAt, injected: null, ...(git ? { git } : {}) };
       const mark = { ...body, d: sha(JSON.stringify(body)) };
       await service.ingest(A, { batch_id: `b-${id}`, stream_id: "s1", from_seq: from, to_seq: from + 2, rows, turns: [mark as never] });
-      return snap ? id : null;
+      return { id, stored: snap !== null };
     },
   };
 }

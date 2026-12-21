@@ -24,17 +24,16 @@ afterAll(() => {
   sb.restore();
 });
 
-type Turns = { label: string; id: string | null }[];
+type Turns = { label: string; id: string; stored: boolean }[];
 function recorder(pane: Pane) {
   const turns: Turns = [];
-  return { turns, turn: async (label: string) => void turns.push({ label, id: await core.turn(pane, label) }) };
+  return { turns, turn: async (label: string) => void turns.push({ label, ...(await core.turn(pane, label)) }) };
 }
 
 let out = 0;
 async function verify(turns: Turns, expectedQuiet = 0) {
-  expect(turns.filter((t) => t.id === null)).toHaveLength(expectedQuiet);
+  expect(turns.filter((t) => !t.stored)).toHaveLength(expectedQuiet);
   for (const t of turns) {
-    if (!t.id) continue;
     const into = join(sb.root, "replay", String(++out));
     const r = await replayTurn({ source: core.source, turnId: t.id, into });
     expect(r.match, `turn "${t.label}" rebuilt ${r.treeHash}, recorded ${r.expected}`).toBe(true);
@@ -48,6 +47,7 @@ describe("replay of every layout, turn by turn", () => {
     git(sb.root, "clone", "-q", "-b", "main", remote, ws);
     const c = recorder(new Pane(ws, "solo"));
     await c.turn("start");
+    await c.turn("a quiet turn right after the start");
     write(join(ws, "readme"), "edited\n");
     write(join(ws, "node_modules/a.js"), "1");
     write(join(ws, "k.local"), "ignored");
@@ -105,20 +105,29 @@ describe("replay of every layout, turn by turn", () => {
     git(ws, "push", "-q", "-f", "origin", "HEAD:main");
     await c.turn("squash everything and force-push");
     git(remote, "gc", "-q", "--prune=now");
-    await verify(c.turns);
+    await c.turn("a quiet turn after the squash and gc");
+    await verify(c.turns, 2);
   });
 
-  it("a repeated turn with no change stores nothing, and replaying it says so", async () => {
+  it("a turn with no git field replays as the pane's newest stored state, and a turn of a pane with no stored state says so", async () => {
     const { remote } = bare(sb.root, "quiet");
     const ws = join(sb.root, "quiet-ws");
     git(sb.root, "clone", "-q", "-b", "main", remote, ws);
-    const pane = new Pane(ws, "quiet");
-    const first = await core.turn(pane, "first");
-    expect(await core.turn(pane, "nothing")).toBeNull();
-    expect(first).not.toBeNull();
-    const all = (await core.service.history("user-a", READ_ALL, { limit: 50, offset: 0 })).turns as { turn_id: string; git?: unknown }[];
-    const quiet = all.find((t) => t.turn_id.includes("nothing"))!;
-    await expect(replayTurn({ source: core.source, turnId: quiet.turn_id, into: join(sb.root, "replay", "quiet") })).rejects.toThrow(/has no git state/);
+    const c = recorder(new Pane(ws, "quiet"));
+    await c.turn("first");
+    write(join(ws, "x.txt"), "x\n");
+    await c.turn("an untracked file");
+    await c.turn("nothing 1");
+    await c.turn("nothing 2");
+    core.calls.length = 0;
+    await verify(c.turns, 2);
+    // Only the pane's own session is read, never the whole history of the owner.
+    expect(core.calls.filter((q) => !q.turn_id).length).toBeGreaterThan(0);
+    expect(core.calls.filter((q) => !q.turn_id).every((q) => q.session_id === "quiet")).toBe(true);
+    // The history holds the pane's turns as sessions: a turn of another session without any git state has nothing to rebuild.
+    const stranger = new Pane(ws, "no-link-pane");
+    const bare0 = await core.turnWithoutGit(stranger.id);
+    await expect(replayTurn({ source: core.source, turnId: bare0, into: join(sb.root, "replay", "stranger") })).rejects.toThrow(/no earlier turn of its pane \(no-link-pane\)/);
   });
 
   it("a linked git worktree outside any master, pane in a subfolder", async () => {
@@ -266,7 +275,9 @@ describe("replay of every layout, turn by turn", () => {
     git(B, "push", "-q", "-f", "origin", "feat/NT-2");
     await b.turn("B squash and force-push");
     git(remote, "gc", "-q", "--prune=now");
-    await verify([...a.turns, ...b.turns]);
+    await a.turn("A quiet turn after B rewrote the branch");
+    await b.turn("B quiet turn");
+    await verify([...a.turns, ...b.turns], 2);
   });
 
   it("a repo with no origin/HEAD anchors on the empty tree and replays after its commit is force-pushed away", async () => {

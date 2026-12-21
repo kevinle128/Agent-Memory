@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { ReplayError } from "./git.js";
+import { checkAbort, ReplayError } from "./git.js";
 
 /** A stored value: base64 text when it is small, else a blob that is read in slices. */
 export type GitValue = string | { sha256: string; size: number };
@@ -37,6 +37,8 @@ export interface TurnGit {
 }
 export interface CapturedTurn {
   turn_id: string;
+  /** For a turn of a Paseo pane this is the pane (agent) id. */
+  session_id: string;
   ended_at: number;
   git?: TurnGit;
 }
@@ -44,15 +46,15 @@ export interface CapturedTurn {
 /** Where a replay reads from: the history of one owner and the blobs of the turns. */
 export interface ReplaySource {
   turn(turnId: string): Promise<CapturedTurn | null>;
-  /** The turns that ended at or before `turn` (not `turn` itself), newest first. */
-  turnsBefore(turn: CapturedTurn): AsyncIterable<CapturedTurn>;
+  /** The turns of `session` that ended at or before `turn` (not `turn` itself), newest first. */
+  turnsBefore(turn: CapturedTurn, session: string): AsyncIterable<CapturedTurn>;
   /** `length` bytes of a blob that the turn names, from `offset`. */
   blobSlice(turnId: string, sha256: string, offset: number, length: number): Promise<{ size: number; data: Buffer }>;
 }
 
 /** The two calls of the history routes; `sourceOf` builds a `ReplaySource` on them. */
 export interface HistoryApi {
-  history(q: { turn_id?: string; limit: number; offset: number }): Promise<{ turns: CapturedTurn[]; next_offset: number | null }>;
+  history(q: { turn_id?: string; session_id?: string; limit: number; offset: number }): Promise<{ turns: CapturedTurn[]; next_offset: number | null }>;
   blob(q: { turn_id: string; sha256: string; offset: number; length: number }): Promise<{ size: number; data: string }>;
 }
 
@@ -63,9 +65,9 @@ export function sourceOf(api: HistoryApi): ReplaySource {
     async turn(turnId) {
       return (await api.history({ turn_id: turnId, limit: 1, offset: 0 })).turns.find((t) => t.turn_id === turnId) ?? null;
     },
-    async *turnsBefore(turn) {
+    async *turnsBefore(turn, session) {
       for (let offset: number | null = 0; offset !== null; ) {
-        const page = await api.history({ limit: 200, offset });
+        const page = await api.history({ session_id: session, limit: 200, offset });
         for (const t of page.turns) if (t.turn_id !== turn.turn_id && t.ended_at <= turn.ended_at) yield t;
         offset = page.next_offset;
       }
@@ -83,6 +85,7 @@ export async function streamValue(src: ReplaySource, turnId: string, v: GitValue
   const hash = createHash("sha256");
   let offset = 0;
   while (offset < v.size) {
+    checkAbort();
     const s = await src.blobSlice(turnId, v.sha256, offset, Math.min(SLICE, v.size - offset));
     if (s.data.length === 0) throw new ReplayError(`blob ${v.sha256} ended at ${offset} of ${v.size} bytes`);
     hash.update(s.data);

@@ -38,6 +38,7 @@ const newFilePatch = (path: string, body = "x") => `diff --git a/${path} b/${pat
 function source(changes: { diff?: string; untracked?: Untracked[] }, o: { blobs?: Record<string, Buffer>; failBlob?: boolean } = {}): ReplaySource {
   const turn: CapturedTurn = {
     turn_id: "t1",
+    session_id: "p",
     ended_at: 1,
     git: {
       pane: "p",
@@ -176,6 +177,17 @@ describe("the target folder", () => {
     await refused({ untracked: [{ path: "bad.bin", mode: 0o644, data: { sha256: wrong, size: data.length } }] }, /does not match its hash/, { blobs: { [wrong]: data } });
   });
 
+  it("an abort in the middle of the files stops the replay and leaves the folder empty", async () => {
+    const stop = new AbortController();
+    const data = Buffer.from("z".repeat(3000));
+    const sha = (await import("node:crypto")).createHash("sha256").update(data).digest("hex");
+    const base = source({ untracked: [{ path: "a.txt", mode: 0o644, data: b64("fine") }, { path: "big.bin", mode: 0o644, data: { sha256: sha, size: data.length } }] }, { blobs: { [sha]: data } });
+    const src: ReplaySource = { ...base, blobSlice: async (...a) => (stop.abort(), base.blobSlice(...a)) };
+    const into = intoDir();
+    await expect(replayTurn({ source: src, turnId: "t1", into, signal: stop.signal })).rejects.toThrow(/interrupted/);
+    expect(entries(into)).toEqual([]);
+  });
+
   it("a remote that cannot be cloned leaves the folder empty", async () => {
     const into = intoDir();
     const src = source({});
@@ -190,7 +202,7 @@ describe("the target folder", () => {
     const gone: ReplaySource = { turn: async () => null, turnsBefore: async function* () {}, blobSlice: async () => Promise.reject(new Error("unused")) };
     await expect(replayTurn({ source: gone, turnId: "x", into })).rejects.toThrow(/not in the history/);
     expect(existsSync(into)).toBe(false);
-    const failed: ReplaySource = { ...gone, turn: async () => ({ turn_id: "x", ended_at: 1, git: { pane: "p", error: "timeout" } }) };
+    const failed: ReplaySource = { ...gone, turn: async () => ({ turn_id: "x", session_id: "p", ended_at: 1, git: { pane: "p", error: "timeout" } }) };
     await expect(replayTurn({ source: failed, turnId: "x", into })).rejects.toThrow(/timeout/);
     expect(existsSync(into)).toBe(false);
   });

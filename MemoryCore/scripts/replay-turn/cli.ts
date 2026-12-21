@@ -11,10 +11,10 @@
  *   AM_GATEWAY_TOKEN  gateway token (Authorization: Bearer), when the gateway has one
  *   AM_SERVICE_ID     memory instance id (default "default")
  * `--acting-user <user_id>` reads the history of that user (system admin keys only).
- * Exit code: 0 hashes match, 1 hashes differ, 2 refused or failed (the folder is left empty).
+ * Exit code: 0 hashes match, 1 hashes differ, 2 refused, failed or interrupted by SIGINT/SIGTERM (the folder is left empty).
  */
 import { parseArgs } from "node:util";
-import { ReplayError } from "./git.js";
+import { currentSignal, ReplayError } from "./git.js";
 import { replayTurn } from "./replay.js";
 import { sourceOf, type HistoryApi } from "./source.js";
 
@@ -28,6 +28,7 @@ function httpApi(o: { url: string; userKey: string; token?: string; serviceId: s
         "x-tdai-user-key": o.userKey,
         ...(o.token ? { authorization: `Bearer ${o.token}` } : {}),
       },
+      signal: currentSignal(),
       body: JSON.stringify({ ...body, ...(o.acting ? { acting_user_id: o.acting } : {}) }),
     });
     const json = (await res.json().catch(() => null)) as { code?: number; message?: string; data?: unknown } | null;
@@ -46,14 +47,17 @@ async function main(): Promise<number> {
     return 2;
   }
   const source = sourceOf(httpApi({ url, userKey, token: process.env.AM_GATEWAY_TOKEN, serviceId: process.env.AM_SERVICE_ID ?? "default", acting: values["acting-user"] }));
+  // A signal stops the git calls and requests; the replay then empties the folder like after any failure.
+  const stop = new AbortController();
+  for (const sig of ["SIGINT", "SIGTERM"] as const) process.once(sig, () => stop.abort());
   try {
-    const r = await replayTurn({ source, turnId: values.turn, into: values.into, log: values.quiet ? undefined : (m) => console.error(m) });
+    const r = await replayTurn({ source, turnId: values.turn, into: values.into, signal: stop.signal, log: values.quiet ? undefined : (m) => console.error(m) });
     console.log(`${r.match === false ? "mismatch" : r.match ? "match" : "no recorded hash"}  turn=${values.turn}  into=${r.into}`);
     console.log(`  rebuilt  ${r.treeHash}`);
     console.log(`  recorded ${r.expected ?? "-"}`);
     return r.match === false ? 1 : 0;
   } catch (e) {
-    console.error(`replay-turn: ${e instanceof ReplayError ? e.message : (e as Error).stack ?? e}`);
+    console.error(`replay-turn: ${stop.signal.aborted ? "interrupted, the folder was emptied" : e instanceof ReplayError ? e.message : (e as Error).stack ?? e}`);
     return 2;
   }
 }

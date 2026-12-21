@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { AsyncLocalStorage } from "node:async_hooks";
 
 /** A refusal or failure the command reports to the person who runs it. */
 export class ReplayError extends Error {}
@@ -10,6 +11,14 @@ export class ReplayError extends Error {}
 const BASE = ["-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false", "-c", "advice.detachedHead=false"];
 const env = () => ({ ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_ALLOW_PROTOCOL: process.env.GIT_ALLOW_PROTOCOL ?? "file:git:http:https:ssh" });
 
+/** The abort signal of the replay that is running: every git call, blob read and request in it stops when it fires. */
+const running = new AsyncLocalStorage<AbortSignal | undefined>();
+export const withSignal = <T>(signal: AbortSignal | undefined, fn: () => Promise<T>): Promise<T> => running.run(signal, fn);
+export const currentSignal = () => running.getStore();
+export function checkAbort(): void {
+  if (currentSignal()?.aborted) throw new ReplayError("interrupted");
+}
+
 export interface GitRun {
   code: number | null;
   stdout: Buffer;
@@ -19,12 +28,14 @@ export interface GitRun {
 /** Runs git in `cwd`. A non-zero exit throws unless `ok` is set. `extra` goes before the command as `-c` settings. */
 export function git(cwd: string, args: string[], o: { input?: Buffer; ok?: boolean; extra?: string[] } = {}): Promise<GitRun> {
   return new Promise((resolve, reject) => {
-    const child = spawn("git", [...BASE, ...(o.extra ?? []), ...args], { cwd, env: env(), stdio: ["pipe", "pipe", "pipe"] });
+    const signal = currentSignal();
+    if (signal?.aborted) return reject(new ReplayError("interrupted"));
+    const child = spawn("git", [...BASE, ...(o.extra ?? []), ...args], { cwd, env: env(), stdio: ["pipe", "pipe", "pipe"], signal });
     const out: Buffer[] = [];
     const err: Buffer[] = [];
     child.stdout.on("data", (c: Buffer) => out.push(c));
     child.stderr.on("data", (c: Buffer) => err.push(c));
-    child.on("error", (e) => reject(new ReplayError(`cannot run git: ${e.message}`)));
+    child.on("error", (e) => reject(new ReplayError(e.name === "AbortError" ? "interrupted" : `cannot run git: ${e.message}`)));
     // A git that exits before it reads its input closes the pipe; the exit code tells what happened.
     child.stdin.on("error", () => undefined);
     child.on("close", (code) => {

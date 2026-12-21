@@ -1,7 +1,7 @@
 import { chmod, mkdir, open, readdir, realpath, rm, stat, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import { ensureDirs, patchPaths, safeRel, under } from "./guard.js";
-import { git, gitText, ReplayError } from "./git.js";
+import { checkAbort, git, gitText, ReplayError, withSignal } from "./git.js";
 import { readValue, streamValue, type CapturedTurn, type Changes, type Checkpoint, type RepoCheckpoint, type ReplaySource, type Untracked } from "./source.js";
 import { treeHash } from "./tree-hash.js";
 
@@ -25,6 +25,7 @@ export interface ReplayResult {
 
 interface Located {
   turnId: string;
+  treeHash?: string;
   checkpoint?: Checkpoint;
   changes?: Changes;
 }
@@ -36,40 +37,45 @@ interface Item {
 
 async function stateOf(src: ReplaySource, t: CapturedTurn): Promise<Located> {
   const g = t.git!;
-  if (!g.manifest) return { turnId: t.turn_id, checkpoint: g.checkpoint, changes: g.changes };
+  if (!g.manifest) return { turnId: t.turn_id, treeHash: g.tree_hash, checkpoint: g.checkpoint, changes: g.changes };
   let content: { checkpoint?: Checkpoint; changes?: Changes };
   try {
     content = JSON.parse((await readValue(src, t.turn_id, g.manifest)).toString("utf8"));
   } catch (e) {
     throw new ReplayError(`the git manifest of turn ${t.turn_id} cannot be read: ${(e as Error).message}`);
   }
-  return { turnId: t.turn_id, checkpoint: content.checkpoint, changes: content.changes };
+  return { turnId: t.turn_id, treeHash: g.tree_hash, checkpoint: content.checkpoint, changes: content.changes };
 }
 
-/** The turn's own state and the states before it, newest first, back to the newest anchor of every repo of its checkpoint. */
+/**
+ * The states of the turn's pane at or before the turn, newest first, back to the newest anchor of every repo of the newest checkpoint.
+ * A turn that stored no git state (nothing changed in it) is the state of the pane's newest earlier turn that has one. For a turn of
+ * a Paseo pane `session_id` is the pane id, so only that session's turns are read.
+ */
 async function collect(src: ReplaySource, target: CapturedTurn): Promise<Located[]> {
   const g = target.git;
-  if (!g) throw new ReplayError(`turn ${target.turn_id} has no git state: no task was linked to its pane, or nothing changed in that turn`);
-  if (g.error) throw new ReplayError(`the git snapshot of turn ${target.turn_id} failed when it was taken: ${g.error}`);
-  const found: Located[] = [await stateOf(src, target)];
+  if (g?.error) throw new ReplayError(`the git snapshot of turn ${target.turn_id} failed when it was taken: ${g.error}`);
+  const pane = g?.pane ?? target.session_id;
+  const found: Located[] = [];
   const anchored = new Set<string>();
   let last: Checkpoint | undefined;
   let changes = false;
-  const note = (l: Located) => {
+  const take = (l: Located) => {
+    found.push(l);
     last ??= l.checkpoint;
     changes ||= l.changes !== undefined;
     for (const r of l.checkpoint?.repos ?? []) if (r.anchor !== undefined) anchored.add(r.path);
   };
   const done = () => last !== undefined && changes && last.repos.every((r) => anchored.has(r.path));
-  note(found[0]!);
+  if (g) take(await stateOf(src, target));
   if (!done())
-    for await (const t of src.turnsBefore(target)) {
-      if (t.git?.pane !== g.pane || t.git.error) continue;
-      const l = await stateOf(src, t);
-      found.push(l);
-      note(l);
+    for await (const t of src.turnsBefore(target, pane)) {
+      checkAbort();
+      if (t.git?.pane !== pane || t.git.error) continue;
+      take(await stateOf(src, t));
       if (done()) break;
     }
+  if (found.length === 0) throw new ReplayError(`turn ${target.turn_id} has no git state, and no earlier turn of its pane (${pane}) has one: no task was linked to the pane`);
   return found;
 }
 
@@ -148,6 +154,7 @@ async function emptyDir(dir: string): Promise<void> {
 
 async function writeUntracked(root: string, repoPath: string, u: Untracked, turnId: string, src: ReplaySource, known: Set<string>): Promise<void> {
   const rel = repoPath === "." ? u.path : `${repoPath}/${u.path}`;
+  checkAbort();
   const parts = rel.split("/");
   const dir = await ensureDirs(root, parts.slice(0, -1), known);
   const full = join(dir, parts.at(-1)!);
@@ -189,7 +196,12 @@ function checkStored(found: Located[]): void {
   }
 }
 
-export async function replayTurn(o: { source: ReplaySource; turnId: string; into: string; log?: (m: string) => void }): Promise<ReplayResult> {
+/** `signal` stops the replay (git calls, blob reads, requests); the folder is emptied like after any failure. */
+export function replayTurn(o: { source: ReplaySource; turnId: string; into: string; log?: (m: string) => void; signal?: AbortSignal }): Promise<ReplayResult> {
+  return withSignal(o.signal, () => replay(o));
+}
+
+async function replay(o: { source: ReplaySource; turnId: string; into: string; log?: (m: string) => void }): Promise<ReplayResult> {
   const { source: src } = o;
   const log = o.log ?? (() => undefined);
   const target = await src.turn(o.turnId);
@@ -264,7 +276,7 @@ export async function replayTurn(o: { source: ReplaySource; turnId: string; into
     }
 
     const hash = await treeHash(root, Object.keys(last.submodules));
-    const expected = target.git!.tree_hash;
+    const expected = found[0]!.treeHash;
     return { into: root, treeHash: hash, expected, match: expected === undefined ? null : expected === hash };
   } catch (e) {
     if (root) await emptyDir(root);
