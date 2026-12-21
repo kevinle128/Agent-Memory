@@ -8,8 +8,10 @@ import type { MemoryTdaiConfig } from "../../config.js";
 const mocks = vi.hoisted(() => ({
   createEmbeddingService: vi.fn((config: { provider: string; model: string }) => ({
     getProviderInfo: () => ({ provider: config.provider, model: config.model }),
+    embed: async (_text: string) => new Float32Array(3),
   })),
   storeInit: vi.fn((_providerInfo?: unknown) => ({ needsReindex: false })),
+  reindexAll: vi.fn(async (_embedFn: (text: string) => Promise<Float32Array>) => ({ l1Count: 0, l0Count: 0 })),
 }));
 
 vi.mock("./embedding.js", () => ({
@@ -20,6 +22,7 @@ vi.mock("./bm25-local.js", () => ({ createBM25Encoder: () => undefined }));
 vi.mock("./sqlite/memory-store.js", () => ({
   VectorStore: class {
     init(providerInfo?: unknown) { return mocks.storeInit(providerInfo); }
+    reindexAll(embedFn: (text: string) => Promise<Float32Array>) { return mocks.reindexAll(embedFn); }
     async close(): Promise<void> {}
   },
 }));
@@ -53,6 +56,7 @@ describe("StorePool sqlite embedding service", () => {
   afterEach(() => {
     mocks.createEmbeddingService.mockClear();
     mocks.storeInit.mockClear();
+    mocks.reindexAll.mockClear();
     for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
   });
 
@@ -95,6 +99,37 @@ describe("StorePool sqlite embedding service", () => {
     expect(mocks.createEmbeddingService.mock.calls[1]?.[0]).toMatchObject({ model });
     expect(mocks.storeInit.mock.calls[0]?.[0]).toEqual({ provider: "openai", model: "text-embedding-3-small" });
     expect(mocks.storeInit.mock.calls[1]?.[0]).toEqual({ provider: "openai", model: "text-embedding-3-large" });
+  });
+
+  it("reindexes existing records when init resets the vectors", async () => {
+    const dataDir = mkdtempSync(path.join(tmpdir(), "store-pool-"));
+    dirs.push(dataDir);
+    const pool = new StorePool({
+      mode: "sqlite",
+      memoryCfg: memoryCfg(true),
+      dataDir,
+      logger,
+      resolveEmbeddingConfig: async () => ({
+        provider: "openai", baseUrl: "https://api.openai.com/v1", apiKey: "runtime-key",
+        model: "text-embedding-3-small", dimensions: 3,
+      }),
+    });
+
+    mocks.storeInit.mockReturnValueOnce({ needsReindex: true });
+    await pool.getStore("tenant-reindex", null);
+    await pool.closeAll();
+    expect(mocks.reindexAll).toHaveBeenCalledTimes(1);
+    const embedFn = mocks.reindexAll.mock.calls[0]?.[0];
+    expect(await embedFn?.("hello")).toBeInstanceOf(Float32Array);
+  });
+
+  it("does not reindex when init keeps the vectors", async () => {
+    const dataDir = mkdtempSync(path.join(tmpdir(), "store-pool-"));
+    dirs.push(dataDir);
+    const pool = new StorePool({ mode: "sqlite", memoryCfg: memoryCfg(true), dataDir, logger });
+
+    await pool.getStore("tenant-noreindex", null);
+    expect(mocks.reindexAll).not.toHaveBeenCalled();
   });
 
   it("recreates the web-managed store when only the API key changes", async () => {

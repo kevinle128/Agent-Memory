@@ -52,6 +52,8 @@ interface PoolEntry {
   /** VDB 配置指纹, 用于检测配置变更 */
   configFingerprint: string;
   lastAccessedAt: number;
+  /** Background re-embedding after the vector tables were reset; close waits for it. */
+  reindex?: Promise<void>;
 }
 
 interface Logger {
@@ -229,11 +231,12 @@ export class StorePool {
       : backend === "tcvdb" && vdbConfig ? this.createTcvdbStore(vdbConfig)
       : this.createSqliteStore(instanceId, runtimeEmbedding);
 
-    this.pool.set(instanceId, {
+    const entry: PoolEntry = {
       pooledStore,
       configFingerprint: fingerprint,
       lastAccessedAt: now,
-    });
+    };
+    this.pool.set(instanceId, entry);
 
     const storeDesc =
       backend === "mongodb" && mongoConfig ? `mongodb ${mongoConfig.endpoint} / ${mongoConfig.database}`
@@ -251,6 +254,16 @@ export class StorePool {
       const initResult = await pooledStore.store.init(providerInfo);
       if (initResult?.needsReindex) {
         this.logger.warn(`${TAG} Embedding vectors reset for ${instanceId}: ${initResult.reason ?? "embedding config changed"}`);
+        // Re-embed existing L0/L1 records in the background so recall recovers
+        // without blocking this request; closeEntry waits for it before closing.
+        entry.reindex = pooledStore.store
+          .reindexAll((text) => pooledStore.embedding.embed(text))
+          .then(({ l1Count, l0Count }) => {
+            this.logger.info(`${TAG} Reindexed ${instanceId}: L1=${l1Count}, L0=${l0Count}`);
+          })
+          .catch((e) => {
+            this.logger.warn(`${TAG} Reindex failed for ${instanceId}: ${e}`);
+          });
       }
     } catch (e) {
       this.logger.warn(`${TAG} Store init failed for ${instanceId}: ${e}`);
@@ -541,6 +554,8 @@ export class StorePool {
           }
         });
       }
+      // Do not close the database while a reindex is still writing to it.
+      if (entry.reindex) await entry.reindex;
       try {
         await entry.pooledStore.store.close();
         this.logger.debug?.(`${TAG} Closed store for ${instanceId} (after ${this.graceCloseDelayMs}ms grace)`);
