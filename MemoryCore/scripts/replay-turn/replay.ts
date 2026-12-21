@@ -103,9 +103,17 @@ export async function submoduleUrl(parentDir: string, subRel: string, parentRemo
     if (value !== subRel || !key) continue;
     const name = key.slice("submodule.".length, -".path".length);
     const url = (await gitText(parentDir, ["config", "-f", file, "--get", `submodule.${name}.url`])).trim();
-    return resolveUrl(parentRemote, url);
+    return withScpUser(resolveUrl(parentRemote, url));
   }
   throw new ReplayError(`.gitmodules of ${parentDir} does not list ${subRel}`);
+}
+
+/**
+ * A remote in SCP form (`host:path`) with no user gets `git@`: the capture strips the user from a remote, and ssh then uses the
+ * local user name. Every other form (URLs, local paths, SCP with a user) is returned as it is.
+ */
+export function withScpUser(remote: string): string {
+  return /^[A-Za-z0-9._-]{2,}:(?!\/\/)/.test(remote) ? `git@${remote}` : remote;
 }
 
 export function resolveUrl(base: string, url: string): string {
@@ -249,9 +257,10 @@ async function replay(o: { source: ReplaySource; turnId: string; into: string; l
     if (!existing) await mkdir(o.into, { recursive: true });
     root = await realpath(o.into);
     const known = new Set<string>([root]);
-    log(`cloning ${last.top_remote || "(no remote)"} into ${root}`);
-    if (last.top_remote === "") await git(root, ["init", "-q"]);
-    else await git(root, ["clone", "-q", "--no-checkout", "--", last.top_remote, root]);
+    const topRemote = withScpUser(last.top_remote);
+    log(`cloning ${topRemote || "(no remote)"} into ${root}`);
+    if (topRemote === "") await git(root, ["init", "-q"]);
+    else await git(root, ["clone", "-q", "--no-checkout", "--", topRemote, root]);
     const dirs = new Map<string, string>([[".", root]]);
     await rebuild(root, ".", chains.get(".") ?? []);
 
@@ -261,7 +270,7 @@ async function replay(o: { source: ReplaySource; turnId: string; into: string; l
     const wanted = last.initialized ?? Object.keys(last.submodules);
     if (last.initialized === undefined && Object.keys(last.submodules).length > 0) warnings.push("the checkpoint does not say which submodules were initialised, so all are cloned; the hash differs if the original machine had one that was not initialised");
     const all = [...new Set([...tracked, ...wanted])].filter((p) => p !== ".").sort((a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b));
-    const remotes = new Map<string, string>([[".", last.top_remote]]);
+    const remotes = new Map<string, string>([[".", topRemote]]);
     for (const path of all) {
       const parent = [...dirs.keys()].filter((p) => p === "." || path.startsWith(`${p}/`)).sort((a, b) => b.length - a.length)[0]!;
       const url = await submoduleUrl(dirs.get(parent)!, parent === "." ? path : path.slice(parent.length + 1), remotes.get(parent)!);
