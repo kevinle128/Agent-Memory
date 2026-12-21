@@ -33,17 +33,30 @@ export function git(cwd: string, args: string[], o: { input?: Buffer; ok?: boole
     if (signal?.aborted) return reject(new ReplayError("interrupted"));
     const stepMs = running.getStore()?.stepMs ?? 0;
     let timedOut = false;
-    const child = spawn("git", [...BASE, ...(o.extra ?? []), ...args], { cwd, env: { ...env(), ...o.vars }, stdio: ["pipe", "pipe", "pipe"], signal });
+    // git runs in its own process group, so a stop also kills the helpers it starts (ssh, remote helpers, index-pack, a local
+    // upload-pack); `close` fires only after every process that holds its pipes has exited.
+    const child = spawn("git", [...BASE, ...(o.extra ?? []), ...args], { cwd, env: { ...env(), ...o.vars }, stdio: ["pipe", "pipe", "pipe"], detached: true });
+    const killGroup = () => {
+      try {
+        process.kill(-child.pid!, "SIGKILL");
+      } catch {
+        child.kill("SIGKILL"); // the group is gone already, or the platform has none
+      }
+    };
+    const onAbort = () => killGroup();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const done = () => (clearTimeout(timer), signal?.removeEventListener("abort", onAbort));
     const out: Buffer[] = [];
     const err: Buffer[] = [];
-    const timer = stepMs > 0 ? setTimeout(() => ((timedOut = true), child.kill("SIGKILL")), stepMs) : undefined;
+    const timer = stepMs > 0 ? setTimeout(() => ((timedOut = true), killGroup()), stepMs) : undefined;
     child.stdout.on("data", (c: Buffer) => out.push(c));
     child.stderr.on("data", (c: Buffer) => err.push(c));
-    child.on("error", (e) => (clearTimeout(timer), reject(new ReplayError(e.name === "AbortError" ? "interrupted" : `cannot run git: ${e.message}`))));
+    child.on("error", (e) => (done(), reject(new ReplayError(`cannot run git: ${e.message}`))));
     // A git that exits before it reads its input closes the pipe; the exit code tells what happened.
     child.stdin.on("error", () => undefined);
     child.on("close", (code) => {
-      clearTimeout(timer);
+      done();
+      if (signal?.aborted) return reject(new ReplayError("interrupted"));
       if (timedOut) return reject(new ReplayError(`git ${args[0]} in ${cwd} ran longer than ${Math.round(stepMs / 60000 * 10) / 10} min and was stopped`));
       const run = { code, stdout: Buffer.concat(out), stderr: Buffer.concat(err).toString("utf8") };
       if (code !== 0 && !o.ok) reject(new ReplayError(`git ${args[0]} failed: ${run.stderr.trim().slice(0, 400) || `exit ${code}`}`));

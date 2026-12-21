@@ -129,14 +129,17 @@ describe("one pack per repo", () => {
     const count = join(sb.root, "packs.log");
     const slow = join(sb.root, "slow.flag");
     const hook = join(sb.root, "pack-hook.sh");
+    const pid = join(sb.root, "slow.pid");
     writeFileSync(count, "");
-    writeFileSync(hook, `#!/bin/sh\necho x >> "${count}"\n[ -f "${slow}" ] && sleep 20\nexec "$@"\n`);
+    writeFileSync(hook, `#!/bin/sh\necho x >> "${count}"\n[ -f "${slow}" ] && { sleep 20 & echo $! > "${pid}"; wait $!; }\nexec "$@"\n`);
     chmodSync(hook, 0o755);
     appendFileSync(process.env.GIT_CONFIG_GLOBAL!, `[uploadpack]\n\tpackObjectsHook = ${hook}\n`);
     return {
       reset: () => writeFileSync(count, ""),
       packs: () => readFileSync(count, "utf8").split("\n").filter(Boolean).length,
       slow: (on: boolean) => (on ? writeFileSync(slow, "") : rmSync(slow, { force: true })),
+      /** The pid of the slow hook, which git started as a helper of the fetch. */
+      slowPid: () => Number(readFileSync(pid, "utf8").trim()),
     };
   }
 
@@ -159,7 +162,16 @@ describe("one pack per repo", () => {
     expect(hooks.packs()).toBe(1);
   });
 
-  it("a fetch that runs longer than the step limit stops the replay, names the repo and empties the folder", async () => {
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  it("a fetch that runs longer than the step limit stops the replay, names the repo, empties the folder and kills its helpers", async () => {
     const remote = wide("slow");
     const { id } = await capture(remote, "slow");
     const hooks = packCounter();
@@ -168,5 +180,8 @@ describe("one pack per repo", () => {
     await expect(replayTurn({ source: core.source, turnId: id, into, stepTimeoutMs: 700 })).rejects.toThrow(/git fetch in .*ran longer than/);
     expect(entries(into)).toEqual([]);
     hooks.slow(false);
+    const pid = hooks.slowPid();
+    for (let i = 0; i < 20 && alive(pid); i++) await new Promise((r) => setTimeout(r, 100));
+    expect(alive(pid)).toBe(false);
   }, 20_000);
 });
