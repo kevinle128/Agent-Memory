@@ -104,6 +104,7 @@ import type {
 } from "../types.js";
 import {
   DEFAULT_GROUP_NAME,
+  EMBEDDING_GROUP_NAME,
   InstanceUpstreamWriteConflictError,
   SubscriptionAccountWriteConflictError,
 } from "../types.js";
@@ -417,6 +418,10 @@ export class MongoMetadataStore implements IMetadataStore {
       this.ensureIndex("meta_instance_upstream_config",
         { group_type: 1 },
         { unique: true, partialFilterExpression: { group_type: "extraction" }, name: "ux_group_type_extraction" },
+      ),
+      this.ensureIndex("meta_instance_upstream_config",
+        { group_type: 1 },
+        { unique: true, partialFilterExpression: { group_type: "embedding" }, name: "ux_group_type_embedding" },
       ),
 
       // A source name is unique among the groups of one team_id that have one. The filter uses
@@ -2473,21 +2478,21 @@ export class MongoMetadataStore implements IMetadataStore {
     const scope = upstreamGroupScope({ mode: input.mode, team_id: teamId });
 
     // 1. 单例约束
-    if (input.group_type === "default" || input.group_type === "extraction") {
+    if (input.group_type === "default" || input.group_type === "extraction" || input.group_type === "embedding") {
       const existing = await this.col("meta_instance_upstream_config").findOne(
         { group_type: input.group_type } as Document,
         { projection: { _id: 1 } },
       );
       if (existing) {
         throw new InstanceUpstreamWriteConflictError(
-          input.group_type === "default" ? "default_already_exists" : "extraction_already_exists",
+          input.group_type === "default" ? "default_already_exists" : input.group_type === "extraction" ? "extraction_already_exists" : "embedding_already_exists",
           `${input.group_type} group already exists in this instance`,
         );
       }
     }
 
     // 2. agents 全域唯一
-    if (input.group_type !== "extraction") {
+    if (input.group_type !== "extraction" && input.group_type !== "embedding") {
       await this.assertAgentsNotOverlapMongo(agents, null, scope);
     }
 
@@ -2513,6 +2518,7 @@ export class MongoMetadataStore implements IMetadataStore {
         base_url: input.base_url ?? "",
         api_key: input.api_key ?? "",
         model_id: input.model_id ?? "",
+        embedding_dimensions: input.embedding_dimensions ?? 0,
         description: input.description ?? "",
         version: 1,
         supported_agents_snapshot: [],   // custom/extraction 恒 [];default 由 seed 路径写入
@@ -2539,7 +2545,7 @@ export class MongoMetadataStore implements IMetadataStore {
       if (code === 11000 && keyPattern && "group_type" in keyPattern) {
         // 并发 create default/extraction
         throw new InstanceUpstreamWriteConflictError(
-          input.group_type === "default" ? "default_already_exists" : "extraction_already_exists",
+          input.group_type === "default" ? "default_already_exists" : input.group_type === "extraction" ? "extraction_already_exists" : "embedding_already_exists",
           `${input.group_type} group already exists (concurrent write)`,
         );
       }
@@ -2613,6 +2619,7 @@ export class MongoMetadataStore implements IMetadataStore {
       if (input.base_url !== undefined) setDoc.base_url = input.base_url;
       if (input.api_key !== undefined) setDoc.api_key = input.api_key;
       if (input.model_id !== undefined) setDoc.model_id = input.model_id;
+      if (input.embedding_dimensions !== undefined) setDoc.embedding_dimensions = input.embedding_dimensions;
       if (input.description !== undefined) setDoc.description = input.description;
       if (input.source_name !== undefined) setDoc.source_name = input.source_name;
       if (input.source_provider !== undefined) setDoc.source_provider = input.source_provider;
@@ -3055,7 +3062,7 @@ export class MongoMetadataStore implements IMetadataStore {
   }
 
   private newGroupId(gt: GroupType): string {
-    const prefix = gt === "default" ? "dflt" : gt === "extraction" ? "ext" : "grp";
+    const prefix = gt === "default" ? "dflt" : gt === "extraction" ? "ext" : gt === "embedding" ? "emb" : "grp";
     return generateId(prefix);
   }
 
@@ -3104,6 +3111,7 @@ export class MongoMetadataStore implements IMetadataStore {
       base_url: String(doc.base_url ?? ""),
       api_key: String(doc.api_key ?? ""),
       model_id: String(doc.model_id ?? ""),
+      embedding_dimensions: Number(doc.embedding_dimensions ?? 0),
       description: String(doc.description ?? ""),
       version: Number(doc.version ?? 1),
       supported_agents_snapshot: Array.isArray(doc.supported_agents_snapshot)

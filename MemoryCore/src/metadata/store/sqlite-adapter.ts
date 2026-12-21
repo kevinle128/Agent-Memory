@@ -25,6 +25,7 @@ import { isUserKeyExpired } from "../utils/user-key.js";
 import {
   DEFAULT_GROUP_NAME,
   EXTRACTION_GROUP_NAME,
+  EMBEDDING_GROUP_NAME,
   InstanceUpstreamWriteConflictError,
   SubscriptionAccountWriteConflictError,
 } from "../types.js";
@@ -202,7 +203,7 @@ function instanceUpstreamTableDdl(tableName: string): string {
     CREATE TABLE IF NOT EXISTS ${tableName} (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       group_id TEXT NOT NULL,
-      group_type TEXT NOT NULL CHECK (group_type IN ('default','custom','extraction')),
+      group_type TEXT NOT NULL CHECK (group_type IN ('default','custom','extraction','embedding')),
       team_id ${INSTANCE_UPSTREAM_TEAM_COLUMN_DEF},
       name TEXT NOT NULL DEFAULT '',
       agents TEXT NOT NULL DEFAULT '[]',
@@ -211,6 +212,7 @@ function instanceUpstreamTableDdl(tableName: string): string {
       base_url TEXT NOT NULL DEFAULT '',
       api_key TEXT NOT NULL DEFAULT '',
       model_id TEXT NOT NULL DEFAULT '',
+      embedding_dimensions INTEGER NOT NULL DEFAULT 0,
       description TEXT NOT NULL DEFAULT '',
       version INTEGER NOT NULL DEFAULT 1,
       supported_agents_snapshot TEXT NOT NULL DEFAULT '[]',
@@ -226,7 +228,7 @@ function instanceUpstreamTableDdl(tableName: string): string {
 const INSTANCE_UPSTREAM_SINGLETON_INDEX_DDL = `
   CREATE UNIQUE INDEX IF NOT EXISTS ux_iuc_singleton_group_type
     ON meta_instance_upstream_config(group_type)
-    WHERE group_type IN ('default','extraction');
+    WHERE group_type IN ('default','extraction','embedding');
 `;
 
 function subscriptionAccountTableDdl(table: string): string {
@@ -604,6 +606,7 @@ export class SqliteMetadataStore implements IMetadataStore {
     this.migrateSubscriptionPool();
     this.migrateInstanceUpstreamTeamColumn();
     this.migrateInstanceUpstreamSourceColumns();
+    this.migrateInstanceUpstreamEmbeddingColumns();
     this.backfillSubscriptionPoolTeam();
     this.migrateTaskSourceKeyColumn();
     this.seedTaskSessionBinds();
@@ -786,6 +789,17 @@ export class SqliteMetadataStore implements IMetadataStore {
    * shape. A v2 table must stay as it is on every start. If it is dropped, a restart
    * deletes all custom upstream groups.
    */
+  private migrateInstanceUpstreamEmbeddingColumns(): void {
+    const hasColumn = this.all<{ name: string }>(
+      "SELECT name FROM pragma_table_info('meta_instance_upstream_config') WHERE name = 'embedding_dimensions'",
+    );
+    if (hasColumn.length === 0) {
+      this.db.exec("ALTER TABLE meta_instance_upstream_config ADD COLUMN embedding_dimensions INTEGER NOT NULL DEFAULT 0");
+    }
+    this.db.exec("DROP INDEX IF EXISTS ux_iuc_singleton_group_type");
+    this.db.exec(INSTANCE_UPSTREAM_SINGLETON_INDEX_DDL);
+  }
+
   private dropLegacyInstanceUpstreamTable(): void {
     const columns = this.all<{ name: string }>(
       "SELECT name FROM pragma_table_info('meta_instance_upstream_config')",
@@ -812,18 +826,25 @@ export class SqliteMetadataStore implements IMetadataStore {
       "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'meta_instance_upstream_config'",
     )?.sql ?? "";
 
-    if (!tableSql.includes("subscription_pool")) {
-      const copiedColumns = [
-        "id", "group_id", "group_type", "name", "agents", "enabled", "mode", "base_url", "api_key",
-        "model_id", "description", "version", "supported_agents_snapshot", "created_at", "updated_at",
-      ].join(", ");
+    if (!tableSql.includes("subscription_pool") || !tableSql.includes("embedding")) {
+      const existingColumns = new Set(this.all<{ name: string }>(
+        "SELECT name FROM pragma_table_info('meta_instance_upstream_config')",
+      ).map((column) => column.name));
+      const knownColumns = [
+        "id", "group_id", "group_type", "team_id", "name", "agents", "enabled", "mode", "base_url", "api_key",
+        "model_id", "embedding_dimensions", "description", "version", "supported_agents_snapshot",
+        "source_name", "source_provider", "source_formats", "source_agents", "source_enabled",
+        "source_models", "source_models_fetched_at", "source_models_error", "created_at", "updated_at",
+      ];
+      const copiedColumns = knownColumns.filter((column) => existingColumns.has(column)).join(", ");
+      const targetColumns = knownColumns.filter((column) => existingColumns.has(column)).join(", ");
       this.db.exec("PRAGMA foreign_keys = OFF");
       try {
         this.withImmediateTx(() => {
           this.db.exec("DROP TABLE IF EXISTS meta_instance_upstream_config_rebuild");
           this.db.exec(instanceUpstreamTableDdl("meta_instance_upstream_config_rebuild"));
           this.db.exec(
-            `INSERT INTO meta_instance_upstream_config_rebuild (${copiedColumns})
+            `INSERT INTO meta_instance_upstream_config_rebuild (${targetColumns})
              SELECT ${copiedColumns} FROM meta_instance_upstream_config`,
           );
           this.db.exec("DROP TABLE meta_instance_upstream_config");
@@ -3163,7 +3184,7 @@ export class SqliteMetadataStore implements IMetadataStore {
         const agentsList = Array.from(new Set(supported.map((a) => a.agent_source))).sort();
         this.run(
           `INSERT INTO meta_instance_upstream_config
-            (group_id, group_type, name, agents, enabled, mode, base_url, api_key, model_id, description, version, supported_agents_snapshot, created_at, updated_at)
+            (group_id, group_type, name, agents, enabled, mode, base_url, api_key, model_id, embedding_dimensions, description, version, supported_agents_snapshot, created_at, updated_at)
            VALUES (?, 'default', ?, ?, 1, 'official', '', '', '', '', 1, ?, ?, ?)`,
           this.newGroupId("default"),
           DEFAULT_GROUP_NAME,
@@ -3280,21 +3301,21 @@ export class SqliteMetadataStore implements IMetadataStore {
 
     return this.withImmediateTx(() => {
       // 1. 单例约束(default / extraction 只能一行)
-      if (input.group_type === "default" || input.group_type === "extraction") {
+      if (input.group_type === "default" || input.group_type === "extraction" || input.group_type === "embedding") {
         const existing = this.get(
           "SELECT group_id FROM meta_instance_upstream_config WHERE group_type = ? LIMIT 1",
           input.group_type,
         );
         if (existing) {
           throw new InstanceUpstreamWriteConflictError(
-            input.group_type === "default" ? "default_already_exists" : "extraction_already_exists",
+            input.group_type === "default" ? "default_already_exists" : input.group_type === "extraction" ? "extraction_already_exists" : "embedding_already_exists",
             `${input.group_type} group already exists in this instance`,
           );
         }
       }
 
       // 2. agents 全域唯一校验(仅 default/custom 参与)
-      if (input.group_type !== "extraction") {
+      if (input.group_type !== "extraction" && input.group_type !== "embedding") {
         this.assertAgentsNotOverlap(agents, null, scope);
       }
 
@@ -3308,10 +3329,10 @@ export class SqliteMetadataStore implements IMetadataStore {
       // 3. INSERT(custom/extraction 的 snapshot 恒 [];default 由 seed 路径独立处理,不走此 create 分支)
       this.runSourceNameChecked(() => this.run(
         `INSERT INTO meta_instance_upstream_config
-          (group_id, group_type, team_id, name, agents, enabled, mode, base_url, api_key, model_id, description, version, supported_agents_snapshot,
+          (group_id, group_type, team_id, name, agents, enabled, mode, base_url, api_key, model_id, embedding_dimensions, description, version, supported_agents_snapshot,
            source_name, source_provider, source_formats, source_agents, source_enabled, source_models, source_models_fetched_at, source_models_error,
            created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         groupId,
         input.group_type,
         teamId,
@@ -3322,6 +3343,7 @@ export class SqliteMetadataStore implements IMetadataStore {
         input.base_url ?? "",
         input.api_key ?? "",
         input.model_id ?? "",
+        input.embedding_dimensions ?? 0,
         input.description ?? "",
         input.source_name ?? "",
         input.source_provider ?? "",
@@ -3409,6 +3431,7 @@ export class SqliteMetadataStore implements IMetadataStore {
         base_url: input.base_url ?? current.base_url,
         api_key: input.api_key ?? current.api_key,
         model_id: input.model_id ?? current.model_id,
+        embedding_dimensions: input.embedding_dimensions ?? current.embedding_dimensions,
         description: input.description ?? current.description,
         source_name: input.source_name ?? current.source_name,
         source_provider: input.source_provider ?? current.source_provider,
@@ -3425,7 +3448,7 @@ export class SqliteMetadataStore implements IMetadataStore {
       const now = nowIso();
       this.runSourceNameChecked(() => this.run(
         `UPDATE meta_instance_upstream_config
-         SET team_id = ?, name = ?, agents = ?, enabled = ?, mode = ?, base_url = ?, api_key = ?, model_id = ?, description = ?,
+         SET team_id = ?, name = ?, agents = ?, enabled = ?, mode = ?, base_url = ?, api_key = ?, model_id = ?, embedding_dimensions = ?, description = ?,
              source_name = ?, source_provider = ?, source_formats = ?, source_agents = ?, source_enabled = ?,
              source_models = ?, source_models_fetched_at = ?, source_models_error = ?,
              version = version + 1, updated_at = ?
@@ -3438,6 +3461,7 @@ export class SqliteMetadataStore implements IMetadataStore {
         merged.base_url,
         merged.api_key,
         merged.model_id,
+        merged.embedding_dimensions,
         merged.description,
         merged.source_name,
         merged.source_provider,
@@ -3733,7 +3757,7 @@ export class SqliteMetadataStore implements IMetadataStore {
 
   /** 生成 group_id:default→dflt-<r> / custom→grp-<r> / extraction→ext-<r>。 */
   private newGroupId(gt: GroupType): string {
-    const prefix = gt === "default" ? "dflt" : gt === "extraction" ? "ext" : "grp";
+    const prefix = gt === "default" ? "dflt" : gt === "extraction" ? "ext" : gt === "embedding" ? "emb" : "grp";
     return generateId(prefix);
   }
 
@@ -3787,6 +3811,7 @@ export class SqliteMetadataStore implements IMetadataStore {
       base_url: String(r.base_url ?? ""),
       api_key: String(r.api_key ?? ""),
       model_id: String(r.model_id ?? ""),
+      embedding_dimensions: Number(r.embedding_dimensions ?? 0),
       description: String(r.description ?? ""),
       version: Number(r.version ?? 1),
       supported_agents_snapshot: snapshot,

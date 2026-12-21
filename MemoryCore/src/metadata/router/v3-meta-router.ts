@@ -473,6 +473,28 @@ const routeTable: Record<string, Handler> = {
     return s.refreshSourceModels(d);
   }),
 
+  // §6.D embedding provider/*
+  [`${V3_PREFIX}/instance-upstream/embedding/get`]: bind(S.upstreamEmbeddingGetSchema, async (_d, c, s) => {
+    s.assertCanManageUsers(c);
+    return s.getInstanceUpstreamEmbedding();
+  }),
+  [`${V3_PREFIX}/instance-upstream/embedding/create`]: bind(S.upstreamEmbeddingCreateSchema, async (d, c, s) => {
+    s.assertCanManageUsers(c);
+    return s.createInstanceUpstreamEmbedding(d);
+  }),
+  [`${V3_PREFIX}/instance-upstream/embedding/update`]: bind(S.upstreamEmbeddingUpdateSchema, async (d, c, s) => {
+    s.assertCanManageUsers(c);
+    return s.updateInstanceUpstreamEmbedding(d);
+  }),
+  [`${V3_PREFIX}/instance-upstream/embedding/toggle`]: bind(S.upstreamEmbeddingToggleSchema, async (d, c, s) => {
+    s.assertCanManageUsers(c);
+    return s.toggleInstanceUpstreamEmbedding(d);
+  }),
+  [`${V3_PREFIX}/instance-upstream/embedding/delete`]: bind(S.upstreamEmbeddingDeleteSchema, async (_d, c, s) => {
+    s.assertCanManageUsers(c);
+    return s.deleteInstanceUpstreamEmbedding();
+  }),
+
   // §6.C extraction/*
   //
   // 全部写入路径都传 supportedAgents 是为了兜底存量实例首个请求非 list 时的 seed

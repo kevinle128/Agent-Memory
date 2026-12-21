@@ -545,7 +545,7 @@ export const deviceListSchema = z.object({
 
 // ── InstanceUpstreamConfig (v2 模型组) ──
 // 详见 docs/design/2026-08-25-instance-upstream-config.md §6.B / §6.C。
-const upstreamGroupType = z.enum(["default", "custom", "extraction"]);
+const upstreamGroupType = z.enum(["default", "custom", "extraction", "embedding"]);
 const upstreamGroupTypeConvOnly = z.enum(["default", "custom"]); // update/delete/toggle 用
 const upstreamMode = z.enum(["official", "custom_unified", "custom_passthrough", "subscription_pool"]);
 
@@ -732,6 +732,29 @@ export const upstreamExtractionToggleSchema = z.object({
 
 export const upstreamExtractionDeleteSchema = z.object({}).catchall(z.unknown());
 
+const embeddingEndpoint = z.string().url();
+export const upstreamEmbeddingGetSchema = z.object({}).catchall(z.unknown());
+export const upstreamEmbeddingCreateSchema = z.object({
+  provider: z.string().min(1),
+  endpoint: embeddingEndpoint,
+  model: z.string().min(1),
+  api_key: z.string().min(1),
+  dimensions: z.number().int().positive(),
+});
+export const upstreamEmbeddingUpdateSchema = z.object({
+  provider: z.string().min(1).optional(),
+  endpoint: embeddingEndpoint.optional(),
+  model: z.string().min(1).optional(),
+  api_key: z.string().optional(),
+  dimensions: z.number().int().positive().optional(),
+  expected_version: z.number().int().nonnegative().optional(),
+});
+export const upstreamEmbeddingToggleSchema = z.object({
+  enabled: z.boolean(),
+  expected_version: z.number().int().nonnegative().optional(),
+});
+export const upstreamEmbeddingDeleteSchema = z.object({}).catchall(z.unknown());
+
 export const V3_SCHEMAS = {
   "/v3/meta/user/create": userCreateSchema,
   "/v3/meta/user/create-with-key": userCreateWithKeySchema,
@@ -815,6 +838,11 @@ export const V3_SCHEMAS = {
   "/v3/meta/instance-upstream/groups/source-refresh": upstreamSourceRefreshSchema,
   "/v3/meta/instance-upstream/client-sources/list": upstreamClientSourcesListSchema,
   "/v3/meta/instance-upstream/client-sources/update": upstreamClientSourcesUpdateSchema,
+  "/v3/meta/instance-upstream/embedding/get": upstreamEmbeddingGetSchema,
+  "/v3/meta/instance-upstream/embedding/create": upstreamEmbeddingCreateSchema,
+  "/v3/meta/instance-upstream/embedding/update": upstreamEmbeddingUpdateSchema,
+  "/v3/meta/instance-upstream/embedding/toggle": upstreamEmbeddingToggleSchema,
+  "/v3/meta/instance-upstream/embedding/delete": upstreamEmbeddingDeleteSchema,
   "/v3/meta/instance-upstream/extraction/get": upstreamExtractionGetSchema,
   "/v3/meta/instance-upstream/extraction/create": upstreamExtractionCreateSchema,
   "/v3/meta/instance-upstream/extraction/update": upstreamExtractionUpdateSchema,
