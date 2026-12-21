@@ -116,6 +116,11 @@ export const META_ACTIONS = [
   'instance-upstream/groups/suggest-source-name',
   'instance-upstream/groups/source-models/update',
   'instance-upstream/groups/source-refresh',
+  'instance-upstream/embedding/get',
+  'instance-upstream/embedding/create',
+  'instance-upstream/embedding/update',
+  'instance-upstream/embedding/toggle',
+  'instance-upstream/embedding/delete',
   // Which model sources each client uses. `list` is open to any signed-in user, `update` needs System Admin.
   'instance-upstream/client-sources/list',
   'instance-upstream/client-sources/update',

@@ -21,6 +21,7 @@ import { useProviderGroups } from './use-provider-groups';
 import { ProviderTable } from './components/ProviderTable';
 import { AddProviderModal } from './components/AddProviderModal';
 import { DeleteGroupDialog } from './components/DeleteGroupDialog';
+import { EmbeddingProviderCard } from './components/EmbeddingProviderCard';
 import './style.css';
 
 export function ModelProviderPage() {
@@ -106,6 +107,7 @@ function ModelProviderContent() {
   return (
     <div className="_memory-mp-body">
       {readOnly && <Alert type="warning">{t('modelProvider.readOnly')}</Alert>}
+      <EmbeddingProviderCard readOnly={readOnly} />
       {error && groups.length === 0 ? (
         <Card>
           <Card.Body>
