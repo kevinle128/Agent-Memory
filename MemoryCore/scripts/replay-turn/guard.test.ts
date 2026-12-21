@@ -193,7 +193,7 @@ describe("the target folder", () => {
     const src = source({});
     const t = (await src.turn("t1"))!;
     t.git!.checkpoint!.top_remote = join(sb.root, "does-not-exist.git");
-    await expect(replayTurn({ source: src, turnId: "t1", into })).rejects.toThrow(/git clone failed/);
+    await expect(replayTurn({ source: src, turnId: "t1", into })).rejects.toThrow(/git fetch failed/);
     expect(entries(into)).toEqual([]);
   });
 

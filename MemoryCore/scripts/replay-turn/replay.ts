@@ -1,9 +1,10 @@
 import { chmod, mkdir, open, readdir, realpath, rm, stat, symlink } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { ensureDirs, patchPaths, safeRel, under } from "./guard.js";
 import { checkAbort, git, gitText, ReplayError, withSignal } from "./git.js";
 import { readValue, streamValue, type CapturedTurn, type Changes, type Checkpoint, type RepoCheckpoint, type ReplaySource, type Untracked } from "./source.js";
 import { treeHash } from "./tree-hash.js";
+import { ensureCommit, folderSize, freeSpace as realFreeSpace, GIB, human, openRepo, type FreeSpace, type Repo } from "./clone.js";
 
 /**
  * Rebuilds the files of one captured turn in an empty folder: the top repo cloned from its remote, every tracked repo at the newest
@@ -132,28 +133,24 @@ export function resolveUrl(base: string, url: string): string {
   return `${b}/${u}`;
 }
 
-async function hasCommit(dir: string, sha: string): Promise<boolean> {
-  // The commit-graph file can list a commit whose objects a gc removed, so ask for its tree without it.
-  return (await git(dir, ["ls-tree", sha], { ok: true, extra: ["-c", "core.commitGraph=false"] })).code === 0;
-}
-
 const apply = async (dir: string, patch: Buffer) => void (patch.length > 0 && (await git(dir, ["apply", "--binary", "-"], { input: patch })));
 
-async function checkout(dir: string, sha: string, what: string): Promise<void> {
-  const r = await git(dir, ["checkout", "-q", "-f", "--detach", sha], { ok: true });
-  if (r.code !== 0) throw new ReplayError(`${what}: commit ${sha} is not in the remote any more (${r.stderr.trim().slice(0, 200)})`);
+async function checkout(repo: Repo, sha: string, what: string): Promise<void> {
+  if (!(await ensureCommit(repo, sha))) throw new ReplayError(`${what}: commit ${sha} is not in the remote any more`);
+  await git(repo.dir, ["checkout", "-q", "-f", "--detach", sha]);
 }
 
 /** One repo at the newest commit of its chain that the clone has, then the patches after it; else at the anchor with every patch. */
-async function rebuild(dir: string, path: string, chain: Item[]): Promise<void> {
+async function rebuild(repo: Repo, path: string, chain: Item[]): Promise<void> {
+  const dir = repo.dir;
   let start = -1;
-  for (let i = chain.length - 1; i >= 0 && start < 0; i--) if (await hasCommit(dir, chain[i]!.r.head)) start = i;
-  if (start >= 0) await checkout(dir, chain[start]!.r.head, path);
+  for (let i = chain.length - 1; i >= 0 && start < 0; i--) if (await ensureCommit(repo, chain[i]!.r.head)) start = i;
+  if (start >= 0) await checkout(repo, chain[start]!.r.head, path);
   else {
     const anchor = chain[0]?.r.anchor;
     if (!anchor) throw new ReplayError(`${path}: no stored commit is in the remote any more, and its chain has no anchor`);
-    // The empty tree is no commit: a clone made without a checkout already holds nothing.
-    if (!EMPTY_TREES.has(anchor)) await checkout(dir, anchor, path);
+    // The empty tree is no commit: a repo that was opened empty already holds nothing.
+    if (!EMPTY_TREES.has(anchor)) await checkout(repo, anchor, path);
   }
   for (const item of chain.slice(start + 1)) await apply(dir, item.patch);
 }
@@ -207,12 +204,69 @@ function checkStored(found: Located[]): void {
   }
 }
 
-/** `signal` stops the replay (git calls, blob reads, requests); the folder is emptied like after any failure. */
-export function replayTurn(o: { source: ReplaySource; turnId: string; into: string; log?: (m: string) => void; signal?: AbortSignal }): Promise<ReplayResult> {
-  return withSignal(o.signal, () => replay(o));
+export interface ReplayOptions {
+  source: ReplaySource;
+  turnId: string;
+  into: string;
+  log?: (m: string) => void;
+  signal?: AbortSignal;
+  /** A folder with clones of the same repos (the top repo at its root, each submodule at its path); their objects are reused. */
+  referenceRoot?: string;
+  /** The replay stops, and the folder is emptied, when the drive of `into` has less free space than this many GB. 0 = no check. */
+  minFreeGb?: number;
+  /** Free bytes of the drive that holds a path; a test can replace it. */
+  freeSpace?: FreeSpace;
 }
 
-async function replay(o: { source: ReplaySource; turnId: string; into: string; log?: (m: string) => void }): Promise<ReplayResult> {
+/** The folder, or the nearest parent of it that exists: the drive that will hold the replay. */
+async function existingAncestor(path: string): Promise<string> {
+  let p = path;
+  while (!(await stat(p).then(() => true, () => false))) p = dirname(p);
+  return p;
+}
+
+const POLL_MS = 2000;
+
+/** `signal` stops the replay (git calls, blob reads, requests); the folder is emptied like after any failure. */
+export async function replayTurn(o: ReplayOptions): Promise<ReplayResult> {
+  const limit = (o.minFreeGb ?? 0) * GIB;
+  const free = o.freeSpace ?? realFreeSpace;
+  const inner = new AbortController();
+  const stop = () => inner.abort();
+  if (o.signal?.aborted) inner.abort();
+  else o.signal?.addEventListener("abort", stop, { once: true });
+  let low: string | undefined;
+  const lowMessage = (bytes: number) => `stopped: ${human(bytes)} free on the drive of --into, below --min-free-gb ${o.minFreeGb}`;
+  let timer: NodeJS.Timeout | undefined;
+  let busy = false;
+  if (limit > 0) {
+    timer = setInterval(() => {
+      if (busy) return;
+      busy = true;
+      void existingAncestor(o.into)
+        .then(free)
+        .then((b) => {
+          if (b < limit && !low) {
+            low = lowMessage(b);
+            inner.abort();
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => (busy = false));
+    }, POLL_MS);
+  }
+  try {
+    return await withSignal(inner.signal, () => replay({ ...o, limit, free }));
+  } catch (e) {
+    if (low) throw new ReplayError(low);
+    throw e;
+  } finally {
+    if (timer) clearInterval(timer);
+    o.signal?.removeEventListener("abort", stop);
+  }
+}
+
+async function replay(o: ReplayOptions & { limit: number; free: FreeSpace }): Promise<ReplayResult> {
   const { source: src } = o;
   const log = o.log ?? (() => undefined);
   const target = await src.turn(o.turnId);
@@ -253,21 +307,40 @@ async function replay(o: { source: ReplaySource; turnId: string; into: string; l
       diffs.set(r.path, diff);
     }
 
+    const wantedSubs = last.initialized ?? Object.keys(last.submodules);
+    const repoCount = new Set([...tracked, ...wantedSubs, "."]).size;
+    const enough = async (where: string) => {
+      const bytes = await o.free(where);
+      if (o.limit > 0 && bytes < o.limit) throw new ReplayError(`stopped: ${human(bytes)} free on the drive of --into, below the minimum of ${human(o.limit)} (--min-free-gb)`);
+      return bytes;
+    };
+    const before = await enough(await existingAncestor(o.into));
+    log(`${repoCount} repo${repoCount === 1 ? "" : "s"} to open, each fetched without history; ${human(before)} free on the drive of --into${o.limit > 0 ? `, stop below ${human(o.limit)}` : ""}`);
+
     // The folder is made only now: a refusal above leaves nothing behind.
     if (!existing) await mkdir(o.into, { recursive: true });
     root = await realpath(o.into);
     const known = new Set<string>([root]);
     const topRemote = withScpUser(last.top_remote);
-    log(`cloning ${topRemote || "(no remote)"} into ${root}`);
-    if (topRemote === "") await git(root, ["init", "-q"]);
-    else await git(root, ["clone", "-q", "--no-checkout", "--", topRemote, root]);
+    let done = 0;
+    const progress = async (path: string, dir: string, started: number) => {
+      done++;
+      const left = await enough(root!);
+      log(`[${done}/${repoCount}] ${path}: ${((Date.now() - started) / 1000).toFixed(1)} s, ${human(await folderSize(dir))}, ${human(left)} free`);
+    };
+    const ref = (path: string) => (o.referenceRoot ? (path === "." ? o.referenceRoot : join(o.referenceRoot, path)) : undefined);
+    const started0 = Date.now();
+    log(`opening . from ${topRemote || "(no remote)"}`);
+    const topRepo = await openRepo(root, topRemote, ref("."));
     const dirs = new Map<string, string>([[".", root]]);
-    await rebuild(root, ".", chains.get(".") ?? []);
+    const repos = new Map<string, Repo>([[".", topRepo]]);
+    await rebuild(topRepo, ".", chains.get(".") ?? []);
+    await progress(".", root, started0);
 
     // Every other repo (tracked or not) is cloned on its own: a parent may point to a commit that a squash removed.
     // A submodule that was not initialised on the pane's machine stays an empty folder, as there. An older plugin did not say which were.
     const warnings: string[] = [];
-    const wanted = last.initialized ?? Object.keys(last.submodules);
+    const wanted = wantedSubs;
     if (last.initialized === undefined && Object.keys(last.submodules).length > 0) warnings.push("the checkpoint does not say which submodules were initialised, so all are cloned; the hash differs if the original machine had one that was not initialised");
     const all = [...new Set([...tracked, ...wanted])].filter((p) => p !== ".").sort((a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b));
     const remotes = new Map<string, string>([[".", topRemote]]);
@@ -276,12 +349,15 @@ async function replay(o: { source: ReplaySource; turnId: string; into: string; l
       const url = await submoduleUrl(dirs.get(parent)!, parent === "." ? path : path.slice(parent.length + 1), remotes.get(parent)!);
       const dir = await ensureDirs(root, path.split("/"), known);
       if ((await readdir(dir)).length > 0) throw new ReplayError(`${path} is not empty before its clone`);
-      log(`cloning ${path} from ${url}`);
-      await git(root, ["clone", "-q", "--no-checkout", "--", url, dir]);
+      log(`opening ${path} from ${url}`);
+      const started = Date.now();
+      const repo = await openRepo(dir, url, ref(path));
       dirs.set(path, dir);
+      repos.set(path, repo);
       remotes.set(path, url);
-      if (chains.has(path)) await rebuild(dir, path, chains.get(path)!);
-      else await checkout(dir, last.submodules[path]!, path);
+      if (chains.has(path)) await rebuild(repo, path, chains.get(path)!);
+      else await checkout(repo, last.submodules[path]!, path);
+      await progress(path, dir, started);
     }
 
     for (const r of changes.changes!.repos) {

@@ -41,7 +41,7 @@ describe("a remote in SCP form whose user the capture removed", () => {
       const src: ReplaySource = { turn: async () => turn, turnsBefore: async function* () {}, blobSlice: async () => Promise.reject(new Error("unused")) };
       const into = join(sb.root, "into");
       mkdirSync(into);
-      await expect(replayTurn({ source: src, turnId: "t1", into })).rejects.toThrow(/git clone failed/);
+      await expect(replayTurn({ source: src, turnId: "t1", into })).rejects.toThrow(/git fetch failed/);
       expect(readFileSync(log, "utf8")).toContain("git@git.example.test");
     } finally {
       saved === undefined ? delete process.env.GIT_SSH_COMMAND : (process.env.GIT_SSH_COMMAND = saved);

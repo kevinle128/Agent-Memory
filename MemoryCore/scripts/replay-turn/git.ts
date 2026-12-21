@@ -26,11 +26,11 @@ export interface GitRun {
 }
 
 /** Runs git in `cwd`. A non-zero exit throws unless `ok` is set. `extra` goes before the command as `-c` settings. */
-export function git(cwd: string, args: string[], o: { input?: Buffer; ok?: boolean; extra?: string[] } = {}): Promise<GitRun> {
+export function git(cwd: string, args: string[], o: { input?: Buffer; ok?: boolean; extra?: string[]; vars?: Record<string, string> } = {}): Promise<GitRun> {
   return new Promise((resolve, reject) => {
     const signal = currentSignal();
     if (signal?.aborted) return reject(new ReplayError("interrupted"));
-    const child = spawn("git", [...BASE, ...(o.extra ?? []), ...args], { cwd, env: env(), stdio: ["pipe", "pipe", "pipe"], signal });
+    const child = spawn("git", [...BASE, ...(o.extra ?? []), ...args], { cwd, env: { ...env(), ...o.vars }, stdio: ["pipe", "pipe", "pipe"], signal });
     const out: Buffer[] = [];
     const err: Buffer[] = [];
     child.stdout.on("data", (c: Buffer) => out.push(c));
