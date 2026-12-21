@@ -222,6 +222,8 @@ function checkGit(g: unknown, bad: (why: string) => never): GitMark {
       checkGitBlob(r.patch, bad);
     }
     for (const [path, sha] of Object.entries(c.submodules)) if (path.length > MAX_GIT_PATH || typeof sha !== "string" || !GIT_SHA.test(sha)) bad("git submodules");
+    // Optional: the submodules that were initialised, each one a submodule of this checkpoint.
+    if (c.initialized !== undefined && (!Array.isArray(c.initialized) || c.initialized.some((p) => !isText(p, MAX_GIT_PATH) || p.length === 0 || !Object.hasOwn(c.submodules, p)))) bad("git initialized");
   }
   const ch = m!.changes;
   if (ch !== undefined) {

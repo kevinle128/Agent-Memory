@@ -21,6 +21,8 @@ export interface ReplayResult {
   expected: string | undefined;
   /** null when there is nothing to compare with. */
   match: boolean | null;
+  /** Things that can make the rebuilt folder differ from the original although nothing failed. */
+  warnings: string[];
 }
 
 interface Located {
@@ -184,6 +186,7 @@ function checkStored(found: Located[]): void {
         if (r.anchor !== undefined && !EMPTY_TREES.has(r.anchor)) hex(r.anchor, `anchor of ${r.path}`);
       }
       for (const [p, sha] of Object.entries(c.submodules)) (safeRel(p, "submodule"), hex(sha, `commit of ${p}`));
+      if (c.initialized !== undefined && (!Array.isArray(c.initialized) || c.initialized.some((p) => !(p in c.submodules)))) throw new ReplayError("the checkpoint lists initialised submodules that it does not hold");
     }
     for (const r of l.changes?.repos ?? []) {
       safeRel(r.path, "changes repo", { repo: true });
@@ -253,7 +256,11 @@ async function replay(o: { source: ReplaySource; turnId: string; into: string; l
     await rebuild(root, ".", chains.get(".") ?? []);
 
     // Every other repo (tracked or not) is cloned on its own: a parent may point to a commit that a squash removed.
-    const all = [...new Set([...tracked, ...Object.keys(last.submodules)])].filter((p) => p !== ".").sort((a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b));
+    // A submodule that was not initialised on the pane's machine stays an empty folder, as there. An older plugin did not say which were.
+    const warnings: string[] = [];
+    const wanted = last.initialized ?? Object.keys(last.submodules);
+    if (last.initialized === undefined && Object.keys(last.submodules).length > 0) warnings.push("the checkpoint does not say which submodules were initialised, so all are cloned; the hash differs if the original machine had one that was not initialised");
+    const all = [...new Set([...tracked, ...wanted])].filter((p) => p !== ".").sort((a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b));
     const remotes = new Map<string, string>([[".", last.top_remote]]);
     for (const path of all) {
       const parent = [...dirs.keys()].filter((p) => p === "." || path.startsWith(`${p}/`)).sort((a, b) => b.length - a.length)[0]!;
@@ -277,7 +284,7 @@ async function replay(o: { source: ReplaySource; turnId: string; into: string; l
 
     const hash = await treeHash(root, Object.keys(last.submodules));
     const expected = found[0]!.treeHash;
-    return { into: root, treeHash: hash, expected, match: expected === undefined ? null : expected === hash };
+    return { into: root, treeHash: hash, expected, match: expected === undefined ? null : expected === hash, warnings };
   } catch (e) {
     if (root) await emptyDir(root);
     throw e;

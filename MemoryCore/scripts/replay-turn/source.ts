@@ -15,6 +15,8 @@ export interface Checkpoint {
   top_remote: string;
   repos: RepoCheckpoint[];
   submodules: Record<string, string>;
+  /** Paths of the submodules that were initialised on the pane's machine; absent from an older plugin. */
+  initialized?: string[];
 }
 export interface Untracked {
   path: string;

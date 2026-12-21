@@ -40,6 +40,7 @@ export interface PaneState {
   repos: Record<string, string>;
   subs: Record<string, string>;
   changes: string | null;
+  init: string[];
 }
 export interface Snapshot {
   content: { checkpoint?: unknown; changes: unknown };
@@ -51,9 +52,11 @@ const CHUNK = 192 * 1024;
 
 export class Pane {
   state: PaneState | undefined;
+  /** `initialized` false imitates a plugin that does not record which submodules were initialised. */
   constructor(
     readonly cwd: string,
     readonly id: string,
+    private readonly initialized = true,
   ) {}
 
   private blobs = new Map<string, Buffer>();
@@ -96,8 +99,9 @@ export class Pane {
     const heads = Object.fromEntries(repos.map((r) => [r.path, gs(r.dir, "rev-parse", "HEAD")]));
     const subs = this.subsOf(repos[0]!.dir);
     const prev = this.state;
+    const init = Object.keys(subs).filter((p) => existsSync(join(repos[0]!.dir, p, ".git")));
     const same = (a: Record<string, string>, b: Record<string, string>) => JSON.stringify(Object.entries(a).sort()) === JSON.stringify(Object.entries(b).sort());
-    const moved = !prev || !same(prev.repos, heads) || !same(prev.subs, subs);
+    const moved = !prev || !same(prev.repos, heads) || !same(prev.subs, subs) || (this.initialized && prev.init.join() !== init.join());
     let checkpoint: unknown;
     if (moved) {
       const list = repos.map((r) => {
@@ -108,7 +112,7 @@ export class Pane {
         return { path: r.path, head: heads[r.path]!, anchor, patch: this.patch(r, anchor, heads[r.path]!) };
       });
       const remote = gOpt(repos[0]!.dir, "remote", "get-url", "origin");
-      checkpoint = { taken_at: Date.now(), top_remote: remote, repos: list, submodules: subs };
+      checkpoint = { taken_at: Date.now(), top_remote: remote, repos: list, submodules: subs, ...(this.initialized ? { initialized: init } : {}) };
     }
     // Other initialised submodules are part of the workspace: their uncommitted files go with the chain's.
     const others: Repo[] = Object.entries(subs)
@@ -136,7 +140,7 @@ export class Pane {
     }
     const digest = sha(JSON.stringify(keys));
     if (!moved && digest === prev!.changes) return null;
-    this.state = { repos: heads, subs, changes: digest };
+    this.state = { repos: heads, subs, changes: digest, init };
     return { content: { ...(checkpoint ? { checkpoint } : {}), changes: { repos: changed } }, blobs: this.blobs, treeHash: await treeHash(repos[0]!.dir, Object.keys(subs)) };
   }
 }

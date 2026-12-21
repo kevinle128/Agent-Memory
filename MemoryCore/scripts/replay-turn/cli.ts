@@ -52,6 +52,7 @@ async function main(): Promise<number> {
   for (const sig of ["SIGINT", "SIGTERM"] as const) process.once(sig, () => stop.abort());
   try {
     const r = await replayTurn({ source, turnId: values.turn, into: values.into, signal: stop.signal, log: values.quiet ? undefined : (m) => console.error(m) });
+    for (const w of r.warnings) console.error(`warning: ${w}`);
     console.log(`${r.match === false ? "mismatch" : r.match ? "match" : "no recorded hash"}  turn=${values.turn}  into=${r.into}`);
     console.log(`  rebuilt  ${r.treeHash}`);
     console.log(`  recorded ${r.expected ?? "-"}`);

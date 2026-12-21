@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -203,6 +203,39 @@ describe("replay of every layout, turn by turn", () => {
       await c.turn("task squash and force-push, master points to a lost commit");
       git(task.remote, "gc", "-q", "--prune=now");
       await verify(c.turns);
+    });
+  }
+
+  for (const recorded of [true, false]) {
+    it(`a submodule that was not initialised on the pane's machine ${recorded ? "stays an empty folder" : "is cloned, with a warning, when the plugin did not say which were initialised"}`, async () => {
+      const x = recorded ? "ri" : "ro";
+      const task = bare(sb.root, `${x}task`);
+      const idle = bare(sb.root, `${x}idle`);
+      const master = bare(sb.root, `${x}master`, { readme: "m\n" });
+      git(master.seed, "submodule", "-q", "add", "-b", "main", task.remote, "task");
+      git(master.seed, "submodule", "-q", "add", "-b", "main", idle.remote, "libs/idle");
+      git(master.seed, "commit", "-qm", "subs");
+      git(master.seed, "push", "-q", "origin", "HEAD:main");
+      const ws = join(sb.root, `${x}-ws`);
+      git(sb.root, "clone", "-q", "--recurse-submodules", "-b", "main", master.remote, ws);
+      git(join(ws, "task"), "checkout", "-q", "main");
+      git(ws, "submodule", "deinit", "-q", "-f", "libs/idle");
+      const c = recorder(new Pane(join(ws, "task"), `pane-${x}`, recorded));
+      await c.turn("start with libs/idle not initialised");
+      write(join(ws, "task/a.txt"), "a\n");
+      await c.turn("task file");
+      for (const t of c.turns) {
+        const r = await replayTurn({ source: core.source, turnId: t.id, into: join(sb.root, "replay", `${x}-${++out}`) });
+        if (recorded) {
+          expect(r.match).toBe(true);
+          expect(r.warnings).toEqual([]);
+          expect(readdirSync(join(r.into, "libs/idle"))).toEqual([]);
+        } else {
+          expect(r.match).toBe(false);
+          expect(r.warnings.join()).toMatch(/does not say which submodules were initialised/);
+          expect(readdirSync(join(r.into, "libs/idle")).length).toBeGreaterThan(0);
+        }
+      }
     });
   }
 

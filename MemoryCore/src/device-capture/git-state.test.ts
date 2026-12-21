@@ -611,3 +611,34 @@ describe("git state sent as a manifest blob", () => {
     expect(out).not.toHaveProperty("manifest");
   });
 });
+
+describe("the initialised submodules of a checkpoint", () => {
+  const subs = { "sub/app": "c".repeat(40), "libs/other": "d".repeat(40) };
+  const cp = (extra: Record<string, unknown>) => ({ taken_at: T0 - 5000, top_remote: "x", repos: [{ path: ".", head: HEAD, patch: "" }], submodules: subs, ...extra });
+  const asManifest = (h: H, content: unknown) => stage(h, Buffer.from(JSON.stringify(content)));
+
+  it("is stored and returned as sent, inline and in a manifest; a checkpoint without it stays valid", async () => {
+    const h = setup();
+    const inline = cp({ initialized: ["sub/app"] });
+    await h.service.ingest(A, turn("inline", { pane: "p1", checkpoint: inline } as unknown as GitMark));
+    expect((await gitOf(h, "inline")).git!.checkpoint).toEqual(inline);
+    const ref = asManifest(h, { checkpoint: cp({ initialized: [] }) });
+    await h.service.ingest(A, turn("manifest", { pane: "p2", tree_hash: TREE, manifest: ref }));
+    const s = h.service.gitBlobSlice("user-a", READ_ALL, { turnId: "manifest", sha256: ref.sha256, offset: 0, length: 1 << 20 })!;
+    expect(JSON.parse(Buffer.from(s.data, "base64").toString()).checkpoint.initialized).toEqual([]);
+    await h.service.ingest(A, turn("old", { pane: "p3", checkpoint: cp({}) } as unknown as GitMark));
+    expect((await gitOf(h, "old")).git!.checkpoint).not.toHaveProperty("initialized");
+  });
+
+  it("is refused when it is not a list of paths of this checkpoint's submodules, inline and in a manifest", async () => {
+    const h = setup();
+    for (const initialized of ["sub/app", [1], [""], ["not/a/submodule"], [["sub/app"]], null, { "sub/app": true }, ["x".repeat(5000)]]) {
+      expect(await code(h.service.ingest(A, turn(`i-${n}`, { pane: "p", checkpoint: cp({ initialized }) } as unknown as GitMark))), JSON.stringify(initialized)).toBe("bad_request");
+      n--;
+      const ref = asManifest(h, { checkpoint: cp({ initialized }) });
+      expect(await code(h.service.ingest(A, turn(`m-${n}`, { pane: "p", tree_hash: TREE, manifest: ref }))), JSON.stringify(initialized)).toBe("bad_request");
+      n--;
+    }
+    expect(h.count("device_capture_turns")).toBe(0);
+  });
+});
