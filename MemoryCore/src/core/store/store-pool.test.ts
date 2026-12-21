@@ -117,10 +117,57 @@ describe("StorePool sqlite embedding service", () => {
 
     mocks.storeInit.mockReturnValueOnce({ needsReindex: true });
     await pool.getStore("tenant-reindex", null);
-    await pool.closeAll();
     expect(mocks.reindexAll).toHaveBeenCalledTimes(1);
     const embedFn = mocks.reindexAll.mock.calls[0]?.[0];
     expect(await embedFn?.("hello")).toBeInstanceOf(Float32Array);
+    await pool.closeAll();
+  });
+
+  it("cancels a pending reindex when the embedding config changes", async () => {
+    const dataDir = mkdtempSync(path.join(tmpdir(), "store-pool-"));
+    dirs.push(dataDir);
+    let model = "text-embedding-3-small";
+    const pool = new StorePool({
+      mode: "sqlite",
+      memoryCfg: memoryCfg(true),
+      dataDir,
+      logger,
+      resolveEmbeddingConfig: async () => ({
+        provider: "openai", baseUrl: "https://api.openai.com/v1", apiKey: "runtime-key",
+        model, dimensions: 3,
+      }),
+    });
+    pool.setGraceCloseDelay(0);
+
+    // The old embedding request stays in flight until the config changed.
+    let releaseOld!: () => void;
+    const oldBlocked = new Promise<void>((resolve) => { releaseOld = resolve; });
+    mocks.createEmbeddingService.mockImplementationOnce((config) => ({
+      getProviderInfo: () => ({ provider: config.provider, model: config.model }),
+      embed: async (_text: string) => { await oldBlocked; return new Float32Array(3); },
+    }));
+    const oldResults: string[] = [];
+    mocks.reindexAll.mockImplementationOnce(async (embedFn) => {
+      const pending = embedFn("in-flight");
+      await oldBlocked;
+      for (const p of [pending, embedFn("next")]) {
+        await p.then(() => oldResults.push("written"), () => oldResults.push("cancelled"));
+      }
+      return { l1Count: 0, l0Count: 0 };
+    });
+
+    mocks.storeInit.mockReturnValueOnce({ needsReindex: true });
+    await pool.getStore("tenant-race", null);
+    model = "text-embedding-3-large";
+    mocks.storeInit.mockReturnValueOnce({ needsReindex: true });
+    await pool.getStore("tenant-race", null);
+    releaseOld();
+    await pool.closeAll();
+
+    expect(mocks.reindexAll).toHaveBeenCalledTimes(2);
+    expect(oldResults).toEqual(["cancelled", "cancelled"]);
+    const newEmbedFn = mocks.reindexAll.mock.calls[1]?.[0];
+    await expect(newEmbedFn?.("hello")).rejects.toThrow(/cancelled/);
   });
 
   it("does not reindex when init keeps the vectors", async () => {

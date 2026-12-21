@@ -54,6 +54,8 @@ interface PoolEntry {
   lastAccessedAt: number;
   /** Background re-embedding after the vector tables were reset; close waits for it. */
   reindex?: Promise<void>;
+  /** Set when the entry leaves the pool; the reindex then stops writing vectors. */
+  reindexCancelled?: boolean;
 }
 
 interface Logger {
@@ -256,8 +258,18 @@ export class StorePool {
         this.logger.warn(`${TAG} Embedding vectors reset for ${instanceId}: ${initResult.reason ?? "embedding config changed"}`);
         // Re-embed existing L0/L1 records in the background so recall recovers
         // without blocking this request; closeEntry waits for it before closing.
+        // Once the entry is replaced, a new store may reset the same tables, so
+        // the embed function fails before and after each request: reindexAll
+        // writes a vector only after embedFn resolves, so no stale vector lands.
+        const cancelledError = () => new Error("reindex cancelled: store replaced");
+        const embedFn = async (text: string): Promise<Float32Array> => {
+          if (entry.reindexCancelled) throw cancelledError();
+          const vector = await pooledStore.embedding.embed(text);
+          if (entry.reindexCancelled) throw cancelledError();
+          return vector;
+        };
         entry.reindex = pooledStore.store
-          .reindexAll((text) => pooledStore.embedding.embed(text))
+          .reindexAll(embedFn)
           .then(({ l1Count, l0Count }) => {
             this.logger.info(`${TAG} Reindexed ${instanceId}: L1=${l1Count}, L0=${l0Count}`);
           })
@@ -542,6 +554,8 @@ export class StorePool {
     // 的 in-flight 请求有时间完成. 不加引用计数避免修改所有调用方;
     // worker 路径有 maxRetries=3 重试兜底, 同步路径墙钟远小于 grace period, 双保险.
     this.pool.delete(instanceId);
+    // Stop the background reindex now: a replacement store may reset the same tables.
+    entry.reindexCancelled = true;
 
     const closePromise = (async () => {
       // 等 grace period
