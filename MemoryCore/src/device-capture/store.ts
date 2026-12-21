@@ -65,6 +65,8 @@ export interface GitMark {
     top_remote: string;
     repos: { path: string; head: string; anchor?: string; patch: GitBlob }[];
     submodules: Record<string, string>;
+    /** Paths of the submodules that were initialised on the machine of the pane. Absent from older plugins: every submodule then counts as initialised. */
+    initialized?: string[];
   };
   changes?: { repos: { path: string; diff: GitBlob; untracked: GitUntracked[] }[] };
   /** SHA-256 of the tracked workspace at the end of the turn; set whenever there is a checkpoint or changes. */

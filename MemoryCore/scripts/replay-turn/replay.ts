@@ -1,0 +1,292 @@
+import { chmod, mkdir, open, readdir, realpath, rm, stat, symlink } from "node:fs/promises";
+import { join } from "node:path";
+import { ensureDirs, patchPaths, safeRel, under } from "./guard.js";
+import { checkAbort, git, gitText, ReplayError, withSignal } from "./git.js";
+import { readValue, streamValue, type CapturedTurn, type Changes, type Checkpoint, type RepoCheckpoint, type ReplaySource, type Untracked } from "./source.js";
+import { treeHash } from "./tree-hash.js";
+
+/**
+ * Rebuilds the files of one captured turn in an empty folder: the top repo cloned from its remote, every tracked repo at the newest
+ * stored commit that the remote still has (else at the pane's anchor) plus the patches after it, the other submodules at the commits
+ * of the checkpoint, then the uncommitted changes of the turn. The result is hashed and compared with the hash the plugin recorded.
+ */
+
+const SHA = /^[0-9a-f]{40,64}$/;
+const EMPTY_TREES = new Set(["4b825dc642cb6eb9a060e54bf8d69288fbee4904", "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"]);
+
+export interface ReplayResult {
+  into: string;
+  treeHash: string;
+  /** The hash the plugin recorded for the turn; undefined when the turn has none. */
+  expected: string | undefined;
+  /** null when there is nothing to compare with. */
+  match: boolean | null;
+  /** Things that can make the rebuilt folder differ from the original although nothing failed. */
+  warnings: string[];
+}
+
+interface Located {
+  turnId: string;
+  treeHash?: string;
+  checkpoint?: Checkpoint;
+  changes?: Changes;
+}
+interface Item {
+  turnId: string;
+  r: RepoCheckpoint;
+  patch: Buffer;
+}
+
+async function stateOf(src: ReplaySource, t: CapturedTurn): Promise<Located> {
+  const g = t.git!;
+  if (!g.manifest) return { turnId: t.turn_id, treeHash: g.tree_hash, checkpoint: g.checkpoint, changes: g.changes };
+  let content: { checkpoint?: Checkpoint; changes?: Changes };
+  try {
+    content = JSON.parse((await readValue(src, t.turn_id, g.manifest)).toString("utf8"));
+  } catch (e) {
+    throw new ReplayError(`the git manifest of turn ${t.turn_id} cannot be read: ${(e as Error).message}`);
+  }
+  return { turnId: t.turn_id, treeHash: g.tree_hash, checkpoint: content.checkpoint, changes: content.changes };
+}
+
+/**
+ * The states of the turn's pane at or before the turn, newest first, back to the newest anchor of every repo of the newest checkpoint.
+ * A turn that stored no git state (nothing changed in it) is the state of the pane's newest earlier turn that has one. For a turn of
+ * a Paseo pane `session_id` is the pane id, so only that session's turns are read.
+ */
+async function collect(src: ReplaySource, target: CapturedTurn): Promise<Located[]> {
+  const g = target.git;
+  if (g?.error) throw new ReplayError(`the git snapshot of turn ${target.turn_id} failed when it was taken: ${g.error}`);
+  const pane = g?.pane ?? target.session_id;
+  const found: Located[] = [];
+  const anchored = new Set<string>();
+  let last: Checkpoint | undefined;
+  let changes = false;
+  const take = (l: Located) => {
+    found.push(l);
+    last ??= l.checkpoint;
+    changes ||= l.changes !== undefined;
+    for (const r of l.checkpoint?.repos ?? []) if (r.anchor !== undefined) anchored.add(r.path);
+  };
+  const done = () => last !== undefined && changes && last.repos.every((r) => anchored.has(r.path));
+  if (g) take(await stateOf(src, target));
+  if (!done())
+    for await (const t of src.turnsBefore(target, pane)) {
+      checkAbort();
+      if (t.git?.pane !== pane || t.git.error) continue;
+      take(await stateOf(src, t));
+      if (done()) break;
+    }
+  if (found.length === 0) throw new ReplayError(`turn ${target.turn_id} has no git state, and no earlier turn of its pane (${pane}) has one: no task was linked to the pane`);
+  return found;
+}
+
+/** The checkpoints of one repo from its newest anchor on, oldest first. */
+function chainOf(found: Located[], path: string): { turnId: string; r: RepoCheckpoint }[] {
+  const chain: { turnId: string; r: RepoCheckpoint }[] = [];
+  for (const l of found) {
+    const r = l.checkpoint?.repos.find((x) => x.path === path);
+    if (!r) continue;
+    chain.push({ turnId: l.turnId, r });
+    if (r.anchor !== undefined) break;
+  }
+  return chain.reverse();
+}
+
+/** The address of a submodule in the `.gitmodules` of its parent; a relative address is resolved against the parent's remote. */
+export async function submoduleUrl(parentDir: string, subRel: string, parentRemote: string): Promise<string> {
+  const file = join(parentDir, ".gitmodules");
+  if (!(await stat(file).then(() => true, () => false))) throw new ReplayError(`${parentDir} has no .gitmodules, so the address of ${subRel} is unknown`);
+  const paths = (await git(parentDir, ["config", "-f", file, "-z", "--get-regexp", "^submodule\\..*\\.path$"], { ok: true })).stdout.toString("utf8").split("\0");
+  for (const entry of paths) {
+    const [key, value] = entry.split("\n");
+    if (value !== subRel || !key) continue;
+    const name = key.slice("submodule.".length, -".path".length);
+    const url = (await gitText(parentDir, ["config", "-f", file, "--get", `submodule.${name}.url`])).trim();
+    return resolveUrl(parentRemote, url);
+  }
+  throw new ReplayError(`.gitmodules of ${parentDir} does not list ${subRel}`);
+}
+
+export function resolveUrl(base: string, url: string): string {
+  if (!/^\.\.?\//.test(url)) return url;
+  let b = base.replace(/\/+$/, "");
+  let u = url;
+  for (;;) {
+    if (u.startsWith("./")) u = u.slice(2);
+    else if (u.startsWith("../")) {
+      u = u.slice(3);
+      const i = Math.max(b.lastIndexOf("/"), b.lastIndexOf(":"));
+      if (i < 0) throw new ReplayError(`cannot resolve ${url} against ${base}`);
+      b = b.slice(0, i);
+    } else break;
+  }
+  return `${b}/${u}`;
+}
+
+async function hasCommit(dir: string, sha: string): Promise<boolean> {
+  // The commit-graph file can list a commit whose objects a gc removed, so ask for its tree without it.
+  return (await git(dir, ["ls-tree", sha], { ok: true, extra: ["-c", "core.commitGraph=false"] })).code === 0;
+}
+
+const apply = async (dir: string, patch: Buffer) => void (patch.length > 0 && (await git(dir, ["apply", "--binary", "-"], { input: patch })));
+
+async function checkout(dir: string, sha: string, what: string): Promise<void> {
+  const r = await git(dir, ["checkout", "-q", "-f", "--detach", sha], { ok: true });
+  if (r.code !== 0) throw new ReplayError(`${what}: commit ${sha} is not in the remote any more (${r.stderr.trim().slice(0, 200)})`);
+}
+
+/** One repo at the newest commit of its chain that the clone has, then the patches after it; else at the anchor with every patch. */
+async function rebuild(dir: string, path: string, chain: Item[]): Promise<void> {
+  let start = -1;
+  for (let i = chain.length - 1; i >= 0 && start < 0; i--) if (await hasCommit(dir, chain[i]!.r.head)) start = i;
+  if (start >= 0) await checkout(dir, chain[start]!.r.head, path);
+  else {
+    const anchor = chain[0]?.r.anchor;
+    if (!anchor) throw new ReplayError(`${path}: no stored commit is in the remote any more, and its chain has no anchor`);
+    // The empty tree is no commit: a clone made without a checkout already holds nothing.
+    if (!EMPTY_TREES.has(anchor)) await checkout(dir, anchor, path);
+  }
+  for (const item of chain.slice(start + 1)) await apply(dir, item.patch);
+}
+
+async function emptyDir(dir: string): Promise<void> {
+  for (const name of await readdir(dir).catch(() => [] as string[])) await rm(join(dir, name), { recursive: true, force: true });
+}
+
+async function writeUntracked(root: string, repoPath: string, u: Untracked, turnId: string, src: ReplaySource, known: Set<string>): Promise<void> {
+  const rel = repoPath === "." ? u.path : `${repoPath}/${u.path}`;
+  checkAbort();
+  const parts = rel.split("/");
+  const dir = await ensureDirs(root, parts.slice(0, -1), known);
+  const full = join(dir, parts.at(-1)!);
+  under(root, rel);
+  // A symlink is stored as a link and never followed; the file is created exclusively, so an existing name (a link included) fails.
+  if (u.link !== undefined) return symlink(u.link, full);
+  const fh = await open(full, "wx", 0o600);
+  try {
+    if (u.data !== undefined) await streamValue(src, turnId, u.data, async (c) => void (await fh.write(c)));
+  } finally {
+    await fh.close();
+  }
+  await chmod(full, u.mode & 0o777);
+}
+
+function checkStored(found: Located[]): void {
+  const hex = (v: unknown, what: string) => {
+    if (typeof v !== "string" || !SHA.test(v)) throw new ReplayError(`${what}: not a commit id`);
+  };
+  for (const l of found) {
+    const c = l.checkpoint;
+    if (c) {
+      if (typeof c.top_remote !== "string") throw new ReplayError("the checkpoint has no remote address");
+      for (const r of c.repos) {
+        safeRel(r.path, "checkpoint repo", { repo: true });
+        hex(r.head, `head of ${r.path}`);
+        if (r.anchor !== undefined && !EMPTY_TREES.has(r.anchor)) hex(r.anchor, `anchor of ${r.path}`);
+      }
+      for (const [p, sha] of Object.entries(c.submodules)) (safeRel(p, "submodule"), hex(sha, `commit of ${p}`));
+      if (c.initialized !== undefined && (!Array.isArray(c.initialized) || c.initialized.some((p) => !(p in c.submodules)))) throw new ReplayError("the checkpoint lists initialised submodules that it does not hold");
+    }
+    for (const r of l.changes?.repos ?? []) {
+      safeRel(r.path, "changes repo", { repo: true });
+      for (const u of r.untracked) {
+        safeRel(u.path, `untracked file of ${r.path}`);
+        if (!Number.isInteger(u.mode)) throw new ReplayError(`untracked file ${u.path}: bad mode`);
+        if (u.link !== undefined && (typeof u.link !== "string" || u.link.includes("\0"))) throw new ReplayError(`untracked link ${u.path}: bad target`);
+      }
+    }
+  }
+}
+
+/** `signal` stops the replay (git calls, blob reads, requests); the folder is emptied like after any failure. */
+export function replayTurn(o: { source: ReplaySource; turnId: string; into: string; log?: (m: string) => void; signal?: AbortSignal }): Promise<ReplayResult> {
+  return withSignal(o.signal, () => replay(o));
+}
+
+async function replay(o: { source: ReplaySource; turnId: string; into: string; log?: (m: string) => void }): Promise<ReplayResult> {
+  const { source: src } = o;
+  const log = o.log ?? (() => undefined);
+  const target = await src.turn(o.turnId);
+  if (!target) throw new ReplayError(`turn ${o.turnId} is not in the history this key may read`);
+
+  // Nothing is created before the folder is known to be empty.
+  const existing = await readdir(o.into).catch((e: NodeJS.ErrnoException) => {
+    if (e.code === "ENOENT") return null;
+    throw new ReplayError(`--into: ${e.message}`);
+  });
+  if (existing && existing.length > 0) throw new ReplayError(`--into ${o.into} is not empty`);
+  let root: string | undefined;
+
+  try {
+    const found = await collect(src, target);
+    const last = found.find((l) => l.checkpoint)?.checkpoint;
+    if (!last) throw new ReplayError(`turn ${o.turnId}: no checkpoint is stored for its pane, so there is no commit to start from`);
+    checkStored(found);
+
+    // Everything the clone steps need is read and checked now, before anything is cloned or written.
+    const tracked = last.repos.map((r) => r.path);
+    const chains = new Map<string, Item[]>();
+    for (const path of tracked) {
+      const items: Item[] = [];
+      for (const { turnId, r } of chainOf(found, path)) {
+        const patch = await readValue(src, turnId, r.patch);
+        await patchPaths(patch, `patch of ${path}`);
+        items.push({ turnId, r, patch });
+      }
+      chains.set(path, items);
+    }
+    const changes = found.find((l) => l.changes);
+    if (!changes) throw new ReplayError(`turn ${o.turnId}: no uncommitted-changes record is stored for its pane`);
+    const diffs = new Map<string, Buffer>();
+    for (const r of changes.changes!.repos) {
+      const diff = await readValue(src, changes.turnId, r.diff);
+      await patchPaths(diff, `changes of ${r.path}`);
+      diffs.set(r.path, diff);
+    }
+
+    // The folder is made only now: a refusal above leaves nothing behind.
+    if (!existing) await mkdir(o.into, { recursive: true });
+    root = await realpath(o.into);
+    const known = new Set<string>([root]);
+    log(`cloning ${last.top_remote || "(no remote)"} into ${root}`);
+    if (last.top_remote === "") await git(root, ["init", "-q"]);
+    else await git(root, ["clone", "-q", "--no-checkout", "--", last.top_remote, root]);
+    const dirs = new Map<string, string>([[".", root]]);
+    await rebuild(root, ".", chains.get(".") ?? []);
+
+    // Every other repo (tracked or not) is cloned on its own: a parent may point to a commit that a squash removed.
+    // A submodule that was not initialised on the pane's machine stays an empty folder, as there. An older plugin did not say which were.
+    const warnings: string[] = [];
+    const wanted = last.initialized ?? Object.keys(last.submodules);
+    if (last.initialized === undefined && Object.keys(last.submodules).length > 0) warnings.push("the checkpoint does not say which submodules were initialised, so all are cloned; the hash differs if the original machine had one that was not initialised");
+    const all = [...new Set([...tracked, ...wanted])].filter((p) => p !== ".").sort((a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b));
+    const remotes = new Map<string, string>([[".", last.top_remote]]);
+    for (const path of all) {
+      const parent = [...dirs.keys()].filter((p) => p === "." || path.startsWith(`${p}/`)).sort((a, b) => b.length - a.length)[0]!;
+      const url = await submoduleUrl(dirs.get(parent)!, parent === "." ? path : path.slice(parent.length + 1), remotes.get(parent)!);
+      const dir = await ensureDirs(root, path.split("/"), known);
+      if ((await readdir(dir)).length > 0) throw new ReplayError(`${path} is not empty before its clone`);
+      log(`cloning ${path} from ${url}`);
+      await git(root, ["clone", "-q", "--no-checkout", "--", url, dir]);
+      dirs.set(path, dir);
+      remotes.set(path, url);
+      if (chains.has(path)) await rebuild(dir, path, chains.get(path)!);
+      else await checkout(dir, last.submodules[path]!, path);
+    }
+
+    for (const r of changes.changes!.repos) {
+      const dir = dirs.get(r.path);
+      if (!dir) throw new ReplayError(`the changes name ${r.path}, which the replay did not rebuild`);
+      await apply(dir, diffs.get(r.path)!);
+      for (const u of r.untracked) await writeUntracked(root, r.path, u, changes.turnId, src, known);
+    }
+
+    const hash = await treeHash(root, Object.keys(last.submodules));
+    const expected = found[0]!.treeHash;
+    return { into: root, treeHash: hash, expected, match: expected === undefined ? null : expected === hash, warnings };
+  } catch (e) {
+    if (root) await emptyDir(root);
+    throw e;
+  }
+}
