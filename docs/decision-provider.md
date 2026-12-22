@@ -1,0 +1,17 @@
+# Decision provider configuration
+
+Agent-Memory supports web configuration for a decision provider.
+
+JEV is the first provider.
+
+The configuration is disabled until a System Admin saves a valid HTTPS endpoint, API key and model.
+
+Saving a configuration sends one probe request before enabling it.
+
+The API key is never returned by the API, shown in the Panel, or written to request traces.
+
+A runtime HTTP 401 or 403 disables the configuration version that made the request.
+
+The Model Provider page provides separate controls for the Decision Provider and Embedding Provider.
+
+Decision audit records are available through the System Admin decision-records API.

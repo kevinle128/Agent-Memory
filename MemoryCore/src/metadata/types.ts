@@ -795,7 +795,7 @@ export interface UpsertDeviceSetupInput {
 //   - agents 全域唯一(default + custom 不重叠)
 //   - MongoDB 版本乐观锁(version 字段)保护并发写
 
-export type GroupType = "default" | "custom" | "extraction" | "embedding";
+export type GroupType = "default" | "custom" | "extraction" | "embedding" | "decision";
 
 /** One model of a model source, as stored on the group. `id` is the provider id and may contain `/`. */
 export interface SourceModelEntry {
@@ -1015,7 +1015,7 @@ export interface SupportedAgent {
  */
 export class InstanceUpstreamWriteConflictError extends Error {
   constructor(
-    public readonly reason: "agents_overlap" | "name_duplicate" | "group_not_found" | "group_type_mismatch" | "version_mismatch" | "default_already_exists" | "extraction_already_exists" | "embedding_already_exists" | "source_name_duplicate" | "team_required",
+    public readonly reason: "agents_overlap" | "name_duplicate" | "group_not_found" | "group_type_mismatch" | "version_mismatch" | "default_already_exists" | "extraction_already_exists" | "embedding_already_exists" | "decision_already_exists" | "source_name_duplicate" | "team_required",
     message: string,
     public readonly detail?: Record<string, unknown>,
   ) {
@@ -1023,6 +1023,13 @@ export class InstanceUpstreamWriteConflictError extends Error {
     this.name = "InstanceUpstreamWriteConflictError";
   }
 }
+
+export const SINGLETON_EXISTS_REASON = {
+  default: "default_already_exists",
+  extraction: "extraction_already_exists",
+  embedding: "embedding_already_exists",
+  decision: "decision_already_exists",
+} as const;
 
 // ============================
 // Subscription account types
@@ -1268,4 +1275,25 @@ export class SubscriptionAccountWriteConflictError extends Error {
     super(message);
     this.name = "SubscriptionAccountWriteConflictError";
   }
+}
+
+export interface DecisionRecord {
+  record_id: string;
+  feature: string;
+  provider: string;
+  model: string;
+  model_version: string;
+  question_version: string;
+  status: "ok" | "error";
+  error_reason: string;
+  choice: string;
+  probability: number | null;
+  evidence: Record<string, string>;
+  created_at: string;
+}
+
+export interface ListDecisionRecordsQuery {
+  feature?: string;
+  limit: number;
+  offset: number;
 }

@@ -410,6 +410,12 @@ const routeTable: Record<string, Handler> = {
     return s.deviceSetup.list(c, d.user_id);
   }),
 
+  // Audit records of provider judgments. System admin only.
+  [`${V3_PREFIX}/decision/records/list`]: bind(S.decisionRecordsListSchema, async (d, c, s) => {
+    s.assertCanManageUsers(c);
+    return s.listDecisionRecords(d);
+  }),
+
   // InstanceUpstreamConfig v2 (see docs/design/2026-08-25-instance-upstream-config.md §6)
   //
   // 依赖 deps.getSupportedAgents():从 Core gateway config 里读 upstream.supportedAgents。
@@ -521,6 +527,28 @@ const routeTable: Record<string, Handler> = {
   [`${V3_PREFIX}/instance-upstream/extraction/delete`]: bind(S.upstreamExtractionDeleteSchema, async (_d, c, s, _reqId, deps) => {
     s.assertCanManageUsers(c);
     return s.deleteInstanceUpstreamExtraction(deps.getSupportedAgents());
+  }),
+
+  // Decision provider configuration (System Admin). Same shape as extraction/*; the key is never returned.
+  [`${V3_PREFIX}/instance-upstream/decision/get`]: bind(S.upstreamDecisionGetSchema, async (_d, c, s) => {
+    s.assertCanManageUsers(c);
+    return s.getDecisionProvider();
+  }),
+  [`${V3_PREFIX}/instance-upstream/decision/create`]: bind(S.upstreamDecisionCreateSchema, async (d, c, s) => {
+    s.assertCanManageUsers(c);
+    return s.createDecisionProvider(d);
+  }),
+  [`${V3_PREFIX}/instance-upstream/decision/update`]: bind(S.upstreamDecisionUpdateSchema, async (d, c, s) => {
+    s.assertCanManageUsers(c);
+    return s.updateDecisionProvider(d);
+  }),
+  [`${V3_PREFIX}/instance-upstream/decision/toggle`]: bind(S.upstreamDecisionToggleSchema, async (d, c, s) => {
+    s.assertCanManageUsers(c);
+    return s.toggleDecisionProvider(d);
+  }),
+  [`${V3_PREFIX}/instance-upstream/decision/delete`]: bind(S.upstreamDecisionDeleteSchema, async (_d, c, s) => {
+    s.assertCanManageUsers(c);
+    return s.deleteDecisionProvider();
   }),
 
   // Pools belong to a team. A member of the team views; an admin of the team or the System Admin
@@ -639,6 +667,7 @@ function mapErrorCode(code: string): number {
     case "SOURCE_IN_USE":
       return 409;
     case "EXTRACTION_ALREADY_CONFIGURED":
+    case "DECISION_PROVIDER_ALREADY_CONFIGURED":
     case "WRITE_CONFLICT":
     case "SOURCE_NAME_TAKEN":
       return 409;
@@ -657,6 +686,8 @@ function mapErrorCode(code: string): number {
     case "CANNOT_DELETE_DEFAULT":
     case "USE_EXTRACTION_ENDPOINT":
     case "EXTRACTION_NOT_CONFIGURED":
+    case "DECISION_PROVIDER_NOT_CONFIGURED":
+    case "DECISION_PROVIDER_REJECTED":
     case "CANNOT_CREATE_DEFAULT":
     case "GROUP_TYPE_MISMATCH":
     case "POOL_REJECTS_UPSTREAM_CREDENTIALS":

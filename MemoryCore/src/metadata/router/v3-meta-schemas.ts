@@ -543,9 +543,15 @@ export const deviceListSchema = z.object({
   user_id: nonEmpty,
 });
 
+export const decisionRecordsListSchema = z.object({
+  feature: z.string().optional(),
+  limit: z.number().int().min(1).max(100).default(20),
+  offset: z.number().int().min(0).default(0),
+});
+
 // ── InstanceUpstreamConfig (v2 模型组) ──
 // 详见 docs/design/2026-08-25-instance-upstream-config.md §6.B / §6.C。
-const upstreamGroupType = z.enum(["default", "custom", "extraction", "embedding"]);
+const upstreamGroupType = z.enum(["default", "custom", "extraction", "embedding", "decision"]);
 const upstreamGroupTypeConvOnly = z.enum(["default", "custom"]); // update/delete/toggle 用
 const upstreamMode = z.enum(["official", "custom_unified", "custom_passthrough", "subscription_pool"]);
 
@@ -755,6 +761,26 @@ export const upstreamEmbeddingToggleSchema = z.object({
 });
 export const upstreamEmbeddingDeleteSchema = z.object({}).catchall(z.unknown());
 
+export const upstreamDecisionGetSchema = z.object({}).catchall(z.unknown());
+export const upstreamDecisionCreateSchema = z.object({
+  provider: z.string().min(1),
+  endpoint: z.string().min(1),
+  model: z.string().min(1),
+  api_key: z.string().min(1),
+});
+export const upstreamDecisionUpdateSchema = z.object({
+  expected_version: z.number().int().nonnegative().optional(),
+  provider: z.string().optional(),
+  endpoint: z.string().optional(),
+  model: z.string().optional(),
+  api_key: z.string().optional(),
+});
+export const upstreamDecisionToggleSchema = z.object({
+  enabled: z.boolean(),
+  expected_version: z.number().int().nonnegative().optional(),
+});
+export const upstreamDecisionDeleteSchema = z.object({}).catchall(z.unknown());
+
 export const V3_SCHEMAS = {
   "/v3/meta/user/create": userCreateSchema,
   "/v3/meta/user/create-with-key": userCreateWithKeySchema,
@@ -825,6 +851,7 @@ export const V3_SCHEMAS = {
   // DeviceSetup
   "/v3/meta/device/upsert": deviceUpsertSchema,
   "/v3/meta/device/list": deviceListSchema,
+  "/v3/meta/decision/records/list": decisionRecordsListSchema,
   // v2 InstanceUpstream (§6.A / §6.B / §6.C)
   "/v3/meta/upstream/supported-agents": supportedAgentsSchema,
   "/v3/meta/instance-upstream/groups/list": upstreamGroupsListSchema,
@@ -843,6 +870,11 @@ export const V3_SCHEMAS = {
   "/v3/meta/instance-upstream/embedding/update": upstreamEmbeddingUpdateSchema,
   "/v3/meta/instance-upstream/embedding/toggle": upstreamEmbeddingToggleSchema,
   "/v3/meta/instance-upstream/embedding/delete": upstreamEmbeddingDeleteSchema,
+  "/v3/meta/instance-upstream/decision/get": upstreamDecisionGetSchema,
+  "/v3/meta/instance-upstream/decision/create": upstreamDecisionCreateSchema,
+  "/v3/meta/instance-upstream/decision/update": upstreamDecisionUpdateSchema,
+  "/v3/meta/instance-upstream/decision/toggle": upstreamDecisionToggleSchema,
+  "/v3/meta/instance-upstream/decision/delete": upstreamDecisionDeleteSchema,
   "/v3/meta/instance-upstream/extraction/get": upstreamExtractionGetSchema,
   "/v3/meta/instance-upstream/extraction/create": upstreamExtractionCreateSchema,
   "/v3/meta/instance-upstream/extraction/update": upstreamExtractionUpdateSchema,

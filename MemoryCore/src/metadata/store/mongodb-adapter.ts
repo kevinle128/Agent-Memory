@@ -80,6 +80,8 @@ import type {
   UserSessionDefaultEntity,
   UpsertUserSessionDefaultInput,
   DeviceSetupEntity,
+  DecisionRecord,
+  ListDecisionRecordsQuery,
   UpsertDeviceSetupInput,
   InstanceUpstreamConfigEntity,
   SourceModelEntry,
@@ -106,6 +108,7 @@ import {
   DEFAULT_GROUP_NAME,
   EMBEDDING_GROUP_NAME,
   InstanceUpstreamWriteConflictError,
+  SINGLETON_EXISTS_REASON,
   SubscriptionAccountWriteConflictError,
 } from "../types.js";
 import { DEFAULT_PAGINATION } from "../pagination.js";
@@ -399,6 +402,9 @@ export class MongoMetadataStore implements IMetadataStore {
         { user_id: 1, device_id: 1, client: 1 }, { unique: true }),
       this.ensureIndex("meta_device_setups", { user_id: 1, last_seen_at: -1 }),
 
+      this.ensureIndex("meta_decision_records", { record_id: 1 }, { unique: true }),
+      this.ensureIndex("meta_decision_records", { feature: 1, created_at: -1 }),
+
       // ── meta_instance_upstream_config (v2 模型组) ──
       this.ensureIndex("meta_instance_upstream_config",
         { group_id: 1 },
@@ -422,6 +428,10 @@ export class MongoMetadataStore implements IMetadataStore {
       this.ensureIndex("meta_instance_upstream_config",
         { group_type: 1 },
         { unique: true, partialFilterExpression: { group_type: "embedding" }, name: "ux_group_type_embedding" },
+      ),
+      this.ensureIndex("meta_instance_upstream_config",
+        { group_type: 1 },
+        { unique: true, partialFilterExpression: { group_type: "decision" }, name: "ux_group_type_decision" },
       ),
 
       // A source name is unique among the groups of one team_id that have one. The filter uses
@@ -2368,6 +2378,21 @@ export class MongoMetadataStore implements IMetadataStore {
     return docs as unknown as DeviceSetupEntity[];
   }
 
+  async insertDecisionRecord(record: DecisionRecord): Promise<void> {
+    await this.col("meta_decision_records").insertOne({ ...record });
+  }
+
+  async listDecisionRecords(query: ListDecisionRecordsQuery): Promise<DecisionRecord[]> {
+    const filter = query.feature === undefined ? {} : { feature: query.feature };
+    const docs = await this.col("meta_decision_records")
+      .find(filter, PROJECT_NO_ID)
+      .sort({ created_at: -1, record_id: 1 })
+      .skip(query.offset)
+      .limit(query.limit)
+      .toArray();
+    return docs as unknown as DecisionRecord[];
+  }
+
   // ── InstanceUpstreamConfig (v2 模型组) ─────────────────────────────────
   //
   // 与 SQLite 实现语义等价,并发写入靠 `version` 乐观锁 + 单例 UNIQUE 索引兜底。
@@ -2478,21 +2503,21 @@ export class MongoMetadataStore implements IMetadataStore {
     const scope = upstreamGroupScope({ mode: input.mode, team_id: teamId });
 
     // 1. 单例约束
-    if (input.group_type === "default" || input.group_type === "extraction" || input.group_type === "embedding") {
+    if (input.group_type === "default" || input.group_type === "extraction" || input.group_type === "embedding" || input.group_type === "decision") {
       const existing = await this.col("meta_instance_upstream_config").findOne(
         { group_type: input.group_type } as Document,
         { projection: { _id: 1 } },
       );
       if (existing) {
         throw new InstanceUpstreamWriteConflictError(
-          input.group_type === "default" ? "default_already_exists" : input.group_type === "extraction" ? "extraction_already_exists" : "embedding_already_exists",
+          SINGLETON_EXISTS_REASON[input.group_type as "default" | "extraction" | "embedding" | "decision"],
           `${input.group_type} group already exists in this instance`,
         );
       }
     }
 
     // 2. agents 全域唯一
-    if (input.group_type !== "extraction" && input.group_type !== "embedding") {
+    if (input.group_type !== "extraction" && input.group_type !== "embedding" && input.group_type !== "decision") {
       await this.assertAgentsNotOverlapMongo(agents, null, scope);
     }
 
@@ -2545,7 +2570,7 @@ export class MongoMetadataStore implements IMetadataStore {
       if (code === 11000 && keyPattern && "group_type" in keyPattern) {
         // 并发 create default/extraction
         throw new InstanceUpstreamWriteConflictError(
-          input.group_type === "default" ? "default_already_exists" : input.group_type === "extraction" ? "extraction_already_exists" : "embedding_already_exists",
+          SINGLETON_EXISTS_REASON[input.group_type as "default" | "extraction" | "embedding" | "decision"],
           `${input.group_type} group already exists (concurrent write)`,
         );
       }
@@ -3062,7 +3087,7 @@ export class MongoMetadataStore implements IMetadataStore {
   }
 
   private newGroupId(gt: GroupType): string {
-    const prefix = gt === "default" ? "dflt" : gt === "extraction" ? "ext" : gt === "embedding" ? "emb" : "grp";
+    const prefix = gt === "default" ? "dflt" : gt === "extraction" ? "ext" : gt === "embedding" ? "emb" : gt === "decision" ? "dec" : "grp";
     return generateId(prefix);
   }
 

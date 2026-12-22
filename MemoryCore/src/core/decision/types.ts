@@ -41,6 +41,8 @@ export interface ChoiceAnswer {
   probabilities?: Record<string, number>;
   /** 0~1 置信度（可选）。 */
   confidence?: number;
+  /** provider 在本次调用中报告的模型版本（如 `jev-1.14.0`）；provider 未报告时缺失。 */
+  model?: string;
 }
 
 export interface DecisionRequestOptions {

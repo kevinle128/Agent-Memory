@@ -240,6 +240,9 @@ export class JevClient implements DecisionProvider {
       throw new DecisionProviderError("invalid_response", `${TAG} response missing \`answers\` object`);
     }
 
+    const reported = (parsed as Record<string, unknown>).model;
+    const model = typeof reported === "string" && reported !== "" ? reported : undefined;
+
     const out = new Map<string, JevChoiceAnswer>();
     for (const [id, raw] of Object.entries(answers as Record<string, unknown>)) {
       if (!raw || typeof raw !== "object") continue;
@@ -252,6 +255,7 @@ export class JevClient implements DecisionProvider {
             ? (rec.probabilities as Record<string, number>)
             : undefined,
         confidence: typeof rec.confidence === "number" ? rec.confidence : undefined,
+        ...(model !== undefined ? { model } : {}),
       });
     }
     return out;

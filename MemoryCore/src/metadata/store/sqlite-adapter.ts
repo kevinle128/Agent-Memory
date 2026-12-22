@@ -27,6 +27,7 @@ import {
   EXTRACTION_GROUP_NAME,
   EMBEDDING_GROUP_NAME,
   InstanceUpstreamWriteConflictError,
+  SINGLETON_EXISTS_REASON,
   SubscriptionAccountWriteConflictError,
 } from "../types.js";
 import type {
@@ -82,6 +83,8 @@ import type {
   UserSessionDefaultEntity,
   UpsertUserSessionDefaultInput,
   DeviceSetupEntity,
+  DecisionRecord,
+  ListDecisionRecordsQuery,
   UpsertDeviceSetupInput,
   InstanceUpstreamConfigEntity,
   SourceModelEntry,
@@ -203,7 +206,7 @@ function instanceUpstreamTableDdl(tableName: string): string {
     CREATE TABLE IF NOT EXISTS ${tableName} (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       group_id TEXT NOT NULL,
-      group_type TEXT NOT NULL CHECK (group_type IN ('default','custom','extraction','embedding')),
+      group_type TEXT NOT NULL CHECK (group_type IN ('default','custom','extraction','embedding','decision')),
       team_id ${INSTANCE_UPSTREAM_TEAM_COLUMN_DEF},
       name TEXT NOT NULL DEFAULT '',
       agents TEXT NOT NULL DEFAULT '[]',
@@ -228,7 +231,7 @@ function instanceUpstreamTableDdl(tableName: string): string {
 const INSTANCE_UPSTREAM_SINGLETON_INDEX_DDL = `
   CREATE UNIQUE INDEX IF NOT EXISTS ux_iuc_singleton_group_type
     ON meta_instance_upstream_config(group_type)
-    WHERE group_type IN ('default','extraction','embedding');
+    WHERE group_type IN ('default','extraction','embedding','decision');
 `;
 
 function subscriptionAccountTableDdl(table: string): string {
@@ -596,6 +599,23 @@ export class SqliteMetadataStore implements IMetadataStore {
       CREATE INDEX IF NOT EXISTS idx_meta_device_setups_user_seen
         ON meta_device_setups(user_id, last_seen_at DESC);
 
+      CREATE TABLE IF NOT EXISTS meta_decision_records (
+        record_id        TEXT PRIMARY KEY,
+        feature          TEXT NOT NULL,
+        provider         TEXT NOT NULL,
+        model            TEXT NOT NULL,
+        model_version    TEXT NOT NULL DEFAULT '',
+        question_version TEXT NOT NULL,
+        status           TEXT NOT NULL,
+        error_reason     TEXT NOT NULL DEFAULT '',
+        choice           TEXT NOT NULL DEFAULT '',
+        probability      REAL,
+        evidence_json    TEXT NOT NULL,
+        created_at       TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_meta_decision_records_feature_created
+        ON meta_decision_records(feature, created_at DESC);
+
     `);
     // The table is created outside the big statement above because the migration below
     // may have to rebuild it, and both paths must use the same definition.
@@ -607,6 +627,7 @@ export class SqliteMetadataStore implements IMetadataStore {
     this.migrateInstanceUpstreamTeamColumn();
     this.migrateInstanceUpstreamSourceColumns();
     this.migrateInstanceUpstreamEmbeddingColumns();
+    this.migrateDecisionGroupType();
     this.backfillSubscriptionPoolTeam();
     this.migrateTaskSourceKeyColumn();
     this.seedTaskSessionBinds();
@@ -800,6 +821,43 @@ export class SqliteMetadataStore implements IMetadataStore {
     this.db.exec(INSTANCE_UPSTREAM_SINGLETON_INDEX_DDL);
   }
 
+  private migrateDecisionGroupType(): void {
+    const tableSql = this.get<{ sql: string | null }>(
+      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'meta_instance_upstream_config'",
+    )?.sql ?? "";
+    if (tableSql.includes("'decision'")) return;
+    const oldColumns = this.all<{ name: string; type: string }>(
+      "SELECT name, type FROM pragma_table_info('meta_instance_upstream_config')",
+    );
+    this.db.exec("PRAGMA foreign_keys = OFF");
+    try {
+      this.withImmediateTx(() => {
+        this.db.exec("DROP TABLE IF EXISTS meta_instance_upstream_config_rebuild");
+        this.db.exec(instanceUpstreamTableDdl("meta_instance_upstream_config_rebuild"));
+        const newColumns = new Set(this.all<{ name: string }>(
+          "SELECT name FROM pragma_table_info('meta_instance_upstream_config_rebuild')",
+        ).map((c) => c.name));
+        for (const col of oldColumns) {
+          if (newColumns.has(col.name)) continue;
+          this.db.exec(`ALTER TABLE meta_instance_upstream_config_rebuild ADD COLUMN "${col.name.replace(/"/g, '""')}"`);
+        }
+        const columns = oldColumns.map((c) => `"${c.name.replace(/"/g, '""')}"`).join(", ");
+        const before = Number(this.get<{ n: number }>("SELECT COUNT(*) AS n FROM meta_instance_upstream_config")?.n ?? 0);
+        this.db.exec(
+          `INSERT INTO meta_instance_upstream_config_rebuild (${columns}) SELECT ${columns} FROM meta_instance_upstream_config`,
+        );
+        const copied = Number(this.get<{ n: number }>("SELECT COUNT(*) AS n FROM meta_instance_upstream_config_rebuild")?.n ?? 0);
+        if (copied !== before) throw new Error(`migrateDecisionGroupType: copied ${copied} of ${before} rows`);
+        this.db.exec("DROP TABLE meta_instance_upstream_config");
+        this.db.exec("ALTER TABLE meta_instance_upstream_config_rebuild RENAME TO meta_instance_upstream_config");
+        this.db.exec(INSTANCE_UPSTREAM_SINGLETON_INDEX_DDL);
+        this.db.exec(INSTANCE_UPSTREAM_SOURCE_NAME_INDEX_DDL);
+      });
+    } finally {
+      this.db.exec("PRAGMA foreign_keys = ON");
+    }
+  }
+
   private dropLegacyInstanceUpstreamTable(): void {
     const columns = this.all<{ name: string }>(
       "SELECT name FROM pragma_table_info('meta_instance_upstream_config')",
@@ -827,22 +885,23 @@ export class SqliteMetadataStore implements IMetadataStore {
     )?.sql ?? "";
 
     if (!tableSql.includes("subscription_pool") || !tableSql.includes("embedding")) {
-      const existingColumns = new Set(this.all<{ name: string }>(
+      const oldColumns = this.all<{ name: string }>(
         "SELECT name FROM pragma_table_info('meta_instance_upstream_config')",
-      ).map((column) => column.name));
-      const knownColumns = [
-        "id", "group_id", "group_type", "team_id", "name", "agents", "enabled", "mode", "base_url", "api_key",
-        "model_id", "embedding_dimensions", "description", "version", "supported_agents_snapshot",
-        "source_name", "source_provider", "source_formats", "source_agents", "source_enabled",
-        "source_models", "source_models_fetched_at", "source_models_error", "created_at", "updated_at",
-      ];
-      const copiedColumns = knownColumns.filter((column) => existingColumns.has(column)).join(", ");
-      const targetColumns = knownColumns.filter((column) => existingColumns.has(column)).join(", ");
+      );
+      const copiedColumns = oldColumns.map((column) => `"${column.name.replace(/"/g, '""')}"`).join(", ");
+      const targetColumns = copiedColumns;
       this.db.exec("PRAGMA foreign_keys = OFF");
       try {
         this.withImmediateTx(() => {
           this.db.exec("DROP TABLE IF EXISTS meta_instance_upstream_config_rebuild");
           this.db.exec(instanceUpstreamTableDdl("meta_instance_upstream_config_rebuild"));
+          const newColumns = new Set(this.all<{ name: string }>(
+            "SELECT name FROM pragma_table_info('meta_instance_upstream_config_rebuild')",
+          ).map((column) => column.name));
+          for (const column of oldColumns) {
+            if (newColumns.has(column.name)) continue;
+            this.db.exec(`ALTER TABLE meta_instance_upstream_config_rebuild ADD COLUMN "${column.name.replace(/"/g, '""')}"`);
+          }
           this.db.exec(
             `INSERT INTO meta_instance_upstream_config_rebuild (${targetColumns})
              SELECT ${copiedColumns} FROM meta_instance_upstream_config`,
@@ -3106,6 +3165,37 @@ export class SqliteMetadataStore implements IMetadataStore {
     };
   }
 
+  insertDecisionRecord(record: DecisionRecord): void {
+    this.run(
+      `INSERT INTO meta_decision_records
+         (record_id, feature, provider, model, model_version, question_version,
+          status, error_reason, choice, probability, evidence_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      record.record_id, record.feature, record.provider, record.model, record.model_version,
+      record.question_version, record.status, record.error_reason, record.choice,
+      record.probability, JSON.stringify(record.evidence), record.created_at,
+    );
+  }
+
+  listDecisionRecords(query: ListDecisionRecordsQuery): DecisionRecord[] {
+    const where = query.feature === undefined ? "" : "WHERE feature = ?";
+    const params: Array<string | number> = query.feature === undefined ? [] : [query.feature];
+    return this.all<Row>(
+      `SELECT * FROM meta_decision_records ${where}
+       ORDER BY created_at DESC, record_id ASC LIMIT ? OFFSET ?`,
+      ...params, query.limit, query.offset,
+    ).map((row) => {
+      const r = row as Record<string, unknown>;
+      return {
+        record_id: String(r.record_id), feature: String(r.feature), provider: String(r.provider),
+        model: String(r.model), model_version: String(r.model_version), question_version: String(r.question_version),
+        status: r.status === "ok" ? "ok" : "error", error_reason: String(r.error_reason), choice: String(r.choice),
+        probability: typeof r.probability === "number" ? r.probability : null,
+        evidence: JSON.parse(String(r.evidence_json)) as Record<string, string>, created_at: String(r.created_at),
+      };
+    });
+  }
+
   // ── InstanceUpstreamConfig (v2 模型组) ─────────────────────────────────
   //
   // 所有写入方法都用 withImmediateTx 包裹,拿 RESERVED lock 后:
@@ -3185,7 +3275,7 @@ export class SqliteMetadataStore implements IMetadataStore {
         this.run(
           `INSERT INTO meta_instance_upstream_config
             (group_id, group_type, name, agents, enabled, mode, base_url, api_key, model_id, embedding_dimensions, description, version, supported_agents_snapshot, created_at, updated_at)
-           VALUES (?, 'default', ?, ?, 1, 'official', '', '', '', '', 1, ?, ?, ?)`,
+           VALUES (?, 'default', ?, ?, 1, 'official', '', '', '', 0, '', 1, ?, ?, ?)`,
           this.newGroupId("default"),
           DEFAULT_GROUP_NAME,
           JSON.stringify(agentsList),
@@ -3301,21 +3391,21 @@ export class SqliteMetadataStore implements IMetadataStore {
 
     return this.withImmediateTx(() => {
       // 1. 单例约束(default / extraction 只能一行)
-      if (input.group_type === "default" || input.group_type === "extraction" || input.group_type === "embedding") {
+      if (input.group_type === "default" || input.group_type === "extraction" || input.group_type === "embedding" || input.group_type === "decision") {
         const existing = this.get(
           "SELECT group_id FROM meta_instance_upstream_config WHERE group_type = ? LIMIT 1",
           input.group_type,
         );
         if (existing) {
           throw new InstanceUpstreamWriteConflictError(
-            input.group_type === "default" ? "default_already_exists" : input.group_type === "extraction" ? "extraction_already_exists" : "embedding_already_exists",
+            SINGLETON_EXISTS_REASON[input.group_type as "default" | "extraction" | "embedding" | "decision"],
             `${input.group_type} group already exists in this instance`,
           );
         }
       }
 
       // 2. agents 全域唯一校验(仅 default/custom 参与)
-      if (input.group_type !== "extraction" && input.group_type !== "embedding") {
+      if (input.group_type !== "extraction" && input.group_type !== "embedding" && input.group_type !== "decision") {
         this.assertAgentsNotOverlap(agents, null, scope);
       }
 
@@ -3757,7 +3847,7 @@ export class SqliteMetadataStore implements IMetadataStore {
 
   /** 生成 group_id:default→dflt-<r> / custom→grp-<r> / extraction→ext-<r>。 */
   private newGroupId(gt: GroupType): string {
-    const prefix = gt === "default" ? "dflt" : gt === "extraction" ? "ext" : gt === "embedding" ? "emb" : "grp";
+    const prefix = gt === "default" ? "dflt" : gt === "extraction" ? "ext" : gt === "embedding" ? "emb" : gt === "decision" ? "dec" : "grp";
     return generateId(prefix);
   }
 
