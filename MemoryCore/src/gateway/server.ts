@@ -2252,7 +2252,6 @@ export class TdaiGateway {
         topic: this.config.observability.kafka.topic,
         enabled: this.config.observability.kafka.enabled,
       },
-      resolveEmbeddingConfig: async (instanceId) => (await this.ensureMetadataService(instanceId)).getEmbeddingRuntimeConfig(),
       logger: this.logger,
     });
     this.logger.info(`Instance Config Provider + Store Pool initialized (mode=${this.config.deployMode})`);
