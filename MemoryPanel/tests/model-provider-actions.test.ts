@@ -13,6 +13,11 @@ const SOURCE_ACTIONS = [
   'instance-upstream/groups/source-refresh',
   'instance-upstream/client-sources/list',
   'instance-upstream/client-sources/update',
+  'instance-upstream/decision/get',
+  'instance-upstream/decision/create',
+  'instance-upstream/decision/update',
+  'instance-upstream/decision/toggle',
+  'instance-upstream/decision/delete',
 ];
 
 describe('model provider panel actions', () => {

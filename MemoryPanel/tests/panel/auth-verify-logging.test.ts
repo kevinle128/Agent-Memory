@@ -62,6 +62,8 @@ describe('kernel call logging', () => {
     'user-key/reveal',
     'instance-upstream/groups/create',
     'instance-upstream/groups/update',
+    'instance-upstream/decision/create',
+    'instance-upstream/decision/update',
     'webhook/register',
   ]) {
     it(`keeps the body of ${action}, which carries a key, out of the logs`, async () => {
