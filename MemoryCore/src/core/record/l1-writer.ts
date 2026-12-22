@@ -145,6 +145,12 @@ export interface DedupDecision {
   merged_priority?: number;
   /** Union of all related timestamps (for update/merge) */
   merged_timestamps?: string[];
+  /** Skip only, for the run log: the candidate that says the same. Storing and deleting never read it. */
+  same_as?: { id: string; text: string };
+  /** Skip without `same_as`, for the run log: the candidates of this memory. */
+  candidates?: Array<{ id: string; text: string }>;
+  /** Set when the memory was not compared with old memories. */
+  comparison?: "failed" | "not_run";
 }
 
 const TAG = "[memory-tdai][l1-writer]";

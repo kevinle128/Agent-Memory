@@ -82,11 +82,12 @@ export async function batchDedup(params: {
     return [];
   }
 
-  const storeAll = () =>
+  const storeAll = (comparison?: DedupDecision["comparison"]): DedupDecision[] =>
     memories.map((m) => ({
       record_id: m.record_id,
-      action: "store" as const,
+      action: "store",
       target_ids: [],
+      ...(comparison ? { comparison } : {}),
     }));
 
   // Determine what recall capabilities are available
@@ -102,7 +103,7 @@ export async function batchDedup(params: {
   // Fast path: no recall capability at all → skip dedup
   if (!hasVectorData && !hasFts && !nativeHybrid) {
     logger?.debug?.(`${TAG} No vector data and no FTS available, skipping conflict detection for ${memories.length} memories`);
-    return storeAll();
+    return storeAll("not_run");
   }
 
   // D8: a keyword-only backend (e.g. Mongo/mongot BM25) reports vectorSearch=false
@@ -120,14 +121,14 @@ export async function batchDedup(params: {
   // (vectorCapable=false) or a Noop embedding service degrades to the FTS leg
   // inside the shared helper; vector failures are non-fatal there.
   logger?.debug?.(`${TAG} Using hybrid candidate recall (topK=${topK})`);
-  const matches = await findCandidates(memories, vectorStore!, vectorCapable ? embeddingService : undefined, topK, logger, params.embeddingTimeoutMs, filter, hasVectorData);
+  const { matches, searched } = await findCandidates(memories, vectorStore!, vectorCapable ? embeddingService : undefined, topK, logger, params.embeddingTimeoutMs, filter, hasVectorData);
 
   // Check if any memory has candidates
   const hasAnyCandidates = matches.some((m) => m.candidates.length > 0);
 
   if (!hasAnyCandidates) {
     logger?.debug?.(`${TAG} No similar records found for any memory, all will be stored`);
-    return storeAll();
+    return storeAll(searched ? undefined : "not_run");
   }
 
   // Phase 2: Batch LLM judgment
@@ -185,17 +186,13 @@ async function runLlmJudgment(
       });
     }
 
-    const decisions = parseBatchResult(result, memories, logger);
-    return decisions;
+    const candidates = new Map(matches.map((m) => [m.newMemory.record_id, m.candidates]));
+    return parseBatchResult(result, memories, candidates, logger);
   } catch (err) {
     logger?.warn?.(
       `${TAG} Batch conflict detection failed, defaulting all to store: ${err instanceof Error ? err.message : String(err)}`,
     );
-    return memories.map((m) => ({
-      record_id: m.record_id,
-      action: "store" as const,
-      target_ids: [],
-    }));
+    return fallbackStoreAll(memories);
   }
 }
 
@@ -236,7 +233,7 @@ async function findCandidates(
   embeddingTimeoutMs: number | undefined,
   filter: IsolationFilter | undefined,
   hasVectorData: boolean,
-): Promise<CandidateMatch[]> {
+): Promise<{ matches: CandidateMatch[]; searched: boolean }> {
   const newRecordIds = new Set(memories.map((m) => m.record_id));
   const nativeHybrid = !!(
     typeof vectorStore.getCapabilities === "function" &&
@@ -266,6 +263,7 @@ async function findCandidates(
 
   const recallTopK = topK + memories.length;
   const matches: CandidateMatch[] = [];
+  let searched = false;
 
   for (let i = 0; i < memories.length; i++) {
     const mem = memories[i];
@@ -281,6 +279,8 @@ async function findCandidates(
       logTag: TAG,
     });
 
+    if (recalled.strategy !== "none") searched = true;
+
     const candidates: MemoryRecord[] = recalled.hits
       .filter((r) => !newRecordIds.has(r.record_id))
       .slice(0, topK)
@@ -293,7 +293,7 @@ async function findCandidates(
     `${TAG} Candidate recall: ${matches.map((m) => `${m.newMemory.record_id}→${m.candidates.length}`).join(", ")}`,
   );
 
-  return matches;
+  return { matches, searched };
 }
 
 // ============================
@@ -310,6 +310,7 @@ const VALID_TYPES: MemoryType[] = ["persona", "episodic", "instruction", "work_f
 function parseBatchResult(
   raw: string,
   memories: Array<ExtractedMemory & { record_id: string }>,
+  candidatesById: Map<string, MemoryRecord[]>,
   logger?: Logger,
 ): DedupDecision[] {
   try {
@@ -380,6 +381,10 @@ function parseBatchResult(
         logger?.warn?.(`${TAG} Invalid action "${action}" for record ${recordId}, defaulting to store`);
       }
 
+      // For the run log only: which candidate the model says is the same.
+      const candidates = (candidatesById.get(recordId) ?? []).map((c) => ({ id: c.id, text: c.content }));
+      const sameAs = action === "skip" ? candidates.find((c) => c.id === d.same_as) : undefined;
+
       decisions.push({
         record_id: recordId,
         action: validActions.includes(action) ? (action as DedupDecision["action"]) : "store",
@@ -388,6 +393,8 @@ function parseBatchResult(
         merged_type: VALID_TYPES.includes(d.merged_type as MemoryType) ? (d.merged_type as MemoryType) : undefined,
         merged_priority: typeof d.merged_priority === "number" ? d.merged_priority : undefined,
         merged_timestamps: Array.isArray(d.merged_timestamps) ? d.merged_timestamps.map(String) : undefined,
+        ...(validActions.includes(action) ? {} : { comparison: "failed" as const }),
+        ...(sameAs ? { same_as: sameAs } : action === "skip" && candidates.length > 0 ? { candidates } : {}),
       });
     }
 
@@ -400,6 +407,7 @@ function parseBatchResult(
           record_id: mem.record_id,
           action: "store",
           target_ids: [],
+          ...(candidatesById.get(mem.record_id)?.length ? { comparison: "failed" as const } : {}),
         });
       }
     }
@@ -419,5 +427,6 @@ function fallbackStoreAll(memories: Array<ExtractedMemory & { record_id: string 
     record_id: m.record_id,
     action: "store" as const,
     target_ids: [],
+    comparison: "failed" as const,
   }));
 }

@@ -47,7 +47,7 @@ v3 接口按鉴权方式分四层（均需 `Authorization: Bearer <KERNEL_AUTH_T
 
 | 层 | 路由范围 | 额外鉴权 |
 |---|---|---|
-| 数据面 | `/v3/conversation·atomic·scenario·core/*`、`/v3/session/add`、`/v3/skill/*`、`/v3/knowledge/*`、`/v3/chat-memory/*`、`/v3/memory-prompt/*`、`/v3/memory-generation-log/*`、`/v3/llm-call/*`、`/v3/persona/*` | `x-tdai-service-id`（实例 ID） |
+| 数据面 | `/v3/conversation·atomic·scenario·core/*`、`/v3/session/add`、`/v3/skill/*`、`/v3/knowledge/*`、`/v3/chat-memory/*`、`/v3/memory-prompt/*`、`/v3/memory-generation-log/*`、`/v3/session-history/*`、`/v3/llm-call/*`、`/v3/persona/*` | `x-tdai-service-id`（实例 ID） |
 | 元数据面 | `/v3/meta/*` | `x-tdai-service-id` + `x-tdai-user-key`（用户 key，`auth/verify` 免 user-key） |
 | 内部运维面 | `/v3/internal/meta/*` | 仅 Bearer，**不解析** user-key |
 | 实例销毁 | `/v3/instance/destroy` | 仅 Bearer apiKey（v1 风格，运维接口） |
@@ -90,12 +90,13 @@ v3 接口按鉴权方式分四层（均需 `Authorization: Bearer <KERNEL_AUTH_T
 | Chat-Memory | 1 | `/v3/chat-memory/*` |
 | Memory-Prompt | 7 | `/v3/memory-prompt/*` |
 | Memory-Generation-Log | 2 | `/v3/memory-generation-log/*` |
+| Session-History | 2 | `/v3/session-history/*` |
 | LLM-Call 日志 + Persona 重生成 | 3 | `/v3/llm-call/*`、`/v3/persona/*` |
 | Meta 元数据 | 55 | `/v3/meta/*` |
 | Internal Meta | 4 | `/v3/internal/meta/*` |
 | Instance Destroy | 1 | `/v3/instance/destroy` |
 
-**合计 112 个接口。**
+**合计 114 个接口。**
 
 ---
 
@@ -600,7 +601,9 @@ Hub 渲染 skill 所需的实例设置。**响应** `data`：`{ prompt_mode: "co
 
 待审批提案列表（新到旧）。
 
-**请求体**：`team_id`、`agent_id?`、`skill_id?`、`status?`(`pending`\|`approved`\|`rejected`\|`stale`\|`expired` 数组)、`pagination?`。
+**请求体**：`team_id`、`agent_id?`、`skill_id?`、`source_session_id?`、`status?`(`pending`\|`approved`\|`rejected`\|`stale`\|`expired` 数组)、`pagination?`。
+
+`source_session_id` returns only the proposals made from that session. The vector database skill store cannot filter by it and answers `501`.
 
 **响应** `data`：`{ items: Proposal[], total }`。`Proposal`：`proposal_id`、`team_id`、`owner_agent_id`、`skill_id`、`skill_name`、`base_version`、`proposed_content`、`proposed_description`、`proposed_files`(`{ write, remove }`)、`change_reason`、`change_summary`、`source_session_id`、`created_by`、`status`、`created_at_ms`、`decided_at_ms`、`decided_by`、`result_version`。
 
@@ -935,6 +938,8 @@ upsert 知识明细（幂等）。
 
 **响应** `data`：日志对象。
 
+An L1 log can have `decisions`, one entry for each memory that the run extracted: `text`, `type`, `action` (`store`, `update`, `merge`, `skip`), `source_message_ids`, `old_memories` (id and text of the replaced memories), `stored_memory_id`, `same_as` and `candidates` (for a skip), and `comparison` (`failed` or `not_run`, when the run did not compare the memory with old memories). An L2 or L3 log can have `added_lines`: for each document that the run changed, the lines that were not in the text before the run. The META header of a topic document does not count: a topic with a change only in its header has no entry. Old logs do not have these fields.
+
 **错误**：`404`(MEMORY_GENERATION_LOG_NOT_FOUND)、`503`。
 
 ---
@@ -1026,6 +1031,36 @@ upsert 知识明细（幂等）。
 **错误**：`400`、`409`(PERSONA_REGENERATION_BUSY)、`429`(额度用尽)、`503`(锁后端或 L3 运行器不可用)。
 
 ---
+
+## 3.6B Session-History (2)
+
+What one session gave to memory. For the Panel. Both routes use `POST` and need `team_id`. Only the SQLite store serves them; another store answers `501`. A step that ran before this version has no record.
+
+### POST /v3/session-history/list
+
+Sessions of the team, newest `last_ts` first. The list never has the session `default`.
+
+**Body:** `team_id`, `user_id?`, `session_id_contains?` (part of a session id; `%` and `_` are plain characters), `time_start?`, `time_end?` (ISO 8601), `limit?` (default 20, maximum 100), `offset?`.
+
+**`data`:** `{ sessions: [{ session_id, user_id, agent_id, first_user_message, first_ts, last_ts, message_count, l1_count, has_failed_run }] }`.
+
+The list covers the whole history. The next page starts at `offset` plus the number of rows received. A page with fewer rows than `limit` means that no older session exists. A session that gets a new message between two pages moves the rows, so one row can come twice. With a time range, `first_user_message`, `first_ts`, `last_ts` and `message_count` cover the messages in the range only.
+
+### POST /v3/session-history/get
+
+**Body:** `team_id`, `user_id`, `agent_id`, `session_id`.
+
+**`data`:**
+
+| Field | Content |
+|---|---|
+| `l1_records` | The L1 memories of the session, as in `atomic/query`, plus `source_positions`: the 1-based places of the source messages in the ascending order of `conversation/query`. A source message that the session no longer has is left out |
+| `l1_runs` | L1 generation logs. Each decision also has `source_positions`, by the same rule, so a memory that was skipped, not stored or replaced has its place too |
+| `l2_runs` | L2 generation logs that read memories of this session, plus `session_count` (sessions that the run read) and `documents` (`record_id`, `filename`, `content`) for the topics that the run changed |
+| `l3_run` | The first L3 log of the team and agent after an L2 run of this session, with the profile in `documents`; `null` when there is none |
+| `recording_since` | Time of the oldest recorded run of the team; `null` when the team has none |
+
+A document that no longer exists has `record_id` only. L0 messages come from `conversation/query`.
 
 ## 3.7 Meta 元数据（55）
 
@@ -1489,6 +1524,7 @@ Core reads `TDAI_METADATA_DEFAULT_TEAM_NAME` from its own process environment, n
 | 42201 | SKILL_NAME_DUPLICATE | 重名 |
 | 42202 | SKILL_PATCH_NOT_UNIQUE | patch 不唯一 |
 | 42203 | SKILL_FRONTMATTER_INVALID | frontmatter 非法 |
+| 501 | SKILL_FILTER_UNSUPPORTED | The store cannot filter proposals by `source_session_id` |
 | 4291 | — | 配额超限（memory limit exceeded） |
 | 50001 | 其他 | 内部错误 |
 | 50301 | STORAGE_NOT_FOUND | 存储/版本目录 GC 缺失 |

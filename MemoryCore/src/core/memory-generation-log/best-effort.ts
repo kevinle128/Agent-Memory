@@ -13,8 +13,10 @@ export async function writeGenerationProvenanceBestEffort(params: {
   logger?: Logger;
   writeLog: () => Promise<void>;
   writeRefs?: () => Promise<void>;
+  /** Index from session to this run. */
+  writeSessions?: () => Promise<void>;
 }): Promise<void> {
-  const { layer, logger, writeLog, writeRefs } = params;
+  const { layer, logger, writeLog, writeRefs, writeSessions } = params;
   try {
     await writeLog();
   } catch (error) {
@@ -24,12 +26,14 @@ export async function writeGenerationProvenanceBestEffort(params: {
     return;
   }
 
-  if (!writeRefs) return;
-  try {
-    await writeRefs();
-  } catch (error) {
-    logger?.warn?.(
-      `[memory-generation-log] ${layer} reference write failed; memory generation remains successful: ${error instanceof Error ? error.message : String(error)}`,
-    );
+  for (const [name, write] of [["reference", writeRefs], ["session index", writeSessions]] as const) {
+    if (!write) continue;
+    try {
+      await write();
+    } catch (error) {
+      logger?.warn?.(
+        `[memory-generation-log] ${layer} ${name} write failed; memory generation remains successful: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
   }
 }

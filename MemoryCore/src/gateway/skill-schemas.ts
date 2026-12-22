@@ -300,6 +300,8 @@ export const proposalsListRequestSchema = z.object({
   team_id: z.string().min(1),
   skill_id: z.string().min(1).optional(),
   status: z.array(z.enum(["pending", "approved", "rejected", "stale", "expired"])).min(1).optional(),
+  /** Only the proposals that came from this session. */
+  source_session_id: z.string().min(1).max(128).optional(),
   pagination: paginationSchema.optional(),
 }).superRefine(refineAgentNeedsTeam);
 

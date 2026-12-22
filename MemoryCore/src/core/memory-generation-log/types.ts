@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { MemoryPromptSource } from "../memory-prompt/types.js";
+import type { DedupAction, MemoryType } from "../record/l1-writer.js";
 
 export type MemoryGenerationLayer = "l1" | "l2" | "l3";
 export type MemoryGenerationStatus = "succeeded" | "failed";
@@ -50,6 +51,77 @@ export interface MemoryGenerationLog {
   empty_reason?: string;
   /** Result of the user-global scope check of an L3 run; absent for other runs. */
   scope_check?: MemoryGenerationScopeCheck;
+  /** L1 runs: one entry for each extracted memory. Absent in other layers and in older logs. */
+  decisions?: MemoryGenerationDecision[];
+  /**
+   * L2 and L3 runs: for each output document (key: `record_id` of `output_refs`),
+   * the lines that are in the new text and not in the text before the run.
+   * The META header of a topic document is not part of its text.
+   * Absent in L1 logs and in older logs.
+   */
+  added_lines?: Record<string, string[]>;
+}
+
+/** What an L1 run did with one extracted memory. */
+export interface MemoryGenerationDecision {
+  /** Text of the extracted memory, before a merge with old memories. */
+  text: string;
+  type: MemoryType;
+  action: DedupAction;
+  /** Memories that an update or a merge replaced. The text is read before the run deletes them. */
+  old_memories: Array<{ id: string; text?: string }>;
+  /** Skip only: the candidate that the model named as saying the same. */
+  same_as?: { id: string; text: string };
+  /**
+   * Skip only, when the model named no valid `same_as`: the similar memories
+   * that it compared with. The run does not know which one says the same.
+   */
+  candidates?: Array<{ id: string; text: string }>;
+  /** Absent when the run stored nothing for this memory: a skip, or a failed write. */
+  stored_memory_id?: string;
+  source_message_ids: string[];
+  /**
+   * The memory was stored as new without a comparison: "failed" when the model
+   * gave no usable decision, "not_run" when conflict detection was off or the
+   * store could not search. Neither means that no similar memory exists.
+   * Absent: the comparison ran.
+   */
+  comparison?: "failed" | "not_run";
+}
+
+/** One row of the index from a session to the memory runs that read it. */
+export interface MemoryGenerationSessionRow {
+  log_id: string;
+  log_key: string;
+  /** Empty for an L3 run: its input is all topics of the scope. */
+  session_id: string;
+  team_id: string;
+  user_id: string;
+  agent_id: string;
+  layer: MemoryGenerationLayer;
+  status: MemoryGenerationStatus;
+  /** Time the run finished (epoch ms). */
+  time_ms: number;
+}
+
+/** The index rows of one run log: one row for each session. Without `sessions`, the session of the log. */
+export function generationSessionRows(
+  log: MemoryGenerationLog,
+  key: string,
+  sessions: ReadonlyArray<{ sessionId?: string; userId?: string }> = [{ sessionId: log.session_id, userId: log.user_id }],
+): MemoryGenerationSessionRow[] {
+  const bySession = new Map(sessions.map((s) => [s.sessionId ?? "", s.userId ?? ""]));
+  return [...bySession].map(([sessionId, userId]) => ({
+    log_id: log.log_id,
+    log_key: key,
+    session_id: sessionId,
+    team_id: log.team_id ?? "",
+    user_id: userId,
+    agent_id: log.agent_id ?? "",
+    layer: log.layer,
+    status: log.status,
+    time_ms: log.finished_at_ms,
+  }));
 }
 
 export interface MemoryGenerationScopeCheck {

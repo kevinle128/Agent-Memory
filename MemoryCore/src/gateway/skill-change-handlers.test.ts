@@ -7,6 +7,7 @@ import {
   skillMd,
   type SkillHarness,
 } from "../core/skill/__contract__/skill-core-harness.js";
+import { TcvdbSkillStore } from "../core/store/tcvdb/skill-store.js";
 import {
   handleCreate,
   handleProposalApprove,
@@ -227,6 +228,32 @@ describe("proposals", () => {
     expect((other.data as { total: number }).total).toBe(0);
     const approved = await handleProposalsList({ team_id: IDS.team_id, status: ["approved"] }, auth, "r", deps());
     expect((approved.data as { total: number }).total).toBe(0);
+  });
+
+  it("lists only the proposals of one source session", async () => {
+    h = createSkillHarness({ mode: "code" });
+    const g = await createGlobal();
+    for (const source_session_id of ["session-7", "session-8"]) {
+      await h.store.insertProposal({
+        proposal_id: `prp-${source_session_id}`, team_id: IDS.team_id, owner_agent_id: IDS.agent_id, skill_id: g.skill_id,
+        skill_name: "team-rules", base_version: 1, proposed_content: skillMd("team-rules", "New."), proposed_description: "d",
+        proposed_files: { write: [], remove: [] }, change_reason: "r", change_summary: ["s"], source_session_id,
+        created_by: "", status: "pending", created_at_ms: Date.now(), decided_at_ms: 0, decided_by: "", result_version: 0,
+      });
+    }
+
+    const res = await handleProposalsList({ team_id: IDS.team_id, source_session_id: "session-7" }, auth, "r", deps());
+
+    expect(res.data).toMatchObject({ total: 1, items: [{ proposal_id: "prp-session-7" }] });
+  });
+
+  it("answers 501, not every proposal, for a store that cannot filter by source session", async () => {
+    h = createSkillHarness({ mode: "code" });
+    h.store.listProposals = (opts) => TcvdbSkillStore.prototype.listProposals.call({} as TcvdbSkillStore, opts);
+
+    const res = await handleProposalsList({ team_id: IDS.team_id, source_session_id: "session-7" }, auth, "r", deps());
+
+    expect(res.code).toBe(501);
   });
 
   it("approve applies and answers with the new version", async () => {

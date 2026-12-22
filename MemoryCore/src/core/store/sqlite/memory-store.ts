@@ -43,6 +43,9 @@ import type {
   L0PaginatedResult,
   L0SessionListFilter,
   L0SessionListResult,
+  SessionHistoryListFilter,
+  SessionHistorySummary,
+  SessionKey,
   L0SessionSummary,
   L1CountFilter,
   L1PaginatedFilter,
@@ -77,6 +80,7 @@ import {
   buildMemoryGenerationRefId,
   type MemoryGenerationLayer,
   type MemoryGenerationRefRecord,
+  type MemoryGenerationSessionRow,
 } from "../../memory-generation-log/types.js";
 
 import type {
@@ -261,6 +265,16 @@ export interface L0FtsSearchResult {
 // ============================
 // VectorStore class
 // ============================
+
+/** The plain session history list looks for its page in the newest messages first. */
+const SESSION_HISTORY_FIRST_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+
+/**
+ * The run rows of one session. Bind session, team, user, agent. The "+" signs
+ * keep SQLite on the (team, session, time) index: the other index would read
+ * every row of the user and agent.
+ */
+const SESSION_ROWS_WHERE = "session_id = ? AND team_id = ? AND +user_id = ? AND +agent_id = ?";
 
 export class VectorStore implements IMemoryStore {
   private db: DatabaseSync;
@@ -1009,6 +1023,23 @@ export class VectorStore implements IMemoryStore {
       );
       CREATE INDEX IF NOT EXISTS idx_memory_generation_refs_memory
         ON memory_generation_refs(layer, memory_id);
+
+      CREATE TABLE IF NOT EXISTS memory_generation_sessions (
+        log_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        team_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        layer TEXT NOT NULL CHECK (layer IN ('l1','l2','l3')),
+        status TEXT NOT NULL,
+        time_ms INTEGER NOT NULL,
+        log_key TEXT NOT NULL,
+        PRIMARY KEY (log_id, session_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_memory_generation_sessions_session
+        ON memory_generation_sessions(team_id, session_id, time_ms);
+      CREATE INDEX IF NOT EXISTS idx_memory_generation_sessions_scope
+        ON memory_generation_sessions(team_id, user_id, agent_id, layer, time_ms);
 
       CREATE TABLE IF NOT EXISTS llm_calls (
         id TEXT PRIMARY KEY,
@@ -2828,6 +2859,167 @@ export class VectorStore implements IMemoryStore {
       this.logger?.warn(`[sqlite] listL0Sessions failed: ${err instanceof Error ? err.message : String(err)}`);
       return { sessions: [], total: 0 };
     }
+  }
+
+  // ── Session history (`/v3/session-history/*`) ─────────────
+
+  upsertMemoryGenerationSessions(rows: MemoryGenerationSessionRow[]): void {
+    const stmt = this.db.prepare(`
+      INSERT OR REPLACE INTO memory_generation_sessions
+        (log_id, session_id, team_id, user_id, agent_id, layer, status, time_ms, log_key)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const r of rows) {
+        stmt.run(r.log_id, r.session_id, r.team_id, r.user_id, r.agent_id, r.layer, r.status, r.time_ms, r.log_key);
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  // The session history reads do not turn an error into an empty result: the
+  // page would then say that a session has no record.
+
+  listSessionHistory(filter: SessionHistoryListFilter): SessionHistorySummary[] {
+    // "default" is the id of messages that have no session.
+    const conditions = ["team_id = ?", "session_id NOT IN ('', 'default')"];
+    const params: SQLInputValue[] = [filter.teamId];
+    if (filter.userId !== undefined) {
+      conditions.push("user_id = ?");
+      params.push(filter.userId);
+    }
+    if (filter.sessionIdContains !== undefined) {
+      // instr, not LIKE: "%" and "_" in the search text are plain characters.
+      conditions.push("instr(session_id, ?) > 0");
+      params.push(filter.sessionIdContains);
+    }
+    const range: string[] = [];
+    const rangeParams: number[] = [];
+    if (filter.timeStartMs !== undefined) {
+      range.push(" AND timestamp >= ?");
+      rangeParams.push(filter.timeStartMs);
+    }
+    if (filter.timeEndMs !== undefined) {
+      range.push(" AND timestamp <= ?");
+      rangeParams.push(filter.timeEndMs);
+    }
+    const inRange = range.join("");
+    const page = (since?: number) =>
+      this.db
+        .prepare(
+          // The window read names the time index: SQLite would else read every
+          // message of the team, however old.
+          `SELECT session_id, user_id, agent_id, MAX(timestamp) AS last_ts
+           FROM l0_conversations ${since === undefined ? "" : "INDEXED BY idx_l0_timestamp "}WHERE ${conditions.join(" AND ")}${inRange}${since === undefined ? "" : " AND timestamp >= ?"}
+           GROUP BY session_id, user_id, agent_id
+           ORDER BY last_ts DESC, session_id ASC, user_id ASC, agent_id ASC
+           LIMIT ? OFFSET ?`,
+        )
+        .all(...params, ...rangeParams, ...(since === undefined ? [] : [since]), filter.limit, filter.offset) as Array<{
+          session_id: string;
+          user_id: string;
+          agent_id: string;
+          last_ts: number;
+        }>;
+
+    // The plain list reads the newest messages first: the sessions with a
+    // message in this window are the start of the full order, so a full page
+    // from the window is the same page as from the whole history.
+    let groups = filter.userId === undefined && filter.sessionIdContains === undefined && range.length === 0
+      ? page(Date.now() - SESSION_HISTORY_FIRST_WINDOW_MS)
+      : [];
+    if (groups.length < filter.limit) groups = page();
+
+    // The other values are read for the sessions of this page only.
+    const sessionWhere = "session_id = ? AND team_id = ? AND user_id = ? AND agent_id = ?";
+    const totals = this.db.prepare(
+      `SELECT MIN(timestamp) AS first_ts, COUNT(*) AS message_count FROM l0_conversations WHERE ${sessionWhere}${inRange}`,
+    );
+    const firstUser = this.db.prepare(
+      `SELECT substr(message_text, 1, ${L0_SESSION_PREVIEW_CHARS}) AS text FROM l0_conversations
+       WHERE ${sessionWhere} AND role = 'user'${inRange}
+       ORDER BY timestamp ASC, recorded_at ASC LIMIT 1`,
+    );
+    const l1Count = this.db.prepare(`SELECT COUNT(*) AS n FROM l1_records WHERE ${sessionWhere}`);
+    const failed = this.db.prepare(
+      `SELECT 1 FROM memory_generation_sessions WHERE ${SESSION_ROWS_WHERE} AND status = 'failed' LIMIT 1`,
+    );
+    return groups.map((g) => {
+      const ids = [g.session_id, filter.teamId, g.user_id, g.agent_id];
+      const total = totals.get(...ids, ...rangeParams) as { first_ts: number; message_count: number };
+      const l3 = this.querySessionHistoryL3Run({
+        teamId: filter.teamId, userId: g.user_id, agentId: g.agent_id, sessionId: g.session_id,
+      });
+      return {
+        session_id: g.session_id,
+        user_id: g.user_id,
+        agent_id: g.agent_id,
+        first_user_message: (firstUser.get(...ids, ...rangeParams) as { text: string } | undefined)?.text ?? "",
+        first_ts: Number(total.first_ts),
+        last_ts: Number(g.last_ts),
+        message_count: Number(total.message_count),
+        l1_count: Number((l1Count.get(...ids) as { n: number }).n),
+        has_failed_run: failed.get(...ids) !== undefined || l3?.status === "failed",
+      };
+    });
+  }
+
+  querySessionMessageIds(key: SessionKey): string[] {
+    // The same order as the ascending order of queryL0Paginated.
+    const rows = this.db
+      .prepare(
+        `SELECT record_id FROM l0_conversations
+         WHERE session_id = ? AND team_id = ? AND user_id = ? AND agent_id = ?
+         ORDER BY timestamp ASC, recorded_at ASC, rowid ASC`,
+      )
+      .all(key.sessionId, key.teamId, key.userId, key.agentId) as Array<{ record_id: string }>;
+    return rows.map((r) => r.record_id);
+  }
+
+  querySessionHistoryRuns(key: SessionKey): Array<MemoryGenerationSessionRow & { session_count: number }> {
+    return this.db
+      .prepare(
+        `SELECT *, (SELECT COUNT(*) FROM memory_generation_sessions AS o WHERE o.log_id = r.log_id) AS session_count
+         FROM memory_generation_sessions AS r
+         WHERE ${SESSION_ROWS_WHERE} AND layer IN ('l1','l2')
+         ORDER BY time_ms ASC, log_id ASC`,
+      )
+      .all(key.sessionId, key.teamId, key.userId, key.agentId) as unknown as Array<
+        MemoryGenerationSessionRow & { session_count: number }
+      >;
+  }
+
+  querySessionHistoryL3Run(key: SessionKey): MemoryGenerationSessionRow | null {
+    const l2 = this.db
+      .prepare(
+        `SELECT time_ms FROM memory_generation_sessions
+         WHERE ${SESSION_ROWS_WHERE} AND layer = 'l2'
+         ORDER BY time_ms ASC LIMIT 1`,
+      )
+      .get(key.sessionId, key.teamId, key.userId, key.agentId) as { time_ms: number } | undefined;
+    if (!l2) return null;
+    // An L3 run belongs to the team and agent, not to a user: its user is empty.
+    return (this.db
+      .prepare(
+        `SELECT * FROM memory_generation_sessions
+         WHERE team_id = ? AND user_id = '' AND agent_id = ? AND layer = 'l3' AND time_ms >= ?
+         ORDER BY time_ms ASC LIMIT 1`,
+      )
+      .get(key.teamId, key.agentId, l2.time_ms) as unknown as MemoryGenerationSessionRow | undefined) ?? null;
+  }
+
+  getSessionHistoryStartMs(teamId: string): number | null {
+    // No record of the team exists before its oldest row, so "no record before
+    // this date" stays true for a team that had no run for days after the
+    // table was created. The search reads the index entries of this team only.
+    const row = this.db
+      .prepare("SELECT MIN(time_ms) AS ms FROM memory_generation_sessions WHERE team_id = ?")
+      .get(teamId) as { ms: number | null } | undefined;
+    return row?.ms ?? null;
   }
 
   /** WHERE clause for the L0 session, scope and message-time filters. */

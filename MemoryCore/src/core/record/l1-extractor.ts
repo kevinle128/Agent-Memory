@@ -41,6 +41,8 @@ import {
 import { generationLogErrorText, writeGenerationProvenanceBestEffort } from "../memory-generation-log/best-effort.js";
 import {
   buildMemoryGenerationRefId,
+  generationSessionRows,
+  type MemoryGenerationDecision,
   type MemoryGenerationLog,
 } from "../memory-generation-log/types.js";
 import { classifyLlmError } from "../report/llm-error-classifier.js";
@@ -183,6 +185,7 @@ export async function extractL1Memories(params: {
     finishedAtMs?: number;
     error?: { code: string; message?: string; kind?: string };
     emptyReason?: string;
+    decisions?: MemoryGenerationDecision[];
     writeRefs?: () => Promise<void>;
   }): Promise<void> => {
     try {
@@ -215,6 +218,7 @@ export async function extractL1Memories(params: {
           ...(run.error.kind ? { error_kind: run.error.kind } : {}),
         } : {}),
         ...(run.emptyReason ? { empty_reason: run.emptyReason } : {}),
+        ...(run.decisions ? { decisions: run.decisions } : {}),
       };
       const logStore = new MemoryGenerationLogStore(
         storage ?? new StorageAdapter(new LocalStorageBackend(baseDir)),
@@ -225,6 +229,11 @@ export async function extractL1Memories(params: {
         logger,
         writeLog: () => logStore.write(log, identity.key),
         writeRefs: run.writeRefs,
+        writeSessions: options.vectorStore?.upsertMemoryGenerationSessions
+          ? async () => {
+              await options.vectorStore!.upsertMemoryGenerationSessions!(generationSessionRows(log, identity.key));
+            }
+          : undefined,
       });
     } catch (err) {
       logger?.warn?.(`${TAG} generation log not written; extraction result is not changed: ${err instanceof Error ? err.message : String(err)}`);
@@ -416,7 +425,32 @@ export async function extractL1Memories(params: {
   }));
 
   // Step 2: Batch Conflict Detection + Write
-  let storedRecords: MemoryRecord[];
+  // Filled as the writes go, so a failed run still says which memories were stored.
+  const storedRecords: MemoryRecord[] = [];
+  let dedupDecisions: DedupDecision[] = [];
+  const oldTexts = new Map<string, string>();
+  const withoutComparison = (comparison: "failed" | "not_run"): DedupDecision[] =>
+    memoriesWithIds.map((m) => ({ record_id: m.record_id, action: "store", target_ids: [], comparison }));
+  const logDecisions = (): MemoryGenerationDecision[] => {
+    const byId = new Map(dedupDecisions.map((d) => [d.record_id, d]));
+    const storedIds = new Set(storedRecords.map((r) => r.id));
+    return memoriesWithIds.map((m) => {
+      const decision = byId.get(m.record_id);
+      const action = decision?.action ?? "store";
+      const replaced = action === "update" || action === "merge" ? decision!.target_ids : [];
+      return {
+        text: m.content,
+        type: m.type,
+        action,
+        old_memories: replaced.map((id) => ({ id, ...(oldTexts.has(id) ? { text: oldTexts.get(id) } : {}) })),
+        ...(decision?.same_as ? { same_as: decision.same_as } : {}),
+        ...(decision?.candidates ? { candidates: decision.candidates } : {}),
+        ...(storedIds.has(m.record_id) ? { stored_memory_id: m.record_id } : {}),
+        source_message_ids: m.source_message_ids,
+        ...(decision?.comparison ? { comparison: decision.comparison } : {}),
+      };
+    });
+  };
   let dedupLatencyMs: number | null = null;
   const generationFinishedAt = Date.now();
   const generationIdentity = buildGenerationLogIdentity(
@@ -472,7 +506,25 @@ export async function extractL1Memories(params: {
           }
         }
 
-        storedRecords = await applyDecisions({
+        dedupDecisions = decisions;
+        // Read the old text now: the writes below delete the replaced records.
+        const replacedIds = decisions
+          .filter((d) => d.action === "update" || d.action === "merge")
+          .flatMap((d) => d.target_ids);
+        if (replacedIds.length > 0 && options.vectorStore) {
+          try {
+            const rows = await options.vectorStore.queryL1Records({
+              recordIds: replacedIds,
+              ...buildDedupScopeFilter(teamId, userId, agentId),
+            });
+            for (const row of rows) oldTexts.set(row.record_id, row.content);
+          } catch (err) {
+            logger?.warn?.(`${TAG} Old memory text not read for the run log: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+
+        await applyDecisions({
+          storedRecords,
           memoriesWithIds,
           decisions,
           baseDir,
@@ -493,14 +545,16 @@ export async function extractL1Memories(params: {
         // would write the memories that applyDecisions already stored.
         if (isL1PersistenceError(err)) throw err;
         logger?.warn?.(`${TAG} Batch dedup failed, storing all as new: ${err instanceof Error ? err.message : String(err)}`);
-        storedRecords = await storeAllDirectly(memoriesWithIds, baseDir, sessionKey, sessionId, taskId, teamId, userId, agentId, logger, options.vectorStore, options.embeddingService, storage);
+        dedupDecisions = withoutComparison("failed");
+        await storeAllDirectly(storedRecords, memoriesWithIds, baseDir, sessionKey, sessionId, taskId, teamId, userId, agentId, logger, options.vectorStore, options.embeddingService, storage);
       }
     } else {
-      storedRecords = await storeAllDirectly(memoriesWithIds, baseDir, sessionKey, sessionId, taskId, teamId, userId, agentId, logger, options.vectorStore, options.embeddingService, storage);
+      dedupDecisions = withoutComparison("not_run");
+      await storeAllDirectly(storedRecords, memoriesWithIds, baseDir, sessionKey, sessionId, taskId, teamId, userId, agentId, logger, options.vectorStore, options.embeddingService, storage);
     }
   } catch (err) {
     if (!isL1PersistenceError(err)) {
-      await writeRunLog({ status: "failed", inputMessages: newMessages, error: { code: "exception", message: generationLogErrorText(err) } });
+      await writeRunLog({ status: "failed", inputMessages: newMessages, error: { code: "exception", message: generationLogErrorText(err) }, decisions: logDecisions() });
       throw err;
     }
     // A memory exists in no store. Report a failure so the caller does not
@@ -508,7 +562,7 @@ export async function extractL1Memories(params: {
     // that were stored before the failure can be written again on retry: a
     // duplicate is better than a loss.
     logger?.warn?.(`${TAG} l1-store-failed sessionKey=${sessionKey} msg=${err.message.slice(0, 200)}`);
-    await writeRunLog({ status: "failed", inputMessages: newMessages, error: { code: "store_failed", message: generationLogErrorText(err) } });
+    await writeRunLog({ status: "failed", inputMessages: newMessages, error: { code: "store_failed", message: generationLogErrorText(err) }, decisions: logDecisions() });
     return {
       success: false,
       extractedCount: extracted.length,
@@ -528,6 +582,7 @@ export async function extractL1Memories(params: {
     inputMessages: newMessages,
     outputIds: storedRecords.map((record) => record.id),
     anchorMemoryId: storedRecords[0]?.id ?? memoriesWithIds[0]?.record_id,
+    decisions: logDecisions(),
     // Dedup can decide that every candidate is a duplicate of a stored memory.
     ...(storedRecords.length === 0 ? { emptyReason: "dedup_skipped_all" } : {}),
     writeRefs: options.vectorStore?.upsertMemoryGenerationRefs && storedRecords.length > 0
@@ -837,6 +892,8 @@ function repairExtractionJson(json: string): string {
  * Apply batch dedup decisions — write memories according to their decisions.
  */
 async function applyDecisions(params: {
+  /** Receives each record as it is stored. */
+  storedRecords: MemoryRecord[];
   memoriesWithIds: Array<ExtractedMemory & { record_id: string }>;
   decisions: DedupDecision[];
   baseDir: string;
@@ -850,9 +907,8 @@ async function applyDecisions(params: {
   vectorStore?: IMemoryStore;
   embeddingService?: EmbeddingService;
   storage?: StorageAdapter;
-}): Promise<MemoryRecord[]> {
-  const { memoriesWithIds, decisions, baseDir, sessionKey, sessionId, taskId, teamId, userId, agentId, logger, vectorStore, embeddingService, storage } = params;
-  const storedRecords: MemoryRecord[] = [];
+}): Promise<void> {
+  const { storedRecords, memoriesWithIds, decisions, baseDir, sessionKey, sessionId, taskId, teamId, userId, agentId, logger, vectorStore, embeddingService, storage } = params;
 
   // Build a map from record_id → decision
   const decisionMap = new Map<string, DedupDecision>();
@@ -896,14 +952,14 @@ async function applyDecisions(params: {
       );
     }
   }
-
-  return storedRecords;
 }
 
 /**
  * Store all memories directly (no dedup).
  */
 async function storeAllDirectly(
+  /** Receives each record as it is stored. */
+  storedRecords: MemoryRecord[],
   memoriesWithIds: Array<ExtractedMemory & { record_id: string }>,
   baseDir: string,
   sessionKey: string,
@@ -916,8 +972,7 @@ async function storeAllDirectly(
   vectorStore?: IMemoryStore,
   embeddingService?: EmbeddingService,
   storage?: StorageAdapter,
-): Promise<MemoryRecord[]> {
-  const storedRecords: MemoryRecord[] = [];
+): Promise<void> {
 
   for (const memoryWithId of memoriesWithIds) {
     try {
@@ -952,8 +1007,6 @@ async function storeAllDirectly(
       );
     }
   }
-
-  return storedRecords;
 }
 
 // ============================
