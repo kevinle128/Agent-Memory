@@ -1082,10 +1082,14 @@ function documentTexts(profiles: ProfileRecord[], layer: "l2" | "l3"): Map<strin
 
 /**
  * For each document whose text a run changed: the lines that the text before
- * the run did not have. A document that only lost text has an empty list.
+ * the run did not have. A document that only lost text, or that the run
+ * deleted, has an empty list.
  */
 function addedLines(before: Map<string, string>, after: Map<string, string>): Record<string, string[]> {
   const added: Record<string, string[]> = {};
+  for (const id of before.keys()) {
+    if (!after.has(id)) added[id] = [];
+  }
   for (const [id, text] of after) {
     const old = before.get(id);
     if (old === text) continue;

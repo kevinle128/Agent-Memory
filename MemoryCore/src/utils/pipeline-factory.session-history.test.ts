@@ -148,6 +148,17 @@ describe("L2 runs", () => {
     expect(Object.values(log!.added_lines!)).toEqual([[]]);
   });
 
+  it("lists a topic that the run deleted, with no added line", async () => {
+    await write("scene_blocks/changed.md", topic("old line"));
+    await write("scene_blocks/gone.md", topic("gone line"));
+    memory("m1", "s1");
+
+    await runL2(writer({ "changed.md": topic("old line\nnew line"), "gone.md": "[DELETED]" }));
+
+    const log = await readLog(store.querySessionHistoryRuns(key("s1"))[0]!.log_key);
+    expect(Object.values(log!.added_lines!).sort()).toEqual([[], ["new line"]]);
+  });
+
   it("records the session rows of an empty run and of a failed run with their status", async () => {
     memory("m1", "s1");
     await runL2(writer({}));
