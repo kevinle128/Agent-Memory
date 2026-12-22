@@ -79,11 +79,18 @@ import {
   teamCatalogRequestListSchema,
   teamCatalogRequestIdBodySchema,
   teamCatalogRequestRejectSchema,
+  teamSkillsListSchema,
+  skillCopyRequestSchema,
+  skillCopyListSchema,
+  skillCopySendSchema,
+  skillCopyGetSchema,
+  skillCopyCloseSchema,
   usageRecordSchema,
   usageListSchema,
 } from "./skill-schemas.js";
 import type { ApiResponseEnvelope, V2AuthContext } from "./v2-schemas.js";
 import { authenticateV3 } from "../metadata/router/auth.js";
+import { SkillCopyError, groupTeamSkills, type SkillCopyRecord } from "../core/skill/skill-copy.js";
 import { SkillApprovalRequiredError, SkillCoreError, type SkillCore } from "../core/skill/skill-core.js";
 import { SkillResourceError } from "../core/skill/skill-resource-store.js";
 import { TeamCatalogError, type TeamCatalogVersionSummary } from "../core/skill/team-catalog.js";
@@ -189,6 +196,10 @@ export interface SkillRouterDeps {
   getAnalyticsChClient?: () => Promise<
     import("./analytics/analytics-ch-client.js").AnalyticsChClient | null
   >;
+  /** Optional. Whether the member's plugin on this machine holds the device channel. Absent means offline. */
+  isMachineOnline?: (userId: string, machineId: string) => boolean;
+  /** Optional. Tells that machine to read its skill copies again. */
+  nudgeMachine?: (userId: string, machineId: string) => void;
 }
 
 // ═════════════════════════════════════════════════════════════════════
@@ -2043,6 +2054,11 @@ type CatalogMeta = {
     userId: string,
     pagination: { limit: number; offset: number },
   ): Promise<{ items: Array<{ team_id: string; status?: string }>; total: number }>;
+  listTeamMembers(
+    teamId: string,
+    pagination: { limit: number; offset: number },
+  ): Promise<{ items: Array<{ user_id: string; status?: string }>; total: number }>;
+  getUserById(userId: string): Promise<{ username?: string; display_name?: string | null } | null>;
 };
 
 async function resolveCatalogUser(
@@ -2602,6 +2618,302 @@ export async function handleUsageList(
 }
 
 // ═════════════════════════════════════════════════════════════════════
+//  Copies of a teammate's skill
+//  A caller sees a skill or a copy only while an active team is shared.
+// ═════════════════════════════════════════════════════════════════════
+
+async function teammateIds(meta: CatalogMeta, userId: string): Promise<string[]> {
+  const ids = new Set<string>();
+  for (const teamId of await activeCatalogTeamIds(meta, userId)) {
+    let offset = 0;
+    for (;;) {
+      const page = await meta.listTeamMembers(teamId, { limit: 100, offset });
+      const items = page.items ?? [];
+      for (const member of items) {
+        if (member.status === "active" && member.user_id !== userId) ids.add(member.user_id);
+      }
+      offset += items.length;
+      if (items.length === 0 || offset >= page.total) break;
+    }
+  }
+  return [...ids];
+}
+
+async function sharesTeam(meta: CatalogMeta, userId: string, otherUserId: string): Promise<boolean> {
+  if (userId === otherUserId) return false;
+  for (const teamId of await activeCatalogTeamIds(meta, userId)) {
+    if ((await meta.getTeamMember(teamId, otherUserId))?.status === "active") return true;
+  }
+  return false;
+}
+
+function memberNames(meta: CatalogMeta): (userId: string) => Promise<string> {
+  const seen = new Map<string, Promise<string>>();
+  return (userId) => {
+    let name = seen.get(userId);
+    if (!name) {
+      name = meta.getUserById(userId).then((user) => user?.display_name || user?.username || userId);
+      seen.set(userId, name);
+    }
+    return name;
+  };
+}
+
+/** What one side of a copy sees. The requester never gets the owner's folder path or machine id. */
+async function skillCopyView(
+  copy: SkillCopyRecord,
+  role: "owner" | "requester",
+  nameOf: (userId: string) => Promise<string>,
+  deps: SkillRouterDeps,
+  /** False when the requester shares no team with the owner any more. */
+  sharesOwner = true,
+) {
+  const common = {
+    copy_id: copy.copy_id,
+    role,
+    name: copy.name,
+    harness: copy.harness,
+    status: copy.status,
+    reason: copy.reason,
+    requested_hash: copy.requested_hash,
+    sent_hash: copy.sent_hash,
+    created_at_ms: copy.created_at_ms,
+    updated_at_ms: copy.updated_at_ms,
+  };
+  if (role === "owner") {
+    return {
+      ...common,
+      requester_user_id: copy.requester_user_id,
+      requester_name: await nameOf(copy.requester_user_id),
+      root_kind: copy.root_kind,
+      relative_path: copy.relative_path,
+    };
+  }
+  return {
+    ...common,
+    owner_user_id: copy.owner_user_id,
+    owner_name: await nameOf(copy.owner_user_id),
+    owner_online: sharesOwner && (deps.isMachineOnline?.(copy.owner_user_id, copy.owner_machine_id) ?? false),
+  };
+}
+
+/** A lost nudge costs a delay, never a request: the plugin reads its copies again on each connect. */
+function nudge(deps: SkillRouterDeps, userId: string, machineId: string): void {
+  try {
+    deps.nudgeMachine?.(userId, machineId);
+  } catch (e) {
+    deps.logger.warn(`${TAG} skill copy nudge failed: ${(e as Error).name}`);
+  }
+}
+
+function skillCopyNotFound(requestId: string): ApiResponseEnvelope {
+  return errorEnvelope(40401, "skill copy not found", requestId, { error_code: "SKILL_COPY_NOT_FOUND" });
+}
+
+/** The log holds the error kind only: a message can name a file path of the skill. */
+function skillCopyFailure(e: unknown, requestId: string, deps: SkillRouterDeps): ApiResponseEnvelope {
+  if (e instanceof SkillCopyError) {
+    if (e.code === "UNSUPPORTED") return errorEnvelope(50301, "skill copy requires the sqlite skill store", requestId);
+    if (e.code === "NOT_FOUND") return skillCopyNotFound(requestId);
+    return errorEnvelope(40902, e.message, requestId, { error_code: "SKILL_COPY_STATE_INVALID", status: e.status });
+  }
+  if (e instanceof TeamCatalogError || e instanceof SkillResourceError) return catalogFailure(e, requestId, deps);
+  deps.logger.warn(`${TAG} skill copy failed: ${(e as Error).name} req_id=${requestId}`);
+  return errorEnvelope(50001, "internal error", requestId);
+}
+
+/** `POST /v3/skill/team-skills/list` — personal skills of members of the caller's teams. */
+export async function handleTeamSkillsList(
+  body: unknown,
+  auth: V2AuthContext,
+  requestId: string,
+  deps: SkillRouterDeps,
+): Promise<ApiResponseEnvelope> {
+  const parsed = teamSkillsListSchema.safeParse(body);
+  if (!parsed.success) return errorEnvelope(40001, formatZodErr(parsed.error), requestId);
+  const caller = await resolveCatalogUser(parsed.data.user_key, auth, deps, requestId);
+  if (!caller.ok) return caller.envelope;
+  const loaded = await resolveInventoryCore(auth, deps, requestId);
+  if (!loaded.ok) return loaded.envelope;
+  try {
+    const entries = loaded.core.listTeamSkillEntries(await teammateIds(caller.meta, caller.userId));
+    const skills = groupTeamSkills(entries, (userId, machineId) => deps.isMachineOnline?.(userId, machineId) ?? false);
+    const nameOf = memberNames(caller.meta);
+    const items = await Promise.all(skills.map(async (skill) => ({ ...skill, owner_name: await nameOf(skill.owner_user_id) })));
+    obsLogger.info("skill.handleTeamSkillsList.done", {
+      req_id: requestId, code: 0, user_id: caller.userId, count: items.length,
+    });
+    return successEnvelope({ items }, requestId);
+  } catch (e) {
+    return skillCopyFailure(e, requestId, deps);
+  }
+}
+
+/** `POST /v3/skill/skill-copy/request` — ask for one teammate's skill on one of the caller's machines. */
+export async function handleSkillCopyRequest(
+  body: unknown,
+  auth: V2AuthContext,
+  requestId: string,
+  deps: SkillRouterDeps,
+): Promise<ApiResponseEnvelope> {
+  const parsed = skillCopyRequestSchema.safeParse(body);
+  if (!parsed.success) return errorEnvelope(40001, formatZodErr(parsed.error), requestId);
+  const caller = await resolveCatalogUser(parsed.data.user_key, auth, deps, requestId);
+  if (!caller.ok) return caller.envelope;
+  const loaded = await resolveInventoryCore(auth, deps, requestId);
+  if (!loaded.ok) return loaded.envelope;
+  try {
+    const source = loaded.core.getTeamSkillEntry(parsed.data.inventory_id);
+    if (!source || !(await sharesTeam(caller.meta, caller.userId, source.user_id))) return skillCopyNotFound(requestId);
+    const copy = loaded.core.requestSkillCopy({
+      source, requester_user_id: caller.userId, requester_machine_id: parsed.data.machine_id,
+    });
+    if (copy.status === "waiting") nudge(deps, copy.owner_user_id, copy.owner_machine_id);
+    obsLogger.info("skill.handleSkillCopyRequest.done", {
+      req_id: requestId, code: 0, user_id: caller.userId, copy_id: copy.copy_id, status: copy.status,
+    });
+    return successEnvelope(await skillCopyView(copy, "requester", memberNames(caller.meta), deps), requestId);
+  } catch (e) {
+    return skillCopyFailure(e, requestId, deps);
+  }
+}
+
+/** `POST /v3/skill/skill-copy/list` — the open work of one machine, and its recent results. */
+export async function handleSkillCopyList(
+  body: unknown,
+  auth: V2AuthContext,
+  requestId: string,
+  deps: SkillRouterDeps,
+): Promise<ApiResponseEnvelope> {
+  const parsed = skillCopyListSchema.safeParse(body);
+  if (!parsed.success) return errorEnvelope(40001, formatZodErr(parsed.error), requestId);
+  const caller = await resolveCatalogUser(parsed.data.user_key, auth, deps, requestId);
+  if (!caller.ok) return caller.envelope;
+  const loaded = await resolveInventoryCore(auth, deps, requestId);
+  if (!loaded.ok) return loaded.envelope;
+  try {
+    const rows = await loaded.core.listSkillCopies(caller.userId, parsed.data.machine_id);
+    const nameOf = memberNames(caller.meta);
+    const items = [];
+    const shared = new Map<string, boolean>();
+    const shares = async (userId: string) => {
+      let known = shared.get(userId);
+      if (known === undefined) shared.set(userId, (known = await sharesTeam(caller.meta, caller.userId, userId)));
+      return known;
+    };
+    for (const copy of rows) {
+      if (copy.requester_user_id === caller.userId) {
+        items.push(await skillCopyView(copy, "requester", nameOf, deps, await shares(copy.owner_user_id)));
+      } else if (await shares(copy.requester_user_id)) {
+        items.push(await skillCopyView(copy, "owner", nameOf, deps));
+      }
+    }
+    obsLogger.info("skill.handleSkillCopyList.done", {
+      req_id: requestId, code: 0, user_id: caller.userId, count: items.length,
+    });
+    return successEnvelope({ items }, requestId);
+  } catch (e) {
+    return skillCopyFailure(e, requestId, deps);
+  }
+}
+
+/** `POST /v3/skill/skill-copy/send` — the owner's machine sends the files, or why it cannot. */
+export async function handleSkillCopySend(
+  body: unknown,
+  auth: V2AuthContext,
+  requestId: string,
+  deps: SkillRouterDeps,
+): Promise<ApiResponseEnvelope> {
+  const parsed = skillCopySendSchema.safeParse(body);
+  if (!parsed.success) return errorEnvelope(40001, formatZodErr(parsed.error), requestId);
+  const caller = await resolveCatalogUser(parsed.data.user_key, auth, deps, requestId);
+  if (!caller.ok) return caller.envelope;
+  const loaded = await resolveInventoryCore(auth, deps, requestId);
+  if (!loaded.ok) return loaded.envelope;
+  try {
+    const found = loaded.core.findSkillCopy(parsed.data.copy_id);
+    if (!found || found.owner_user_id !== caller.userId || found.owner_machine_id !== parsed.data.machine_id
+      || !(await sharesTeam(caller.meta, caller.userId, found.requester_user_id))) {
+      return skillCopyNotFound(requestId);
+    }
+    const copy = await loaded.core.sendSkillCopy({
+      copy_id: found.copy_id, files: parsed.data.files, reason: parsed.data.reason,
+    });
+    nudge(deps, copy.requester_user_id, copy.requester_machine_id);
+    obsLogger.info("skill.handleSkillCopySend.done", {
+      req_id: requestId, code: 0, user_id: caller.userId, copy_id: copy.copy_id, status: copy.status,
+      file_count: copy.files.length,
+    });
+    return successEnvelope(await skillCopyView(copy, "owner", memberNames(caller.meta), deps), requestId);
+  } catch (e) {
+    return skillCopyFailure(e, requestId, deps);
+  }
+}
+
+/** `POST /v3/skill/skill-copy/get` — the requester's machine takes the files of a ready copy. */
+export async function handleSkillCopyGet(
+  body: unknown,
+  auth: V2AuthContext,
+  requestId: string,
+  deps: SkillRouterDeps,
+): Promise<ApiResponseEnvelope> {
+  const parsed = skillCopyGetSchema.safeParse(body);
+  if (!parsed.success) return errorEnvelope(40001, formatZodErr(parsed.error), requestId);
+  const caller = await resolveCatalogUser(parsed.data.user_key, auth, deps, requestId);
+  if (!caller.ok) return caller.envelope;
+  const loaded = await resolveInventoryCore(auth, deps, requestId);
+  if (!loaded.ok) return loaded.envelope;
+  try {
+    const found = loaded.core.findSkillCopy(parsed.data.copy_id);
+    if (!found || found.requester_user_id !== caller.userId || found.requester_machine_id !== parsed.data.machine_id
+      || !(await sharesTeam(caller.meta, caller.userId, found.owner_user_id))) {
+      return skillCopyNotFound(requestId);
+    }
+    const { copy, files } = await loaded.core.getSkillCopyFiles(found.copy_id);
+    obsLogger.info("skill.handleSkillCopyGet.done", {
+      req_id: requestId, code: 0, user_id: caller.userId, copy_id: copy.copy_id, file_count: files.length,
+    });
+    return successEnvelope({ copy: await skillCopyView(copy, "requester", memberNames(caller.meta), deps), files }, requestId);
+  } catch (e) {
+    return skillCopyFailure(e, requestId, deps);
+  }
+}
+
+/**
+ * `POST /v3/skill/skill-copy/close` — the requester's machine ends a copy. It needs no shared team:
+ * it gives nothing back and it drops the files.
+ */
+export async function handleSkillCopyClose(
+  body: unknown,
+  auth: V2AuthContext,
+  requestId: string,
+  deps: SkillRouterDeps,
+): Promise<ApiResponseEnvelope> {
+  const parsed = skillCopyCloseSchema.safeParse(body);
+  if (!parsed.success) return errorEnvelope(40001, formatZodErr(parsed.error), requestId);
+  const caller = await resolveCatalogUser(parsed.data.user_key, auth, deps, requestId);
+  if (!caller.ok) return caller.envelope;
+  const loaded = await resolveInventoryCore(auth, deps, requestId);
+  if (!loaded.ok) return loaded.envelope;
+  try {
+    const found = loaded.core.findSkillCopy(parsed.data.copy_id);
+    if (!found || found.requester_user_id !== caller.userId || found.requester_machine_id !== parsed.data.machine_id) {
+      return skillCopyNotFound(requestId);
+    }
+    const copy = await loaded.core.closeSkillCopy({
+      copy_id: found.copy_id, result: parsed.data.result, reason: parsed.data.reason,
+    });
+    const sharesOwner = await sharesTeam(caller.meta, caller.userId, copy.owner_user_id);
+    obsLogger.info("skill.handleSkillCopyClose.done", {
+      req_id: requestId, code: 0, user_id: caller.userId, copy_id: copy.copy_id, status: copy.status,
+    });
+    return successEnvelope(await skillCopyView(copy, "requester", memberNames(caller.meta), deps, sharesOwner), requestId);
+  } catch (e) {
+    return skillCopyFailure(e, requestId, deps);
+  }
+}
+
+// ═════════════════════════════════════════════════════════════════════
 //  Route table
 // ═════════════════════════════════════════════════════════════════════
 
@@ -2641,6 +2953,12 @@ export function makeSkillRouteTable(): Record<string, SkillHandler> {
     "/v3/skill/conversation/force-archive": handleForceArchive,
     "/v3/skill/local-inventory/replace": handleLocalInventoryReplace,
     "/v3/skill/local-inventory/list": handleLocalInventoryList,
+    "/v3/skill/team-skills/list": handleTeamSkillsList,
+    "/v3/skill/skill-copy/request": handleSkillCopyRequest,
+    "/v3/skill/skill-copy/list": handleSkillCopyList,
+    "/v3/skill/skill-copy/send": handleSkillCopySend,
+    "/v3/skill/skill-copy/get": handleSkillCopyGet,
+    "/v3/skill/skill-copy/close": handleSkillCopyClose,
     "/v3/skill/team-catalog/upsert": handleTeamCatalogUpsert,
     "/v3/skill/team-catalog/delete": handleTeamCatalogDelete,
     "/v3/skill/team-catalog/list": handleTeamCatalogList,

@@ -367,3 +367,44 @@ export const SKILL_VEC_DDL_TEMPLATE = `
 
 /** FTS 索引中 content 的最大字符数（避免巨大 SKILL.md 撑爆 fts5）。 */
 export const FTS_CONTENT_MAX = 4000;
+
+// ═════════════════════════════════════════════════════════════════════
+//  skill_copies — requests to copy a teammate's personal skill
+// ═════════════════════════════════════════════════════════════════════
+
+/**
+ * File bytes live in SkillResourceStore under copy_id while the row is `ready`;
+ * manifest_json lists them. The partial unique index keeps one open request per
+ * requester machine and source folder.
+ */
+export const SKILL_COPIES_DDL = `
+  CREATE TABLE IF NOT EXISTS skill_copies (
+    copy_id              TEXT PRIMARY KEY,
+    name                 TEXT NOT NULL,
+    owner_user_id        TEXT NOT NULL,
+    owner_machine_id     TEXT NOT NULL,
+    harness              TEXT NOT NULL,
+    root_kind            TEXT NOT NULL,
+    relative_path        TEXT NOT NULL,
+    requested_hash       TEXT NOT NULL,
+    requester_user_id    TEXT NOT NULL,
+    requester_machine_id TEXT NOT NULL,
+    status               TEXT NOT NULL,
+    reason               TEXT,
+    sent_hash            TEXT,
+    manifest_json        TEXT NOT NULL DEFAULT '[]',
+    created_at_ms        INTEGER NOT NULL,
+    updated_at_ms        INTEGER NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_skill_copies_owner
+    ON skill_copies(owner_user_id, owner_machine_id, status);
+
+  CREATE INDEX IF NOT EXISTS idx_skill_copies_requester
+    ON skill_copies(requester_user_id, requester_machine_id, status);
+
+  CREATE UNIQUE INDEX IF NOT EXISTS uniq_skill_copy_open
+    ON skill_copies(requester_user_id, requester_machine_id, owner_user_id, owner_machine_id,
+                    harness, root_kind, relative_path)
+    WHERE status IN ('waiting', 'ready');
+`;

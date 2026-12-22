@@ -75,7 +75,21 @@ import {
   type TeamCatalogSourceFile,
   type TeamCatalogVersionSummary,
 } from "./team-catalog.js";
+import {
+  SKILL_COPY_CLOSED_LIST_MS,
+  SKILL_COPY_READY_TTL_MS,
+  SkillCopyError,
+  asSkillCopyStore,
+  isSecretSkillFile,
+  skillCopyCloseSources,
+  type SkillCopyCloseResult,
+  type SkillCopyRecord,
+  type SkillCopySendReason,
+  type SkillCopyStatus,
+  type TeamSkillEntry,
+} from "./skill-copy.js";
 import { SkillVersioning } from "./skill-versioning.js";
+import { createHash } from "node:crypto";
 import { randomBase62 } from "../../utils/short-id.js";
 import { strToU8, zipSync } from "fflate";
 import {
@@ -1457,6 +1471,147 @@ export class SkillCore {
     const store = asLocalSkillUsageStore(this.store);
     if (!store) throw new Error("LOCAL_SKILL_USAGE_UNSUPPORTED");
     return store.listLocalSkillUsage(input);
+  }
+
+  // ── Copies of a teammate's skill. The handlers check who the caller is and who shares a team. ──
+
+  getTeamSkillEntry(inventoryId: number): TeamSkillEntry | null {
+    return this.requireSkillCopyStore().getTeamSkillEntry(inventoryId);
+  }
+
+  listTeamSkillEntries(userIds: readonly string[]): TeamSkillEntry[] {
+    return this.requireSkillCopyStore().listTeamSkillEntries(userIds);
+  }
+
+  requestSkillCopy(input: { source: TeamSkillEntry; requester_user_id: string; requester_machine_id: string }): SkillCopyRecord {
+    const { source } = input;
+    const now = this.now();
+    return this.requireSkillCopyStore().insertSkillCopy({
+      copy_id: `skcp-${randomBase62(12)}`,
+      name: source.name,
+      owner_user_id: source.user_id,
+      owner_machine_id: source.machine_id,
+      harness: source.harness,
+      root_kind: source.root_kind,
+      relative_path: source.relative_path,
+      requested_hash: source.content_hash,
+      requester_user_id: input.requester_user_id,
+      requester_machine_id: input.requester_machine_id,
+      status: "waiting",
+      reason: null,
+      sent_hash: null,
+      files: [],
+      created_at_ms: now,
+      updated_at_ms: now,
+    });
+  }
+
+  findSkillCopy(copyId: string): SkillCopyRecord | null {
+    return this.requireSkillCopyStore().getSkillCopy(copyId);
+  }
+
+  async listSkillCopies(userId: string, machineId: string): Promise<SkillCopyRecord[]> {
+    const store = this.requireSkillCopyStore();
+    return this.serializeCatalogWrite(async () => {
+      await this.sweepSkillCopies();
+      return store.listSkillCopiesForMachine(userId, machineId, this.now() - SKILL_COPY_CLOSED_LIST_MS);
+    });
+  }
+
+  /**
+   * Store the owner's files (`ready`) or the reason there are none (`failed`). The state check, the byte
+   * write and the row write run under one lock, so a second send never touches the bytes of the first.
+   */
+  async sendSkillCopy(input: {
+    copy_id: string;
+    files?: TeamCatalogSourceFile[];
+    reason?: SkillCopySendReason;
+  }): Promise<SkillCopyRecord> {
+    const store = this.requireSkillCopyStore();
+    const files = input.files ? await this.loadCatalogPackage("skill", { files: input.files }) : null;
+    if (files?.some((file) => isSecretSkillFile(file.path))) {
+      throw new TeamCatalogError("INVALID", "package holds a secret file");
+    }
+    const target: SkillCopyStatus = files ? "ready" : "failed";
+    const reason = files ? null : input.reason!;
+    return this.serializeCatalogWrite(async () => {
+      await this.sweepSkillCopies();
+      const copy = this.requireSkillCopy(input.copy_id);
+      if (copy.status !== "waiting") {
+        // A repeat of the same result is a success and writes nothing.
+        if (copy.status === target && copy.reason === reason) return copy;
+        throw new SkillCopyError("STATE_INVALID", `skill copy is ${copy.status}`, copy.status);
+      }
+      // A send that stopped after some writes left bytes that no manifest lists: a failed copy drops them too.
+      if (!files) await this.removeCatalogVersion(copy.copy_id, 1);
+      const metas = files ? await this.writeCatalogVersion(copy.copy_id, 1, files) : [];
+      const skillMd = files?.find((file) => file.path === "SKILL.md");
+      const moved = store.updateSkillCopy(copy.copy_id, ["waiting"], {
+        status: target,
+        reason,
+        ...(skillMd ? { sent_hash: createHash("sha256").update(skillMd.bytes).digest("hex"), files: metas } : {}),
+        updated_at_ms: this.now(),
+      });
+      if (!moved) throw new SkillCopyError("STATE_INVALID", "skill copy changed", this.requireSkillCopy(copy.copy_id).status);
+      return this.requireSkillCopy(copy.copy_id);
+    });
+  }
+
+  async getSkillCopyFiles(copyId: string) {
+    this.requireSkillCopyStore();
+    return this.serializeCatalogWrite(async () => {
+      await this.sweepSkillCopies();
+      const copy = this.requireSkillCopy(copyId);
+      if (copy.status !== "ready") {
+        throw new SkillCopyError("STATE_INVALID", `skill copy is ${copy.status}`, copy.status);
+      }
+      return { copy, files: await this.readCatalogFiles(copy.copy_id, 1, copy.files) };
+    });
+  }
+
+  async closeSkillCopy(input: { copy_id: string; result: SkillCopyCloseResult; reason?: string }): Promise<SkillCopyRecord> {
+    const store = this.requireSkillCopyStore();
+    return this.serializeCatalogWrite(async () => {
+      await this.sweepSkillCopies();
+      const copy = this.requireSkillCopy(input.copy_id);
+      if (copy.status === input.result) return copy;
+      const from = skillCopyCloseSources(input.result);
+      const moved = from.includes(copy.status) && store.updateSkillCopy(copy.copy_id, from, {
+        status: input.result,
+        reason: input.reason ?? null,
+        updated_at_ms: this.now(),
+      });
+      if (!moved) throw new SkillCopyError("STATE_INVALID", `skill copy is ${copy.status}`, copy.status);
+      await this.removeSkillCopyBytes(copy.copy_id);
+      return this.requireSkillCopy(copy.copy_id);
+    });
+  }
+
+  /** Ends copies that waited too long to be taken, and drops the bytes of every copy that is no longer `ready`. */
+  private async sweepSkillCopies(): Promise<void> {
+    const store = this.requireSkillCopyStore();
+    const now = this.now();
+    store.expireReadySkillCopies(now - SKILL_COPY_READY_TTL_MS, now);
+    for (const copy of store.listEndedSkillCopiesWithFiles()) await this.removeSkillCopyBytes(copy.copy_id);
+  }
+
+  private async removeSkillCopyBytes(copyId: string): Promise<void> {
+    await this.removeCatalogVersion(copyId, 1);
+    // A delete that failed keeps the manifest, so the next sweep tries again.
+    if ((await this.resources.listResources(copyId, 1)).length > 0) return;
+    this.requireSkillCopyStore().clearSkillCopyFiles(copyId);
+  }
+
+  private requireSkillCopy(copyId: string): SkillCopyRecord {
+    const copy = this.requireSkillCopyStore().getSkillCopy(copyId);
+    if (!copy) throw new SkillCopyError("NOT_FOUND", "skill copy not found");
+    return copy;
+  }
+
+  private requireSkillCopyStore() {
+    const store = asSkillCopyStore(this.store);
+    if (!store) throw new SkillCopyError("UNSUPPORTED", "skill copy requires the sqlite skill store");
+    return store;
   }
 
   private requireTeamCatalogStore() {

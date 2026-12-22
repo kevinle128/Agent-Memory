@@ -10,8 +10,8 @@ import { toKernelCredentials, type MetaCallContext } from '../types.js';
  * user_key），user_key 始终透传（skill 无 auth/verify 这类免鉴权动作）。
  */
 /**
- * Team catalog upload and download carry a whole package (a plugin can be several MB), so they get
- * more time than the metadata timeout that every other skill action uses.
+ * Team catalog and skill copy upload and download carry a whole package (a plugin can be several MB),
+ * so they get more time than the metadata timeout that every other skill action uses.
  */
 export const CATALOG_TRANSFER_TIMEOUT_MS = 60_000;
 const CATALOG_TRANSFER_ACTIONS = new Set([
@@ -21,6 +21,8 @@ const CATALOG_TRANSFER_ACTIONS = new Set([
   'team-catalog/request/submit',
   'team-catalog/request/get',
   'team-catalog/request/approve',
+  'skill-copy/send',
+  'skill-copy/get',
 ]);
 
 export class FetchSkillKernelAdapter implements SkillKernelPort {

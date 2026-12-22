@@ -12,6 +12,12 @@ describe('skill action allowlist', () => {
     'proposals/reject',
     'local-inventory/replace',
     'local-inventory/list',
+    'team-skills/list',
+    'skill-copy/request',
+    'skill-copy/list',
+    'skill-copy/send',
+    'skill-copy/get',
+    'skill-copy/close',
     'team-catalog/upsert',
     'team-catalog/delete',
     'team-catalog/list',
@@ -48,6 +54,12 @@ describe('skill action allowlist', () => {
     }
     for (const action of SKILL_USER_KEY_ACTIONS) {
       expect(SKILL_ACTIONS).toContain(action);
+    }
+  });
+
+  it('takes the user key of every skill copy action from the header', () => {
+    for (const action of SKILL_ACTIONS.filter((name) => name.startsWith('skill-copy/') || name.startsWith('team-skills/'))) {
+      expect(SKILL_USER_KEY_ACTIONS).toContain(action);
     }
   });
 

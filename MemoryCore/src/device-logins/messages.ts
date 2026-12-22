@@ -121,4 +121,6 @@ export type ServerMessage =
   | { type: "reassign"; tool: "claude" | "codex" | "agy"; account: string; reset_at: number }
   /** The one reply to a binary capture message (see `device-capture/service.ts`). */
   | CaptureResult
+  /** A skill copy of this device changed. It carries no data: the plugin reads its copies over HTTP. */
+  | { type: "skill-copies" }
   | { type: "error"; reason: string };
