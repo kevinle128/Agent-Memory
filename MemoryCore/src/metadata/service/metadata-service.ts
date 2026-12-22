@@ -117,6 +117,7 @@ import type {
   SubscriptionAccountProxyView,
   SubscriptionAccountStatus,
   SubscriptionProvider,
+  DecisionRecord,
 } from "../types.js";
 import {
   createPendingSubscriptionOAuth,
@@ -159,6 +160,13 @@ import { formatListResult, paginateArray, resolvePagination, wrapPaginated, DEFA
 import { generateId, ID_PREFIX } from "../utils/id-generator.js";
 import { buildChatMemoryAssetId, resolveChatMemoryAgentId } from "../utils/chat-memory-asset.js";
 import { getEmbeddingProvider, probeEmbeddingProvider, type OpenAIEmbeddingConfig } from "../../core/store/embedding.js";
+import {
+  createDecisionProvider as buildDecisionProvider,
+  hasDecisionProvider,
+  listDecisionProviders,
+  DECISION_PROVIDER_NAME_RE,
+} from "../../core/decision/registry.js";
+import { decisionFailureReason, type DecisionRuntimeConfig } from "../../core/decision/decision-runner.js";
 
 /** `team_id` of every group that is not a team pool. */
 const INSTANCE_SCOPE = "";
@@ -251,6 +259,16 @@ export interface SubscriptionPoolHooks {
    * rotated and log the account out.
    */
   devicesRefreshTokens?: boolean;
+}
+
+/** Time limit of one decision provider call (probe and run-time). */
+const DECISION_PROVIDER_TIMEOUT_MS = 45_000;
+
+interface DecisionCandidate {
+  provider: string;
+  endpoint: string;
+  model: string;
+  apiKey: string;
 }
 
 /** One usage check per account for all reports of a refused token. */
@@ -390,6 +408,7 @@ export class MetadataService {
   /** In-flight Panel logins. A Core restart drops them. The verifier never leaves this process. */
   private readonly subscriptionOAuthPending = new Map<string, PendingSubscriptionOAuth & { teamId: string; userId: string }>();
   private subscriptionPoolHooks: SubscriptionPoolHooks = { adapterFor: subscriptionAdapterFor };
+  private decisionFetcher: typeof fetch | undefined;
 
   constructor(
     private readonly store: IMetadataStore,
@@ -857,6 +876,20 @@ export class MetadataService {
     if (!canManageUsers(ctx)) {
       throw new MetadataError("permission_denied", "user management requires system admin");
     }
+  }
+
+  async recordDecision(record: DecisionRecord): Promise<void> {
+    await this.store.insertDecisionRecord(record);
+  }
+
+  async listDecisionRecords(query: { feature?: string; limit?: number; offset?: number }): Promise<{
+    items: DecisionRecord[];
+    limit: number;
+    offset: number;
+  }> {
+    const { limit, offset } = resolvePagination({ limit: query.limit, offset: query.offset });
+    const items = await this.store.listDecisionRecords({ feature: query.feature, limit, offset });
+    return { items, limit, offset };
   }
 
   canManageUserScope(userId: string, ctx: V3AuthContext): boolean {
@@ -2647,7 +2680,7 @@ export class MetadataService {
   ): Promise<{ items: Record<string, unknown>[] }> {
     const rows = await this.store.listInstanceUpstreamGroups(undefined, supportedAgents);
     // 只返 default + custom(extraction 走 C 类接口)
-    const filtered = rows.filter((r) => r.group_type !== "extraction");
+    const filtered = rows.filter((r) => r.group_type !== "extraction" && r.group_type !== "decision");
     return { items: filtered.map((r) => this.toPublicGroup(r)) };
   }
 
@@ -2659,7 +2692,7 @@ export class MetadataService {
     supportedAgents: SupportedAgent[],
   ): Promise<{ items: InstanceUpstreamConfigEntity[] }> {
     const rows = await this.store.listInstanceUpstreamGroups(undefined, supportedAgents);
-    return { items: rows };
+    return { items: rows.filter((r) => r.group_type !== "decision") };
   }
 
   // ── Subscription pool ────────────────────────────────────────────────
@@ -3749,7 +3782,10 @@ export class MetadataService {
       throw new MetadataError("USE_EXTRACTION_ENDPOINT", "use /extraction/update for extraction row");
     }
     let sourcePatch: SourceInput = {};
-    let before: InstanceUpstreamConfigEntity | null | undefined;
+    const before = await this.store.getInstanceUpstreamGroup(input.group_id);
+    if (before?.group_type === "decision") {
+      throw new MetadataError("GROUP_TYPE_MISMATCH", "use the /decision routes for the decision provider");
+    }
 
     // default 组的 immutable 字段守卫
     if (input.group_type === "default") {
@@ -3785,9 +3821,8 @@ export class MetadataService {
         this.assertModeForGroupType("custom", input.mode);
         this.assertNotPoolGroup(input.mode);
       }
-      const existing = await this.store.getInstanceUpstreamGroup(input.group_id);
+      const existing = before;
       if (existing) this.assertNotPoolGroup(existing.mode);
-      before = existing;
       if (existing && ((input.enabled === false && existing.enabled) || (input.source_enabled === false && existing.source_enabled))) {
         this.assertSourceNotInUse(existing);
       }
@@ -3852,6 +3887,9 @@ export class MetadataService {
     // 存量兜底 seed (同 create 分支说明)
     await this.store.ensureDefaultSeeded(supportedAgents);
     const current = await this.store.getInstanceUpstreamGroup(input.group_id);
+    if (current?.group_type === "decision") {
+      throw new MetadataError("GROUP_TYPE_MISMATCH", "use the /decision routes for the decision provider");
+    }
     if (current) this.assertNotPoolGroup(current.mode);
     if (!input.enabled && current?.enabled) this.assertSourceNotInUse(current);
     try {
@@ -3887,6 +3925,9 @@ export class MetadataService {
         "USE_EXTRACTION_ENDPOINT",
         "use /extraction/delete for extraction row",
       );
+    }
+    if (existing.group_type === "decision") {
+      throw new MetadataError("GROUP_TYPE_MISMATCH", "use the /decision routes for the decision provider");
     }
     this.assertNotPoolGroup(existing.mode);
     this.assertSourceNotInUse(existing);
@@ -4234,6 +4275,231 @@ export class MetadataService {
     }
   }
 
+  // ── Decision provider (one row, group_type = 'decision') ─────────────
+
+  /** Fetch used by probes. Tests replace it; unset means the global fetch. */
+  setDecisionProviderFetcher(fetcher: typeof fetch | undefined): void {
+    this.decisionFetcher = fetcher;
+  }
+
+  private async findDecisionRow(): Promise<InstanceUpstreamConfigEntity | undefined> {
+    const rows = await this.store.listInstanceUpstreamGroups({ group_type: "decision" });
+    return rows[0];
+  }
+
+  /** The row as the web sees it: never the key, only whether one is stored. */
+  private toPublicDecisionProvider(row: InstanceUpstreamConfigEntity | undefined): Record<string, unknown> {
+    return {
+      configured: row !== undefined,
+      enabled: row?.enabled ?? false,
+      provider: row?.name ?? "",
+      endpoint: row?.base_url ?? "",
+      model: row?.model_id ?? "",
+      api_key_configured: Boolean(row?.api_key),
+      available_providers: listDecisionProviders(),
+      version: row?.version ?? null,
+      updated_at: row?.updated_at ?? null,
+    };
+  }
+
+  private rejectDecisionProvider(reason: string): MetadataError {
+    return new MetadataError("DECISION_PROVIDER_REJECTED", reason);
+  }
+
+  /** Checks that need no network. The reason is the name of the failed check. */
+  private checkDecisionCandidate(c: DecisionCandidate): void {
+    if (!DECISION_PROVIDER_NAME_RE.test(c.provider) || !hasDecisionProvider(c.provider)) {
+      throw this.rejectDecisionProvider("unknown_provider");
+    }
+    let url: URL;
+    try {
+      url = new URL(c.endpoint);
+    } catch {
+      throw this.rejectDecisionProvider("invalid_endpoint");
+    }
+    if (url.username || url.password || url.search || url.hash) {
+      throw this.rejectDecisionProvider("invalid_endpoint");
+    }
+    const loopback = url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "::1";
+    if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) {
+      throw this.rejectDecisionProvider("invalid_endpoint");
+    }
+    if (!c.model) throw this.rejectDecisionProvider("model_empty");
+    if (!c.apiKey) throw this.rejectDecisionProvider("api_key_empty");
+  }
+
+  /** One small provider call. The error carries a reason code only, never provider text. */
+  private async probeDecisionProvider(c: DecisionCandidate): Promise<void> {
+    let answers: Map<string, unknown>;
+    try {
+      const provider = buildDecisionProvider(
+        c.provider,
+        { endpoint: c.endpoint, apiKey: c.apiKey, model: c.model, timeoutMs: DECISION_PROVIDER_TIMEOUT_MS },
+        { fetcher: this.decisionFetcher },
+      );
+      if (!provider.isUsable()) throw this.rejectDecisionProvider("invalid_config");
+      answers = await provider.askChoices(
+        "Configuration check.",
+        [{ id: "probe", instructions: "Choose ok.", criteria: { ok: null } }],
+        { timeoutMs: DECISION_PROVIDER_TIMEOUT_MS },
+      );
+    } catch (e) {
+      if (e instanceof MetadataError) throw e;
+      throw this.rejectDecisionProvider(decisionFailureReason(e));
+    }
+    if (!answers.has("probe")) throw this.rejectDecisionProvider("missing_answer");
+  }
+
+  async getDecisionProvider(): Promise<Record<string, unknown>> {
+    return this.toPublicDecisionProvider(await this.findDecisionRow());
+  }
+
+  async createDecisionProvider(input: {
+    provider: string;
+    endpoint: string;
+    model: string;
+    api_key: string;
+  }): Promise<Record<string, unknown>> {
+    const candidate: DecisionCandidate = {
+      provider: input.provider.trim(),
+      endpoint: input.endpoint.trim(),
+      model: input.model.trim(),
+      apiKey: input.api_key.trim(),
+    };
+    this.checkDecisionCandidate(candidate);
+    if (await this.findDecisionRow()) {
+      throw new MetadataError(
+        "DECISION_PROVIDER_ALREADY_CONFIGURED",
+        "decision provider already exists; use /decision/update to modify",
+      );
+    }
+    await this.probeDecisionProvider(candidate);
+    try {
+      const row = await this.store.createInstanceUpstreamGroup({
+        group_type: "decision",
+        name: candidate.provider,
+        agents: [],
+        enabled: true,
+        mode: "custom_unified",
+        base_url: candidate.endpoint,
+        api_key: candidate.apiKey,
+        model_id: candidate.model,
+      });
+      return this.toPublicDecisionProvider(row);
+    } catch (e) {
+      throw this.translateUpstreamConflict(e);
+    }
+  }
+
+  /**
+   * A save that changes a field and passes the probe turns the config on. A save that changes
+   * nothing makes no probe and leaves the switch as it is; an admin turns a switched-off config on
+   * again with a changed save or with a toggle to enabled, each of which needs a passing probe.
+   */
+  async updateDecisionProvider(input: {
+    provider?: string;
+    endpoint?: string;
+    model?: string;
+    api_key?: string;
+    expected_version?: number;
+  }): Promise<Record<string, unknown>> {
+    const row = await this.findDecisionRow();
+    if (!row) {
+      throw new MetadataError("DECISION_PROVIDER_NOT_CONFIGURED", "decision provider does not exist; use /decision/create first");
+    }
+    const candidate: DecisionCandidate = {
+      provider: input.provider?.trim() ?? row.name,
+      endpoint: input.endpoint?.trim() ?? row.base_url,
+      model: input.model?.trim() ?? row.model_id,
+      apiKey: input.api_key !== undefined ? input.api_key.trim() : row.api_key,
+    };
+    this.checkDecisionCandidate(candidate);
+    const changed =
+      candidate.provider !== row.name
+      || candidate.endpoint !== row.base_url
+      || candidate.model !== row.model_id
+      || candidate.apiKey !== row.api_key;
+    if (!changed) return this.toPublicDecisionProvider(row);
+    await this.probeDecisionProvider(candidate);
+    try {
+      const saved = await this.store.updateInstanceUpstreamGroup({
+        group_id: row.group_id,
+        expected_group_type: "decision",
+        expected_version: input.expected_version,
+        name: candidate.provider,
+        base_url: candidate.endpoint,
+        model_id: candidate.model,
+        api_key: candidate.apiKey,
+        enabled: true,
+      });
+      return this.toPublicDecisionProvider(saved);
+    } catch (e) {
+      throw this.translateUpstreamConflict(e);
+    }
+  }
+
+  async toggleDecisionProvider(input: { enabled: boolean; expected_version?: number }): Promise<Record<string, unknown>> {
+    const row = await this.findDecisionRow();
+    if (!row) throw new MetadataError("DECISION_PROVIDER_NOT_CONFIGURED", "decision provider does not exist");
+    if (input.enabled) {
+      const candidate: DecisionCandidate = { provider: row.name, endpoint: row.base_url, model: row.model_id, apiKey: row.api_key };
+      this.checkDecisionCandidate(candidate);
+      await this.probeDecisionProvider(candidate);
+    }
+    try {
+      const saved = await this.store.toggleInstanceUpstreamGroup({
+        group_id: row.group_id,
+        enabled: input.enabled,
+        expected_version: input.expected_version,
+      });
+      return this.toPublicDecisionProvider(saved);
+    } catch (e) {
+      throw this.translateUpstreamConflict(e);
+    }
+  }
+
+  /** Idempotent. Audit records stay: they are not linked to this row. */
+  async deleteDecisionProvider(): Promise<{ deleted: boolean }> {
+    const row = await this.findDecisionRow();
+    if (!row) return { deleted: true };
+    return { deleted: await this.store.deleteInstanceUpstreamGroup({ group_id: row.group_id }) };
+  }
+
+  /**
+   * Settings for a run-time call, read from the store each time so a disable or remove applies to
+   * the next call. Null unless the row exists, is on and holds a key. Internal: no route returns it.
+   */
+  async getDecisionProviderRuntime(): Promise<DecisionRuntimeConfig | null> {
+    const row = await this.findDecisionRow();
+    if (!row || !row.enabled || !row.api_key) return null;
+    return {
+      provider: row.name,
+      endpoint: row.base_url,
+      model: row.model_id,
+      apiKey: row.api_key,
+      timeoutMs: DECISION_PROVIDER_TIMEOUT_MS,
+      version: row.version,
+    };
+  }
+
+  /**
+   * The provider answered 401 or 403 to a run-time call: switch the config off until an admin saves
+   * it again. Only the config that made the call is switched off: a row saved after the call loaded
+   * it, or removed, stays as it is.
+   */
+  async disableDecisionProviderAfterAuthFailure(loaded: DecisionRuntimeConfig): Promise<void> {
+    const row = await this.findDecisionRow();
+    if (!row || !row.enabled || row.version !== loaded.version) return;
+    try {
+      await this.store.toggleInstanceUpstreamGroup({ group_id: row.group_id, enabled: false, expected_version: loaded.version });
+    } catch (e) {
+      const err = this.translateUpstreamConflict(e);
+      if (err.code === "WRITE_CONFLICT" || err.code === "GROUP_NOT_FOUND") return;
+      throw err;
+    }
+  }
+
+
   // ── Model sources ────────────────────────────────────────────────────
 
   /** Check the source fields of a group write and return the fields to store. */
@@ -4461,6 +4727,10 @@ export class MetadataService {
     models: { id: string; enabled: boolean }[];
     expected_version?: number;
   }): Promise<Record<string, unknown>> {
+    const existing = await this.store.getInstanceUpstreamGroup(input.group_id);
+    if (existing?.group_type === "decision") {
+      throw new MetadataError("GROUP_TYPE_MISMATCH", "use the /decision routes for the decision provider");
+    }
     const group = await this.requireSourceGroup(input.group_id);
     const wanted = new Map(input.models.map((m) => [m.id, m.enabled]));
     const known = new Set(group.source_models.map((m) => m.id));
@@ -4486,6 +4756,10 @@ export class MetadataService {
    * good list stays and the redacted reason is stored in `source_models_error`.
    */
   async refreshSourceModels(input: { group_id: string }): Promise<Record<string, unknown>> {
+    const existing = await this.store.getInstanceUpstreamGroup(input.group_id);
+    if (existing?.group_type === "decision") {
+      throw new MetadataError("GROUP_TYPE_MISMATCH", "use the /decision routes for the decision provider");
+    }
     const group = await this.requireSourceGroup(input.group_id);
     if (group.mode === "subscription_pool" && !group.enabled) {
       throw new MetadataError("SOURCE_DISABLED", "the subscription pool is off, so its source is off");
@@ -4742,6 +5016,7 @@ export class MetadataService {
         default_already_exists: "CANNOT_CREATE_DEFAULT",
         extraction_already_exists: "EXTRACTION_ALREADY_CONFIGURED",
         embedding_already_exists: "EMBEDDING_ALREADY_CONFIGURED",
+        decision_already_exists: "DECISION_PROVIDER_ALREADY_CONFIGURED",
         source_name_duplicate: "SOURCE_NAME_TAKEN",
       };
       const mapped = codeMap[e.reason] ?? e.reason;

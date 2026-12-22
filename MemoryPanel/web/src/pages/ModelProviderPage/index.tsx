@@ -22,6 +22,7 @@ import { ProviderTable } from './components/ProviderTable';
 import { AddProviderModal } from './components/AddProviderModal';
 import { DeleteGroupDialog } from './components/DeleteGroupDialog';
 import { EmbeddingProviderCard } from './components/EmbeddingProviderCard';
+import { DecisionProviderCard } from './components/DecisionProviderCard';
 import './style.css';
 
 export function ModelProviderPage() {
@@ -147,6 +148,8 @@ function ModelProviderContent() {
           </Card.Body>
         </Card>
       )}
+
+      {!readOnly && <DecisionProviderCard />}
 
       {!readOnly && adding && (
         <AddProviderModal

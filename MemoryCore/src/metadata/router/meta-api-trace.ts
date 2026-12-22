@@ -22,12 +22,18 @@ const SECRET_RESPONSE_ROUTES = new Set(["/v3/meta/user-key/reveal"]);
  * Routes whose request body carries a `secret` that must not reach any log. The general sanitizer keeps
  * the first 8 characters of a `secret` field, which is too much for a webhook signing secret.
  */
-const SECRET_REQUEST_ROUTES = new Set(["/v3/meta/webhook/register"]);
+const SECRET_REQUEST_ROUTES = new Set([
+  "/v3/meta/webhook/register",
+  "/v3/meta/instance-upstream/decision/create",
+  "/v3/meta/instance-upstream/decision/update",
+]);
 
-function requestBodyForLog(route: string, body: unknown): unknown {
+export function requestBodyForLog(route: string, body: unknown): unknown {
   if (!SECRET_REQUEST_ROUTES.has(route) || typeof body !== "object" || body === null || Array.isArray(body)) return body;
   const copy = { ...(body as Record<string, unknown>) };
   if ("secret" in copy) copy.secret = "[redacted]";
+  // The general sanitizer keeps the first 8 characters of a key, which is too much for a provider key.
+  if ("api_key" in copy) copy.api_key = "[redacted]";
   return copy;
 }
 

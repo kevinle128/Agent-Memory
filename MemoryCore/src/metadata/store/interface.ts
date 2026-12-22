@@ -64,6 +64,8 @@ import type {
   UserSessionDefaultEntity,
   UpsertUserSessionDefaultInput,
   DeviceSetupEntity,
+  DecisionRecord,
+  ListDecisionRecordsQuery,
   UpsertDeviceSetupInput,
   InstanceUpstreamConfigEntity,
   InstanceUpstreamConfigFilter,
@@ -330,6 +332,13 @@ export interface IMetadataStore {
   upsertDeviceSetup(input: UpsertDeviceSetupInput): MaybePromise<DeviceSetupEntity>;
   /** Rows of one user, newest last_seen_at first. Empty array when none. */
   listDeviceSetups(userId: string): MaybePromise<DeviceSetupEntity[]>;
+
+  // ── Decision audit records ──
+  //
+  // One row per judged question. Rows are never updated or deleted by the store.
+  insertDecisionRecord(record: DecisionRecord): MaybePromise<void>;
+  /** Newest `created_at` first. `feature` narrows the list. */
+  listDecisionRecords(query: ListDecisionRecordsQuery): MaybePromise<DecisionRecord[]>;
 
   // ── InstanceUpstreamConfig (v2 模型组) ──
   //
