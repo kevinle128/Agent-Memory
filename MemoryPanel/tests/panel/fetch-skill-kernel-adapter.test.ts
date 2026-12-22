@@ -53,6 +53,14 @@ describe('FetchSkillKernelAdapter', () => {
     expect(postEnvelope.mock.calls[0]![0]).toBe('/v3/skill/team-catalog/history/get');
   });
 
+  it('gives the upload and download of a skill copy the longer timeout', async () => {
+    const { skill, postEnvelope } = adapter(15_000);
+    await skill.invoke('skill-copy/send', {}, ctx);
+    await skill.invoke('skill-copy/get', {}, ctx);
+    await skill.invoke('skill-copy/list', {}, ctx);
+    expect(postEnvelope.mock.calls.map(timeoutOf)).toEqual([CATALOG_TRANSFER_TIMEOUT_MS, CATALOG_TRANSFER_TIMEOUT_MS, 15_000]);
+  });
+
   it('keeps the metadata timeout for every other skill action', async () => {
     const { skill, postEnvelope } = adapter(15_000);
     await skill.invoke('team-catalog/list', {}, ctx);

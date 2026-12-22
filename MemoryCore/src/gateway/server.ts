@@ -1349,6 +1349,9 @@ export class TdaiGateway {
         // CH 未配置 → 返回 null → activity 分支自动降级到原 auto 逻辑。
         // 设计: docs/design/2026-09-09-skill-usage-telemetry-and-default-task-recall.md
         getAnalyticsChClient: () => this.ensureAnalyticsChClient(),
+        // Read at call time: the device service starts after the HTTP server.
+        isMachineOnline: (userId, machineId) => this.deviceLogins?.isInstallOnline(userId, machineId) ?? false,
+        nudgeMachine: (userId, machineId) => this.deviceLogins?.nudgeSkillCopies(userId, machineId),
       };
 
       // Service mode: inject per-instance resolvers (storePool + configProvider + COS)

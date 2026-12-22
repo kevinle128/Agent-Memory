@@ -21,6 +21,7 @@ import { clientMessageSchema, type ClientMessage, type ServerMessage } from "./m
 import { accountExhausted, accountUserLimitReached, sameTokenPair } from "./pool-accounts.js";
 import type { PoolPort } from "./pool-port.js";
 import { sharedQuotaExhaustedUntil } from "../subscription-pool/quota-exhaustion.js";
+import { deviceIdOf } from "./identity.js";
 import { DeviceRegistry, type DeviceConnection, type SessionCounts, type ToolName } from "./registry.js";
 import type { RefreshKeys } from "./refresh-keys.js";
 import { AccountAssigner, type AssignResult, type MoveResult } from "./assignment.js";
@@ -481,6 +482,16 @@ export class DeviceLoginService {
   private holds(deviceId: string, account: LoginAccount): boolean {
     return this.store.getAssignments(deviceId).some((r) => r.accountId === account.id)
       || this.store.getPendingMoves(deviceId).some((m) => m.accountId === account.id);
+  }
+
+  /** The device channel of one install of a Member's plugin, as the skill routes see it. */
+  isInstallOnline(userId: string, installId: string): boolean {
+    return this.registry.isOnline(deviceIdOf(userId, installId), Date.now());
+  }
+
+  /** A nudge with no data: the plugin then reads its skill copies over HTTP. */
+  nudgeSkillCopies(userId: string, installId: string): void {
+    this.registry.send(deviceIdOf(userId, installId), { type: "skill-copies" });
   }
 
   /**

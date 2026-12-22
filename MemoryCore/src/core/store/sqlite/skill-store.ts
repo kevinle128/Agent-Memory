@@ -30,6 +30,7 @@ import {
   TEAM_CATALOG_REQUEST_ADDED_COLUMNS,
   TEAM_CATALOG_VERSIONS_DDL,
   LOCAL_SKILL_USAGE_DDL,
+  SKILL_COPIES_DDL,
   SKILL_FTS_DDL,
   SKILL_VEC_DDL_TEMPLATE,
   FTS_CONTENT_MAX,
@@ -73,6 +74,13 @@ import {
   type TeamCatalogVersionRecord,
   type TeamCatalogVersionSummary,
 } from "../../skill/team-catalog.js";
+import type {
+  SkillCopyPatch,
+  SkillCopyRecord,
+  SkillCopyStatus,
+  SkillCopyStore,
+  TeamSkillEntry,
+} from "../../skill/skill-copy.js";
 import type {
   AppendVersionInput,
   ListSkillsOptions,
@@ -253,7 +261,7 @@ function toSkill(raw: SkillRowRaw): Skill {
 //  Store 实现
 // ═══════════════════════════════════════════════════════════════════════
 
-export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, TeamCatalogStore, LocalSkillUsageStore {
+export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, TeamCatalogStore, LocalSkillUsageStore, SkillCopyStore {
   private readonly db: DatabaseSync;
   private readonly dimensions: number;
   private readonly logger?: StoreLogger;
@@ -287,6 +295,7 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
     this.db.exec(TEAM_CATALOG_VERSIONS_DDL);
     this.backfillTeamCatalogVersions();
     this.db.exec(LOCAL_SKILL_USAGE_DDL);
+    this.db.exec(SKILL_COPIES_DDL);
     // 迁移：删除旧版 (team_id, name) 唯一索引（v2 重构后改为 team_id + owner_agent_id + name）
     this.db.exec("DROP INDEX IF EXISTS uniq_skills_team_name_head");
     this.db.exec(SKILL_FTS_DDL);
@@ -1084,6 +1093,100 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
   }
 
   // ────────────────────────────────────────────────────────────────────
+  //  Copies of a teammate's skill. File bytes stay in SkillResourceStore.
+  // ────────────────────────────────────────────────────────────────────
+
+  getTeamSkillEntry(inventoryId: number): TeamSkillEntry | null {
+    const row = this.db.prepare(
+      `SELECT ${TEAM_SKILL_ENTRY_COLUMNS} FROM local_skill_inventory
+        WHERE inventory_id=? AND present=1 AND source='user'`,
+    ).get(inventoryId) as TeamSkillEntry | undefined;
+    if (!row || relativeSkillPathError(row.relative_path) !== null) return null;
+    return toTeamSkillEntry(row);
+  }
+
+  listTeamSkillEntries(userIds: readonly string[]): TeamSkillEntry[] {
+    if (userIds.length === 0) return [];
+    const rows = this.db.prepare(
+      `SELECT ${TEAM_SKILL_ENTRY_COLUMNS} FROM local_skill_inventory
+        WHERE present=1 AND source='user' AND user_id IN (SELECT value FROM json_each(?))`,
+    ).all(JSON.stringify(userIds)) as unknown as TeamSkillEntry[];
+    return rows.filter((row) => relativeSkillPathError(row.relative_path) === null).map(toTeamSkillEntry);
+  }
+
+  insertSkillCopy(row: SkillCopyRecord): SkillCopyRecord {
+    return this.immediate(() => {
+      const open = this.db.prepare(
+        `SELECT ${SKILL_COPY_COLUMNS} FROM skill_copies
+          WHERE requester_user_id=? AND requester_machine_id=? AND owner_user_id=? AND status IN ('waiting', 'ready')
+            AND ((owner_machine_id=? AND harness=? AND root_kind=? AND relative_path=?)
+              OR (name=? AND requested_hash=?))`,
+      ).get(
+        row.requester_user_id, row.requester_machine_id, row.owner_user_id,
+        row.owner_machine_id, row.harness, row.root_kind, row.relative_path, row.name, row.requested_hash,
+      ) as unknown as SkillCopyRowRaw | undefined;
+      if (open) return toSkillCopyRecord(open);
+      this.db.prepare(
+        `INSERT INTO skill_copies (${SKILL_COPY_COLUMNS})
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        row.copy_id, row.name, row.owner_user_id, row.owner_machine_id, row.harness, row.root_kind,
+        row.relative_path, row.requested_hash, row.requester_user_id, row.requester_machine_id,
+        row.status, row.reason, row.sent_hash, JSON.stringify(row.files), row.created_at_ms, row.updated_at_ms,
+      );
+      return row;
+    });
+  }
+
+  getSkillCopy(copyId: string): SkillCopyRecord | null {
+    const row = this.db.prepare(`SELECT ${SKILL_COPY_COLUMNS} FROM skill_copies WHERE copy_id=?`)
+      .get(copyId) as unknown as SkillCopyRowRaw | undefined;
+    return row ? toSkillCopyRecord(row) : null;
+  }
+
+  listSkillCopiesForMachine(userId: string, machineId: string, closedSinceMs: number): SkillCopyRecord[] {
+    const rows = this.db.prepare(
+      `SELECT ${SKILL_COPY_COLUMNS} FROM skill_copies
+        WHERE (owner_user_id=? AND owner_machine_id=? AND status='waiting')
+           OR (requester_user_id=? AND requester_machine_id=?
+               AND (status IN ('waiting', 'ready') OR updated_at_ms >= ?))
+        ORDER BY created_at_ms, copy_id`,
+    ).all(userId, machineId, userId, machineId, closedSinceMs) as unknown as SkillCopyRowRaw[];
+    return rows.map(toSkillCopyRecord);
+  }
+
+  updateSkillCopy(copyId: string, from: readonly SkillCopyStatus[], patch: SkillCopyPatch): boolean {
+    const result = this.db.prepare(
+      `UPDATE skill_copies
+          SET status=?, reason=?, sent_hash=COALESCE(?, sent_hash),
+              manifest_json=COALESCE(?, manifest_json), updated_at_ms=?
+        WHERE copy_id=? AND status IN (SELECT value FROM json_each(?))`,
+    ).run(
+      patch.status, patch.reason, patch.sent_hash ?? null,
+      patch.files ? JSON.stringify(patch.files) : null, patch.updated_at_ms, copyId, JSON.stringify(from),
+    );
+    return Number(result.changes) > 0;
+  }
+
+  expireReadySkillCopies(cutoffMs: number, nowMs: number): void {
+    this.db.prepare(
+      `UPDATE skill_copies SET status='failed', reason='expired', updated_at_ms=?
+        WHERE status='ready' AND updated_at_ms < ?`,
+    ).run(nowMs, cutoffMs);
+  }
+
+  listEndedSkillCopiesWithFiles(): SkillCopyRecord[] {
+    const rows = this.db.prepare(
+      `SELECT ${SKILL_COPY_COLUMNS} FROM skill_copies WHERE status != 'ready' AND manifest_json != '[]'`,
+    ).all() as unknown as SkillCopyRowRaw[];
+    return rows.map(toSkillCopyRecord);
+  }
+
+  clearSkillCopyFiles(copyId: string): void {
+    this.db.prepare(`UPDATE skill_copies SET manifest_json='[]' WHERE copy_id=? AND status != 'ready'`).run(copyId);
+  }
+
+  // ────────────────────────────────────────────────────────────────────
   //  Team catalog metadata. File bytes stay in SkillResourceStore.
   // ────────────────────────────────────────────────────────────────────
 
@@ -1512,6 +1615,28 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
 }
 
 /** Thrown inside the approval transaction to roll it back when the catalog row did not advance. */
+const TEAM_SKILL_ENTRY_COLUMNS = `inventory_id, user_id, machine_id, harness, name, root_kind, relative_path,
+  content_hash, reported_at_ms`;
+
+function toTeamSkillEntry(row: TeamSkillEntry): TeamSkillEntry {
+  return { ...row, inventory_id: Number(row.inventory_id), reported_at_ms: Number(row.reported_at_ms) };
+}
+
+const SKILL_COPY_COLUMNS = `copy_id, name, owner_user_id, owner_machine_id, harness, root_kind, relative_path,
+  requested_hash, requester_user_id, requester_machine_id, status, reason, sent_hash, manifest_json,
+  created_at_ms, updated_at_ms`;
+
+type SkillCopyRowRaw = Omit<SkillCopyRecord, "files"> & { manifest_json: string };
+
+function toSkillCopyRecord({ manifest_json, ...row }: SkillCopyRowRaw): SkillCopyRecord {
+  return {
+    ...row,
+    files: JSON.parse(manifest_json) as SkillCopyRecord["files"],
+    created_at_ms: Number(row.created_at_ms),
+    updated_at_ms: Number(row.updated_at_ms),
+  };
+}
+
 class ApprovalConflict extends Error {}
 
 const TEAM_CATALOG_ITEM_COLUMNS = `item_id, team_id, kind, name, description, version, content_hash, file_count,

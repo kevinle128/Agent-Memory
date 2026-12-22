@@ -15,6 +15,11 @@ import { z } from "zod";
 import { LOCAL_SKILL_HARNESSES, LOCAL_SKILL_SOURCES, localSkillNameError, relativeSkillPathError } from "../core/skill/local-skill-inventory.js";
 import { usageEventIdError, usageSkillNameError } from "../core/skill/local-skill-usage.js";
 import { teamCatalogNameError } from "../core/skill/team-catalog.js";
+import {
+  SKILL_COPY_CLOSE_RESULTS,
+  SKILL_COPY_MAX_FILES,
+  SKILL_COPY_SEND_REASONS,
+} from "../core/skill/skill-copy.js";
 import { projectHashSchema, resolveProjectFields } from "./v2-schemas.js";
 
 export { relativeSkillPathError };
@@ -506,6 +511,43 @@ const teamCatalogFileSchema = z.object({
   content: z.string(),
   encoding: z.enum(["utf-8", "base64"]),
   is_executable: z.boolean().optional(),
+}).strict();
+
+export const teamSkillsListSchema = z.object({
+  user_key: z.string().min(1).max(512),
+}).strict();
+
+export const skillCopyRequestSchema = z.object({
+  user_key: z.string().min(1).max(512),
+  inventory_id: z.number().int().positive(),
+  machine_id: MACHINE_ID,
+}).strict();
+
+export const skillCopyListSchema = z.object({
+  user_key: z.string().min(1).max(512),
+  machine_id: MACHINE_ID,
+}).strict();
+
+const skillCopyOne = {
+  user_key: z.string().min(1).max(512),
+  copy_id: z.string().min(1).max(64),
+  machine_id: MACHINE_ID,
+};
+
+export const skillCopySendSchema = z.object({
+  ...skillCopyOne,
+  files: z.array(teamCatalogFileSchema).min(1).max(SKILL_COPY_MAX_FILES).optional(),
+  reason: z.enum(SKILL_COPY_SEND_REASONS).optional(),
+}).strict().refine((value) => (value.files === undefined) !== (value.reason === undefined), {
+  message: "provide exactly one of files or reason",
+});
+
+export const skillCopyGetSchema = z.object(skillCopyOne).strict();
+
+export const skillCopyCloseSchema = z.object({
+  ...skillCopyOne,
+  result: z.enum(SKILL_COPY_CLOSE_RESULTS),
+  reason: z.string().regex(/^[a-z_]{1,64}$/).optional(),
 }).strict();
 
 export const teamCatalogUpsertSchema = z.object({
