@@ -1502,14 +1502,18 @@ export function createL2Runner(opts: {
           await scopeCheckpoint.incrementMemoriesSincePersona(extractResult.memoriesProcessed);
         }
       };
-      if (changedProfiles.length === 0) {
+      const topicsAfter = documentTexts(localProfiles, "l2");
+      // A topic that the run deleted is an output too, though no profile is left for it.
+      const deletedTopicIds = [...topicsBefore.keys()].filter((id) => !topicsAfter.has(id));
+      if (changedProfiles.length === 0 && deletedTopicIds.length === 0) {
         logger.debug?.(`${TAG} [L2] No changed Scene profiles, skipping generation provenance`);
         await writeL2NoOutputLog("succeeded", { emptyReason: "no_profile_change" });
         await advanceCounters();
         processedTotal += extractResult.memoriesProcessed;
         continue;
       }
-      const l2Identity = buildGenerationLogIdentity("l2", l2FinishedAt, changedProfiles[0]?.id);
+      const l2AnchorId = changedProfiles[0]?.id ?? deletedTopicIds[0];
+      const l2Identity = buildGenerationLogIdentity("l2", l2FinishedAt, l2AnchorId);
       const l2Provenance = buildGenerationProvenance(l2Identity, l2PromptRef);
       const rootStorage = storage ?? new StorageAdapter(new LocalStorageBackend(pluginDataDir));
       const l2Log: MemoryGenerationLog = {
@@ -1525,10 +1529,13 @@ export function createL2Runner(opts: {
         session_id: ctx.sessionId,
         task_id: ctx.taskId,
         prompt: l2PromptRef,
-        anchor_memory_id: changedProfiles[0]?.id,
+        anchor_memory_id: l2AnchorId,
         input_refs: groupRecords.map((record) => ({ layer: "l1", record_id: record.id })),
-        output_refs: changedProfiles.map((profile) => ({ layer: "l2", record_id: profile.id })),
-        added_lines: addedLines(topicsBefore, documentTexts(localProfiles, "l2")),
+        output_refs: [
+          ...changedProfiles.map((profile) => ({ layer: "l2" as const, record_id: profile.id })),
+          ...deletedTopicIds.map((id) => ({ layer: "l2" as const, record_id: id })),
+        ],
+        added_lines: addedLines(topicsBefore, topicsAfter),
         model: cfg.persona.model,
         prompt_mode: cfg.persona.promptMode,
         started_at_ms: l2StartMs,
