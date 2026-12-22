@@ -21,8 +21,7 @@ import { useProviderGroups } from './use-provider-groups';
 import { ProviderTable } from './components/ProviderTable';
 import { AddProviderModal } from './components/AddProviderModal';
 import { DeleteGroupDialog } from './components/DeleteGroupDialog';
-import { EmbeddingProviderCard } from './components/EmbeddingProviderCard';
-import { DecisionProviderCard } from './components/DecisionProviderCard';
+import { ProviderCard } from './components/ProviderCard';
 import './style.css';
 
 export function ModelProviderPage() {
@@ -108,13 +107,22 @@ function ModelProviderContent() {
   return (
     <div className="_memory-mp-body">
       {readOnly && <Alert type="warning">{t('modelProvider.readOnly')}</Alert>}
-      <EmbeddingProviderCard readOnly={readOnly} />
+      {!readOnly && (
+        <Alert type="info">
+          <h4>{t('providerCard.notice.title')}</h4>
+          <p>{t('providerCard.notice.text')}</p>
+        </Alert>
+      )}
+      <div className="_memory-pc-grid">
+        {!readOnly && <ProviderCard kind="decision" readOnly={readOnly} />}
+        <ProviderCard kind="embedding" readOnly={readOnly} />
+      </div>
       {error && groups.length === 0 ? (
         <Card>
           <Card.Body>
             <StatusTip
               status="error"
-              emptyText={t('modelProvider.loadFailed')}
+              errorText={t('modelProvider.loadFailed')}
               onRetry={() => void reload()}
               retryText={t('subscriptionPool.retry')}
             />
@@ -148,8 +156,6 @@ function ModelProviderContent() {
           </Card.Body>
         </Card>
       )}
-
-      {!readOnly && <DecisionProviderCard />}
 
       {!readOnly && adding && (
         <AddProviderModal
