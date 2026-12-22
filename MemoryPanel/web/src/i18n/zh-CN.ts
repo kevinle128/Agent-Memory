@@ -2353,8 +2353,8 @@ export const zhCN = {
   'modelProvider.delete.note': '它的模型会从模型列表中消失。如只想暂停，请改为关闭开关。',
   'modelProvider.delete.ok': '删除',
   // Embedding provider settings
-  'embeddingProvider.title': 'Skill Embedding 供应商',
-  'embeddingProvider.subtitle': '为符合条件的 Skill task 配置 embedding。密钥不会显示。',
+  'embeddingProvider.title': 'Embedding 供应商',
+  'embeddingProvider.subtitle': '配置 OpenAI，用于查找相似任务。不会发送对话和记忆。密钥不会显示。',
   'embeddingProvider.provider': '供应商',
   'embeddingProvider.endpoint': 'Endpoint',
   'embeddingProvider.model': '模型',

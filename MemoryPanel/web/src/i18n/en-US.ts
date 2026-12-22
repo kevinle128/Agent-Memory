@@ -2398,8 +2398,8 @@ export const enUS = {
   'modelProvider.delete.note': 'Its models disappear from the model list. To pause, turn the switch off instead.',
   'modelProvider.delete.ok': 'Delete',
   // Embedding provider settings
-  'embeddingProvider.title': 'Skill embedding provider',
-  'embeddingProvider.subtitle': 'Configure the provider used for qualifying skill candidates. The key is never shown.',
+  'embeddingProvider.title': 'Embedding provider',
+  'embeddingProvider.subtitle': 'Configure OpenAI for finding similar tasks. Conversations and memories are not sent. The key is never shown.',
   'embeddingProvider.provider': 'Provider',
   'embeddingProvider.endpoint': 'Endpoint',
   'embeddingProvider.model': 'Model',
