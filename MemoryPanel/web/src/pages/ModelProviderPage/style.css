@@ -8,3 +8,27 @@
 ._memory-mp-label { padding-top: 6px; color: rgba(0, 0, 0, 0.7); font-size: 13px; }
 ._memory-mp-ctrl { min-width: 0; }
 @media (max-width: 760px) { ._memory-mp-form { grid-template-columns: 1fr; gap: 6px; } }
+
+._memory-pc-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+@media (max-width: 900px) { ._memory-pc-grid { grid-template-columns: 1fr; } }
+._memory-pc-card { display: flex; flex-direction: column; min-width: 0; padding: 20px; border: 1px solid #dce4eb; border-radius: 10px; background: #fff; }
+._memory-pc-head { display: flex; align-items: flex-start; gap: 12px; }
+._memory-pc-icon { display: grid; flex: none; place-items: center; width: 40px; height: 40px; border-radius: 10px; font-size: 16px; font-weight: 700; }
+._memory-pc-icon._is-decision { background: #eef3ff; color: #0052d9; }
+._memory-pc-icon._is-embedding { background: #e8f8f0; color: #087443; }
+._memory-pc-name { flex: 1; min-width: 0; }
+._memory-pc-name p { margin: 0; color: rgba(0, 0, 0, 0.6); font-size: 12px; font-weight: 600; }
+._memory-pc-name h3 { margin: 2px 0 0; font-size: 18px; line-height: 1.3; }
+._memory-pc-status { display: inline-flex; flex: none; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 99px; background: #f3f5f7; color: #586775; font-size: 12px; font-weight: 600; }
+._memory-pc-status::before { width: 7px; height: 7px; border-radius: 50%; background: currentColor; content: ''; }
+._memory-pc-status._is-on { background: #e8f7ef; color: #087443; }
+._memory-pc-status._is-off { background: #fff5df; color: #8a5200; }
+._memory-pc-about { margin: 18px 0 14px; color: rgba(0, 0, 0, 0.7); line-height: 1.5; }
+._memory-pc-facts { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 0; }
+._memory-pc-facts > div { min-width: 0; padding: 10px 12px; border-radius: 8px; background: #f7f9fb; }
+._memory-pc-facts dt { color: rgba(0, 0, 0, 0.6); font-size: 12px; }
+._memory-pc-facts dd { overflow: hidden; margin: 2px 0 0; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+._memory-pc-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-top: auto; padding-top: 18px; }
+._memory-pc-foot > span { color: rgba(0, 0, 0, 0.6); font-size: 12px; }
+._memory-pc-foot > div, ._memory-pc-drawer-foot { display: flex; align-items: center; gap: 8px; }
+._memory-pc-drawer-foot { justify-content: flex-end; }
