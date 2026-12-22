@@ -1,7 +1,7 @@
 /**
  * One captured turn of each tool, with a history that repeats earlier answers, a helper call of the tool, a tool loop, a system
  * message, a failed request and a last answer whose stream is cut. Each turn holds three model calls: a system message and an
- * error are no answer of the model. Antigravity turns are counted too low today; see its test.
+ * error are no answer of the model.
  */
 
 import { gzipSync } from "node:zlib";
@@ -86,10 +86,9 @@ describe("the number of model calls of a captured turn", () => {
     expect(rowsWithNotices(items)).toBeGreaterThan(3);
   });
 
-  // The Antigravity timeline gives every history item of a turn the row of one request, so this turn counts 1 of its 3 model
-  // calls, and an Antigravity session rarely reaches the size that gives a suggestion. When the timeline keeps the row of
-  // each answer, this turn counts 3.
-  it("counts the model calls of an Antigravity turn as master builds them today", async () => {
+  // An Antigravity request holds the whole history. The timeline puts each model answer on the row of its own response, so the
+  // three model calls of this turn count as 3.
+  it("counts each model answer of an Antigravity turn once", async () => {
     const human = (text: string) => ({ role: "user", parts: [{ text: `<USER_REQUEST>\n${text}\n</USER_REQUEST>` }] });
     const model = (...parts: unknown[]) => ({ role: "model", parts });
     const call = (id: string) => ({ functionCall: { name: "run_command", args: { CommandLine: "ls" }, id } });
@@ -111,8 +110,8 @@ describe("the number of model calls of a captured turn", () => {
     ];
     const items = await itemsOf("agy", rows);
     expect(kinds(items)).toEqual(["user_message", "tool_call", "reasoning", "tool_call", "assistant_message", "system_message", "error"]);
-    expect(modelCalls(items)).toBe(1);
-    // The failed request has a row of its own and adds nothing to the count.
-    expect(rowsWithNotices(items)).toBe(2);
+    expect(modelCalls(items)).toBe(3);
+    // The system message and the failed request have rows of their own and add nothing to the count.
+    expect(rowsWithNotices(items)).toBe(5);
   });
 });

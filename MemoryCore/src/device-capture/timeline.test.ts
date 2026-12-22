@@ -334,6 +334,80 @@ describe("agy", () => {
     expect(shape(items)).toEqual(["user_message:say hello", "reasoning:thinking", "assistant_message:Hello there"]);
   });
 
+  /** The items as `id type:content`, so a test shows the row of each item. */
+  const placed = (items: TimelineItem[]) => shape(items).map((text, i) => `${items[i]!.id} ${text}`);
+
+  it("each model answer of a tool loop is on the row and time of its own response", async () => {
+    const first = [human("list and read")];
+    const second = [...first, agyContent("model", { text: "I will list the files." }, fcall("ls", {})), agyContent("user", fresp("ls", { output: "a" }))];
+    const third = [...second, agyContent("model", fcall("cat", { path: "a" })), agyContent("user", fresp("cat", { output: "text" }))];
+    const rows = [
+      // The reply text comes in two chunks and the history holds it as one part.
+      ...agyRows(1, "e1", first, [chunk({ text: "I will list " }), chunk({ text: "the files." }, fcall("ls", {}))]),
+      ...agyRows(3, "e2", second, [chunk(fcall("cat", { path: "a" }))]),
+      ...agyRows(5, "e3", third, [chunk({ text: "Done." })]),
+    ];
+    const { items } = await buildTimeline("agy", rows, ctx);
+    expect(placed(items)).toEqual(["s5.0 user_message:list and read", "s2.0 assistant_message:I will list the files.", "s2.1 tool_call:ls:ok", "s4.0 tool_call:cat:ok", "s6.0 assistant_message:Done."]);
+    expect(items.map((i) => i.ts - T)).toEqual([5, 2, 2, 4, 6]);
+  });
+
+  it("two calls in one model answer share one row", async () => {
+    const first = [human("two")];
+    const reply = [fcall("read", { n: 1 }), fcall("read", { n: 2 })];
+    const second = [...first, agyContent("model", ...reply), agyContent("user", fresp("read", { output: "one" }), fresp("read", { output: "two" }))];
+    const rows = [...agyRows(1, "e1", first, [chunk(...reply)]), ...agyRows(3, "e2", second, [chunk({ text: "ok" })])];
+    expect(placed((await buildTimeline("agy", rows, ctx)).items)).toEqual(["s3.0 user_message:two", "s2.0 tool_call:read:ok", "s2.1 tool_call:read:ok", "s4.0 assistant_message:ok"]);
+  });
+
+  it("a request from before the history was compacted gives its row to no answer", async () => {
+    // It has the same count of contents and the same reply as the producer of the call, but another first content.
+    const before = [human("old question"), agyContent("model", { text: "old answer" }), human("current question")];
+    const compacted = [agyContent("user", { text: "summary of the conversation so far" }), agyContent("model", { text: "understood" }), human("current question"), agyContent("model", fcall("ls", {})), agyContent("user", fresp("ls", { output: "a" }))];
+    const rows = [...agyRows(1, "e1", before, [chunk(fcall("ls", {}))]), ...agyRows(3, "e2", compacted, [chunk({ text: "Done." })])];
+    expect(placed((await buildTimeline("agy", rows, ctx)).items)).toEqual(["s3.0 user_message:current question", "s3.1 tool_call:ls:ok", "s4.0 assistant_message:Done."]);
+  });
+
+  it("a side request gives its row to no answer, and an answer with no stored request stays on the row of the user message", async () => {
+    const main = [human("list files"), agyContent("model", fcall("ls", {})), agyContent("user", fresp("ls", { output: "a" }))];
+    const rows = [
+      // Both have the count of contents of the request that is not stored: one has another first content, one another reply.
+      ...agyRows(1, "e1", [agyContent("user", { text: "write a title for this chat" })], [chunk(fcall("ls", {}))]),
+      ...agyRows(3, "e2", [human("list files")], [chunk({ text: "Listing files" })]),
+      ...agyRows(5, "e3", main, [chunk({ text: "Found a." })]),
+    ];
+    expect(placed((await buildTimeline("agy", rows, ctx)).items)).toEqual(["s5.0 user_message:list files", "s5.1 tool_call:ls:ok", "s6.0 assistant_message:Found a."]);
+  });
+
+  it("an answer that two stored requests can have produced stays on the row of the user message", async () => {
+    const first = [human("list")];
+    const second = [...first, agyContent("model", fcall("ls", {})), agyContent("user", fresp("ls", { output: "a" }))];
+    // The same history was sent twice and both replies made the same call, so the producer is not known.
+    const rows = [...agyRows(1, "e1", first, [chunk(fcall("ls", {}))]), ...agyRows(3, "e2", first, [chunk(fcall("ls", {}))]), ...agyRows(5, "e3", second, [chunk({ text: "Done." })])];
+    expect(placed((await buildTimeline("agy", rows, ctx)).items)).toEqual(["s5.0 user_message:list", "s5.1 tool_call:ls:ok", "s6.0 assistant_message:Done."]);
+  });
+
+  it("a reply with the same calls and another text gives its row to no answer", async () => {
+    const first = [human("list")];
+    const second = [...first, agyContent("model", { text: "I will list." }, fcall("ls", {})), agyContent("user", fresp("ls", { output: "a" }))];
+    const rows = [...agyRows(1, "e1", first, [chunk({ text: "Let me look." }, fcall("ls", {}))]), ...agyRows(3, "e2", second, [chunk({ text: "Done." })])];
+    expect(placed((await buildTimeline("agy", rows, ctx)).items)).toEqual(["s3.0 user_message:list", "s3.1 assistant_message:I will list.", "s3.2 tool_call:ls:ok", "s4.0 assistant_message:Done."]);
+  });
+
+  it("a later retry of an earlier history does not take the row of an answer from its producer", async () => {
+    const first = [human("list twice")];
+    const second = [...first, agyContent("model", fcall("ls", {}, "1")), agyContent("user", fresp("ls", { output: "a" }, "1"))];
+    const third = [...second, agyContent("model", fcall("ls", {}, "2")), agyContent("user", fresp("ls", { output: "a" }, "2"))];
+    const rows = [
+      ...agyRows(1, "e1", first, [chunk(fcall("ls", {}, "1"))]),
+      ...agyRows(3, "e2", second, [chunk(fcall("ls", {}, "2"))]),
+      ...agyRows(5, "e3", third, [chunk({ text: "Done." })]),
+      // The second history is sent again and its reply makes the same call: two requests can have produced that answer.
+      ...agyRows(7, "e4", second, [chunk(fcall("ls", {}, "2"))]),
+    ];
+    expect(placed((await buildTimeline("agy", rows, ctx)).items)).toEqual(["s5.0 user_message:list twice", "s2.0 tool_call:ls:ok", "s5.1 tool_call:ls:ok", "s6.0 assistant_message:Done."]);
+  });
+
   it("the current question is kept after a compacted history", async () => {
     const compacted = [agyContent("user", { text: "summary of the conversation so far" }), agyContent("model", { text: "understood" }), human("current question"), agyContent("model", fcall("ls", {})), agyContent("user", fresp("ls", { output: "a.txt" }))];
     const { items } = await buildTimeline("agy", agyRows(1, "e1", compacted, [chunk({ text: "Found a.txt." })]), ctx);
@@ -509,6 +583,22 @@ describe("other work during a build", () => {
   ] as const)("runs between two exchanges: %s", async (_what, tool, rows) => {
     const input = rows();
     expect(await turnsOfOtherWork(() => buildTimeline(tool, input, ctx))).toBeGreaterThanOrEqual(2);
+  });
+
+  it("runs before each stored response that the search for the producer of an answer reads: agy", async () => {
+    const contents: unknown[] = [human("list")];
+    const rows: CaptureRow[] = [];
+    for (const n of [1, 3, 5]) {
+      rows.push(...agyRows(n, `e${n}`, [...contents], [chunk(fcall("ls", { n }))]));
+      contents.push(agyContent("model", fcall("ls", { n })), agyContent("user", fresp("ls", { output: "a" })));
+    }
+    rows.push(...agyRows(7, "e7", contents, [chunk({ text: "Done." })]));
+    let items: TimelineItem[] = [];
+    const turns = await turnsOfOtherWork(async () => ({ items } = await buildTimeline("agy", rows, ctx)));
+    // Each answer is on the row of its own response, so the search read all three of them.
+    expect(calls(items).map((i) => i.id)).toEqual(["s2.0", "s4.0", "s6.0"]);
+    // Three pauses between the four requests and one before each of the three responses.
+    expect(turns).toBeGreaterThanOrEqual(6);
   });
 
   it("runs between two requests of the turn that fills the pending calls", async () => {

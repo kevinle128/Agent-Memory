@@ -823,6 +823,29 @@ describe("the timeline of a turn", () => {
     expect(kinds(itemsOfTurn(h, "user-a", "t2"))).toEqual(["user_message:thanks", "assistant_message:welcome"]);
   });
 
+  it("an agy tool loop writes one L0 row per message, timed from the turn end, and a second L0 write adds none", async () => {
+    const h = setup();
+    const model = (...parts: unknown[]) => ({ role: "model", parts });
+    const first = [{ role: "user", parts: [{ text: "<USER_REQUEST>\nlist\n</USER_REQUEST>" }] }];
+    const reply = [{ text: "I will list." }, { functionCall: { name: "ls", args: {} } }];
+    const second = [...first, model(...reply), { role: "user", parts: [{ functionResponse: { name: "ls", response: { output: "a" } } }] }];
+    const agy = (seq: number, id: string, contents: unknown[], parts: unknown[]): CaptureRow[] => [
+      { seq, t: T0 + seq, kind: "req", ex: id, tool: "agy", agent: "ag1", pid: null, raw: httpRequest("/v1internal:streamGenerateContent", { request: { contents } }).toString("base64") },
+      { seq: seq + 1, t: T0 + seq + 1, kind: "res", ex: id, tool: "agy", agent: "ag1", pid: null, status: 200, raw: httpResponse(200, sse({ response: { candidates: [{ content: model(...parts) }] } })).toString("base64") },
+    ];
+    await h.service.ingest(A, batch("b1", 1, 4, [...agy(1, "a1", first, reply), ...agy(3, "a2", second, [{ text: "Done." }])], [mark("t1", "ag1", 4, { tool: "agy" })]));
+    const rows = () => [...h.l0.values()].map((r) => ({ id: r.id, text: `${r.role}:${r.messageText}`, at: r.timestamp }));
+    const written = rows();
+    expect(written.map((r) => r.text)).toEqual(["user:list", "assistant:I will list.", "assistant:Done."]);
+    expect(written.map((r) => r.at)).toEqual([T0 + 997, T0 + 998, T0 + 999]);
+    const db = new DatabaseSync(h.file);
+    db.exec("UPDATE device_capture_turns SET l0_done = 0");
+    db.close();
+    await h.service.ingest(A, batch("b2", 5, 5, [{ seq: 5, t: T0 + 5, kind: "open", ex: "a3", tool: "agy", agent: "ag1" }]));
+    expect(h.upserts()).toBe(6);
+    expect(rows()).toEqual(written);
+  });
+
   it("a socket that cannot be read is logged once with its device and exchange, however many turns it holds", async () => {
     const h = setup();
     const frames = await wsFramesShared([JSON.stringify({ type: "response.create", input: [] }), JSON.stringify({ type: "response.create", input: [] })], { masked: true });
