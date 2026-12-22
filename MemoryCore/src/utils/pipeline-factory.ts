@@ -27,7 +27,7 @@ import type { ConversationMessage } from "../core/conversation/l0-recorder.js";
 import { CheckpointManager } from "./checkpoint.js";
 import type { L1FailureState, L1QuarantineRecord, PipelineSessionState, RunnerSessionState } from "./checkpoint.js";
 import { createStoreBundle } from "../core/store/factory.js";
-import type { IMemoryStore } from "../core/store/types.js";
+import type { IMemoryStore, ProfileRecord } from "../core/store/types.js";
 import { memoryPromptResolveKey, resolveMemoryPrompts } from "../core/memory-prompt/resolver.js";
 import {
   buildGenerationLogIdentity,
@@ -37,12 +37,14 @@ import {
 } from "../core/memory-generation-log/store.js";
 import {
   buildMemoryGenerationRefId,
+  generationSessionRows,
   type MemoryGenerationLog,
   type MemoryGenerationStatus,
 } from "../core/memory-generation-log/types.js";
 import { generationLogErrorText, writeGenerationProvenanceBestEffort } from "../core/memory-generation-log/best-effort.js";
 import { LocalStorageBackend } from "../core/storage/local-backend.js";
 import { StoragePaths } from "../core/storage/types.js";
+import { parseSceneBlock } from "../core/scene/scene-format.js";
 import { stripSceneNavigation } from "../core/scene/scene-navigation.js";
 import type { EmbeddingService } from "../core/store/embedding.js";
 import {
@@ -1055,6 +1057,44 @@ export function createPersister(
   };
 }
 
+/** Writes the session rows of one run log, for a store that keeps them. */
+function sessionRowsWriter(
+  store: IMemoryStore | undefined,
+  log: MemoryGenerationLog,
+  key: string,
+  sessions: Array<{ sessionId?: string; userId?: string }>,
+): (() => Promise<void>) | undefined {
+  return store?.upsertMemoryGenerationSessions
+    ? async () => store.upsertMemoryGenerationSessions!(generationSessionRows(log, key, sessions))
+    : undefined;
+}
+
+/** An L3 run reads documents, not sessions: its one row has no session and no user. */
+const L3_SESSION_ROWS = [{ sessionId: "", userId: "" }];
+
+/** Text of each document of one layer, by record id. A topic document counts without its META header. */
+function documentTexts(profiles: ProfileRecord[], layer: "l2" | "l3"): Map<string, string> {
+  return new Map(profiles.filter((profile) => profile.type === layer).map((profile) => [
+    profile.id,
+    layer === "l2" ? parseSceneBlock(profile.content, profile.filename).content : profile.content,
+  ]));
+}
+
+/**
+ * For each document whose text a run changed: the lines that the text before
+ * the run did not have. A document that only lost text has an empty list.
+ */
+function addedLines(before: Map<string, string>, after: Map<string, string>): Record<string, string[]> {
+  const added: Record<string, string[]> = {};
+  for (const [id, text] of after) {
+    const old = before.get(id);
+    if (old === text) continue;
+    const oldLines = new Set(old?.split("\n"));
+    added[id] = text.split("\n").filter((line) => line.trim() !== "" && !oldLines.has(line));
+  }
+  return added;
+}
+
 /**
  * Write the log of an L2 or L3 run that failed or wrote no output record.
  * Best-effort: an error here is logged and never changes the run result.
@@ -1066,6 +1106,9 @@ async function writeNoOutputGenerationLog(p: {
   logger: PipelineLogger;
   layer: "l2" | "l3";
   status: MemoryGenerationStatus;
+  vectorStore: IMemoryStore | undefined;
+  /** Sessions that the run read. */
+  sessions: Array<{ sessionId?: string; userId?: string }>;
   /** Reuse the id of the run, so records written during the run point at this log. */
   generationId?: string;
   fields: Omit<
@@ -1094,6 +1137,7 @@ async function writeNoOutputGenerationLog(p: {
       layer: p.layer,
       logger: p.logger,
       writeLog: () => logStore.write(log, identity.key),
+      writeSessions: sessionRowsWriter(p.vectorStore, log, identity.key, p.sessions),
     });
   } catch (err) {
     p.logger.warn(`${TAG} [${p.layer.toUpperCase()}] generation log not written; run result is not changed: ${err instanceof Error ? err.message : String(err)}`);
@@ -1299,7 +1343,8 @@ export function createL2Runner(opts: {
         status: MemoryGenerationStatus,
         detail: { error?: { code: string; message: string }; emptyReason?: string },
       ): Promise<void> => writeNoOutputGenerationLog({
-        storage, pluginDataDir, instanceId, logger, layer: "l2", status,
+        storage, pluginDataDir, instanceId, logger, layer: "l2", status, vectorStore,
+        sessions: groupRecords,
         fields: {
           team_id: ctx.teamId,
           agent_id: ctx.agentId,
@@ -1315,6 +1360,8 @@ export function createL2Runner(opts: {
           ...(detail.emptyReason ? { empty_reason: detail.emptyReason } : {}),
         },
       });
+      // Read before the run, to tell which lines the run adds.
+      const topicsBefore = documentTexts(await listLocalProfiles(groupDataDir, groupStorage, groupProfileOptions), "l2");
       let extractResult: Awaited<ReturnType<SceneExtractor["extract"]>>;
       try {
         extractResult = await extractor.extract(memories);
@@ -1433,7 +1480,8 @@ export function createL2Runner(opts: {
 
       const l2FinishedAt = Date.now();
       const l2PromptRef = buildPromptGenerationRef(resolvedL2Prompt, "l2");
-      let changedProfiles = (await listLocalProfiles(groupDataDir, groupStorage, groupProfileOptions))
+      const localProfiles = await listLocalProfiles(groupDataDir, groupStorage, groupProfileOptions);
+      let changedProfiles = localProfiles
         .filter((profile) => groupBaseline.get(profile.id)?.contentMd5 !== profile.contentMd5 || !groupBaseline.has(profile.id));
       if (vectorStore && supportsProfileSyncWrite(vectorStore)) {
         changedProfiles = (await syncLocalProfilesToStore(
@@ -1476,6 +1524,7 @@ export function createL2Runner(opts: {
         anchor_memory_id: changedProfiles[0]?.id,
         input_refs: groupRecords.map((record) => ({ layer: "l1", record_id: record.id })),
         output_refs: changedProfiles.map((profile) => ({ layer: "l2", record_id: profile.id })),
+        added_lines: addedLines(topicsBefore, documentTexts(localProfiles, "l2")),
         model: cfg.persona.model,
         prompt_mode: cfg.persona.promptMode,
         started_at_ms: l2StartMs,
@@ -1487,6 +1536,7 @@ export function createL2Runner(opts: {
         layer: "l2",
         logger,
         writeLog: () => l2LogStore.write(l2Log, l2Identity.key),
+        writeSessions: sessionRowsWriter(vectorStore, l2Log, l2Identity.key, groupRecords),
         writeRefs: vectorStore?.upsertMemoryGenerationRefs && changedProfiles.length > 0
           ? () => vectorStore.upsertMemoryGenerationRefs!(changedProfiles.map((profile) => ({
               generation_ref_id: buildMemoryGenerationRefId("l2", profile.id),
@@ -1626,7 +1676,8 @@ export function createL3Runner(opts: {
         status: MemoryGenerationStatus,
         detail: { error?: { code: string; message: string; kind?: string }; emptyReason?: string } = {},
       ): Promise<void> => writeNoOutputGenerationLog({
-        storage, pluginDataDir, instanceId, logger, layer: "l3", status,
+        storage, pluginDataDir, instanceId, logger, layer: "l3", status, vectorStore,
+        sessions: L3_SESSION_ROWS,
         generationId: a.generator.generationId,
         fields: {
           team_id: scopeIsolation.teamId,
@@ -1648,6 +1699,8 @@ export function createL3Runner(opts: {
           ...(a.generator.scopeCheckSummary ? { scope_check: a.generator.scopeCheckSummary } : {}),
         },
       });
+      // Read before the run, to tell which lines the run adds.
+      const personaTextsBefore = documentTexts(await listLocalProfiles(dataDir, store, profileOptions), "l3");
       let genResult: Awaited<ReturnType<PersonaGenerator["generateLocalPersona"]>>;
       try {
         genResult = await a.generator.generateLocalPersona(a.generationReason);
@@ -1742,7 +1795,8 @@ export function createL3Runner(opts: {
       }
 
       const l3FinishedAt = Date.now();
-      let changedProfiles = (await listLocalProfiles(dataDir, store, profileOptions))
+      const localProfiles = await listLocalProfiles(dataDir, store, profileOptions);
+      let changedProfiles = localProfiles
         .filter((profile) => profileBaseline.get(profile.id)?.contentMd5 !== profile.contentMd5 || !profileBaseline.has(profile.id));
       if (vectorStore && supportsProfileSyncWrite(vectorStore)) {
         changedProfiles = (await syncLocalProfilesToStore(
@@ -1786,6 +1840,7 @@ export function createL3Runner(opts: {
         anchor_memory_id: changedProfiles[0]?.id,
         input_refs: a.inputSceneIds.map((recordId) => ({ layer: "l2" as const, record_id: recordId })),
         output_refs: changedProfiles.map((profile) => ({ layer: "l3", record_id: profile.id })),
+        added_lines: addedLines(personaTextsBefore, documentTexts(localProfiles, "l3")),
         model: cfg.persona.model,
         // A project document has one prompt for every prompt mode, so the
         // configured mode does not describe it.
@@ -1800,6 +1855,7 @@ export function createL3Runner(opts: {
         layer: "l3",
         logger,
         writeLog: () => l3LogStore.write(l3Log, l3Identity.key),
+        writeSessions: sessionRowsWriter(vectorStore, l3Log, l3Identity.key, L3_SESSION_ROWS),
         writeRefs: vectorStore?.upsertMemoryGenerationRefs && changedProfiles.length > 0
           ? () => vectorStore.upsertMemoryGenerationRefs!(changedProfiles.map((profile) => ({
               generation_ref_id: buildMemoryGenerationRefId("l3", profile.id),

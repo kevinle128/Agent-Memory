@@ -980,6 +980,7 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
     if (opts.team_id) { where.push("team_id=?"); args.push(opts.team_id); }
     if (opts.owner_agent_id) { where.push("owner_agent_id=?"); args.push(opts.owner_agent_id); }
     if (opts.skill_id) { where.push("skill_id=?"); args.push(opts.skill_id); }
+    if (opts.source_session_id) { where.push("source_session_id=?"); args.push(opts.source_session_id); }
     if (opts.status?.length) {
       where.push(`status IN (${opts.status.map(() => "?").join(",")})`);
       args.push(...opts.status);

@@ -55,6 +55,7 @@ Output a strict JSON array, where each element is the decision for one new memor
     "record_id": "record_id of the new memory",
     "action": "store|update|skip|merge",
     "target_ids": ["record_id 1 of the candidate memory to delete", "record_id 2"],
+    "same_as": "record_id of the one candidate memory that already says the same thing (skip only)",
     "merged_content": "The merged / updated memory content (required for merge/update)",
     "merged_type": "The best type after merging: persona|episodic|instruction|work_fact|work_task|work_method|work_artifact (required for merge/update)",
     "merged_priority": 85,
@@ -64,6 +65,7 @@ Output a strict JSON array, where each element is the decision for one new memor
 
 Field notes:
 - target_ids: an **array** of IDs of the old memories to delete and replace (one or several). Omit it or leave it empty for store/skip.
+- same_as: for skip only, the record_id of the one candidate memory that already says the same thing. Omit it for store/update/merge.
 - merged_content: the final memory text for merge/update. Omit it for store/skip.
 - merged_type: the type the memory belongs to after merge/update. Decide it by the nature of the merged content.
 - merged_priority: the new priority after merge/update (an integer from 0 to 100, required for merge/update). Merged information is more complete and more certain, so you should usually **raise** the priority as appropriate (for example, two memories with priority 70 can be raised to 80 after merging). Reference scale: 80-100 (core traits / important events), 60-79 (ordinary preferences / ordinary activities), <60 (minor information).
@@ -119,6 +121,7 @@ Output a strict JSON array, where each element is the decision for one new memor
     "record_id": "record_id of the new memory",
     "action": "store|update|skip|merge",
     "target_ids": ["record_id 1 of the candidate memory to delete", "record_id 2"],
+    "same_as": "record_id of the one candidate memory that already says the same thing (skip only)",
     "merged_content": "The merged / updated memory content (required for merge/update)",
     "merged_type": "The best type after merging: work_fact|work_task|work_method|work_artifact (required for merge/update)",
     "merged_priority": 85,
@@ -128,6 +131,7 @@ Output a strict JSON array, where each element is the decision for one new memor
 
 Field notes:
 - target_ids: an **array** of IDs of the old memories to delete and replace (one or several). Omit it or leave it empty for store/skip.
+- same_as: for skip only, the record_id of the one candidate memory that already says the same thing. Omit it for store/update/merge.
 - merged_content: the final memory text for merge/update. Omit it for store/skip.
 - merged_type: the type the memory belongs to after merge/update. Decide it by the nature of the merged content.
 - merged_priority: the new priority after merge/update (an integer from 0 to 100, required for merge/update). Merged information is more complete and more certain, so you should usually **raise** the priority as appropriate. Reference scale: 80-100 (key facts / important tasks / core methods / important assets), 60-79 (ordinary work information), <60 (minor information).

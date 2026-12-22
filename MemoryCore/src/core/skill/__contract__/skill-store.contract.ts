@@ -279,6 +279,9 @@ export function runSkillStoreContract(harness: SkillStoreContractHarness): void 
         expect(all.items.map((i) => i.proposal_id)).toEqual(["prp-b", "prp-a"]);
         expect((await store.listProposals({ team_id: "team-a", owner_agent_id: "agent-b" })).total).toBe(1);
         expect((await store.listProposals({ team_id: "team-a", created_before_ms: 1500 })).items.map((i) => i.proposal_id)).toEqual(["prp-a"]);
+        await store.insertProposal(makeProposal({ proposal_id: "prp-c", team_id: "team-b", source_session_id: "sess-2" }));
+        expect((await store.listProposals({ team_id: "team-a", source_session_id: "sess-1" })).total).toBe(2);
+        expect((await store.listProposals({ team_id: "team-a", source_session_id: "sess-2" })).total).toBe(0);
 
         // Only one writer wins a transition; the loser sees null.
         const won = await store.transitionProposal("prp-a", ["pending"], { status: "approved", decided_at_ms: 5, decided_by: "u", result_version: 0 });

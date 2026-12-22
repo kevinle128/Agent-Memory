@@ -33,7 +33,8 @@ export type SkillCoreErrorCode =
   | "SKILL_APPROVAL_REQUIRED"
   | "SKILL_PROPOSAL_NOT_FOUND"
   // The proposal is not in a state that allows the requested decision.
-  | "SKILL_PROPOSAL_STATE_INVALID";
+  | "SKILL_PROPOSAL_STATE_INVALID"
+  | "SKILL_FILTER_UNSUPPORTED";
 
 export class SkillCoreError extends Error {
   constructor(public readonly code: SkillCoreErrorCode, message?: string) {

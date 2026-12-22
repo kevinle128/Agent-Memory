@@ -20,7 +20,7 @@ import type { EmbeddingProviderInfo } from "./embedding.js";
 import type { Logger } from "../types.js";
 import type { IsolationFilter } from "./isolation.js";
 import type { MemoryPromptStore } from "../memory-prompt/types.js";
-import type { MemoryGenerationRefStore } from "../memory-generation-log/types.js";
+import type { MemoryGenerationSessionRow, MemoryGenerationRefStore } from "../memory-generation-log/types.js";
 import type { LlmCallStore } from "../report/llm-call-types.js";
 
 // Re-export so consumers can import everything from types.ts
@@ -451,6 +451,40 @@ export interface L0SessionListResult {
 /** Maximum length of `L0SessionSummary.first_user_message`. */
 export const L0_SESSION_PREVIEW_CHARS = 60;
 
+/** Filter for the session history list: all users and agents of one team. */
+export interface SessionHistoryListFilter {
+  teamId: string;
+  userId?: string;
+  /** Part of a session id, matched as plain text. */
+  sessionIdContains?: string;
+  /** Message time range (epoch ms, inclusive). */
+  timeStartMs?: number;
+  timeEndMs?: number;
+  limit: number;
+  offset: number;
+}
+
+/** One session of one user and agent. With a time range, times and counts cover that range, except `l1_count`. */
+export interface SessionHistorySummary {
+  session_id: string;
+  user_id: string;
+  agent_id: string;
+  first_user_message: string;
+  first_ts: number;
+  last_ts: number;
+  message_count: number;
+  l1_count: number;
+  has_failed_run: boolean;
+}
+
+/** One session of one user and agent in one team. */
+export interface SessionKey {
+  teamId: string;
+  userId: string;
+  agentId: string;
+  sessionId: string;
+}
+
 /** Result of v2 L0 paginated query. */
 export interface L0PaginatedResult {
   rows: L0QueryRow[];
@@ -809,6 +843,21 @@ export interface IMemoryStore extends MemoryPromptStore, MemoryGenerationRefStor
    * Used by `/v3/conversation/sessions`.
    */
   listL0Sessions?(filter: L0SessionListFilter): MaybePromise<L0SessionListResult>;
+
+  // ── Session history ──────────────────────────────────────
+  // Only SQLite implements these; the routes answer 501 for another store.
+
+  upsertMemoryGenerationSessions?(rows: MemoryGenerationSessionRow[]): MaybePromise<void>;
+  /** Newest `last_ts` first. Never the session "default". */
+  listSessionHistory?(filter: SessionHistoryListFilter): MaybePromise<SessionHistorySummary[]>;
+  /** The L1 and L2 runs that read this session, oldest first. `session_count`: sessions that the run read. */
+  querySessionHistoryRuns?(key: SessionKey): MaybePromise<Array<MemoryGenerationSessionRow & { session_count: number }>>;
+  /** L0 record ids of the session in conversation order, oldest first. */
+  querySessionMessageIds?(key: SessionKey): MaybePromise<string[]>;
+  /** The first L3 run of the team and agent after the first L2 run of this session. */
+  querySessionHistoryL3Run?(key: SessionKey): MaybePromise<MemoryGenerationSessionRow | null>;
+  /** Time of the oldest run row of the team (epoch ms); null when it has none. */
+  getSessionHistoryStartMs?(teamId: string): MaybePromise<number | null>;
 
   /**
    * L1 paginated query for v2 API `/atomic/query`.

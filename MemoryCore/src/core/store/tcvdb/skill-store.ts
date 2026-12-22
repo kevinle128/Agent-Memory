@@ -29,6 +29,7 @@ import type {
   SkillStatus,
 } from "../../skill/types.js";
 import { SkillStoreError } from "../../skill/skill-store.interface.js";
+import { SkillCoreError } from "../../skill/skill-errors.js";
 import { auditFor, placementFor, readAudit, readPlacement, serializeChangeSummary } from "../../skill/skill-audit.js";
 import type {
   ListProposalsOptions,
@@ -1155,6 +1156,11 @@ export class TcvdbSkillStore implements ISkillStore {
   }
 
   async listProposals(opts: ListProposalsOptions): Promise<{ items: SkillChangeProposal[]; total: number }> {
+    // The collection has no index for the source session. Refuse the filter:
+    // without it the list would hold the proposals of every session.
+    if (opts.source_session_id) {
+      throw new SkillCoreError("SKILL_FILTER_UNSUPPORTED", "Filtering proposals by source session is not supported by this store backend");
+    }
     await this._proposalsReadyOrThrow();
     const conditions: string[] = [];
     if (opts.team_id) conditions.push(`team_id="${this._escape(opts.team_id)}"`);

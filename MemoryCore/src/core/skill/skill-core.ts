@@ -258,6 +258,7 @@ export interface DiffVersionsResult extends LineDiff {
 export interface ListProposalsInput extends IdFields {
   skill_id?: string;
   status?: SkillProposalStatus[];
+  source_session_id?: string;
   pagination?: { limit?: number; offset?: number };
 }
 
@@ -694,6 +695,7 @@ export class SkillCore {
       owner_agent_id: input.agent_id,
       skill_id: input.skill_id,
       status: input.status,
+      source_session_id: input.source_session_id,
       limit: input.pagination?.limit,
       offset: input.pagination?.offset,
     };

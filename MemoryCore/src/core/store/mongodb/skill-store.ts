@@ -532,6 +532,7 @@ export class MongoSkillStore implements ISkillStore {
     if (opts.team_id) q.team_id = opts.team_id;
     if (opts.owner_agent_id) q.owner_agent_id = opts.owner_agent_id;
     if (opts.skill_id) q.skill_id = opts.skill_id;
+    if (opts.source_session_id) q.source_session_id = opts.source_session_id;
     if (opts.status?.length) q.status = { $in: opts.status };
     if (opts.created_before_ms !== undefined) q.created_at_ms = { $lt: opts.created_before_ms };
     const limit = Math.min(Math.max(opts.limit ?? 50, 1), 1000);

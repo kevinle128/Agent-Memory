@@ -130,6 +130,7 @@ import { makeMemoryPromptRouteTable } from "./memory-prompt-handlers.js";
 import { makeMemoryGenerationLogRouteTable } from "./memory-generation-log-handlers.js";
 import { makePersonaRegenerateRouteTable, type PersonaRegenerateDeps } from "./persona-regenerate-handlers.js";
 import { makeLlmCallRouteTable } from "./llm-call-handlers.js";
+import { makeSessionHistoryRouteTable } from "./session-history-handlers.js";
 import { handleOffloadV2Route } from "../offload_server/router.js";
 import type { OffloadV2Deps } from "../offload_server/router.js";
 import { resolveV3StrictIsolation } from "../utils/env-config.js";
@@ -1455,6 +1456,7 @@ export class TdaiGateway {
         ...makeMemoryGenerationLogRouteTable(),
         ...makePersonaRegenerateRouteTable(),
         ...makeLlmCallRouteTable(),
+        ...makeSessionHistoryRouteTable(),
       } as Record<
         string,
         (body: unknown, auth: import("./v2-schemas.js").V2AuthContext, requestId: string, deps: unknown) => Promise<import("./v2-schemas.js").ApiResponseEnvelope>
