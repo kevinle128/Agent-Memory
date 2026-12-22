@@ -795,7 +795,7 @@ export interface UpsertDeviceSetupInput {
 //   - agents 全域唯一(default + custom 不重叠)
 //   - MongoDB 版本乐观锁(version 字段)保护并发写
 
-export type GroupType = "default" | "custom" | "extraction";
+export type GroupType = "default" | "custom" | "extraction" | "embedding";
 
 /** One model of a model source, as stored on the group. `id` is the provider id and may contain `/`. */
 export interface SourceModelEntry {
@@ -833,6 +833,7 @@ export type UpstreamMode =
 export const DEFAULT_GROUP_NAME = "官方内置";
 /** extraction 行 name 固定值（用户不可改）。 */
 export const EXTRACTION_GROUP_NAME = "抽取模型";
+export const EMBEDDING_GROUP_NAME = "Embedding provider";
 
 /**
  * 实例上游配置行（存储层实体）。
@@ -871,6 +872,7 @@ export interface InstanceUpstreamConfigEntity extends InstanceUpstreamSourceFiel
   base_url: string;
   api_key: string;
   model_id: string;
+  embedding_dimensions: number;
   description: string;
   created_at: string;
   updated_at: string;
@@ -912,6 +914,7 @@ export interface CreateInstanceUpstreamGroupInput extends Partial<InstanceUpstre
   base_url?: string;
   api_key?: string;
   model_id?: string;
+  embedding_dimensions?: number;
   description?: string;
 }
 
@@ -932,6 +935,7 @@ export interface UpdateInstanceUpstreamGroupInput extends Partial<InstanceUpstre
   base_url?: string;
   api_key?: string;
   model_id?: string;
+  embedding_dimensions?: number;
   description?: string;
 }
 
@@ -1011,7 +1015,7 @@ export interface SupportedAgent {
  */
 export class InstanceUpstreamWriteConflictError extends Error {
   constructor(
-    public readonly reason: "agents_overlap" | "name_duplicate" | "group_not_found" | "group_type_mismatch" | "version_mismatch" | "default_already_exists" | "extraction_already_exists" | "source_name_duplicate" | "team_required",
+    public readonly reason: "agents_overlap" | "name_duplicate" | "group_not_found" | "group_type_mismatch" | "version_mismatch" | "default_already_exists" | "extraction_already_exists" | "embedding_already_exists" | "source_name_duplicate" | "team_required",
     message: string,
     public readonly detail?: Record<string, unknown>,
   ) {

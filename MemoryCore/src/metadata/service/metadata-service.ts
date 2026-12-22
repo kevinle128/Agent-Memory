@@ -158,6 +158,7 @@ import {
 import { formatListResult, paginateArray, resolvePagination, wrapPaginated, DEFAULT_PAGINATION } from "../pagination.js";
 import { generateId, ID_PREFIX } from "../utils/id-generator.js";
 import { buildChatMemoryAssetId, resolveChatMemoryAgentId } from "../utils/chat-memory-asset.js";
+import { getEmbeddingProvider, probeEmbeddingProvider, type OpenAIEmbeddingConfig } from "../../core/store/embedding.js";
 
 /** `team_id` of every group that is not a team pool. */
 const INSTANCE_SCOPE = "";
@@ -4049,6 +4050,190 @@ export class MetadataService {
     return { deleted: ok };
   }
 
+  // ── Embedding provider ───────────────────────────────────────────────
+
+  async getInstanceUpstreamEmbedding(): Promise<Record<string, unknown>> {
+    const row = (await this.store.listInstanceUpstreamGroups({ group_type: "embedding" }))[0];
+    if (!row) {
+      return {
+        configured: false,
+        enabled: false,
+        provider: "",
+        endpoint: "",
+        model: "",
+        dimensions: 0,
+        api_key_configured: false,
+        available_providers: ["openai"],
+        version: null,
+        updated_at: null,
+      };
+    }
+    return this.toPublicEmbedding(row);
+  }
+
+  async createInstanceUpstreamEmbedding(input: {
+    provider: string;
+    endpoint: string;
+    model: string;
+    api_key: string;
+    dimensions: number;
+  }): Promise<Record<string, unknown>> {
+    const config = this.validateEmbeddingInput(input);
+    await this.probeEmbedding(config);
+    try {
+      const row = await this.store.createInstanceUpstreamGroup({
+        group_type: "embedding",
+        name: "Embedding provider",
+        agents: [],
+        enabled: true,
+        mode: "custom_unified",
+        base_url: config.baseUrl,
+        api_key: config.apiKey,
+        model_id: config.model,
+        embedding_dimensions: config.dimensions,
+        source_provider: config.provider,
+      });
+      return this.toPublicEmbedding(row);
+    } catch (e) {
+      throw this.translateUpstreamConflict(e);
+    }
+  }
+
+  async updateInstanceUpstreamEmbedding(input: {
+    provider?: string;
+    endpoint?: string;
+    model?: string;
+    api_key?: string;
+    dimensions?: number;
+    expected_version?: number;
+  }): Promise<Record<string, unknown>> {
+    const current = (await this.store.listInstanceUpstreamGroups({ group_type: "embedding" }))[0];
+    if (!current) throw new MetadataError("EMBEDDING_NOT_CONFIGURED", "embedding provider is not configured");
+    if (input.api_key !== undefined && !input.api_key.trim()) {
+      throw new MetadataError("EMBEDDING_API_KEY_EMPTY", "api_key cannot be empty");
+    }
+    const merged = this.validateEmbeddingInput({
+      provider: input.provider ?? (current.source_provider || "openai"),
+      endpoint: input.endpoint ?? current.base_url,
+      model: input.model ?? current.model_id,
+      api_key: input.api_key ?? current.api_key,
+      dimensions: input.dimensions ?? current.embedding_dimensions,
+    });
+    const changed = merged.provider !== (current.source_provider || "openai")
+      || merged.baseUrl !== current.base_url
+      || merged.model !== current.model_id
+      || merged.apiKey !== current.api_key
+      || merged.dimensions !== current.embedding_dimensions;
+    if (changed) await this.probeEmbedding(merged);
+    try {
+      const row = await this.store.updateInstanceUpstreamGroup({
+        group_id: current.group_id,
+        expected_group_type: "embedding",
+        expected_version: input.expected_version,
+        enabled: true,
+        base_url: merged.baseUrl,
+        api_key: merged.apiKey,
+        model_id: merged.model,
+        embedding_dimensions: merged.dimensions,
+        source_provider: merged.provider,
+      });
+      return this.toPublicEmbedding(row);
+    } catch (e) {
+      throw this.translateUpstreamConflict(e);
+    }
+  }
+
+  async toggleInstanceUpstreamEmbedding(input: {
+    enabled: boolean;
+    expected_version?: number;
+  }): Promise<Record<string, unknown>> {
+    const current = (await this.store.listInstanceUpstreamGroups({ group_type: "embedding" }))[0];
+    if (!current) throw new MetadataError("EMBEDDING_NOT_CONFIGURED", "embedding provider is not configured");
+    if (input.enabled) {
+      await this.probeEmbedding(this.embeddingConfigFromRow(current));
+    }
+    try {
+      const row = await this.store.toggleInstanceUpstreamGroup({
+        group_id: current.group_id,
+        enabled: input.enabled,
+        expected_version: input.expected_version,
+      });
+      return this.toPublicEmbedding(row);
+    } catch (e) {
+      throw this.translateUpstreamConflict(e);
+    }
+  }
+
+  async deleteInstanceUpstreamEmbedding(): Promise<{ deleted: boolean }> {
+    const current = (await this.store.listInstanceUpstreamGroups({ group_type: "embedding" }))[0];
+    if (!current) return { deleted: true };
+    try {
+      return { deleted: await this.store.deleteInstanceUpstreamGroup({ group_id: current.group_id }) };
+    } catch (e) {
+      throw this.translateUpstreamConflict(e);
+    }
+  }
+
+  async getEmbeddingRuntimeConfig(): Promise<(OpenAIEmbeddingConfig & { version: number }) | null> {
+    const row = (await this.store.listInstanceUpstreamGroups({ group_type: "embedding" }))[0];
+    if (!row || !row.enabled || !row.api_key) return null;
+    return { ...this.embeddingConfigFromRow(row), version: row.version };
+  }
+
+  async disableEmbeddingIfVersion(version: number): Promise<void> {
+    const current = (await this.store.listInstanceUpstreamGroups({ group_type: "embedding" }))[0];
+    if (!current || current.version !== version || !current.enabled) return;
+    await this.store.toggleInstanceUpstreamGroup({ group_id: current.group_id, enabled: false, expected_version: version });
+  }
+
+  private validateEmbeddingInput(input: {
+    provider: string;
+    endpoint: string;
+    model: string;
+    api_key: string;
+    dimensions: number;
+  }): OpenAIEmbeddingConfig {
+    if (input.provider !== "openai" || !getEmbeddingProvider(input.provider)) {
+      throw new MetadataError("EMBEDDING_PROVIDER_UNSUPPORTED", "only the openai embedding provider is available");
+    }
+    let url: URL;
+    try { url = new URL(input.endpoint); } catch { throw new MetadataError("EMBEDDING_ENDPOINT_INVALID", "endpoint must be a valid HTTPS URL"); }
+    if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) {
+      throw new MetadataError("EMBEDDING_ENDPOINT_INVALID", "endpoint must be HTTPS without credentials, query or fragment");
+    }
+    if (!input.model.trim()) throw new MetadataError("EMBEDDING_MODEL_EMPTY", "model is required");
+    if (!input.api_key.trim()) throw new MetadataError("EMBEDDING_API_KEY_EMPTY", "api_key is required");
+    if (!Number.isInteger(input.dimensions) || input.dimensions <= 0) {
+      throw new MetadataError("EMBEDDING_DIMENSIONS_INVALID", "dimensions must be a positive integer");
+    }
+    return {
+      provider: input.provider,
+      baseUrl: input.endpoint.replace(/\/+$/, ""),
+      apiKey: input.api_key,
+      model: input.model.trim(),
+      dimensions: input.dimensions,
+    };
+  }
+
+  private embeddingConfigFromRow(row: InstanceUpstreamConfigEntity): OpenAIEmbeddingConfig & { version?: number } {
+    return {
+      provider: row.source_provider || "openai",
+      baseUrl: row.base_url,
+      apiKey: row.api_key,
+      model: row.model_id,
+      dimensions: row.embedding_dimensions,
+      onAuthRejected: () => this.disableEmbeddingIfVersion(row.version),
+    };
+  }
+
+  private async probeEmbedding(config: OpenAIEmbeddingConfig): Promise<void> {
+    try {
+      await probeEmbeddingProvider(config, this.logger);
+    } catch (e) {
+      throw new MetadataError("EMBEDDING_PROVIDER_REJECTED", "embedding provider probe failed");
+    }
+  }
+
   // ── Model sources ────────────────────────────────────────────────────
 
   /** Check the source fields of a group write and return the fields to store. */
@@ -4518,6 +4703,21 @@ export class MetadataService {
     };
   }
 
+  private toPublicEmbedding(row: InstanceUpstreamConfigEntity): Record<string, unknown> {
+    return {
+      configured: true,
+      enabled: row.enabled,
+      provider: row.source_provider || "openai",
+      endpoint: row.base_url,
+      model: row.model_id,
+      dimensions: row.embedding_dimensions,
+      api_key_configured: Boolean(row.api_key),
+      available_providers: ["openai"],
+      version: row.version,
+      updated_at: row.updated_at,
+    };
+  }
+
   private toPublicExtraction(row: InstanceUpstreamConfigEntity): Record<string, unknown> {
     return {
       configured: true,
@@ -4541,6 +4741,7 @@ export class MetadataService {
         version_mismatch: "WRITE_CONFLICT",
         default_already_exists: "CANNOT_CREATE_DEFAULT",
         extraction_already_exists: "EXTRACTION_ALREADY_CONFIGURED",
+        embedding_already_exists: "EMBEDDING_ALREADY_CONFIGURED",
         source_name_duplicate: "SOURCE_NAME_TAKEN",
       };
       const mapped = codeMap[e.reason] ?? e.reason;

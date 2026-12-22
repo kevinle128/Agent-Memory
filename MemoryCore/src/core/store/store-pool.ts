@@ -16,10 +16,11 @@
  */
 
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import type { MemoryTdaiConfig } from "../../config.js";
 import type { IMemoryStore, StoreLogger } from "./types.js";
-import type { EmbeddingService } from "./embedding.js";
+import type { EmbeddingService, OpenAIEmbeddingConfig } from "./embedding.js";
 import { createEmbeddingService, NoopEmbeddingService } from "./embedding.js";
 import { VectorStore } from "./sqlite/memory-store.js";
 import { TcvdbMemoryStore } from "./tcvdb/memory-store.js";
@@ -51,6 +52,10 @@ interface PoolEntry {
   /** VDB 配置指纹, 用于检测配置变更 */
   configFingerprint: string;
   lastAccessedAt: number;
+  /** Background re-embedding after the vector tables were reset; close waits for it. */
+  reindex?: Promise<void>;
+  /** Set when the entry leaves the pool; the reindex then stops writing vectors. */
+  reindexCancelled?: boolean;
 }
 
 interface Logger {
@@ -85,6 +90,8 @@ export interface StorePoolOptions {
   /** Kafka 指标上报配置 (可选, 不配置则不上报) */
   kafka?: KafkaMetricOptions;
   logger: Logger;
+  /** Resolve the web-managed embedding configuration for an instance. */
+  resolveEmbeddingConfig?: (instanceId: string) => Promise<OpenAIEmbeddingConfig | null>;
 }
 
 // ════════════════════════════════════════════════════════
@@ -98,6 +105,7 @@ export class StorePool {
   private memoryCfg: MemoryTdaiConfig;
   private dataDir: string;
   private logger: Logger;
+  private readonly resolveEmbeddingConfig?: (instanceId: string) => Promise<OpenAIEmbeddingConfig | null>;
   /** 全局共享的 BM25 编码器 (避免重复加载 jieba 词典导致 OOM) */
   private sharedBm25Encoder: BM25LocalEncoder | undefined;
   /** 共享 MongoClient 连接池 (mongodb 后端；按 endpoint 复用一个 client)。 */
@@ -128,6 +136,7 @@ export class StorePool {
     this.memoryCfg = opts.memoryCfg;
     this.dataDir = opts.dataDir ?? ".";
     this.logger = opts.logger;
+    this.resolveEmbeddingConfig = opts.resolveEmbeddingConfig;
 
     // 初始化时创建一次 BM25 编码器, 所有 Store 共享
     this.sharedBm25Encoder = createBM25Encoder(this.memoryCfg.bm25, this.logger as StoreLogger);
@@ -187,10 +196,18 @@ export class StorePool {
     const backend: StoreMode = mongoConfig
       ? "mongodb"
       : (this.mode === "tcvdb" && vdbConfig ? "tcvdb" : "sqlite");
+    const runtimeEmbedding = backend === "sqlite" && this.resolveEmbeddingConfig
+      ? await this.resolveEmbeddingConfig(instanceId)
+      : undefined;
+    const embeddingFingerprint = runtimeEmbedding
+      ? `|embedding:${runtimeEmbedding.provider}|${runtimeEmbedding.baseUrl}|${runtimeEmbedding.model}|${runtimeEmbedding.dimensions}`
+        // Hash of the key so a key rotation recreates the cached service without exposing the secret.
+        + `|key:${createHash("sha256").update(runtimeEmbedding.apiKey).digest("hex").slice(0, 16)}`
+      : "|embedding:none";
     const fingerprint =
       backend === "mongodb" && mongoConfig ? this.computeMongoFingerprint(mongoConfig)
       : backend === "tcvdb" && vdbConfig ? this.computeFingerprint(vdbConfig)
-      : `sqlite:${instanceId}`;
+      : `sqlite:${instanceId}${this.resolveEmbeddingConfig ? embeddingFingerprint : ""}`;
     const cached = this.pool.get(instanceId);
 
     // 命中且配置未变
@@ -214,13 +231,14 @@ export class StorePool {
     const pooledStore =
       backend === "mongodb" && mongoConfig ? this.createMongoStore(mongoConfig)
       : backend === "tcvdb" && vdbConfig ? this.createTcvdbStore(vdbConfig)
-      : this.createSqliteStore(instanceId);
+      : this.createSqliteStore(instanceId, runtimeEmbedding);
 
-    this.pool.set(instanceId, {
+    const entry: PoolEntry = {
       pooledStore,
       configFingerprint: fingerprint,
       lastAccessedAt: now,
-    });
+    };
+    this.pool.set(instanceId, entry);
 
     const storeDesc =
       backend === "mongodb" && mongoConfig ? `mongodb ${mongoConfig.endpoint} / ${mongoConfig.database}`
@@ -232,7 +250,33 @@ export class StorePool {
 
     // 初始化 Store (建表/检查连接)
     try {
-      await pooledStore.store.init();
+      // Runtime-configured stores pass the provider info so the VectorStore drops
+      // vectors created by another provider, model or dimension size.
+      const providerInfo = runtimeEmbedding ? pooledStore.embedding.getProviderInfo() : undefined;
+      const initResult = await pooledStore.store.init(providerInfo);
+      if (initResult?.needsReindex) {
+        this.logger.warn(`${TAG} Embedding vectors reset for ${instanceId}: ${initResult.reason ?? "embedding config changed"}`);
+        // Re-embed existing L0/L1 records in the background so recall recovers
+        // without blocking this request; closeEntry waits for it before closing.
+        // Once the entry is replaced, a new store may reset the same tables, so
+        // the embed function fails before and after each request: reindexAll
+        // writes a vector only after embedFn resolves, so no stale vector lands.
+        const cancelledError = () => new Error("reindex cancelled: store replaced");
+        const embedFn = async (text: string): Promise<Float32Array> => {
+          if (entry.reindexCancelled) throw cancelledError();
+          const vector = await pooledStore.embedding.embed(text);
+          if (entry.reindexCancelled) throw cancelledError();
+          return vector;
+        };
+        entry.reindex = pooledStore.store
+          .reindexAll(embedFn)
+          .then(({ l1Count, l0Count }) => {
+            this.logger.info(`${TAG} Reindexed ${instanceId}: L1=${l1Count}, L0=${l0Count}`);
+          })
+          .catch((e) => {
+            this.logger.warn(`${TAG} Reindex failed for ${instanceId}: ${e}`);
+          });
+      }
     } catch (e) {
       this.logger.warn(`${TAG} Store init failed for ${instanceId}: ${e}`);
     }
@@ -452,23 +496,23 @@ export class StorePool {
   // Internal — SQLite Store
   // ════════════════════════════════════════════════════════
 
-  private createSqliteStore(instanceId: string): PooledStore {
+  private createSqliteStore(instanceId: string, runtimeEmbedding?: OpenAIEmbeddingConfig | null): PooledStore {
     // Embedding service (远端 API, 如 OpenAI text-embedding)
     let embeddingService: EmbeddingService | undefined;
     const embCfg = this.memoryCfg.embedding;
-    if (embCfg.enabled && embCfg.provider !== "local" && embCfg.provider !== "none" && embCfg.apiKey) {
-      embeddingService = createEmbeddingService({
-        provider: embCfg.provider,
-        baseUrl: embCfg.baseUrl,
-        apiKey: embCfg.apiKey,
-        model: embCfg.model,
-        dimensions: embCfg.dimensions,
-        sendDimensions: embCfg.sendDimensions,
-        maxInputChars: embCfg.maxInputChars,
-      }, this.logger as StoreLogger);
+    const config = runtimeEmbedding === undefined
+      ? (embCfg.enabled && embCfg.provider !== "local" && embCfg.provider !== "none" && embCfg.apiKey
+        ? {
+            provider: embCfg.provider, baseUrl: embCfg.baseUrl, apiKey: embCfg.apiKey, model: embCfg.model,
+            dimensions: embCfg.dimensions, sendDimensions: embCfg.sendDimensions, maxInputChars: embCfg.maxInputChars,
+          }
+        : null)
+      : runtimeEmbedding;
+    if (config) {
+      embeddingService = createEmbeddingService(config, this.logger as StoreLogger);
     }
 
-    const dims = embCfg.dimensions ?? 0;
+    const dims = config?.dimensions ?? 0;
     const dbPath = this.getSqlitePath(instanceId);
     // 确保数据库目录存在（对于非 default instance）
     const dbDir = path.dirname(dbPath);
@@ -510,6 +554,8 @@ export class StorePool {
     // 的 in-flight 请求有时间完成. 不加引用计数避免修改所有调用方;
     // worker 路径有 maxRetries=3 重试兜底, 同步路径墙钟远小于 grace period, 双保险.
     this.pool.delete(instanceId);
+    // Stop the background reindex now: a replacement store may reset the same tables.
+    entry.reindexCancelled = true;
 
     const closePromise = (async () => {
       // 等 grace period
@@ -522,6 +568,8 @@ export class StorePool {
           }
         });
       }
+      // Do not close the database while a reindex is still writing to it.
+      if (entry.reindex) await entry.reindex;
       try {
         await entry.pooledStore.store.close();
         this.logger.debug?.(`${TAG} Closed store for ${instanceId} (after ${this.graceCloseDelayMs}ms grace)`);

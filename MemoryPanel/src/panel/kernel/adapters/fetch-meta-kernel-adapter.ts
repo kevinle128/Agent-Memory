@@ -16,6 +16,8 @@ const SECRET_BODY_ACTIONS = new Set([
   'user-key/reveal',
   'instance-upstream/groups/create',
   'instance-upstream/groups/update',
+  'instance-upstream/embedding/create',
+  'instance-upstream/embedding/update',
   'webhook/register',
 ]);
 
