@@ -81,6 +81,16 @@ function keyIdOf(id: SessionIdentity): string {
   return `${id.agentSource}:${id.sessionId}`;
 }
 
+/** Space part of a memory key: stored rows name an empty space "_default". */
+function normSpace(spaceId: string | undefined): string {
+  return !spaceId || spaceId === "_default" ? "" : spaceId;
+}
+
+/** Key of the last-user index of one space. */
+function spaceKeyIdOf(spaceId: string | undefined, keyId: string): string {
+  return JSON.stringify([normSpace(spaceId), keyId]);
+}
+
 function ownerOf(id: SessionIdentity): BindingOwner {
   return { userId: id.userId, agentSource: id.agentSource };
 }
@@ -122,6 +132,8 @@ export class SessionStore {
   private states = new Map<string, { identity: SessionIdentity; state: SessionInitState }>();
   /** keyId → memory key of the user who used the id last, for readers that have no user. */
   private lastUser = new Map<string, string>();
+  /** [space, keyId] → memory key of the user who used the id last in that space. */
+  private lastUserInSpace = new Map<string, string>();
   private ttlMs: number;
   private repo?: SessionRepo;
   private bindingRepo?: BindingRepo;
@@ -171,10 +183,24 @@ export class SessionStore {
 
   /**
    * For a reader that has a session id and no user. Gives the session of the user who used the id
-   * last, in any space, as the shared binding record does.
+   * last. With a `spaceId`, only a session of that space (or one stored without a space) counts, so a
+   * request never gets the session of another space. Without one, any space, as the shared binding
+   * record does.
    */
-  getForLastUser(keyId: string): { state: SessionInitState; userId: string; spaceId?: string } | undefined {
-    const entry = this.states.get(this.lastUser.get(keyId) ?? "");
+  getForLastUser(
+    keyId: string,
+    spaceId?: string,
+  ): { state: SessionInitState; userId: string; spaceId?: string } | undefined {
+    let entry: { identity: SessionIdentity; state: SessionInitState } | undefined;
+    if (normSpace(spaceId)) {
+      entry = this.states.get(this.lastUserInSpace.get(spaceKeyIdOf(spaceId, keyId)) ?? "");
+      if (!entry) {
+        const any = this.states.get(this.lastUser.get(keyId) ?? "");
+        if (any && !normSpace(any.identity.spaceId)) entry = any;
+      }
+    } else {
+      entry = this.states.get(this.lastUser.get(keyId) ?? "");
+    }
     if (!entry) return undefined;
     const state = this.read(entry.identity);
     return state && { state, userId: entry.identity.userId, spaceId: entry.identity.spaceId };
@@ -188,6 +214,8 @@ export class SessionStore {
     if (state.status !== "initialized" && Date.now() - state.startedAt > this.ttlMs) {
       this.states.delete(key);
       if (this.lastUser.get(keyIdOf(identity)) === key) this.lastUser.delete(keyIdOf(identity));
+      const spaceKey = spaceKeyIdOf(identity.spaceId, keyIdOf(identity));
+      if (this.lastUserInSpace.get(spaceKey) === key) this.lastUserInSpace.delete(spaceKey);
       this.repo?.deleteBySessionId(spaceOf(identity), identity.userId, identity.agentSource, identity.sessionId);
       return undefined;
     }
@@ -198,7 +226,15 @@ export class SessionStore {
   private remember(identity: SessionIdentity, state: SessionInitState): void {
     const key = memoryKey(identity);
     this.states.set(key, { identity, state });
-    this.lastUser.set(keyIdOf(identity), key);
+    this.markLastUser(identity, key);
+  }
+
+  /** Records `key` as the last user of the id, globally and in its space. */
+  private markLastUser(identity: SessionIdentity, key: string, onlyIfAbsent = false): void {
+    const keyId = keyIdOf(identity);
+    const spaceKey = spaceKeyIdOf(identity.spaceId, keyId);
+    if (!onlyIfAbsent || !this.lastUser.has(keyId)) this.lastUser.set(keyId, key);
+    if (!onlyIfAbsent || !this.lastUserInSpace.has(spaceKey)) this.lastUserInSpace.set(spaceKey, key);
   }
 
   /**
@@ -390,7 +426,7 @@ export class SessionStore {
         const key = memoryKey(identity);
         if (!this.states.has(key)) {
           this.states.set(key, { identity, state: row.state });
-          if (!this.lastUser.has(keyIdOf(identity))) this.lastUser.set(keyIdOf(identity), key);
+          this.markLastUser(identity, key, true);
           loaded++;
         }
       }
@@ -522,7 +558,7 @@ export class SessionStore {
     // zombie 已在 `this.read()` 内部 invalidate；L1 的 key 带 user，走到这里的 l1
     // 一定是 fresh + 本 user 的。
     if (l1) {
-      this.lastUser.set(keyIdOf(identity), memoryKey(identity));
+      this.markLastUser(identity, memoryKey(identity));
       console.log(`[cache] session=${keyId} L1 fallback (L2a miss, status=${l1.status})`);
       return this.tagRecoverySource(l1, "l1");
     }

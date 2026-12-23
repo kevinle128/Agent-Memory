@@ -627,6 +627,7 @@ describe("expired forms of two users", () => {
     await store.forUser("usr-b", SPACE).set(key, form(0));
     store.cleanup();
     expect(namedIds(store)).toEqual([]);
+    expect((store as unknown as { lastUserInSpace: Map<string, string> }).lastUserInSpace.size).toBe(0);
   });
 
   it("do not remove the entry of a user who used the id later", async () => {
@@ -636,6 +637,31 @@ describe("expired forms of two users", () => {
     store.cleanup();
     expect(store.getForLastUser(key)?.userId).toBe("usr-b");
     expect(namedIds(store)).toEqual([key]);
+  });
+});
+
+describe("the same session id in two spaces", () => {
+  const key = `claude-code:${SID}`;
+  const done = (user: string, space: string): SessionInitState =>
+    ({
+      status: "initialized", keyId: SID, startedAt: Date.now(), attemptCount: 0,
+      sessionInfo: { user_id: user, space_id: space, team_id: TEAM, agent_id: `agt-${user}` },
+    }) as unknown as SessionInitState;
+
+  it("gives a reader with a space only the session of that space", async () => {
+    const store = new SessionStore(60_000);
+    await store.forUser("usr-a", "sp-1").set(key, done("usr-a", "sp-1"));
+    await store.forUser("usr-b", "sp-2").set(key, done("usr-b", "sp-2"));
+    expect(store.getForLastUser(key, "sp-1")).toMatchObject({ userId: "usr-a", spaceId: "sp-1" });
+    expect(store.getForLastUser(key, "sp-2")).toMatchObject({ userId: "usr-b", spaceId: "sp-2" });
+    expect(store.getForLastUser(key, "sp-3")).toBeUndefined();
+    expect(store.getForLastUser(key)?.userId).toBe("usr-b");
+  });
+
+  it("still gives a reader with a space a session stored without a space", async () => {
+    const store = new SessionStore(60_000);
+    await store.forUser("usr-a").set(key, done("usr-a", "sp-1"));
+    expect(store.getForLastUser(key, "sp-1")?.userId).toBe("usr-a");
   });
 });
 

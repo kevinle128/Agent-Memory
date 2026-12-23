@@ -160,7 +160,7 @@ export async function refreshSessionCache(input: RefreshInput): Promise<RefreshR
   // 从 SessionStore 取 session 状态
   const compositeKey = `${agentSource}:${sessionKey}`;
   const store = getSessionStore();
-  const last = input.userId === null ? store.getForLastUser(compositeKey) : undefined;
+  const last = input.userId === null ? store.getForLastUser(compositeKey, spaceId) : undefined;
   // The refreshed state goes back to the user of the state that is read.
   const sessions = last ? store.forUser(last.userId, last.spaceId) : store.forUser(input.userId, spaceId);
   const state: SessionInitState | undefined = input.userId === null ? last?.state : sessions.get(compositeKey);

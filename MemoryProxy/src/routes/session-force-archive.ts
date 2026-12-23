@@ -63,7 +63,7 @@ export async function forceArchiveSkill(input: ForceArchiveInput): Promise<Force
   const compositeKey = `${agentSource}:${sessionKey}`;
   const store = getSessionStore();
   const state: SessionInitState | undefined = input.userId === null
-    ? store.getForLastUser(compositeKey)?.state
+    ? store.getForLastUser(compositeKey, spaceId)?.state
     : store.forUser(input.userId, spaceId).get(compositeKey);
 
   if (!state || !state.sessionInfo) {

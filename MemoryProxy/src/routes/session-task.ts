@@ -709,7 +709,7 @@ async function bindTaskIdToSession(input: PendingActionInput, taskId: string): P
 
 /** These requests name a session and no user, so they get the session of the last user of the id. */
 function lastUserOf(parsed: { sessionKey: string; agentSource: string; spaceId: string }): { userId: string; spaceId: string } {
-  const last = getSessionStore().getForLastUser(`${parsed.agentSource}:${parsed.sessionKey}`);
+  const last = getSessionStore().getForLastUser(`${parsed.agentSource}:${parsed.sessionKey}`, parsed.spaceId);
   return { userId: last?.userId ?? "", spaceId: last?.spaceId ?? parsed.spaceId };
 }
 

@@ -172,9 +172,9 @@ export async function loadSessionIdsOfUser(
  * session of the last user of the id.
  * Returns null on miss (caller decides whether to probe L2).
  */
-export function loadSessionIdsL1(sessionId: string): SessionIdFields | null {
+export function loadSessionIdsL1(sessionId: string, spaceId?: string): SessionIdFields | null {
   for (const k of sessionKeyCandidates(sessionId)) {
-    const state = getSessionStore().getForLastUser(k)?.state;
+    const state = getSessionStore().getForLastUser(k, spaceId)?.state;
     if (state) {
       const fields = toIdFields(state, k);
       if (fields) return fields;
@@ -395,7 +395,7 @@ export function createMemoryBridgeHandler(
       ?? "";
     const bindingRepo = getSessionStore().getBindingRepo() ?? null;
 
-    let ids = loadSessionIdsL1(sessionKey);
+    let ids = loadSessionIdsL1(sessionKey, spaceId);
     if (!ids && bindingRepo && spaceId) {
       console.log(`${TAG} session=${sessionKey} L1 miss → L2 binding lookup (space=${spaceId})`);
       ids = await loadSessionIdsL2(bindingRepo, spaceId, sessionKey);

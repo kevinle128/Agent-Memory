@@ -130,11 +130,18 @@ function deriveSessionId(c: Context): string {
  */
 async function findSession(sessionId: string, headerSpaceId: string): Promise<PoolSession> {
   const store = getSessionStore();
+  // Set when the id is known in memory only in another space: refused unless the binding of the
+  // header space knows it.
+  let otherSpace = false;
   for (const agentSource of POOL_AGENTS) {
-    const state = store.getForLastUser(`${agentSource}:${sessionId}`)?.state;
+    const key = `${agentSource}:${sessionId}`;
+    const state = store.getForLastUser(key, headerSpaceId)?.state ?? store.getForLastUser(key)?.state;
     const info = state?.status === "initialized" ? state.sessionInfo : null;
     if (!info?.user_id || !info.space_id) continue;
-    if (headerSpaceId && headerSpaceId !== info.space_id) throw notPoolSession();
+    if (headerSpaceId && headerSpaceId !== info.space_id) {
+      otherSpace = true;
+      continue;
+    }
     return {
       sessionId, spaceId: info.space_id, userId: info.user_id, agentSource,
       teamId: info.team_id ?? "", userKey: info.user_key ?? "",
@@ -143,6 +150,7 @@ async function findSession(sessionId: string, headerSpaceId: string): Promise<Po
 
   const bindingRepo = store.getBindingRepo();
   if (!bindingRepo || !headerSpaceId) {
+    if (otherSpace) throw notPoolSession();
     throw new BridgeError(401, 40101, "session_not_initialized", "The Proxy does not know this conversation yet.");
   }
   let binding;
@@ -153,6 +161,7 @@ async function findSession(sessionId: string, headerSpaceId: string): Promise<Po
     throw storageUnavailable();
   }
   if (!binding || binding.outcome !== "initialized" || !binding.userId) {
+    if (otherSpace) throw notPoolSession();
     throw new BridgeError(401, 40101, "session_not_initialized", "The Proxy does not know this conversation yet.");
   }
   // An old binding without an agent gives no provider. Never guess one.

@@ -505,6 +505,14 @@ describe("subscription bridge", () => {
       expect(json.reason).toBe("not_pool_session");
     });
 
+    it("keeps the session of the header space after another space used the same id", async () => {
+      await seedSession("codex", "s1");
+      await seedSession("codex", "s1", "u-other", "sp-other");
+      const { status, json } = await callBridge("current", {}, { "x-conversation-id": "s1", "x-tdai-service-id": SPACE });
+      expect(status).toBe(200);
+      expect(json.data).toMatchObject({ provider: "codex", state: "unbound" });
+    });
+
     it("refuses without a conversation id or a known session", async () => {
       expect((await callBridge("current", {}, { "x-tdai-service-id": SPACE })).json).toMatchObject({ code: 40101, reason: "missing_conversation_id" });
       const unknown = await callBridge("current");
