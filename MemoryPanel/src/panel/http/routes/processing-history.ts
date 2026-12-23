@@ -18,13 +18,12 @@
  *   /processing-history/feedback/list  ratings of the given targets
  *   /processing-history/feedback/set   set or remove the caller's rating of one target
  */
-import type { Context, Hono } from 'hono';
+import type { Hono } from 'hono';
 import type { PanelDeps } from '../../panel-deps.js';
-import type { MetaCallContext } from '../../kernel/types.js';
 import { toKernelCredentials } from '../../kernel/types.js';
 import { validatePanelMetaHeaders } from '../middleware/validate-panel-headers.js';
 import { respondControlError, respondEnvelope } from '../envelope.js';
-import { resolveTeamRole } from '../../authz/team-role.js';
+import { requireTeamAdmin } from './team-admin.js';
 import { buildCtx, okEnvelope, readJson, str } from './knowledge/common.js';
 import {
   FEEDBACK_TARGET_TYPES,
@@ -38,31 +37,6 @@ const CORE_TIMEOUT_MS = 30_000;
 const FILTER_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 const RECALL_OUTCOMES = ['injected', 'empty', 'no_session', 'no_project', 'timeout', 'error'];
 const MAX_FEEDBACK_TARGETS = 200;
-
-type AdminCheck = { userId: string } | { error: Response };
-
-/**
- * Team admin gate. One auth/verify call gives the user and the user type;
- * then the membership role, then the team owner.
- */
-async function requireTeamAdmin(
-  deps: PanelDeps,
-  c: Context,
-  ctx: MetaCallContext,
-  teamId: string,
-): Promise<AdminCheck> {
-  if (!ctx.userKey) return { error: respondControlError(c, 401, 'INVALID_USER_KEY') };
-  const verify = await deps.metaKernel.invoke('auth/verify', { user_key: ctx.userKey }, ctx);
-  const data = verify.data as { valid?: boolean; user?: { user_id?: string; user_type?: string } } | null;
-  const userId = verify.code === 0 && data?.valid ? data.user?.user_id : undefined;
-  if (!userId) return { error: respondControlError(c, 401, 'INVALID_USER_KEY') };
-  if (data?.user?.user_type === 'system_admin') return { userId };
-
-  const role = await resolveTeamRole(deps, ctx, userId, teamId, { ownerFallback: true });
-  if (role === 'admin') return { userId };
-
-  return { error: respondControlError(c, 403, 'NOT_TEAM_ADMIN') };
-}
 
 function intIn(v: unknown, def: number, min: number, max: number): number {
   return typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max ? v : def;

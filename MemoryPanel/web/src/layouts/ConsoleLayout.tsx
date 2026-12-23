@@ -40,7 +40,7 @@ export function ConsoleLayout() {
   const { auth, logout } = useAuthStore();
   const userRole: TeamRole | null = useCurrentRole();
   const { activeTeam } = useTeams();
-  // Processing History holds prompts and memory text: team admins and system admins only.
+  // Session History and Processing History hold prompts and memory text: team admins and system admins only.
   const historyVisible =
     !!auth && (isGlobalAdmin(auth.user, auth.isAdmin) || isTeamAdmin(activeTeam, auth.user_id));
   const catalog = usePageCatalog();

@@ -2207,7 +2207,7 @@ function toSessionOut(s: Record<string, unknown>) {
  * Read one page of a session in conversation order. The kernel returns at most
  * 100 messages per call, so a larger page takes more than one call.
  */
-async function fetchSessionMessages(
+export async function fetchSessionMessages(
   deps: PanelDeps,
   cred: KernelCredentials,
   ids: { team_id: string; agent_id: string; user_id: string },

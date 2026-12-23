@@ -19,6 +19,7 @@ import { ModelProviderPage } from '@/pages/ModelProviderPage';
 import { GuidePage } from '@/pages/GuidePage';
 import { AnalyticsPage } from '@/pages/AnalyticsPage';
 import { ProcessingHistoryPage } from '@/pages/ProcessingHistoryPage';
+import { SessionHistoryPage } from '@/pages/SessionHistoryPage';
 import { extensionRouteObjects } from '@/extensions/ExtensionRoute';
 
 export const routes: RouteObject[] = [
@@ -31,6 +32,7 @@ export const routes: RouteObject[] = [
       { path: 'code', element: <CodePage /> },
       { path: 'skills', element: <SkillsPage /> },
       { path: 'memory', element: <ChatMemoryPage /> },
+      { path: 'session-history', element: <SessionHistoryPage /> },
       { path: 'processing-history', element: <ProcessingHistoryPage /> },
       { path: 'analytics', element: <AnalyticsPage /> },
       { path: 'team/members', element: <MembersPage /> },

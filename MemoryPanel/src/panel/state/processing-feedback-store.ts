@@ -1,8 +1,9 @@
 /**
  * 👍/👎 ratings of the Processing History page, kept by the Panel server.
  *
- * One rating per user per target: an injection (recall log row), an
- * extraction (memory generation log) or a skill proposal. The ratings are the
+ * One rating per user per target: an injection (recall log row, or one memory
+ * found by it), an extraction (memory generation log), a skill proposal, or a
+ * memory (one decision of an L1 run). The ratings are the
  * seed of a fixed evaluation set, so they are kept until a person removes them.
  *
  * Storage: one JSON file, the same pattern as the auth identity store. The
@@ -13,7 +14,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 
-export const FEEDBACK_TARGET_TYPES = ['injection', 'extraction', 'skill'] as const;
+export const FEEDBACK_TARGET_TYPES = ['injection', 'extraction', 'skill', 'memory'] as const;
 export type FeedbackTargetType = (typeof FEEDBACK_TARGET_TYPES)[number];
 export type FeedbackRating = 'up' | 'down';
 

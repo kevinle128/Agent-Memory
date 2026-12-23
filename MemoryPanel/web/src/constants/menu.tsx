@@ -30,6 +30,7 @@ export type CorePageId =
   | 'code'
   | 'skills'
   | 'chat_memory'
+  | 'session_history'
   | 'processing_history'
   | 'team_members'
   | 'team_agents'
@@ -73,7 +74,8 @@ function corePageMeta(t: TFunction): Record<CorePageId, PageMeta> {
     code: entry('code', 'assets', 3),
     skills: entry('skills', 'assets', 4),
     chat_memory: entry('chat_memory', 'assets', 5),
-    processing_history: entry('processing_history', 'assets', 6),
+    session_history: entry('session_history', 'assets', 6),
+    processing_history: entry('processing_history', 'assets', 7),
     team_members: entry('team_members', 'organization', 0),
     team_agents: entry('team_agents', 'organization', 1),
     api_keys: entry('api_keys', 'organization', 2),
@@ -95,6 +97,7 @@ export const CORE_PAGE_PATHS: Record<CorePageId, string> = {
   code: '/code',
   skills: '/skills',
   chat_memory: '/memory',
+  session_history: '/session-history',
   processing_history: '/processing-history',
   analytics: '/analytics',
   team_members: '/team/members',
@@ -141,6 +144,13 @@ export const ITEM_ICON: Record<CorePageId, JSX.Element> = {
   code: <CodeIcon size={16} />,
   skills: <ToolsIcon size={16} />,
   chat_memory: <ChatIcon size={16} />,
+  session_history: (
+    <svg width={16} height={16} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <path d="M9 4v16" />
+      <path d="M13 9h4M13 13h4" />
+    </svg>
+  ),
   processing_history: (
     <svg width={16} height={16} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
       <path d="M3 12a9 9 0 1 0 3-6.7" />

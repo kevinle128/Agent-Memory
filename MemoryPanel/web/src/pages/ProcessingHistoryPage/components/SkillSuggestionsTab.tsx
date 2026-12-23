@@ -8,6 +8,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button, Select } from 'tea-component';
 import { tea } from '@/lib/tea-bridge';
+import { decideProposal } from '@/lib/proposal-decision';
 import {
   approveSkillProposal,
   getSkill,
@@ -33,7 +34,16 @@ const STATUS_TONE: Record<ProposalStatus, Tone> = {
   expired: 'plain',
 };
 
-function ProposalDiff({ teamId, proposal }: { teamId: string; proposal: SkillProposal }) {
+export function ProposalDiff({
+  teamId,
+  proposal,
+  againstCurrent = false,
+}: {
+  teamId: string;
+  proposal: SkillProposal;
+  /** Compare with the version that the skill has now, not with the one the proposal was made from. */
+  againstCurrent?: boolean;
+}) {
   const { t } = useTranslation();
   const [diff, setDiff] = useState<{ lines: DiffRow[]; added: number; removed: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -45,7 +55,7 @@ function ProposalDiff({ teamId, proposal }: { teamId: string; proposal: SkillPro
     getSkill({
       skill_id: proposal.skill_id,
       team_id: teamId,
-      version: proposal.base_version,
+      version: againstCurrent ? undefined : proposal.base_version,
       include_content: true,
       include_manifest: false,
     })
@@ -58,10 +68,12 @@ function ProposalDiff({ teamId, proposal }: { teamId: string; proposal: SkillPro
     return () => {
       cancelled = true;
     };
-  }, [teamId, proposal.skill_id, proposal.base_version, proposal.proposed_content]);
+  }, [teamId, proposal.skill_id, proposal.base_version, proposal.proposed_content, againstCurrent]);
 
   return (
-    <DetailSection title={t('history.skills.diff', { base: proposal.base_version })}>
+    <DetailSection
+      title={againstCurrent ? t('history.skills.diffCurrent') : t('history.skills.diff', { base: proposal.base_version })}
+    >
       {diff && <DiffStats added={diff.added} removed={diff.removed} />}
       {!diff && !error && <div className="_ph-mut">{t('skills.detail.loading')}</div>}
       {error && <div className="_ph-error">{error}</div>}
@@ -121,31 +133,27 @@ export function SkillSuggestionsTab(props: {
   const selected = items.find((p) => p.proposal_id === selectedId) ?? null;
 
   async function decide(p: SkillProposal, decision: 'approve' | 'reject') {
-    if (decision === 'reject' && !reason.trim()) {
-      tea.notify.warning(t('history.skills.reasonRequired'));
-      return;
-    }
     setDeciding(true);
     try {
-      const params = {
-        team_id: props.teamId,
-        user_id: props.userId,
-        proposal_id: p.proposal_id,
-        agent_id: p.owner_agent_id,
-        reason: reason.trim() || undefined,
-      };
-      if (decision === 'approve') {
-        const res = await approveSkillProposal(params);
-        tea.notify.success(t('skillScope.proposals.applied', { name: p.skill_name, version: res.skill.version }));
+      const res = await decideProposal(
+        { approve: approveSkillProposal, reject: rejectSkillProposal },
+        { teamId: props.teamId, userId: props.userId, proposal: p, decision, reason },
+      );
+      if (res.status === 'reason_required') {
+        tea.notify.warning(t('history.skills.reasonRequired'));
+        return;
+      }
+      if (res.status === 'approved') {
+        tea.notify.success(t('skillScope.proposals.applied', { name: p.skill_name, version: res.version }));
       } else {
-        await rejectSkillProposal(params);
         tea.notify.success(t('history.skills.rejected', { name: p.skill_name }));
       }
+      void load(0);
     } catch (err) {
       tea.notify.error(describeSkillError(err, t));
+      void load(0);
     } finally {
       setDeciding(false);
-      void load(0);
     }
   }
 

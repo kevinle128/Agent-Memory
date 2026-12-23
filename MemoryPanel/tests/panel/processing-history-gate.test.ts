@@ -7,14 +7,16 @@ beforeEach(async () => {
 });
 afterEach(() => h.cleanup());
 
-async function config(key: string, teamId: string) {
-  const res = await h.app.request('http://panel.test/api/v1/processing-history/config', {
+async function post(route: string, key: string, body: Record<string, unknown>) {
+  const res = await h.app.request(`http://panel.test/api/v1/processing-history/${route}`, {
     method: 'POST',
     headers: mcpHeaders(key),
-    body: JSON.stringify({ team_id: teamId }),
+    body: JSON.stringify(body),
   });
-  return { status: res.status, body: (await res.json()) as { code: number; message: string } };
+  return { status: res.status, body: (await res.json()) as { code: number; message: string; data?: any } };
 }
+
+const config = (key: string, teamId: string) => post('config', key, { team_id: teamId });
 
 describe('processing history team admin gate', () => {
   it('lets a team admin in', async () => {
@@ -98,5 +100,41 @@ describe('processing history team admin gate', () => {
     const key = world.addUser('ann');
     expect((await config('key-nobody', 'A')).status).toBe(401);
     expect((await config(key, '')).status).toBe(400);
+  });
+});
+
+describe('processing history data of a team', () => {
+  const target = { target_type: 'injection', target_id: '7' };
+
+  // A plain member of team A and the admin of team B both ask for team A.
+  function twoTeams() {
+    const { world } = h;
+    const admin = world.addUser('ann');
+    world.addTeam('A', 'Alpha', 'ann');
+    const member = world.addUser('mia');
+    world.addMember('A', 'mia', 'member');
+    const otherAdmin = world.addUser('bea');
+    world.addTeam('B', 'Beta', 'bea');
+    return { admin, refused: [member, otherAdmin] };
+  }
+
+  it.each([
+    ['injections', { team_id: 'A' }],
+    ['feedback/list', { team_id: 'A', targets: [target] }],
+    ['feedback/set', { team_id: 'A', ...target, rating: 'up' }],
+  ])('refuses a member and an admin of another team on %s', async (route, body) => {
+    for (const key of twoTeams().refused) {
+      const res = await post(route, key, body);
+      expect(res.status).toBe(403);
+      expect(res.body.message).toBe('NOT_TEAM_ADMIN');
+    }
+  });
+
+  it('stores no rating from a refused caller', async () => {
+    const { admin, refused } = twoTeams();
+    for (const key of refused) await post('feedback/set', key, { team_id: 'A', ...target, rating: 'up' });
+    const res = await post('feedback/list', admin, { team_id: 'A', targets: [target] });
+    expect(res.status).toBe(200);
+    expect(res.body.data.items).toEqual([]);
   });
 });

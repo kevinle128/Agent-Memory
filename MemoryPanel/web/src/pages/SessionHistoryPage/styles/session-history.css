@@ -1,0 +1,441 @@
+/* Session History: session list, head, tabs, result rows, memory levels. */
+
+._sh-page {
+  padding: 16px 20px 60px;
+  max-width: 1480px;
+  --sh-line: #dfe4ea;
+  --sh-mut: #5d6878;
+  --sh-soft: #f6f8fa;
+  --sh-blue: #0052d9;
+  --sh-blue-soft: #eaf1ff;
+  --sh-ok: #087443;
+  --sh-bad: #a3341f;
+  --sh-wait: #b87900;
+}
+._sh-page h2,
+._sh-page h3,
+._sh-page p,
+._sh-page ol {
+  margin: 0;
+}
+._sh-title {
+  margin-bottom: 14px;
+}
+._sh-title h2 {
+  font-size: 20px;
+}
+/* The app shell sets headings to the normal weight. */
+._sh-title h2,
+._sh-head h2,
+._sh-empty h2,
+._sh-level h3 {
+  font-weight: 700;
+}
+._sh-mut {
+  color: var(--sh-mut);
+}
+._sh-small {
+  font-size: 12px;
+}
+._sh-block {
+  display: block;
+}
+._sh-mono {
+  font-family: ui-monospace, Menlo, monospace;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+._sh-card {
+  border: 1px solid var(--sh-line);
+  border-radius: 10px;
+  background: #fff;
+  min-width: 0;
+}
+._sh-pad {
+  padding: 16px 18px;
+}
+._sh-columns {
+  display: grid;
+  grid-template-columns: 290px minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+._sh-columns > * {
+  min-width: 0;
+}
+._sh-find {
+  display: grid;
+  gap: 10px;
+  padding: 14px;
+  border-bottom: 1px solid var(--sh-line);
+}
+._sh-find label > span {
+  display: block;
+  margin-bottom: 4px;
+}
+/* A long list scrolls by itself; the search fields above it stay. */
+._sh-list {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+._sh-rows {
+  min-height: 0;
+  overflow-y: auto;
+}
+@media (min-width: 1001px) {
+  ._sh-list {
+    position: sticky;
+    top: 16px;
+    /* Less the 48px header and the 36px tab bar of the app shell, and 16px above and below. */
+    max-height: calc(100vh - 116px);
+  }
+}
+._sh-session {
+  display: block;
+  width: 100%;
+  padding: 11px 14px;
+  border: 0;
+  border-top: 1px solid var(--sh-line);
+  background: none;
+  text-align: left;
+  cursor: pointer;
+}
+._sh-session > * {
+  display: block;
+  overflow-wrap: anywhere;
+}
+._sh-session:hover {
+  background: var(--sh-soft);
+}
+._sh-session[aria-current='true'] {
+  background: var(--sh-blue-soft);
+  box-shadow: inset 3px 0 var(--sh-blue);
+}
+._sh-session > ._sh-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+._sh-more {
+  padding: 10px 14px;
+  border-top: 1px solid var(--sh-line);
+  text-align: center;
+}
+._sh-empty {
+  padding: 60px 24px;
+  text-align: center;
+}
+/* The Tea tag cuts its text at 100px; a result tag must show all of it. */
+._sh-page .tea-tag span {
+  max-width: none;
+}
+/* The tags of this page are pills. */
+._sh-page .tea-tag {
+  height: auto;
+  padding: 2px 10px;
+  border-radius: 99px;
+  font-weight: 600;
+}
+._sh-head {
+  margin-bottom: 14px;
+}
+._sh-head h2 {
+  font-size: 17px;
+  overflow-wrap: anywhere;
+}
+._sh-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--sh-line);
+  overflow: auto;
+}
+._sh-tab {
+  padding: 12px 10px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: none;
+  white-space: nowrap;
+  cursor: pointer;
+}
+._sh-tab[aria-selected='true'] {
+  border-color: var(--sh-blue);
+  color: var(--sh-blue);
+  font-weight: 600;
+}
+._sh-over {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+/* A button centres its content; every tile starts at the top. */
+._sh-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  padding: 14px;
+  text-align: left;
+  cursor: pointer;
+}
+._sh-tile:hover,
+._sh-stage:hover {
+  border-color: var(--sh-blue);
+}
+._sh-number {
+  display: block;
+  font-size: 22px;
+  font-weight: 700;
+  line-height: 1.4;
+}
+._sh-sub {
+  margin: 14px 0 2px !important;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--sh-mut);
+}
+._sh-none {
+  padding: 8px 0;
+}
+._sh-kind {
+  display: inline-block;
+  padding: 1px 8px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+._sh-kind--mem {
+  background: #e8f2fd;
+  color: #1f6fc4;
+}
+._sh-kind--skill {
+  background: #fdf0e7;
+  color: #b4501a;
+}
+._sh-kind--use {
+  background: #eef0f4;
+  color: #5a5f73;
+}
+._sh-strip {
+  display: flex;
+  gap: 6px;
+  overflow: auto;
+  padding: 10px 2px 6px;
+}
+._sh-stage {
+  flex: 1 0 104px;
+  padding: 9px 11px;
+  border: 1px solid var(--sh-line);
+  border-radius: 8px;
+  background: #fff;
+  text-align: left;
+  cursor: pointer;
+}
+._sh-stage[aria-pressed='true'] {
+  border-color: var(--sh-blue);
+  background: var(--sh-blue-soft);
+}
+._sh-stage > span {
+  display: block;
+}
+
+/* one result row */
+._sh-it {
+  border-top: 1px solid var(--sh-line);
+}
+._sh-it:first-child {
+  border: 0;
+}
+._sh-ih {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: start;
+  width: 100%;
+  padding: 11px 0;
+  border: 0;
+  background: none;
+  text-align: left;
+  cursor: pointer;
+}
+._sh-ih b {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+._sh-ih:hover b {
+  color: var(--sh-blue);
+}
+._sh-arrow {
+  /* The arrow of the app font is much smaller than the system one. */
+  font: 14px/21px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  color: var(--sh-mut);
+  transition: transform 0.15s;
+}
+._sh-ih[aria-expanded='true'] ._sh-arrow {
+  transform: rotate(90deg);
+}
+._sh-ib {
+  padding: 0 0 16px 24px;
+  overflow-wrap: anywhere;
+}
+._sh-steps {
+  list-style: none;
+  padding: 0;
+}
+._sh-step {
+  position: relative;
+  padding: 0 0 12px 26px;
+}
+._sh-step:last-child {
+  padding-bottom: 0;
+}
+._sh-step::before {
+  position: absolute;
+  left: 0;
+  top: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--sh-ok);
+  color: #fff;
+  font-size: 10px;
+  line-height: 16px;
+  text-align: center;
+  content: '✓';
+}
+._sh-step--stopped::before {
+  background: var(--sh-bad);
+  content: '✕';
+}
+._sh-step--waiting::before {
+  background: var(--sh-wait);
+  content: '…';
+}
+._sh-step:not(:last-child)::after {
+  position: absolute;
+  left: 7px;
+  top: 20px;
+  bottom: 0;
+  width: 2px;
+  background: var(--sh-line);
+  content: '';
+}
+._sh-step b {
+  display: block;
+  font-weight: 600;
+}
+._sh-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 16px;
+  margin-top: 8px;
+}
+._sh-rate {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--sh-line);
+}
+
+/* memory levels */
+._sh-level {
+  padding: 14px 0;
+  border-top: 1px solid var(--sh-line);
+}
+._sh-level:first-child {
+  padding-top: 0;
+  border: 0;
+}
+._sh-level h3 {
+  font-size: 15px;
+}
+._sh-say {
+  max-width: 80ch;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--sh-soft);
+}
+._sh-say small {
+  display: block;
+  color: var(--sh-mut);
+}
+._sh-say--ai {
+  margin-left: 24px;
+  background: #e8f2fd;
+}
+._sh-text {
+  max-height: 160px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+._sh-doc {
+  margin-top: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--sh-line);
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+._sh-doc ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  list-style: disc;
+}
+._sh-doc li {
+  margin-top: 3px;
+}
+._sh-doc mark {
+  padding: 1px 3px;
+  border-radius: 3px;
+  background: #ffefb8;
+  color: inherit;
+}
+._sh-error {
+  margin: 8px 0;
+  padding: 8px 12px;
+  border: 1px solid #fecaca;
+  background: #fef2f2;
+  color: #991b1b;
+  border-radius: 6px;
+}
+
+@media (max-width: 1000px) {
+  ._sh-columns,
+  ._sh-over {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  ._sh-rows {
+    max-height: 50vh;
+  }
+  /* Room below the head, so that the page can bring it to the top before the tabs have loaded. */
+  ._sh-detail--open {
+    min-height: calc(100vh - 84px);
+  }
+}
+@media (max-width: 760px) {
+  ._sh-page {
+    padding: 14px;
+  }
+  ._sh-page .tea-btn:not(.tea-btn--link),
+  ._sh-page .tea-input,
+  ._sh-page .tea-dropdown__header {
+    min-height: 44px;
+  }
+  /* The value of a select stands in the middle of the 44px box. */
+  ._sh-page .tea-dropdown__header {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+  }
+  /* Its arrow has a fixed offset made for the smaller box. */
+  ._sh-page .tea-dropdown-btn.tea-dropdown__header > .ruyi-icon {
+    top: calc(50% - 8px);
+  }
+}

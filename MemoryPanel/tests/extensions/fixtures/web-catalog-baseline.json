@@ -8,7 +8,8 @@
     { "id": "code", "group": "assets", "order": 3, "path": "/code" },
     { "id": "skills", "group": "assets", "order": 4, "path": "/skills" },
     { "id": "chat_memory", "group": "assets", "order": 5, "path": "/memory" },
-    { "id": "processing_history", "group": "assets", "order": 6, "path": "/processing-history" },
+    { "id": "session_history", "group": "assets", "order": 6, "path": "/session-history" },
+    { "id": "processing_history", "group": "assets", "order": 7, "path": "/processing-history" },
     { "id": "team_members", "group": "organization", "order": 0, "path": "/team/members" },
     { "id": "team_agents", "group": "organization", "order": 1, "path": "/team/agents" },
     { "id": "api_keys", "group": "organization", "order": 2, "path": "/team/api-keys" },
@@ -21,7 +22,7 @@
       "groups": [
         { "group": "workbench", "ids": ["workbench_board"] },
         { "group": "organization", "ids": ["team_members", "team_agents", "api_keys", "subscription_pool", "model_provider"] },
-        { "group": "assets", "ids": ["wiki", "code", "skills", "chat_memory", "processing_history"] }
+        { "group": "assets", "ids": ["wiki", "code", "skills", "chat_memory", "session_history", "processing_history"] }
       ]
     },
     "systemAdminAnalyticsOn": {
@@ -30,7 +31,7 @@
         { "group": "workbench", "ids": ["workbench_board"] },
         { "group": "observability", "ids": ["analytics"] },
         { "group": "organization", "ids": ["team_members", "team_agents", "api_keys", "subscription_pool", "model_provider"] },
-        { "group": "assets", "ids": ["wiki", "code", "skills", "chat_memory", "processing_history"] }
+        { "group": "assets", "ids": ["wiki", "code", "skills", "chat_memory", "session_history", "processing_history"] }
       ]
     },
     "teamAdmin": {
@@ -38,7 +39,7 @@
       "groups": [
         { "group": "workbench", "ids": ["workbench_board"] },
         { "group": "organization", "ids": ["team_members", "team_agents", "api_keys", "subscription_pool", "model_provider"] },
-        { "group": "assets", "ids": ["wiki", "code", "skills", "chat_memory", "processing_history"] }
+        { "group": "assets", "ids": ["wiki", "code", "skills", "chat_memory", "session_history", "processing_history"] }
       ]
     },
     "member": {
@@ -58,5 +59,5 @@
       ]
     }
   },
-  "routes": ["", "wiki", "code", "skills", "memory", "processing-history", "analytics", "team/members", "team/agents", "team/api-keys", "team/subscription-pool", "team/model-provider", "guide"]
+  "routes": ["", "wiki", "code", "skills", "memory", "session-history", "processing-history", "analytics", "team/members", "team/agents", "team/api-keys", "team/subscription-pool", "team/model-provider", "guide"]
 }
