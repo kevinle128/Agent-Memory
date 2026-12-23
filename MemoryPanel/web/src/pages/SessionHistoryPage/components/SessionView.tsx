@@ -253,7 +253,7 @@ export function SessionTabs(props: {
               <>
                 <StepStrip names={USE_STEPS.map((key) => t(key))} items={items.use!} step={step} onStep={setStep} />
                 <ResultList
-                  items={items.use!.filter((x) => step === null || x.steps.length > step)}
+                  items={items.use!.filter((x) => step === null || x.steps[step]?.state === 'passed')}
                   rows={rows}
                   empty={step === null ? t('sessionHistory.none.use') : t('sessionHistory.none.step')}
                 />

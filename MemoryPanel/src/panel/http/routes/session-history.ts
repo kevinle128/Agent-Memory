@@ -46,7 +46,12 @@ interface SessionKey {
 interface Proposal {
   team_id?: string;
   source_session_id?: string;
+  /** User whose run made the proposal: the user of the source session. */
+  created_by?: string;
 }
+
+/** Key of one session of a user; session ids are unique only per user. */
+const userSession = (userId: string, sessionId: string) => `${userId}\u0000${sessionId}`;
 
 /** An id within the Core length limit, `undefined` when not sent, `null` when not usable. */
 function optionalId(body: Record<string, unknown>, key: string, max: number): string | undefined | null {
@@ -79,13 +84,15 @@ export function registerSessionHistoryRoutes(api: Hono, deps: PanelDeps): void {
    * Change proposals of the team, or of one session of it. Core gets no viewer
    * id, so it does not filter by the rights of one user: the admin gate of the
    * route already ran. The filter here keeps the answer right for a Core that
-   * does not know the session filter.
+   * does not know the session filter. A session is kept to its user by
+   * `created_by`; a proposal does not record the agent of its session.
    */
   async function teamProposals(
     ctx: MetaCallContext,
     teamId: string,
-    sessionId?: string,
+    session?: { user_id: string; session_id: string },
   ): Promise<{ items: Proposal[] } | { error: string }> {
+    const sessionId = session?.session_id;
     const items: Proposal[] = [];
     try {
       for (let offset = 0; ; offset += PROPOSAL_PAGE) {
@@ -106,7 +113,13 @@ export function registerSessionHistoryRoutes(api: Hono, deps: PanelDeps): void {
     } catch (err) {
       return { error: err instanceof Error ? err.message : String(err) };
     }
-    return { items: items.filter((p) => p.team_id === teamId && (!sessionId || p.source_session_id === sessionId)) };
+    return {
+      items: items.filter(
+        (p) =>
+          p.team_id === teamId &&
+          (!session || (p.source_session_id === session.session_id && p.created_by === session.user_id)),
+      ),
+    };
   }
 
   /** Gate, then check that the team has a message of this session. */
@@ -154,7 +167,7 @@ export function registerSessionHistoryRoutes(api: Hono, deps: PanelDeps): void {
     if ('error' in gate) return gate.error;
     try {
       const [list, proposals] = await Promise.all([
-        corePost<{ sessions?: Array<{ session_id: string }> }>(
+        corePost<{ sessions?: Array<{ session_id: string; user_id: string }> }>(
           '/v3/session-history/list',
           { team_id: teamId, user_id: userId, session_id_contains: contains, limit, offset },
           ctx,
@@ -169,9 +182,14 @@ export function registerSessionHistoryRoutes(api: Hono, deps: PanelDeps): void {
       }
       const counts = new Map<string, number>();
       for (const p of proposals.items) {
-        if (p.source_session_id) counts.set(p.source_session_id, (counts.get(p.source_session_id) ?? 0) + 1);
+        if (!p.source_session_id || !p.created_by) continue;
+        const k = userSession(p.created_by, p.source_session_id);
+        counts.set(k, (counts.get(k) ?? 0) + 1);
       }
-      const sessions = (list.data.sessions ?? []).map((s) => ({ ...s, proposal_count: counts.get(s.session_id) ?? 0 }));
+      const sessions = (list.data.sessions ?? []).map((s) => ({
+        ...s,
+        proposal_count: counts.get(userSession(s.user_id, s.session_id)) ?? 0,
+      }));
       return respondEnvelope(c, okEnvelope(c, { ...list.data, sessions }));
     } catch (err) {
       return coreError(c, err);
@@ -187,7 +205,7 @@ export function registerSessionHistoryRoutes(api: Hono, deps: PanelDeps): void {
       if ('response' in open) return open.response;
       const [memory, proposals] = await Promise.all([
         corePost<Record<string, unknown>>('/v3/session-history/get', { ...open.key }, ctx),
-        teamProposals(ctx, open.key.team_id, open.key.session_id),
+        teamProposals(ctx, open.key.team_id, open.key),
       ]);
       // Each part fails alone: the page shows the error on its own tab.
       return respondEnvelope(

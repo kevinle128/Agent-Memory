@@ -177,23 +177,30 @@ describe('session history list', () => {
   });
 
   it('counts the change proposals of each row with one read of the team proposals', async () => {
-    listRows = [{ session_id: 'S' }, { session_id: 'T' }, { session_id: 'U' }];
+    listRows = [
+      { session_id: 'S', user_id: 'mia' },
+      { session_id: 'T', user_id: 'mia' },
+      { session_id: 'U', user_id: 'mia' },
+      { session_id: 'S', user_id: 'olly' },
+    ];
     proposals = [
-      { team_id: 'A', source_session_id: 'S' },
-      { team_id: 'A', source_session_id: 'S' },
-      { team_id: 'A', source_session_id: 'T' },
-      { team_id: 'B', source_session_id: 'U' },
-      { team_id: 'A' },
+      { team_id: 'A', source_session_id: 'S', created_by: 'mia' },
+      { team_id: 'A', source_session_id: 'S', created_by: 'mia' },
+      { team_id: 'A', source_session_id: 'S', created_by: 'olly' },
+      { team_id: 'A', source_session_id: 'T', created_by: 'mia' },
+      { team_id: 'B', source_session_id: 'U', created_by: 'mia' },
+      { team_id: 'A', created_by: 'mia' },
     ];
     const res = await call('list', 'ann', { team_id: 'A' });
-    expect(res.body.data.sessions.map((s: { proposal_count: number }) => s.proposal_count)).toEqual([2, 1, 0]);
+    // The same session id of another user is another session.
+    expect(res.body.data.sessions.map((s: { proposal_count: number }) => s.proposal_count)).toEqual([2, 1, 0, 1]);
     const reads = calls.filter((c) => c.path === '/v3/skill/proposals/list');
     expect(reads).toHaveLength(1);
     expect(reads[0].body).toEqual({ team_id: 'A', pagination: { limit: 1000, offset: 0 } });
   });
 
   it('counts past the first page of the team proposals', async () => {
-    proposals = Array.from({ length: 1201 }, () => ({ team_id: 'A', source_session_id: 'S' }));
+    proposals = Array.from({ length: 1201 }, () => ({ team_id: 'A', source_session_id: 'S', created_by: 'mia' }));
     const res = await call('list', 'ann', { team_id: 'A' });
     expect(res.body.data.sessions[0].proposal_count).toBe(1201);
   });
@@ -219,10 +226,11 @@ describe('session history get', () => {
 
   it('gives the proposals of this session and team only', async () => {
     proposals = [
-      { proposal_id: 'mine', team_id: 'A', source_session_id: 'S' },
-      { proposal_id: 'other-session', team_id: 'A', source_session_id: 'T' },
-      { proposal_id: 'other-team', team_id: 'B', source_session_id: 'S' },
-      { proposal_id: 'no-session', team_id: 'A' },
+      { proposal_id: 'mine', team_id: 'A', source_session_id: 'S', created_by: 'mia' },
+      { proposal_id: 'other-user', team_id: 'A', source_session_id: 'S', created_by: 'olly' },
+      { proposal_id: 'other-session', team_id: 'A', source_session_id: 'T', created_by: 'mia' },
+      { proposal_id: 'other-team', team_id: 'B', source_session_id: 'S', created_by: 'mia' },
+      { proposal_id: 'no-session', team_id: 'A', created_by: 'mia' },
     ];
     const res = await call('get', 'ann', sessionA);
     expect(res.status).toBe(200);
@@ -234,7 +242,7 @@ describe('session history get', () => {
   });
 
   it('gives the reason, and no proposal, when the store cannot filter by session', async () => {
-    proposals = [{ team_id: 'A', source_session_id: 'S' }];
+    proposals = [{ team_id: 'A', source_session_id: 'S', created_by: 'mia' }];
     proposalsRefusal = { code: 501, message: 'Filtering proposals by source session is not supported' };
     const res = await call('get', 'ann', sessionA);
     expect(res.body.data.proposals).toBeNull();
@@ -255,7 +263,7 @@ describe('session history get', () => {
   });
 
   it('keeps the proposals when the memory runs cannot be read', async () => {
-    proposals = [{ proposal_id: 'mine', team_id: 'A', source_session_id: 'S' }];
+    proposals = [{ proposal_id: 'mine', team_id: 'A', source_session_id: 'S', created_by: 'mia' }];
     memoryFails = true;
     const res = await call('get', 'ann', sessionA);
     expect(res.status).toBe(200);
