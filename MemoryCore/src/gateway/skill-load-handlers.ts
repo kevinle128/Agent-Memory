@@ -42,6 +42,8 @@ const ROOT_DIRS: Record<string, string> = {
   omp_user: ".omp/agent/skills",
 };
 /** A user's home folder, as a tool can write it. */
+/** The plugin folder of a harness configuration folder, such as `~/.claude/plugins/`. */
+const PLUGIN_ROOT = /\/\.[^/]+\/plugins\//;
 const HOME = /^(~|\$HOME|\$\{HOME\}|\/root|(\/|[A-Za-z]:\/)(Users|home)\/[^/]+)$/;
 
 const id = z.string().min(1).max(512);
@@ -169,8 +171,9 @@ function resolver(core: SkillCore | undefined, teamId: string) {
       const sha = load.sha256;
       const asCore = () => coreSkill(core, folder, sha, load.how);
       const asPlugin = async () => (load.path ? pluginSkill(core, folder, load.path, sha, load.how) : undefined);
-      // A file under a plugin installation is first a plugin skill, even when a core skill has the same name and text.
-      const underPlugin = load.path?.replaceAll("\\", "/").includes("/plugins/") ?? false;
+      // A file under a harness plugin installation (`.claude/plugins/`, `.codex/plugins/`, ...) is first a plugin skill,
+      // even when a core skill has the same name and text. A `plugins` folder of a repository is not an installation.
+      const underPlugin = PLUGIN_ROOT.test(load.path?.replaceAll("\\", "/") ?? "");
       const byText = underPlugin ? ((await asPlugin()) ?? (await asCore())) : ((await asCore()) ?? (await asPlugin()));
       if (byText) return byText;
     }
