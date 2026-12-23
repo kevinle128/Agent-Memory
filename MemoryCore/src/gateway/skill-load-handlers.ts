@@ -41,9 +41,9 @@ const ROOT_DIRS: Record<string, string> = {
   agy_gemini_user: ".gemini/skills",
   omp_user: ".omp/agent/skills",
 };
-/** A user's home folder, as a tool can write it. */
 /** The plugin folder of a harness configuration folder, such as `~/.claude/plugins/`. */
-const PLUGIN_ROOT = /\/\.[^/]+\/plugins\//;
+const PLUGIN_ROOT = /\/\.(claude|codex|cursor|gemini|omp|agents)\/plugins\//;
+/** A user's home folder, as a tool can write it. */
 const HOME = /^(~|\$HOME|\$\{HOME\}|\/root|(\/|[A-Za-z]:\/)(Users|home)\/[^/]+)$/;
 
 const id = z.string().min(1).max(512);

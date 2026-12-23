@@ -208,9 +208,15 @@ describe("the skill and version of a load", () => {
     const { request } = await h.core.submitTeamCatalogRequest({ team_id: "team-1", kind: "plugin", name: "kit", description: "kit", base_version: 0, submitted_by: "admin", files: files as never });
     await h.core.approveTeamCatalogRequest({ request_id: request.request_id, approved_by: "admin" });
     const sha256 = skillTextSha(skill.bodies[0]!);
-    const s = turn("ben", [load({ path: "/work/repo/plugins/kit/skills/alpha/SKILL.md", sha256 })]);
+    const s = turn("ben", [
+      load({ path: "/work/repo/plugins/kit/skills/alpha/SKILL.md", sha256 }),
+      load({ itemKey: "s1.1", path: "/work/repo/.cache/plugins/kit/skills/alpha/SKILL.md", sha256 }),
+    ]);
     const { data } = await session("admin", "ben", s);
-    expect(data.loads.map((l: any) => [l.skill, l.version])).toEqual([[{ kind: "core", skill_id: skill.id }, 1]]);
+    expect(data.loads.map((l: any) => [l.skill, l.version])).toEqual([
+      [{ kind: "core", skill_id: skill.id }, 1],
+      [{ kind: "core", skill_id: skill.id }, 1],
+    ]);
   });
 });
 
