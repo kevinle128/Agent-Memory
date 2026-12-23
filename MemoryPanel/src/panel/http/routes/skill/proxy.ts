@@ -4,6 +4,7 @@ import type { PanelDeps } from '../../../panel-deps.js';
 import { validatePanelMetaHeaders } from '../../middleware/validate-panel-headers.js';
 import { respondControlError, respondEnvelope } from '../../envelope.js';
 import { verifyUserKey } from '../team-admin.js';
+import { checkSkillAccess, type SkillAccess } from './access.js';
 import type { MetaCallContext } from '../../../kernel/types.js';
 
 /**
@@ -58,7 +59,8 @@ async function readJsonBody(req: Request, maxBytes: number): Promise<Record<stri
  * 因此强制要求 X-Tdai-User-Key，与 skill 需要 owner 身份的语义一致。
  *
  * Every action needs a key that Core accepts: 401 otherwise, and 502 when Core
- * gives no answer. The proposal actions act as the user of that key.
+ * gives no answer. The proposal actions act as the user of that key. What that
+ * user may do with a skill is decided in `access.ts`.
  */
 export function registerSkillProxyRoutes(api: Hono, deps: PanelDeps): void {
   api.post('/skill/*', validatePanelMetaHeaders(deps), async (c) => {
@@ -104,7 +106,22 @@ export function registerSkillProxyRoutes(api: Hono, deps: PanelDeps): void {
     // The proposal actions act as the user of the signed-in key.
     if (action.startsWith('proposals/')) body = { ...body, user_id: user.userId };
 
-    const envelope = await deps.skillKernel.invoke(action, body, ctx);
+    let access: SkillAccess;
+    try {
+      access = await checkSkillAccess(deps, ctx, user, action, body);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      deps.logger.warn('skill proxy: permission check failed', { reqId: ctx.reqId, action, err: detail });
+      return respondControlError(c, 502, 'PERMISSION_CHECK_FAILED');
+    }
+    if ('refused' in access) {
+      return access.refused === 'skill'
+        ? respondControlError(c, 404, 'SKILL_NOT_FOUND')
+        : respondControlError(c, 403, 'permission_denied');
+    }
+    if ('answer' in access) return respondEnvelope(c, access.answer);
+
+    const envelope = await deps.skillKernel.invoke(action, access.send, ctx);
     return respondEnvelope(c, envelope);
   });
 }

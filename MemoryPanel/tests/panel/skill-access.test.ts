@@ -1,0 +1,455 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createMcpHarness, mcpHeaders, type McpHarness } from '../mcp/support/meta-fixture.js';
+import { createSkillWorld, type SkillWorld } from './support/skill-world.js';
+import type { PanelDeps } from '../../src/panel/panel-deps.js';
+
+let h: McpHarness;
+let world: SkillWorld;
+
+beforeEach(async () => {
+  h = await createMcpHarness();
+  world = createSkillWorld();
+  h.invoke.mockImplementation(async (action: string, body: Record<string, unknown>, ctx: unknown) =>
+    world.meta(action, body, (ctx as { userKey?: string }).userKey) as never,
+  );
+  h.fixture.deps.skillKernel = {
+    invoke: async (action: string, body: Record<string, unknown>) => world.skill(action, body),
+  } as unknown as PanelDeps['skillKernel'];
+  // The audit log looks the user up after the answer; that call is not one of the route.
+  vi.spyOn(h.fixture.deps.userIdResolver, 'get').mockReturnValue('audit');
+
+  for (const user of ['ann', 'mia', 'olly', 'gus', 'leo', 'bea', 'oda']) world.addUser(user);
+  world.addUser('root', 'system_admin');
+  world.addTeam('A', 'ann');
+  for (const user of ['mia', 'olly', 'gus', 'leo']) world.addMember('A', user);
+  world.addTeam('B', 'bea');
+  // Owns team C, but has no member row.
+  world.addTeam('C', 'oda', false);
+  world.addAgent('agt-mia', 'A', 'mia');
+  world.addAgent('agt-olly', 'A', 'olly');
+  world.addAgent('agt-leo', 'A', 'leo');
+  world.addAgent('agt-bea', 'B', 'bea');
+  world.addAgent('agt-oda', 'C', 'oda');
+  world.addSkill('s-private', 'agt-olly', 'private');
+  world.addSkill('s-team', 'agt-olly', 'team');
+  world.addSkill('s-restricted', 'agt-olly', 'restricted');
+  world.grant('s-restricted', 'gus', 'read', 'write');
+  world.addSkill('s-norow', 'agt-olly', null);
+  world.addSkill('s-leo', 'agt-leo', 'private');
+  world.addSkill('s-leo-norow', 'agt-leo', null);
+  world.addSkill('s-bea', 'agt-bea', 'team');
+  world.addSkill('s-oda', 'agt-oda', 'team');
+  // Left team A after making both of these.
+  world.removeMember('A', 'leo');
+});
+afterEach(() => {
+  vi.restoreAllMocks();
+  h.cleanup();
+});
+
+async function send(action: string, user: string, body: Record<string, unknown>) {
+  const res = await h.app.request(`http://panel.test/api/v1/skill/${action}`, {
+    method: 'POST',
+    headers: mcpHeaders(`key-${user}`),
+    body: JSON.stringify(body),
+  });
+  const text = await res.text();
+  return { status: res.status, text, body: JSON.parse(text) as { code: number; message: string; data: any } };
+}
+
+/** The calls and bodies of one request. */
+async function run(action: string, user: string, body: Record<string, unknown>) {
+  world.calls.length = 0;
+  world.skillBodies.length = 0;
+  const res = await send(action, user, body);
+  // The last skill call with this name is the action itself; an earlier `get` is the lookup of the stored skill.
+  const sent = [...world.skillBodies].reverse().find((c) => c.action === action)?.body;
+  return { ...res, calls: [...world.calls], sent };
+}
+
+const READ = ['get', 'versions', 'versions/diff', 'files/read', 'export'];
+const WRITE = ['update', 'patch', 'delete', 'rollback', 'promote', 'files/write', 'files/remove'];
+const CREATE = ['create', 'extract', 'conversation/add'];
+
+// skill, user, may read, may write
+const CASES: Array<[string, string, boolean, boolean]> = [
+  ['s-private', 'olly', true, true],
+  ['s-private', 'ann', true, true],
+  ['s-private', 'mia', false, false],
+  ['s-private', 'gus', false, false],
+  ['s-private', 'bea', false, false],
+  ['s-private', 'root', true, false],
+  ['s-team', 'olly', true, true],
+  ['s-team', 'ann', true, true],
+  ['s-team', 'mia', true, false],
+  ['s-team', 'bea', false, false],
+  ['s-team', 'root', true, false],
+  ['s-restricted', 'ann', true, true],
+  ['s-restricted', 'gus', true, true],
+  ['s-restricted', 'mia', false, false],
+  ['s-norow', 'olly', true, true],
+  ['s-norow', 'ann', true, true],
+  ['s-norow', 'mia', false, false],
+  ['s-norow', 'gus', false, false],
+  ['s-norow', 'root', true, false],
+  ['s-leo', 'leo', false, false],
+  ['s-leo', 'ann', true, true],
+  ['s-leo-norow', 'leo', false, false],
+  ['s-oda', 'oda', false, false],
+];
+
+describe('one stored skill', () => {
+  const outcomes = async (action: string) => {
+    const seen: string[] = [];
+    for (const [skillId, user] of CASES) {
+      const res = await run(action, user, { skill_id: skillId });
+      const reached = res.calls.filter((c) => c === `skill:${action}`).length > (action === 'get' ? 1 : 0);
+      seen.push(`${skillId} ${user} ${res.status} ${reached ? 'sent' : res.body.message}`);
+    }
+    return seen;
+  };
+  const expected = (may: (c: (typeof CASES)[number]) => boolean) =>
+    CASES.map((c) => `${c[0]} ${c[1]} ${may(c) ? '200 sent' : '404 SKILL_NOT_FOUND'}`);
+
+  it.each(READ)('asks for the right to read on %s', async (action) => {
+    expect(await outcomes(action)).toEqual(expected((c) => c[2]));
+  });
+
+  it.each(WRITE)('asks for the right to write on %s', async (action) => {
+    expect(await outcomes(action)).toEqual(expected((c) => c[3]));
+  });
+
+  it.each([...READ, ...WRITE])('takes the team and the agent of %s from the stored skill', async (action) => {
+    const res = await run(action, 'ann', { skill_id: 's-private', team_id: 'B', agent_id: 'agt-bea' });
+    expect(res.status).toBe(200);
+    expect(res.sent).toMatchObject({ skill_id: 's-private', team_id: 'A', agent_id: 'agt-olly' });
+    const refused = await run(action, 'bea', { skill_id: 's-private', team_id: 'B', agent_id: 'agt-bea' });
+    expect(refused.status).toBe(404);
+  });
+
+  it.each(WRITE)('names the signed-in user on %s', async (action) => {
+    const res = await run(action, 'olly', { skill_id: 's-private', user_id: 'ann' });
+    expect(res.sent?.user_id).toBe('olly');
+  });
+
+  it.each([...READ, ...WRITE])('answers %s the same for an unknown id as for a skill the user may not use', async (action) => {
+    const unknown = await run(action, 'mia', { skill_id: 'no-such-skill' });
+    const refused = await run(action, 'mia', { skill_id: 's-private' });
+    const none = await run(action, 'mia', {});
+    for (const res of [unknown, refused, none]) {
+      expect(res.status).toBe(404);
+      expect(res.body.message).toBe('SKILL_NOT_FOUND');
+    }
+  });
+
+  it('gives a skill without an asset row to the owner of its agent and to the team admin', async () => {
+    for (const action of ['get', 'update']) {
+      expect((await run(action, 'olly', { skill_id: 's-norow' })).status).toBe(200);
+      expect((await run(action, 'ann', { skill_id: 's-norow' })).status).toBe(200);
+      expect((await run(action, 'mia', { skill_id: 's-norow' })).status).toBe(404);
+    }
+  });
+});
+
+describe('a person who left the team', () => {
+  it('is refused for read, write and list', async () => {
+    for (const skillId of ['s-leo', 's-leo-norow']) {
+      expect((await run('get', 'leo', { skill_id: skillId })).status).toBe(404);
+      expect((await run('update', 'leo', { skill_id: skillId })).status).toBe(404);
+    }
+    for (const body of [{ team_id: 'A' }, { team_id: 'A', filters: { owner_agent_id: 'agt-leo' } }]) {
+      const res = await run('list', 'leo', body);
+      expect(res.body.data).toEqual({ items: [], total: 0 });
+      expect(res.calls).not.toContain('skill:list');
+    }
+  });
+
+  it('leaves the skill open for a team admin to read, change and delete', async () => {
+    for (const action of ['get', 'update', 'delete']) {
+      expect((await run(action, 'ann', { skill_id: 's-leo' })).status).toBe(200);
+    }
+  });
+
+  it('gets the rights back after joining again', async () => {
+    world.addMember('A', 'leo');
+    for (const action of ['get', 'update']) {
+      expect((await run(action, 'leo', { skill_id: 's-leo' })).status).toBe(200);
+    }
+    expect((await run('list', 'leo', { team_id: 'A', filters: { owner_agent_id: 'agt-leo' } })).body.data.total).toBe(2);
+  });
+});
+
+describe('skill counts of the agent overview', () => {
+  beforeEach(() => {
+    world.addSkill('s-mia', 'agt-mia', 'private');
+    world.addSkill('s-mia-norow', 'agt-mia', null);
+  });
+
+  async function counts(user: string) {
+    const res = await h.app.request('http://panel.test/api/v1/agent-overview/bootstrap', {
+      method: 'POST',
+      headers: mcpHeaders(`key-${user}`),
+      body: JSON.stringify({ team_id: 'A', agent_ids: ['agt-mia', 'agt-olly', 'agt-leo'] }),
+    });
+    const body = (await res.json()) as { data: { counts: Record<string, { skills: number }> } };
+    const of = (id: string) => body.data.counts[id]!.skills;
+    return { status: res.status, skills: { mia: of('agt-mia'), olly: of('agt-olly'), leo: of('agt-leo') } };
+  }
+
+  it('counts every skill for a team admin', async () => {
+    expect(await counts('ann')).toEqual({ status: 200, skills: { mia: 2, olly: 4, leo: 2 } });
+  });
+
+  it('counts every skill for a system admin who is a member', async () => {
+    world.addMember('A', 'root');
+    expect(await counts('root')).toEqual({ status: 200, skills: { mia: 2, olly: 4, leo: 2 } });
+  });
+
+  it('counts for a member all skills of an own agent, and the readable skills of another agent', async () => {
+    expect(await counts('mia')).toEqual({ status: 200, skills: { mia: 2, olly: 1, leo: 0 } });
+    expect(await counts('olly')).toEqual({ status: 200, skills: { mia: 0, olly: 4, leo: 0 } });
+  });
+
+  it('shows no count, and still answers, when the permission check fails', async () => {
+    world.failWith('asset/list-accessible', 500);
+    expect(await counts('mia')).toEqual({ status: 200, skills: { mia: 0, olly: 0, leo: 0 } });
+  });
+});
+
+describe('deleting an agent with its skills', () => {
+  async function cascade(user: string, agentId: string) {
+    world.calls.length = 0;
+    const res = await h.app.request('http://panel.test/api/v1/agent/delete-cascade', {
+      method: 'POST',
+      headers: mcpHeaders(`key-${user}`),
+      body: JSON.stringify({ agent_id: agentId }),
+    });
+    const text = await res.text();
+    return { status: res.status, text, body: JSON.parse(text) as { message: string; data: any }, calls: [...world.calls] };
+  }
+  const CHANGES = ['skill:delete', 'agent/archive'];
+
+  it('deletes nothing and archives nothing for an owner who left the team', async () => {
+    const left = await cascade('leo', 'agt-leo');
+    const notTheirs = await cascade('mia', 'agt-leo');
+    for (const res of [left, notTheirs]) {
+      expect(res.status).toBe(403);
+      expect(res.body.message).toBe('NOT_YOUR_AGENT');
+      expect(res.calls.filter((c) => CHANGES.includes(c))).toEqual([]);
+    }
+  });
+
+  it('deletes the skills and archives the agent for an owner who is a member', async () => {
+    const res = await cascade('olly', 'agt-olly');
+    expect(res.status).toBe(200);
+    expect(res.body.data.deleted_skill_count).toBe(4);
+    expect(res.calls.filter((c) => c === 'skill:delete')).toHaveLength(4);
+    expect(res.calls.at(-1)).toBe('agent/archive');
+  });
+
+  it('answers 502 and deletes nothing when the membership check gets no answer', async () => {
+    world.failWith('team-member/get', 500);
+    const res = await cascade('olly', 'agt-olly');
+    expect(res.status).toBe(502);
+    expect(res.body.message).toBe('PERMISSION_CHECK_FAILED');
+    expect(res.text).not.toContain('upstream detail');
+    expect(res.calls.filter((c) => CHANGES.includes(c))).toEqual([]);
+  });
+});
+
+describe('a new skill', () => {
+  it.each(CREATE)('sends %s for an own agent, with the signed-in user', async (action) => {
+    const res = await run(action, 'mia', { team_id: 'A', agent_id: 'agt-mia', user_id: 'ann' });
+    expect(res.status).toBe(200);
+    expect(res.sent).toEqual({ team_id: 'A', agent_id: 'agt-mia', user_id: 'mia' });
+  });
+
+  it.each(CREATE)('refuses %s for any other agent', async (action) => {
+    const refused: Array<[string, Record<string, unknown>]> = [
+      ['mia', { team_id: 'A', agent_id: 'agt-olly' }],
+      ['ann', { team_id: 'A', agent_id: 'agt-olly' }],
+      ['bea', { team_id: 'A', agent_id: 'agt-bea' }],
+      ['mia', { team_id: 'B', agent_id: 'agt-mia' }],
+      ['mia', { team_id: 'A', agent_id: 'mia' }],
+      ['mia', { team_id: 'A' }],
+      ['leo', { team_id: 'A', agent_id: 'agt-leo' }],
+      ['root', { team_id: 'A', agent_id: 'agt-olly' }],
+    ];
+    for (const [user, body] of refused) {
+      const res = await run(action, user, body);
+      expect([user, res.status, res.body.message]).toEqual([user, 403, 'permission_denied']);
+      expect(res.sent).toBeUndefined();
+    }
+  });
+});
+
+describe('listing of one agent', () => {
+  it.each([
+    ['its owner', 'olly'],
+    ['a team admin', 'ann'],
+    ['a system admin who is no member', 'root'],
+  ])('answers %s, with the team of the stored agent', async (_who, user) => {
+    const res = await run('listing', user, { agent_id: 'agt-olly', team_id: 'B' });
+    expect(res.status).toBe(200);
+    expect(res.sent).toEqual({ agent_id: 'agt-olly', team_id: 'A' });
+  });
+
+  it.each([
+    ['another member', 'mia', { agent_id: 'agt-olly' }],
+    ['an admin of another team', 'bea', { agent_id: 'agt-olly' }],
+    ['an owner who left the team', 'leo', { agent_id: 'agt-leo' }],
+    ['a request without an agent', 'ann', { team_id: 'A' }],
+    ['an unknown agent', 'ann', { agent_id: 'agt-none' }],
+  ])('refuses %s', async (_who, user, body) => {
+    const res = await run('listing', user, body);
+    expect(res.status).toBe(403);
+    expect(res.sent).toBeUndefined();
+  });
+
+  it('does not send the mode of the request to Core', async () => {
+    const res = await run('listing', 'olly', { agent_id: 'agt-olly', mode: 'activity', query: 'q' });
+    expect(res.sent).toEqual({ agent_id: 'agt-olly', team_id: 'A', query: 'q' });
+  });
+});
+
+const ids = (res: { body: { data: { items: Array<{ skill_id: string }> } } }) => res.body.data.items.map((s) => s.skill_id);
+const ALL_OF_A = ['s-private', 's-team', 's-restricted', 's-norow', 's-leo', 's-leo-norow'];
+
+describe('list of a team', () => {
+  it.each([
+    ['mia', ['s-team']],
+    ['olly', ['s-private', 's-team', 's-restricted', 's-norow']],
+    ['gus', ['s-team', 's-restricted']],
+    ['ann', ALL_OF_A],
+    ['root', ALL_OF_A],
+  ])('shows %s the skills they may read, and counts those', async (user, readable) => {
+    const res = await run('list', user, { team_id: 'A' });
+    expect(ids(res)).toEqual(readable);
+    expect(res.body.data.total).toBe(readable.length);
+  });
+
+  it.each([
+    ['leo', 'A'],
+    ['bea', 'A'],
+    ['oda', 'C'],
+  ])('shows %s nothing of team %s and asks Core for no skill', async (user, team) => {
+    const res = await run('list', user, { team_id: team });
+    expect(res.body.data).toEqual({ items: [], total: 0 });
+    expect(res.calls).not.toContain('skill:list');
+  });
+
+  it('pages the rows that the user may read', async () => {
+    const res = await run('list', 'olly', { team_id: 'A', pagination: { limit: 2, offset: 1 } });
+    expect(ids(res)).toEqual(['s-team', 's-restricted']);
+    expect(res.body.data.total).toBe(4);
+  });
+
+  it('keeps the filters of the request', async () => {
+    const res = await run('list', 'olly', { team_id: 'A', filters: { name_prefix: 's-r' } });
+    expect(ids(res)).toEqual(['s-restricted']);
+    expect(res.body.data.total).toBe(1);
+  });
+
+  it('reads every page of Core before it filters', async () => {
+    world.addAgent('agt-many', 'A', 'olly');
+    for (let i = 0; i < 1000; i++) world.addSkill(`s-many-${i}`, 'agt-many', 'private');
+    world.addSkill('s-last', 'agt-many', 'team');
+    const res = await run('list', 'mia', { team_id: 'A' });
+    expect(ids(res)).toEqual(['s-team', 's-last']);
+    expect(res.calls.filter((c) => c === 'skill:list')).toHaveLength(2);
+  });
+
+  it('sends the list of one own agent as it is, with the stored team', async () => {
+    const res = await run('list', 'olly', {
+      team_id: 'B',
+      filters: { owner_agent_id: 'agt-olly' },
+      pagination: { limit: 2, offset: 2 },
+    });
+    expect(res.sent).toEqual({ team_id: 'A', filters: { owner_agent_id: 'agt-olly' }, pagination: { limit: 2, offset: 2 } });
+    expect(res.body.data.total).toBe(4);
+    expect(res.calls).not.toContain('asset/list-accessible');
+  });
+
+  it('filters the list of an agent of another user', async () => {
+    const res = await run('list', 'mia', { team_id: 'A', filters: { owner_agent_id: 'agt-olly' } });
+    expect(ids(res)).toEqual(['s-team']);
+  });
+
+  it('joins the teams of the user when the request names no team', async () => {
+    world.addMember('B', 'gus');
+    const res = await run('list', 'gus', {});
+    expect(ids(res)).toEqual(['s-team', 's-restricted', 's-bea']);
+    expect(res.body.data.total).toBe(3);
+  });
+});
+
+describe('search', () => {
+  it('returns the hits that the user may read, up to the number asked for', async () => {
+    expect(ids(await run('search', 'mia', { team_id: 'A', query: 'q' }))).toEqual(['s-team']);
+    expect(ids(await run('search', 'olly', { team_id: 'A', query: 'q', top_k: 2 }))).toEqual(['s-private', 's-team']);
+    expect(ids(await run('search', 'ann', { team_id: 'A', query: 'q' }))).toEqual(ALL_OF_A);
+  });
+
+  it('returns nothing to a user outside the team', async () => {
+    const res = await run('search', 'bea', { team_id: 'A', query: 'q' });
+    expect(res.body.data).toEqual({ items: [] });
+    expect(res.calls).not.toContain('skill:search');
+  });
+
+  it('searches the teams of the user when the request names no team', async () => {
+    world.addMember('B', 'gus');
+    expect(ids(await run('search', 'gus', { query: 'q' })).sort()).toEqual(['s-bea', 's-restricted', 's-team']);
+  });
+});
+
+describe('actions without a stored skill', () => {
+  it('asks only for a signed-in key on settings', async () => {
+    const res = await run('settings', 'leo', {});
+    expect(res.status).toBe(200);
+    expect(res.calls).toEqual(['auth/verify', 'skill:settings']);
+  });
+});
+
+describe('a check that gives no answer', () => {
+  it.each([
+    ['skill:get', 'get', { skill_id: 's-team' }],
+    ['team-member/get', 'update', { skill_id: 's-team' }],
+    ['acl/check', 'update', { skill_id: 's-team' }],
+    ['agent/get', 'create', { team_id: 'A', agent_id: 'agt-mia' }],
+    ['asset/list-accessible', 'list', { team_id: 'A' }],
+  ])('answers 502 and sends nothing when %s fails', async (failing, action, body) => {
+    world.failWith(failing, 500);
+    const res = await run(action, 'mia', body);
+    expect(res.status).toBe(502);
+    expect(res.body.message).toBe('PERMISSION_CHECK_FAILED');
+    expect(res.text).not.toContain('upstream detail');
+    const reached = res.calls.filter((c) => c === `skill:${action}`).length;
+    expect(reached).toBe(action === 'get' ? 1 : 0);
+  });
+});
+
+describe('calls to Core for one request', () => {
+  it.each<[string, string, string, Record<string, unknown>, string[]]>([
+    ['get as team admin', 'get', 'ann', { skill_id: 's-team' }, ['auth/verify', 'skill:get', 'team-member/get', 'skill:get']],
+    ['get as member', 'get', 'mia', { skill_id: 's-team' }, ['auth/verify', 'skill:get', 'team-member/get', 'acl/check', 'skill:get']],
+    ['update without an asset row', 'update', 'olly', { skill_id: 's-norow' }, ['auth/verify', 'skill:get', 'team-member/get', 'acl/check', 'agent/get', 'skill:update']],
+    ['get as system admin', 'get', 'root', { skill_id: 's-private' }, ['auth/verify', 'skill:get', 'skill:get']],
+    ['get after leaving', 'get', 'leo', { skill_id: 's-leo' }, ['auth/verify', 'skill:get', 'team-member/get']],
+    ['create', 'create', 'mia', { team_id: 'A', agent_id: 'agt-mia' }, ['auth/verify', 'agent/get', 'team-member/get', 'skill:create']],
+    ['listing', 'listing', 'olly', { agent_id: 'agt-olly' }, ['auth/verify', 'agent/get', 'team-member/get', 'skill:listing']],
+    ['list as team admin', 'list', 'ann', { team_id: 'A' }, ['auth/verify', 'team-member/get', 'skill:list']],
+    ['list of one own agent', 'list', 'olly', { team_id: 'A', filters: { owner_agent_id: 'agt-olly' } }, ['auth/verify', 'agent/get', 'team-member/get', 'skill:list']],
+    ['list as member', 'list', 'mia', { team_id: 'A' }, ['auth/verify', 'team-member/get', 'agent/list', 'asset/list-accessible', 'skill:list']],
+    ['search as member', 'search', 'mia', { team_id: 'A', query: 'q' }, ['auth/verify', 'team-member/get', 'agent/list', 'asset/list-accessible', 'skill:search']],
+    ['settings', 'settings', 'mia', {}, ['auth/verify', 'skill:settings']],
+  ])('%s', async (_name, action, user, body, expected) => {
+    expect((await run(action, user, body)).calls).toEqual(expected);
+  });
+
+  it('takes one page of 100 accessible assets per call', async () => {
+    world.addAgent('agt-many', 'A', 'olly');
+    for (let i = 0; i < 200; i++) world.addSkill(`s-many-${i}`, 'agt-many', 'team');
+    const res = await run('list', 'mia', { team_id: 'A' });
+    expect(res.calls.filter((c) => c === 'asset/list-accessible')).toHaveLength(3);
+  });
+});

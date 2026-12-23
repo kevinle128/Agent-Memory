@@ -10,7 +10,7 @@ import { resolveTeamRole } from '../../authz/team-role.js';
 
 type AdminCheck = { userId: string } | { error: Response };
 
-interface SignedInUser {
+export interface SignedInUser {
   userId: string;
   userType?: string;
 }

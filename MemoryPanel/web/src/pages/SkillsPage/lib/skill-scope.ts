@@ -260,3 +260,17 @@ export function describeSkillError(err: unknown, t: (key: string) => string): st
   if (key) return t(key);
   return err instanceof Error ? err.message : String(err);
 }
+
+/**
+ * Whether the page offers to change or delete a skill, as the server allows it:
+ * an active member of the team who is its admin, or the owner of the skill. A
+ * write grant to another user is not offered on the page.
+ */
+export function canChangeSkill(
+  members: ReadonlyArray<{ user_id: string; role: string }>,
+  userId: string,
+  mine: boolean,
+): boolean {
+  const role = members.find((m) => m.user_id === userId)?.role;
+  return !!role && (role === 'admin' || mine);
+}

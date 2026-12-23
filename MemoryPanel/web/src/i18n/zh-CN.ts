@@ -594,7 +594,7 @@ export const zhCN = {
   'skills.empty.fixed.hasAgent':
     'Agent "{{agent}}" 暂无固定 skill。点击右上「导入 Skill」直接导入，或在「团队」视图选中一条 skill 后通过「Fork」分发。',
   'skills.empty.team':
-    '团队里还没有任何"共享"skill。skill 新建时默认私密，只有 owner 自己能看到；如需让整个团队看到，需要 owner 在「我的资产分配」tab 里点共享按钮。',
+    '团队里还没有任何"共享"skill。skill 新建时默认私密，只有 owner 和 team admin 能看到并修改；如需让整个团队看到，需要 owner 在「我的资产分配」tab 里点共享按钮。',
   'skills.count': '{{count}} 条',
   'skills.noAgent': '无可选 Agent',
   'skills.agentOwner': '所有者 {{name}}',
@@ -627,7 +627,7 @@ export const zhCN = {
   'skills.personal.scope.shared': '共享',
   'skills.personal.scope.private': '私密',
   'skills.personal.scope.shared.tooltip': 'team 内成员可读；owner 和 admin 可写',
-  'skills.personal.scope.private.tooltip': '只有 owner 和 team admin 能看到',
+  'skills.personal.scope.private.tooltip': '只有 owner 和 team admin 能看到并修改',
   'skills.personal.delete.tooltip': '彻底删除该 Skill（不可恢复）',
   'skills.personal.delete.confirm': '确认彻底删除 Skill「{{name}}」？',
   'skills.personal.delete.confirm.desc':

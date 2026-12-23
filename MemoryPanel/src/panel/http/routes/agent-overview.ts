@@ -17,6 +17,8 @@ import {
   strArray,
   type KnowledgeAssetMetaRaw,
 } from "./knowledge/common.js";
+import { checkSkillAccess } from "./skill/access.js";
+import { verifyUserKey } from "./team-admin.js";
 
 interface MetaAssetRaw {
   asset_id: string;
@@ -153,6 +155,21 @@ export async function buildMountedCounts(
   return counts;
 }
 
+/** The active skills that the caller may read, as the `list` action of the skill routes gives them. */
+async function listReadableSkills(deps: PanelDeps, ctx: MetaCallContext, teamId: string) {
+  const user = await verifyUserKey(deps, ctx);
+  if (typeof user === "string") throw new Error(`key check failed: ${user}`);
+  const access = await checkSkillAccess(deps, ctx, user, "list", {
+    user_id: user.userId,
+    team_id: teamId,
+    filters: { status: ["active"] },
+    pagination: { limit: 1000, offset: 0 },
+  });
+  if ("answer" in access) return access.answer;
+  if (!("send" in access)) throw new Error("skill list refused");
+  return deps.skillKernel.invoke("list", access.send, ctx);
+}
+
 export function registerAgentOverviewRoutes(api: Hono, deps: PanelDeps): void {
   const mw = validatePanelMetaHeaders(deps);
 
@@ -226,16 +243,8 @@ export function registerAgentOverviewRoutes(api: Hono, deps: PanelDeps): void {
       fetchAllMetaListItems<AgentRaw>(deps, ctx, "agent/list", { team_id: teamId }),
       // skill 真实归属：skill 内核 list（按 owner_agent_id 统计），运行时注入
       // <available_skills> 读的就是这张表，是权威源。
-      deps.skillKernel.invoke(
-        "list",
-        {
-          user_id: gate.userId,
-          team_id: teamId,
-          filters: { status: ["active"] },
-          pagination: { limit: 1000, offset: 0 },
-        },
-        ctx,
-      ),
+      // Only the skills that the caller may read are counted.
+      listReadableSkills(deps, ctx, teamId),
     ]);
 
     const skillAssets =

@@ -9,7 +9,8 @@
  *
  * 本路由的做法（业务级联收口在 control 层，不改内核）：
  *   1. auth/verify 反查 caller
- *   2. agent/get 拿到 agent，强校验 owner_user_id === caller（本期不允许 admin 代删）
+ *   2. agent/get 拿到 agent，强校验 owner_user_id === caller（本期不允许 admin 代删），
+ *      且 caller 仍是该 agent 所在团队的 active 成员
  *   3. skill/list 按 owner_agent_id + active 分页拉全
  *   4. 逐条 skill/delete —— 任一失败立即中断，返回 500 + 已删列表 + 失败 skill_id
  *      + 内核错误 message；此时 agent/archive 不会被调用，caller 需要修复后重试
@@ -28,6 +29,7 @@ import { validatePanelMetaHeaders } from '../middleware/validate-panel-headers.j
 import { respondControlError, respondEnvelope } from '../envelope.js';
 import type { MetaEnvelope } from '../../kernel/envelope.js';
 import type { MetaCallContext } from '../../kernel/types.js';
+import { resolveTeamRole, type TeamRole } from '../../authz/team-role.js';
 import {
   buildCtx,
   extractListItems,
@@ -109,6 +111,16 @@ export function registerAgentLifecycleRoutes(api: Hono, deps: PanelDeps): void {
     if (agent.owner_user_id !== callerId) {
       return respondControlError(c, 403, 'NOT_YOUR_AGENT');
     }
+    // The skills of the agent are deleted with it, so the owner must still be a member of its team.
+    let role: TeamRole | null;
+    try {
+      role = await resolveTeamRole(deps, ctx, callerId, agent.team_id);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      deps.logger.warn('agent delete: membership check failed', { reqId: ctx.reqId, agentId, err: detail });
+      return respondControlError(c, 502, 'PERMISSION_CHECK_FAILED');
+    }
+    if (!role) return respondControlError(c, 403, 'NOT_YOUR_AGENT');
 
     // 3. skill list
     const listRes = await listAgentSkills(deps, ctx, callerId, agent.team_id, agent.agent_id);

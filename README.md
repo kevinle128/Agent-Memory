@@ -230,7 +230,7 @@ New Chat Memory and Skills are private by default. Sharing is an explicit action
 
 | Visibility | Semantics |
 | :--- | :--- |
-| `private` | Only the Owner can read — not even team admins |
+| `private` | Only the Owner can read — not even team admins. Skills are the exception: team admins can read, change and delete them |
 | `team` | Team members can read; the Owner / Admin can manage |
 | `restricted` | Precise access via User / Role / Agent ACL |
 | `agent` | For targeted equipping of Agents within the same team |

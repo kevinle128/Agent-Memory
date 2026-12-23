@@ -17,6 +17,7 @@ import {
   saveAgentTemplate as writeTemplateFile,
   type AgentTemplateConfig,
 } from '../../../state/agent-template-store.js';
+import { verifyUserKey } from '../team-admin.js';
 
 /**
  * Hide the internal per-instance `knowledge-service` billing user from panel user
@@ -213,6 +214,19 @@ export function registerMetaProxyRoutes(api: Hono, deps: PanelDeps): void {
     }
     if (action === 'agent/get-default-template') {
       const teamId = typeof body.team_id === 'string' ? body.team_id : '';
+      // The template is for the members of the team, and for a system admin, who can set it.
+      const user = await verifyUserKey(deps, ctx).catch((err: unknown) => {
+        const detail = err instanceof Error ? err.message : String(err);
+        deps.logger.warn('default template: key check failed', { reqId: ctx.reqId, err: detail });
+        return 'no_answer' as const;
+      });
+      if (user === 'unknown_key') return respondControlError(c, 401, 'INVALID_USER_KEY');
+      if (user === 'no_answer') return respondControlError(c, 502, 'AUTH_VERIFY_FAILED');
+      if (teamId && user.userType !== 'system_admin') {
+        const memberEnv = await deps.metaKernel.invoke('team-member/get', { team_id: teamId, user_id: user.userId }, ctx);
+        const member = memberEnv.code === 0 ? (memberEnv.data as { status?: string } | null) : null;
+        if (member?.status !== 'active') return respondControlError(c, 403, 'NOT_TEAM_MEMBER');
+      }
       const template = teamId ? readTemplateFile(deps.config.agentTemplateDir, ctx.instanceId, teamId) : null;
       return respondEnvelope(c, { code: 0, message: 'ok', request_id: ctx.reqId ?? '', data: template ?? {} });
     }

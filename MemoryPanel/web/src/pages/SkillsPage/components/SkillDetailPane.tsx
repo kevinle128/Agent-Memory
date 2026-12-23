@@ -2,7 +2,7 @@
  * SkillDetailPane — SkillsPanel 右栏，展示单条 skill 的 frontmatter、正文
  * Markdown 与资源文件树；owner 还可在此就地编辑。
  *
- * 编辑能力（仅 canEdit=owner 时开放，写操作均带 expected_version 乐观锁）：
+ * 编辑能力（仅 canEdit 时开放：团队 admin 或 owner；写操作均带 expected_version 乐观锁）：
  *   - 正文：编辑完整 SKILL.md（updateSkill）
  *   - 资源文件：新建 / 编辑 / 删除（writeSkillFiles / removeSkillFiles）
  *   - 版本历史：按需加载并只读查看任一历史版本（listSkillVersions + getSkill@version）
