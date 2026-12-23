@@ -2,9 +2,15 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { createListStore, createSessionStore } from '../../web/src/pages/SessionHistoryPage/lib/stores';
-import { documentViews, memoryResults } from '../../web/src/pages/SessionHistoryPage/lib/results';
+import {
+  documentViews,
+  memoryResults,
+  reachedStep,
+  usedResults,
+} from '../../web/src/pages/SessionHistoryPage/lib/results';
 import { decideProposal } from '../../web/src/lib/proposal-decision';
 import { enUS } from '../../web/src/i18n/en-US';
+import { SKILL_ERROR_KEY } from '../../web/src/pages/SkillsPage/lib/skill-scope';
 import { zhCN } from '../../web/src/i18n/zh-CN';
 import type { SessionItem, SessionListQuery, SessionPage } from '../../web/src/lib/api/session-history';
 
@@ -347,6 +353,23 @@ describe('the topic run that merged a memory', () => {
   });
 });
 
+describe('a click on a step of the used memories', () => {
+  const candidate = (id: string, decision: string) => ({ id, decision, preview: id, score: 0.5 });
+  const items = usedResults(
+    [{ id: 7, createdAt: 0, query: 'q', candidates: [candidate('in', 'injected'), candidate('out', 'below_min_score')] }] as never,
+    (key) => key,
+  );
+  const DECISION = 2;
+
+  it('shows each memory that reached the step, also one that the step did not put in', () => {
+    expect(reachedStep(items, DECISION).map((x) => x.title)).toEqual(['in', 'out']);
+  });
+
+  it('shows all memories when no step is selected', () => {
+    expect(reachedStep(items, null)).toEqual(items);
+  });
+});
+
 describe('profile text', () => {
   const marker = '<!-- agent-memory:scope=user-global v1 -->';
   const rejected = '<!-- agent-memory:scope=user-global-rejected v1 -->';
@@ -422,6 +445,32 @@ describe('page texts', () => {
     expect(codes).toContain('SESSION_NOT_FOUND');
     // MISSING_TEAM_ID cannot come from the page: it sends no request without a team.
     expect(codes.filter((code) => code !== 'MISSING_TEAM_ID' && !bundle[`history.error.${code}`])).toEqual([]);
+  });
+
+  // Codes of the recall log, the ratings and the sign-in check that reach the two history pages.
+  const shared = [
+    'INJECTION_LOG_ERROR',
+    'INJECTION_LOG_BAD_RESPONSE',
+    'INJECTION_LOG_UNREACHABLE',
+    'FEEDBACK_STORE_ERROR',
+    'STORE_UNSUPPORTED',
+    'AUTH_VERIFY_FAILED',
+    'UNKNOWN',
+  ];
+
+  it.each(bundles)('has a text for every code of a failed call in %s', (_lang, bundle) => {
+    expect(shared.filter((code) => !bundle[`history.error.${code}`])).toEqual([]);
+  });
+
+  it.each(bundles)('has a text for every known skill error code in %s', (_lang, bundle) => {
+    expect(Object.values(SKILL_ERROR_KEY).filter((key) => !bundle[key])).toEqual([]);
+  });
+
+  it('shows no text of an error object on the two history pages', () => {
+    const pages = [...sources(join(root, 'pages/SessionHistoryPage')), ...sources(join(root, 'pages/ProcessingHistoryPage'))]
+      .map((f) => readFileSync(f, 'utf8'))
+      .join('\n');
+    expect(pages.match(/describeSkillError|getErrorMessage|\berr\.message\b|notify\.error\(err\)/g)).toBeNull();
   });
 
   it('has the same page keys in every language', () => {

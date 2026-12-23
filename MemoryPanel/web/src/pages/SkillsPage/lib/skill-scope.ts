@@ -80,10 +80,10 @@ export function filterSkills<T extends ScopedSkillFields>(skills: T[], f: SkillF
 // ---------------------------------------------------------------- errors
 
 export const SKILL_ERROR_KEY: Record<number, string> = {
-  42204: 'skills.error.nameOtherScope',
-  42205: 'skills.error.projectRequired',
-  40901: 'skills.error.versionMoved',
-  40902: 'skills.error.proposalNotPending',
+  42204: 'skillScope.error.nameOtherScope',
+  42205: 'skillScope.error.projectRequired',
+  40901: 'skillScope.error.versionMoved',
+  40902: 'skillScope.error.proposalNotPending',
 };
 
 /** i18n key for a known skill error code, or null for any other error. */

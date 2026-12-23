@@ -320,6 +320,10 @@ const DECISION_KEY: Record<string, string> = {
   scope_blocked: 'sessionHistory.used.scopeBlocked',
 };
 
+/** The results that reached a step, whether they passed it or stopped there. All of them without a step. */
+export const reachedStep = (items: ResultItem[], step: number | null) =>
+  step === null ? items : items.filter((x) => x.steps.length > step);
+
 /** One result for each memory that a recall request of this session found. */
 export function usedResults(entries: InjectionEntry[], t: Translate): ResultItem[] {
   return entries.flatMap((entry) =>

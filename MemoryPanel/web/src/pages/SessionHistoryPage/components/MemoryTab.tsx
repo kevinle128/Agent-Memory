@@ -80,7 +80,11 @@ function Messages({ view }: { view: MessagesView }) {
         )}
         {view.openChat && (
           <Button type="link" onClick={view.openChat}>
-            {t('sessionHistory.link.allMessages', { count: part.data?.total ?? 0 })} ↗
+            {/* No total yet, or a failed read, is not a count of zero. */}
+            {part.data
+              ? t('sessionHistory.link.allMessages', { count: part.data.total })
+              : t('sessionHistory.link.allMessagesUncounted')}{' '}
+            ↗
           </Button>
         )}
       </div>

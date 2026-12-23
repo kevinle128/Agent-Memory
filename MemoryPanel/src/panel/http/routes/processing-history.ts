@@ -23,6 +23,7 @@ import type { PanelDeps } from '../../panel-deps.js';
 import { toKernelCredentials } from '../../kernel/types.js';
 import { validatePanelMetaHeaders } from '../middleware/validate-panel-headers.js';
 import { respondControlError, respondEnvelope } from '../envelope.js';
+import { logFailure } from '../log-failure.js';
 import { requireTeamAdmin } from './team-admin.js';
 import { buildCtx, okEnvelope, readJson, str } from './knowledge/common.js';
 import {
@@ -50,6 +51,12 @@ function isoTime(v: unknown): string | undefined {
 
 export function registerProcessingHistoryRoutes(api: Hono, deps: PanelDeps): void {
   const cfg = deps.config.processingHistory;
+  const logFail = (ctx: ReturnType<typeof buildCtx>, what: string, err: unknown) =>
+    logFailure(deps.logger, `processing-history: ${what}`, ctx.reqId, err, [
+      ctx.userKey,
+      ctx.gatewayApiKey,
+      cfg.proxyAdminApiKey,
+    ]);
 
   api.post('/processing-history/config', validatePanelMetaHeaders(deps), async (c) => {
     const ctx = buildCtx(c);
@@ -102,7 +109,7 @@ export function registerProcessingHistoryRoutes(api: Hono, deps: PanelDeps): voi
         signal: AbortSignal.timeout(PROXY_TIMEOUT_MS),
       });
     } catch (err) {
-      deps.logger.warn('processing-history: proxy unreachable', { err: err instanceof Error ? err.message : String(err) });
+      logFail(ctx, 'proxy unreachable', err);
       return respondControlError(c, 502, 'INJECTION_LOG_UNREACHABLE');
     }
     // 403: the proxy has no admin key; 401: the keys of the Hub and the proxy differ.
@@ -112,10 +119,12 @@ export function registerProcessingHistoryRoutes(api: Hono, deps: PanelDeps): voi
     try {
       payload = (await res.json()) as typeof payload;
     } catch {
-      return respondControlError(c, 502, `INJECTION_LOG_BAD_RESPONSE: HTTP ${res.status}`);
+      logFail(ctx, 'recall log answer is not JSON', `HTTP ${res.status}`);
+      return respondControlError(c, 502, 'INJECTION_LOG_BAD_RESPONSE');
     }
     if (!res.ok || payload.code !== 0) {
-      return respondControlError(c, 502, `INJECTION_LOG_ERROR: ${payload.message ?? `HTTP ${res.status}`}`);
+      logFail(ctx, 'recall log read failed', `HTTP ${res.status} ${payload.message ?? ''}`);
+      return respondControlError(c, 502, 'INJECTION_LOG_ERROR');
     }
     return respondEnvelope(c, okEnvelope(c, payload.data));
   });
@@ -195,7 +204,8 @@ export function registerProcessingHistoryRoutes(api: Hono, deps: PanelDeps): voi
       const items = deps.feedbackStore.list({ instanceId: ctx.instanceId, teamId }, targets);
       return respondEnvelope(c, okEnvelope(c, { items, user_id: gate.userId }));
     } catch (err) {
-      return respondControlError(c, 500, `FEEDBACK_STORE_ERROR: ${err instanceof Error ? err.message : String(err)}`);
+      logFail(ctx, 'rating store failed', err);
+      return respondControlError(c, 500, 'FEEDBACK_STORE_ERROR');
     }
   });
 
@@ -231,7 +241,8 @@ export function registerProcessingHistoryRoutes(api: Hono, deps: PanelDeps): voi
       );
       return respondEnvelope(c, okEnvelope(c, { entry }));
     } catch (err) {
-      return respondControlError(c, 500, `FEEDBACK_STORE_ERROR: ${err instanceof Error ? err.message : String(err)}`);
+      logFail(ctx, 'rating store failed', err);
+      return respondControlError(c, 500, 'FEEDBACK_STORE_ERROR');
     }
   });
 }

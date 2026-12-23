@@ -20,6 +20,7 @@ import type { PanelDeps } from '../../panel-deps.js';
 import { toKernelCredentials, type MetaCallContext } from '../../kernel/types.js';
 import { validatePanelMetaHeaders } from '../middleware/validate-panel-headers.js';
 import { respondControlError, respondEnvelope } from '../envelope.js';
+import { logFailure } from '../log-failure.js';
 import { buildCtx, okEnvelope, readJson, str } from './knowledge/common.js';
 import { requireTeamAdmin } from './team-admin.js';
 import { fetchSessionMessages } from './chat-memory.js';
@@ -73,12 +74,29 @@ function sessionKey(body: Record<string, unknown>): SessionKey | null {
   return team_id && user_id && agent_id && session_id ? { team_id, user_id, agent_id, session_id } : null;
 }
 
+/** Fixed code of a read that Core refused. The page has a text for each. */
+function readCode(code: number, message: string): string {
+  if (message === 'GENERATION_LOG_STORE_UNAVAILABLE') return message;
+  return code === 501 ? 'STORE_UNSUPPORTED' : 'SESSION_HISTORY_FETCH_ERROR';
+}
+
 export function registerSessionHistoryRoutes(api: Hono, deps: PanelDeps): void {
   const corePost = <T>(path: string, body: Record<string, unknown>, ctx: MetaCallContext) =>
     deps.kernelHttp.postEnvelope<T>(path, body, toKernelCredentials(ctx, { timeoutMs: CORE_TIMEOUT_MS }));
 
-  const coreError = (c: Context, err: unknown) =>
-    respondControlError(c, 502, `SESSION_HISTORY_FETCH_ERROR: ${err instanceof Error ? err.message : String(err)}`);
+  const logRead = (ctx: MetaCallContext, what: string, err: unknown) =>
+    logFailure(deps.logger, `session-history: ${what} failed`, ctx.reqId, err, [ctx.userKey, ctx.gatewayApiKey]);
+
+  /** Log a read that Core refused and give its fixed code. */
+  const refused = (ctx: MetaCallContext, what: string, env: { code: number; message: string }) => {
+    logRead(ctx, what, `${env.code} ${env.message}`);
+    return readCode(env.code, env.message);
+  };
+
+  const coreError = (c: Context, ctx: MetaCallContext, err: unknown) => {
+    logRead(ctx, 'Core call', err);
+    return respondControlError(c, 502, 'SESSION_HISTORY_FETCH_ERROR');
+  };
 
   /**
    * Change proposals of the team, or of one session of it. Core gets no viewer
@@ -105,13 +123,14 @@ export function registerSessionHistoryRoutes(api: Hono, deps: PanelDeps): void {
           },
           ctx,
         );
-        if (env.code !== 0) return { error: env.message };
+        if (env.code !== 0) return { error: refused(ctx, 'proposal read', env) };
         const page = (env.data as { items?: Proposal[] } | null)?.items ?? [];
         items.push(...page);
         if (page.length < PROPOSAL_PAGE) break;
       }
     } catch (err) {
-      return { error: err instanceof Error ? err.message : String(err) };
+      logRead(ctx, 'proposal read', err);
+      return { error: 'SESSION_HISTORY_FETCH_ERROR' };
     }
     return {
       items: items.filter(
@@ -145,7 +164,10 @@ export function registerSessionHistoryRoutes(api: Hono, deps: PanelDeps): void {
       limit,
       offset,
     );
-    if ('envelope' in page) return { response: respondEnvelope(c, page.envelope) };
+    if ('envelope' in page) {
+      const { envelope } = page;
+      return { response: respondControlError(c, envelope.code, refused(ctx, 'message read', envelope)) };
+    }
     if (page.total === 0) return notFound();
     return { key, page };
   }
@@ -175,11 +197,9 @@ export function registerSessionHistoryRoutes(api: Hono, deps: PanelDeps): void {
         // One read for the whole page. The count stays absent when the read fails.
         teamProposals(ctx, teamId),
       ]);
-      if (list.code !== 0 || !list.data) return respondEnvelope(c, list);
-      if ('error' in proposals) {
-        deps.logger.warn('session-history: proposal count unavailable', { err: proposals.error });
-        return respondEnvelope(c, list);
-      }
+      if (list.code !== 0) return respondControlError(c, list.code, refused(ctx, 'list', list));
+      // The count stays absent when the proposals cannot be read.
+      if (!list.data || 'error' in proposals) return respondEnvelope(c, list);
       const counts = new Map<string, number>();
       for (const p of proposals.items) {
         if (!p.source_session_id || !p.created_by) continue;
@@ -192,7 +212,7 @@ export function registerSessionHistoryRoutes(api: Hono, deps: PanelDeps): void {
       }));
       return respondEnvelope(c, okEnvelope(c, { ...list.data, sessions }));
     } catch (err) {
-      return coreError(c, err);
+      return coreError(c, ctx, err);
     }
   });
 
@@ -208,17 +228,18 @@ export function registerSessionHistoryRoutes(api: Hono, deps: PanelDeps): void {
         teamProposals(ctx, open.key.team_id, open.key),
       ]);
       // Each part fails alone: the page shows the error on its own tab.
+      const memoryError = memory.code === 0 ? null : refused(ctx, 'memory read', memory);
       return respondEnvelope(
         c,
         okEnvelope(c, {
           memory: memory.code === 0 ? memory.data : null,
-          ...(memory.code === 0 ? {} : { memory_error: memory.message }),
+          ...(memoryError ? { memory_error: memoryError } : {}),
           proposals: 'items' in proposals ? proposals.items : null,
           ...('error' in proposals ? { proposals_error: proposals.error } : {}),
         }),
       );
     } catch (err) {
-      return coreError(c, err);
+      return coreError(c, ctx, err);
     }
   });
 
@@ -240,7 +261,7 @@ export function registerSessionHistoryRoutes(api: Hono, deps: PanelDeps): void {
       }));
       return respondEnvelope(c, okEnvelope(c, { messages, total: open.page.total }));
     } catch (err) {
-      return coreError(c, err);
+      return coreError(c, ctx, err);
     }
   });
 }

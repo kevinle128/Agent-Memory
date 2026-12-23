@@ -17,7 +17,7 @@ import {
   type ProposalStatus,
   type SkillProposal,
 } from '@/lib/api/skill-api';
-import { describeSkillError, diffLines, formatSaigon, type DiffRow } from '@/pages/SkillsPage/lib/skill-scope';
+import { diffLines, formatSaigon, type DiffRow } from '@/pages/SkillsPage/lib/skill-scope';
 import { DiffStats, DiffView } from '@/pages/SkillsPage/components/DiffView';
 import { ImprovementList } from '@/pages/SkillsPage/components/VersionCard';
 import '@/pages/SkillsPage/styles/skill-scope.css';
@@ -45,6 +45,7 @@ export function ProposalDiff({
   againstCurrent?: boolean;
 }) {
   const { t } = useTranslation();
+  const errorText = useErrorText();
   const [diff, setDiff] = useState<{ lines: DiffRow[]; added: number; removed: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -63,12 +64,12 @@ export function ProposalDiff({
         if (!cancelled) setDiff(diffLines(base.content, proposal.proposed_content));
       })
       .catch((err) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+        if (!cancelled) setError(errorText(err));
       });
     return () => {
       cancelled = true;
     };
-  }, [teamId, proposal.skill_id, proposal.base_version, proposal.proposed_content, againstCurrent]);
+  }, [teamId, proposal.skill_id, proposal.base_version, proposal.proposed_content, againstCurrent, errorText]);
 
   return (
     <DetailSection
@@ -150,7 +151,7 @@ export function SkillSuggestionsTab(props: {
       }
       void load(0);
     } catch (err) {
-      tea.notify.error(describeSkillError(err, t));
+      tea.notify.error(errorText(err));
       void load(0);
     } finally {
       setDeciding(false);

@@ -10,6 +10,7 @@ import {
   memoryResults,
   missingRecord,
   proposalResults,
+  reachedStep,
   recallLogExpired,
   usedResults,
   type ResultItem,
@@ -19,6 +20,7 @@ import { keepTabInRow } from '../lib/scroll';
 import type { SessionState } from '../lib/stores';
 import { KIND_KEY, ResultList, type RowContext } from './ResultRow';
 import { MemoryTab, type MessagesView } from './MemoryTab';
+import { useErrorText } from '../../ProcessingHistoryPage/components/shared';
 
 export const TABS = ['overview', 'memory', 'skills', 'used'] as const;
 export type TabId = (typeof TABS)[number];
@@ -108,8 +110,9 @@ export function SessionTabs(props: {
   const { detail, used, head } = state;
   const memory = detail.data?.memory ?? null;
   const proposals = detail.data?.proposals ?? null;
-  // A failed part carries the raw message of the service; the page says which part it is.
-  const partError = (key: string, raw: string | undefined) => (raw ? t(key, { error: raw }) : null);
+  // A failed part carries a fixed code; the page says which part it is and why.
+  const errorText = useErrorText();
+  const partError = (key: string, code: string | undefined) => (code ? t(key, { error: errorText(code) }) : null);
   const memoryError = detail.error ?? partError('sessionHistory.error.memory', detail.data?.memory_error);
   const proposalError = detail.error ?? partError('sessionHistory.error.proposals', detail.data?.proposals_error);
   const firstTs = head.data?.first_ts;
@@ -133,8 +136,11 @@ export function SessionTabs(props: {
       <p className="_sh-mut _sh-none">{t('sessionHistory.loading')}</p>
     );
   const good = (kind: ResultKind) => items[kind]?.filter((x) => x.tone === 'ok').length ?? 0;
+  // The rows of the overview. A result without a tone, such as a rejected proposal, has none.
+  const rowsOf = (kind: ResultKind) => items[kind]?.filter((x) => x.tone) ?? [];
   const tabKind: Partial<Record<TabId, ResultKind>> = { memory: 'mem', skills: 'skill', used: 'use' };
   const expired = !!used.data && !used.data.items.length && recallLogExpired(head.data?.last_ts, Date.now());
+  const results = [...rowsOf('mem'), ...rowsOf('skill')];
   // Why a count of zero would say more than the records show.
   const unknown: Record<ResultKind, string | null> = {
     mem: older && items.mem?.length === 0 ? missing : null,
@@ -190,11 +196,9 @@ export function SessionTabs(props: {
                     <span className="_sh-mut _sh-block">{unknown[kind]}</span>
                   ) : items[kind] ? (
                     <span className="_sh-number">
-                      {/* Change proposals wait for a person, so they have no "of" count. */}
-                      {kind === 'skill' ? items[kind]!.length : good(kind)}
-                      {kind !== 'skill' && (
-                        <span className="_sh-mut _sh-small"> {t('sessionHistory.overview.of', { total: items[kind]!.length })}</span>
-                      )}
+                      {/* A proposal that waits counts as well as an approved one. */}
+                      {kind === 'skill' ? rowsOf(kind).length : good(kind)}
+                      <span className="_sh-mut _sh-small"> {t('sessionHistory.overview.of', { total: items[kind]!.length })}</span>
                     </span>
                   ) : (
                     status(kind)
@@ -209,13 +213,9 @@ export function SessionTabs(props: {
             {detail.loading ? (
               <p className="_sh-mut _sh-none">{t('sessionHistory.loading')}</p>
             ) : (
-              (items.mem || items.skill) && (
-                <ResultList
-                  items={[...(items.mem ?? []), ...(items.skill ?? [])].filter((x) => x.tone)}
-                  rows={rows}
-                  showKind
-                  empty={unknown.mem ?? t('sessionHistory.none.results')}
-                />
+              // A failed read gives no rows, which is not an empty result: that needs both reads.
+              (results.length > 0 || unknown.mem || (items.mem && items.skill)) && (
+                <ResultList items={results} rows={rows} showKind empty={unknown.mem ?? t('sessionHistory.none.results')} />
               )
             )}
           </>
@@ -253,7 +253,7 @@ export function SessionTabs(props: {
               <>
                 <StepStrip names={USE_STEPS.map((key) => t(key))} items={items.use!} step={step} onStep={setStep} />
                 <ResultList
-                  items={items.use!.filter((x) => step === null || x.steps[step]?.state === 'passed')}
+                  items={reachedStep(items.use!, step)}
                   rows={rows}
                   empty={step === null ? t('sessionHistory.none.use') : t('sessionHistory.none.step')}
                 />
