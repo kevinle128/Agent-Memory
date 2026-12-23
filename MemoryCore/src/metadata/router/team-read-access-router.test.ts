@@ -186,6 +186,16 @@ describe("team reads through the meta routes", () => {
     });
   });
 
+  it("acl/check answers as for an unknown agent when the caller may not read the agent's team", async () => {
+    const body = (agentId: string) => ({ user_id: outsider.userId, asset_id: skillA, action: "read", agent_id: agentId });
+    const real = await call("acl/check", outsider, body(agentA));
+    const unknown = await call("acl/check", outsider, body(UNKNOWN));
+    expect(real.status).toBe(404);
+    expect(real.body.message).toContain("agent_not_found");
+    expect(shape(real, agentA)).toEqual(shape(unknown, UNKNOWN));
+    expect((await call("acl/check", member, { ...body(agentA), user_id: member.userId })).body.code).toBe(0);
+  });
+
   it("gives one team's agents and hides another's in the same summary", async () => {
     const agentB = await makeAgent(teamB, outsider, "agent-b");
     await store.addAgentFixedAsset(agentB, { asset_id: skillA, asset_type: "skill", created_by: outsider.userId });

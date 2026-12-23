@@ -2364,6 +2364,8 @@ export class MetadataService {
   async checkAssetPermissionForCaller(params: CheckPermissionParams, ctx: V3AuthContext): Promise<PermCheckResult> {
     const userId = await resolveUserId(this, params);
     this.assertCallerMayName(ctx, userId);
+    // An agent the caller may not read gets the answer of an unknown id.
+    if (params.agent_id) await this.requireReadableAgent(ctx, params.agent_id);
     return this.checkAssetPermission({ ...params, user_id: userId });
   }
 

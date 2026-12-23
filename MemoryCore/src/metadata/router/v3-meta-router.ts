@@ -352,10 +352,7 @@ const routeTable: Record<string, Handler> = {
   [`${V3_PREFIX}/acl/list`]: bind(S.aclListSchema, (d, c, s) =>
     s.listAclByAssetForCaller(d.asset_id, c, resolvePagination(d)),
   ),
-  [`${V3_PREFIX}/acl/check`]: bind(S.aclCheckSchema, async (d, c, s) => {
-    if (d.agent_id) await requireEntity(s, EntityType.Agent, d.agent_id);
-    return s.checkAssetPermissionForCaller(d, c);
-  }),
+  [`${V3_PREFIX}/acl/check`]: bind(S.aclCheckSchema, (d, c, s) => s.checkAssetPermissionForCaller(d, c)),
 
   // Auth
   [`${V3_PREFIX}/auth/verify`]: bind(S.authVerifySchema, async (d, c, s) => s.verifyAuthForCaller(d.user_key, c)),
