@@ -15,7 +15,7 @@ import { sessionHistoryApi, type SessionItem, type SessionKey } from '@/lib/api/
 import { processingHistoryApi, type FeedbackRating, type InjectionEntry } from '@/lib/api/processing-history';
 import { approveSkillProposal, rejectSkillProposal, type SkillProposal } from '@/lib/api/skill-api';
 import { decideProposal } from '@/lib/proposal-decision';
-import '@/pages/SkillsPage/styles/skill-scope.css';
+import '@/components/skill-diff/skill-scope.css';
 import { useFeedback } from '@/pages/ProcessingHistoryPage/hooks/useFeedback';
 import { ProposalDiff } from '@/pages/ProcessingHistoryPage/components/SkillSuggestionsTab';
 import { shortId, useErrorText } from '@/pages/ProcessingHistoryPage/components/shared';

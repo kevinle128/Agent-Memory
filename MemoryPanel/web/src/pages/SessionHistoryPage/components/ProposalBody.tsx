@@ -3,7 +3,7 @@ import { useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button, Input } from 'tea-component';
 import type { SkillProposal } from '../../../lib/api/skill-api';
-import { formatSaigon } from '../../SkillsPage/lib/skill-scope';
+import { formatSaigon } from '@/lib/skill-scope';
 
 export function ProposalBody(props: {
   proposal: SkillProposal;

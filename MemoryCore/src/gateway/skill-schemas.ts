@@ -279,7 +279,7 @@ export const rollbackRequestSchema = z.object({
   expected_version: z.number().int().min(1).optional(),
 }).superRefine(refineAgentNeedsTeam);
 
-/** `POST /v3/skill/promote` — make a project skill global. */
+/** `POST /v3/skill/mark-template` — mark a skill as a global template. */
 export const promoteRequestSchema = z.object({
   ...idFieldsShape,
   skill_id: z.string().min(1),

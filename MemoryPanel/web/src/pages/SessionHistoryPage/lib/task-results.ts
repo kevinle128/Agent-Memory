@@ -3,7 +3,7 @@
  * recorded for it; a step that did not pass says why.
  */
 import type { SkillStep, SkillSuggestions, SkillTask } from '../../../lib/api/session-history';
-import { formatSaigon } from '../../SkillsPage/lib/skill-scope';
+import { formatSaigon } from '@/lib/skill-scope';
 import type { ResultItem, ResultStep, Tone, Translate } from './results';
 
 export const SKILL_STEPS = [

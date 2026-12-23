@@ -220,7 +220,6 @@ const PRACTICE_STEPS: Record<PracticeId, PracticeStep[]> = {
       ],
       links: [
         { label: 'menu.chat_memory', path: '/memory' },
-        { label: 'menu.skills', path: '/skills' },
       ],
     },
     {
@@ -233,7 +232,6 @@ const PRACTICE_STEPS: Record<PracticeId, PracticeStep[]> = {
       ],
       links: [
         { label: 'menu.chat_memory', path: '/memory' },
-        { label: 'menu.skills', path: '/skills' },
         { label: 'menu.wiki', path: '/wiki' },
       ],
     },
@@ -275,7 +273,6 @@ const PRACTICE_STEPS: Record<PracticeId, PracticeStep[]> = {
       ],
       links: [
         { label: 'menu.team_agents', path: '/team/agents' },
-        { label: 'menu.skills', path: '/skills' },
       ],
     },
     {
@@ -288,7 +285,6 @@ const PRACTICE_STEPS: Record<PracticeId, PracticeStep[]> = {
       ],
       links: [
         { label: 'menu.chat_memory', path: '/memory' },
-        { label: 'menu.skills', path: '/skills' },
       ],
     },
     {
@@ -301,7 +297,6 @@ const PRACTICE_STEPS: Record<PracticeId, PracticeStep[]> = {
       ],
       links: [
         { label: 'menu.chat_memory', path: '/memory' },
-        { label: 'menu.skills', path: '/skills' },
         { label: 'menu.wiki', path: '/wiki' },
       ],
     },

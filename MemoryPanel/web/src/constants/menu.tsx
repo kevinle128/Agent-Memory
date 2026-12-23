@@ -14,7 +14,6 @@ import {
   LockOnIcon,
   BooksIcon,
   CodeIcon,
-  ToolsIcon,
   ChatIcon,
 } from 'tea-icons-react';
 // Relative on purpose: the Panel test suite loads this file and has no '@' alias.
@@ -28,7 +27,6 @@ export type CorePageId =
   | 'workbench_board'
   | 'wiki'
   | 'code'
-  | 'skills'
   | 'chat_memory'
   | 'session_history'
   | 'processing_history'
@@ -72,7 +70,6 @@ function corePageMeta(t: TFunction): Record<CorePageId, PageMeta> {
     analytics: entry('analytics', 'observability', 0),
     wiki: entry('wiki', 'assets', 2),
     code: entry('code', 'assets', 3),
-    skills: entry('skills', 'assets', 4),
     chat_memory: entry('chat_memory', 'assets', 5),
     session_history: entry('session_history', 'assets', 6),
     processing_history: entry('processing_history', 'assets', 7),
@@ -95,7 +92,6 @@ export const CORE_PAGE_PATHS: Record<CorePageId, string> = {
   workbench_board: '/',
   wiki: '/wiki',
   code: '/code',
-  skills: '/skills',
   chat_memory: '/memory',
   session_history: '/session-history',
   processing_history: '/processing-history',
@@ -142,7 +138,6 @@ export const ITEM_ICON: Record<CorePageId, JSX.Element> = {
   ),
   wiki: <BooksIcon size={16} />,
   code: <CodeIcon size={16} />,
-  skills: <ToolsIcon size={16} />,
   chat_memory: <ChatIcon size={16} />,
   session_history: (
     <svg width={16} height={16} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">

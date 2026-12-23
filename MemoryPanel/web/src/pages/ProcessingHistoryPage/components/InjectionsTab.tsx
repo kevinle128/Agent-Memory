@@ -6,7 +6,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button, Select } from 'tea-component';
-import { formatSaigon } from '@/pages/SkillsPage/lib/skill-scope';
+import { formatSaigon } from '@/lib/skill-scope';
 import {
   processingHistoryApi,
   type CandidateDecision,
