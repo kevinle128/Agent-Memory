@@ -85,10 +85,10 @@ function tabs(detail: SessionDetail, tab: TabId, head: SessionState['head']['dat
 }
 
 describe('one part of the session fails', () => {
-  const noMemory: SessionDetail = { memory: null, memory_error: 'store is down', proposals: [proposal] };
-  const noProposals: SessionDetail = { memory, proposals: null, proposals_error: 'skills are down' };
-  const memoryError = 'sessionHistory.error.memory|error=store is down';
-  const proposalError = 'sessionHistory.error.proposals|error=skills are down';
+  const noMemory: SessionDetail = { memory: null, memory_error: 'SESSION_HISTORY_FETCH_ERROR', proposals: [proposal] };
+  const noProposals: SessionDetail = { memory, proposals: null, proposals_error: 'SESSION_HISTORY_FETCH_ERROR' };
+  const memoryError = 'sessionHistory.error.memory|error=history.error.UNKNOWN';
+  const proposalError = 'sessionHistory.error.proposals|error=history.error.UNKNOWN';
 
   it('keeps the proposals and the messages when the memory records fail', () => {
     expect(tabs(noMemory, 'memory')).toContain(memoryError);
@@ -204,6 +204,28 @@ describe('a session that the records do not cover', () => {
     expect(used).toContain('sessionHistory.used.stepHint');
     expect(used).not.toContain('sessionHistory.used.expired');
     expect(tabs(empty, 'overview', session(2))).toContain('sessionHistory.none.results');
+  });
+});
+
+describe('the skill card of the overview', () => {
+  const overview = (statuses: Array<'pending' | 'approved' | 'rejected'>) => {
+    const proposals = statuses.map((status, i) => ({ ...proposal, proposal_id: `pr${i}`, status }));
+    const html = tabs({ memory: { ...memory, l1_runs: [] }, proposals }, 'overview');
+    return {
+      card: html.match(/_sh-kind--skill">[^<]*<\/span><span class="_sh-number">(\d+)<span[^>]*> ([^<]*)</)?.slice(1),
+      rows: html.match(/class="_sh-ih"/g)?.length ?? 0,
+    };
+  };
+
+  it('counts the rows that the results show, of all proposals', () => {
+    expect(overview(['pending', 'approved', 'rejected', 'pending'])).toEqual({
+      card: ['3', 'sessionHistory.overview.of|total=4'],
+      rows: 3,
+    });
+  });
+
+  it('reads all of all when each proposal has a row', () => {
+    expect(overview(['pending', 'approved'])).toEqual({ card: ['2', 'sessionHistory.overview.of|total=2'], rows: 2 });
   });
 });
 

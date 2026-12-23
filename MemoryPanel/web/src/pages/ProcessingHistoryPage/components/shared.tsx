@@ -7,8 +7,7 @@ import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import { Button } from 'tea-component';
-import { ApiError } from '@/lib/api/base';
-import { getErrorMessage } from '@/lib/error-message';
+import { skillErrorKey } from '@/pages/SkillsPage/lib/skill-scope';
 import type { FeedbackEntry, FeedbackRating } from '@/lib/api/processing-history';
 
 /** "7f3a…c21": enough to tell ids apart in a table. */
@@ -51,16 +50,21 @@ export function SessionLink(props: { agentId?: string | null; sessionId?: string
   );
 }
 
-/** Error text of a failed call. Known server codes get a translated text. */
+/**
+ * Plain text of a failed call, taken from its code only. The text that a server
+ * or an exception gives never reaches the page.
+ */
 export function useErrorText(): (err: unknown) => string {
   const { t } = useTranslation();
   return useCallback(
     (err: unknown) => {
-      const raw = err instanceof ApiError ? (err.rawMessage ?? '') : '';
-      const code = raw.split(':')[0]?.trim() ?? '';
+      const skillKey = skillErrorKey(err);
+      if (skillKey) return t(skillKey);
+      const raw = typeof err === 'string' ? err : ((err as { rawMessage?: string } | null)?.rawMessage ?? '');
+      const code = raw.split(':')[0].trim();
       const key = `history.error.${code}`;
-      const text = code ? t(key) : '';
-      return text && text !== key ? text : getErrorMessage(err);
+      const text = /^[A-Z_]+$/.test(code) ? t(key) : key;
+      return text !== key ? text : t('history.error.UNKNOWN');
     },
     [t],
   );

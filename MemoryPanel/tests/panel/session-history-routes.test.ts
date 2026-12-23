@@ -1,5 +1,5 @@
 import { writeFileSync } from 'node:fs';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createMcpHarness, mcpHeaders, type McpHarness } from '../mcp/support/meta-fixture.js';
 import type { PanelDeps } from '../../src/panel/panel-deps.js';
 
@@ -107,7 +107,10 @@ beforeEach(async () => {
   addSession('A', 'mia', 'agt-a', 'S', 3);
   addSession('B', 'bea', 'agt-b', 'S', 5);
 });
-afterEach(() => h.cleanup());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  h.cleanup();
+});
 
 async function call(route: string, user: string, body: Record<string, unknown>) {
   const res = await h.app.request(`http://panel.test/api/v1/session-history/${route}`, {
@@ -246,7 +249,7 @@ describe('session history get', () => {
     proposalsRefusal = { code: 501, message: 'Filtering proposals by source session is not supported' };
     const res = await call('get', 'ann', sessionA);
     expect(res.body.data.proposals).toBeNull();
-    expect(res.body.data.proposals_error).toBe(proposalsRefusal.message);
+    expect(res.body.data.proposals_error).toBe('STORE_UNSUPPORTED');
     // No second read without the filter.
     const reads = calls.filter((c) => c.path === '/v3/skill/proposals/list');
     expect(reads.map((c) => c.body.source_session_id)).toEqual(['S']);
@@ -259,7 +262,7 @@ describe('session history get', () => {
     expect(res.status).toBe(200);
     expect(res.body.data.memory.l1_records).toHaveLength(1);
     expect(res.body.data.proposals).toBeNull();
-    expect(res.body.data.proposals_error).toBe('boom');
+    expect(res.body.data.proposals_error).toBe('SESSION_HISTORY_FETCH_ERROR');
   });
 
   it('keeps the proposals when the memory runs cannot be read', async () => {
@@ -268,7 +271,7 @@ describe('session history get', () => {
     const res = await call('get', 'ann', sessionA);
     expect(res.status).toBe(200);
     expect(res.body.data.memory).toBeNull();
-    expect(res.body.data.memory_error).toBe('no store');
+    expect(res.body.data.memory_error).toBe('STORE_UNSUPPORTED');
     expect(res.body.data.proposals).toHaveLength(1);
   });
 });
@@ -345,5 +348,153 @@ describe('ratings', () => {
     await feedback('set', { target_type: 'memory', target_id: 'log-1:0', rating: 'up' });
     const res = await feedback('list', { targets: [{ target_type: 'injection', target_id: '7' }] });
     expect(res.body.data.items).toEqual([old]);
+  });
+});
+
+describe('the text of a failed call', () => {
+  const MARKER = 'upstream-detail';
+  // What an upstream text could carry: the keys of the request and other keys.
+  let secrets: string[];
+  let text: string;
+
+  beforeEach(() => {
+    secrets = ['sk-abc123def456', 'tok.en-value'];
+    text = `${MARKER} ${secrets[0]} Bearer ${secrets[1]}`;
+  });
+
+  /** Makes each Core read of `path` fail with a text that names the keys of the call. */
+  function failCore(path: string, failure: 'refuse' | 'throw', code = 500, message?: string) {
+    const real = h.fixture.deps.kernelHttp;
+    const postEnvelope = async (p: string, body: Record<string, unknown>, cred: { apiKey: string; userKey?: string }) => {
+      if (p !== path) return real.postEnvelope(p, body, cred as never);
+      secrets.push(cred.apiKey, cred.userKey!);
+      const full = message ?? `${text} ${cred.apiKey} ${cred.userKey}`;
+      if (failure === 'throw') throw new Error(full, { cause: new Error(`cause of ${MARKER}`) });
+      return { code, message: full, request_id: 'req', data: null };
+    };
+    h.fixture.deps.kernelHttp = { postEnvelope } as unknown as PanelDeps['kernelHttp'];
+  }
+
+  function expectLoggedOnly(answer: unknown) {
+    expect(JSON.stringify(answer)).not.toContain(MARKER);
+    // The log line of the failure names the request that got this answer.
+    const { request_id } = answer as { request_id: string };
+    expect(request_id).toBeTruthy();
+    expect(h.fixture.logs.map((l) => l.fields?.reqId)).toContain(request_id);
+    const log = JSON.stringify(h.fixture.logs);
+    expect(log).toContain(MARKER);
+    expect(secrets.filter((s) => s && log.includes(s))).toEqual([]);
+  }
+
+  it.each([
+    ['list', '/v3/session-history/list'],
+    ['get', '/v3/conversation/query'],
+    ['messages', '/v3/conversation/query'],
+  ])('answers %s with a fixed code when Core refuses the read', async (route, path) => {
+    failCore(path, 'refuse', 503);
+    const res = await call(route, 'ann', sessionA);
+    expect(res.status).toBe(503);
+    expect(res.body.message).toBe('SESSION_HISTORY_FETCH_ERROR');
+    expectLoggedOnly(res.body);
+  });
+
+  it.each([
+    ['list', '/v3/session-history/list'],
+    ['get', '/v3/session-history/get'],
+    ['messages', '/v3/conversation/query'],
+  ])('answers %s with a fixed code when the call to Core fails', async (route, path) => {
+    failCore(path, 'throw');
+    const res = await call(route, 'ann', sessionA);
+    expect(res.status).toBe(502);
+    expect(res.body.message).toBe('SESSION_HISTORY_FETCH_ERROR');
+    expectLoggedOnly(res.body);
+    expect(JSON.stringify(h.fixture.logs)).toContain(`cause of ${MARKER}`);
+  });
+
+  it('gives a fixed code for the memory part and logs the text of Core', async () => {
+    failCore('/v3/session-history/get', 'refuse');
+    const res = await call('get', 'ann', sessionA);
+    expect(res.status).toBe(200);
+    expect(res.body.data.memory_error).toBe('SESSION_HISTORY_FETCH_ERROR');
+    expectLoggedOnly(res.body);
+  });
+
+  it('keeps the code of Core that has a page text', async () => {
+    failCore('/v3/session-history/get', 'refuse', 503, 'GENERATION_LOG_STORE_UNAVAILABLE');
+    const res = await call('get', 'ann', sessionA);
+    expect(res.body.data.memory_error).toBe('GENERATION_LOG_STORE_UNAVAILABLE');
+  });
+
+  it.each(['refuse', 'throw'] as const)('gives a fixed code for the proposals part (%s)', async (failure) => {
+    h.fixture.deps.skillKernel = {
+      invoke: async (_action: string, _body: unknown, ctx: { gatewayApiKey: string; userKey?: string }) => {
+        secrets.push(ctx.gatewayApiKey, ctx.userKey!);
+        const full = `${text} ${ctx.gatewayApiKey} ${ctx.userKey}`;
+        if (failure === 'throw') throw new Error(full);
+        return { code: 500, message: full, request_id: 'req', data: null };
+      },
+    } as unknown as PanelDeps['skillKernel'];
+    const res = await call('get', 'ann', sessionA);
+    expect(res.body.data.proposals).toBeNull();
+    expect(res.body.data.proposals_error).toBe('SESSION_HISTORY_FETCH_ERROR');
+    expectLoggedOnly(res.body);
+    // The list still answers, so it names no failed request.
+    h.fixture.logs.length = 0;
+    const list = await call('list', 'ann', { team_id: 'A' });
+    expect(list.status).toBe(200);
+    expect(JSON.stringify(list.body)).not.toContain(MARKER);
+    const log = JSON.stringify(h.fixture.logs);
+    expect(log).toContain(MARKER);
+    expect(secrets.filter((s) => s && log.includes(s))).toEqual([]);
+  });
+
+  async function history(route: string, body: Record<string, unknown>) {
+    const res = await h.app.request(`http://panel.test/api/v1/processing-history/${route}`, {
+      method: 'POST',
+      headers: mcpHeaders(h.world.keyOf('ann')),
+      body: JSON.stringify({ team_id: 'A', ...body }),
+    });
+    return { status: res.status, body: (await res.json()) as { message: string } };
+  }
+
+  it.each([
+    ['INJECTION_LOG_ERROR', () => Response.json({ code: 1, message: `${text} proxy-admin-key` }, { status: 500 })],
+    ['INJECTION_LOG_BAD_RESPONSE', () => new Response(`<html>${MARKER}</html>`, { status: 500 })],
+    [
+      'INJECTION_LOG_UNREACHABLE',
+      () => {
+        throw new Error(`${text} proxy-admin-key`);
+      },
+    ],
+  ])('answers the recall log with %s only', async (code, answer) => {
+    const cfg = h.fixture.deps.config.processingHistory;
+    cfg.proxyAdminUrl = 'http://proxy.test';
+    cfg.proxyAdminApiKey = 'proxy-admin-key';
+    secrets.push('proxy-admin-key');
+    vi.stubGlobal('fetch', vi.fn(async () => answer()));
+    const res = await history('injections', {});
+    expect(res.status).toBe(502);
+    expect(res.body.message).toBe(code);
+    expect(JSON.stringify(res.body)).not.toContain(MARKER);
+    const log = JSON.stringify(h.fixture.logs);
+    // A body that is not an answer of the proxy is not logged, only its status.
+    expect(log).toContain(code === 'INJECTION_LOG_BAD_RESPONSE' ? 'HTTP 500' : MARKER);
+    expect(secrets.filter((s) => log.includes(s))).toEqual([]);
+  });
+
+  it.each([
+    ['list', { targets: [] }],
+    ['set', { target_type: 'memory', target_id: 'log-1:0', rating: 'up', note: 'a private note' }],
+  ])('answers a failed rating %s with FEEDBACK_STORE_ERROR only', async (action, body) => {
+    const fail = () => {
+      throw new Error(`${text} ${h.world.keyOf('ann')}`);
+    };
+    secrets.push(h.world.keyOf('ann'), 'a private note');
+    h.fixture.deps.feedbackStore.list = fail;
+    h.fixture.deps.feedbackStore.set = fail;
+    const res = await history(`feedback/${action}`, body);
+    expect(res.status).toBe(500);
+    expect(res.body.message).toBe('FEEDBACK_STORE_ERROR');
+    expectLoggedOnly(res.body);
   });
 });

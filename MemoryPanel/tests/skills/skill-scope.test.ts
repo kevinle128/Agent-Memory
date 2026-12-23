@@ -74,10 +74,10 @@ describe('filterSkills', () => {
 describe('error mapping', () => {
   const t = (k: string) => `T:${k}`;
   it('maps known codes', () => {
-    expect(skillErrorKey({ code: 42204 })).toBe('skills.error.nameOtherScope');
-    expect(describeSkillError({ code: 42205 }, t)).toBe('T:skills.error.projectRequired');
-    expect(describeSkillError({ code: 40901 }, t)).toBe('T:skills.error.versionMoved');
-    expect(describeSkillError({ code: 40902 }, t)).toBe('T:skills.error.proposalNotPending');
+    expect(skillErrorKey({ code: 42204 })).toBe('skillScope.error.nameOtherScope');
+    expect(describeSkillError({ code: 42205 }, t)).toBe('T:skillScope.error.projectRequired');
+    expect(describeSkillError({ code: 40901 }, t)).toBe('T:skillScope.error.versionMoved');
+    expect(describeSkillError({ code: 40902 }, t)).toBe('T:skillScope.error.proposalNotPending');
   });
   it('falls back to the raw message', () => {
     expect(describeSkillError(Object.assign(new Error('boom'), { code: 50000 }), t)).toBe('boom');

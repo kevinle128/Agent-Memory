@@ -10,8 +10,10 @@ import {
   type FeedbackRating,
   type FeedbackTargetType,
 } from '@/lib/api/processing-history';
+import { useErrorText } from '../components/shared';
 
 export function useFeedback(teamId: string | null, targetType: FeedbackTargetType, targetIds: string[]) {
+  const errorText = useErrorText();
   const [entries, setEntries] = useState<FeedbackEntry[]>([]);
   const [userId, setUserId] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -36,12 +38,12 @@ export function useFeedback(teamId: string | null, targetType: FeedbackTargetTyp
         setUserId(res.user_id);
       })
       .catch((err) => {
-        if (!cancelled) tea.notify.error(err);
+        if (!cancelled) tea.notify.error(errorText(err));
       });
     return () => {
       cancelled = true;
     };
-  }, [teamId, targetType, idsKey]);
+  }, [teamId, targetType, idsKey, errorText]);
 
   const byTarget = useMemo(() => {
     const map = new Map<string, FeedbackEntry[]>();
@@ -63,12 +65,12 @@ export function useFeedback(teamId: string | null, targetType: FeedbackTargetTyp
         });
         if (res.entry) setUserId(res.entry.user_id);
       } catch (err) {
-        tea.notify.error(err);
+        tea.notify.error(errorText(err));
       } finally {
         setBusyId(null);
       }
     },
-    [teamId, targetType, userId],
+    [teamId, targetType, userId, errorText],
   );
 
   const of = useCallback((targetId: string) => byTarget.get(targetId) ?? [], [byTarget]);

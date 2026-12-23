@@ -15,7 +15,6 @@ import { sessionHistoryApi, type SessionItem, type SessionKey } from '@/lib/api/
 import { processingHistoryApi, type FeedbackRating, type InjectionEntry } from '@/lib/api/processing-history';
 import { approveSkillProposal, rejectSkillProposal, type SkillProposal } from '@/lib/api/skill-api';
 import { decideProposal } from '@/lib/proposal-decision';
-import { describeSkillError } from '@/pages/SkillsPage/lib/skill-scope';
 import '@/pages/SkillsPage/styles/skill-scope.css';
 import { useFeedback } from '@/pages/ProcessingHistoryPage/hooks/useFeedback';
 import { ProposalDiff } from '@/pages/ProcessingHistoryPage/components/SkillSuggestionsTab';
@@ -192,7 +191,7 @@ export function SessionHistoryPage() {
       }
       await store.reloadDetail();
     } catch (err) {
-      tea.notify.error(describeSkillError(err, t));
+      tea.notify.error(errorText(err));
       await store.reloadDetail();
     } finally {
       setDeciding(null);
