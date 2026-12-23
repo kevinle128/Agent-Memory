@@ -66,6 +66,12 @@ export function createMetaWorld() {
       return `key-${userId}`;
     },
     keyOf: (userId: string) => `key-${userId}`,
+    /** As Core does: the user, their keys and their memberships go. */
+    removeUser(userId: string) {
+      users.delete(userId);
+      for (const [key, k] of keys) if (k.userId === userId) keys.delete(key);
+      for (const id of members.keys()) if (id.endsWith(`|${userId}`)) members.delete(id);
+    },
     setKeyStatus(key: string, status: KeyStatus) {
       const k = keys.get(key);
       if (k) k.status = status;
