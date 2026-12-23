@@ -99,10 +99,11 @@ describe('team/create authorization in the Panel proxy', () => {
     expect(actions).not.toContain('team/create');
   });
 
-  it('passes a Core error from auth/verify through instead of 403', async () => {
+  it('answers 503 CORE_UNAVAILABLE for a Core error from auth/verify, not 403', async () => {
     verifyEnvelope = { code: 503, message: 'core unavailable', request_id: 'req', data: {} };
     const res = await createTeam('team-fresh');
     expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ message: 'CORE_UNAVAILABLE' });
     const actions = invoke.mock.calls.map((call) => call[0]);
     expect(actions).not.toContain('team/create');
   });

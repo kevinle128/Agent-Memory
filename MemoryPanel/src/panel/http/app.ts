@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { Hono } from 'hono';
+import { HTTPException } from 'hono/http-exception';
 import { requestLogger } from './middleware/request-logger.js';
 import { apiCallTelemetryMiddleware } from './middleware/api-call-telemetry-middleware.js';
 import type { PanelDeps } from '../panel-deps.js';
@@ -70,6 +71,11 @@ export function buildPanelApp(deps: PanelDeps): Hono {
   }
 
   app.onError((err, c) => {
+    // A route helper throws this with its answer ready. `newResponse` keeps the headers set on the context.
+    if (err instanceof HTTPException) {
+      const res = err.getResponse();
+      return c.newResponse(res.body, res);
+    }
     deps.logger.error('panel unhandled error', {
       err: err instanceof Error ? err.message : String(err),
       path: c.req.path,

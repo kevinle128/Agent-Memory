@@ -12,6 +12,7 @@ import { toKernelCredentials, type MetaCallContext } from '../../../kernel/types
 import type { MetaEnvelope } from '../../../kernel/envelope.js';
 import { DomainError } from '../../../domain/errors.js';
 import { respondControlError, respondEnvelope } from '../../envelope.js';
+import { signedInUser } from '../team-admin.js';
 
 export function buildCtx(c: Context): MetaCallContext {
   const panelMeta = c.get('panelMeta');
@@ -53,18 +54,12 @@ export function extractListItems<T>(env: MetaEnvelope<unknown>): T[] {
   return [];
 }
 
-/** 通过 auth/verify 反查 caller 的 user_id。失败返 null。 */
+/** The user_id of the signed-in key, or `null` for a wrong key. No answer from Core throws (see `signedInUser`). */
 export async function resolveCallerUserId(
   deps: Pick<PanelDeps, 'metaKernel'>,
   ctx: MetaCallContext,
 ): Promise<string | null> {
-  if (!ctx.userKey) return null;
-  const env = await deps.metaKernel.invoke('auth/verify', { user_key: ctx.userKey }, ctx);
-  if (env.code !== 0) return null;
-  const data = env.data as { valid?: boolean; user?: { user_id?: string } } | null;
-  if (!data?.valid) return null;
-  const uid = data.user?.user_id;
-  return typeof uid === 'string' && uid.length > 0 ? uid : null;
+  return (await signedInUser(deps, ctx))?.userId ?? null;
 }
 
 /** 判断当前 caller 是否为 system_admin（auth/verify 返回 user.user_type）。失败保守返 false。 */

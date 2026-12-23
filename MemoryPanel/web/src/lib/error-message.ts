@@ -49,6 +49,7 @@ function lookupErrorCode(code: string): string | null {
 function getMessagePatterns(): Array<[RegExp, string]> {
   return [
     [/unauthorized:\s*invalid_user_key/i, i18n.t('error.INVALID_USER_KEY')],
+    [/\bCORE_UNAVAILABLE\b/, i18n.t('error.KERNEL_UNAVAILABLE')],
     [/user_id or user_key is required/i, i18n.t('error.MISSING_USER_KEY')],
     [/missing.*team_id/i, i18n.t('error.MISSING_TEAM_ID')],
     [/missing.*agent_id/i, i18n.t('error.MISSING_AGENT_ID')],
