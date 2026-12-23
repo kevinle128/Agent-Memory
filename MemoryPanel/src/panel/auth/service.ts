@@ -864,9 +864,10 @@ export class PanelAuthService {
   private readVerifiedUser(
     envelope: { code: number; message: string; data: unknown },
   ): { user_id: string; user: SessionUser } {
+    // Core answers a wrong key with code 0 and valid false. Any other code says nothing about the key.
+    if (envelope.code !== 0) throw new PanelAuthError('CORE_UNAVAILABLE', 'Core gave no answer', 503);
     const data = envelope.data as { valid?: boolean; user?: SessionUser } | null;
     if (
-      envelope.code !== 0 ||
       data?.valid !== true ||
       !data.user ||
       typeof data.user.user_id !== 'string'

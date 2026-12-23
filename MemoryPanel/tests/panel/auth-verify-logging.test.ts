@@ -90,3 +90,38 @@ describe('kernel call logging', () => {
     expect(JSON.stringify(lines)).toContain('requestBody');
   });
 });
+
+describe('logging of the subscription account sign-in', () => {
+  const ACTION = 'subscription-pool/account/oauth-complete';
+  const ONE_TIME_CODE = 'one-time-code-0123456789';
+  const REDIRECT_URL = `http://localhost/callback?code=${ONE_TIME_CODE}&state=abc`;
+  const ACCOUNT_LABEL = 'answer-body-marker';
+  const answer = (body: unknown) => async () => new Response(JSON.stringify(body));
+
+  it.each([
+    ['an account', answer({ code: 0, message: 'ok', data: { account_label: ACCOUNT_LABEL } })],
+    ['a refusal', answer({ code: 502, message: 'OAUTH_EXCHANGE_FAILED: start the login again' })],
+    [
+      'no connection',
+      async (): Promise<Response> => {
+        throw new TypeError('fetch failed');
+      },
+    ],
+  ])('keeps the request and answer bodies out of the logs when Core gives %s', async (_name, core) => {
+    const fetchStub = vi.fn(core);
+    vi.stubGlobal('fetch', fetchStub);
+    const lines: Array<{ level: string; msg: string; fields?: Record<string, unknown> }> = [];
+    const adapter = new FetchMetaKernelAdapter(new FetchKernelHttpAdapter(recordingLogger(lines)), 1000);
+    const body = { team_id: 'T1', provider: 'codex', state: 'abc', code: ONE_TIME_CODE, redirect_url: REDIRECT_URL };
+
+    await adapter.invoke(ACTION, body, ctx);
+
+    const logged = JSON.stringify(lines);
+    expect(logged).not.toContain(ONE_TIME_CODE);
+    expect(logged).not.toContain(ACCOUNT_LABEL);
+    expect(logged).not.toContain('requestBody');
+    expect(logged).not.toContain('responseBody');
+    const sent = (fetchStub.mock.calls[0] as unknown as [string, { body: string }])[1];
+    expect(JSON.parse(sent.body)).toEqual(body);
+  });
+});

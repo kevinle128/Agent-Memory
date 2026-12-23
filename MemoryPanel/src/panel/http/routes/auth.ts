@@ -39,7 +39,7 @@ function handleAuthError(c: Context, err: unknown): Response {
   if (err instanceof PanelAuthError) {
     return c.json(
       { code: err.status, message: err.code, request_id: c.get('reqId') ?? '', data: null },
-      err.status as 400 | 401 | 403 | 404 | 500,
+      err.status as 400 | 401 | 403 | 404 | 500 | 503,
     );
   }
   throw err;

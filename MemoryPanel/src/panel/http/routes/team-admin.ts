@@ -3,9 +3,10 @@
  * the history routes, whose rows hold user prompts and memory text.
  */
 import type { Context } from 'hono';
+import { HTTPException } from 'hono/http-exception';
 import type { PanelDeps } from '../../panel-deps.js';
 import type { MetaCallContext } from '../../kernel/types.js';
-import { respondControlError } from '../envelope.js';
+import { controlEnvelope, respondControlError } from '../envelope.js';
 import { resolveTeamRole } from '../../authz/team-role.js';
 
 type AdminCheck = { userId: string } | { error: Response };
@@ -34,6 +35,22 @@ export async function verifyUserKey(
 }
 
 /**
+ * `verifyUserKey` for a caller that answers 401 to a wrong key: `null` means Core does not accept the key.
+ * The web app signs the person out on a 401, so no answer from Core is thrown as a 503 instead.
+ */
+export async function signedInUser(
+  deps: Pick<PanelDeps, 'metaKernel'>,
+  ctx: MetaCallContext,
+): Promise<SignedInUser | null> {
+  const user = await verifyUserKey(deps, ctx);
+  if (user === 'no_answer') {
+    const body = controlEnvelope(503, 'CORE_UNAVAILABLE', ctx.reqId ?? '');
+    throw new HTTPException(503, { message: 'CORE_UNAVAILABLE', res: Response.json(body, { status: 503 }) });
+  }
+  return user === 'unknown_key' ? null : user;
+}
+
+/**
  * Team admin gate. The user and the user type of the key, then the membership
  * role, then the team owner.
  */
@@ -43,8 +60,8 @@ export async function requireTeamAdmin(
   ctx: MetaCallContext,
   teamId: string,
 ): Promise<AdminCheck> {
-  const user = await verifyUserKey(deps, ctx);
-  if (typeof user === 'string') return { error: respondControlError(c, 401, 'INVALID_USER_KEY') };
+  const user = await signedInUser(deps, ctx);
+  if (!user) return { error: respondControlError(c, 401, 'INVALID_USER_KEY') };
   const { userId } = user;
   if (user.userType === 'system_admin') return { userId };
 

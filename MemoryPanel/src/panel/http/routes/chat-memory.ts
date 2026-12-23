@@ -44,7 +44,7 @@ import {
 import type { MetaEnvelope } from "../../kernel/envelope.js";
 import { MAX_IMPORTED_AGENTS } from "../../domain/chat-memory-governance.js";
 import { newExternalAssetId } from "../../domain/asset-id.js";
-import { fetchAllMetaListItems } from "./knowledge/common.js";
+import { fetchAllMetaListItems, resolveCallerUserId } from "./knowledge/common.js";
 
 /**
  * 归一化详情页时间筛选器传来的 time_start / time_end。
@@ -2036,30 +2036,6 @@ function msToIso(v: unknown): string | undefined {
 
 function okEnvelope<T>(c: import("hono").Context, data: T): MetaEnvelope<T> {
   return { code: 0, message: "ok", request_id: c.get("reqId") ?? "", data };
-}
-
-/**
- * 通过 auth/verify 反查 caller 的 user_id。
- * envelope.data.user.user_id 为空或非法都返 null。
- */
-async function resolveCallerUserId(
-  deps: PanelDeps,
-  ctx: MetaCallContext,
-): Promise<string | null> {
-  if (!ctx.userKey) return null;
-  const env = await deps.metaKernel.invoke(
-    "auth/verify",
-    { user_key: ctx.userKey },
-    ctx,
-  );
-  if (env.code !== 0) return null;
-  const data = env.data as {
-    valid?: boolean;
-    user?: { user_id?: string };
-  } | null;
-  if (!data?.valid) return null;
-  const uid = data.user?.user_id;
-  return typeof uid === "string" && uid.length > 0 ? uid : null;
 }
 
 /**
