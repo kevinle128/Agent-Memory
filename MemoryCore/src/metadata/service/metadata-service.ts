@@ -22,6 +22,7 @@ import { DeviceSetupService as DeviceSetupServiceCtor } from "./device-setup-ser
 import {
   checkPermission,
   canBindAsset,
+  roleDefaultCovers,
   type PermCheckResult,
   type PermCheckLogger,
 } from "./permission-checker.js";
@@ -158,7 +159,7 @@ import {
 } from "../types.js";
 import { formatListResult, paginateArray, resolvePagination, wrapPaginated, DEFAULT_PAGINATION } from "../pagination.js";
 import { generateId, ID_PREFIX } from "../utils/id-generator.js";
-import { buildChatMemoryAssetId, resolveChatMemoryAgentId } from "../utils/chat-memory-asset.js";
+import { buildChatMemoryAssetId, CHAT_MEMORY_ASSET_PREFIX, resolveChatMemoryAgentId } from "../utils/chat-memory-asset.js";
 import { getEmbeddingProvider, probeEmbeddingProvider, type OpenAIEmbeddingConfig } from "../../core/store/embedding.js";
 import {
   createDecisionProvider as buildDecisionProvider,
@@ -170,6 +171,11 @@ import { decisionFailureReason, type DecisionRuntimeConfig } from "../../core/de
 
 /** `team_id` of every group that is not a team pool. */
 const INSTANCE_SCOPE = "";
+
+/** What a team admin reads and changes for an owner who is no active member. */
+const ADMIN_MANAGED_ASSETS: ReadonlySet<AssetType> = new Set(["llm_wiki", "code_graph"]);
+/** The same for a delete: the record of a memory can go, its content stays. */
+const ADMIN_DELETABLE_ASSETS: ReadonlySet<AssetType> = new Set([...ADMIN_MANAGED_ASSETS, "chat_memory"]);
 
 // ── 默认 Agent / Team 常量 ──
 
@@ -1487,17 +1493,18 @@ export class MetadataService {
   /**
    * asset/get 的调用者视角读（水平越权修复）：
    *   - system_admin 豁免（管理面排障通道，与 user/list 的 isSystemAdmin 特判同风格）；
+   *   - 调用者须能读该资产的 team；
    *   - owner 恒可读（含 archived，保持原管理视角行为）；
-   *   - 其余调用者走 checkAssetPermission（visibility → ACL）；
+   *   - 其余调用者走 assetCheckOf（visibility → ACL → 原 owner 不在团队时的 team admin）；
    *   - 无权返回 null（路由层映射 404，不泄露资产存在性）。
    */
   async getAssetForCaller(assetId: string, ctx: V3AuthContext): Promise<AssetEntity | null> {
     const asset = await this.getAssetById(assetId);
     if (!asset) return null;
     if (ctx.isSystemAdmin) return asset;
-    if (!ctx.userId) return null;
+    if (!ctx.userId || !(await this.canReadTeam(ctx, asset.team_id))) return null;
     if (asset.owner_user_id === ctx.userId) return asset;
-    const perm = await this.checkAssetPermission({ user_id: ctx.userId, asset_id: assetId, action: "read" });
+    const perm = await this.assetCheckOf(ctx.userId)(asset, { action: "read" });
     return perm.allowed ? asset : null;
   }
 
@@ -1524,6 +1531,7 @@ export class MetadataService {
     const result: AssetEntity[] = [];
     let offset = 0;
     const limit = 100;
+    const check = this.assetCheckOf(ctx.userId);
     while (true) {
       const page = await this.store.listAssetsByTeam(team_id, { limit, offset }, filter);
       for (const asset of page.items) {
@@ -1531,11 +1539,7 @@ export class MetadataService {
           result.push(asset);
           continue;
         }
-        const perm = await this.checkAssetPermission({
-          user_id: ctx.userId,
-          asset_id: asset.asset_id,
-          action: "read",
-        });
+        const perm = await check(asset, { action: "read" });
         if (perm.allowed) result.push(asset);
       }
       if (offset + page.items.length >= page.total) break;
@@ -2020,6 +2024,7 @@ export class MetadataService {
 
     const result: AssetEntity[] = [];
     const seen = new Set<string>();
+    const check = this.assetCheckOf(userId);
 
     for (const teamId of teamIds) {
       let offset = 0;
@@ -2035,12 +2040,7 @@ export class MetadataService {
           if (FILTERED_STATUSES.includes(asset.status)) continue;
           // visibility 白名单过滤（在权限判定前先剔除，节省 checkAssetPermission 开销）
           if (visFilter && !visFilter.has(asset.visibility)) continue;
-          const perm = await this.checkAssetPermission({
-            user_id: userId,
-            asset_id: asset.asset_id,
-            action,
-            agent_id: params.agent_id,
-          });
+          const perm = await check(asset, { action, agent_id: params.agent_id });
           if (perm.allowed) {
             seen.add(asset.asset_id);
             result.push(asset);
@@ -2063,7 +2063,7 @@ export class MetadataService {
     if (!team) throw new MetadataError("team_not_found", `team not found: ${teamId}`);
   }
 
-  private requireCallerId(ctx: V3AuthContext): string {
+  private requireCallerId(ctx: Pick<V3AuthContext, "userId">): string {
     if (!ctx.userId) {
       throw new MetadataError("permission_denied", "authentication required");
     }
@@ -2134,13 +2134,36 @@ export class MetadataService {
    */
   private async assertOwnerOrAdminForAbsentOwner(ctx: V3AuthContext, teamId: string, ownerUserId: string): Promise<void> {
     const callerId = this.requireCallerId(ctx);
-    if (callerId === ownerUserId) return;
-    const caller = await this.store.getTeamMember(teamId, callerId);
-    if (caller?.status === "active" && caller.role === "admin") {
-      const owner = await this.store.getTeamMember(teamId, ownerUserId);
-      if (owner?.status !== "active") return;
-    }
+    if (callerId === ownerUserId || (await this.isAdminForAbsentOwner(teamId, callerId, ownerUserId))) return;
     throw new MetadataError("permission_denied", "caller is not resource owner");
+  }
+
+  /** An active admin of the team, when the owner is no active member of it. */
+  private async isAdminForAbsentOwner(teamId: string, userId: string, ownerUserId: string): Promise<boolean> {
+    const caller = await this.store.getTeamMember(teamId, userId);
+    if (caller?.status !== "active" || caller.role !== "admin") return false;
+    return (await this.store.getTeamMember(teamId, ownerUserId))?.status !== "active";
+  }
+
+  /**
+   * `checkAssetPermission` for one person, plus the admin rights on a private wiki or code graph of an owner who is no
+   * active member. A private memory stays closed, so that no reader that trusts this answer opens its content.
+   * `isAdminForAbsentOwner` is asked once for each team and owner of one request.
+   */
+  private assetCheckOf(
+    userId: string,
+  ): (asset: AssetEntity, ask: Pick<CheckPermissionParams, "action" | "agent_id">) => Promise<PermCheckResult> {
+    const asked = new Map<string, Promise<boolean>>();
+    return async (asset, ask) => {
+      const result = await this.checkAssetPermission({ ...ask, user_id: userId, asset_id: asset.asset_id });
+      if (result.reason !== "visibility_restricted" || !ADMIN_MANAGED_ASSETS.has(asset.asset_type) || !roleDefaultCovers("admin", ask.action)) {
+        return result;
+      }
+      const key = JSON.stringify([asset.team_id, asset.owner_user_id]);
+      let answer = asked.get(key);
+      if (!answer) asked.set(key, (answer = this.isAdminForAbsentOwner(asset.team_id, userId, asset.owner_user_id)));
+      return (await answer) ? { allowed: true, reason: "role_default:admin" } : result;
+    };
   }
 
   private async assertCallerMayChangeAgent(ctx: V3AuthContext, agentId: string): Promise<AgentEntity> {
@@ -2175,15 +2198,24 @@ export class MetadataService {
     return task;
   }
 
-  private async assertCallerIsAssetOwner(ctx: V3AuthContext, assetId: string): Promise<AssetEntity> {
-    const asset = await this.getAssetById(assetId);
+  /**
+   * The asset, when the caller may change it: its owner, or a team admin when the owner is no active member and
+   * `adminKinds` has the type. A caller who may not read the team gets the answer of an unknown id.
+   */
+  private async assertCallerMayChangeAsset(
+    ctx: V3AuthContext,
+    assetId: string,
+    adminKinds: ReadonlySet<AssetType> = ADMIN_MANAGED_ASSETS,
+  ): Promise<AssetEntity> {
+    const asset = await this.onlyReadable(await this.getAssetById(assetId), ctx);
     if (!asset) throw new MetadataError("asset_not_found", `asset not found: ${assetId}`);
-    this.assertCallerIsResourceOwner(ctx, asset.owner_user_id);
+    if (adminKinds.has(asset.asset_type)) await this.assertOwnerOrAdminForAbsentOwner(ctx, asset.team_id, asset.owner_user_id);
+    else this.assertCallerIsResourceOwner(ctx, asset.owner_user_id);
     return asset;
   }
 
   private async assertCallerIsAssetOwnerOrTeamAdmin(ctx: V3AuthContext, assetId: string): Promise<AssetEntity> {
-    const asset = await this.getAssetById(assetId);
+    const asset = await this.onlyReadable(await this.getAssetById(assetId), ctx);
     if (!asset) throw new MetadataError("asset_not_found", `asset not found: ${assetId}`);
     const callerId = this.requireCallerId(ctx);
     if (asset.owner_user_id === callerId) return asset;
@@ -2196,7 +2228,7 @@ export class MetadataService {
   // ============================================================
 
   /** A team may be read by the System Admin, an active member, or the owner in the team record. */
-  private async canReadTeam(ctx: V3AuthContext, teamId: string): Promise<boolean> {
+  private async canReadTeam(ctx: Pick<V3AuthContext, "userId" | "isSystemAdmin">, teamId: string): Promise<boolean> {
     if (ctx.isSystemAdmin) return true;
     const callerId = this.requireCallerId(ctx);
     const member = await this.store.getTeamMember(teamId, callerId);
@@ -2366,7 +2398,15 @@ export class MetadataService {
     this.assertCallerMayName(ctx, userId);
     // An agent the caller may not read gets the answer of an unknown id.
     if (params.agent_id) await this.requireReadableAgent(ctx, params.agent_id);
-    return this.checkAssetPermission({ ...params, user_id: userId });
+    const asset = await this.getAssetById(params.asset_id);
+    if (!asset) return { allowed: false, reason: "asset_not_available" };
+    // The asset of a team that the named person may not read is answered as an unknown id, also when they own it.
+    // `userId` can be another person than the caller, so the System Admin test is on that person.
+    const reads =
+      (await this.canReadTeam({ userId, isSystemAdmin: false }, asset.team_id)) ||
+      (await this.getUserById(userId))?.user_type === "system_admin";
+    if (!reads) return { allowed: false, reason: "asset_not_available" };
+    return this.assetCheckOf(userId)(asset, params);
   }
 
   // ============================================================
@@ -2716,6 +2756,11 @@ export class MetadataService {
     await this.assertTeamExists(input.team_id);
     await this.requireActiveTeamMember(ctx, input.team_id);
     this.assertCallerIsResourceOwner(ctx, input.owner_user_id);
+    // The id of a memory record names the team and the agent whose memory it stands for, so the service makes it
+    // (`ensureChatMemoryAsset`) and a person does not choose it.
+    if (!ctx.isSystemAdmin && input.asset_id?.startsWith(CHAT_MEMORY_ASSET_PREFIX)) {
+      throw new MetadataError("permission_denied", `asset ids that start with ${CHAT_MEMORY_ASSET_PREFIX} are made by the service`);
+    }
     return this.createAsset(input);
   }
 
@@ -2724,22 +2769,26 @@ export class MetadataService {
     patch: Partial<AssetEntity>,
     ctx: V3AuthContext,
   ): Promise<AssetEntity> {
-    await this.assertCallerIsAssetOwner(ctx, assetId);
+    await this.assertCallerMayChangeAsset(ctx, assetId);
     return this.updateAsset(assetId, patch);
   }
 
   async deleteAssetsForCaller(assetIds: string[], ctx: V3AuthContext): Promise<BatchDeleteResult> {
-    // 已不存在的 id 跳过 owner 校验（与 store 层幂等成功对齐）；仍存在的须为 owner。
+    // 已不存在的 id 跳过权限校验（与 store 层幂等成功对齐）。所有 id 校验通过后才开始删除。
+    // An id of a team that the caller may not read is answered as an unknown id, and is not given to the store.
+    const hidden = new Set<string>();
     for (const assetId of assetIds) {
       const existing = await this.getAssetById(assetId);
       if (!existing) continue;
-      await this.assertCallerIsAssetOwner(ctx, assetId);
+      if (!(await this.canReadTeam(ctx, existing.team_id))) hidden.add(assetId);
+      else await this.assertCallerMayChangeAsset(ctx, assetId, ADMIN_DELETABLE_ASSETS);
     }
-    return this.deleteAssets(assetIds);
+    const result = await this.deleteAssets(assetIds.filter((id) => !hidden.has(id)));
+    return { ...result, deleted_ids: assetIds.filter((id) => hidden.has(id) || result.deleted_ids.includes(id)) };
   }
 
   async touchAssetUsageForCaller(assetId: string, ctx: V3AuthContext): Promise<void> {
-    await this.assertCallerIsAssetOwner(ctx, assetId);
+    await this.assertCallerMayChangeAsset(ctx, assetId);
     return this.touchAssetUsage(assetId);
   }
 
@@ -2815,12 +2864,40 @@ export class MetadataService {
     bindings: FixedAssetBindingInput[],
     ctx: V3AuthContext,
   ): Promise<void> {
-    await this.assertCallerIsAgentOwnerOrTeamAdmin(ctx, agentId);
+    const agent = await this.assertCallerIsAgentOwnerOrTeamAdmin(ctx, agentId);
+    if (agent.owner_user_id !== this.requireCallerId(ctx)) await this.assertNoNewMemoryOfAbsentOwner(agentId, bindings);
     return this.setAgentFixedAssets(agentId, bindings);
   }
 
+  /**
+   * A person who is not the owner of the agent keeps the private memories of persons who are no active member that the
+   * agent has, and binds no new one to it.
+   */
+  private async assertNoNewMemoryOfAbsentOwner(agentId: string, bindings: FixedAssetBindingInput[]): Promise<void> {
+    let bound: Set<string> | undefined;
+    for (const { asset_id } of bindings) {
+      const asset = await this.getAssetById(asset_id);
+      if (asset?.asset_type !== "chat_memory" || asset.visibility !== "private") continue;
+      if ((await this.store.getTeamMember(asset.team_id, asset.owner_user_id))?.status === "active") continue;
+      bound ??= await this.allBoundAssetIds(agentId);
+      if (!bound.has(asset_id)) {
+        throw new MetadataError("asset_not_bindable", `asset ${asset_id} (visibility=private) cannot bind to agent ${agentId}`);
+      }
+    }
+  }
+
+  private async allBoundAssetIds(agentId: string): Promise<Set<string>> {
+    const ids = new Set<string>();
+    const limit = 100;
+    for (let offset = 0; ; offset += limit) {
+      const page = await this.store.listAgentFixedAssets(agentId, { limit, offset });
+      for (const binding of page.items) ids.add(binding.asset_id);
+      if (offset + page.items.length >= page.total) return ids;
+    }
+  }
+
   async grantAclForCaller(input: GrantAclInput, ctx: V3AuthContext): Promise<AclEntity> {
-    await this.assertCallerIsAssetOwner(ctx, input.asset_id);
+    await this.assertCallerMayChangeAsset(ctx, input.asset_id);
     const callerId = this.requireCallerId(ctx);
     if (input.granted_by !== callerId) {
       throw new MetadataError("permission_denied", "granted_by must match caller");
@@ -2830,8 +2907,12 @@ export class MetadataService {
 
   async revokeAclForCaller(id: string, ctx: V3AuthContext): Promise<void> {
     const acl = await this.store.getAclById(id);
-    if (!acl) throw new MetadataError("acl_not_found", `acl not found: ${id}`);
-    await this.assertCallerIsAssetOwner(ctx, acl.asset_id);
+    const asset = acl && (await this.getAssetById(acl.asset_id));
+    // The record of an asset that the caller may not read is answered as an unknown record.
+    if (!acl || (asset && !(await this.canReadTeam(ctx, asset.team_id)))) {
+      throw new MetadataError("acl_not_found", `acl not found: ${id}`);
+    }
+    await this.assertCallerMayChangeAsset(ctx, acl.asset_id);
     return this.revokeAcl(id);
   }
 

@@ -1101,6 +1101,7 @@ A document that no longer exists has `record_id` only. L0 messages come from `co
 - `agent-fixed-asset/list` answers 404 `agent_not_found` for an unknown agent. It answered an empty page before. A client that reads this list and then writes the whole set with `agent-fixed-asset/set` must stop on the 404.
 - A request that names another person's user id or user key is refused with 403 `permission_denied` on the routes above.
 - The routes that change, archive or delete an agent or a task, `agent-fixed-asset/set` and the task-agent routes answer 404 to a caller who may not read the team. `task/update` answered 403 to such a caller before. A team admin may now manage what a person who is no active member made (see 3.7.5 and 3.7.6).
+- The asset and ACL routes now apply the same rule to the owner of an asset, and `asset/create` refuses `chat_memory-` ids from a person (see 3.7.9).
 
 ### 3.7.1 User（5）
 
@@ -1315,6 +1316,20 @@ Deleting a task or a team deletes its sessions. Deleting a user keeps the sessio
 
 **AssetEntity 响应**：`{ asset_id, team_id, asset_type, name, description?, owner_user_id, source_type, source_ref?, version, visibility, status, confidence?, expires_at?, last_used_at?, usage_count, content_ref?, created_at, updated_at, metadata_json }`。
 
+**权限（Permissions）**. The owner of an asset has the rights of an owner only while they may read its team (see "Who may read a team"). When the owner is no active member of the team, an active team admin has these rights:
+
+| `asset_type` | `asset/get`, `acl/check` and the lists on a `private` asset | `asset/update`, `asset/touch-usage`, `acl/grant`, `acl/revoke` | `asset/delete` |
+|---|---|---|---|
+| `llm_wiki`, `code_graph` | yes (`read`, `write`, `assign`, `share`) | yes | yes |
+| `chat_memory` | no | no | yes |
+| `skill` | no | no | no (the skill routes have their own rules) |
+
+- For an active owner these five write routes stay with the owner. Any other caller who may read the team gets 403 `permission_denied`.
+- A caller who may not read the team gets the answer of an unknown id: 404 `asset_not_found` (`acl_not_found` for `acl/revoke`), and `{ "allowed": false, "reason": "asset_not_available" }` from `acl/check`. `asset/delete` lists such an id in `deleted_ids`, as it does an unknown id, and does not delete it. A batch with one id that gets 403 deletes nothing.
+- `acl/list` is for the owner and for any active team admin.
+- `asset/delete` of a `chat_memory` removes the record, its bindings and its grants. It does not remove content. The service makes the record again when the agent is used.
+- `asset/create`: an `asset_id` that starts with `chat_memory-` is for the service only. A caller who is not a system admin gets 403 `permission_denied`.
+
 ### 3.7.10 Agent-Fixed-Asset（4）
 
 | 接口 | 说明 |
@@ -1325,6 +1340,7 @@ Deleting a task or a team deletes its sessions. Deleting a user keeps the sessio
 | `POST /agent-fixed-asset/summary-by-agents` | 多 agent 按类型聚合计数 |
 
 **set 请求体**：`agent_id`、`bindings: [{ asset_id, asset_type, injection_mode?, priority?, created_by }]`。
+A caller who is not the owner of the agent cannot add a `private` `chat_memory` whose owner is no active member of the team (`asset_not_bindable`). Bindings that the agent already has can be sent again.
 **list-with-detail 请求体**：`agent_id`、`apply_visibility_filter?`、`touch_usage?` + 分页。
 **summary-by-agents 请求体**：`agent_ids`(1–100 去重)、`asset_id?`。
 
