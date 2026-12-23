@@ -65,7 +65,7 @@ const FORMS: Array<[string, string, string]> = [
   ["login of a web address", `GET https://bot:${S}@git.example.com/r`, "GET https://git.example.com/r"],
   ["login of a Redis address", `redis://default:${S}@10.0.0.1:6379/0`, "redis://10.0.0.1:6379/0"],
   ["login of a MongoDB address", `mongodb+srv://app:${S}@db.example.com/x`, "mongodb+srv://db.example.com/x"],
-  ...["http", "ws", "wss", "rediss", "mongodb", "amqp", "amqps", "postgres", "postgresql"].map((scheme): [string, string, string] =>
+  ...["http", "ftp", "sftp", "ftps", "ws", "wss", "rediss", "mongodb", "amqp", "amqps", "postgres", "postgresql"].map((scheme): [string, string, string] =>
     [`login of a ${scheme} address`, `${scheme}://app:${S}@db.example.com/x`, `${scheme}://db.example.com/x`]),
   ["key in a query", `https://api.example.com/v1?key=${S}&n=1`, "https://api.example.com/v1?key=[redacted]&n=1"],
   ["token in a query", `https://a.example.com/v1?n=1&access_token=${S}`, "https://a.example.com/v1?n=1&access_token=[redacted]"],

@@ -1,7 +1,7 @@
 /** Removes from a log text each secret that shows by its form or its name. Linear in the length of the text. */
 const NAMES = "password|token|secret|credential|authorization|bearer|(?:api|user)[_-]?key|key[_-]?(?:value|prefix|masked)|granted[_-]?by[_-]?key";
 const RULES: Array<[RegExp, string]> = [
-  [/((?:https?|wss?|rediss?|mongodb(?:\+srv)?|amqps?|postgres(?:ql)?):\/\/)[^\/\s"'?#]*@/gi, "$1"],
+  [/((?:https?|s?ftps?|wss?|rediss?|mongodb(?:\+srv)?|amqps?|postgres(?:ql)?):\/\/)[^\/\s"'?#]*@/gi, "$1"],
   [/(?<![A-Za-z])(bearer|basic) +[^\s"',;}\\<>]+/gi, "$1 [redacted]"],
   [/(?<![A-Za-z0-9-])(?:(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{20,}|ya29\.[A-Za-z0-9_.-]+)/g, "[redacted]"],
   [/(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, "[redacted]"],
@@ -14,9 +14,24 @@ export function redactLogText<T>(text: T): T {
   return typeof text === "string" ? RULES.reduce((out, [form, safe]) => out.replace(form, safe), text as string) as T : text;
 }
 
-/** The same rule for each text value of a set of log attributes. */
-export function redactLogAttrs<T extends object>(attrs: T): T {
-  return Object.fromEntries(Object.entries(attrs).map(([name, value]) => [name, redactLogText(value)])) as T;
+/** The same rule for each text value of a set of log attributes, at each depth. A value that points back is kept out. */
+export function redactLogAttrs<T extends object>(attrs: T, parents = new Set<object>()): T {
+  parents.add(attrs);
+  const clean = (value: unknown): unknown => {
+    if (value === null || typeof value !== "object") return redactLogText(value);
+    if (parents.has(value)) return "[circular]";
+    if (Array.isArray(value)) {
+      parents.add(value);
+      const items = value.map(clean);
+      parents.delete(value);
+      return items;
+    }
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null ? redactLogAttrs(value, parents) : value;
+  };
+  const out = Object.fromEntries(Object.entries(attrs).map(([name, value]) => [name, clean(value)])) as T;
+  parents.delete(attrs);
+  return out;
 }
 
 /** Cleans first and cuts then, so that a cut can not leave the start of a secret. A large text is cut to ten previews before. */

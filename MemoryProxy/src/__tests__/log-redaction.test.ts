@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { inspectAndRecord } from "../identity.js";
 import { MetadataClient } from "../meta/client.js";
 import { initLogger } from "../report/log.js";
+import { redactLogAttrs, redactLogText } from "../report/redact-log-text.js";
 import { checkAclOrDeny, type TdaiClient } from "../tdai/client.js";
 
 // The characters do not occur in ids, times or fixed log text.
@@ -45,6 +46,45 @@ describe.each([LONG, SHORT, TINY])("a key or token of %s", (secret) => {
     await expect(client.listTeams("usr-1")).rejects.toThrow("HTTP 401");
     expect(out.join("\n")).toContain("/v3/meta/team/list");
     expectAbsent(out.join("\n"), secret);
+  });
+
+  it("is not in the error thrown when a metadata request fails", async () => {
+    const client = new MetadataClient(
+      { endpoint: "http://core.test", serviceToken: "svc", timeoutMs: 1000 },
+      "default",
+      "uk",
+      async () => new Response(`{"error":"Incorrect API key provided","detail":"Bearer ${secret}","token":"${secret}"}`, { status: 401 }),
+    );
+    const err = await client.listTeams("usr-1").then(() => null, (e: Error) => e);
+    expect(err?.message).toContain("HTTP 401");
+    expect(err?.message).toContain("Incorrect API key provided");
+    expectAbsent(err?.message ?? "", secret);
+  });
+
+  it("is not in nested metadata attributes", () => {
+    const cyclic: Record<string, unknown> = { note: `Bearer ${secret}` };
+    cyclic.self = cyclic;
+    const shared = { url: `https://bot:${secret}@git.example.com/r.git` };
+    const attrs = redactLogAttrs({
+      stage: "upstream",
+      count: 3,
+      body_metadata: { user_id: "usr-1", deep: { header: `Bearer ${secret}` } },
+      route: ["route-a", `Bearer ${secret}`],
+      list: [[`Basic ${secret}`], shared, shared],
+      cyclic,
+    });
+    expect(attrs.stage).toBe("upstream");
+    expect(attrs.count).toBe(3);
+    expect(attrs.body_metadata.user_id).toBe("usr-1");
+    expect(attrs.route[0]).toBe("route-a");
+    expect(attrs.list[2]).toEqual({ url: "https://git.example.com/r.git" });
+    expect((attrs.cyclic as Record<string, unknown>).self).toBe("[circular]");
+    expectAbsent(JSON.stringify(attrs), secret);
+  });
+
+  it("is not in the login of an FTP address", () => {
+    const text = redactLogText(`fetch failed: ftp://bot:${secret}@files.example.com/r`);
+    expect(text).toBe("fetch failed: ftp://files.example.com/r");
   });
 
   it("is not logged when the access check fails", async () => {

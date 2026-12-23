@@ -3,6 +3,7 @@ import { Hono } from 'hono';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { apiCallTelemetryMiddleware } from '../../src/panel/http/middleware/api-call-telemetry-middleware.js';
 import { createPanelApiCallTelemetry, type ApiCallLogRow } from '../../src/panel/infra/api-call-telemetry.js';
+import { redactLogText } from '../../src/panel/infra/redact-log-text.js';
 import type { Logger } from '../../src/panel/infra/logger.js';
 import type { PanelUserIdResolver } from '../../src/panel/infra/user-id-resolver.js';
 import { FetchKernelHttpAdapter } from '../../src/panel/kernel/adapters/fetch-kernel-http-adapter.js';
@@ -227,5 +228,11 @@ describe('user id backfill of old rows', () => {
     expectAbsent(text, LONG);
     expectAbsent(text, SHORT);
     expect(queries.filter((q) => q.includes('UPDATE user_id'))).toHaveLength(1);
+  });
+});
+
+describe.each(['ftp', 'sftp', 'ftps'])('the login of a %s address', (scheme) => {
+  it('is removed from a log text', () => {
+    expect(redactLogText(`fetch failed: ${scheme}://bot:${SHORT}@files.example.com/r`)).toBe(`fetch failed: ${scheme}://files.example.com/r`);
   });
 });

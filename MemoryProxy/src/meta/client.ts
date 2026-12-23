@@ -737,7 +737,7 @@ export class MetadataClient {
       console.log(
         redactLogText(`[wb-debug] metadata-client req path=${path} status=${resp.status} url=${url} serviceId=${this.serviceId} userKey.len=${this.userKey?.length ?? 0} serviceToken.len=${this.serviceToken?.length ?? 0} body.len=${detail.length} body.head=${previewLogText(detail, 300)}`),
       );
-      throw new Error(`${TAG} ${path} HTTP ${resp.status}${detail ? `: ${detail.slice(0, 200)}` : ""}`);
+      throw new Error(`${TAG} ${path} HTTP ${resp.status}${detail ? `: ${previewLogText(detail, 200)}` : ""}`);
     }
 
     const env = (await resp.json()) as CoreEnvelope<T>;

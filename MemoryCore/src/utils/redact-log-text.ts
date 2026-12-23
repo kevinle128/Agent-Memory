@@ -1,7 +1,7 @@
 /** Removes from a log text each secret that shows by its form or its name. Linear in the length of the text. */
 const NAMES = "password|token|secret|credential|authorization|bearer|(?:api|user)[_-]?key|key[_-]?(?:value|prefix|masked)|granted[_-]?by[_-]?key";
 const RULES: Array<[RegExp, string]> = [
-  [/((?:https?|wss?|rediss?|mongodb(?:\+srv)?|amqps?|postgres(?:ql)?):\/\/)[^\/\s"'?#]*@/gi, "$1"],
+  [/((?:https?|s?ftps?|wss?|rediss?|mongodb(?:\+srv)?|amqps?|postgres(?:ql)?):\/\/)[^\/\s"'?#]*@/gi, "$1"],
   [/(?<![A-Za-z])(bearer|basic) +[^\s"',;}\\<>]+/gi, "$1 [redacted]"],
   [/(?<![A-Za-z0-9-])(?:(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{20,}|ya29\.[A-Za-z0-9_.-]+)/g, "[redacted]"],
   [/(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, "[redacted]"],
