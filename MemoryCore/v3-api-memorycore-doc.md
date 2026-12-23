@@ -1068,6 +1068,25 @@ A document that no longer exists has `record_id` only. L0 messages come from `co
 > 失败 message 格式 `"{error_code}: {detail}"`，HTTP 状态由 mapErrorCode 映射（见 §4.2）。
 > 所有 list 接口出参统一 `{ items, total, limit, offset }`。
 
+**Who may read a team (permissions).** A team, its agents, its tasks and what belongs to them may be read by a system admin, an active member of the team, or the owner in the team record. A read by anyone else gets the same answer as an unknown id:
+
+| Route | Answer to a caller who may not read the team |
+|---|---|
+| `team/get`, `agent/get`, `task/get` | 404 `team_not_found` / `agent_not_found` / `task_not_found` |
+| `agent/list`, `task/list` with `team_id` | empty page |
+| `agent/list`, `task/list` without `team_id` | only the rows of teams that the caller may read; `total` counts those rows |
+| `task-agent/list` | empty page |
+| `agent-fixed-asset/list`, `agent-fixed-asset/list-with-detail` | 404 `agent_not_found` |
+| `agent-fixed-asset/summary-by-agents` | the agent id stays in the answer, with zero counts |
+
+**A request about one person.** `team/list`, `asset/list-accessible`, `acl/check`, and `agent/list` or `task/list` without `team_id` answer only for the caller: the `user_id` or `user_key` in the body (for the lists, `owner_user_id`/`owner_user_key` or `creator_user_id`/`creator_user_key`) must resolve to the caller, else 403 `permission_denied`. A system admin may name any user. With `team_id`, a reader of the team may filter by any owner or creator.
+
+**Behaviour changes** for clients of earlier versions:
+
+- `agent-fixed-asset/list` answers 404 `agent_not_found` for an unknown agent. It answered an empty page before. A client that reads this list and then writes the whole set with `agent-fixed-asset/set` must stop on the 404.
+- A request that names another person's user id or user key is refused with 403 `permission_denied` on the routes above.
+- The routes that change, archive or delete an agent or a task, `agent-fixed-asset/set` and the task-agent routes answer 404 to a caller who may not read the team. `task/update` answered 403 to such a caller before. A team admin may now manage what a person who is no active member made (see 3.7.5 and 3.7.6).
+
 ### 3.7.1 User（5）
 
 | 接口 | 鉴权 | 说明 |
@@ -1164,6 +1183,8 @@ A document that no longer exists has `record_id` only. L0 messages come from `co
 **create 请求体**：`team_id`、`owner_user_id`、`name`、`description?`、`prompt?`、`visibility?`、`status?`、`metadata_json?`。
 **list 请求体**：`team_id`/`owner_user_id`/`owner_user_key`(至少一) + `status?`、`name?` + 分页。
 
+**权限（Permissions）**：`agent/update`, `agent/delete` and `agent/archive` are for the owner of the agent. A team admin may also do them when the owner is no active member of the team. `agent-fixed-asset/set` is for the owner and for any active team admin. A caller who may not read the team gets 404 `agent_not_found`; this includes an owner who left the team. Every other caller gets 403 `permission_denied`. A batch delete with one refused id deletes nothing.
+
 **AgentEntity 响应**：`{ agent_id, team_id, owner_user_id, name, description?, prompt?, visibility, status, created_at, updated_at, metadata_json }`。
 
 **示例**（create）
@@ -1193,7 +1214,7 @@ A document that no longer exists has `record_id` only. L0 messages come from `co
 | `POST /task/archive` | 归档 |
 | `POST /task/upsert` | Create or refresh a Plane task by its work item id (see 3.7.6a) |
 
-**权限（Permissions）**：`task/update` is open to every active member of the task's team. `task/delete`, `task/archive` and the task-agent routes stay with the creator.
+**权限（Permissions）**：`task/update` is open to every active member of the task's team. `task/delete`, `task/archive`, `task-agent/link`, `task-agent/unlink` and setting `status: "completed"` through `task/update` are for the creator of the task. A team admin may also do them when the creator is no active member of the team. A caller who may not read the team gets 404 `task_not_found`; this includes a creator who left the team. Every other caller gets 403 `permission_denied`. A batch delete with one refused id deletes nothing.
 
 **create 请求体**：`team_id`、`creator_user_id`、`title`、`description?`、`source_type?`(manual/tapd/github/other)、`source_url?`、`status?`(running/completed)、`auto_assign_floating_assets?`、`risk_level?`、`metadata_json?`、`linked_agents?`(`[{ agent_id, role_in_task? }]`)。
 

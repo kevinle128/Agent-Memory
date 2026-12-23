@@ -23,8 +23,8 @@ export class TeamRoleUnavailableError extends Error {
 export interface ResolveTeamRoleOptions {
   /**
    * Also accept the team owner as `admin` when the member row is not an active admin.
-   * The owner check reads `team/get`, which does not check the caller, so use it only
-   * where the caller is already trusted to know the team id.
+   * The owner check reads `team/get`, which answers only a system admin, an active member
+   * and the owner. Every other caller gets 404 there, and so no role.
    */
   ownerFallback?: boolean;
 }

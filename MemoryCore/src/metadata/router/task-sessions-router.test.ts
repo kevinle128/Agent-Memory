@@ -278,14 +278,14 @@ describe("task and webhook routes", () => {
       expect((await call("/v3/meta/task/archive", bob.key, { task_id: taskId })).body.code).toBe(403);
     });
 
-    it("refuses a caller who is not a member of the task's team", async () => {
-      expect((await call("/v3/meta/task/update", carol.key, { task_id: taskId, title: "x" })).body.code).toBe(403);
+    it("answers a caller who is not a member of the task's team as for an unknown task", async () => {
+      expect((await call("/v3/meta/task/update", carol.key, { task_id: taskId, title: "x" })).body.code).toBe(404);
     });
 
     it("refuses the former creator who left the team", async () => {
       const created = await call("/v3/meta/task/create", bob.key, { team_id: teamId, creator_user_id: bob.userId, title: "Bob's" });
       await store.removeTeamMember(teamId, bob.userId);
-      expect((await call("/v3/meta/task/update", bob.key, { task_id: created.body.data.task_id, title: "x" })).body.code).toBe(403);
+      expect((await call("/v3/meta/task/update", bob.key, { task_id: created.body.data.task_id, title: "x" })).body.code).toBe(404);
     });
 
     it("strips a task_id sent to task/create, refuses source_type plane there, and takes a source_key", async () => {
