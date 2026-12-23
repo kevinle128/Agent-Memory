@@ -11,12 +11,12 @@
  *   - 无 state / 状态未变 / pending → pending 场景 no-op
  */
 import type { SessionInitStatus } from "./types.js";
-import type { SessionStore } from "./store.js";
+import type { UserSessions } from "./store.js";
 import { writeSessionInitRow, type SessionInitLogInput } from "../clickhouse.js";
 
 /** 埋点装饰器输入。sink 默认为真实的 writeSessionInitRow，可注入用于测试。 */
 export interface EmitSessionInitTelemetryArgs {
-  store: SessionStore;
+  store: UserSessions;
   compositeKey: string;
   /** handleSessionInit 进入时的 store.get(...)?.status（如 undefined 传 "uninitialized"） */
   prevStatus: SessionInitStatus;

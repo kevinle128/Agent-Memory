@@ -145,7 +145,7 @@ WB 有独立的注入 Profile，位于 `injection/agents/workbuddy/`：
 ## 10. 常见问题
 
 **Q: WB 接入最简单的方式是什么？**  
-A: 在客户端请求中带上 `x-tdai-team-id` / `x-tdai-agent-id` / `x-tdai-task-id` 三个 header 即可。proxy 会直接注册并注入资产，零交互延迟。
+A: 在客户端请求中带上 `x-team-id` / `x-agent-id` / `x-task-id` 三个 header 即可。proxy 会直接注册并注入资产，零交互延迟。
 
 **Q: WB 不带 header 又没 tool 会怎样？**  
 A: 静默透传。不报错不阻塞，但也没有记忆/技能注入。这是故意设计——WB 不强制接入 memory。

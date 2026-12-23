@@ -148,12 +148,33 @@ function bindingToIdFields(
 }
 
 /**
- * L1 fast path — try in-memory Map with prefix fallback.
+ * Session identity of a verified user: from the session store, then from their own binding, then
+ * from the shared one. The caller still compares the user, for the shared record.
+ */
+export async function loadSessionIdsOfUser(
+  userId: string,
+  spaceId: string,
+  agentSource: string,
+  sessionId: string,
+): Promise<SessionIdFields | null> {
+  const key = `${agentSource}:${sessionId}`;
+  const store = getSessionStore();
+  const fromStore = toIdFields(store.forUser(userId, spaceId).get(key), key);
+  if (fromStore) return fromStore;
+  const repo = store.getBindingRepo();
+  if (!repo || !spaceId) return null;
+  const own = await repo.getOwnBinding(spaceId, sessionId, { userId, agentSource }).catch(() => null);
+  return own ? bindingToIdFields(own, spaceId, sessionId) : loadSessionIdsL2(repo, spaceId, sessionId);
+}
+
+/**
+ * L1 fast path — try in-memory Map with prefix fallback. The caller has no user, so this is the
+ * session of the last user of the id.
  * Returns null on miss (caller decides whether to probe L2).
  */
 export function loadSessionIdsL1(sessionId: string): SessionIdFields | null {
   for (const k of sessionKeyCandidates(sessionId)) {
-    const state = getSessionStore().get(k);
+    const state = getSessionStore().getForLastUser(k)?.state;
     if (state) {
       const fields = toIdFields(state, k);
       if (fields) return fields;

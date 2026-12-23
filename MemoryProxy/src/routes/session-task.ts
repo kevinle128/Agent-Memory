@@ -59,6 +59,8 @@ export interface TaskDraftUpstream {
 }
 
 export interface CreateTaskFromSessionInput extends TaskDraftUpstream {
+  /** The user whose session this is. */
+  userId: string;
   sessionKey: string;
   agentSource: string;
   config: ProxyConfig;
@@ -76,6 +78,8 @@ export interface CreateTaskFromSessionInput extends TaskDraftUpstream {
 }
 
 export interface UpdateTaskFromSessionInput extends TaskDraftUpstream {
+  /** The user whose session this is. */
+  userId: string;
   sessionKey: string;
   agentSource: string;
   config: ProxyConfig;
@@ -92,6 +96,8 @@ export interface UpdateTaskFromSessionInput extends TaskDraftUpstream {
 
 /** confirm/cancel 入参（不带 recentMessages，因为 draft 已在 pending 里） */
 export interface PendingActionInput {
+  /** The user whose session this is. */
+  userId: string;
   sessionKey: string;
   agentSource: string;
   config: ProxyConfig;
@@ -162,16 +168,12 @@ interface ResolvedSession {
   currentTaskId?: string;
 }
 
-function resolveSession(
-  sessionKey: string,
-  agentSource: string,
-  config: ProxyConfig,
-): ResolvedSession | { error: string } {
+function resolveSession(input: PendingActionInput): ResolvedSession | { error: string } {
+  const { sessionKey, agentSource, config } = input;
   if (!sessionKey) return { error: "session_key is required" };
 
   const compositeKey = `${agentSource}:${sessionKey}`;
-  const store = getSessionStore();
-  const state = store.get(compositeKey);
+  const state = getSessionStore().forUser(input.userId, input.spaceId).get(compositeKey);
 
   if (!state || !state.sessionInfo) {
     return { error: `Session not found: ${sessionKey}` };
@@ -331,7 +333,7 @@ function pendingKeyOf(resolved: ResolvedSession, agentSource: string, sessionKey
  */
 async function doCreateAndBind(
   resolved: ResolvedSession,
-  input: { sessionKey: string; agentSource: string; config: ProxyConfig; spaceId: string },
+  input: PendingActionInput,
   title: string,
   description: string,
 ): Promise<{ ok: true; task: TaskEntity; bindWarning?: string } | { ok: false; error: string }> {
@@ -349,7 +351,7 @@ async function doCreateAndBind(
     return { ok: false, error: `metadata createTask failed: ${err instanceof Error ? err.message : String(err)}` };
   }
   try {
-    await bindTaskIdToSession(input.sessionKey, input.agentSource, created.task_id);
+    await bindTaskIdToSession(input, created.task_id);
   } catch (err) {
     return {
       ok: true,
@@ -369,7 +371,7 @@ async function doCreateAndBind(
 export async function createTaskFromSession(
   input: CreateTaskFromSessionInput,
 ): Promise<TaskFromSessionResult> {
-  const resolved = resolveSession(input.sessionKey, input.agentSource, input.config);
+  const resolved = resolveSession(input);
   if ("error" in resolved) return { success: false, error: resolved.error };
 
   const draftCfg = resolveTaskDraftConfig(input);
@@ -496,7 +498,7 @@ function buildFallbackTaskTitle(): string {
 export async function updateTaskFromSession(
   input: UpdateTaskFromSessionInput,
 ): Promise<TaskFromSessionResult> {
-  const resolved = resolveSession(input.sessionKey, input.agentSource, input.config);
+  const resolved = resolveSession(input);
   if ("error" in resolved) return { success: false, error: resolved.error };
 
   if (!resolved.currentTaskId) {
@@ -615,7 +617,7 @@ export async function updateTaskFromSession(
 export async function confirmPendingTaskAction(
   input: PendingActionInput,
 ): Promise<TaskFromSessionResult> {
-  const resolved = resolveSession(input.sessionKey, input.agentSource, input.config);
+  const resolved = resolveSession(input);
   if ("error" in resolved) return { success: false, error: resolved.error };
 
   const key = pendingKeyOf(resolved, input.agentSource, input.sessionKey);
@@ -680,7 +682,7 @@ export async function confirmPendingTaskAction(
 export async function cancelPendingTaskAction(
   input: PendingActionInput,
 ): Promise<TaskFromSessionResult> {
-  const resolved = resolveSession(input.sessionKey, input.agentSource, input.config);
+  const resolved = resolveSession(input);
   if ("error" in resolved) return { success: false, error: resolved.error };
 
   const key = pendingKeyOf(resolved, input.agentSource, input.sessionKey);
@@ -690,23 +692,26 @@ export async function cancelPendingTaskAction(
 
 // ── 内部：把 taskId 写回 sessionInfo ──────────────────────────────────────
 
-async function bindTaskIdToSession(
-  sessionKey: string,
-  agentSource: string,
-  taskId: string,
-): Promise<void> {
+async function bindTaskIdToSession(input: PendingActionInput, taskId: string): Promise<void> {
+  const { sessionKey, agentSource } = input;
   const compositeKey = `${agentSource}:${sessionKey}`;
-  const store = getSessionStore();
-  const state = store.get(compositeKey);
+  const sessions = getSessionStore().forUser(input.userId, input.spaceId);
+  const state = sessions.get(compositeKey);
   if (!state || !state.sessionInfo) {
     throw new Error(`session ${sessionKey} vanished during bind`);
   }
   const newSessionInfo: SessionInfo = { ...state.sessionInfo, task_id: taskId };
   const newState: SessionInitState = { ...state, sessionInfo: newSessionInfo };
-  await store.set(compositeKey, newState);
+  await sessions.set(compositeKey, newState);
 }
 
 // ── HTTP Handlers ─────────────────────────────────────────────────────────
+
+/** These requests name a session and no user, so they get the session of the last user of the id. */
+function lastUserOf(parsed: { sessionKey: string; agentSource: string; spaceId: string }): { userId: string; spaceId: string } {
+  const last = getSessionStore().getForLastUser(`${parsed.agentSource}:${parsed.sessionKey}`);
+  return { userId: last?.userId ?? "", spaceId: last?.spaceId ?? parsed.spaceId };
+}
 
 /**
  * POST /v3/session/create-task
@@ -730,7 +735,7 @@ export function createSessionCreateTaskHandler(config: ProxyConfig) {
       return c.json({ code: 40001, message: parsed.error, request_id: `create-task-${Date.now()}` }, 400);
     }
 
-    const result = await createTaskFromSession({ ...parsed, config });
+    const result = await createTaskFromSession({ ...parsed, config, ...lastUserOf(parsed) });
     return respond(c, result, "create-task");
   };
 }
@@ -752,7 +757,7 @@ export function createSessionUpdateTaskHandler(config: ProxyConfig) {
       return c.json({ code: 40001, message: parsed.error, request_id: `update-task-${Date.now()}` }, 400);
     }
 
-    const result = await updateTaskFromSession({ ...parsed, config });
+    const result = await updateTaskFromSession({ ...parsed, config, ...lastUserOf(parsed) });
     return respond(c, result, "update-task");
   };
 }

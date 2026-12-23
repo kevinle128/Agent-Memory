@@ -33,6 +33,11 @@ function fakeRepo(row: SessionInitState | null | "throw") {
 
 function fakeBindings(binding: SessionBinding | null | "throw") {
   return {
+    getOwnBinding: vi.fn(async () => null),
+    putOwnBinding: vi.fn(async () => {}),
+    keepOwnBinding: vi.fn(async () => {}),
+    deleteOwnBinding: vi.fn(async () => {}),
+    touchOwnBinding: vi.fn(async () => {}),
     getBinding: vi.fn(async () => {
       if (binding === "throw") throw new Error("storage down");
       return binding;
@@ -40,7 +45,7 @@ function fakeBindings(binding: SessionBinding | null | "throw") {
     putBinding: vi.fn(async () => {}),
     deleteBinding: vi.fn(async () => {}),
     touchLastSeen: vi.fn(async () => {}),
-  } as unknown as BindingRepo & { getBinding: ReturnType<typeof vi.fn>; putBinding: ReturnType<typeof vi.fn>; deleteBinding: ReturnType<typeof vi.fn>; touchLastSeen: ReturnType<typeof vi.fn> };
+  } as unknown as BindingRepo & { putOwnBinding: ReturnType<typeof vi.fn>; keepOwnBinding: ReturnType<typeof vi.fn>; getBinding: ReturnType<typeof vi.fn>; putBinding: ReturnType<typeof vi.fn>; deleteBinding: ReturnType<typeof vi.fn>; touchLastSeen: ReturnType<typeof vi.fn> };
 }
 
 describe("SessionStore.peekForTeam", () => {
@@ -52,7 +57,7 @@ describe("SessionStore.peekForTeam", () => {
   it("answers from an initialized L1 state without reading the repo", async () => {
     const repo = fakeRepo(null);
     const store = new SessionStore(TTL, repo, fakeBindings(null));
-    await store.set(KEY, registered("team-b"));
+    await store.forUser("u1", "sp").set(KEY, registered("team-b"));
     repo.getBySessionId.mockClear();
     expect(await store.peekForTeam(KEY, IDENTITY)).toEqual({ state: "registered", teamId: "team-b" });
     expect(repo.getBySessionId).not.toHaveBeenCalled();
@@ -63,7 +68,7 @@ describe("SessionStore.peekForTeam", () => {
     const store = new SessionStore(TTL, repo, fakeBindings(null));
     expect(await store.peekForTeam(KEY, IDENTITY)).toEqual({ state: "registered", teamId: "team-b" });
     expect(repo.getBySessionId).toHaveBeenCalledWith("sp", "u1", "claude-code", "s1");
-    expect(store.get(KEY)).toBeUndefined();
+    expect(store.getForLastUser(KEY)).toBeUndefined();
   });
 
   it("reads the chosen team of a pending L2a row", async () => {
@@ -86,7 +91,7 @@ describe("SessionStore.peekForTeam", () => {
   it("ignores an L1 state of another user and reads on", async () => {
     const repo = fakeRepo(null);
     const store = new SessionStore(TTL, repo, fakeBindings(null));
-    await store.set(KEY, registered("team-b", "u2"));
+    await store.forUser("u2", "sp").set(KEY, registered("team-b", "u2"));
     expect(await store.peekForTeam(KEY, IDENTITY)).toEqual({ state: "none" });
     expect(repo.getBySessionId).toHaveBeenCalled();
   });
@@ -114,13 +119,13 @@ describe("SessionStore.peekForTeam", () => {
   it("falls back to a pending L1 state when L2a has none", async () => {
     const repo = fakeRepo(null);
     const store = new SessionStore(TTL, repo, fakeBindings(null));
-    await store.set(KEY, { status: "pending_agent_select", keyId: KEY, startedAt: Date.now(), attemptCount: 0, userId: "u1", selectedTeamId: "team-b" });
+    await store.forUser("u1", "sp").set(KEY, { status: "pending_agent_select", keyId: KEY, startedAt: Date.now(), attemptCount: 0, userId: "u1", selectedTeamId: "team-b" });
     expect(await store.peekForTeam(KEY, IDENTITY)).toEqual({ state: "pending", teamId: "team-b" });
   });
 
   it("prefers the authoritative L2a row over a pending L1 state", async () => {
     const store = new SessionStore(TTL, fakeRepo(registered("team-c")), fakeBindings(null));
-    await store.set(KEY, { status: "pending_agent_select", keyId: KEY, startedAt: Date.now(), attemptCount: 0, userId: "u1", selectedTeamId: "team-b" });
+    await store.forUser("u1", "sp").set(KEY, { status: "pending_agent_select", keyId: KEY, startedAt: Date.now(), attemptCount: 0, userId: "u1", selectedTeamId: "team-b" });
     expect(await store.peekForTeam(KEY, IDENTITY)).toEqual({ state: "registered", teamId: "team-c" });
   });
 
@@ -149,9 +154,11 @@ describe("SessionStore.peekForTeam", () => {
     expect(repo.upsert).not.toHaveBeenCalled();
     expect(repo.deleteBySessionId).not.toHaveBeenCalled();
     expect(bindings.putBinding).not.toHaveBeenCalled();
+    expect(bindings.putOwnBinding).not.toHaveBeenCalled();
+    expect(bindings.keepOwnBinding).not.toHaveBeenCalled();
     expect(bindings.deleteBinding).not.toHaveBeenCalled();
     expect(bindings.touchLastSeen).not.toHaveBeenCalled();
-    expect(store.get(KEY)).toBeUndefined();
+    expect(store.getForLastUser(KEY)).toBeUndefined();
   });
 
   it("works without any repo", async () => {
@@ -168,14 +175,14 @@ describe("SessionStore.getOrRecover bypassed L2b binding", () => {
     expect(state).toMatchObject({ status: "initialized", bypassed: true, userId: "u1", selectedTeamId: "team-c" });
   });
 
-  it("drops a binding of another user and writes no state for the caller", async () => {
+  it("leaves a binding of another user and writes no state for the caller", async () => {
     const repo = fakeRepo(null);
     const bindings = fakeBindings({ outcome: "bypassed", userId: "u2", teamId: "team-c", agentSource: "claude-code" });
     const store = new SessionStore(TTL, repo, bindings);
     expect(await store.getOrRecover(KEY, IDENTITY, {})).toBeUndefined();
-    expect(bindings.deleteBinding).toHaveBeenCalledWith("sp", "s1");
+    expect(bindings.deleteBinding).not.toHaveBeenCalled();
     expect(bindings.putBinding).not.toHaveBeenCalled();
     expect(repo.upsert).not.toHaveBeenCalled();
-    expect(store.get(KEY)).toBeUndefined();
+    expect(store.getForLastUser(KEY)).toBeUndefined();
   });
 });

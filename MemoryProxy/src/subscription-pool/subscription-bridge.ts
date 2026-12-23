@@ -131,7 +131,7 @@ function deriveSessionId(c: Context): string {
 async function findSession(sessionId: string, headerSpaceId: string): Promise<PoolSession> {
   const store = getSessionStore();
   for (const agentSource of POOL_AGENTS) {
-    const state = store.get(`${agentSource}:${sessionId}`);
+    const state = store.getForLastUser(`${agentSource}:${sessionId}`)?.state;
     const info = state?.status === "initialized" ? state.sessionInfo : null;
     if (!info?.user_id || !info.space_id) continue;
     if (headerSpaceId && headerSpaceId !== info.space_id) throw notPoolSession();

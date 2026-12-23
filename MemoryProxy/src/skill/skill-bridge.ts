@@ -331,7 +331,7 @@ function bindingToIdFields(
  */
 function loadSessionIdsL1(sessionId: string): SessionIdFields | null {
   for (const k of sessionKeyCandidates(sessionId)) {
-    const s = getSessionStore().get(k);
+    const s = getSessionStore().getForLastUser(k)?.state;
     if (s) {
       const fields = stateToIdFields(s, k);
       if (fields) return fields;

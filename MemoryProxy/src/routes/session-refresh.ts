@@ -12,7 +12,7 @@
 
 import type { Context } from "hono";
 import type { ProxyConfig } from "../types.js";
-import { getSessionStore } from "../session/store.js";
+import { getSessionStore, type UserSessions } from "../session/store.js";
 import { prewarmFromConfig } from "../injection/index.js";
 import type { SessionInitState, AgentDetail, TaskDetail } from "../session/types.js";
 import { getMetadataClient } from "../meta/client.js";
@@ -20,6 +20,8 @@ import { getMetadataClient } from "../meta/client.js";
 // ── Types ──────────────────────────────────────────────────────────────────
 
 export interface RefreshInput {
+  /** The user of the `mem:` command. Null for the HTTP route, which names a session and no user. */
+  userId: string | null;
   sessionKey: string;
   agentSource: string;
   config: ProxyConfig;
@@ -50,6 +52,7 @@ export interface RefreshResult {
  */
 async function refreshAgentTaskDetail(
   state: SessionInitState,
+  sessions: UserSessions,
   compositeKey: string,
   config: ProxyConfig,
   spaceIdFromCaller: string,
@@ -124,7 +127,7 @@ async function refreshAgentTaskDetail(
       taskDetail: nextTask ?? null,
     };
     try {
-      await getSessionStore().set(compositeKey, nextState);
+      await sessions.set(compositeKey, nextState);
     } catch (err) {
       console.warn(
         `[session-refresh] store.set failed for ${compositeKey}: ` +
@@ -157,7 +160,10 @@ export async function refreshSessionCache(input: RefreshInput): Promise<RefreshR
   // 从 SessionStore 取 session 状态
   const compositeKey = `${agentSource}:${sessionKey}`;
   const store = getSessionStore();
-  const state: SessionInitState | undefined = store.get(compositeKey);
+  const last = input.userId === null ? store.getForLastUser(compositeKey) : undefined;
+  // The refreshed state goes back to the user of the state that is read.
+  const sessions = last ? store.forUser(last.userId, last.spaceId) : store.forUser(input.userId, spaceId);
+  const state: SessionInitState | undefined = input.userId === null ? last?.state : sessions.get(compositeKey);
 
   if (!state) {
     return {
@@ -180,11 +186,11 @@ export async function refreshSessionCache(input: RefreshInput): Promise<RefreshR
   // Step 1: 尝试重拉 agent/task detail 并覆写 SessionStore。
   //         失败不阻断 hook 缓存刷新，只是最终返回值里 agentRefreshed/taskRefreshed 为 false。
   const { agentRefreshed, taskRefreshed } = await refreshAgentTaskDetail(
-    state, compositeKey, config, spaceId, callerUserKey,
+    state, sessions, compositeKey, config, spaceId, callerUserKey,
   );
 
   // Step 2: 用最新 state 里的 agent/task detail 构造 PrewarmInput。
-  const latestState = store.get(compositeKey) ?? state;
+  const latestState = sessions.get(compositeKey) ?? state;
   const sessionInfo = latestState.sessionInfo!;
   const agentDetail = latestState.agentDetail ?? null;
   const taskDetail = latestState.taskDetail ?? null;
@@ -251,6 +257,7 @@ export function createSessionRefreshHandler(config: ProxyConfig) {
     const spaceId = typeof body.space_id === "string" ? body.space_id : "";
 
     const result = await refreshSessionCache({
+      userId: null,
       sessionKey,
       agentSource,
       config,

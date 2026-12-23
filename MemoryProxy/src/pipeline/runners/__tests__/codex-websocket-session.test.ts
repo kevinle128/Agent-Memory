@@ -15,6 +15,9 @@ import { MemoryStorage } from "../../../storage/memory-storage.js";
 import { getProxyStorage } from "../../../storage/factory.js";
 import { SessionWorkspaceStore, setSessionWorkspaceStore } from "../../../project-scope/session-workspace.js";
 import { resetHookGateCache } from "../../../session/hook-gate-core.js";
+import { handleSessionInit } from "../../../session/index.js";
+import { getSessionStore } from "../../../session/store.js";
+import { DEFAULT_CONFIG } from "../../../config.js";
 import { buildFormResponse } from "../../../session/codex/form.js";
 import { __primeAccountCacheForTests } from "../../../subscription-pool/account-cache.js";
 import { bindSession, getBinding, sessionBindingKey } from "../../../subscription-pool/binding-store.js";
@@ -208,6 +211,27 @@ describe("codex WebSocket session init", () => {
       socket.once("unexpected-response", (_req, res) => reject(Object.assign(new Error("refused"), { status: res.statusCode })));
     });
   }
+
+  it.each([["usr-pool", 1], ["usr-other", 0]])(
+    "opens the provider socket at connect only for a session of the caller (session of %s)",
+    async (userId, upgrades) => {
+      const metadata = {
+        listTeams: async () => [{ team_id: "team-a", name: "Team A" }],
+        listAgents: async () => [{ agent_id: "ag1", team_id: "team-a", name: "ag1" }],
+        listTasks: async () => [],
+        getAgent: async () => ({ agent_id: "ag1", team_id: "team-a", name: "ag1" }),
+        getUserSessionDefault: async () => null,
+        appendParticipationLog: async () => undefined,
+      };
+      await handleSessionInit(
+        SESSION, userId, [], { ...DEFAULT_CONFIG.sessionInit!, enabled: true }, getSessionStore(),
+        { stream: false, modelId: "m" }, "codex", metadata as never, "sk", SPACE, { teamId: "team-a", agentId: "ag1" },
+      );
+      await connect();
+      await new Promise((r) => setTimeout(r, 300));
+      expect(provider.upgrades).toBe(upgrades);
+    },
+  );
 
   it("accepts a session that has not run init and shows the init form as frames, without a provider socket", async () => {
     const socket = await connect();
