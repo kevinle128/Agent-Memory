@@ -76,7 +76,8 @@ describe('skill proxy user of a proposal request', () => {
     expect(skillCalls).toHaveBeenCalledWith(action, { team_id: 'A', user_id: 'olly', proposal_id: 'p1' }, expect.anything());
   });
 
-  it.each(SKILL_ACTIONS.filter((a) => !a.startsWith('proposals/')))('keeps the user_id of the body on %s', async (action) => {
+  // The other actions have their own checks, which `skill-access.test.ts` covers.
+  it.each(['settings', ...SKILL_USER_KEY_ACTIONS])('keeps the user_id of the body on %s', async (action) => {
     await send(action, key('mia'), { team_id: 'A', user_id: 'ann' });
     const userKey = (SKILL_USER_KEY_ACTIONS as readonly string[]).includes(action) ? { user_key: key('mia') } : {};
     expect(sent()).toEqual({ team_id: 'A', user_id: 'ann', ...userKey });

@@ -231,7 +231,7 @@ RAG 解决“能查到什么”。Team Memory 还要解决“谁可以用、哪�
 
 | 可见性 | 语义 |
 | :--- | :--- |
-| `private` | 只有 Owner 可读，团队管理员也不例外 |
+| `private` | 只有 Owner 可读，团队管理员也不例外。Skill 除外：团队管理员可以查看、修改和删除 |
 | `team` | 团队成员可读，Owner / Admin 负责管理 |
 | `restricted` | 通过 User / Role / Agent ACL 精确授权 |
 | `agent` | 用于同团队 Agent 的定向装配 |

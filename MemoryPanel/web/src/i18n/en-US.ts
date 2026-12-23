@@ -608,7 +608,7 @@ export const enUS = {
   'skills.empty.fixed.hasAgent':
     'Agent "{{agent}}" has no fixed skills. Click "Import Skill" above to import directly, or select a skill in the "Team" view and use "Fork" to distribute it.',
   'skills.empty.team':
-    'No "shared" skills in the team yet. New skills are private by default — only the owner can see them. To make them visible to the whole team, the owner needs to toggle "Share" in the "My Assets" tab.',
+    'No "shared" skills in the team yet. New skills are private by default — only the owner and the team admins can see and change them. To make them visible to the whole team, the owner needs to toggle "Share" in the "My Assets" tab.',
   'skills.count': '{{count}} items',
   'skills.noAgent': 'No Agent Available',
   'skills.agentOwner': 'owner {{name}}',
@@ -643,7 +643,7 @@ export const enUS = {
   'skills.personal.scope.shared': 'Shared',
   'skills.personal.scope.private': 'Private',
   'skills.personal.scope.shared.tooltip': 'Team members can read; owner and admin can write',
-  'skills.personal.scope.private.tooltip': 'Only owner and team admin can see',
+  'skills.personal.scope.private.tooltip': 'Only the owner and team admins can see and change it',
   'skills.personal.delete.tooltip': 'Permanently delete this Skill (irreversible)',
   'skills.personal.delete.confirm': 'Permanently delete Skill "{{name}}"?',
   'skills.personal.delete.confirm.desc':

@@ -51,6 +51,8 @@ import { OriginBadge, PendingBadge, ScopeBadge } from './SkillBadges';
 import ImportSkillDialog from './ImportSkillDialog';
 import ForkSkillDialog from './ForkSkillDialog';
 import { TAB_I18N_KEY, useSkillsPanel, type Tab } from '../hooks/useSkillsPanel';
+import { canChangeSkill } from '../lib/skill-scope';
+import type { SkillSummary } from '@/lib/api/skill-api';
 import '../styles/skills-list.css';
 
 export default function SkillsPanel({
@@ -110,6 +112,12 @@ export default function SkillsPanel({
     handleToggleVisibility,
     selectedSkill,
   } = store;
+
+  // A row of the agent tab carries the last author, so its owner is the owner of the selected agent.
+  const agentOwnerId = browseAgents.find((a) => a.id === selectedAgent)?.ownerUserId ?? '';
+  const ownerOf = (s: SkillSummary) => (tab === 'fixed' ? agentOwnerId : s.owner_user_id);
+  const isMine = (s: SkillSummary) => !!myUserId && ownerOf(s) === myUserId;
+  const mayChange = (s: SkillSummary) => canChangeSkill(activeTeam?.members ?? [], myUserId, isMine(s));
 
   return (
     <UserNameProvider>
@@ -257,8 +265,9 @@ export default function SkillsPanel({
                   : t('skills.empty.team')
             }
             renderItem={(s) => {
-              const ownerIsMe = !!myUserId && s.owner_user_id === myUserId;
-              const canManage = ownerIsMe;
+              const ownerId = ownerOf(s);
+              const ownerIsMe = isMine(s);
+              const canManage = mayChange(s);
               const vis = visibilityMap[s.skill_id];
               return (
                 <>
@@ -310,14 +319,12 @@ export default function SkillsPanel({
                   </div>
 
                   <AssetItemBadges>
-                    {s.owner_user_id && (
+                    {ownerId && (
                       <UserBadge
-                        userId={s.owner_user_id}
+                        userId={ownerId}
                         isCurrentUser={ownerIsMe}
                         youText={t('skills.ownerTag.you')}
-                        getTitle={(name) =>
-                          t('skills.ownerTag.title', { name, id: s.owner_user_id })
-                        }
+                        getTitle={(name) => t('skills.ownerTag.title', { name, id: ownerId })}
                       />
                     )}
                     <AssetItemTime>{new Date(s.updated_at_ms).toLocaleString()}</AssetItemTime>
@@ -352,8 +359,8 @@ export default function SkillsPanel({
             skillId={selectedSkillId ?? undefined}
             teamId={activeTeamId ?? undefined}
             userId={myUserId}
-            // 编辑权限与删除一致：仅 skill 的 owner（owner_user_id === 当前用户）可编辑
-            canEdit={!!myUserId && selectedSkill?.owner_user_id === myUserId}
+            // 编辑权限与删除一致：团队 admin，或 skill 的 owner（须仍是团队成员）。
+            canEdit={!!selectedSkill && mayChange(selectedSkill)}
             showProjectUi={showProjectUi}
             pendingCount={selectedSkillId ? (pendingCounts[selectedSkillId] ?? 0) : 0}
             onOpenProposals={() => setView('proposals')}

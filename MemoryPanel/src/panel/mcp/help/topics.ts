@@ -153,7 +153,7 @@ MemoryCore/src/metadata/service/permission-checker.ts.`,
 - Agent: a team-defined worker (for example Builder or Reviewer) with its own memory and loadout.
 - Client type: the kind of coding agent that talks to the proxy, for example \`claude-code\` or \`codex\`.
 - Memory asset: Chat Memory, Skill, Wiki or CodeGraph, registered with an owner, a team and a visibility.
-- Visibility: \`private\` (owner only), \`team\` (all active members), \`restricted\` (access rules).
+- Visibility: \`private\` (owner only; a Skill also the team admins), \`team\` (all active members), \`restricted\` (access rules).
 - Loadout: the set of assets that one agent may use.
 - L0, L1, L2, L3: conversation, atom, scenario and persona layers of Chat Memory.
 - Wiki: documents as pages with a link graph.

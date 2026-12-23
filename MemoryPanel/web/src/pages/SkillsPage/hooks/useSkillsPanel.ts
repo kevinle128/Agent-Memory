@@ -67,8 +67,9 @@ export interface BrowseAgent {
 
 /**
  * @param opts.isAdmin An admin can browse the skills of every agent in the team,
- *   including private skills of other users, read-only. Everyone else sees only
- *   their own agents.
+ *   including private skills of other users. A team admin can also change and
+ *   delete them; the page decides that per skill. Everyone else sees only their
+ *   own agents.
  */
 export function useSkillsPanel(opts: { isAdmin?: boolean } = {}) {
   const isAdmin = !!opts.isAdmin;
@@ -87,7 +88,7 @@ export function useSkillsPanel(opts: { isAdmin?: boolean } = {}) {
   //   - teamAgents：前端按 owner_user_id === myUserId 过滤出**我 owner 的 agent**
   //     （fixed tab 下拉 / 导入 / fork 用；agent 私有可见性语义）。
   const [teamAgents, setTeamAgents] = useState<Array<{ id: string; name: string }>>([]);
-  // Every agent of the team with its owner, for the admin's read-only browsing.
+  // Every agent of the team with its owner, for the admin's browsing.
   const [allAgents, setAllAgents] = useState<BrowseAgent[]>([]);
   const [agentNameMap, setAgentNameMap] = useState<Record<string, string>>({});
   // agent 列表加载态：fixed tab 依赖 agent（下拉 + 按 agent 拉 skill），
@@ -365,7 +366,7 @@ export function useSkillsPanel(opts: { isAdmin?: boolean } = {}) {
   }, [tab, selectedAgent, activeTeamId, myUserId, loadTeamMeta, resetSkillDetailCache, preloadSkillDetail]);
 
   // Agents the selector offers: the user's own agents first, then, for an admin,
-  // the agents of other users (read-only).
+  // the agents of other users.
   const browseAgents = useMemo<BrowseAgent[]>(() => {
     const mine = teamAgents.map((a) => ({ ...a, ownerUserId: myUserId, mine: true }));
     if (!isAdmin) return mine;
