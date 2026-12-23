@@ -13,6 +13,7 @@
  * - Throws on failure; callers decide fallback strategy.
  */
 
+import { parseRetryAfterMs } from "../report/llm-error-classifier.js";
 import type { Logger } from "../types.js";
 
 // ============================
@@ -420,10 +421,13 @@ const DEFAULT_API_TIMEOUT_MS = 10_000;
  */
 class EmbeddingApiError extends Error {
   readonly httpStatus: number;
-  constructor(message: string, httpStatus: number) {
+  /** The wait the server asked for with a Retry-After header, 0 when it gave none. */
+  readonly retryAfterMs: number;
+  constructor(message: string, httpStatus: number, retryAfterMs = 0) {
     super(message);
     this.name = "EmbeddingApiError";
     this.httpStatus = httpStatus;
+    this.retryAfterMs = retryAfterMs;
   }
   /** Returns true for 4xx errors that should NOT be retried (excluding 429). */
   isClientError(): boolean {
@@ -583,6 +587,7 @@ export class OpenAIEmbeddingService implements EmbeddingService {
             const err = new EmbeddingApiError(
               `Embedding API error: HTTP ${resp.status} ${resp.statusText}`,
               resp.status,
+              parseRetryAfterMs(Object.fromEntries(resp.headers ?? [])),
             );
             // Don't retry on 4xx client errors (except 429 rate limit)
             if (resp.status >= 400 && resp.status < 500 && resp.status !== 429) {

@@ -1,0 +1,29 @@
+{
+ "note": "Shape of a real Paseo create_agent call of a Claude session: the tool name and the reply keys. Every value is invented. The child id is the reply field agentId.",
+ "cases": [
+  {
+   "kind": "created",
+   "tool_use": {
+    "type": "tool_use",
+    "id": "toolu_invented_0",
+    "name": "mcp__paseo__create_agent",
+    "input": {
+     "title": "text",
+     "provider": "text",
+     "settings": {},
+     "initialPrompt": "text"
+    }
+   },
+   "tool_result": {
+    "type": "tool_result",
+    "tool_use_id": "toolu_invented_0",
+    "content": [
+     {
+      "type": "text",
+      "text": "{\"agentId\": \"a0000000-0000-4000-8000-000000000002\", \"type\": \"text\", \"status\": \"text\", \"cwd\": \"text\", \"workspaceId\": \"text\", \"currentModeId\": \"text\", \"availableModes\": [{\"id\": \"text\", \"label\": \"text\", \"description\": \"text\"}], \"guidance\": \"text\", \"serverId\": \"text\"}"
+     }
+    ]
+   }
+  }
+ ]
+}

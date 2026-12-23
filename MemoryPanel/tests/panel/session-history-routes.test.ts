@@ -24,6 +24,8 @@ let listRows: Array<Record<string, unknown>>;
 let proposalsFail: boolean;
 let proposalsRefusal: { code: number; message: string } | null;
 let memoryFails: boolean;
+/** What Core adds to a session while skill suggestions are on. */
+let skillPart: Record<string, unknown>;
 let calls: Array<{ path: string; body: Record<string, unknown> }>;
 
 const ok = (data: unknown) => ({ code: 0, message: 'ok', request_id: 'req', data });
@@ -60,7 +62,7 @@ function coreRead(path: string, body: Record<string, unknown>) {
   if (path === '/v3/session-history/list') return ok({ sessions: listRows });
   if (path === '/v3/session-history/get') {
     if (memoryFails) return { code: 501, message: 'no store', request_id: 'req', data: null };
-    return ok({ l1_records: l1Records, l1_runs: [], l2_runs: [], l3_run: null, recording_since: null });
+    return ok({ l1_records: l1Records, l1_runs: [], l2_runs: [], l3_run: null, recording_since: null, ...skillPart });
   }
   if (path === '/v3/skill/proposals/list') {
     // Answers with every proposal, as a Core without the session filter would.
@@ -81,6 +83,7 @@ beforeEach(async () => {
   proposalsFail = false;
   proposalsRefusal = null;
   memoryFails = false;
+  skillPart = {};
   calls = [];
   const meta = h.fixture.deps.kernelHttp;
   const postEnvelope = async (path: string, body: Record<string, unknown>, cred: never) => {
@@ -218,6 +221,17 @@ describe('session history list', () => {
   it('refuses a limit or an offset that Core would not accept', async () => {
     expect((await call('list', 'ann', { team_id: 'A', limit: 101 })).status).toBe(400);
     expect((await call('list', 'ann', { team_id: 'A', offset: -1 })).status).toBe(400);
+  });
+});
+
+describe('the tasks of skill suggestions', () => {
+  it('reach the page as Core gives them: the number in the list and the tasks of a session', async () => {
+    listRows = [{ session_id: 'S', user_id: 'mia', task_count: 3 }];
+    skillPart = { skill_suggestions: { tasks: [{ task_id: 'skill-task-1' }] } };
+    const list = await call('list', 'ann', { team_id: 'A' });
+    expect(list.body.data.sessions).toEqual([{ session_id: 'S', user_id: 'mia', task_count: 3, proposal_count: 0 }]);
+    const res = await call('get', 'ann', sessionA);
+    expect(res.body.data.memory.skill_suggestions).toEqual(skillPart.skill_suggestions);
   });
 });
 

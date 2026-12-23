@@ -218,6 +218,8 @@ const nodeRequire = createRequire(import.meta.url);
 const TURN = "device_id = ? AND stream_id = ? AND turn_id = ?";
 /** What a turn gets when its rows changed after it was built: every step runs again, and a build that read the older rows does not mark it done. */
 const REOPEN = "timeline_done = 0, l0_done = 0, langfuse_done = 0, langfuse_failed = 0, langfuse_tries = 0, langfuse_next_at = 0, rev = rev + 1, recorded = 1";
+/** What a write that opens complete turns again returns for `onTurnsChanged`. */
+const CHANGED = "RETURNING user_id, session_id, agent_key, ended_at";
 
 /** The steps that run on a complete turn after the store, and where a turn waits for each. The same text is the condition of the partial index of the step. */
 const WAITING_INDEXES = {
@@ -287,9 +289,18 @@ function scopeCondition(scope: ReadScope): { sql: string; args: string[] } {
   return parts.length > 0 ? { sql: `(${parts.join(" OR ")})`, args } : { sql: "1 = 0", args };
 }
 
+/** A turn that a write made complete, or opened again. */
+export type TurnChange = Pick<TurnRecord, "userId" | "sessionId" | "agentKey" | "endedAt">;
+
 export class DeviceCaptureStore {
   private db!: DatabaseSync;
   private readonly events: string[] = [];
+  private readonly changed: TurnChange[] = [];
+  /**
+   * Set by a feature that follows complete turns. It runs inside the write transaction of the turns, before the commit, so the
+   * turns and what it writes are stored together. A throw rolls back only what it wrote: the capture write still commits.
+   */
+  onTurnsChanged?: (turns: TurnChange[]) => void;
 
   constructor(private readonly dbPath: string) {}
 
@@ -424,6 +435,11 @@ export class DeviceCaptureStore {
     for (const [name, type] of Object.entries(columns)) if (!have.has(name)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
   }
 
+  /** For the tables of a feature that must commit with the turns. */
+  connection(): DatabaseSync {
+    return this.db;
+  }
+
   close(): void {
     this.db.close();
   }
@@ -432,11 +448,32 @@ export class DeviceCaptureStore {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const out = fn();
+      this.tellTurnsChanged();
       this.db.exec("COMMIT");
       return out;
     } catch (error) {
+      this.changed.length = 0;
       this.db.exec("ROLLBACK");
       throw error;
+    }
+  }
+
+  private tellTurnsChanged(): void {
+    const turns = this.changed.splice(0);
+    if (!this.onTurnsChanged || turns.length === 0) return;
+    this.db.exec("SAVEPOINT turns_changed");
+    try {
+      this.onTurnsChanged(turns);
+    } catch (error) {
+      this.db.exec("ROLLBACK TO turns_changed");
+      this.events.push(`device-capture: follow-up of ${turns.length} turns failed: ${(error as Error).message}`);
+    }
+    this.db.exec("RELEASE turns_changed");
+  }
+
+  private noteReopened(rows: unknown[]): void {
+    for (const r of rows as { user_id: string; session_id: string; agent_key: string | null; ended_at: number }[]) {
+      this.changed.push({ userId: r.user_id, sessionId: r.session_id, agentKey: r.agent_key || null, endedAt: Number(r.ended_at) });
     }
   }
 
@@ -721,7 +758,7 @@ export class DeviceCaptureStore {
       .prepare(`SELECT turn_id FROM device_capture_turns WHERE device_id = ? AND stream_id = ? AND ${keyed} AND complete = 1 AND end_seq > ? ORDER BY end_seq, ended_at, turn_id LIMIT 1`)
       .get(dev, st, m.key.agent ? m.key.agent : (m.key.pid ?? null), m.end_seq) as { turn_id: string } | undefined;
     if (!next) return false;
-    this.db.prepare(`UPDATE device_capture_turns SET start_seq = ?, ${REOPEN} WHERE ${TURN}`).run(m.end_seq, dev, st, next.turn_id);
+    this.noteReopened(this.db.prepare(`UPDATE device_capture_turns SET start_seq = ?, ${REOPEN} WHERE ${TURN} ${CHANGED}`).all(m.end_seq, dev, st, next.turn_id));
     return true;
   }
 
@@ -742,8 +779,8 @@ export class DeviceCaptureStore {
         .get(dev, st, h.agent_key ? h.agent_key : h.pid, h.end_seq) as { turn_id: string } | undefined;
       if (next) ids.add(next.turn_id);
     }
-    const up = this.db.prepare(`UPDATE device_capture_turns SET ${REOPEN} WHERE ${TURN}`);
-    for (const id of ids) up.run(dev, st, id);
+    const up = this.db.prepare(`UPDATE device_capture_turns SET ${REOPEN} WHERE ${TURN} ${CHANGED}`);
+    for (const id of ids) this.noteReopened(up.all(dev, st, id));
   }
 
   // ── gaps, pieces and the two cursors ─────────────────────────────────────────────────────────
@@ -952,12 +989,13 @@ export class DeviceCaptureStore {
     const request = this.db.prepare("SELECT MIN(seq) AS s FROM device_capture_rows INDEXED BY device_capture_rows_ex WHERE device_id = ? AND stream_id = ? AND ex = ? AND kind = 'req'").get(deviceId, streamId, reply.ex!) as { s: number | null };
     if (request.s === null) return;
     const keyed = reply.agent ? "agent_key = ?" : "agent_key IS NULL AND pid IS ?";
-    this.db
+    const reopened = this.db
       .prepare(
         `UPDATE device_capture_turns SET timeline_done = 0, l0_done = 0, langfuse_done = 0, langfuse_failed = 0, langfuse_tries = 0, langfuse_next_at = 0, rev = rev + 1
-         WHERE device_id = ? AND stream_id = ? AND ${keyed} AND complete = 1 AND recorded = 1 AND start_seq < ? AND end_seq >= ? AND end_seq < ?`,
+         WHERE device_id = ? AND stream_id = ? AND ${keyed} AND complete = 1 AND recorded = 1 AND start_seq < ? AND end_seq >= ? AND end_seq < ? ${CHANGED}`,
       )
-      .run(deviceId, streamId, reply.agent ? reply.agent : (reply.pid ?? null), request.s, request.s, reply.seq);
+      .all(deviceId, streamId, reply.agent ? reply.agent : (reply.pid ?? null), request.s, request.s, reply.seq);
+    this.noteReopened(reopened);
   }
 
   // ── turns ────────────────────────────────────────────────────────────────────────────────────
@@ -1060,6 +1098,7 @@ export class DeviceCaptureStore {
 
   markComplete(t: TurnRecord, startSeq: number): void {
     this.db.prepare(`UPDATE device_capture_turns SET complete = 1, start_seq = ?, langfuse_done = 0 WHERE ${TURN}`).run(startSeq, t.deviceId, t.streamId, t.turnId);
+    this.changed.push({ userId: t.userId, sessionId: t.sessionId, agentKey: t.agentKey, endedAt: t.endedAt });
   }
 
   /** A turn whose rows never arrived is complete but empty: nothing to write to L0 or to send to Langfuse. */
@@ -1193,8 +1232,33 @@ export class DeviceCaptureStore {
     return r ? this.turnOf(r) : null;
   }
 
+  /**
+   * The complete turns of one session in a time range, oldest first. The team of a session is not known before this read, so
+   * the index on (user, end time) bounds it and not the one that starts with (user, team).
+   */
+  sessionTurns(userId: string, sessionId: string, from: number, to: number): TurnRecord[] {
+    const sql = "SELECT * FROM device_capture_turns INDEXED BY device_capture_turns_user_ended WHERE user_id = ? AND ended_at >= ? AND ended_at <= ? AND session_id = ? AND complete = 1 ORDER BY ended_at, stream_id, end_seq";
+    return (this.db.prepare(sql).all(userId, from, to, sessionId) as Record<string, unknown>[]).map((r) => this.turnOf(r));
+  }
+
+  /** The complete turns of one session that belong to one team, oldest first. The index on (user, team, end time) bounds it. */
+  teamSessionTurns(userId: string, teamId: string, sessionId: string): TurnRecord[] {
+    const sql = "SELECT * FROM device_capture_turns INDEXED BY device_capture_turns_user_team WHERE user_id = ? AND team_id = ? AND session_id = ? AND complete = 1 ORDER BY ended_at, stream_id, end_seq";
+    return (this.db.prepare(sql).all(userId, teamId, sessionId) as Record<string, unknown>[]).map((r) => this.turnOf(r));
+  }
+
+  /**
+   * When the earliest turn of the session that ended before `before` ended; null when there is none. No index names the
+   * session, so it walks the user's turns from the oldest and stops at the first one of the session.
+   */
+  firstSessionTurnEnd(userId: string, sessionId: string, before: number): number | null {
+    const sql = "SELECT ended_at FROM device_capture_turns INDEXED BY device_capture_turns_user_ended WHERE user_id = ? AND ended_at < ? AND session_id = ? ORDER BY ended_at LIMIT 1";
+    const r = this.db.prepare(sql).get(userId, before, sessionId) as { ended_at: number } | undefined;
+    return r ? Number(r.ended_at) : null;
+  }
+
   /** The items of a turn in order. */
-  itemsOf(t: TurnRecord): TimelineItem[] {
+  itemsOf(t: Pick<TurnRecord, "deviceId" | "streamId" | "turnId">): TimelineItem[] {
     return (this.db.prepare("SELECT item FROM device_capture_items WHERE device_id = ? AND stream_id = ? AND turn_id = ? ORDER BY idx").all(t.deviceId, t.streamId, t.turnId) as { item: string }[]).map((r) => JSON.parse(r.item) as TimelineItem);
   }
 

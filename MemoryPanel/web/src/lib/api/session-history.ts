@@ -47,6 +47,8 @@ export interface SessionItem {
   has_failed_run: boolean;
   /** Change proposals of the session. Absent when they could not be counted. */
   proposal_count?: number;
+  /** Tasks split out of the session. Absent while skill suggestions are off. */
+  task_count?: number;
 }
 
 export interface SessionPage {
@@ -114,6 +116,55 @@ export type DocumentRun = RunLog & {
   session_count?: number;
 };
 
+export interface SkillStep {
+  /** 1 split, 2 size, 3 summary, 4 similar tasks, 5 check of the pairs, 6 group, 7 skill. */
+  step: number;
+  status: 'passed' | 'stopped' | 'waiting' | 'failed';
+  reason: string;
+  provider?: string;
+  at: string;
+  scores?: number[];
+  probabilities?: number[];
+  guide?: number;
+  fit?: number;
+  skill?: number;
+}
+
+export interface SkillTask {
+  task_id: string;
+  label: string;
+  work_kind: string;
+  model_calls: number | null;
+  summary: string | null;
+  /** First and last item of each run of the task in the captured history. */
+  items: [number, number][];
+  steps: SkillStep[];
+  group: {
+    sessions: number;
+    title: string;
+    reason: string;
+    skill: string | null;
+    skill_state: 'checked' | 'not_checked' | null;
+    skill_reason: string | null;
+    skill_by_name: boolean;
+  } | null;
+}
+
+export interface SkillSuggestions {
+  /** When skill suggestions were first turned on. */
+  started_at: string | null;
+  /** Recorder tools of the captured turns of the session; empty when there is no captured turn. */
+  tools: string[];
+  run: {
+    status: 'waiting' | 'running' | 'done' | 'failed' | 'skipped';
+    reason: string;
+    provider?: string;
+    /** False when the tasks come from an earlier run than the newest one. */
+    covered: boolean;
+  } | null;
+  tasks: SkillTask[];
+}
+
 export interface SessionMemory {
   l1_records: L1Record[];
   l1_runs: RunLog[];
@@ -121,6 +172,9 @@ export interface SessionMemory {
   l3_run: DocumentRun | null;
   /** Oldest run record of the team; null when there is none. */
   recording_since?: string | null;
+  /** Absent while skill suggestions are off. */
+  skill_suggestions?: SkillSuggestions;
+  skill_suggestions_error?: string;
 }
 
 /** Each part fails alone, so an error on one tab does not empty the others. */

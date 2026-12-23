@@ -54,7 +54,7 @@ export function ResultRow({ item, rows, showKind }: { item: ResultItem; rows: Ro
         <span className="_sh-arrow" aria-hidden="true">
           ›
         </span>
-        <span>
+        <span className="_sh-itext">
           {showKind && <span className={`_sh-kind _sh-kind--${item.kind}`}>{t(KIND_KEY[item.kind])}</span>} <b>{item.title}</b>
           {item.place && <span className="_sh-mut _sh-small _sh-block">{item.place}</span>}
         </span>

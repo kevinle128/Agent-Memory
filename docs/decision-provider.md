@@ -15,3 +15,5 @@ A runtime HTTP 401 or 403 disables the configuration version that made the reque
 The Model Provider page provides separate controls for the Decision Provider and Embedding Provider.
 
 Decision audit records are available through the System Admin decision-records API.
+
+The search for repeated tasks (`memory.skillSuggestions.enabled`) asks this provider whether two tasks are the same kind of work, and checks each group of tasks. It sends the kind of work and the summary of each task, and the name of one skill of the team. It never sends a conversation. While no provider is on, the task waits.

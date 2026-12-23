@@ -8,6 +8,8 @@ import type { MemoryGenerationLog, MemoryGenerationSessionRow } from "../core/me
 import { listLocalProfiles } from "../core/profile/profile-sync.js";
 import { buildProfileIsolationScope } from "../core/profile/profile-scope.js";
 import { scopeProfileStorageView, type StorageAdapter } from "../core/storage/adapter.js";
+import { failureReason } from "../skill-suggestions/model.js";
+import { readSkillSuggestions, type SkillReader } from "../skill-suggestions/read.js";
 import { createProjectScopedStorage, listProjectHashes } from "../core/storage/project-scoped-storage.js";
 import type { IMemoryStore, ProfileRecord } from "../core/store/types.js";
 import {
@@ -25,6 +27,9 @@ import type { ApiResponseEnvelope, V2AuthContext } from "./v2-schemas.js";
 interface SessionHistoryDeps {
   getStore?: () => IMemoryStore | undefined;
   getStorage?: () => StorageAdapter | undefined;
+  /** Null while skill suggestions are off. */
+  getSkillReader?: () => SkillReader | null;
+  logger?: { warn(message: string): void };
 }
 
 const UNSUPPORTED = "Session history is not supported by this store backend";
@@ -51,6 +56,18 @@ function sessionStore(deps: SessionHistoryDeps, requestId: string) {
   };
 }
 
+/** The number of tasks of each listed session; nothing while the feature is off. A failed count leaves the list as it is. */
+function taskCounts(deps: SessionHistoryDeps, teamId: string, sessions: readonly { user_id: string; session_id: string }[]): number[] | undefined {
+  const reader = deps.getSkillReader?.();
+  if (!reader) return undefined;
+  try {
+    return sessions.map((s) => reader.store.taskCount(teamId, s.user_id, s.session_id));
+  } catch (e) {
+    deps.logger?.warn(`skill-suggestions: session history count failed: ${failureReason(e)}`);
+    return undefined;
+  }
+}
+
 async function handleList(body: unknown, _auth: V2AuthContext, requestId: string, deps: unknown): Promise<ApiResponseEnvelope> {
   const parsed = sessionHistoryListRequestSchema.safeParse(body);
   if (!parsed.success) return errorEnvelope(400, formatZodErr(parsed.error), requestId);
@@ -67,9 +84,11 @@ async function handleList(body: unknown, _auth: V2AuthContext, requestId: string
     limit: limit ?? 20,
     offset: offset ?? 0,
   });
+  const counts = taskCounts(deps as SessionHistoryDeps, team_id, sessions);
   return successEnvelope<SessionHistoryListData>({
-    sessions: sessions.map((s) => ({
+    sessions: sessions.map((s, i) => ({
       ...s,
+      ...(counts ? { task_count: counts[i] } : {}),
       first_ts: new Date(s.first_ts).toISOString(),
       last_ts: new Date(s.last_ts).toISOString(),
     })),
@@ -177,7 +196,20 @@ async function handleGet(body: unknown, auth: V2AuthContext, requestId: string, 
     l2_runs: l2Runs,
     l3_run: l3Log ? await withDocuments(storage, l3Log) : null,
     recording_since: startMs === null ? null : new Date(startMs).toISOString(),
+    ...await skillPart(deps, key),
   }, requestId);
+}
+
+/** The tasks of the session; nothing while the feature is off. A failed read stays on its own part of the answer. */
+async function skillPart(deps: SessionHistoryDeps, key: { userId: string; teamId: string; sessionId: string }) {
+  const reader = deps.getSkillReader?.();
+  if (!reader) return {};
+  try {
+    return { skill_suggestions: await readSkillSuggestions(reader, key.userId, key.teamId, key.sessionId) };
+  } catch (e) {
+    deps.logger?.warn(`skill-suggestions: session history read failed: ${failureReason(e)}`);
+    return { skill_suggestions_error: "read_failed" as const };
+  }
 }
 
 type RouteHandler = (body: unknown, auth: V2AuthContext, requestId: string, deps: unknown) => Promise<ApiResponseEnvelope>;

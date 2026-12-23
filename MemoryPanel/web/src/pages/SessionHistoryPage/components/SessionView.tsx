@@ -17,6 +17,7 @@ import {
   type ResultKind,
 } from '../lib/results';
 import { keepTabInRow } from '../lib/scroll';
+import { SKILL_STEPS, skillNotes, taskResults } from '../lib/task-results';
 import type { SessionState } from '../lib/stores';
 import { KIND_KEY, ResultList, type RowContext } from './ResultRow';
 import { MemoryTab, type MessagesView } from './MemoryTab';
@@ -124,6 +125,15 @@ export function SessionTabs(props: {
   };
   const missing = memory ? missingRecord(memory, firstTs, t) : '';
   const older = missing !== '' && missing !== t('sessionHistory.missing.noRecord');
+  // While skill suggestions are on, the skill counts are those of the tasks; the change proposals are listed below them.
+  // A session has tasks to count only when a split stored some.
+  const skills = memory?.skill_suggestions ?? null;
+  const tasks = skills?.tasks.length ? taskResults(skills, t) : null;
+  // The tasks come with the memory records. When the whole request failed, the proposals below say so.
+  const taskError = partError(
+    'sessionHistory.error.skills',
+    memory ? memory.skill_suggestions_error : detail.data?.memory_error,
+  );
   const sectionState: Record<ResultKind, { loading: boolean; error: string | null }> = {
     mem: { loading: detail.loading, error: memoryError },
     skill: { loading: detail.loading, error: proposalError },
@@ -140,11 +150,15 @@ export function SessionTabs(props: {
   const rowsOf = (kind: ResultKind) => items[kind]?.filter((x) => x.tone) ?? [];
   const tabKind: Partial<Record<TabId, ResultKind>> = { memory: 'mem', skills: 'skill', used: 'use' };
   const expired = !!used.data && !used.data.items.length && recallLogExpired(head.data?.last_ts, Date.now());
-  const results = [...rowsOf('mem'), ...rowsOf('skill')];
+  const results = [...rowsOf('mem'), ...(tasks ?? []).filter((x) => x.tone), ...rowsOf('skill')];
   // Why a count of zero would say more than the records show.
   const unknown: Record<ResultKind, string | null> = {
     mem: older && items.mem?.length === 0 ? missing : null,
-    skill: null,
+    // Without a finished run, no task does not mean that the session has none; the first note says why.
+    skill:
+      skills && !tasks && skills.run?.status !== 'done' && items.skill?.length === 0
+        ? skillNotes(skills, firstTs, t)[0]
+        : null,
     use: expired ? t('sessionHistory.used.expired') : null,
   };
 
@@ -153,7 +167,8 @@ export function SessionTabs(props: {
   // A tab that shows why its list is empty has no count.
   const tabCount = (id: TabId) => {
     const kind = tabKind[id];
-    return kind && !unknown[kind] ? items[kind]?.length : undefined;
+    if (!kind || unknown[kind]) return undefined;
+    return kind === 'skill' && tasks ? tasks.length : items[kind]?.length;
   };
   const tabWidths = TABS.map(tabCount).join();
   useEffect(() => {
@@ -194,6 +209,11 @@ export function SessionTabs(props: {
                   <span className={`_sh-kind _sh-kind--${kind}`}>{t(KIND_KEY[kind])}</span>
                   {unknown[kind] ? (
                     <span className="_sh-mut _sh-block">{unknown[kind]}</span>
+                  ) : kind === 'skill' && tasks ? (
+                    <span className="_sh-number">
+                      {tasks.filter((x) => x.tone === 'ok').length}
+                      <span className="_sh-mut _sh-small"> {t('sessionHistory.overview.of', { total: tasks.length })}</span>
+                    </span>
                   ) : items[kind] ? (
                     <span className="_sh-number">
                       {/* A proposal that waits counts as well as an approved one. */}
@@ -203,19 +223,20 @@ export function SessionTabs(props: {
                   ) : (
                     status(kind)
                   )}
-                  <span className="_sh-mut _sh-block">{t(KIND_DESC[kind])}</span>
+                  <span className="_sh-mut _sh-block">{t(kind === 'skill' && tasks ? 'sessionHistory.desc.tasks' : KIND_DESC[kind])}</span>
                 </button>
               ))}
             </div>
             <p className="_sh-sub">{t('sessionHistory.overview.results')}</p>
             {memoryError && <div className="_sh-error">{memoryError}</div>}
             {proposalError && proposalError !== memoryError && <div className="_sh-error">{proposalError}</div>}
+            {memory?.skill_suggestions_error && <div className="_sh-error">{taskError}</div>}
             {detail.loading ? (
               <p className="_sh-mut _sh-none">{t('sessionHistory.loading')}</p>
             ) : (
-              // A failed read gives no rows, which is not an empty result: that needs both reads.
-              (results.length > 0 || unknown.mem || (items.mem && items.skill)) && (
-                <ResultList items={results} rows={rows} showKind empty={unknown.mem ?? t('sessionHistory.none.results')} />
+              // A failed read gives no rows, which is not an empty result: that needs every read.
+              (results.length > 0 || unknown.mem || (items.mem && items.skill && !memory?.skill_suggestions_error)) && (
+                <ResultList items={results} rows={rows} showKind empty={unknown.mem ?? unknown.skill ?? t('sessionHistory.none.results')} />
               )
             )}
           </>
@@ -235,8 +256,31 @@ export function SessionTabs(props: {
         )}
         {tab === 'skills' && (
           <>
-            {/* Tasks and their steps are not recorded yet; only change proposals exist. */}
-            <p className="_sh-mut">{t('sessionHistory.skills.noTasks')}</p>
+            {detail.loading ? (
+              <p className="_sh-mut _sh-none">{t('sessionHistory.loading')}</p>
+            ) : detail.error ? null : taskError ? (
+              <div className="_sh-error">{taskError}</div>
+            ) : skills ? (
+              <>
+                <p className="_sh-mut">{t('sessionHistory.desc.tasks')}</p>
+                <StepStrip names={SKILL_STEPS.map((key) => t(key))} items={tasks ?? []} step={step} onStep={setStep} />
+                {skillNotes(skills, firstTs, t).map((note) => (
+                  <p key={note} className="_sh-mut">
+                    {note}
+                  </p>
+                ))}
+                {tasks && (
+                  <ResultList
+                    items={reachedStep(tasks, step)}
+                    rows={rows}
+                    empty={t('sessionHistory.none.step')}
+                  />
+                )}
+              </>
+            ) : (
+              // Skill suggestions are off; only change proposals exist.
+              <p className="_sh-mut">{t('sessionHistory.skills.noTasks')}</p>
+            )}
             <p className="_sh-sub">{t('sessionHistory.skills.proposals')}</p>
             {items.skill ? <ResultList items={items.skill} rows={rows} empty={t('sessionHistory.none.skill')} /> : status('skill')}
           </>

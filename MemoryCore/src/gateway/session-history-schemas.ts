@@ -5,6 +5,7 @@
 import { z } from "zod";
 
 import type { MemoryGenerationDecision, MemoryGenerationLog } from "../core/memory-generation-log/types.js";
+import type { SessionStatus, StepStatus } from "../skill-suggestions/store.js";
 import type { AtomicDetail } from "./v2-schemas.js";
 
 const scopeId = z.string().trim().min(1).max(128);
@@ -39,6 +40,8 @@ export interface SessionHistoryItem {
   l1_count: number;
   /** A recorded memory run of this session failed. */
   has_failed_run: boolean;
+  /** Tasks that were split out of the session for this team. Absent while skill suggestions are off. */
+  task_count?: number;
 }
 
 export interface SessionHistoryListData {
@@ -92,6 +95,61 @@ export type SessionHistoryL2Run = SessionHistoryDocumentRun & {
   session_count: number;
 };
 
+/** One step of a task: what it did, and why it stopped there. */
+export interface SessionSkillStep {
+  /** 1 split, 2 size, 3 summary, 4 similar tasks, 5 check of the pairs, 6 group, 7 skill. */
+  step: number;
+  status: StepStatus;
+  /** A fixed code; empty when there is nothing to say. */
+  reason: string;
+  /** The provider that a waiting or failed step names. */
+  provider?: string;
+  at: string;
+  model: string;
+  prompt_version: string;
+  /** Step 4: the score of each close task. */
+  scores?: number[];
+  /** Step 5: the probability of "yes" of each pair. */
+  probabilities?: number[];
+  /** Step 7: the answers about the group, about this task in it, and about the skill. */
+  guide?: number;
+  fit?: number;
+  skill?: number;
+}
+
+export interface SessionSkillTask {
+  task_id: string;
+  label: string;
+  work_kind: string;
+  /** Null until the size step ran. */
+  model_calls: number | null;
+  summary: string | null;
+  /** The runs of the captured history of this team that are the task, each as its first and last item, from 1. */
+  items: [number, number][];
+  steps: SessionSkillStep[];
+  /** The group of the task as it is now; null when it is in none. */
+  group: {
+    sessions: number;
+    title: string;
+    reason: string;
+    skill: string | null;
+    /** "not_checked": a skill was found, but the decision provider was not asked about it. */
+    skill_state: "checked" | "not_checked" | null;
+    skill_reason: string | null;
+    skill_by_name: boolean;
+  } | null;
+}
+
+export interface SessionSkillSuggestions {
+  /** When skill suggestions were first turned on. */
+  started_at: string | null;
+  /** The recorder tools of the captured turns of this session and team; empty when there is no such turn. */
+  tools: string[];
+  /** How the last run of the session stands; null when none was due. `covered`: the tasks come from all its turns. */
+  run: { status: SessionStatus; reason: string; provider?: string; covered: boolean } | null;
+  tasks: SessionSkillTask[];
+}
+
 export interface SessionHistoryGetData {
   /** L1 memories of the session. */
   l1_records: SessionHistoryL1Record[];
@@ -110,4 +168,8 @@ export interface SessionHistoryGetData {
   l3_run: SessionHistoryDocumentRun | null;
   /** Time of the oldest recorded run of the team (ISO 8601). Null when the team has none. */
   recording_since: string | null;
+  /** The tasks of the session and their steps. Absent while skill suggestions are off. */
+  skill_suggestions?: SessionSkillSuggestions;
+  /** The tasks could not be read; the rest of the answer stands. */
+  skill_suggestions_error?: "read_failed";
 }
