@@ -194,10 +194,7 @@ export class SessionStore {
     let entry: { identity: SessionIdentity; state: SessionInitState } | undefined;
     if (normSpace(spaceId)) {
       entry = this.states.get(this.lastUserInSpace.get(spaceKeyIdOf(spaceId, keyId)) ?? "");
-      if (!entry) {
-        const any = this.states.get(this.lastUser.get(keyId) ?? "");
-        if (any && !normSpace(any.identity.spaceId)) entry = any;
-      }
+      if (!entry) entry = this.states.get(this.lastUserInSpace.get(spaceKeyIdOf(undefined, keyId)) ?? "");
     } else {
       entry = this.states.get(this.lastUser.get(keyId) ?? "");
     }

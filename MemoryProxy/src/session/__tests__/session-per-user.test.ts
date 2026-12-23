@@ -663,6 +663,14 @@ describe("the same session id in two spaces", () => {
     await store.forUser("usr-a").set(key, done("usr-a", "sp-1"));
     expect(store.getForLastUser(key, "sp-1")?.userId).toBe("usr-a");
   });
+
+  it("still gives a session stored without a space after the id is used in another space", async () => {
+    const store = new SessionStore(60_000);
+    await store.forUser("usr-a").set(key, done("usr-a", "sp-1"));
+    await store.forUser("usr-b", "sp-2").set(key, done("usr-b", "sp-2"));
+    expect(store.getForLastUser(key, "sp-3")?.userId).toBe("usr-a");
+    expect(store.getForLastUser(key, "sp-2")?.userId).toBe("usr-b");
+  });
 });
 
 // ── Commands and other readers ───────────────────────────────────────────────
