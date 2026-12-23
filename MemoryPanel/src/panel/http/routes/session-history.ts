@@ -1,0 +1,228 @@
+/**
+ * /api/v1/session-history/* — data of the Session History page: what one
+ * session gave to memory and to skills.
+ *
+ * Access: team admins only, the gate of the Processing History page. An admin
+ * reads all history of the team. Every Core request is built from checked
+ * fields with the gated team id; the request body is never passed on.
+ *
+ * A session is one (user, agent, session id) of the team. `get` and `messages`
+ * answer 404 when the team has no message of it, so the same session id in
+ * another team gives no rows.
+ *
+ * Routes (POST, headers like /meta/*):
+ *   /session-history/list      sessions of the team, each with its number of change proposals
+ *   /session-history/get       memory runs and change proposals of one session
+ *   /session-history/messages  one page of the messages of one session
+ */
+import type { Context, Hono } from 'hono';
+import type { PanelDeps } from '../../panel-deps.js';
+import { toKernelCredentials, type MetaCallContext } from '../../kernel/types.js';
+import { validatePanelMetaHeaders } from '../middleware/validate-panel-headers.js';
+import { respondControlError, respondEnvelope } from '../envelope.js';
+import { buildCtx, okEnvelope, readJson, str } from './knowledge/common.js';
+import { requireTeamAdmin } from './team-admin.js';
+import { fetchSessionMessages } from './chat-memory.js';
+
+const CORE_TIMEOUT_MS = 30_000;
+/** Largest list page of Core. */
+const MAX_LIST_LIMIT = 100;
+const MAX_MESSAGE_LIMIT = 200;
+/** Largest page of the Core proposal list. */
+const PROPOSAL_PAGE = 1000;
+/** Longest team, user and agent id, and longest session id, that Core accepts. */
+const MAX_SCOPE_ID = 128;
+const MAX_SESSION_ID = 256;
+/** Bucket of messages that have no session; it is never a session. */
+const NO_SESSION = 'default';
+
+interface SessionKey {
+  team_id: string;
+  user_id: string;
+  agent_id: string;
+  session_id: string;
+}
+
+interface Proposal {
+  team_id?: string;
+  source_session_id?: string;
+}
+
+/** An id within the Core length limit, `undefined` when not sent, `null` when not usable. */
+function optionalId(body: Record<string, unknown>, key: string, max: number): string | undefined | null {
+  if (body[key] === undefined || body[key] === '') return undefined;
+  const v = str(body, key);
+  return v && v.length <= max ? v : null;
+}
+
+function intIn(v: unknown, def: number, min: number, max: number): number | null {
+  if (v === undefined) return def;
+  return typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max ? v : null;
+}
+
+function sessionKey(body: Record<string, unknown>): SessionKey | null {
+  const team_id = optionalId(body, 'team_id', MAX_SCOPE_ID);
+  const user_id = optionalId(body, 'user_id', MAX_SCOPE_ID);
+  const agent_id = optionalId(body, 'agent_id', MAX_SCOPE_ID);
+  const session_id = optionalId(body, 'session_id', MAX_SESSION_ID);
+  return team_id && user_id && agent_id && session_id ? { team_id, user_id, agent_id, session_id } : null;
+}
+
+export function registerSessionHistoryRoutes(api: Hono, deps: PanelDeps): void {
+  const corePost = <T>(path: string, body: Record<string, unknown>, ctx: MetaCallContext) =>
+    deps.kernelHttp.postEnvelope<T>(path, body, toKernelCredentials(ctx, { timeoutMs: CORE_TIMEOUT_MS }));
+
+  const coreError = (c: Context, err: unknown) =>
+    respondControlError(c, 502, `SESSION_HISTORY_FETCH_ERROR: ${err instanceof Error ? err.message : String(err)}`);
+
+  /**
+   * Change proposals of the team, or of one session of it. Core gets no viewer
+   * id, so it does not filter by the rights of one user: the admin gate of the
+   * route already ran. The filter here keeps the answer right for a Core that
+   * does not know the session filter.
+   */
+  async function teamProposals(
+    ctx: MetaCallContext,
+    teamId: string,
+    sessionId?: string,
+  ): Promise<{ items: Proposal[] } | { error: string }> {
+    const items: Proposal[] = [];
+    try {
+      for (let offset = 0; ; offset += PROPOSAL_PAGE) {
+        const env = await deps.skillKernel.invoke(
+          'proposals/list',
+          {
+            team_id: teamId,
+            ...(sessionId ? { source_session_id: sessionId } : {}),
+            pagination: { limit: PROPOSAL_PAGE, offset },
+          },
+          ctx,
+        );
+        if (env.code !== 0) return { error: env.message };
+        const page = (env.data as { items?: Proposal[] } | null)?.items ?? [];
+        items.push(...page);
+        if (page.length < PROPOSAL_PAGE) break;
+      }
+    } catch (err) {
+      return { error: err instanceof Error ? err.message : String(err) };
+    }
+    return { items: items.filter((p) => p.team_id === teamId && (!sessionId || p.source_session_id === sessionId)) };
+  }
+
+  /** Gate, then check that the team has a message of this session. */
+  async function openSession(
+    c: Context,
+    ctx: MetaCallContext,
+    body: Record<string, unknown>,
+    limit: number,
+    offset: number,
+  ) {
+    const key = sessionKey(body);
+    if (!key) return { response: respondControlError(c, 400, 'INVALID_SESSION_KEY') };
+    const gate = await requireTeamAdmin(deps, c, ctx, key.team_id);
+    if ('error' in gate) return { response: gate.error };
+    const notFound = () => ({ response: respondControlError(c, 404, 'SESSION_NOT_FOUND') });
+    if (key.session_id === NO_SESSION) return notFound();
+    const { session_id, ...ids } = key;
+    const page = await fetchSessionMessages(
+      deps,
+      toKernelCredentials(ctx, { timeoutMs: CORE_TIMEOUT_MS }),
+      ids,
+      session_id,
+      limit,
+      offset,
+    );
+    if ('envelope' in page) return { response: respondEnvelope(c, page.envelope) };
+    if (page.total === 0) return notFound();
+    return { key, page };
+  }
+
+  // body: { team_id, user_id?, session_id_contains?, limit?, offset? }
+  api.post('/session-history/list', validatePanelMetaHeaders(deps), async (c) => {
+    const ctx = buildCtx(c);
+    const body = await readJson(c);
+    const teamId = optionalId(body, 'team_id', MAX_SCOPE_ID);
+    if (!teamId) return respondControlError(c, 400, 'MISSING_TEAM_ID');
+    const userId = optionalId(body, 'user_id', MAX_SCOPE_ID);
+    const contains = optionalId(body, 'session_id_contains', MAX_SESSION_ID);
+    const limit = intIn(body.limit, 50, 1, MAX_LIST_LIMIT);
+    const offset = intIn(body.offset, 0, 0, Number.MAX_SAFE_INTEGER);
+    if (userId === null || contains === null || limit === null || offset === null) {
+      return respondControlError(c, 400, 'INVALID_FILTER');
+    }
+    const gate = await requireTeamAdmin(deps, c, ctx, teamId);
+    if ('error' in gate) return gate.error;
+    try {
+      const [list, proposals] = await Promise.all([
+        corePost<{ sessions?: Array<{ session_id: string }> }>(
+          '/v3/session-history/list',
+          { team_id: teamId, user_id: userId, session_id_contains: contains, limit, offset },
+          ctx,
+        ),
+        // One read for the whole page. The count stays absent when the read fails.
+        teamProposals(ctx, teamId),
+      ]);
+      if (list.code !== 0 || !list.data) return respondEnvelope(c, list);
+      if ('error' in proposals) {
+        deps.logger.warn('session-history: proposal count unavailable', { err: proposals.error });
+        return respondEnvelope(c, list);
+      }
+      const counts = new Map<string, number>();
+      for (const p of proposals.items) {
+        if (p.source_session_id) counts.set(p.source_session_id, (counts.get(p.source_session_id) ?? 0) + 1);
+      }
+      const sessions = (list.data.sessions ?? []).map((s) => ({ ...s, proposal_count: counts.get(s.session_id) ?? 0 }));
+      return respondEnvelope(c, okEnvelope(c, { ...list.data, sessions }));
+    } catch (err) {
+      return coreError(c, err);
+    }
+  });
+
+  // body: { team_id, user_id, agent_id, session_id }
+  api.post('/session-history/get', validatePanelMetaHeaders(deps), async (c) => {
+    const ctx = buildCtx(c);
+    const body = await readJson(c);
+    try {
+      const open = await openSession(c, ctx, body, 1, 0);
+      if ('response' in open) return open.response;
+      const [memory, proposals] = await Promise.all([
+        corePost<Record<string, unknown>>('/v3/session-history/get', { ...open.key }, ctx),
+        teamProposals(ctx, open.key.team_id, open.key.session_id),
+      ]);
+      // Each part fails alone: the page shows the error on its own tab.
+      return respondEnvelope(
+        c,
+        okEnvelope(c, {
+          memory: memory.code === 0 ? memory.data : null,
+          ...(memory.code === 0 ? {} : { memory_error: memory.message }),
+          proposals: 'items' in proposals ? proposals.items : null,
+          ...('error' in proposals ? { proposals_error: proposals.error } : {}),
+        }),
+      );
+    } catch (err) {
+      return coreError(c, err);
+    }
+  });
+
+  // body: { team_id, user_id, agent_id, session_id, limit?, offset? }
+  api.post('/session-history/messages', validatePanelMetaHeaders(deps), async (c) => {
+    const ctx = buildCtx(c);
+    const body = await readJson(c);
+    const limit = intIn(body.limit, 50, 1, MAX_MESSAGE_LIMIT);
+    const offset = intIn(body.offset, 0, 0, Number.MAX_SAFE_INTEGER);
+    if (limit === null || offset === null) return respondControlError(c, 400, 'INVALID_PAGE');
+    try {
+      const open = await openSession(c, ctx, body, limit, offset);
+      if ('response' in open) return open.response;
+      const messages = open.page.messages.map((m) => ({
+        id: m.id,
+        role: m.role,
+        content: m.content,
+        time: m.message_time ?? m.timestamp,
+      }));
+      return respondEnvelope(c, okEnvelope(c, { messages, total: open.page.total }));
+    } catch (err) {
+      return coreError(c, err);
+    }
+  });
+}

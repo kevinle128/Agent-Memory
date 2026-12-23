@@ -1,0 +1,268 @@
+/**
+ * The right side of the page: head of the selected session and its tabs. Each
+ * tab reads its own part, so an error in one does not empty the others.
+ */
+import { useEffect, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import { Button } from 'tea-component';
+import type { SessionItem } from '../../../lib/api/session-history';
+import {
+  memoryResults,
+  missingRecord,
+  proposalResults,
+  recallLogExpired,
+  usedResults,
+  type ResultItem,
+  type ResultKind,
+} from '../lib/results';
+import { keepTabInRow } from '../lib/scroll';
+import type { SessionState } from '../lib/stores';
+import { KIND_KEY, ResultList, type RowContext } from './ResultRow';
+import { MemoryTab, type MessagesView } from './MemoryTab';
+
+export const TABS = ['overview', 'memory', 'skills', 'used'] as const;
+export type TabId = (typeof TABS)[number];
+
+const TAB_KEY: Record<TabId, string> = {
+  overview: 'sessionHistory.tab.overview',
+  memory: 'sessionHistory.tab.memory',
+  skills: 'sessionHistory.tab.skills',
+  used: 'sessionHistory.tab.used',
+};
+
+const KIND_DESC: Record<ResultKind, string> = {
+  mem: 'sessionHistory.desc.mem',
+  skill: 'sessionHistory.desc.skill',
+  use: 'sessionHistory.desc.use',
+};
+
+const KIND_TAB: Record<ResultKind, TabId> = { mem: 'memory', skill: 'skills', use: 'used' };
+
+const USE_STEPS = ['sessionHistory.step.use.query', 'sessionHistory.step.use.found', 'sessionHistory.step.use.decide'];
+
+/** How many results passed each step; a click shows only the ones that reached it. */
+function StepStrip(props: { names: string[]; items: ResultItem[]; step: number | null; onStep: (step: number | null) => void }) {
+  return (
+    <div className="_sh-strip">
+      {props.names.map((name, i) => (
+        <button
+          key={name}
+          type="button"
+          className="_sh-stage"
+          aria-pressed={props.step === i}
+          onClick={() => props.onStep(props.step === i ? null : i)}
+        >
+          <span className="_sh-small">
+            {i + 1}. {name}
+          </span>
+          <span className="_sh-number">{props.items.filter((x) => x.steps[i]?.state === 'passed').length}</span>
+        </button>
+      ))}
+    </div>
+  );
+}
+
+export function SessionHead(props: {
+  sessionId: string;
+  session: SessionItem | null;
+  userName: string;
+  agentName: string;
+  date: string;
+  openChat: (() => void) | null;
+  /** Why there is no link to the original chat. */
+  chatNote: string | null;
+}) {
+  const { t } = useTranslation();
+  const { session } = props;
+  return (
+    <div className="_sh-card _sh-pad _sh-head">
+      <h2>{session ? session.first_user_message || t('sessionHistory.list.untitled') : props.sessionId}</h2>
+      <p className="_sh-mut">
+        {[props.userName, props.agentName, props.date, session && t('sessionHistory.count.messages', { count: session.message_count })]
+          .filter(Boolean)
+          .join(' · ')}
+      </p>
+      <p className="_sh-mono _sh-mut">{props.sessionId}</p>
+      {props.openChat && (
+        <Button type="link" onClick={props.openChat}>
+          {t('sessionHistory.link.session')} ↗
+        </Button>
+      )}
+      {props.chatNote && <p className="_sh-mut _sh-small">{props.chatNote}</p>}
+    </div>
+  );
+}
+
+export function SessionTabs(props: {
+  state: SessionState;
+  tab: TabId;
+  onTab: (tab: TabId) => void;
+  userName: string;
+  messages: Omit<MessagesView, 'part' | 'userName'>;
+  rows: RowContext;
+}) {
+  const { t } = useTranslation();
+  const { state, tab, rows } = props;
+  const [step, setStep] = useState<number | null>(null);
+
+  const { detail, used, head } = state;
+  const memory = detail.data?.memory ?? null;
+  const proposals = detail.data?.proposals ?? null;
+  // A failed part carries the raw message of the service; the page says which part it is.
+  const partError = (key: string, raw: string | undefined) => (raw ? t(key, { error: raw }) : null);
+  const memoryError = detail.error ?? partError('sessionHistory.error.memory', detail.data?.memory_error);
+  const proposalError = detail.error ?? partError('sessionHistory.error.proposals', detail.data?.proposals_error);
+  const firstTs = head.data?.first_ts;
+
+  const items: Record<ResultKind, ResultItem[] | null> = {
+    mem: memory && memoryResults(memory, firstTs, t),
+    skill: proposals && proposalResults(proposals, t),
+    use: used.data && usedResults(used.data.items, t),
+  };
+  const missing = memory ? missingRecord(memory, firstTs, t) : '';
+  const older = missing !== '' && missing !== t('sessionHistory.missing.noRecord');
+  const sectionState: Record<ResultKind, { loading: boolean; error: string | null }> = {
+    mem: { loading: detail.loading, error: memoryError },
+    skill: { loading: detail.loading, error: proposalError },
+    use: { loading: used.loading, error: used.error },
+  };
+  const status = (kind: ResultKind) =>
+    sectionState[kind].error ? (
+      <div className="_sh-error">{sectionState[kind].error}</div>
+    ) : (
+      <p className="_sh-mut _sh-none">{t('sessionHistory.loading')}</p>
+    );
+  const good = (kind: ResultKind) => items[kind]?.filter((x) => x.tone === 'ok').length ?? 0;
+  const tabKind: Partial<Record<TabId, ResultKind>> = { memory: 'mem', skills: 'skill', used: 'use' };
+  const expired = !!used.data && !used.data.items.length && recallLogExpired(head.data?.last_ts, Date.now());
+  // Why a count of zero would say more than the records show.
+  const unknown: Record<ResultKind, string | null> = {
+    mem: older && items.mem?.length === 0 ? missing : null,
+    skill: null,
+    use: expired ? t('sessionHistory.used.expired') : null,
+  };
+
+  // A narrow screen cuts the tab row, and a tile or the URL can select a tab outside it.
+  const tabRow = useRef<HTMLDivElement>(null);
+  // A tab that shows why its list is empty has no count.
+  const tabCount = (id: TabId) => {
+    const kind = tabKind[id];
+    return kind && !unknown[kind] ? items[kind]?.length : undefined;
+  };
+  const tabWidths = TABS.map(tabCount).join();
+  useEffect(() => {
+    const row = tabRow.current;
+    const selected = row?.querySelector('[aria-selected="true"]');
+    if (row && selected) keepTabInRow(row, selected);
+  }, [tab, tabWidths]);
+
+  return (
+    <div className="_sh-card">
+      <div ref={tabRow} className="_sh-tabs" role="tablist">
+        {TABS.map((id) => {
+          const count = tabCount(id);
+          return (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={tab === id}
+              className="_sh-tab"
+              onClick={() => {
+                setStep(null);
+                props.onTab(id);
+              }}
+            >
+              {t(TAB_KEY[id])}
+              {count !== undefined && ` (${count})`}
+            </button>
+          );
+        })}
+      </div>
+      <div className="_sh-pad">
+        {tab === 'overview' && (
+          <>
+            <div className="_sh-over">
+              {(['mem', 'skill', 'use'] as const).map((kind) => (
+                <button key={kind} type="button" className="_sh-card _sh-tile" onClick={() => props.onTab(KIND_TAB[kind])}>
+                  <span className={`_sh-kind _sh-kind--${kind}`}>{t(KIND_KEY[kind])}</span>
+                  {unknown[kind] ? (
+                    <span className="_sh-mut _sh-block">{unknown[kind]}</span>
+                  ) : items[kind] ? (
+                    <span className="_sh-number">
+                      {/* Change proposals wait for a person, so they have no "of" count. */}
+                      {kind === 'skill' ? items[kind]!.length : good(kind)}
+                      {kind !== 'skill' && (
+                        <span className="_sh-mut _sh-small"> {t('sessionHistory.overview.of', { total: items[kind]!.length })}</span>
+                      )}
+                    </span>
+                  ) : (
+                    status(kind)
+                  )}
+                  <span className="_sh-mut _sh-block">{t(KIND_DESC[kind])}</span>
+                </button>
+              ))}
+            </div>
+            <p className="_sh-sub">{t('sessionHistory.overview.results')}</p>
+            {memoryError && <div className="_sh-error">{memoryError}</div>}
+            {proposalError && proposalError !== memoryError && <div className="_sh-error">{proposalError}</div>}
+            {detail.loading ? (
+              <p className="_sh-mut _sh-none">{t('sessionHistory.loading')}</p>
+            ) : (
+              (items.mem || items.skill) && (
+                <ResultList
+                  items={[...(items.mem ?? []), ...(items.skill ?? [])].filter((x) => x.tone)}
+                  rows={rows}
+                  showKind
+                  empty={unknown.mem ?? t('sessionHistory.none.results')}
+                />
+              )
+            )}
+          </>
+        )}
+        {tab === 'memory' && (
+          <MemoryTab
+            memory={memory}
+            loading={detail.loading}
+            error={memoryError}
+            items={items.mem ?? []}
+            missing={missing}
+            older={older}
+            userName={props.userName}
+            messages={{ ...props.messages, part: state.messages, userName: props.userName }}
+            rows={rows}
+          />
+        )}
+        {tab === 'skills' && (
+          <>
+            {/* Tasks and their steps are not recorded yet; only change proposals exist. */}
+            <p className="_sh-mut">{t('sessionHistory.skills.noTasks')}</p>
+            <p className="_sh-sub">{t('sessionHistory.skills.proposals')}</p>
+            {items.skill ? <ResultList items={items.skill} rows={rows} empty={t('sessionHistory.none.skill')} /> : status('skill')}
+          </>
+        )}
+        {tab === 'used' && (
+          <>
+            <p className="_sh-mut">
+              {t('sessionHistory.desc.use')} {t('sessionHistory.used.kept')}
+              {used.data && !expired && ` ${t('sessionHistory.used.stepHint')}`}
+            </p>
+            {used.error && <div className="_sh-error">{used.error}</div>}
+            {expired && <p className="_sh-mut _sh-none">{unknown.use}</p>}
+            {used.data && !expired && (
+              <>
+                <StepStrip names={USE_STEPS.map((key) => t(key))} items={items.use!} step={step} onStep={setStep} />
+                <ResultList
+                  items={items.use!.filter((x) => step === null || x.steps.length > step)}
+                  rows={rows}
+                  empty={step === null ? t('sessionHistory.none.use') : t('sessionHistory.none.step')}
+                />
+              </>
+            )}
+            {!used.data && used.loading && <p className="_sh-mut _sh-none">{t('sessionHistory.loading')}</p>}
+          </>
+        )}
+      </div>
+    </div>
+  );
+}

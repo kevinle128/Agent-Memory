@@ -22,6 +22,7 @@ export function coreVisible(id: string, ctx: MenuVisibilityContext): boolean {
   switch (id) {
     case 'team_members':
       return ctx.userRole !== 'reviewer';
+    case 'session_history':
     case 'processing_history':
       return ctx.historyVisible;
     case 'analytics':
