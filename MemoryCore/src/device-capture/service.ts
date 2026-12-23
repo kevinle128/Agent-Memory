@@ -13,6 +13,7 @@ import { gunzip, gzip } from "node:zlib";
 import { MemoryCaptureBuffer, pieceKey, type CaptureBuffer } from "./capture-buffer.js";
 import { resolveCaptureBodyLimits } from "../utils/env-config.js";
 import { buildTurnPayload, groupByExchange } from "./langfuse-trace.js";
+import { findSkillLoads } from "./skill-loads.js";
 import { buildTimeline, fillPendingFromNextTurn, isCompressedFrame, type TimelineItem } from "./timeline.js";
 import type { LangfuseSender } from "./langfuse-export.js";
 import type { IdentityResult, TaskClaim } from "./identity.js";
@@ -1071,7 +1072,10 @@ export class DeviceCaptureService {
     // agy answers the calls of a turn's last reply in the next turn's first request: fill them into the turn before.
     const before = turn.tool === "agy" ? store.previousTurnOfKey(turn) : null;
     const filled = before ? fillPendingFromNextTurn(store.itemsOf(before), rows) : null;
-    store.setTimeline(turn, [...built.items, ...this.gapItems(turn, rows)], before && filled ? { turn: before, items: filled } : undefined);
+    const rewritten = before && filled ? { turn: before, items: filled, ...findSkillLoads("agy", filled) } : undefined;
+    const notStored = store.setTimeline(turn, [...built.items, ...this.gapItems(turn, rows)], rewritten, built.loads);
+    const loadFailure = notStored ?? built.loadError ?? rewritten?.loadError;
+    if (loadFailure) log.warn(`device-capture: skill loads of a turn were not stored device=${turn.deviceId} stream=${turn.streamId} turn=${turn.turnId}: ${loadFailure}`);
     return built.failed;
   }
 

@@ -66,3 +66,32 @@ describe("session history of a running gateway", () => {
     expect(answer.data).not.toHaveProperty("skill_suggestions");
   }, 30_000);
 });
+
+describe("skill loads of a running gateway", () => {
+  it("are off unless the setting turns them on", () => {
+    expect(loadGatewayConfig().memory.skillLoads).toEqual({ enabled: false });
+  });
+
+  it("have their read route, which checks the key of the caller", async () => {
+    const gateway = new TdaiGateway({
+      deployMode: "standalone",
+      instanceId: "default",
+      server: { port: 0, host: "127.0.0.1" },
+      data: { baseDir: dir },
+      memory: { ...loadGatewayConfig().memory, skillLoads: { enabled: true } },
+    });
+    await gateway.start();
+    try {
+      const { port } = (gateway as unknown as { server: Server }).server.address() as AddressInfo;
+      const res = await fetch(`http://127.0.0.1:${port}/v3/session-history/skill-loads/session`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer test", "x-tdai-service-id": "default" },
+        body: JSON.stringify({ user_key: "no-such-key", team_id: "team-1", user_id: "user-1", session_id: "session-1" }),
+      });
+      expect(await res.json()).toMatchObject({ code: 401, message: "invalid_user_key" });
+      expect((gateway as unknown as { deviceCaptureStore: { skillLoadsStartedAt(): number | null } }).deviceCaptureStore.skillLoadsStartedAt()).not.toBeNull();
+    } finally {
+      await gateway.stop();
+    }
+  }, 30_000);
+});

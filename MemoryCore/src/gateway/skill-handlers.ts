@@ -2584,6 +2584,9 @@ export async function handleUsageRecord(
         relative_path: event.relative_path ?? null,
         content_hash: event.content_hash ? event.content_hash.toLowerCase() : null,
         used_at_ms: event.used_at_ms,
+        agent_id: event.agent_id,
+        turn_id: event.turn_id,
+        call_id: event.call_id,
       })),
     });
     return successEnvelope(result, requestId);

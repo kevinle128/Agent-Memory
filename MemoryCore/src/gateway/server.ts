@@ -137,6 +137,7 @@ import { makeMemoryGenerationLogRouteTable } from "./memory-generation-log-handl
 import { makePersonaRegenerateRouteTable, type PersonaRegenerateDeps } from "./persona-regenerate-handlers.js";
 import { makeLlmCallRouteTable } from "./llm-call-handlers.js";
 import { makeSessionHistoryRouteTable } from "./session-history-handlers.js";
+import { makeSkillLoadRouteTable } from "./skill-load-handlers.js";
 import { handleOffloadV2Route } from "../offload_server/router.js";
 import type { OffloadV2Deps } from "../offload_server/router.js";
 import { resolveV3StrictIsolation } from "../utils/env-config.js";
@@ -942,6 +943,7 @@ export class TdaiGateway {
   private startDeviceCapture(dbPath: string, instanceId: string, buffer?: CaptureBuffer): DeviceCaptureService {
     const store = new DeviceCaptureStore(captureDbPath(dbPath));
     store.init();
+    if (this.config.memory.skillLoads.enabled) store.enableSkillLoads(Date.now());
     this.deviceCaptureStore = store;
     const l0Store = async () => {
       if (this.storePool && this.configProvider) {
@@ -1492,7 +1494,7 @@ export class TdaiGateway {
           }
         },
       };
-      const mergedDeps = Object.assign({}, v2Deps, skillDeps, personaDeps, { getSkillReader: () => this.skillReader });
+      const mergedDeps = Object.assign({}, v2Deps, skillDeps, personaDeps, { getSkillReader: () => this.skillReader, getSkillLoadStore: () => this.deviceCaptureStore });
 
       // Merge management-plane extra route tables.
       const extraRoutes = {
@@ -1504,6 +1506,7 @@ export class TdaiGateway {
         ...makePersonaRegenerateRouteTable(),
         ...makeLlmCallRouteTable(),
         ...makeSessionHistoryRouteTable(),
+        ...makeSkillLoadRouteTable(),
       } as Record<
         string,
         (body: unknown, auth: import("./v2-schemas.js").V2AuthContext, requestId: string, deps: unknown) => Promise<import("./v2-schemas.js").ApiResponseEnvelope>

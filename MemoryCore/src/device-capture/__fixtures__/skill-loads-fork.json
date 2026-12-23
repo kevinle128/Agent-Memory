@@ -1,0 +1,100 @@
+{
+ "tool": "claude",
+ "exchanges": [
+  {
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "first task"
+      },
+      {
+       "type": "text",
+       "text": "Base directory for this skill: /home/u1/.claude/skills/log-check\n\n# Log check\n\nRead the log."
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "tool_use",
+       "id": "o1",
+       "name": "Skill",
+       "input": {
+        "skill": "release-steps"
+       }
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "tool_result",
+       "tool_use_id": "o1",
+       "content": "Launching skill: release-steps"
+      },
+      {
+       "type": "text",
+       "text": "Base directory for this skill: /home/u1/.claude/skills/release-steps\n\n# Release steps"
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "tool_use",
+       "id": "o2",
+       "name": "Read",
+       "input": {
+        "file_path": "/home/u1/.claude/skills/db-notes/SKILL.md"
+       }
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "tool_result",
+       "tool_use_id": "o2",
+       "content": "1\t# Db notes"
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "text",
+       "text": "Done."
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "now check the api"
+      },
+      {
+       "type": "text",
+       "text": "Base directory for this skill: /home/u1/.claude/skills/api-notes\n\n# Api notes"
+      }
+     ]
+    }
+   ],
+   "reply": [
+    {
+     "type": "text",
+     "text": "Ok."
+    }
+   ]
+  }
+ ]
+}

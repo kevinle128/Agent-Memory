@@ -13,6 +13,10 @@ export interface LocalSkillUsageEventWrite {
   relative_path: string | null;
   content_hash: string | null;
   used_at_ms: number;
+  /** The agent, turn and tool call of the use; a client that does not know them leaves them out. */
+  agent_id?: string;
+  turn_id?: string;
+  call_id?: string;
 }
 
 export interface LocalSkillUsageRow {

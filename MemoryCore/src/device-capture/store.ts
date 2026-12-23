@@ -12,6 +12,7 @@ import { promisify } from "node:util";
 import { gunzip, gunzipSync, gzip, gzipSync } from "node:zlib";
 import { buildProjectIdentity } from "./project-identity.js";
 import { READ_ALL, type ReadScope } from "./read-access.js";
+import type { SkillLoad, SkillLoadHow } from "./skill-loads.js";
 import type { TimelineItem } from "./timeline.js";
 
 // Async zlib only: a sync call on a row of tens of MiB would block the one event loop, and the proxy fails every agent request
@@ -292,8 +293,21 @@ function scopeCondition(scope: ReadScope): { sql: string; args: string[] } {
 /** A turn that a write made complete, or opened again. */
 export type TurnChange = Pick<TurnRecord, "userId" | "sessionId" | "agentKey" | "endedAt">;
 
+/** A stored load with the turn it came in, which holds its user, team, session, project and tool. */
+export interface StoredSkillLoad {
+  turn: TurnRecord;
+  load: SkillLoad;
+}
+
+/** A skill name without its plugin, the key that a read of one skill looks up; the index holds this expression. */
+const SHORT_SKILL_NAME = "substr(skill_name, instr(skill_name, ':') + 1)";
+const SKILL_LOAD_COLUMNS = "l.item_key, l.call_id, l.how, l.skill_name, l.skill_path, l.partial, l.edited, l.sha256, l.loaded_at";
+const SKILL_LOAD_TURN = "l.device_id = t.device_id AND l.stream_id = t.stream_id AND l.turn_id = t.turn_id";
+
 export class DeviceCaptureStore {
   private db!: DatabaseSync;
+  /** When skill loads were first turned on; null while they are off. */
+  private skillLoadsSince: number | null = null;
   private readonly events: string[] = [];
   private readonly changed: TurnChange[] = [];
   /**
@@ -397,6 +411,14 @@ export class DeviceCaptureStore {
         PRIMARY KEY (sha256, idx)
       );
       CREATE INDEX IF NOT EXISTS device_capture_git_blob_chunks_off ON device_capture_git_blob_chunks (sha256, off);
+      CREATE TABLE IF NOT EXISTS device_capture_skill_loads (
+        device_id TEXT NOT NULL, stream_id TEXT NOT NULL, turn_id TEXT NOT NULL, item_key TEXT NOT NULL,
+        call_id TEXT, how TEXT NOT NULL, skill_name TEXT NOT NULL, skill_path TEXT,
+        partial INTEGER NOT NULL, edited INTEGER NOT NULL, sha256 TEXT, loaded_at INTEGER NOT NULL,
+        PRIMARY KEY (device_id, stream_id, turn_id, item_key)
+      );
+      CREATE INDEX IF NOT EXISTS device_capture_skill_loads_name ON device_capture_skill_loads (${SHORT_SKILL_NAME});
+      CREATE TABLE IF NOT EXISTS device_capture_skill_loads_start (id INTEGER PRIMARY KEY CHECK (id = 1), started_at INTEGER NOT NULL);
     `);
     // A turn or a row stored before digests existed has none; a missing digest is "unknown" and never a conflict.
     this.addMissingColumns("device_capture_rows", { digest: "TEXT" });
@@ -433,6 +455,17 @@ export class DeviceCaptureStore {
   private addMissingColumns(table: string, columns: Record<string, string>): void {
     const have = new Set((this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((c) => c.name));
     for (const [name, type] of Object.entries(columns)) if (!have.has(name)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
+  }
+
+  /** Turns the recording of skill loads on. The first time, `now` is stored as its start; it is never written again. */
+  enableSkillLoads(now: number): void {
+    this.db.prepare("INSERT OR IGNORE INTO device_capture_skill_loads_start (id, started_at) VALUES (1, ?)").run(now);
+    this.skillLoadsSince = this.skillLoadsStartedAt();
+  }
+
+  skillLoadsStartedAt(): number | null {
+    const r = this.db.prepare("SELECT started_at FROM device_capture_skill_loads_start WHERE id = 1").get() as { started_at: number } | undefined;
+    return r ? Number(r.started_at) : null;
   }
 
   /** For the tables of a feature that must commit with the turns. */
@@ -1271,13 +1304,64 @@ export class DeviceCaptureStore {
   /**
    * The turn's items replace any earlier ones, in one transaction; `previous` rewrites the items of the turn before it. The turn
    * stays pending when a late reply reopened it since `t` was read: the next drain builds it again from all its rows.
+   * The skill loads of each turn replace its earlier ones too. Returns why they could not be stored; the items are stored then.
    */
-  setTimeline(t: TurnRecord, items: TimelineItem[], previous?: { turn: TurnRecord; items: TimelineItem[] }): void {
-    this.tx(() => {
+  setTimeline(t: TurnRecord, items: TimelineItem[], previous?: { turn: TurnRecord; items: TimelineItem[]; loads?: SkillLoad[] }, loads: SkillLoad[] = []): string | undefined {
+    // A session that began before the start gets no loads. It is looked up before the write, so the write reads no other turn,
+    // and only for a turn with loads: for a new session the lookup walks all earlier turns of the user.
+    const since = this.skillLoadsSince;
+    const writes = since === null ? [] : [{ turn: t, loads }, ...(previous ? [{ turn: previous.turn, loads: previous.loads ?? [] }] : [])]
+      .map((w) => ({ turn: w.turn, loads: w.loads.length > 0 && this.firstSessionTurnEnd(w.turn.userId, w.turn.sessionId, since) !== null ? [] : w.loads }));
+    return this.tx(() => {
       this.replaceItems(t, items);
       if (previous) this.replaceItems(previous.turn, previous.items);
       this.db.prepare(`UPDATE device_capture_turns SET timeline_done = 1 WHERE ${TURN} AND rev = ?`).run(t.deviceId, t.streamId, t.turnId, t.rev);
+      if (writes.length === 0) return undefined;
+      this.db.exec("SAVEPOINT skill_loads");
+      let failure: string | undefined;
+      try {
+        for (const w of writes) this.replaceSkillLoads(w.turn, w.loads);
+      } catch (error) {
+        this.db.exec("ROLLBACK TO skill_loads");
+        failure = (error as Error).message;
+      }
+      this.db.exec("RELEASE skill_loads");
+      return failure;
     });
+  }
+
+  private replaceSkillLoads(t: TurnRecord, loads: SkillLoad[]): void {
+    this.db.prepare(`DELETE FROM device_capture_skill_loads WHERE ${TURN}`).run(t.deviceId, t.streamId, t.turnId);
+    const ins = this.db.prepare(
+      `INSERT INTO device_capture_skill_loads (device_id, stream_id, turn_id, item_key, call_id, how, skill_name, skill_path, partial, edited, sha256, loaded_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    for (const l of loads) ins.run(t.deviceId, t.streamId, t.turnId, l.itemKey, l.callId, l.how, l.name, l.path, l.partial ? 1 : 0, l.edited ? 1 : 0, l.sha256, l.ts);
+  }
+
+  private storedSkillLoad(r: Record<string, unknown>): StoredSkillLoad {
+    return {
+      turn: this.turnOf(r),
+      load: {
+        itemKey: String(r.item_key), callId: (r.call_id as string | null) ?? null, how: r.how as SkillLoadHow, name: String(r.skill_name),
+        path: (r.skill_path as string | null) ?? null, partial: !!r.partial, edited: !!r.edited, sha256: (r.sha256 as string | null) ?? null, ts: Number(r.loaded_at),
+      },
+    };
+  }
+
+  /** The skill loads of one session of one team, oldest first. */
+  skillLoadsOfSession(userId: string, teamId: string, sessionId: string): StoredSkillLoad[] {
+    const sql = `SELECT t.*, ${SKILL_LOAD_COLUMNS} FROM device_capture_turns t INDEXED BY device_capture_turns_user_team
+      CROSS JOIN device_capture_skill_loads l ON ${SKILL_LOAD_TURN}
+      WHERE t.user_id = ? AND t.team_id = ? AND t.session_id = ? ORDER BY l.loaded_at, t.stream_id, l.item_key`;
+    return (this.db.prepare(sql).all(userId, teamId, sessionId) as Record<string, unknown>[]).map((r) => this.storedSkillLoad(r));
+  }
+
+  /** The loads in one team of the skills that have this name, whatever their plugin; oldest first. */
+  skillLoadsByName(teamId: string, name: string): StoredSkillLoad[] {
+    const sql = `SELECT t.*, ${SKILL_LOAD_COLUMNS} FROM device_capture_skill_loads l CROSS JOIN device_capture_turns t ON ${SKILL_LOAD_TURN}
+      WHERE ${SHORT_SKILL_NAME} = ? AND t.team_id = ? ORDER BY l.loaded_at, t.stream_id, l.item_key`;
+    return (this.db.prepare(sql).all(name, teamId) as Record<string, unknown>[]).map((r) => this.storedSkillLoad(r));
   }
 
   // ── reads ────────────────────────────────────────────────────────────────────────────────────
@@ -1349,6 +1433,7 @@ export class DeviceCaptureStore {
       this.deleteGit(t);
       this.db.prepare("DELETE FROM device_capture_turn_l0 WHERE device_id = ? AND stream_id = ? AND turn_id = ?").run(t.deviceId, t.streamId, t.turnId);
       this.db.prepare("DELETE FROM device_capture_items WHERE device_id = ? AND stream_id = ? AND turn_id = ?").run(t.deviceId, t.streamId, t.turnId);
+      this.db.prepare(`DELETE FROM device_capture_skill_loads WHERE ${TURN}`).run(t.deviceId, t.streamId, t.turnId);
       this.db.prepare("DELETE FROM device_capture_l1_outbox WHERE device_id = ? AND stream_id = ? AND turn_id = ?").run(t.deviceId, t.streamId, t.turnId);
       this.db.prepare("DELETE FROM device_capture_blocks WHERE device_id = ? AND stream_id = ? AND turn_id = ?").run(t.deviceId, t.streamId, t.turnId);
       this.db.prepare(`DELETE FROM device_capture_turns WHERE ${TURN}`).run(t.deviceId, t.streamId, t.turnId);

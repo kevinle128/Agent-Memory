@@ -1465,6 +1465,9 @@ export class SkillCore {
         relative_path: event.relative_path ?? null,
         content_hash: event.content_hash ?? null,
         used_at_ms: event.used_at_ms ?? now,
+        agent_id: event.agent_id,
+        turn_id: event.turn_id,
+        call_id: event.call_id,
       })),
     });
   }

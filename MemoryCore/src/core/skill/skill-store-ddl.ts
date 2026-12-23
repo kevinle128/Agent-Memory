@@ -329,6 +329,13 @@ export const LOCAL_SKILL_USAGE_DDL = `
     ON local_skill_usage_events(user_id, used_at_ms DESC, usage_id DESC);
 `;
 
+/** The session, turn and tool call of a usage event, when the client sends them. Additive and nullable. */
+export const LOCAL_SKILL_USAGE_ADDED_COLUMNS: ReadonlyArray<{ name: string; ddl: string }> = [
+  { name: "agent_id", ddl: "agent_id TEXT" },
+  { name: "turn_id", ddl: "turn_id TEXT" },
+  { name: "call_id", ddl: "call_id TEXT" },
+];
+
 // ═════════════════════════════════════════════════════════════════════
 //  skill_fts — FTS5 虚拟表（仅索引 head 行）
 // ═════════════════════════════════════════════════════════════════════

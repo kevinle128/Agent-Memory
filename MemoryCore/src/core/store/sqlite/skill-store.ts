@@ -29,6 +29,7 @@ import {
   TEAM_CATALOG_REQUESTS_DDL,
   TEAM_CATALOG_REQUEST_ADDED_COLUMNS,
   TEAM_CATALOG_VERSIONS_DDL,
+  LOCAL_SKILL_USAGE_ADDED_COLUMNS,
   LOCAL_SKILL_USAGE_DDL,
   SKILL_COPIES_DDL,
   SKILL_FTS_DDL,
@@ -295,6 +296,7 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
     this.db.exec(TEAM_CATALOG_VERSIONS_DDL);
     this.backfillTeamCatalogVersions();
     this.db.exec(LOCAL_SKILL_USAGE_DDL);
+    this.addMissingColumns("local_skill_usage_events", LOCAL_SKILL_USAGE_ADDED_COLUMNS);
     this.db.exec(SKILL_COPIES_DDL);
     // 迁移：删除旧版 (team_id, name) 唯一索引（v2 重构后改为 team_id + owner_agent_id + name）
     this.db.exec("DROP INDEX IF EXISTS uniq_skills_team_name_head");
@@ -1523,8 +1525,8 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
     const insert = this.db.prepare(
       `INSERT OR IGNORE INTO local_skill_usage_events (
          user_id, event_id, machine_id, harness, source, skill_name,
-         root_kind, relative_path, content_hash, used_at_ms
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         root_kind, relative_path, content_hash, used_at_ms, agent_id, turn_id, call_id
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     let recorded = 0;
     let duplicates = 0;
@@ -1542,6 +1544,9 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
           event.relative_path,
           event.content_hash,
           event.used_at_ms,
+          event.agent_id ?? null,
+          event.turn_id ?? null,
+          event.call_id ?? null,
         );
         if ((result.changes ?? 0) === 0) duplicates += 1;
         else recorded += 1;
