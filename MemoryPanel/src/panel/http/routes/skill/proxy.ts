@@ -3,6 +3,7 @@ import { isAllowedSkillAction, SKILL_USER_KEY_ACTIONS } from '../../../api/skill
 import type { PanelDeps } from '../../../panel-deps.js';
 import { validatePanelMetaHeaders } from '../../middleware/validate-panel-headers.js';
 import { respondControlError, respondEnvelope } from '../../envelope.js';
+import { verifyUserKey } from '../team-admin.js';
 import type { MetaCallContext } from '../../../kernel/types.js';
 
 /**
@@ -55,12 +56,37 @@ async function readJsonBody(req: Request, maxBytes: number): Promise<Record<stri
  *
  * 复用 validatePanelMetaHeaders：对 /skill/* 路径 readAction 返回 ''（非 auth/verify），
  * 因此强制要求 X-Tdai-User-Key，与 skill 需要 owner 身份的语义一致。
+ *
+ * Every action needs a key that Core accepts: 401 otherwise, and 502 when Core
+ * gives no answer. The proposal actions act as the user of that key.
  */
 export function registerSkillProxyRoutes(api: Hono, deps: PanelDeps): void {
   api.post('/skill/*', validatePanelMetaHeaders(deps), async (c) => {
     const action = readAction(c.req.path);
     if (!action || !isAllowedSkillAction(action)) {
       return respondControlError(c, 404, 'UNKNOWN_SKILL_ACTION');
+    }
+
+    const panelMeta = c.get('panelMeta');
+    const ctx: MetaCallContext = {
+      instanceId: panelMeta.instanceId,
+      gatewayEndpoint: panelMeta.gatewayEndpoint,
+      gatewayApiKey: panelMeta.gatewayApiKey,
+      userKey: panelMeta.userKey,
+      reqId: c.get('reqId'),
+    };
+
+    // Only a key that Core accepts gets further. The body of any other request is not read.
+    const user = await verifyUserKey(deps, ctx).catch((err: unknown) => {
+      const detail = err instanceof Error ? err.message : String(err);
+      deps.logger.warn('skill proxy: key check failed', { reqId: ctx.reqId, err: detail });
+      return 'no_answer' as const;
+    });
+    if (typeof user === 'string') {
+      c.header('Connection', 'close');
+      return user === 'unknown_key'
+        ? respondControlError(c, 401, 'INVALID_USER_KEY')
+        : respondControlError(c, 502, 'AUTH_VERIFY_FAILED');
     }
 
     const parsedBody = await readJsonBody(c.req.raw, deps.config.skillMaxBodyBytes);
@@ -70,19 +96,13 @@ export function registerSkillProxyRoutes(api: Hono, deps: PanelDeps): void {
     }
     let body = parsedBody;
 
-    const panelMeta = c.get('panelMeta');
     // The authenticated header is the only user key Core may see. A JSON
     // user_key cannot name a different user, and the web client may omit it.
     if ((SKILL_USER_KEY_ACTIONS as readonly string[]).includes(action)) {
       body = { ...body, user_key: panelMeta.userKey };
     }
-    const ctx: MetaCallContext = {
-      instanceId: panelMeta.instanceId,
-      gatewayEndpoint: panelMeta.gatewayEndpoint,
-      gatewayApiKey: panelMeta.gatewayApiKey,
-      userKey: panelMeta.userKey,
-      reqId: c.get('reqId'),
-    };
+    // The proposal actions act as the user of the signed-in key.
+    if (action.startsWith('proposals/')) body = { ...body, user_id: user.userId };
 
     const envelope = await deps.skillKernel.invoke(action, body, ctx);
     return respondEnvelope(c, envelope);

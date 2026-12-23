@@ -16,6 +16,8 @@ function proxyApp(invoke: ReturnType<typeof vi.fn>, skillMaxBodyBytes = 1024 * 1
       }),
     },
     skillKernel: { invoke },
+    // Core accepts the key of each request here; the sign-in check has its own tests.
+    metaKernel: { invoke: async () => ({ code: 0, message: 'ok', data: { valid: true, user: { user_id: 'u' } } }) },
   } as unknown as PanelDeps;
   registerSkillProxyRoutes(api, deps);
   return api;
