@@ -760,6 +760,8 @@ L0/L1 列表批量删除。**仅资产 Owner**。
 
 **请求体**：`{ agent_id: string }`
 
+**权限（Permissions）**：the owner of the agent, while an active member of its team. An active admin of the team may also delete the agent when the owner is no active member. Every other caller gets `403 NOT_YOUR_AGENT`. A caller who may not read the team gets `404 AGENT_NOT_FOUND`. When a membership check gets no answer, the route answers `502 PERMISSION_CHECK_FAILED` and deletes nothing.
+
 **响应** `data`
 
 | 字段 | 类型 | 说明 |

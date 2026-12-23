@@ -2114,10 +2114,38 @@ export class MetadataService {
     return team;
   }
 
-  private async assertCallerIsAgentOwner(ctx: V3AuthContext, agentId: string): Promise<AgentEntity> {
-    const agent = await this.getAgentById(agentId);
+  /** The agent, when the caller may read its team. A refused caller gets the answer of an unknown id. */
+  private async requireReadableAgent(ctx: V3AuthContext, agentId: string): Promise<AgentEntity> {
+    const agent = await this.getAgentForCaller(agentId, ctx);
     if (!agent) throw new MetadataError("agent_not_found", `agent not found: ${agentId}`);
-    this.assertCallerIsResourceOwner(ctx, agent.owner_user_id);
+    return agent;
+  }
+
+  /** The task, when the caller may read its team. A refused caller gets the answer of an unknown id. */
+  private async requireReadableTask(ctx: V3AuthContext, taskId: string): Promise<TaskEntity> {
+    const task = await this.getTaskForCaller(taskId, ctx);
+    if (!task) throw new MetadataError("task_not_found", `task not found: ${taskId}`);
+    return task;
+  }
+
+  /**
+   * Allows the owner of a resource of a team. It also allows an active admin of that team when the owner is no
+   * active member, so that what a person leaves behind can still be managed.
+   */
+  private async assertOwnerOrAdminForAbsentOwner(ctx: V3AuthContext, teamId: string, ownerUserId: string): Promise<void> {
+    const callerId = this.requireCallerId(ctx);
+    if (callerId === ownerUserId) return;
+    const caller = await this.store.getTeamMember(teamId, callerId);
+    if (caller?.status === "active" && caller.role === "admin") {
+      const owner = await this.store.getTeamMember(teamId, ownerUserId);
+      if (owner?.status !== "active") return;
+    }
+    throw new MetadataError("permission_denied", "caller is not resource owner");
+  }
+
+  private async assertCallerMayChangeAgent(ctx: V3AuthContext, agentId: string): Promise<AgentEntity> {
+    const agent = await this.requireReadableAgent(ctx, agentId);
+    await this.assertOwnerOrAdminForAbsentOwner(ctx, agent.team_id, agent.owner_user_id);
     return agent;
   }
 
@@ -2127,25 +2155,22 @@ export class MetadataService {
    * assertCallerIsAssetOwnerOrTeamAdmin 先例，放通 team admin）。
    */
   private async assertCallerIsAgentOwnerOrTeamAdmin(ctx: V3AuthContext, agentId: string): Promise<AgentEntity> {
-    const agent = await this.getAgentById(agentId);
-    if (!agent) throw new MetadataError("agent_not_found", `agent not found: ${agentId}`);
+    const agent = await this.requireReadableAgent(ctx, agentId);
     const callerId = this.requireCallerId(ctx);
     if (agent.owner_user_id === callerId) return agent;
     await this.assertCallerIsTeamAdmin(ctx, agent.team_id);
     return agent;
   }
 
-  private async assertCallerIsTaskCreator(ctx: V3AuthContext, taskId: string): Promise<TaskEntity> {
-    const task = await this.getTaskById(taskId);
-    if (!task) throw new MetadataError("task_not_found", `task not found: ${taskId}`);
-    this.assertCallerIsResourceOwner(ctx, task.creator_user_id);
+  private async assertCallerMayChangeTask(ctx: V3AuthContext, taskId: string): Promise<TaskEntity> {
+    const task = await this.requireReadableTask(ctx, taskId);
+    await this.assertOwnerOrAdminForAbsentOwner(ctx, task.team_id, task.creator_user_id);
     return task;
   }
 
   /** The caller is an active member of the task's team. Used where any member may change the task. */
   private async assertCallerIsActiveTaskMember(ctx: V3AuthContext, taskId: string): Promise<TaskEntity> {
-    const task = await this.getTaskById(taskId);
-    if (!task) throw new MetadataError("task_not_found", `task not found: ${taskId}`);
+    const task = await this.requireReadableTask(ctx, taskId);
     await this.requireActiveTeamMember(ctx, task.team_id);
     return task;
   }
@@ -2164,6 +2189,184 @@ export class MetadataService {
     if (asset.owner_user_id === callerId) return asset;
     await this.assertCallerIsTeamAdmin(ctx, asset.team_id);
     return asset;
+  }
+
+  // ============================================================
+  // Caller-scoped reads of teams, agents, tasks and what belongs to them
+  // ============================================================
+
+  /** A team may be read by the System Admin, an active member, or the owner in the team record. */
+  private async canReadTeam(ctx: V3AuthContext, teamId: string): Promise<boolean> {
+    if (ctx.isSystemAdmin) return true;
+    const callerId = this.requireCallerId(ctx);
+    const member = await this.store.getTeamMember(teamId, callerId);
+    if (member?.status === "active") return true;
+    return (await this.store.getTeamById(teamId))?.owner_user_id === callerId;
+  }
+
+  /** `canReadTeam`, asked once for each team of one request. */
+  private teamReadCheck(ctx: V3AuthContext): (teamId: string) => Promise<boolean> {
+    const asked = new Map<string, Promise<boolean>>();
+    return (teamId) => {
+      let answer = asked.get(teamId);
+      if (!answer) asked.set(teamId, (answer = this.canReadTeam(ctx, teamId)));
+      return answer;
+    };
+  }
+
+  /** The row when the caller may read its team, else null, so that a refused read answers as an unknown id. */
+  private async onlyReadable<T extends { team_id: string }>(row: T | null, ctx: V3AuthContext): Promise<T | null> {
+    return row && (await this.canReadTeam(ctx, row.team_id)) ? row : null;
+  }
+
+  /** Keeps the rows of teams that the caller may read, and cuts the page after that, so that `total` is right. */
+  private async pageOfReadable<T extends { team_id: string }>(
+    ctx: V3AuthContext,
+    pagination: PaginationParams,
+    fetchPage: (page: PaginationParams) => Promise<PaginatedResult<T>>,
+  ): Promise<PaginatedResult<T>> {
+    const canRead = this.teamReadCheck(ctx);
+    const rows: T[] = [];
+    const limit = 100;
+    for (let offset = 0; ; offset += limit) {
+      const page = await fetchPage({ limit, offset });
+      for (const row of page.items) if (await canRead(row.team_id)) rows.push(row);
+      if (offset + page.items.length >= page.total) break;
+    }
+    return paginateArray(rows, pagination);
+  }
+
+  /** A read about one person is for that person; the System Admin may name any user. */
+  private assertCallerMayName(ctx: V3AuthContext, userId: string): void {
+    if (!ctx.isSystemAdmin) this.assertCallerIsOwner(userId, this.requireCallerId(ctx));
+  }
+
+  async getTeamForCaller(teamId: string, ctx: V3AuthContext): Promise<TeamEntity | null> {
+    return this.onlyReadable(await this.getTeamById(teamId), ctx);
+  }
+
+  async listTeamsForCaller(
+    userId: string,
+    ctx: V3AuthContext,
+    pagination: PaginationParams,
+    filter?: { name?: string },
+  ): Promise<PaginatedResult<TeamEntity>> {
+    this.assertCallerMayName(ctx, userId);
+    return this.listTeamsByUser(userId, pagination, filter);
+  }
+
+  async getAgentForCaller(agentId: string, ctx: V3AuthContext): Promise<AgentEntity | null> {
+    return this.onlyReadable(await this.getAgentById(agentId), ctx);
+  }
+
+  async listAgentsByTeamForCaller(
+    teamId: string,
+    ctx: V3AuthContext,
+    pagination: PaginationParams,
+    filter?: AgentFilter,
+  ): Promise<PaginatedResult<AgentEntity>> {
+    if (!(await this.canReadTeam(ctx, teamId))) return paginateArray([], pagination);
+    return this.listAgentsByTeam(teamId, pagination, filter);
+  }
+
+  async listAgentsByOwnerForCaller(
+    ownerId: string,
+    ctx: V3AuthContext,
+    pagination: PaginationParams,
+    filter?: AgentFilter,
+  ): Promise<PaginatedResult<AgentEntity>> {
+    this.assertCallerMayName(ctx, ownerId);
+    if (ctx.isSystemAdmin) return this.listAgentsByOwner(ownerId, pagination, filter);
+    return this.pageOfReadable(ctx, pagination, (page) => this.listAgentsByOwner(ownerId, page, filter));
+  }
+
+  async getTaskForCaller(taskId: string, ctx: V3AuthContext): Promise<TaskEntity | null> {
+    return this.onlyReadable(await this.getTaskById(taskId), ctx);
+  }
+
+  async listTasksByTeamForCaller(
+    teamId: string,
+    ctx: V3AuthContext,
+    pagination: PaginationParams,
+    filter?: TaskFilter,
+  ): Promise<PaginatedResult<TaskEntity>> {
+    if (!(await this.canReadTeam(ctx, teamId))) return paginateArray([], pagination);
+    return this.listTasksByTeam(teamId, pagination, filter);
+  }
+
+  /** Tasks of one creator across teams. Without a creator only the System Admin gets an answer. */
+  async listTasksForCaller(
+    filter: TaskFilter,
+    ctx: V3AuthContext,
+    pagination: PaginationParams,
+  ): Promise<PaginatedResult<TaskEntity>> {
+    this.assertCallerMayName(ctx, filter.creator_user_id ?? "");
+    if (ctx.isSystemAdmin) return this.listTasks(filter, pagination);
+    return this.pageOfReadable(ctx, pagination, (page) => this.listTasks(filter, page));
+  }
+
+  async listTaskAgentsForCaller(
+    taskId: string,
+    ctx: V3AuthContext,
+    pagination: PaginationParams,
+  ): Promise<PaginatedResult<TaskAgentEntity>> {
+    if (!(await this.getTaskForCaller(taskId, ctx))) return paginateArray([], pagination);
+    return this.listTaskAgents(taskId, pagination);
+  }
+
+  /**
+   * An unknown agent and an agent that the caller may not read are both "not found", never an empty list:
+   * a caller of this list replaces the whole set of bindings with what it read.
+   */
+  async listAgentFixedAssetsForCaller(
+    agentId: string,
+    ctx: V3AuthContext,
+    pagination: PaginationParams,
+  ): Promise<PaginatedResult<FixedAssetBindingEntity>> {
+    await this.requireReadableAgent(ctx, agentId);
+    return this.listAgentFixedAssets(agentId, pagination);
+  }
+
+  async listAgentFixedAssetsWithDetailForCaller(
+    params: ListWithDetailParams,
+    ctx: V3AuthContext,
+  ): Promise<AgentFixedAssetDetailResult> {
+    await this.requireReadableAgent(ctx, params.agent_id);
+    return this.listAgentFixedAssetsWithDetail(params);
+  }
+
+  /** An agent that the caller may not read keeps its place with zero counts, as an unknown id does. */
+  async summarizeAgentFixedAssetsForCaller(
+    params: SummarizeAgentFixedAssetsParams,
+    ctx: V3AuthContext,
+  ): Promise<AgentFixedAssetSummaryResult> {
+    const result = await this.summarizeAgentFixedAssetsByAgents(params);
+    if (ctx.isSystemAdmin) return result;
+    const canRead = this.teamReadCheck(ctx);
+    for (const item of result.items) {
+      const agent = await this.getAgentById(item.agent_id);
+      if (agent && (await canRead(agent.team_id))) continue;
+      item.counts = { skill: 0, code_graph: 0, llm_wiki: 0, chat_memory: 0 };
+      item.total = 0;
+    }
+    return result;
+  }
+
+  async listAccessibleAssetsForCaller(
+    params: ListAccessibleAssetsParams,
+    ctx: V3AuthContext,
+  ): Promise<PaginatedResult<AssetEntity>> {
+    const userId = await resolveUserId(this, params);
+    this.assertCallerMayName(ctx, userId);
+    return this.listAccessibleAssets({ ...params, user_id: userId });
+  }
+
+  async checkAssetPermissionForCaller(params: CheckPermissionParams, ctx: V3AuthContext): Promise<PermCheckResult> {
+    const userId = await resolveUserId(this, params);
+    this.assertCallerMayName(ctx, userId);
+    // An agent the caller may not read gets the answer of an unknown id.
+    if (params.agent_id) await this.requireReadableAgent(ctx, params.agent_id);
+    return this.checkAssetPermission({ ...params, user_id: userId });
   }
 
   // ============================================================
@@ -2255,19 +2458,19 @@ export class MetadataService {
     patch: Partial<AgentEntity>,
     ctx: V3AuthContext,
   ): Promise<AgentEntity> {
-    await this.assertCallerIsAgentOwner(ctx, agentId);
+    await this.assertCallerMayChangeAgent(ctx, agentId);
     return this.updateAgent(agentId, patch);
   }
 
   async deleteAgentsForCaller(agentIds: string[], ctx: V3AuthContext): Promise<BatchDeleteResult> {
     for (const agentId of agentIds) {
-      await this.assertCallerIsAgentOwner(ctx, agentId);
+      await this.assertCallerMayChangeAgent(ctx, agentId);
     }
     return this.deleteAgents(agentIds);
   }
 
   async archiveAgentForCaller(agentId: string, ctx: V3AuthContext): Promise<AgentEntity> {
-    await this.assertCallerIsAgentOwner(ctx, agentId);
+    await this.assertCallerMayChangeAgent(ctx, agentId);
     return this.archiveAgent(agentId);
   }
 
@@ -2283,11 +2486,11 @@ export class MetadataService {
     patch: Partial<TaskEntity>,
     ctx: V3AuthContext,
   ): Promise<TaskEntity> {
-    // Any active member of the task's team may update it; delete and archive stay with the creator.
+    // Any active member of the task's team may update it; delete and archive follow assertCallerMayChangeTask.
     const task = await this.assertCallerIsActiveTaskMember(ctx, taskId);
-    // Completing a task is what archive does, and archive is the creator's: the same rule holds here.
+    // Completing a task is what archive does: the same rule holds here.
     if (patch.status === "completed" && task.status !== "completed") {
-      this.assertCallerIsResourceOwner(ctx, task.creator_user_id);
+      await this.assertOwnerOrAdminForAbsentOwner(ctx, task.team_id, task.creator_user_id);
     }
     // A Plane task keeps the id, source type and code that Plane gave it; only Plane's upsert changes them.
     const changesSourceType = patch.source_type !== undefined && patch.source_type !== task.source_type;
@@ -2451,13 +2654,13 @@ export class MetadataService {
 
   async deleteTasksForCaller(taskIds: string[], ctx: V3AuthContext): Promise<BatchDeleteResult> {
     for (const taskId of taskIds) {
-      await this.assertCallerIsTaskCreator(ctx, taskId);
+      await this.assertCallerMayChangeTask(ctx, taskId);
     }
     return this.deleteTasks(taskIds);
   }
 
   async archiveTaskForCaller(taskId: string, ctx: V3AuthContext): Promise<TaskEntity> {
-    await this.assertCallerIsTaskCreator(ctx, taskId);
+    await this.assertCallerMayChangeTask(ctx, taskId);
     return this.archiveTask(taskId);
   }
 
@@ -2479,12 +2682,12 @@ export class MetadataService {
     roleInTask: string | undefined,
     ctx: V3AuthContext,
   ): Promise<TaskAgentEntity> {
-    await this.assertCallerIsTaskCreator(ctx, taskId);
+    await this.assertCallerMayChangeTask(ctx, taskId);
     return this.linkTaskAgent(taskId, agentId, roleInTask);
   }
 
   async unlinkTaskAgentForCaller(taskId: string, agentId: string, ctx: V3AuthContext): Promise<void> {
-    await this.assertCallerIsTaskCreator(ctx, taskId);
+    await this.assertCallerMayChangeTask(ctx, taskId);
     return this.unlinkTaskAgent(taskId, agentId);
   }
 

@@ -9,16 +9,13 @@
  *
  * 本路由的做法（业务级联收口在 control 层，不改内核）：
  *   1. auth/verify 反查 caller
- *   2. agent/get 拿到 agent，强校验 owner_user_id === caller（本期不允许 admin 代删），
- *      且 caller 仍是该 agent 所在团队的 active 成员
+ *   2. agent/get, then the permission check. The owner of the agent may delete it while still an active
+ *      member of its team. An active admin of the team may delete it when the owner is no active member.
  *   3. skill/list 按 owner_agent_id + active 分页拉全
  *   4. 逐条 skill/delete —— 任一失败立即中断，返回 500 + 已删列表 + 失败 skill_id
  *      + 内核错误 message；此时 agent/archive 不会被调用，caller 需要修复后重试
  *   5. 全部 skill 成功归档后调 meta/agent/archive
  *      —— 内核在同一次 archive 里顺手清 chat_memory（这部分保持原样）
- *
- * 为什么不做 admin 代删：内核 skill/delete 要求 caller 是 owner_agent 的 owner；
- * admin 代删需要 impersonation 或 control 层拿到 owner 的 user_key，本期先不做。
  *
  * 前端配套：agentsApi.delete 需从 meta/agent/archive 切到本路由；如果要跳过级联走
  * 老逻辑（例如迁移工具），可继续直接调 /api/v1/meta/agent/archive（保留逃生舱）。
@@ -29,7 +26,7 @@ import { validatePanelMetaHeaders } from '../middleware/validate-panel-headers.j
 import { respondControlError, respondEnvelope } from '../envelope.js';
 import type { MetaEnvelope } from '../../kernel/envelope.js';
 import type { MetaCallContext } from '../../kernel/types.js';
-import { resolveTeamRole, type TeamRole } from '../../authz/team-role.js';
+import { resolveTeamRole } from '../../authz/team-role.js';
 import {
   buildCtx,
   extractListItems,
@@ -108,19 +105,21 @@ export function registerAgentLifecycleRoutes(api: Hono, deps: PanelDeps): void {
     }
     if (agentEnv.code !== 0) return respondEnvelope(c, agentEnv);
     const agent = agentEnv.data as AgentRaw;
-    if (agent.owner_user_id !== callerId) {
-      return respondControlError(c, 403, 'NOT_YOUR_AGENT');
-    }
-    // The skills of the agent are deleted with it, so the owner must still be a member of its team.
-    let role: TeamRole | null;
+    // The skills of the agent are deleted with it, so this decides who may delete them too.
+    const roleOf = (userId: string) => resolveTeamRole(deps, ctx, userId, agent.team_id);
+    let allowed: boolean;
     try {
-      role = await resolveTeamRole(deps, ctx, callerId, agent.team_id);
+      // The owner's role is read before the caller's: a caller who loses the team meanwhile is then refused.
+      allowed =
+        agent.owner_user_id === callerId
+          ? (await roleOf(callerId)) !== null
+          : (await roleOf(agent.owner_user_id)) === null && (await roleOf(callerId)) === 'admin';
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       deps.logger.warn('agent delete: membership check failed', { reqId: ctx.reqId, agentId, err: detail });
       return respondControlError(c, 502, 'PERMISSION_CHECK_FAILED');
     }
-    if (!role) return respondControlError(c, 403, 'NOT_YOUR_AGENT');
+    if (!allowed) return respondControlError(c, 403, 'NOT_YOUR_AGENT');
 
     // 3. skill list
     const listRes = await listAgentSkills(deps, ctx, callerId, agent.team_id, agent.agent_id);

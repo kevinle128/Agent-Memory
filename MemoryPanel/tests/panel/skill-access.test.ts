@@ -229,14 +229,21 @@ describe('deleting an agent with its skills', () => {
   }
   const CHANGES = ['skill:delete', 'agent/archive'];
 
-  it('deletes nothing and archives nothing for an owner who left the team', async () => {
-    const left = await cascade('leo', 'agt-leo');
-    const notTheirs = await cascade('mia', 'agt-leo');
-    for (const res of [left, notTheirs]) {
-      expect(res.status).toBe(403);
-      expect(res.body.message).toBe('NOT_YOUR_AGENT');
-      expect(res.calls.filter((c) => CHANGES.includes(c))).toEqual([]);
-    }
+  // Core answers agent/get for a person who may not read the team as for an unknown agent.
+  it.each([
+    ['an owner who left the team', 'leo'],
+    ['an admin of another team', 'bea'],
+  ])('answers 404 and deletes nothing for %s', async (_label, user) => {
+    h.invoke.mockImplementation(async (action: string, body: Record<string, unknown>, ctx: unknown) => {
+      if (action === 'agent/get') {
+        return { code: 404, message: 'agent_not_found: not found', request_id: 'r', data: null } as never;
+      }
+      return world.meta(action, body, (ctx as { userKey?: string }).userKey) as never;
+    });
+    const res = await cascade(user, 'agt-leo');
+    expect(res.status).toBe(404);
+    expect(res.body.message).toBe('AGENT_NOT_FOUND');
+    expect(res.calls.filter((c) => CHANGES.includes(c))).toEqual([]);
   });
 
   it('deletes the skills and archives the agent for an owner who is a member', async () => {
@@ -253,6 +260,47 @@ describe('deleting an agent with its skills', () => {
     expect(res.status).toBe(502);
     expect(res.body.message).toBe('PERMISSION_CHECK_FAILED');
     expect(res.text).not.toContain('upstream detail');
+    expect(res.calls.filter((c) => CHANGES.includes(c))).toEqual([]);
+  });
+
+  it('lets a team admin delete the agent and skills of an owner who is no active member', async () => {
+    world.skillBodies.length = 0;
+    const res = await cascade('ann', 'agt-leo');
+    expect(res.status).toBe(200);
+    expect(res.body.data.deleted_skill_ids).toEqual(['s-leo', 's-leo-norow']);
+    expect(res.calls.filter((c) => CHANGES.includes(c))).toEqual(['skill:delete', 'skill:delete', 'agent/archive']);
+    for (const call of world.skillBodies.filter((c) => c.action === 'delete')) {
+      expect(call.body).toMatchObject({ user_id: 'ann', team_id: 'A', agent_id: 'agt-leo' });
+    }
+  });
+
+  it('refuses a team admin for the agent of an active member', async () => {
+    const res = await cascade('ann', 'agt-olly');
+    expect(res.status).toBe(403);
+    expect(res.body.message).toBe('NOT_YOUR_AGENT');
+    expect(res.calls.filter((c) => CHANGES.includes(c))).toEqual([]);
+  });
+
+  it.each([
+    ['a plain member', 'mia'],
+    ['a system admin who is no member', 'root'],
+  ])('refuses %s for the agent of an owner who left', async (_label, user) => {
+    const res = await cascade(user, 'agt-leo');
+    expect(res.status).toBe(403);
+    expect(res.body.message).toBe('NOT_YOUR_AGENT');
+    expect(res.calls.filter((c) => CHANGES.includes(c))).toEqual([]);
+  });
+
+  it.each(['ann', 'leo'])('answers 502 for a team admin when the check of %s gets no answer', async (unanswered) => {
+    h.invoke.mockImplementation(async (action: string, body: Record<string, unknown>, ctx: unknown) => {
+      if (action === 'team-member/get' && body.user_id === unanswered) {
+        return { code: 503, message: 'upstream detail', request_id: 'r', data: null } as never;
+      }
+      return world.meta(action, body, (ctx as { userKey?: string }).userKey) as never;
+    });
+    const res = await cascade('ann', 'agt-leo');
+    expect(res.status).toBe(502);
+    expect(res.body.message).toBe('PERMISSION_CHECK_FAILED');
     expect(res.calls.filter((c) => CHANGES.includes(c))).toEqual([]);
   });
 });
