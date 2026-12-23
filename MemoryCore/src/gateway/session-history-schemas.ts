@@ -88,7 +88,7 @@ export type SessionHistoryL1Run = Omit<MemoryGenerationLog, "decisions"> & {
 };
 
 export type SessionHistoryL2Run = SessionHistoryDocumentRun & {
-  /** Sessions whose memories the run read. */
+  /** Sessions whose memories the run read. One session id of two users counts as two. */
   session_count: number;
 };
 

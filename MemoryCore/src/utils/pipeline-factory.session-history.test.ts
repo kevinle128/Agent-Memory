@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { MemoryGenerationLogStore } from "../core/memory-generation-log/store.js";
 import { formatSceneBlock } from "../core/scene/scene-format.js";
+import { stripSceneNavigation } from "../core/scene/scene-navigation.js";
 import { StorageAdapter } from "../core/storage/adapter.js";
 import { LocalStorageBackend } from "../core/storage/local-backend.js";
 import { VectorStore } from "../core/store/sqlite/memory-store.js";
@@ -206,6 +207,36 @@ describe("L3 runs", () => {
     const log = await l3Log();
     expect(log).toMatchObject({ layer: "l3", status: "succeeded" });
     expect(Object.values(log!.added_lines!)).toEqual([expect.arrayContaining(["- Likes short answers."])]);
+  });
+
+  const BODY = `${PERSONA}\n- Likes short answers.`;
+
+  /**
+   * Writes a profile, then removes its Scene Navigation section, so that the next
+   * L3 run adds the section again. Also adds the L2 run that leads to that L3 run.
+   */
+  async function profileWithoutNavigation(): Promise<void> {
+    await runL3(writer({ "persona.md": BODY }));
+    memory("m2", "s2");
+    await runL2(writer({ "more.md": topic("another topic") }));
+    const stored = (await root.readFile(`${SCOPE_DIR}/persona.md`))!;
+    await write("persona.md", `${stripSceneNavigation(stored)}\n`);
+  }
+
+  const secondL3Log = async () => readLog(store.querySessionHistoryL3Run(key("s2"))!.log_key);
+
+  it("leaves out the profile when the run changed only its Scene Navigation", async () => {
+    await profileWithoutNavigation();
+    await runL3(writer({ "persona.md": BODY }));
+
+    expect((await secondL3Log())!.added_lines).toEqual({});
+  });
+
+  it("lists only the profile lines when the run also changed the Scene Navigation", async () => {
+    await profileWithoutNavigation();
+    await runL3(writer({ "persona.md": `${BODY}\n- Reads the diff first.` }));
+
+    expect(Object.values((await secondL3Log())!.added_lines!)).toEqual([["- Reads the diff first."]]);
   });
 
   it("is found when the run wrote the same profile again, with no added line", async () => {

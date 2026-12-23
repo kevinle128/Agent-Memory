@@ -104,14 +104,18 @@ export interface MemoryGenerationSessionRow {
   time_ms: number;
 }
 
-/** The index rows of one run log: one row for each session. Without `sessions`, the session of the log. */
+/** The index rows of one run log: one row for each session of each user. Without `sessions`, the session of the log. */
 export function generationSessionRows(
   log: MemoryGenerationLog,
   key: string,
   sessions: ReadonlyArray<{ sessionId?: string; userId?: string }> = [{ sessionId: log.session_id, userId: log.user_id }],
 ): MemoryGenerationSessionRow[] {
-  const bySession = new Map(sessions.map((s) => [s.sessionId ?? "", s.userId ?? ""]));
-  return [...bySession].map(([sessionId, userId]) => ({
+  // Two users can use the same session id: each pair is its own session.
+  const pairs = new Map(sessions.map((s) => {
+    const pair = [s.sessionId ?? "", s.userId ?? ""] as const;
+    return [JSON.stringify(pair), pair];
+  }));
+  return [...pairs.values()].map(([sessionId, userId]) => ({
     log_id: log.log_id,
     log_key: key,
     session_id: sessionId,

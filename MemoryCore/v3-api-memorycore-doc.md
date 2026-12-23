@@ -938,7 +938,7 @@ upsert 知识明细（幂等）。
 
 **响应** `data`：日志对象。
 
-An L1 log can have `decisions`, one entry for each memory that the run extracted: `text`, `type`, `action` (`store`, `update`, `merge`, `skip`), `source_message_ids`, `old_memories` (id and text of the replaced memories), `stored_memory_id`, `same_as` and `candidates` (for a skip), and `comparison` (`failed` or `not_run`, when the run did not compare the memory with old memories). An L2 or L3 log can have `added_lines`: for each document that the run changed, the lines that were not in the text before the run. The META header of a topic document does not count: a topic with a change only in its header has no entry. Old logs do not have these fields.
+An L1 log can have `decisions`, one entry for each memory that the run extracted: `text`, `type`, `action` (`store`, `update`, `merge`, `skip`), `source_message_ids`, `old_memories` (id and text of the replaced memories), `stored_memory_id`, `same_as` and `candidates` (for a skip), and `comparison` (`failed` or `not_run`, when the run did not compare the memory with old memories). An L2 or L3 log can have `added_lines`: for each document that the run changed, the lines that were not in the text before the run. The META header of a topic document does not count: a topic with a change only in its header has no entry. The Scene Navigation section of the L3 profile does not count either. Old logs do not have these fields.
 
 **错误**：`404`(MEMORY_GENERATION_LOG_NOT_FOUND)、`503`。
 
@@ -1056,7 +1056,7 @@ The list covers the whole history. The next page starts at `offset` plus the num
 |---|---|
 | `l1_records` | The L1 memories of the session, as in `atomic/query`, plus `source_positions`: the 1-based places of the source messages in the ascending order of `conversation/query`. A source message that the session no longer has is left out |
 | `l1_runs` | L1 generation logs. Each decision also has `source_positions`, by the same rule, so a memory that was skipped, not stored or replaced has its place too |
-| `l2_runs` | L2 generation logs that read memories of this session, plus `session_count` (sessions that the run read) and `documents` (`record_id`, `filename`, `content`) for the topics that the run changed |
+| `l2_runs` | L2 generation logs that read memories of this session, plus `session_count` (sessions that the run read; one session id of two users counts as two) and `documents` (`record_id`, `filename`, `content`) for the topics that the run changed |
 | `l3_run` | The first L3 log of the team and agent after an L2 run of this session, with the profile in `documents`; `null` when there is none |
 | `recording_since` | Time of the oldest recorded run of the team; `null` when the team has none |
 

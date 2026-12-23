@@ -276,6 +276,29 @@ const SESSION_HISTORY_FIRST_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
  */
 const SESSION_ROWS_WHERE = "session_id = ? AND team_id = ? AND +user_id = ? AND +agent_id = ?";
 
+const SESSION_INDEX_COLUMNS = "log_id, session_id, team_id, user_id, agent_id, layer, status, time_ms, log_key";
+
+/** The index from a session to its memory runs: one row for each user of a session id in a run. */
+const sessionIndexTableDdl = (name: string) => `
+  CREATE TABLE IF NOT EXISTS ${name} (
+    log_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    team_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    layer TEXT NOT NULL CHECK (layer IN ('l1','l2','l3')),
+    status TEXT NOT NULL,
+    time_ms INTEGER NOT NULL,
+    log_key TEXT NOT NULL,
+    PRIMARY KEY (log_id, session_id, user_id)
+  );`;
+
+const SESSION_INDEXES_DDL = `
+  CREATE INDEX IF NOT EXISTS idx_memory_generation_sessions_session
+    ON memory_generation_sessions(team_id, session_id, time_ms);
+  CREATE INDEX IF NOT EXISTS idx_memory_generation_sessions_scope
+    ON memory_generation_sessions(team_id, user_id, agent_id, layer, time_ms);`;
+
 export class VectorStore implements IMemoryStore {
   private db: DatabaseSync;
   private readonly dimensions: number;
@@ -468,6 +491,43 @@ export class VectorStore implements IMemoryStore {
       );
       this.degraded = true;
       return { needsReindex: false, reason: `schema init failed: ${message}` };
+    }
+  }
+
+  /**
+   * An earlier release keyed the session index by (log, session), so two users of
+   * one session id had one row. SQLite cannot change a primary key, so the table is
+   * rebuilt in one transaction. On a failure the old table stays, the store works as
+   * before and the next start tries again. The earlier release can use the new table,
+   * because its INSERT OR REPLACE names no key.
+   */
+  private migrateSessionIndexKey(): void {
+    const count = (table: string) => Number((this.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n);
+    let began = false;
+    try {
+      const userInKey = this.db.prepare(
+        "SELECT 1 FROM pragma_table_info('memory_generation_sessions') WHERE name = 'user_id' AND pk > 0",
+      ).get();
+      if (userInKey) return;
+      this.db.exec("BEGIN IMMEDIATE");
+      began = true;
+      this.db.exec("DROP TABLE IF EXISTS memory_generation_sessions_rebuild");
+      this.db.exec(sessionIndexTableDdl("memory_generation_sessions_rebuild"));
+      this.db.exec(
+        `INSERT INTO memory_generation_sessions_rebuild (${SESSION_INDEX_COLUMNS})
+         SELECT ${SESSION_INDEX_COLUMNS} FROM memory_generation_sessions`,
+      );
+      if (count("memory_generation_sessions_rebuild") !== count("memory_generation_sessions")) {
+        throw new Error("the copy does not hold every row");
+      }
+      this.db.exec("DROP TABLE memory_generation_sessions");
+      this.db.exec("ALTER TABLE memory_generation_sessions_rebuild RENAME TO memory_generation_sessions");
+      this.db.exec(SESSION_INDEXES_DDL);
+      this.db.exec("COMMIT");
+    } catch (err) {
+      // Never end a transaction of the caller. SQLite can end ours by itself on an error.
+      if (began) try { this.db.exec("ROLLBACK"); } catch { /* ended already */ }
+      this.logger?.warn(`${TAG} The session index keeps its old key: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
@@ -1024,23 +1084,8 @@ export class VectorStore implements IMemoryStore {
       CREATE INDEX IF NOT EXISTS idx_memory_generation_refs_memory
         ON memory_generation_refs(layer, memory_id);
 
-      CREATE TABLE IF NOT EXISTS memory_generation_sessions (
-        log_id TEXT NOT NULL,
-        session_id TEXT NOT NULL,
-        team_id TEXT NOT NULL,
-        user_id TEXT NOT NULL,
-        agent_id TEXT NOT NULL,
-        layer TEXT NOT NULL CHECK (layer IN ('l1','l2','l3')),
-        status TEXT NOT NULL,
-        time_ms INTEGER NOT NULL,
-        log_key TEXT NOT NULL,
-        PRIMARY KEY (log_id, session_id)
-      );
-      CREATE INDEX IF NOT EXISTS idx_memory_generation_sessions_session
-        ON memory_generation_sessions(team_id, session_id, time_ms);
-      CREATE INDEX IF NOT EXISTS idx_memory_generation_sessions_scope
-        ON memory_generation_sessions(team_id, user_id, agent_id, layer, time_ms);
-
+      ${sessionIndexTableDdl("memory_generation_sessions")}
+      ${SESSION_INDEXES_DDL}
       CREATE TABLE IF NOT EXISTS llm_calls (
         id TEXT PRIMARY KEY,
         instance_id TEXT NOT NULL DEFAULT '',
@@ -1077,6 +1122,7 @@ export class VectorStore implements IMemoryStore {
       CREATE INDEX IF NOT EXISTS idx_llm_calls_stage ON llm_calls(stage, created_at_ms);
       CREATE INDEX IF NOT EXISTS idx_llm_calls_generation ON llm_calls(generation_id);
     `);
+    this.migrateSessionIndexKey();
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_memory_audit_time      ON memory_audit(updated_at_ms)");
 
     // ── FTS5 tables (best-effort — gracefully degrade if fts5 is not compiled in) ──
