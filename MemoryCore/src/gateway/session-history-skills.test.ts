@@ -1,0 +1,68 @@
+/** A running gateway with device capture: the session history routes get the stores of the search only while it is on. */
+
+import { randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import type { AddressInfo, Server } from "node:net";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { loadGatewayConfig } from "./config.js";
+import { TdaiGateway } from "./server.js";
+
+const ENV = ["TDAI_METADATA_SQLITE_BASE_DIR", "TDAI_METADATA_BACKEND", "DEVICE_LOGINS_ENABLED", "DEVICE_LOGIN_KEYS", "DEVICE_LOGIN_REDIS_URL"];
+const saved: Record<string, string | undefined> = {};
+let dir: string;
+
+beforeEach(() => {
+  dir = mkdtempSync(path.join(tmpdir(), "gateway-skills-"));
+  for (const key of ENV) {
+    saved[key] = process.env[key];
+    delete process.env[key];
+  }
+  process.env.TDAI_METADATA_SQLITE_BASE_DIR = path.join(dir, "metadata");
+  process.env.DEVICE_LOGINS_ENABLED = "true";
+  process.env.DEVICE_LOGIN_KEYS = `k1:${randomBytes(32).toString("base64")}`;
+});
+afterEach(() => {
+  for (const key of ENV) {
+    if (saved[key] === undefined) delete process.env[key];
+    else process.env[key] = saved[key];
+  }
+  rmSync(dir, { recursive: true, force: true });
+});
+
+async function get(enabled: boolean) {
+  const gateway = new TdaiGateway({
+    deployMode: "standalone",
+    instanceId: "default",
+    server: { port: 0, host: "127.0.0.1" },
+    data: { baseDir: dir },
+    memory: { ...loadGatewayConfig().memory, skillSuggestions: { enabled } },
+  });
+  await gateway.start();
+  try {
+    const { port } = (gateway as unknown as { server: Server }).server.address() as AddressInfo;
+    const res = await fetch(`http://127.0.0.1:${port}/v3/session-history/get`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer test", "x-tdai-service-id": "default" },
+      body: JSON.stringify({ team_id: "team-1", user_id: "user-1", agent_id: "agent-1", session_id: "session-1" }),
+    });
+    return (await res.json()) as { code: number; data: Record<string, unknown> };
+  } finally {
+    await gateway.stop();
+  }
+}
+
+describe("session history of a running gateway", () => {
+  it("adds the tasks while skill suggestions are on", async () => {
+    const answer = await get(true);
+    expect(answer.code).toBe(0);
+    expect(answer.data.skill_suggestions).toEqual({ started_at: expect.any(String), tools: [], run: null, tasks: [] });
+  }, 30_000);
+
+  it("answers without them while they are off", async () => {
+    const answer = await get(false);
+    expect(answer.code).toBe(0);
+    expect(answer.data).not.toHaveProperty("skill_suggestions");
+  }, 30_000);
+});

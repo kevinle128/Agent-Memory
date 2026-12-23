@@ -1026,15 +1026,18 @@ export class TdaiCore {
    * Returns undefined when LLM credentials are missing — the caller
    * skips constructing SkillExtractor in that case (M0 records the
    * 'extraction.runtime: enabled→noop' degradation).
+   *
+   * The search for repeated tasks takes the same runner, with a logger of its
+   * own: the runner logs the text of a provider error, and that text can quote
+   * the conversation the search read.
    */
-  private buildSkillLlmRunner(): ExtractorLLMRunner | undefined {
+  buildSkillLlmRunner(logger: Logger = this.logger): ExtractorLLMRunner | undefined {
     const cfg = this.cfg.llm;
     if (!cfg?.enabled) return undefined;
     // provider=proxy 时 cfg.apiKey 可能为空（真正的 apiKey 由 resolver 从 env 注入），
     // 因此只要 provider=proxy 就允许构造；provider=openai 时保留原有 baseUrl+apiKey 检查。
     if (!cfg.baseUrl) return undefined;
     if ((cfg.provider ?? "openai") === "openai" && !cfg.apiKey) return undefined;
-    const logger = this.logger;
     // Construct the StandaloneLLMRunner with tools eligible by default.
     // Per-call SkillExtractor passes its own `tools` dict + enableTools=true,
     // which the runner honors over its own setting (see standalone/llm-runner.ts).

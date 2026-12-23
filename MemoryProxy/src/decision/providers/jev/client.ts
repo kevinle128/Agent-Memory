@@ -57,6 +57,9 @@ import {
   type ChoiceQuestion,
   type DecisionProvider,
   type DecisionRequestOptions,
+  type DecisionState,
+  type ProbabilityAnswer,
+  type ProbabilityQuestion,
 } from "../../types.js";
 
 const TAG = "[jev-client]";
@@ -121,7 +124,7 @@ export class JevClient implements DecisionProvider {
    * @returns 问题 ID → 答案。
    */
   async askChoices(
-    state: string,
+    state: DecisionState,
     questions: JevChoiceQuestion[],
     opts: JevRequestOptions = {},
   ): Promise<Map<string, JevChoiceAnswer>> {
@@ -153,12 +156,42 @@ export class JevClient implements DecisionProvider {
       };
     }
 
+    return this.send(state, questionMap, opts, (parsed) => this.parseChoiceAnswers(parsed));
+  }
+
+  /** Yes/no questions: each answer is the probability of "yes". */
+  async askProbabilities(
+    state: DecisionState,
+    questions: ProbabilityQuestion[],
+    opts: JevRequestOptions = {},
+  ): Promise<Map<string, ProbabilityAnswer>> {
+    if (!this.isUsable()) {
+      throw new DecisionProviderError("invalid_config", `${TAG} not configured (endpoint/apiKey/model)`);
+    }
+    this.assertSafeEndpoint();
+    if (questions.length === 0) throw new DecisionProviderError("invalid_config", `${TAG} no questions`);
+    const questionMap: Record<string, unknown> = {};
+    for (const q of questions) {
+      if (questionMap[q.id]) {
+        throw new DecisionProviderError("invalid_config", `${TAG} duplicate question id ${q.id}`);
+      }
+      questionMap[q.id] = { type: "noul", instructions: q.instructions };
+    }
+    return this.send(state, questionMap, opts, (parsed) => this.parseProbabilityAnswers(parsed));
+  }
+
+  private async send<T>(
+    state: DecisionState,
+    questionMap: Record<string, unknown>,
+    opts: JevRequestOptions,
+    parse: (parsed: unknown) => Map<string, T>,
+  ): Promise<Map<string, T>> {
     const body = { model: this.modelName, state, questions: questionMap };
 
     // 落盘用的调用元数据 —— 只记长度/数量/延迟/状态，绝不记 state 正文或 criteria 明文。
     const host = this.endpointHost();
-    const questionCount = questions.length;
-    const stateLen = state.length;
+    const questionCount = Object.keys(questionMap).length;
+    const stateLen = typeof state === "string" ? state.length : JSON.stringify(state).length;
     const startedAt = Date.now();
     const model = this.modelName;
 
@@ -209,7 +242,7 @@ export class JevClient implements DecisionProvider {
       throw new DecisionProviderError("non_json", `${TAG} non-JSON response: ${(err as Error).message}`, resp.status);
     }
 
-    const answers = this.parseChoiceAnswers(parsed);
+    const answers = parse(parsed);
     // 访问记录（成功）：只含元数据，便于事后核对「有没有调用 / 多快 / 状态」。
     log.info("skill.jev.call", {
       model, host, questionCount, stateLen, latencyMs,
@@ -252,6 +285,27 @@ export class JevClient implements DecisionProvider {
             ? (rec.probabilities as Record<string, number>)
             : undefined,
         confidence: typeof rec.confidence === "number" ? rec.confidence : undefined,
+      });
+    }
+    return out;
+  }
+
+  private parseProbabilityAnswers(parsed: unknown): Map<string, ProbabilityAnswer> {
+    const answers = (parsed as Record<string, unknown> | null)?.answers;
+    if (!answers || typeof answers !== "object" || Array.isArray(answers)) {
+      throw new DecisionProviderError("invalid_response", `${TAG} response missing \`answers\` object`);
+    }
+    const reported = (parsed as Record<string, unknown>).model;
+    const model = typeof reported === "string" && reported !== "" ? reported : undefined;
+
+    const out = new Map<string, ProbabilityAnswer>();
+    for (const [id, raw] of Object.entries(answers as Record<string, unknown>)) {
+      if (!raw || typeof raw !== "object") continue;
+      const noul = (raw as Record<string, unknown>).noul;
+      out.set(id, {
+        id,
+        ...(typeof noul === "number" && noul >= 0 && noul <= 1 ? { probability: noul } : {}),
+        ...(model !== undefined ? { model } : {}),
       });
     }
     return out;

@@ -12,7 +12,15 @@ import { log } from "../report/log.js";
 import { redactSecrets } from "../report/llm-error-classifier.js";
 import { randomBase62 } from "../../utils/short-id.js";
 import { createDecisionProvider } from "./registry.js";
-import { DecisionProviderError, type ChoiceAnswer, type ChoiceQuestion, type DecisionProvider } from "./types.js";
+import {
+  DecisionProviderError,
+  type ChoiceAnswer,
+  type ChoiceQuestion,
+  type DecisionProvider,
+  type DecisionState,
+  type ProbabilityAnswer,
+  type ProbabilityQuestion,
+} from "./types.js";
 
 const TAG = "[decision-runner]";
 
@@ -28,15 +36,16 @@ export interface DecisionRuntimeConfig {
 }
 
 export interface DecisionItem {
-  question: ChoiceQuestion;
+  question: ChoiceQuestion | ProbabilityQuestion;
   /** Evidence ids stored with the audit record. */
   evidence: Record<string, string>;
 }
 
+/** The items of one run are all choice questions or all yes/no questions (no `criteria`). */
 export interface RunDecisionInput {
   feature: string;
   questionVersion: string;
-  state: string;
+  state: DecisionState;
   items: DecisionItem[];
 }
 
@@ -70,6 +79,11 @@ export function decisionFailureReason(err: unknown): string {
     return err.reason;
   }
   return "provider_error";
+}
+
+function redactState(state: DecisionState): DecisionState {
+  if (typeof state === "string") return redactSecrets(state);
+  return JSON.parse(JSON.stringify(state, (_key, value) => (typeof value === "string" ? redactSecrets(value) : value)));
 }
 
 function pickProbability(answer: ChoiceAnswer, choice: string): number | null {
@@ -154,13 +168,20 @@ export async function runDecision(input: RunDecisionInput, deps: RunDecisionDeps
     return failAll("invalid_config");
   }
 
-  let answers: Map<string, ChoiceAnswer>;
+  const yesNo = items.every((i) => !("criteria" in i.question));
+  if (yesNo && !provider.askProbabilities) {
+    log.warn(`${TAG} question kind not supported`, { feature, provider: config.provider, reason: "unsupported_question" });
+    return failAll("unsupported_question");
+  }
+
+  let answers: Map<string, ChoiceAnswer & ProbabilityAnswer>;
   try {
-    answers = await provider.askChoices(
-      redactSecrets(input.state),
-      items.map((i) => i.question),
-      { timeoutMs: config.timeoutMs },
-    );
+    const questions = items.map((i) => i.question);
+    const state = redactState(input.state);
+    const opts = { timeoutMs: config.timeoutMs };
+    answers = yesNo
+      ? await provider.askProbabilities!(state, questions, opts)
+      : await provider.askChoices(state, questions as ChoiceQuestion[], opts);
   } catch (err) {
     const code = decisionFailureReason(err);
     log.warn(`${TAG} call failed`, {
@@ -181,6 +202,14 @@ export async function runDecision(input: RunDecisionInput, deps: RunDecisionDeps
     const answer = answers.get(item.question.id);
     if (!answer) {
       results.push(await settle(item, { reason: "missing_answer" }));
+      continue;
+    }
+    if (!("criteria" in item.question)) {
+      // The record keeps the probability and no choice: the line between yes and no belongs to the caller.
+      const probability = answer.probability;
+      results.push(await settle(item, typeof probability === "number" && probability >= 0 && probability <= 1
+        ? { choice: "", probability, modelVersion: answer.model ?? "" }
+        : { reason: "invalid_answer" }));
       continue;
     }
     const choice = answer.choice;

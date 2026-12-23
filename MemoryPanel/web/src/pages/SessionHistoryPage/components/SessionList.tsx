@@ -18,8 +18,9 @@ function Chips({ session }: { session: SessionItem }) {
   return (
     <span className="_sh-chips">
       <StatusTag label={memory.label} theme={memory.theme} />
-      {/* No count means that it could not be read, so no chip claims "none". */}
-      {session.proposal_count !== undefined && (
+      {!!session.task_count && <StatusTag label={t('sessionHistory.chip.tasks', { count: session.task_count })} theme="default" />}
+      {/* No count means that it could not be read, so no chip claims "none". A session with tasks has its own chip. */}
+      {session.proposal_count !== undefined && (session.proposal_count > 0 || !session.task_count) && (
         <StatusTag
           label={
             session.proposal_count > 0

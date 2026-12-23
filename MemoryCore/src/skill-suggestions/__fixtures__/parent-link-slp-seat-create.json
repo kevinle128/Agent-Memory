@@ -1,0 +1,73 @@
+{
+ "note": "Shape of real slp_seat_create replies of the desk, as a Claude session captures them. Every value is invented. The child id is the reply field result.agentId; identity.agentId and result.delivery.agentId are not read.",
+ "cases": [
+  {
+   "kind": "selection_required",
+   "tool_use": {
+    "type": "tool_use",
+    "id": "toolu_invented_0",
+    "name": "mcp__slp_desk__slp_seat_create",
+    "input": {
+     "requestId": "text",
+     "role": "peer",
+     "taskLabel": "text",
+     "disposition": "Engineer",
+     "placement": {
+      "kind": "existing",
+      "workspaceId": "text",
+      "cwd": "text",
+      "reason": "text"
+     },
+     "grantRef": "text",
+     "assignment": "text"
+    }
+   },
+   "tool_result": {
+    "type": "tool_result",
+    "tool_use_id": "toolu_invented_0",
+    "content": [
+     {
+      "type": "text",
+      "text": "{\"ok\": true, \"state\": \"selection-required\", \"operationAdmitted\": false, \"mode\": \"shadow\", \"source\": {\"repository\": \"text\", \"catalogFile\": \"text\", \"scope\": \"text\"}, \"catalogSha256\": \"text\", \"selectionSha256\": \"text\", \"policy\": \"text\", \"selectionGuidance\": \"text\", \"choices\": [{\"candidateId\": \"text\", \"optionId\": \"text\", \"displayName\": \"text\", \"description\": \"text\", \"selectionHints\": \"text\", \"provider\": \"text\", \"model\": \"text\", \"modelProvider\": \"text\", \"thinkingOptionId\": \"text\", \"runtimeRule\": \"text\", \"modelLabel\": \"text\", \"modelDescription\": \"text\", \"effortLabel\": \"text\", \"effortDescription\": null}, {\"candidateId\": \"text\", \"optionId\": \"text\", \"displayName\": \"text\", \"description\": \"text\", \"selectionHints\": \"text\", \"provider\": \"text\", \"model\": \"text\", \"modelProvider\": \"text\", \"thinkingOptionId\": \"text\", \"runtimeRule\": \"text\", \"modelLabel\": \"text\", \"modelDescription\": \"text\", \"effortLabel\": \"text\", \"effortDescription\": null}], \"excluded\": [{\"optionId\": \"text\", \"reasons\": [\"text\"]}, {\"optionId\": \"text\", \"reasons\": [\"text\"]}], \"omittedCount\": 0}"
+     }
+    ]
+   }
+  },
+  {
+   "kind": "created",
+   "tool_use": {
+    "type": "tool_use",
+    "id": "toolu_invented_1",
+    "name": "mcp__slp_desk__slp_seat_create",
+    "input": {
+     "requestId": "text",
+     "role": "peer",
+     "taskLabel": "text",
+     "disposition": "Engineer",
+     "placement": {
+      "kind": "existing",
+      "workspaceId": "text",
+      "cwd": "text",
+      "reason": "text"
+     },
+     "grantRef": "text",
+     "selection": {
+      "optionId": "text",
+      "thinkingOptionId": "text"
+     },
+     "assignment": "text"
+    }
+   },
+   "tool_result": {
+    "type": "tool_result",
+    "tool_use_id": "toolu_invented_1",
+    "content": [
+     {
+      "type": "text",
+      "text": "{\"ok\": true, \"identity\": {\"repoKey\": \"text\", \"membershipId\": \"text\", \"agentId\": \"a0000000-0000-4000-8000-000000000001\", \"requestId\": \"text\", \"kind\": \"seat-create\"}, \"callerEpochMatches\": true, \"intentSha256\": \"text\", \"receiptSha256\": \"text\", \"state\": \"recorded\", \"phases\": [{\"name\": \"text\", \"value\": {\"source\": {\"repository\": \"text\", \"gitCommonDir\": \"text\", \"head\": \"text\", \"configuration\": {\"slp-routing.json\": null, \"workspace-protocol.md\": null}}, \"placement\": {\"kind\": \"existing\", \"workspaceId\": \"text\", \"cwd\": \"text\", \"reason\": \"text\"}}}, {\"name\": \"text\", \"value\": {\"workspaceId\": \"text\", \"cwd\": \"text\", \"head\": \"text\", \"gitCommonDir\": \"text\", \"source\": {\"repository\": \"text\", \"gitCommonDir\": \"text\", \"head\": \"text\", \"configuration\": {\"slp-routing.json\": null, \"workspace-protocol.md\": null}}, \"reason\": \"text\"}}], \"result\": {\"ok\": true, \"state\": \"text\", \"agentId\": \"a0000000-0000-4000-8000-000000000001\", \"workspaceId\": \"text\", \"parent\": \"text\", \"sent\": false, \"verification\": {\"ok\": true, \"mismatches\": [], \"workspaceId\": \"text\", \"parent\": \"text\"}, \"runtime\": {\"provider\": \"text\", \"modeId\": \"text\", \"thinkingOptionId\": \"text\", \"features\": {}, \"modeSupport\": {\"provider\": \"text\", \"modes\": [\"text\", \"text\"]}}, \"resourceDisposition\": \"text\", \"routingSelection\": {\"origin\": \"text\", \"optionId\": \"text\", \"thinkingOptionId\": \"text\", \"displayName\": \"text\", \"description\": \"text\", \"selectionHints\": \"text\", \"effortDescription\": null, \"policy\": \"text\", \"decisionReceiptSha256\": \"text\", \"receiptOwnerAgentId\": \"a0000000-0000-4000-8000-000000000001\", \"requestId\": \"text\"}, \"delivery\": {\"tool\": \"text\", \"agentId\": \"a0000000-0000-4000-8000-000000000001\", \"notifyOnFinish\": true, \"prompt\": \"text\", \"promptSha256\": \"text\"}, \"notification\": \"text\"}, \"replayed\": false, \"acceptance\": \"text\"}"
+     }
+    ]
+   }
+  }
+ ]
+}

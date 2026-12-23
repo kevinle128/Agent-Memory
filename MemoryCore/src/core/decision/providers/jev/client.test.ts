@@ -81,3 +81,33 @@ describe("JevClient.askChoices key handling", () => {
     expect((err as Error).message).not.toContain(FAKE_KEY);
   });
 });
+
+describe("JevClient.askProbabilities", () => {
+  const YES_NO = [{ id: "p1", instructions: "Same kind of work?" }];
+
+  it("sends a noul question with the object state and reads the probability and the model", async () => {
+    const { fetcher, calls } = stub({ model: "jev-1.14.0", answers: { p1: { type: "noul", noul: 0.25 } } });
+    const out = await client(fetcher).askProbabilities({ tasks: ["a"] }, YES_NO);
+    expect(out.get("p1")).toEqual({ id: "p1", probability: 0.25, model: "jev-1.14.0" });
+    expect(JSON.parse(String(calls[0].init.body))).toEqual({
+      model: "jev-latest",
+      state: { tasks: ["a"] },
+      questions: { p1: { type: "noul", instructions: "Same kind of work?" } },
+    });
+  });
+
+  it.each([["above 1", 1.5], ["below 0", -0.1], ["a text", "0.9"], ["absent", undefined]])(
+    "gives no probability for a value that is %s",
+    async (_label, noul) => {
+      const { fetcher } = stub({ answers: { p1: { type: "noul", noul } } });
+      expect((await client(fetcher).askProbabilities("state", YES_NO)).get("p1")).toEqual({ id: "p1" });
+    },
+  );
+
+  it("refuses a plain http endpoint before any call", async () => {
+    const { fetcher, calls } = stub({});
+    const plain = new JevClient({ endpoint: "http://jev.example.test/v1", apiKey: FAKE_KEY, model: "m", timeoutMs: 10 }, fetcher);
+    await expect(plain.askProbabilities("state", YES_NO)).rejects.toMatchObject({ reason: "invalid_config" });
+    expect(calls).toHaveLength(0);
+  });
+});

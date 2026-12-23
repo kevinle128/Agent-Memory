@@ -43,6 +43,22 @@ export interface ChoiceAnswer {
   confidence?: number;
 }
 
+/** What the provider judges from: plain text, or an object with named parts. */
+export type DecisionState = string | Record<string, unknown>;
+
+/** A yes/no question whose answer is the probability of "yes". */
+export interface ProbabilityQuestion {
+  id: string;
+  instructions: string;
+}
+
+export interface ProbabilityAnswer {
+  id: string;
+  /** Between 0 and 1. Missing when the provider gave no usable number. */
+  probability?: number;
+  model?: string;
+}
+
 export interface DecisionRequestOptions {
   /** 覆盖默认单次超时（ms）。 */
   timeoutMs?: number;
@@ -86,10 +102,16 @@ export interface DecisionProvider {
    *   - 不记录 state / criteria 明文与密钥
    */
   askChoices(
-    state: string,
+    state: DecisionState,
     questions: ChoiceQuestion[],
     opts?: DecisionRequestOptions,
   ): Promise<Map<string, ChoiceAnswer>>;
+  /** A provider without this method does not support yes/no questions. */
+  askProbabilities?(
+    state: DecisionState,
+    questions: ProbabilityQuestion[],
+    opts?: DecisionRequestOptions,
+  ): Promise<Map<string, ProbabilityAnswer>>;
 }
 
 /** provider 通用参数。各 provider 可读取 `options` 里的私有字段。 */

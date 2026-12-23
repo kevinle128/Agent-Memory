@@ -287,3 +287,82 @@ describe("runDecision", () => {
     expect((t.calls[0].init.headers as Record<string, string>).Authorization).toBe(`Bearer ${FAKE_KEY}`);
   });
 });
+
+describe("runDecision with yes/no questions", () => {
+  beforeEach(() => {
+    logCalls.length = 0;
+  });
+  afterEach(() => resetDecisionProviders());
+
+  const YES_NO = [
+    { question: { id: "p1", instructions: "Same kind of work?" }, evidence: { task_id: "t1" } },
+    { question: { id: "p2", instructions: "Same kind of work?" }, evidence: { task_id: "t2" } },
+  ];
+
+  it("asks for probabilities and records each one with an empty choice", async () => {
+    const t = setup({ responder: () => okBody({ p1: { type: "noul", noul: 0.91 }, p2: { type: "noul", noul: 0 } }) });
+    const res = await t.run(YES_NO as never);
+    if (res.status !== "done") throw new Error("expected done");
+    expect(res.results.map((r) => [r.status, r.probability])).toEqual([["ok", 0.91], ["ok", 0]]);
+    expect(t.audit.map((r) => [r.choice, r.probability, r.status, r.model_version])).toEqual([
+      ["", 0.91, "ok", "jev-1.14.0"],
+      ["", 0, "ok", "jev-1.14.0"],
+    ]);
+    expect(JSON.parse(String(t.calls[0].init.body)).questions.p1).toEqual({ type: "noul", instructions: "Same kind of work?" });
+  });
+
+  it("gives invalid_answer for a value outside 0 to 1 and missing_answer for no answer", async () => {
+    const t = setup({ responder: () => okBody({ p1: { type: "noul", noul: 1.4 } }) });
+    await t.run(YES_NO as never);
+    expect(t.audit.map((r) => [r.error_reason, r.probability])).toEqual([["invalid_answer", null], ["missing_answer", null]]);
+  });
+
+  it("checks the range itself for a provider that does not", async () => {
+    registerDecisionProvider("loose", () => ({
+      name: "loose",
+      model: "loose-1",
+      maxChoiceOptions: 2,
+      isUsable: () => true,
+      askChoices: async () => new Map(),
+      askProbabilities: async (_state, questions) => new Map(questions.map((q) => [q.id, { id: q.id, probability: -0.2 }])),
+    }));
+    const t = setup({ config: { ...CONFIG, provider: "loose" } });
+    await t.run(YES_NO as never);
+    expect(t.audit.map((r) => r.error_reason)).toEqual(["invalid_answer", "invalid_answer"]);
+  });
+
+  it("gives unsupported_question without a call for a provider that has choice questions only", async () => {
+    const asked: unknown[] = [];
+    registerDecisionProvider("choice-only", () => ({
+      name: "choice-only",
+      model: "c-1",
+      maxChoiceOptions: 2,
+      isUsable: () => true,
+      askChoices: async (state) => {
+        asked.push(state);
+        return new Map();
+      },
+    }));
+    const t = setup({ config: { ...CONFIG, provider: "choice-only" } });
+    await t.run(YES_NO as never);
+    expect(asked).toEqual([]);
+    expect(t.calls).toHaveLength(0);
+    expect(t.audit.map((r) => r.error_reason)).toEqual(["unsupported_question", "unsupported_question"]);
+  });
+
+  it("removes a secret from every string of an object state before it leaves", async () => {
+    const t = setup({ responder: () => okBody({ p1: { noul: 0.5 }, p2: { noul: 0.5 } }) });
+    await runDecision(
+      {
+        feature: "f",
+        questionVersion: "f/v1",
+        state: { pairs: [{ index: 0, task_a: { short: `key ${PLANTED_SECRET}`, detail: PLANTED_SECRET } }] },
+        items: YES_NO,
+      },
+      { loadConfig: async () => CONFIG, recordAudit: () => undefined, fetcher: t.fetcher },
+    );
+    const body = String(t.calls[0].init.body);
+    expect(body).not.toContain(PLANTED_SECRET);
+    expect(JSON.parse(body).state.pairs[0].index).toBe(0);
+  });
+});

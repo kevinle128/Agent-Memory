@@ -1,0 +1,298 @@
+/** The first three steps of a run, on captured turns, with a model that answers from a script. */
+
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { describe, expect, it } from "vitest";
+import { StandaloneHostAdapter } from "../adapters/standalone/host-adapter.js";
+import { parseConfig } from "../config.js";
+import { TdaiCore } from "../core/tdai-core.js";
+import type { DeviceCaptureService } from "../device-capture/service.js";
+import type { DeviceCaptureStore } from "../device-capture/store.js";
+import { TdaiGateway } from "../gateway/server.js";
+import { quotaWaitMs, type ModelStep } from "./model.js";
+import { cleanups, KIND, records, running, scripted, splitByQuestion, SUMMARY, type SplitTaskReply } from "./run-test-support.js";
+import type { Task } from "./store.js";
+import { batch, mark, setup, toolLoop, T0 } from "./test-support.js";
+import type { SkillSuggestionWorker } from "./worker.js";
+
+/** A text that must reach no log, record or state row. */
+const MARKER = "MARKER-7f3a";
+
+describe("the first three steps", () => {
+  it("gives each task of a session its early result, with the reason of each step", async () => {
+    const h = running();
+    await h.turns([["what changed?", 1], ["fix the failing build", 10], ["fix the leaky worker", 10], ["add a page", 9]]);
+    await h.due();
+
+    const [small, summarized, named, nine] = h.tasks();
+    expect(h.tasks().map((t) => [t.label, t.modelCalls, t.status, t.workKind === KIND])).toEqual([
+      ["what changed?", 1, "done", true], ["fix the failing build", 10, "done", true], ["fix the leaky worker", 10, "done", true], ["add a page", 9, "done", true],
+    ]);
+    expect(records(small!)).toEqual([[1, "passed", ""], [2, "stopped", "too_few_model_calls"]]);
+    expect(records(nine!)).toEqual([[1, "passed", ""], [2, "stopped", "too_few_model_calls"]]);
+    expect(records(summarized!)).toEqual([[1, "passed", ""], [2, "passed", ""], [3, "passed", ""], [4, "stopped", "no_similar_task"]]);
+    expect(summarized).toMatchObject({ summary: SUMMARY, summaryTries: 1 });
+    expect(records(named!)).toEqual([[1, "passed", ""], [2, "passed", ""], [3, "stopped", "internal_name"]]);
+    expect(named!.summaryTries).toBe(3);
+    expect(h.state("sess-ag1")).toMatchObject({ status: "done", reason: "" });
+
+    // The runs of captured items of a task, from its first item to its last.
+    expect(small!.itemRanges).toEqual([["dev-a/s1/s2.0", "dev-a/s1/s3.0"]]);
+    expect(h.model.of("split")).toHaveLength(1);
+    expect(h.model.of("summary")).toHaveLength(4);
+    expect(h.model.of("summary")[3]!.systemPrompt).toContain("Your last answer had these forbidden names: ZZ-42. Describe them by role instead.");
+    for (const call of h.model.calls) expect(call).toMatchObject({ enableTools: false, traceName: call.taskId });
+    expect(h.model.of("summary")[0]!.prompt).toContain("USER: fix the failing build");
+    expect(h.model.of("summary")[0]!.prompt).not.toContain("leaky");
+
+    const step = (task: Task, number: number) => task.steps.get(number)!;
+    expect(step(summarized!, 1)).toMatchObject({ model: "scripted-model", at: h.clock.now, promptVersion: expect.stringMatching(/^[0-9a-f]{12}$/) });
+    expect(step(summarized!, 2)).toMatchObject({ model: "", promptVersion: "" });
+    expect(step(summarized!, 3)).toMatchObject({ model: "scripted-model", promptVersion: expect.stringMatching(/^[0-9a-f]{12}$/) });
+    expect(step(summarized!, 3).promptVersion).not.toBe(step(summarized!, 1).promptVersion);
+  });
+
+  it("asks again with the errors of a split that fails its checks, and keeps the best answer", async () => {
+    const model = scripted({ split: (p, nth) => splitByQuestion(p.prompt, { work_kind: nth < 3 ? "too short" : "Fix: it; most effort: it" }) });
+    const h = running(model);
+    await h.turns([["what changed?", 1]]);
+    await h.due();
+    expect(model.of("split")).toHaveLength(3);
+    expect(model.of("split")[0]!.systemPrompt).not.toContain("Previous response errors");
+    expect(model.of("split")[1]!.systemPrompt).toContain("Previous response errors to fix:\ntask 1: work_kind must contain 15-35 words, got 2");
+    expect(h.tasks().map((t) => [t.workKind, records(t)[0]])).toEqual([["Fix: it; most effort: it", [1, "passed", "check_errors:work_kind_words"]]]);
+  });
+
+  it("fails the try when no answer of the split can be read", async () => {
+    const model = scripted({ split: (_p, nth) => (nth === 2 ? '{"tasks": [' : "not json") });
+    const h = running(model);
+    await h.turns([["what changed?", 1]]);
+    await h.due();
+    expect(model.of("split")).toHaveLength(3);
+    expect(h.state("sess-ag1")).toMatchObject({ status: "waiting", tries: 1, reason: "model_output_invalid provider=openai step=split" });
+    expect(h.tasks()).toEqual([]);
+  });
+
+  it.each<ModelStep>(["split", "summary"])("keeps the text of a failed %s call out of every log, record and state row", async (failing) => {
+    const fail = () => {
+      throw Object.assign(new Error(`rejected: ${MARKER}`), { statusCode: 500, responseBody: JSON.stringify({ error: MARKER }) });
+    };
+    const h = running(scripted({ [failing]: fail }));
+    await h.turns([["fix the failing build", 10]]);
+    for (let i = 0; i < 5; i++) await h.due();
+    const reason = `model_call_failed status=500 provider=openai step=${failing}`;
+    expect(h.state("sess-ag1")).toMatchObject({ status: "failed", tries: 5, reason });
+    expect(h.stored()).not.toContain(MARKER);
+    expect(h.logs.filter((l) => l.includes(reason))).toHaveLength(5);
+    expect(h.logs.join("\n")).not.toContain(MARKER);
+    if (failing === "summary") expect(records(h.tasks()[0]!)[2]).toEqual([3, "failed", reason]);
+  });
+
+  it("goes on from the first step without a record after a restart", async () => {
+    let cut: (() => void) | undefined;
+    const first = scripted({ summary: (p) => (p.prompt.includes("second") ? new Promise<string>((resolve) => (cut = () => resolve("late"))) : JSON.stringify({ summary: SUMMARY })) });
+    const h = running(first);
+    await h.turns([["first job", 10], ["second job", 10]]);
+    const run = h.due();
+    await expect.poll(() => cut).toBeDefined();
+    h.worker.stop();
+    cut!();
+    await run;
+    expect(h.tasks().map((t) => records(t).length)).toEqual([4, 2]);
+
+    const second = scripted();
+    h.use(second);
+    const again = h.start();
+    h.entry.worker = again;
+    await h.due(again);
+    expect(second.of("split")).toHaveLength(0);
+    expect(second.of("summary")).toHaveLength(1);
+    expect(second.of("summary")[0]!.prompt).toContain("second job");
+    expect(h.tasks().map((t) => records(t)[2])).toEqual([[3, "passed", ""], [3, "passed", ""]]);
+  });
+
+  it("waits for a quota without counting a try, and gives the full result once the provider answers again", async () => {
+    const quota = (retryAfter?: string): never => {
+      throw Object.assign(new Error(`slow down ${MARKER}`), { statusCode: 429, responseHeaders: retryAfter ? { "retry-after": retryAfter } : {} });
+    };
+    const model = scripted({
+      split: (p, nth) => (nth <= 6 ? quota() : splitByQuestion(p.prompt)),
+      summary: (_p, nth) => (nth === 1 ? quota("3600") : JSON.stringify({ summary: SUMMARY })),
+    });
+    const h = running(model);
+    await h.turns([["fix the failing build", 10]]);
+    const waits = (step: string, ms: number) =>
+      expect(h.state("sess-ag1")).toMatchObject({ status: "waiting", tries: 0, reason: `provider_quota status=429 provider=openai step=${step}`, next_at: h.clock.now + ms });
+    for (let i = 0; i < 6; i++) {
+      await h.due();
+      waits("split", 600_000);
+    }
+    await h.due();
+    waits("summary", 3_600_000);
+    expect(records(h.tasks()[0]!)[2]).toEqual([3, "waiting", "provider_quota status=429 provider=openai step=summary"]);
+    await h.due();
+    expect(h.state("sess-ag1")).toMatchObject({ status: "done", tries: 0, reason: "" });
+    expect(records(h.tasks()[0]!)).toEqual([[1, "passed", ""], [2, "passed", ""], [3, "passed", ""], [4, "stopped", "no_similar_task"]]);
+    expect(h.stored() + h.logs.join("\n")).not.toContain(MARKER);
+  });
+
+  it.each<[string, Record<string, unknown>, number | undefined]>([
+    ["a 429 with no wait", { statusCode: 429 }, 0],
+    ["a 429 that names its wait", { statusCode: 429, responseHeaders: { "retry-after": "90" } }, 90_000],
+    ["a used-up balance", { statusCode: 402 }, 0],
+    ["a router that says when its quota resets", { statusCode: 503, responseBody: "Unavailable (reset after 2h)" }, 7_200_000],
+    ["a paused provider", { name: "ProviderPausedError", retryAfterMs: 5_000 }, 5_000],
+    ["a server error", { statusCode: 500 }, undefined],
+    ["an overloaded provider", { statusCode: 503 }, undefined],
+    ["a refused key", { statusCode: 401 }, undefined],
+  ])("reads the wait that %s asks for", (_name, error, wait) => {
+    expect(quotaWaitMs(Object.assign(new Error("x"), error))).toBe(wait);
+  });
+
+  it("keeps the tasks of the earlier run when the new split fails for good, and says so on the session", async () => {
+    const model = scripted({
+      split: (p, nth) => {
+        if (nth > 1) throw Object.assign(new Error("down"), { statusCode: 500 });
+        return splitByQuestion(p.prompt);
+      },
+    });
+    const h = running(model);
+    await h.turns([["first job", 1]]);
+    await h.due();
+    const before = h.tasks();
+    await h.turns([["second job", 1]]);
+    for (let i = 0; i < 5; i++) await h.due();
+    expect(h.state("sess-ag1")).toMatchObject({ status: "failed", tries: 5, reason: "model_call_failed status=500 provider=openai step=split", covered_turn_end: null });
+    expect(h.tasks()).toEqual(before);
+    expect(before[0]!.steps.get(1)!.at).toBeLessThan(h.clock.now);
+  });
+
+  it("stores which task a child task came from", async () => {
+    const model = scripted({
+      split: (p) => {
+        const reply = JSON.parse(splitByQuestion(p.prompt)) as { tasks: SplitTaskReply[] };
+        reply.tasks[1]!.parent_task = reply.tasks[0]!.label;
+        return JSON.stringify(reply);
+      },
+    });
+    const h = running(model);
+    await h.turns([["first job", 1], ["a part of the first job", 1]]);
+    await h.due();
+    const [parent, child] = h.tasks();
+    expect([parent!.parentTaskId, child!.parentTaskId]).toEqual([null, parent!.taskId]);
+  });
+
+  it("splits a session that goes on again, and replaces its tasks once the new split is there", async () => {
+    let during: string[] = [];
+    let h!: ReturnType<typeof running>;
+    const model = scripted({
+      split: (p, nth) => {
+        if (nth === 2) during = h.store.connection().prepare("SELECT label FROM skill_suggestion_tasks").all().map((r) => String(r.label));
+        return splitByQuestion(p.prompt);
+      },
+    });
+    h = running(model);
+    await h.turns([["first job", 1]]);
+    await h.due();
+    const before = h.tasks().map((t) => t.taskId);
+    await h.turns([["second job", 1]]);
+    await h.due();
+    expect(during).toEqual(["first job"]);
+    expect(h.tasks().map((t) => t.label)).toEqual(["first job", "second job"]);
+    expect(h.tasks().map((t) => t.taskId)).not.toContain(before[0]);
+    expect(h.store.connection().prepare("SELECT COUNT(*) AS n FROM skill_suggestion_tasks").get()).toEqual({ n: 2 });
+    expect(h.store.connection().prepare("SELECT COUNT(*) AS n FROM skill_suggestion_steps").get()).toEqual({ n: 4 });
+  });
+
+  it("spends and writes no more once a new turn arrived during the run", async () => {
+    let h!: ReturnType<typeof running>;
+    const model = scripted({
+      split: async (p, nth) => {
+        if (nth === 1) await h.turns([["second job", 10]]);
+        return splitByQuestion(p.prompt);
+      },
+    });
+    h = running(model);
+    await h.turns([["first job", 10]]);
+    await h.due();
+    expect(model.calls).toHaveLength(1);
+    expect(h.tasks()).toEqual([]);
+    expect(h.state("sess-ag1")).toMatchObject({ status: "waiting", tries: 0 });
+    await h.due();
+    expect(h.tasks().map((t) => t.label)).toEqual(["first job", "second job"]);
+  });
+
+  it("splits the turns of each team apart", async () => {
+    const h = running();
+    await h.turns([["work of the first team", 10, "team-1/a"], ["work of the second team", 1, "team-2/b"]]);
+    await h.due();
+    expect(h.model.of("split").map((c) => [c.prompt.includes("first team"), c.prompt.includes("second team")])).toEqual([[true, false], [false, true]]);
+    expect(h.tasks("team-1").map((t) => t.label)).toEqual(["work of the first team"]);
+    expect(h.tasks("team-2").map((t) => t.label)).toEqual(["work of the second team"]);
+  });
+
+  it("holds no capture write while it waits for the model", async () => {
+    let answer: (() => void) | undefined;
+    const model = scripted({ split: (p) => new Promise<string>((resolve) => (answer = () => resolve(splitByQuestion(p.prompt)))) });
+    const h = running(model);
+    await h.turns([["first job", 1]]);
+    const run = h.due();
+    await expect.poll(() => answer).toBeDefined();
+    h.notified.length = 0;
+    await h.turns([["another session", 1]], "ag2");
+    expect(h.l0).toContain("another session");
+    expect(h.notified).toHaveLength(1);
+    answer!();
+    await run;
+    expect(h.tasks().map((t) => t.label)).toEqual(["first job"]);
+  });
+});
+
+describe("on the gateway", () => {
+  it("logs a failed split under its own stage name, and its text in no server log line or state row", async () => {
+    const server: Server = createServer((_req, res) => {
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: `bad request ${MARKER}`, type: "invalid_request_error" } }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const h = setup();
+    const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+    const lines: string[] = [];
+    const logger = { debug: (m: string) => lines.push(m), info: (m: string) => lines.push(m), warn: (m: string) => lines.push(m), error: (m: string) => lines.push(m) };
+    const llm = { enabled: true, baseUrl, apiKey: "test-key", model: "test-model" };
+    const config = parseConfig({ llm, skillSuggestions: { enabled: true }, pipeline: { l1IdleTimeoutSeconds: 0 } });
+    const core = new TdaiCore({ hostAdapter: new StandaloneHostAdapter({ dataDir: h.dir, llmConfig: llm, logger, platform: "gateway" }), config, instanceId: "instance-1" });
+    const calls: { stage: string; trace_name: string; outcome: string }[] = [];
+    (core as unknown as { vectorStore: unknown }).vectorStore = { insertLlmCall: async (r: (typeof calls)[number]) => void calls.push(r) };
+    const gateway = { config: { memory: config, observability: { langfuse: { enabled: false } } }, logger, core } as unknown as {
+      deviceCaptureStore: DeviceCaptureStore;
+      skillSuggestions: SkillSuggestionWorker;
+    };
+    const start = (TdaiGateway.prototype as unknown as { startDeviceCapture(this: unknown, dbPath: string, instanceId: string): DeviceCaptureService }).startDeviceCapture;
+    const capture = start.call(gateway, `${h.dir}/gateway.db`, "instance-1");
+    cleanups.push(h.cleanup, () => {
+      server.close();
+      gateway.skillSuggestions.stop();
+      capture.stop();
+      gateway.deviceCaptureStore.close();
+    });
+
+    // One captured turn, as the capture history leaves it.
+    const db = gateway.deviceCaptureStore.connection();
+    const endedAt = Date.now();
+    db.prepare(
+      "INSERT INTO device_capture_turns (device_id, stream_id, turn_id, user_id, session_id, tool, end_seq, ended_at, complete, l0_done, timeline_done, resolved, team_id) VALUES ('dev-a', 's1', 't1', 'user-a', 'sess-a', 'claude', 1, ?, 1, 1, 1, 1, 'team-1')",
+    ).run(endedAt);
+    db.prepare("INSERT INTO device_capture_items (device_id, stream_id, turn_id, idx, item) VALUES ('dev-a', 's1', 't1', 0, ?)").run(
+      JSON.stringify({ id: "s1.0", ts: endedAt, type: "user_message", text: "fix the failing build" }),
+    );
+    gateway.deviceCaptureStore.onTurnsChanged!([{ userId: "user-a", sessionId: "sess-a", agentKey: null, endedAt }]);
+    await gateway.skillSuggestions.runDue();
+
+    await expect.poll(() => calls.length).toBe(1);
+    expect(calls[0]).toMatchObject({ stage: "skill-suggestion-split", trace_name: "skill-suggestion-split", outcome: "error" });
+    expect(db.prepare("SELECT reason, status FROM skill_suggestion_sessions").get()).toEqual({ reason: "model_call_failed status=400 provider=openai step=split", status: "waiting" });
+    expect(lines.filter((l) => l.includes("step=split"))).toHaveLength(1);
+    expect(lines.join("\n")).not.toContain(MARKER);
+  });
+});

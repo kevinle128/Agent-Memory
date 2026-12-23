@@ -1042,7 +1042,9 @@ Sessions of the team, newest `last_ts` first. The list never has the session `de
 
 **Body:** `team_id`, `user_id?`, `session_id_contains?` (part of a session id; `%` and `_` are plain characters), `time_start?`, `time_end?` (ISO 8601), `limit?` (default 20, maximum 100), `offset?`.
 
-**`data`:** `{ sessions: [{ session_id, user_id, agent_id, first_user_message, first_ts, last_ts, message_count, l1_count, has_failed_run }] }`.
+**`data`:** `{ sessions: [{ session_id, user_id, agent_id, first_user_message, first_ts, last_ts, message_count, l1_count, has_failed_run, task_count? }] }`.
+
+`task_count` is the number of tasks that were split out of the session for this team. It is there only while `memory.skillSuggestions.enabled` is on, and it is left out when it cannot be counted.
 
 The list covers the whole history. The next page starts at `offset` plus the number of rows received. A page with fewer rows than `limit` means that no older session exists. A session that gets a new message between two pages moves the rows, so one row can come twice. With a time range, `first_user_message`, `first_ts`, `last_ts` and `message_count` cover the messages in the range only.
 
@@ -1059,8 +1061,21 @@ The list covers the whole history. The next page starts at `offset` plus the num
 | `l2_runs` | L2 generation logs that read memories of this session, plus `session_count` (sessions that the run read; one session id of two users counts as two) and `documents` (`record_id`, `filename`, `content`) for the topics that the run changed |
 | `l3_run` | The first L3 log of the team and agent after an L2 run of this session, with the profile in `documents`; `null` when there is none |
 | `recording_since` | Time of the oldest recorded run of the team; `null` when the team has none |
+| `skill_suggestions` | Only while `memory.skillSuggestions.enabled` is on. See below |
+| `skill_suggestions_error` | `read_failed` when the tasks could not be read; the other fields are still there |
 
 A document that no longer exists has `record_id` only. L0 messages come from `conversation/query`.
+
+`skill_suggestions` holds what the search for repeated tasks stored for this session and team:
+
+| Field | Content |
+|---|---|
+| `started_at` | When skill suggestions were first turned on |
+| `tools` | The recorder tools of the captured turns of this session and team; empty when there is no such turn |
+| `run` | `status` (`waiting`, `running`, `done`, `failed`, `skipped`), `reason`, `provider?` and `covered` (the tasks come from all turns of the session). `null` when no run is due or was made |
+| `tasks` | `task_id`, `label`, `work_kind`, `model_calls`, `summary`, `items` (first and last captured item of each run of the task, from 1), `steps` and `group` |
+| `tasks[].steps` | `step` (1 split, 2 size, 3 summary, 4 similar tasks, 5 check of the pairs, 6 group, 7 skill), `status` (`passed`, `stopped`, `waiting`, `failed`), `reason`, `provider?`, `at`, `model`, `prompt_version`, and `scores`, `probabilities`, `guide`, `fit` or `skill` where the step has them |
+| `tasks[].group` | The group as it is now: `sessions`, `title`, `reason`, `skill`, `skill_state` (`checked`, `not_checked`), `skill_reason`, `skill_by_name`. `null` when the task is in no group |
 
 ## 3.7 Meta 元数据（55）
 
