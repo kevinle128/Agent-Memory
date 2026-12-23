@@ -180,6 +180,24 @@ describe("the skill and version of a load", () => {
     expect(data.loads.map((l: any) => [l.skill, l.version])).toEqual([[key, 1], [key, "unknown"]]);
     expect((await ofSkill("ana", key)).data).toMatchObject({ loads: [], total: 2, flagged: 1 });
   });
+
+  it("is the team plugin skill for a plugin path even when a core skill has the same name and text", async () => {
+    const skill = await coreSkill("alpha");
+    const files = [
+      { path: ".claude-plugin/plugin.json", content: JSON.stringify({ name: "kit" }), encoding: "utf-8" as const },
+      { path: "skills/alpha/SKILL.md", content: skillMd("alpha", skill.bodies[0]), encoding: "utf-8" as const },
+    ];
+    const { request } = await h.core.submitTeamCatalogRequest({ team_id: "team-1", kind: "plugin", name: "kit", description: "kit", base_version: 0, submitted_by: "admin", files: files as never });
+    await h.core.approveTeamCatalogRequest({ request_id: request.request_id, approved_by: "admin" });
+    const sha256 = skillTextSha(skill.bodies[0]!);
+    const s = turn("ben", [load({ path: "/home/u1/.claude/plugins/cache/team/kit/1.0.0/skills/alpha/SKILL.md", sha256 }), load({ itemKey: "s2.0", sha256 })]);
+    const { data } = await session("admin", "ben", s);
+    const item = h.core.listTeamCatalog(["team-1"], "plugin")[0]!;
+    expect(data.loads.map((l: any) => [l.skill, l.version])).toEqual([
+      [{ kind: "team_plugin", item_id: item.item_id, path: "skills/alpha/SKILL.md" }, 1],
+      [{ kind: "core", skill_id: skill.id }, 1],
+    ]);
+  });
 });
 
 describe("loads of one skill", () => {

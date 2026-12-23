@@ -166,7 +166,12 @@ function resolver(core: SkillCore | undefined, teamId: string) {
     if (!core) return unknown;
     const folder = load.path ? folderOf(load.path) : shortName(load.name);
     if (load.sha256) {
-      const byText = (await coreSkill(core, folder, load.sha256, load.how)) ?? (load.path ? await pluginSkill(core, folder, load.path, load.sha256, load.how) : undefined);
+      const sha = load.sha256;
+      const asCore = () => coreSkill(core, folder, sha, load.how);
+      const asPlugin = async () => (load.path ? pluginSkill(core, folder, load.path, sha, load.how) : undefined);
+      // A file under a plugin installation is first a plugin skill, even when a core skill has the same name and text.
+      const underPlugin = load.path?.replaceAll("\\", "/").includes("/plugins/") ?? false;
+      const byText = underPlugin ? ((await asPlugin()) ?? (await asCore())) : ((await asCore()) ?? (await asPlugin()));
       if (byText) return byText;
     }
     return (load.path ? await localSkill(core, stored) : undefined) ?? unknown;
