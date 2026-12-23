@@ -359,8 +359,121 @@ describe("access to assets through the meta routes", () => {
     });
   });
 
+  describe("asset/list with owner_left", () => {
+    const list = (who: Person, extra: Record<string, unknown> = {}, teamId = teamA) =>
+      call("asset/list", who, { team_id: teamId, owner_left: true, limit: 100, ...extra });
+    const rows = (reply: Reply) => reply.body.data.items as Array<Record<string, unknown>>;
+    const ids = (reply: Reply) => rows(reply).map((a) => a.asset_id as string).sort();
+    const nothing = (reply: Reply) => {
+      expect(reply.status).toBe(200);
+      expect(reply.body.data).toMatchObject({ items: [], total: 0 });
+    };
+
+    /** One private asset of each kind for `who`. */
+    async function oneOfEach(who: Person): Promise<string[]> {
+      const made: string[] = [];
+      for (const kind of KINDS) made.push(await assetOf(who, kind));
+      return made;
+    }
+
+    it.each([
+      ["a team admin", () => admin],
+      ["a system admin without membership", () => root],
+    ])("gives %s the assets of the people who are no active members, and no others", async (_label, caller) => {
+      await oneOfEach(member);
+      const made = await oneOfEach(left);
+      const removed = await assetOf(other, "llm_wiki", "team");
+      await leave();
+      await store.addTeamMember({ team_id: teamA, user_id: other.userId, role: "member", status: "removed" });
+      const reply = await list(caller());
+      expect(ids(reply)).toEqual([...made, removed].sort());
+      expect(reply.body.data.total).toBe(made.length + 1);
+    });
+
+    it.each([
+      ["a team owner who is no admin", () => teamOwner],
+      ["a plain member", () => member],
+      ["the person who left", () => left],
+      ["a person of another team", () => outsider],
+      ["a person without a team", () => stranger],
+    ])("gives %s an empty page", async (_label, caller) => {
+      await store.addTeamMember({ team_id: teamA, user_id: teamOwner.userId, role: "member" });
+      await oneOfEach(left);
+      // Assets that the list without the filter gives to a member: a shared one, and one of their own.
+      await assetOf(left, "llm_wiki", "team");
+      await assetOf(caller(), "code_graph");
+      await leave();
+      nothing(await list(caller()));
+    });
+
+    it("gives a team admin who left an empty page", async () => {
+      await oneOfEach(left);
+      await leave();
+      await store.removeTeamMember(teamA, admin.userId);
+      nothing(await list(admin));
+    });
+
+    it("gives a team admin an empty page for another team", async () => {
+      await assetOf(left, "llm_wiki", "private", teamB);
+      nothing(await list(admin, {}, teamB));
+    });
+
+    it.each([
+      ["a team admin", () => admin],
+      ["a system admin", () => root],
+    ])("gives %s only the id, team, kind, name and owner of a memory", async (_label, caller) => {
+      const agentId = await agentOf(left);
+      const assetId = buildChatMemoryAssetId(teamA, agentId);
+      await store.createAsset({
+        asset_id: assetId, team_id: teamA, asset_type: "chat_memory", name: "Memory of the agent", owner_user_id: left.userId,
+        source_type: "auto", visibility: "private", status: "approved", description: "a description", source_ref: "a source",
+        content_ref: "a content", metadata_json: "{\"note\":1}", confidence: 1,
+      });
+      await leave();
+      expect(rows(await list(caller()))).toEqual([
+        { asset_id: assetId, team_id: teamA, asset_type: "chat_memory", name: "Memory of the agent", owner_user_id: left.userId },
+      ]);
+    });
+
+    it("keeps a listed private memory closed to a team admin", async () => {
+      const assetId = await assetOf(left, "chat_memory");
+      await leave();
+      expect(ids(await list(admin, { asset_type: "chat_memory" }))).toEqual([assetId]);
+      expect((await call("asset/get", admin, { asset_id: assetId })).status).toBe(404);
+      for (const action of ["read", "write", "assign", "share"]) {
+        const verdict = (await call("acl/check", admin, { user_id: admin.userId, asset_id: assetId, action })).body.data;
+        expect(verdict.allowed).toBe(false);
+      }
+    });
+
+    it("gives a wiki with all its fields", async () => {
+      const id = await assetOf(left, "llm_wiki");
+      await leave();
+      expect(rows(await list(admin))[0]).toEqual(await store.getAssetById(id));
+    });
+
+    it("counts and pages only the assets that it gives, and applies the other filters", async () => {
+      const wikis = [await assetOf(left, "llm_wiki"), await assetOf(left, "llm_wiki"), await assetOf(left, "llm_wiki", "team")];
+      await assetOf(left, "code_graph");
+      for (let i = 0; i < 3; i++) await assetOf(member, "llm_wiki");
+      await leave();
+      const page = async (offset: number) => (await list(admin, { asset_type: "llm_wiki", limit: 2, offset })).body.data;
+      const first = await page(0);
+      const second = await page(2);
+      expect([first.items.length, first.total, second.items.length, second.total]).toEqual([2, 3, 1, 3]);
+      expect([...first.items, ...second.items].map((a: { asset_id: string }) => a.asset_id).sort()).toEqual([...wikis].sort());
+      expect(ids(await list(admin, { asset_type: "llm_wiki", visibility: "team" }))).toEqual([wikis[2]]);
+    });
+
+    it("gives the full rows of the list without the filter", async () => {
+      const id = await assetOf(member, "chat_memory", "team");
+      const all = await call("asset/list", admin, { team_id: teamA, owner_left: false, limit: 100 });
+      expect(rows(all)).toEqual([await store.getAssetById(id)]);
+    });
+  });
+
   describe("agent-fixed-asset/set", () => {
-    const set = (who: Person, agentId: string, assetIds: string[]) =>
+    const set =(who: Person, agentId: string, assetIds: string[]) =>
       call("agent-fixed-asset/set", who, { agent_id: agentId, bindings: assetIds.map((id) => ({ asset_id: id, asset_type: "chat_memory", created_by: who.userId })) });
     const bound = async (agentId: string) => (await store.listAgentFixedAssets(agentId)).items.map((b) => b.asset_id).sort();
     const newAgentFor = async (who: Person): Promise<string> =>
@@ -443,6 +556,21 @@ describe("access to assets through the meta routes", () => {
     it("keeps the right of a system admin", async () => {
       await store.addTeamMember({ team_id: teamA, user_id: root.userId, role: "member" });
       expect((await create(root, buildChatMemoryAssetId(teamA, await agentOf(other)))).status).toBe(200);
+    });
+
+    it.each(KINDS)("keeps the ids of skills for the service, for a %s asset", async (kind) => {
+      await expectRefused(await create(member, "skl-Ab12Cd34Ef56", kind), "skl-Ab12Cd34Ef56");
+    });
+
+    it("keeps the right of a system admin on the id of a skill", async () => {
+      await store.addTeamMember({ team_id: teamA, user_id: root.userId, role: "member" });
+      expect((await create(root, "skl-Ab12Cd34Ef56", "skill")).status).toBe(200);
+    });
+
+    it("lets the service make the record of a skill, for the owner of the agent", async () => {
+      const agentId = await agentOf(member);
+      await service.ensureSkillAsset({ skill_id: "skl-Ab12Cd34Ef56", team_id: teamA, agent_id: agentId, name: "a skill" });
+      expect((await store.getAssetById("skl-Ab12Cd34Ef56"))?.owner_user_id).toBe(member.userId);
     });
 
     it("leaves the service free to make the record again, for the owner of the agent", async () => {

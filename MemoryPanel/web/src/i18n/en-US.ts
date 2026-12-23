@@ -2860,4 +2860,15 @@ export const enUS = {
   'history.error.INVALID_SESSION_KEY': 'The link does not name a full session: user, agent and session ID are necessary.',
   'history.error.INVALID_FILTER': 'This search text or user filter is not valid.',
   'history.error.INVALID_PAGE': 'This page of messages is not valid.',
+
+  // Assets of a person who is no active member of the team
+  'ownerLeft.title': 'Owner left the team',
+  'ownerLeft.open': 'Open',
+  'ownerLeft.share': 'Share with the team',
+  'ownerLeft.share.confirm': 'Share "{{name}}" with the team?',
+  'ownerLeft.share.desc': 'Every member of the team can then read it.',
+  'ownerLeft.shared': 'Shared with the team',
+  'ownerLeft.deleted': 'Deleted',
+  'ownerLeft.memory.confirm': 'Delete the memory "{{name}}"?',
+  'ownerLeft.memory.confirm.desc': 'Only the memory record is deleted. The messages stay in Session History.',
 };

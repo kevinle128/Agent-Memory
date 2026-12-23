@@ -23,6 +23,7 @@ import {
   strArray,
   okEnvelope,
   requireTeamMember,
+  listKnowledgeForCaller,
   requireKnowledgeRead,
   requireWikiWritable,
   runKs,
@@ -72,7 +73,14 @@ export function registerKnowledgeWikiRoutes(api: Hono, deps: PanelDeps): void {
       limit: typeof body.limit === 'number' ? body.limit : undefined,
       offset: typeof body.offset === 'number' ? body.offset : undefined,
     };
-    return runKs(c, () => kc.wikiList(teamId, opts));
+    return listKnowledgeForCaller(deps, c, ctx, {
+      teamId,
+      userId: gate.userId,
+      assetType: ASSET_TYPE_WIKI,
+      opts,
+      list: (page) => kc.wikiList(teamId, page),
+      idOf: (item) => item.wiki_id,
+    });
   });
 
   // W1 create — team 门控；KS create → 拿 wiki_id → 幂等登记 meta_asset（asset_id=wiki_id）

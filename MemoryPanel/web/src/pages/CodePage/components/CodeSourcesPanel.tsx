@@ -10,6 +10,7 @@ import { knowledgeApi } from '@/lib/api/knowledge-api';
 import { tea } from '@/lib/tea-bridge';
 import AllocateAssetDialog from '@/components/asset/AllocateAssetDialog';
 import { AssetPageHeader } from '@/components/asset/AssetPageHeader';
+import { OwnerLeftGroup } from '@/components/asset/OwnerLeftGroup';
 import { formatRepoName, formatShortTime, isSshGitUrl, isValidGitUrl, SSH_SOURCE_ID, type ScopeTab, type StatusFilter, type ViewMode } from '../constants/code-constants';
 import { CodeOwnerLabel, statusLabel } from './code-ui';
 import { useCodeSources } from '../hooks/useCodeSources';
@@ -31,6 +32,8 @@ export default function CodeSourcesPanel() {
     teamAgents,
     // list view
     displaySources,
+    scopeSources,
+    ownerLeftItems,
     loading,
     scopeTab,
     setScopeTab,
@@ -76,6 +79,7 @@ export default function CodeSourcesPanel() {
     handleRegister,
     handleSync,
     handleDelete,
+    handleShare,
     openDetail,
     // computed
     stats,
@@ -190,7 +194,7 @@ export default function CodeSourcesPanel() {
                 </div>
               ))}
             </div>
-          ) : displaySources.length === 0 ? (
+          ) : (scopeTab === 'team' ? scopeSources : displaySources).length === 0 ? (
             <StatusTip
               status="empty"
               emptyText={
@@ -443,6 +447,15 @@ export default function CodeSourcesPanel() {
           )}
         </Card.Body>
       </Card>
+
+      {scopeTab === 'team' && (
+        <OwnerLeftGroup
+          items={ownerLeftItems}
+          onOpen={(item) => openDetail(item.id)}
+          onShare={(item) => handleShare(item.id, item.name)}
+          onDelete={(item) => handleDelete(item.id)}
+        />
+      )}
 
       {/* Register Modal */}
       {showRegister &&

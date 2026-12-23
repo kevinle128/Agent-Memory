@@ -14,14 +14,25 @@ export const assetsApi = {
   /** 列出 team 资产（支持按 type/status/owner 筛选） */
   list: (
     teamId: string,
-    params?: { asset_type?: AssetType; status?: AssetStatus; owner_user_id?: string }
+    params?: { asset_type?: AssetType; status?: AssetStatus; owner_user_id?: string; owner_left?: boolean }
   ) =>
     metaListAll<Asset>('asset/list', {
       team_id: teamId,
       asset_type: params?.asset_type,
       status: params?.status,
       owner_user_id: params?.owner_user_id,
+      owner_left: params?.owner_left,
     }),
+
+  /**
+   * The assets of an owner who is no active member of the team and that the team list does not hold. Core gives them
+   * to a team admin and the System Admin; for everybody else the list is empty. A memory row has no visibility and no
+   * status, so both tests keep it.
+   */
+  ownerLeft: async (teamId: string, assetType: AssetType): Promise<Asset[]> => {
+    const rows = await assetsApi.list(teamId, { asset_type: assetType, owner_left: true });
+    return rows.filter((a) => a.visibility !== 'team' && !['archived', 'deprecated', 'failed'].includes(a.status));
+  },
 
   /** 资产详情 */
   get: (assetId: string) => metaPost<Asset>('asset/get', { asset_id: assetId }),

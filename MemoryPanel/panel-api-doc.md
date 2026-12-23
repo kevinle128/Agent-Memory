@@ -801,6 +801,8 @@ L0/L1 列表批量删除。**仅资产 Owner**。
 
 **请求体**：`{ team_id: string, status?: string, limit?: number, offset?: number }`
 
+**可见范围**：团队管理员和系统管理员看到知识服务的完整列表。其他成员看不到所有者已不是团队有效成员的条目（团队可见的记录除外）；过滤在分页之前，`total` 只计调用者可见的条目。非管理员最多读取知识服务的 1000 条，`total` 以此为上限。
+
 **错误**：`MISSING_TEAM_ID`、`INVALID_USER_KEY`、`NOT_TEAM_MEMBER`。
 
 ### POST /knowledge/wiki/create
@@ -958,6 +960,8 @@ L0/L1 列表批量删除。**仅资产 Owner**。
 **@deprecated**（面板 UI 已改用 `team-assets`/`my-assets`）。
 
 **请求体**：`{ team_id: string, status?: string, limit?: number, offset?: number }`
+
+**可见范围**：团队管理员和系统管理员看到知识服务的完整列表。其他成员看不到所有者已不是团队有效成员的条目（团队可见的记录除外）；过滤在分页之前，`total` 只计调用者可见的条目。非管理员最多读取知识服务的 1000 条，`total` 以此为上限。
 
 **错误**：`MISSING_TEAM_ID`、`INVALID_USER_KEY`、`NOT_TEAM_MEMBER`。
 
@@ -1190,6 +1194,12 @@ KS → Panel 的 S2S 状态回调（ingest/sync 完成或进度更新）。**鉴
 ### POST /knowledge/wiki/team-assets
 
 团队 Wiki 资产池（meta `list-accessible` + KS get 补运营状态，并合并 KS 侧未注册 meta 的"创建中/失败"资源）。
+
+**可见范围**：上述合并项的所有者如果已不是团队有效成员，只有团队管理员和系统管理员能看到；其中已出现在“所有者已离开团队”分组（`meta/asset/list` 的 `owner_left`）里的条目，不在本列表中重复返回。
+
+**Core 读取失败时**：列表仍然返回。分组读取失败时，管理员看到全部条目；成员读取失败时，只返回团队可见记录的条目，以及没有记录且属于调用者本人的条目。
+
+**上限**：知识服务侧的条目每页 100、最多读取 10 页（1000 条）。
 
 **请求体**：`{ team_id: string }`
 

@@ -5,9 +5,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useAgents, useTeams } from '@/services';
+import { useLatestRequest } from '@/lib/useLatestRequest';
 import { readAuth } from '@/components/LoginGate';
 import { tea, confirmThenRun } from '@/lib/tea-bridge';
-import { chatMemoryApi, type ChatMemoryBlock, type ChatMemorySearchHit } from '@/lib/teamApi';
+import { assetsApi, chatMemoryApi, type Asset, type ChatMemoryBlock, type ChatMemorySearchHit } from '@/lib/teamApi';
 import { type MemoryBlock, type MemoryLayer, type ScopeTab } from '../constants/types';
 import { useScopeTabLabels } from '../constants/constants';
 import {
@@ -42,6 +43,11 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
   );
 
   const [blocks, setBlocks] = useState<MemoryBlock[]>([]);
+  // Memories of people who are no active members: only their name and owner, for an admin. The rows are those of
+  // `teamId`, and only the page of that team shows them.
+  const [ownerLeft, setOwnerLeft] = useState<{ teamId: string | null; rows: Asset[] }>({ teamId: null, rows: [] });
+  // The team of `blocks`.
+  const [listTeamId, setListTeamId] = useState<string | null>(null);
   const [blocksLoading, setBlocksLoading] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [layer, setLayer] = useState<MemoryLayer>('L1');
@@ -81,16 +87,19 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
   }, [ownedTeamAgents, agentFilter]);
 
   // ── 数据加载 ──
-  // 请求序号防竞态：快速切换 tab 时，先发的请求可能后返回，
-  // 旧 tab 的数据会覆盖新 tab 的数据。每次 fetch 递增序号，
-  // 响应回来时校验序号是否仍是最新，不是就丢弃。
-  const fetchSeqRef = useRef(0);
+  // 请求防竞态：只有当前展示的 team / tab / agent 的最新一次请求可以写入结果。
+  // 只有 fixed tab 才按 agentFilter 区分；team tab 的数据源与选中 agent 无关。
+  const listKey =
+    scopeTab === 'fixed' ? `${activeTeamId}|${scopeTab}|${agentFilter}` : `${activeTeamId}|${scopeTab}`;
+  const startList = useLatestRequest(listKey);
   // 上一次 fetch 的 team，用于区分「切 team」与「切 tab / 切 agent」。
   // 切 team 时静默刷新（保留旧列表直到新数据到达），不闪空不骨架屏；
   // 切 tab / agent 仍按原逻辑清空 + loading。
   const prevTeamIdRef = useRef(activeTeamId);
 
   const fetchBlocks = useCallback(async () => {
+    const isWanted = startList(listKey);
+    if (!isWanted) return;
     if (!activeTeamId) {
       setBlocks([]);
       setBlocksLoading(false);
@@ -102,7 +111,6 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
       setBlocksLoading(false);
       return;
     }
-    const seq = ++fetchSeqRef.current;
     // 切 team 时静默刷新（保留旧列表直到新数据到达），不闪空不骨架屏；
     // 切 tab / agent 仍清空 + loading。
     const teamChanged = prevTeamIdRef.current !== activeTeamId;
@@ -120,7 +128,7 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
       } else {
         res = await chatMemoryApi.teamAssets(activeTeamId);
       }
-      if (seq !== fetchSeqRef.current) return; // 已被后续请求取代
+      if (!isWanted()) return; // 已被后续请求取代
       const mapped: MemoryBlock[] = res.items.map((b) => ({
         id: b.id,
         title: b.title,
@@ -139,35 +147,32 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
         layerCounts: buildInitialLayerCounts(b.layer_counts),
       }));
       setBlocks(mapped);
+      setListTeamId(activeTeamId);
     } catch (e: unknown) {
-      if (seq !== fetchSeqRef.current) return;
+      if (!isWanted()) return;
       tea.notify.error((e instanceof Error ? e.message : String(e)) || t('memory.notify.loadFailed'));
       setBlocks([]);
+      setListTeamId(activeTeamId);
     } finally {
-      if (seq === fetchSeqRef.current) setBlocksLoading(false);
+      if (isWanted()) setBlocksLoading(false);
     }
     // 注：不再在这里 setSelectedId —— 之前 fetchBlocks 的 useCallback 依赖
     // 了 selectedId，导致每次选中一个 block 都重新 fetch 整个列表（卡顿主因）。
     // 默认选中的逻辑改由下方独立 effect 处理。
-  }, [activeTeamId, scopeTab, agentFilter, t]);
+  }, [activeTeamId, scopeTab, agentFilter, t, listKey, startList]);
 
   // 触发 fetchBlocks：依赖原始参数 + fetchBlocks，并用 key 去重防止短时间内重复触发。
   // 之前直接 `useEffect(() => fetchBlocks(), [fetchBlocks])` 会因 fetchBlocks 引用变化
   // （agentFilter 等依赖异步同步）触发多次，导致同一个接口被反复请求。
   const fetchKeyRef = useRef<string>('');
   useEffect(() => {
-    // 只有 fixed tab 才按 agentFilter 拉取；team tab 的数据源（teamAssets）与选中
-    // agent 无关。若把 agentFilter 纳入 team 的 key，ownedTeamAgents 异步加载完后
+    // 若把 agentFilter 纳入 team 的 key，ownedTeamAgents 异步加载完后
     // agentFilter 会从 '' 变成首个 agent，导致 key 变化、再触发一次**完全重复**的
     // teamAssets 请求（进页面即多打一次接口）。
-    const key =
-      scopeTab === 'fixed'
-        ? `${activeTeamId}|${scopeTab}|${agentFilter}`
-        : `${activeTeamId}|${scopeTab}`;
-    if (fetchKeyRef.current === key) return;
-    fetchKeyRef.current = key;
+    if (fetchKeyRef.current === listKey) return;
+    fetchKeyRef.current = listKey;
     void fetchBlocks();
-  }, [activeTeamId, scopeTab, agentFilter, fetchBlocks]);
+  }, [listKey, fetchBlocks]);
 
   // 列表变化后，仅当当前选中的记忆块已不在列表中时清空选中。
   // 进入页面不自动选中第一个（与 skill 行为保持一致），由用户点击后再加载详情。
@@ -532,6 +537,48 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
     );
   }
 
+  const startOwnerLeft = useLatestRequest(`${activeTeamId}|${scopeTab}`);
+  const fetchOwnerLeft = useCallback(async () => {
+    const isWanted = startOwnerLeft(`${activeTeamId}|${scopeTab}`);
+    if (!isWanted) return;
+    setOwnerLeft({ teamId: null, rows: [] });
+    if (!activeTeamId || scopeTab !== 'team') return;
+    try {
+      const rows = await assetsApi.ownerLeft(activeTeamId, 'chat_memory');
+      if (isWanted()) setOwnerLeft({ teamId: activeTeamId, rows });
+    } catch (e: unknown) {
+      if (isWanted()) tea.notify.error(e);
+    }
+  }, [activeTeamId, scopeTab, startOwnerLeft]);
+
+  useEffect(() => {
+    void fetchOwnerLeft();
+  }, [fetchOwnerLeft]);
+
+  // A shared memory of such an owner is in the team list already, so the group waits for that list.
+  const ownerLeftItems = useMemo(() => {
+    if (blocksLoading || listTeamId !== activeTeamId || ownerLeft.teamId !== activeTeamId) return [];
+    const listed = new Set(blocks.map((b) => b.id));
+    return ownerLeft.rows
+      .filter((a) => !listed.has(a.asset_id))
+      .map((a) => ({ id: a.asset_id, name: a.name, ownerUserId: a.owner_user_id }));
+  }, [ownerLeft, blocks, blocksLoading, listTeamId, activeTeamId]);
+
+  async function handleDeleteOwnerLeft(id: string, name: string) {
+    await confirmThenRun(
+      {
+        message: t('ownerLeft.memory.confirm', { name }),
+        description: t('ownerLeft.memory.confirm.desc'),
+        okText: t('common.delete'),
+      },
+      async () => {
+        await assetsApi.delete(id);
+        setOwnerLeft((prev) => ({ ...prev, rows: prev.rows.filter((a) => a.asset_id !== id) }));
+        tea.notify.success(t('ownerLeft.deleted'));
+      },
+    );
+  }
+
   async function handleImport({
     agent_id,
     messages,
@@ -645,6 +692,8 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
     handleSaveLayerItem,
     searchLayer,
     handleDeleteBlock,
+    ownerLeftItems,
+    handleDeleteOwnerLeft,
     handleImport,
     handleToggleScope,
     // helpers
