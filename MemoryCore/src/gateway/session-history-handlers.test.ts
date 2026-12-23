@@ -281,6 +281,20 @@ describe("session-history/get", () => {
     expect(res.data.l3_run.documents).toEqual([{ record_id: topics["persona.md"], filename: "persona.md", content: "profile" }]);
   });
 
+  it("gives each of two users who share a session id their own run", async () => {
+    const users = ["user-1", "user-2"];
+    for (const user_id of users) message({ user_id }, { text: `from ${user_id}` });
+    await run("l2", 2000, { status: "failed" }, users.map((userId) => ({ sessionId: "session-1", userId })));
+
+    for (const user_id of users) {
+      const res = await call("get", { ...SESSION, user_id });
+      expect(res.data.l2_runs).toEqual([expect.objectContaining({ status: "failed", session_count: 2 })]);
+    }
+    const list = await call("list", { team_id: "team-1" });
+    expect(list.data.sessions.map((s: { user_id: string; has_failed_run: boolean }) => [s.user_id, s.has_failed_run]).sort())
+      .toEqual([["user-1", true], ["user-2", true]]);
+  });
+
   it("returns the profile for an L3 run that left it unchanged", async () => {
     const files = await documents({ "persona.md": "profile\n" });
     await run("l2", 1000);
