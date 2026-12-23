@@ -1,3 +1,5 @@
+import { redactLogText } from "./redact-log-text.js";
+
 /**
  * Logger — simple leveled logging module
  */
@@ -17,10 +19,14 @@ function shouldLog(level: Level) {
 
 function format(level: Level, tag: string, msg: string, data?: unknown) {
   const prefix = `${ts()} [${level.toUpperCase().padEnd(5)}] [${tag}]`;
-  if (data !== undefined) {
-    return `${prefix} ${msg} ${JSON.stringify(data, null, 0)}`;
+  let text = msg;
+  try {
+    if (data !== undefined) text = `${msg} ${JSON.stringify(data, null, 0)}`;
+  } catch {
+    text = `${msg} [data that can not be written]`;
   }
-  return `${prefix} ${msg}`;
+  // Here, so that each line is covered, also an error text of git that repeats an address.
+  return `${prefix} ${redactLogText(text)}`;
 }
 
 export function createLogger(tag: string) {

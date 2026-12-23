@@ -1,4 +1,6 @@
 
+import { previewLogText, redactLogText } from "../report/redact-log-text.js";
+
 export interface TaskDraftConfig {
   enabled: boolean;
   model: string;
@@ -299,7 +301,7 @@ export async function generateTaskDraft(
   }
 
   console.log(
-    `[task-draft] START mode=${input.mode} protocol=${cfg.protocol ?? "openai"} url=${cfg.url} model=${cfg.model} msgs=${input.recentMessages.length}${input.lockedTitle ? ` lockedTitle="${input.lockedTitle}"` : ""}`,
+    redactLogText(`[task-draft] START mode=${input.mode} protocol=${cfg.protocol ?? "openai"} url=${cfg.url} model=${cfg.model} msgs=${input.recentMessages.length}${input.lockedTitle ? ` lockedTitle="${input.lockedTitle}"` : ""}`),
   );
 
   const systemPrompt =
@@ -325,14 +327,14 @@ export async function generateTaskDraft(
     if (attempt < LLM_RETRY_MAX_ATTEMPTS) {
       const delay = LLM_RETRY_BASE_DELAY_MS * Math.pow(2, attempt - 1);
       console.log(
-        `[task-draft] mode=${input.mode} RETRY attempt=${attempt}/${LLM_RETRY_MAX_ATTEMPTS} error=${JSON.stringify(result.error)} next_delay_ms=${delay}`,
+        redactLogText(`[task-draft] mode=${input.mode} RETRY attempt=${attempt}/${LLM_RETRY_MAX_ATTEMPTS} error=${JSON.stringify(result.error)} next_delay_ms=${delay}`),
       );
       await new Promise((r) => setTimeout(r, delay));
     }
   }
 
   console.log(
-    `[task-draft] mode=${input.mode} ALL_ATTEMPTS_FAILED total=${LLM_RETRY_MAX_ATTEMPTS} last_error=${JSON.stringify(lastError)}`,
+    redactLogText(`[task-draft] mode=${input.mode} ALL_ATTEMPTS_FAILED total=${LLM_RETRY_MAX_ATTEMPTS} last_error=${JSON.stringify(lastError)}`),
   );
   return { ok: false, error: `LLM draft failed after ${LLM_RETRY_MAX_ATTEMPTS} attempts: ${lastError}` };
 }
@@ -414,25 +416,25 @@ async function attemptDraftOnce(
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     console.log(
-      `[task-draft] mode=${input.mode} attempt=${attempt} FAIL=fetch_error protocol=${protocol} url=${cfg.url} fullUrl=${fetchUrl} model=${cfg.model} error=${JSON.stringify(msg)}`,
+      redactLogText(`[task-draft] mode=${input.mode} attempt=${attempt} FAIL=fetch_error protocol=${protocol} url=${cfg.url} fullUrl=${fetchUrl} model=${cfg.model} error=${JSON.stringify(msg)}`),
     );
     return { ok: false, error: `LLM request failed: ${msg}` };
   }
 
   console.log(
-    `[task-draft] mode=${input.mode} attempt=${attempt} HTTP status=${resp.status} protocol=${protocol} url=${cfg.url} fullUrl=${fetchUrl} model=${cfg.model}`,
+    redactLogText(`[task-draft] mode=${input.mode} attempt=${attempt} HTTP status=${resp.status} protocol=${protocol} url=${cfg.url} fullUrl=${fetchUrl} model=${cfg.model}`),
   );
 
   if (!resp.ok) {
     let errBodyPreview = "";
     try {
       const errText = await resp.text();
-      errBodyPreview = errText.length > 500 ? `${errText.slice(0, 500)}...[truncated]` : errText;
+      errBodyPreview = errText.length > 500 ? `${previewLogText(errText, 500)}...[truncated]` : errText;
     } catch {
       errBodyPreview = "[read body failed]";
     }
     console.log(
-      `[task-draft] mode=${input.mode} attempt=${attempt} FAIL=http_status status=${resp.status} protocol=${protocol} url=${cfg.url} fullUrl=${fetchUrl} model=${cfg.model} body=${JSON.stringify(errBodyPreview)}`,
+      redactLogText(`[task-draft] mode=${input.mode} attempt=${attempt} FAIL=http_status status=${resp.status} protocol=${protocol} url=${cfg.url} fullUrl=${fetchUrl} model=${cfg.model} body=${JSON.stringify(errBodyPreview)}`),
     );
     return { ok: false, error: `LLM upstream ${resp.status}` };
   }

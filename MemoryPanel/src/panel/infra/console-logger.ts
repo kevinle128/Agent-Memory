@@ -1,3 +1,4 @@
+import { redactLogText } from './redact-log-text.js';
 import type { LogFields, Logger, LogLevel } from './logger.js';
 
 const LEVEL_WEIGHT: Record<LogLevel, number> = {
@@ -63,10 +64,18 @@ export class ConsoleLogger implements Logger {
     const merged: LogFields = { ...this.opts.bindings, ...fields };
     const stream = level === 'error' ? process.stderr : process.stdout;
 
-    if (this.opts.format === 'json') {
-      stream.write(`${JSON.stringify({ time, level, msg, ...merged })}\n`);
-      return;
+    let line: string;
+    try {
+      line = this.format(level, time, msg, merged);
+    } catch {
+      line = `${time} ${level} ${msg} [fields that can not be written]`;
     }
+    // Every Panel log line passes here, so the secrets are removed here.
+    stream.write(`${redactLogText(line)}\n`);
+  }
+
+  private format(level: LogLevel, time: string, msg: string, merged: LogFields): string {
+    if (this.opts.format === 'json') return JSON.stringify({ time, level, msg, ...merged });
 
     const head = `${COLORS[level]}${level.toUpperCase().padEnd(5)}${RESET}`;
     const tail =
@@ -75,7 +84,7 @@ export class ConsoleLogger implements Logger {
             .map(([k, v]) => `${k}=${fmtValue(v)}`)
             .join(' ')}`
         : '';
-    stream.write(`${time} ${head} ${msg}${tail}\n`);
+    return `${time} ${head} ${msg}${tail}`;
   }
 }
 

@@ -1230,7 +1230,7 @@ A document that no longer exists has `record_id` only. L0 messages come from `co
 | `POST /task/archive` | 归档 |
 | `POST /task/upsert` | Create or refresh a Plane task by its work item id (see 3.7.6a) |
 
-**权限（Permissions）**：`task/update` is open to every active member of the task's team. `task/delete`, `task/archive`, `task-agent/link`, `task-agent/unlink` and setting `status: "completed"` through `task/update` are for the creator of the task. A team admin may also do them when the creator is no active member of the team. A caller who may not read the team gets 404 `task_not_found`; this includes a creator who left the team. Every other caller gets 403 `permission_denied`. A batch delete with one refused id deletes nothing.
+**权限（Permissions）**：`task/update` is open to every active member of the task's team. `task/delete`, `task/archive`, `task-agent/link`, `task-agent/unlink` and setting `status: "completed"` through `task/update` are for the creator of the task. A team admin may also do them when the creator is no active member of the team. A caller who may not read the team gets 404 `task_not_found`; this includes a creator who left the team. Every other caller gets 403 `permission_denied`. A batch delete with one refused id deletes nothing. `task-agent/unlink` checks the right on the task first. Then an unknown agent and an agent of a team that the caller may not read get the same 404 `agent_not_found`.
 
 **create 请求体**：`team_id`、`creator_user_id`、`title`、`description?`、`source_type?`(manual/tapd/github/other)、`source_url?`、`status?`(running/completed)、`auto_assign_floating_assets?`、`risk_level?`、`metadata_json?`、`linked_agents?`(`[{ agent_id, role_in_task? }]`)。
 
@@ -1356,6 +1356,7 @@ A caller who is not the owner of the agent cannot add a `private` `chat_memory` 
 | `POST /acl/check` | 权限校验 |
 
 **grant 请求体**：`asset_id`、`subject_type`(user/team_role/agent)、`subject_id`、`permission`(read/write/delete/assign/share/use)、`effect?`(allow/deny)、`granted_by`/`granted_by_key`(二选一)。
+`acl/grant` checks the right on the asset first, then the subject. For `subject_type: agent`, an unknown agent and an agent of a team that the caller may not read get the same 404 `agent_not_found`. For `subject_type: user`, only a caller who may change the asset gets 404 `user_not_found`.
 **revoke 请求体**：`id`（**注意是 ACL 条目 `id`，非 `asset_id`**，`aclRevokeSchema`）。
 **list 请求体**：`asset_id` + 分页。
 **check 请求体**：`asset_id`、`action`、`user_id`/`user_key`(二选一)、`agent_id?`。

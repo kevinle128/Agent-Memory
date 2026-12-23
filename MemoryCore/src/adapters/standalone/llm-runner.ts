@@ -16,6 +16,7 @@
  *   All file paths are resolved relative to `workspaceDir`, enforcing sandbox boundaries.
  */
 
+import { previewLogText } from "../../utils/redact-log-text.js";
 import fsPromises from "node:fs/promises";
 import path from "node:path";
 import { APICallError, generateText, streamText, tool, stepCountIs, jsonSchema } from "ai";
@@ -472,7 +473,7 @@ export class StandaloneLLMRunner implements LLMRunner {
         // status and response body only exist on APICallError, so surface them
         // here (preview + remainder counter, same convention as l1-extractor).
         const body = typeof err.responseBody === "string" ? err.responseBody : "";
-        const bodyPreview = body.slice(0, 2048);
+        const bodyPreview = previewLogText(body, 2048);
         errMsg =
           `${errMsg} (status=${err.statusCode ?? "?"}, url=${err.url}` +
           (bodyPreview

@@ -1,3 +1,4 @@
+import { previewLogText } from "../report/redact-log-text.js";
 import type {
   TdaiAgentCtx,
   TdaiIdentity,
@@ -447,7 +448,7 @@ export class TdaiClient {
       });
       if (!res.ok) {
         const body = await res.text().catch(() => "");
-        throw new Error(`acl/check http ${res.status}: ${body.slice(0, 200)}`);
+        throw new Error(`acl/check http ${res.status}: ${previewLogText(body, 200)}`);
       }
       const envelope = (await res.json()) as TdaiEnvelope<AclCheckResult>;
       if (typeof envelope.code === "number" && envelope.code !== 0) {
@@ -455,7 +456,7 @@ export class TdaiClient {
       }
       const data = envelope.data;
       if (!data || typeof data.allowed !== "boolean") {
-        throw new Error(`acl/check malformed response: ${JSON.stringify(data).slice(0, 200)}`);
+        throw new Error(`acl/check malformed response: ${previewLogText(JSON.stringify(data), 200)}`);
       }
       return data;
     } finally {
@@ -484,7 +485,7 @@ export async function checkAclOrDeny(
   } catch (err) {
     log.error(
       "[tdai-acl] check_failed",
-      { user_key_masked: maskUserKey(params.user_key), asset_id: params.asset_id, action: params.action },
+      { asset_id: params.asset_id, action: params.action },
       err instanceof Error ? err : new Error(String(err)),
     );
     return { allowed: false, reason: "acl_check_error" };
@@ -493,11 +494,4 @@ export async function checkAclOrDeny(
 
 function stripUndefined(body: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(Object.entries(body).filter(([, value]) => value !== undefined));
-}
-
-/** 打印敏感 userKey 时脱敏：只保留前 6 位 + 后 4 位。 */
-function maskUserKey(key: string | undefined): string {
-  if (!key) return "";
-  if (key.length <= 12) return "***";
-  return `${key.slice(0, 6)}...${key.slice(-4)}`;
 }

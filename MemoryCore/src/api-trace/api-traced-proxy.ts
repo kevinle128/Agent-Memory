@@ -6,14 +6,25 @@ import type { IMetadataStore } from "../metadata/store/interface.js";
 import { getApiRequestContext } from "./api-request-context.js";
 import { getApiTraceConfig, isApiTraceActive } from "./api-log-config.js";
 import { logApiTrace } from "./api-trace-logger.js";
-import { API_TRACE_SENSITIVE_KEYS, sanitizeApiPayload } from "./api-sanitize.js";
+import { isApiSensitiveField, isSignInSecretField, sanitizeApiPayload } from "./api-sanitize.js";
+import { redactLogText } from "../utils/redact-log-text.js";
 
+/** Service and store methods that take a user key as the first argument. */
+const SECRET_FIRST_ARG_OPS = new Set([
+  "getUserByKey",
+  "verifyAuth",
+  "verifyAuthForCaller",
+  "isConfiguredMemorySystemUserKey",
+]);
 const SERVICE_SKIP = new Set(["constructor", "scopedInstanceId"]);
 const STORE_SKIP = new Set(["constructor", "init", "close"]);
 
 function summarizeValue(value: unknown, maxFieldChars: number): string {
   if (value === null || value === undefined) return String(value);
-  if (typeof value === "string") return value.length > 64 ? `${value.slice(0, 64)}…` : value;
+  if (typeof value === "string") {
+    const text = redactLogText(value);
+    return text.length > 64 ? `${text.slice(0, 64)}…` : text;
+  }
   if (typeof value === "number" || typeof value === "boolean") return String(value);
   try {
     const json = JSON.stringify(sanitizeApiPayload(value, maxFieldChars));
@@ -23,11 +34,11 @@ function summarizeValue(value: unknown, maxFieldChars: number): string {
   }
 }
 
-export function summarizeArgs(args: unknown[], maxFieldChars: number): Record<string, string | number | boolean> {
+export function summarizeArgs(args: unknown[], maxFieldChars: number, op = ""): Record<string, string | number | boolean> {
   const out: Record<string, string | number | boolean> = {};
   if (args.length > 0 && typeof args[0] === "object" && args[0] !== null && !Array.isArray(args[0])) {
     for (const [k, v] of Object.entries(args[0] as Record<string, unknown>).slice(0, 12)) {
-      if (API_TRACE_SENSITIVE_KEYS.has(k.toLowerCase())) {
+      if (isApiSensitiveField(k) || (op === "completeSubscriptionOAuth" && isSignInSecretField(k))) {
         out[k] = "[redacted]";
         continue;
       }
@@ -36,7 +47,7 @@ export function summarizeArgs(args: unknown[], maxFieldChars: number): Record<st
       }
     }
   } else if (args.length > 0) {
-    out.arg0 = summarizeValue(args[0], maxFieldChars);
+    out.arg0 = SECRET_FIRST_ARG_OPS.has(op) ? "[redacted]" : summarizeValue(args[0], maxFieldChars);
   }
   return out;
 }
@@ -74,7 +85,7 @@ function wrapAsyncMethod(
       logApiTrace("info", `${eventPrefix}.enter`, {
         source_file: sourceFile,
         source_op: op,
-        ...summarizeArgs(args, maxField),
+        ...summarizeArgs(args, maxField, op),
       });
     }
 
@@ -94,7 +105,7 @@ function wrapAsyncMethod(
     };
 
     const onError = (err: unknown) => {
-      const message = err instanceof Error ? err.message : String(err);
+      const message = redactLogText(err instanceof Error ? err.message : String(err));
       logApiTrace(
         "error",
         `${eventPrefix}.error`,
@@ -104,9 +115,8 @@ function wrapAsyncMethod(
           duration_ms: Date.now() - started,
           success: false,
           error_message: message,
-          ...summarizeArgs(args, maxField),
+          ...summarizeArgs(args, maxField, op),
         },
-        { err: err instanceof Error ? err : undefined },
       );
       throw err;
     };

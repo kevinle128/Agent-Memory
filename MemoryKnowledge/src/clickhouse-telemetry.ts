@@ -1,3 +1,4 @@
+import { redactLogText } from "./redact-log-text.js";
 import { createHash } from "node:crypto";
 import type { MiddlewareHandler } from "hono";
 import type { ClickHouseTelemetryConfig } from "./config.js";
@@ -7,7 +8,7 @@ const log = createLogger("clickhouse-telemetry");
 const REQUEST_BODY_MAX_BYTES = 512;
 const MAX_BUFFER_ROWS = 10_000;
 const RETAINED_BUFFER_ROWS = 5_000;
-const SENSITIVE_KEY_PATTERN = /(?:authorization|api[_-]?key|access[_-]?token|password|secret|token|credential)/i;
+const SENSITIVE_KEY_PATTERN = /(?:authorization|api[_-]?key|access[_-]?token|password|secret|token|credential|user[_-]?key|key[_-]?value)/i;
 
 export interface ToolCallLogRow {
   timestamp: string;
@@ -249,7 +250,7 @@ export class ClickHouseKnowledgeTelemetry implements KnowledgeTelemetry {
       signal: AbortSignal.timeout(this.config.requestTimeoutMs),
     });
     if (!response.ok) {
-      const detail = truncateUtf8(await response.text(), 256);
+      const detail = truncateUtf8(redactLogText((await response.text()).slice(0, 2560)), 256);
       throw new Error(`ClickHouse HTTP ${response.status}: ${detail}`);
     }
   }

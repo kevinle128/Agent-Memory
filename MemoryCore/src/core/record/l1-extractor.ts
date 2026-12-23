@@ -12,6 +12,7 @@
  * 4. Write to L1 JSONL files
  */
 
+import { previewLogText } from "../../utils/redact-log-text.js";
 import type { ConversationMessage } from "../conversation/l0-recorder.js";
 import { formatExtractionPrompt, getExtractMemoriesSystemPrompt, type MemoryPromptMode } from "../prompts/l1-extraction.js";
 import { batchDedup } from "./l1-dedup.js";
@@ -295,7 +296,7 @@ export async function extractL1Memories(params: {
   } catch (err) {
     logger?.error(`${TAG} LLM extraction failed: ${err instanceof Error ? err.message : String(err)}`);
     logger?.warn?.(
-      `${TAG} l1-empty reason=llm_error sessionKey=${sessionKey} msg=${err instanceof Error ? err.message.slice(0, 200) : String(err).slice(0, 200)}`,
+      `${TAG} l1-empty reason=llm_error sessionKey=${sessionKey} msg=${previewLogText(err instanceof Error ? err.message : String(err), 200)}`,
     );
     const failure = classifyLlmError(err, Date.now() - llmStartMs, L1_LLM_TIMEOUT_MS);
     await writeRunLog({
@@ -561,7 +562,7 @@ export async function extractL1Memories(params: {
     // move the L1 cursor past its source messages. Memories of this group
     // that were stored before the failure can be written again on retry: a
     // duplicate is better than a loss.
-    logger?.warn?.(`${TAG} l1-store-failed sessionKey=${sessionKey} msg=${err.message.slice(0, 200)}`);
+    logger?.warn?.(`${TAG} l1-store-failed sessionKey=${sessionKey} msg=${previewLogText(err.message, 200)}`);
     await writeRunLog({ status: "failed", inputMessages: newMessages, error: { code: "store_failed", message: generationLogErrorText(err) }, decisions: logDecisions() });
     return {
       success: false,
@@ -812,7 +813,7 @@ function parseExtractionResult(raw: string, logger?: Logger): ParseExtractionOut
       logger?.warn?.(`${TAG} No JSON array found in extraction response`);
       // [l1-debug] NO_JSON — dump the full ORIGINAL raw (not the stripped
       // version), otherwise a broken <think> variant would leave no trace.
-      const rawPreview = raw.slice(0, 2048);
+      const rawPreview = previewLogText(raw, 2048);
       logger?.warn?.(
         `${TAG} [l1-debug] NO_JSON taskId=l1-extraction, rawLen=${raw.length}, strippedLen=${stripped.length}, cleanedLen=${cleaned.length}, rawFull=${JSON.stringify(rawPreview)}${raw.length > 2048 ? `…(+${raw.length - 2048})` : ""}`,
       );

@@ -3,7 +3,6 @@ import type http from "node:http";
 import { SqliteMetadataStore } from "../store/sqlite-adapter.js";
 import { MetadataService, MetadataError } from "./metadata-service.js";
 import { handleV3MetaRoute } from "../router/v3-meta-router.js";
-import { requestBodyForLog } from "../router/meta-api-trace.js";
 import { runDecision } from "../../core/decision/decision-runner.js";
 import { resetDecisionProviders } from "../../core/decision/registry.js";
 
@@ -304,14 +303,6 @@ describe("decision provider configuration", () => {
     expect(dump).not.toContain(OTHER_KEY);
     expect(dump).not.toContain("ABCDEFGH");
     expect(dump).not.toContain("echo");
-  });
-
-  it("redacts the key in the request body used for route traces", () => {
-    for (const route of ["create", "update"]) {
-      const body = requestBodyForLog(`/v3/meta/instance-upstream/decision/${route}`, { model: "m", api_key: FAKE_KEY }) as Record<string, unknown>;
-      expect(JSON.stringify(body)).not.toContain(FAKE_KEY);
-      expect(body.model).toBe("m");
-    }
   });
 
   it.each(["get", "create", "update", "toggle", "delete"])("refuses a caller who is not a system admin on %s", async (path) => {

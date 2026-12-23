@@ -22,6 +22,7 @@
  *   - 与 Opik 上报完全独立（各用各的 traceId）
  */
 
+import { redactLogAttrs, redactLogText } from "./report/redact-log-text.js";
 import { createHash } from "node:crypto";
 import { TraceFlags } from "@opentelemetry/api";
 import { startObservation, LangfuseOtelSpanAttributes } from "@langfuse/tracing";
@@ -337,7 +338,7 @@ export function langfuseReportGeneration(report: LangfuseGenerationReport): void
         usageDetails: report.usage ? normalizeUsageDetails(report.usage) : undefined,
         metadata: mergeInstanceId(report.observationMetadata, report.instanceId),
         level: report.level,
-        statusMessage: report.statusMessage,
+        statusMessage: redactLogText(report.statusMessage),
       },
       {
         asType: "generation",
@@ -423,6 +424,8 @@ export function langfuseReportFailure(report: LangfuseFailureReport): void {
   if (!_enabled) return;
 
   const { lf } = report;
+  // The message can be the error answer of a provider.
+  const statusMessage = redactLogText(report.statusMessage);
   langfuseReportGeneration({
     traceId: lf.traceId,
     name: report.model,
@@ -431,10 +434,10 @@ export function langfuseReportFailure(report: LangfuseFailureReport): void {
     endTime: report.endTime,
     input: report.input,
     output: report.status !== undefined
-      ? { error: true, status: report.status, message: report.statusMessage }
-      : { error: true, message: report.statusMessage },
+      ? { error: true, status: report.status, message: statusMessage }
+      : { error: true, message: statusMessage },
     level: "ERROR",
-    statusMessage: report.statusMessage,
+    statusMessage,
     traceName: lf.traceName,
     userId: lf.userId,
     sessionId: lf.sessionId,
@@ -443,9 +446,9 @@ export function langfuseReportFailure(report: LangfuseFailureReport): void {
     tags: report.extraTags && report.extraTags.length > 0 ? [...lf.tags, ...report.extraTags] : lf.tags,
     // trace 级 input 仍记录用户问题（便于在失败 trace 上看到原始诉求）；不写 output。
     traceInput: lf.userQuery || undefined,
-    observationMetadata: {
+    observationMetadata: redactLogAttrs({
       ...report.observationMetadata,
       ...(lf.routeTags.length > 0 ? { route: lf.routeTags } : {}),
-    },
+    }),
   });
 }

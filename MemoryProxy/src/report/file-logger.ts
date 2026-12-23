@@ -13,6 +13,7 @@
  * higher request volume.
  */
 
+import { redactLogText } from "./redact-log-text.js";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -68,7 +69,7 @@ export class FileLogger {
       this.flushTimer.unref();
     } catch (err) {
       this.disabled = true;
-      process.stderr.write(`[file-logger] init failed: ${err}\n`);
+      process.stderr.write(redactLogText(`[file-logger] init failed: ${err}\n`));
     }
   }
 
@@ -151,7 +152,7 @@ export class FileLogger {
       line += ` ${JSON.stringify(sorted)}`;
     }
 
-    return line + "\n";
+    return `${redactLogText(line)}\n`;
   }
 
   private initFile(): void {
@@ -180,7 +181,7 @@ export class FileLogger {
     });
 
     this.stream.on("error", (err) => {
-      process.stderr.write(`[file-logger] stream error: ${err.message}\n`);
+      process.stderr.write(redactLogText(`[file-logger] stream error: ${err.message}\n`));
       this.disabled = true;
     });
   }
@@ -215,7 +216,7 @@ export class FileLogger {
       this.currentSize = 0;
       this.openStream();
     } catch (err) {
-      process.stderr.write(`[file-logger] rotate failed: ${err}\n`);
+      process.stderr.write(redactLogText(`[file-logger] rotate failed: ${err}\n`));
       this.disabled = true;
     }
   }

@@ -41,6 +41,7 @@
  * "meddling".
  */
 
+import { previewLogText } from "./report/redact-log-text.js";
 import type { Context } from "hono";
 import { writeLog } from "./logger.js";
 import { log } from "./report/log.js";
@@ -796,7 +797,7 @@ async function consumeStream(
       ? langfuseReplyStatus(assembled)
       : {
           level: "ERROR",
-          statusMessage: `stream incomplete: stream read failed ${readError}`.slice(0, 500),
+          statusMessage: previewLogText(`stream incomplete: stream read failed ${readError}`, 500),
           metadata: { stream_incomplete: true, stream_incomplete_reason: "stream read failed" },
         },
   };

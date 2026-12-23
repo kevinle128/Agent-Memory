@@ -7,6 +7,7 @@
  * and never propagate to the hot request path.
  */
 
+import { previewLogText } from "./report/redact-log-text.js";
 import { createHash, randomBytes } from "node:crypto";
 import type { ProxyConfig } from "./types.js";
 import { log } from "./report/log.js";
@@ -103,7 +104,7 @@ function fireCreateTrace(
   }).then(async (res) => {
     if (!res.ok) {
       const body = await res.text().catch(() => "");
-      log.warn("opik.create_trace_error", { status: res.status, body: body.slice(0, 200) });
+      log.warn("opik.create_trace_error", { status: res.status, body: previewLogText(body, 200) });
     }
   }).catch((err: unknown) => {
     log.warn("opik.create_trace_failed", { error: String(err) });
@@ -199,7 +200,7 @@ export function opikUpdateTrace(
   }).then(async (res) => {
     if (!res.ok) {
       const body = await res.text().catch(() => "");
-      log.warn("opik.update_trace_error", { status: res.status, body: body.slice(0, 200) });
+      log.warn("opik.update_trace_error", { status: res.status, body: previewLogText(body, 200) });
     }
   }).catch((err: unknown) => {
     log.warn("opik.update_trace_failed", { error: String(err) });
@@ -221,7 +222,7 @@ function fireCreateLlmSpan(
   }).then(async (res) => {
     if (!res.ok) {
       const body = await res.text().catch(() => "");
-      log.warn("opik.create_llm_span_error", { status: res.status, body: body.slice(0, 200) });
+      log.warn("opik.create_llm_span_error", { status: res.status, body: previewLogText(body, 200) });
     }
   }).catch((err: unknown) => {
     log.warn("opik.create_llm_span_failed", { error: String(err) });

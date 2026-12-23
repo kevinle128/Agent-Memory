@@ -1,3 +1,4 @@
+import { redactLogText } from '../infra/redact-log-text.js';
 import { join } from 'node:path';
 import { Hono, type Context } from 'hono';
 import { buildExpiredSessionCookie, buildSessionCookie, readCookie } from '../auth/cookies.js';
@@ -78,6 +79,11 @@ function shortReason(err: unknown): string {
   return message.slice(0, REASON_MAX);
 }
 
+/** The reason for a log line: cleaned before it is cut. The stored and answered reason stays as it was. */
+function logReason(err: unknown): string {
+  return redactLogText(err instanceof Error ? err.message : String(err)).slice(0, REASON_MAX);
+}
+
 /** Builds the reason from the issue path and code only, so no config value can leak into a log or a response. */
 function configReason(issues: Array<{ path: Array<string | number>; code: string }>): string {
   return issues
@@ -141,14 +147,14 @@ export function createExtensionHost(input: {
         }),
       ]);
     } catch (err) {
-      deps.logger.warn('extension stop failed', { ext: runtime.record.id, reason: shortReason(err) });
+      deps.logger.warn('extension stop failed', { ext: runtime.record.id, reason: logReason(err) });
     } finally {
       clearTimeout(timer);
     }
   }
 
-  function fail(id: string, reason: string, base?: Partial<ExtensionRecord>): Runtime {
-    deps.logger.error('extension failed', { ext: id, reason });
+  function fail(id: string, reason: string, base?: Partial<ExtensionRecord>, logged = reason): Runtime {
+    deps.logger.error('extension failed', { ext: id, reason: logged });
     const runtime: Runtime = {
       record: {
         id,
@@ -326,14 +332,14 @@ export function createExtensionHost(input: {
     try {
       hooks = extension.register(ctx) ?? undefined;
     } catch (err) {
-      return fail(id, shortReason(err), base);
+      return fail(id, shortReason(err), base, logReason(err));
     }
 
     // Only one provider per extension is expected: a duplicate id throws and earlier ones stay registered.
     try {
       for (const provider of stagedProviders) deps.auth.registerProvider(provider);
     } catch (err) {
-      return fail(id, shortReason(err), base);
+      return fail(id, shortReason(err), base, logReason(err));
     }
 
     const onError = (err: Error, c: Context) => {
@@ -385,7 +391,7 @@ export function createExtensionHost(input: {
         runtime.record.status = 'degraded';
         runtime.record.reason = reason;
         // A long outage must not fill the log: warn on the first failure and when the reason changes.
-        if (reason !== lastReason) deps.logger.warn('extension start failed', { ext: id, reason, attempt });
+        if (reason !== lastReason) deps.logger.warn('extension start failed', { ext: id, reason: logReason(err), attempt });
         const delay = Math.min(START_RETRY_INITIAL_MS * 2 ** (attempt - 1), START_RETRY_MAX_MS);
         retryTimers.set(
           id,

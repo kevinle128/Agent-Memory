@@ -8,6 +8,7 @@
  * dropped with a log line.
  */
 
+import { previewLogText } from "../report/redact-log-text.js";
 import { log } from "../report/log.js";
 import type { SessionTurnBody } from "./record.js";
 
@@ -151,7 +152,7 @@ export async function sendSessionUpload(
         return "ok";
       }
       if (!RETRYABLE_STATUSES.has(res.status)) {
-        log.warn("session-trace:drop_rejected", { ...logData, bytes, status: res.status, response: text.slice(0, 500) });
+        log.warn("session-trace:drop_rejected", { ...logData, bytes, status: res.status, response: previewLogText(text, 500) });
         return "dropped";
       }
       retryReason = `HTTP ${res.status}`;

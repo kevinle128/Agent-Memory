@@ -759,3 +759,19 @@ describe('extension host', () => {
     expect(context.instances.has('other')).toBe(false);
   });
 });
+
+describe('the log of an extension that fails to start', () => {
+  it('leaves no start of a key that lies across the cut, and keeps the stored reason as it was', async () => {
+    const secret = 'Qv7zWm2Xk9RbJf4HqY8nVg3Tc6Lp';
+    const message = `${'x'.repeat(291)} sk-${secret} tail`;
+    const fixture = await createPanelFixture();
+    fixtures.push(fixture);
+    fixture.deps.config.extensions = { enabled: ['demo'], dataDir: fixture.dataDir, strict: false };
+    const error = vi.spyOn(fixture.deps.logger, 'error');
+    const host = createExtensionHost({ deps: fixture.deps, catalog: [demoExtension(() => { throw new Error(message); })], env: DEMO_ENV });
+    const logged = JSON.stringify(error.mock.calls);
+    expect(logged).toContain('extension failed');
+    expect(logged).not.toContain(secret.slice(0, 4));
+    expect(JSON.stringify(host?.records())).toContain(message.slice(0, 300));
+  });
+});

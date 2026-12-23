@@ -18,6 +18,7 @@
  * 4. Level filtering: respects minimum log level
  */
 
+import { previewLogText, redactLogAttrs, redactLogError, redactLogText } from "./redact-log-text.js";
 import { FileLogger } from "./file-logger.js";
 import { ConsoleLogBackend } from "./backends/console.js";
 import { NoopLogBackend } from "./backends/noop.js";
@@ -151,9 +152,9 @@ function emit(
           // BigInt、Symbol）再退回 String() 兜底，避免出现 "[object Object]" 丢失字段。
           // 上限 2000 字符防止单条日志膨胀。
           try {
-            attrs[key] = JSON.stringify(value).slice(0, 2000);
+            attrs[key] = previewLogText(JSON.stringify(value), 2000);
           } catch {
-            attrs[key] = String(value).slice(0, 200);
+            attrs[key] = previewLogText(String(value), 200);
           }
         }
       }
@@ -163,21 +164,26 @@ function emit(
       attrs["error.name"] = err.name;
     }
 
+    Object.assign(attrs, redactLogAttrs(attrs));
+    const safeErr = err && redactLogError(err);
+
+    const name = redactLogText(event);
+
     // Dual-write: local file + backend
     fileLogger?.write(level.toUpperCase(), event, data);
 
     switch (level) {
       case "debug":
-        backend.debug(event, attrs);
+        backend.debug(name, attrs);
         break;
       case "info":
-        backend.info(event, attrs);
+        backend.info(name, attrs);
         break;
       case "warn":
-        backend.warn(event, attrs);
+        backend.warn(name, attrs);
         break;
       case "error":
-        backend.error(event, attrs, err);
+        backend.error(name, attrs, safeErr);
         break;
     }
   } catch {

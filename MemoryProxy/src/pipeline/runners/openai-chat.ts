@@ -1,5 +1,6 @@
 /** Core request handler: intercept → forward → parse usage → log. */
 
+import { previewLogText } from "../../report/redact-log-text.js";
 import type { Context } from "hono";
 import { withSessionProject } from "../../project-scope/session-workspace.js";
 import { createHash } from "node:crypto";
@@ -1377,7 +1378,7 @@ export async function runOpenaiChatPipeline(
     if (!retried && upstreamResp.status >= 400 && upstreamResp.status < 500) {
       const [errBodyStream, clientPassStream] = upstreamResp.body.tee();
       const errText = await new Response(errBodyStream).text();
-      pipe.error("UPSTREAM_4xx", `status=${upstreamResp.status} body=${errText.slice(0, 1000)}`);
+      pipe.error("UPSTREAM_4xx", `status=${upstreamResp.status} body=${previewLogText(errText, 1000)}`);
       writeLog(config, {
         timestamp: new Date().toISOString(),
         event: "usage",
@@ -1386,7 +1387,7 @@ export async function runOpenaiChatPipeline(
         sessionKey,
         upstreamUrl: target.url,
         stream: true,
-        usage: { error: true, status: upstreamResp.status, body: errText.slice(0, 500) },
+        usage: { error: true, status: upstreamResp.status, body: previewLogText(errText, 500) },
         ...responseLogMeta,
         routedFrom,
         spaceId,
@@ -1400,7 +1401,7 @@ export async function runOpenaiChatPipeline(
           endTime: new Date().toISOString(),
           input: langfuseInput,
           status: upstreamResp.status,
-          statusMessage: errText.slice(0, 500),
+          statusMessage: previewLogText(errText, 500),
           extraTags: ["error"],
           observationMetadata: { stage: "upstream", stream: true, ...debugMetadata, ...(upstreamRequestId ? { upstream_request_id: upstreamRequestId } : {}) },
         });
@@ -1674,7 +1675,7 @@ export async function runOpenaiChatPipeline(
       pipe.error("LANGFUSE_SPAN", langfuseErr);
     }
   } else if (upstreamResp.status >= 400) {
-    pipe.error("UPSTREAM_4xx", `status=${upstreamResp.status} body=${respText.slice(0, 1000)}`);
+    pipe.error("UPSTREAM_4xx", `status=${upstreamResp.status} body=${previewLogText(respText, 1000)}`);
     try {
       langfuseReportFailure({
         lf,
@@ -1683,7 +1684,7 @@ export async function runOpenaiChatPipeline(
         endTime,
         input: langfuseInput,
         status: upstreamResp.status,
-        statusMessage: respText.slice(0, 500),
+        statusMessage: previewLogText(respText, 500),
         extraTags: ["error"],
         observationMetadata: { stage: "upstream", stream: false, ...debugMetadata, ...(upstreamRequestId ? { upstream_request_id: upstreamRequestId } : {}) },
       });
