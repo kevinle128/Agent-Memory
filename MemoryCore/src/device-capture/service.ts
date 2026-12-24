@@ -639,7 +639,13 @@ export class DeviceCaptureService {
       }
     }
     rows = this.dropTelemetry(id, batch.stream_id, rows);
-    const bodies = await Promise.all(rows.map((r) => (r.kind === "gap" ? Buffer.alloc(0) : store.pack(r === cut?.full ? cut.row : r))));
+    // A few rows at a time: each compression holds its own memory until it ends, and thousands at once stall the process.
+    const PACK_GROUP = 64;
+    const bodies: Buffer[] = [];
+    for (let i = 0; i < rows.length; i += PACK_GROUP) {
+      const group = rows.slice(i, i + PACK_GROUP);
+      bodies.push(...(await Promise.all(group.map((r) => (r.kind === "gap" ? Buffer.alloc(0) : store.pack(r === cut?.full ? cut.row : r))))));
+    }
     // Of a rebuilt row only the columns the store reads stay: the body string is dropped with the rest.
     rows = rows.map((r) => (r === cut?.full ? { seq: r.seq, t: r.t, kind: r.kind, tool: r.tool, ex: r.ex, agent: r.agent, pid: r.pid, d: r.d } : r));
     cut = undefined;
