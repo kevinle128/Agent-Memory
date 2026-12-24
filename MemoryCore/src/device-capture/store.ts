@@ -292,6 +292,29 @@ function scopeCondition(scope: ReadScope): { sql: string; args: string[] } {
 /** A turn that a write made complete, or opened again. */
 export type TurnChange = Pick<TurnRecord, "userId" | "sessionId" | "agentKey" | "endedAt">;
 
+/**
+ * The pids under which the rows of one agent are stored, NULL included. In the index of the rows `pid` stands before `seq`,
+ * so a lookup needs both the agent and a pid to reach a range of numbers. Binds: device, stream, agent.
+ */
+const AGENT_PIDS = `WITH RECURSIVE pids(pid) AS (
+    VALUES (NULL)
+    UNION
+    SELECT (SELECT MIN(k.pid) FROM device_capture_rows k INDEXED BY device_capture_rows_key
+            WHERE k.device_id = ? AND k.stream_id = ? AND k.agent_key = ? AND k.pid > COALESCE(pids.pid, -9e999))
+    FROM pids
+  ) `;
+
+/**
+ * How a statement reaches the rows of a turn's key, so that it reads only those rows. The index is named: left to choose,
+ * SQLite can take the primary key and read every row of the range.
+ */
+function rowsByKey(t: TurnRecord) {
+  const indexed = (a: string) => `device_capture_rows ${a} INDEXED BY device_capture_rows_key`;
+  return t.agentKey
+    ? { pids: AGENT_PIDS, pidArgs: [t.deviceId, t.streamId, t.agentKey], key: t.agentKey, from: (a: string) => `pids CROSS JOIN ${indexed(a)}`, where: (a: string) => `${a}.agent_key = ? AND ${a}.pid IS pids.pid` }
+    : { pids: "", pidArgs: [], key: t.pid, from: indexed, where: (a: string) => `${a}.agent_key IS NULL AND ${a}.pid IS ?` };
+}
+
 export class DeviceCaptureStore {
   private db!: DatabaseSync;
   private readonly events: string[] = [];
@@ -1077,8 +1100,8 @@ export class DeviceCaptureStore {
 
   /** True when the stream holds at least one row of the turn's key in `(startSeq, endSeq]`. */
   hasRowsOfKey(t: TurnRecord, startSeq: number): boolean {
-    const keyed = t.agentKey ? "agent_key = ?" : "agent_key IS NULL AND pid IS ?";
-    const r = this.db.prepare(`SELECT 1 FROM device_capture_rows WHERE device_id = ? AND stream_id = ? AND ${keyed} AND seq > ? AND seq <= ? LIMIT 1`).get(t.deviceId, t.streamId, t.agentKey ? t.agentKey : t.pid, startSeq, t.endSeq);
+    const { pids, pidArgs, key, from, where } = rowsByKey(t);
+    const r = this.db.prepare(`${pids}SELECT 1 FROM ${from("r")} WHERE r.device_id = ? AND r.stream_id = ? AND ${where("r")} AND r.seq > ? AND r.seq <= ? LIMIT 1`).get(...pidArgs, t.deviceId, t.streamId, key, startSeq, t.endSeq);
     return !!r;
   }
 
@@ -1091,18 +1114,17 @@ export class DeviceCaptureStore {
    * the exchange, so a reply that ends after the next turn began stays with its request, and the next turn does not take it.
    */
   async rowsOfTurn(t: TurnRecord, startSeq: number): Promise<CaptureRow[]> {
-    const key = t.agentKey ? t.agentKey : t.pid;
-    const keyed = (a: string) => (t.agentKey ? `${a}.agent_key = ?` : `${a}.agent_key IS NULL AND ${a}.pid IS ?`);
-    const sql = `SELECT body FROM (
-        SELECT r.body, r.seq FROM device_capture_rows r
-        WHERE r.device_id = ? AND r.stream_id = ? AND r.seq > ? AND r.seq <= ? AND ${keyed("r")}
+    const { pids, pidArgs, key, from, where } = rowsByKey(t);
+    const sql = `${pids}SELECT body FROM (
+        SELECT r.body, r.seq FROM ${from("r")}
+        WHERE r.device_id = ? AND r.stream_id = ? AND r.seq > ? AND r.seq <= ? AND ${where("r")}
           AND NOT (r.kind = 'res' AND EXISTS (SELECT 1 FROM device_capture_rows q INDEXED BY device_capture_rows_ex WHERE q.device_id = r.device_id AND q.stream_id = r.stream_id AND q.ex = r.ex AND q.kind = 'req' AND q.seq <= ?))
         UNION ALL
-        SELECT late.body, late.seq FROM device_capture_rows q
-        JOIN device_capture_rows late INDEXED BY device_capture_rows_ex ON late.device_id = q.device_id AND late.stream_id = q.stream_id AND late.ex = q.ex
-        WHERE q.device_id = ? AND q.stream_id = ? AND q.kind = 'req' AND q.seq > ? AND q.seq <= ? AND ${keyed("q")} AND late.kind = 'res' AND late.seq > ?
+        SELECT late.body, late.seq FROM ${from("q")}
+        CROSS JOIN device_capture_rows late INDEXED BY device_capture_rows_ex ON late.device_id = q.device_id AND late.stream_id = q.stream_id AND late.ex = q.ex
+        WHERE q.device_id = ? AND q.stream_id = ? AND q.kind = 'req' AND q.seq > ? AND q.seq <= ? AND ${where("q")} AND late.kind = 'res' AND late.seq > ?
       ) ORDER BY seq`;
-    const args = [t.deviceId, t.streamId, startSeq, t.endSeq, key, startSeq, t.deviceId, t.streamId, startSeq, t.endSeq, key, t.endSeq];
+    const args = [...pidArgs, t.deviceId, t.streamId, startSeq, t.endSeq, key, startSeq, t.deviceId, t.streamId, startSeq, t.endSeq, key, t.endSeq];
     return this.open(this.db.prepare(sql).all(...args) as { body: Buffer }[]);
   }
 
