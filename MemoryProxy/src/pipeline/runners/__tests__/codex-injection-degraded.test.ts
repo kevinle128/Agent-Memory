@@ -186,7 +186,7 @@ describe("injection that a Core failure left incomplete", () => {
       { keyId: "codex:s1", agentSource: "codex", userId: "u1", spaceId: "", sessionInfo: { session_id: "s1", space_id: "sp1" } },
       { clearBefore: true },
     );
-    expect(getFrozenInjection(key)).toBeNull();
+    expect(getFrozenInjection(key)).toBeUndefined();
   });
 
   it("counts a failed memory read, which the client answers as an empty result", async () => {
