@@ -628,9 +628,27 @@ export class DeviceCaptureStore {
   // The steps of moving a blob from its staged chunks into the blob store. The caller runs them one chunk at a time between
   // yields to the event loop; a blob is stored (in `device_capture_git_blobs`) only after every chunk is in and the whole checks out.
 
-  /** The base64 text of one staged chunk, or undefined. */
-  gitBlobPart(dev: string, st: string, sha256: string, idx: number): string | undefined {
-    return (this.db.prepare("SELECT data FROM device_capture_parts WHERE device_id = ? AND stream_id = ? AND upload_id = ? AND idx = ? LIMIT 1").get(dev, st, sha256, idx) as { data: string } | undefined)?.data;
+  /**
+   * A reader of the staged chunks of one blob: the base64 text of chunk `idx`, or undefined when it is not staged. Where each
+   * chunk lies is read once, so that a chunk is then found by its whole primary key: no index holds (upload, idx), and a look-up
+   * by the two would walk the chunks of the blob from the first one each time.
+   */
+  gitBlobReader(dev: string, st: string, sha256: string): (idx: number) => string | undefined {
+    const list = this.db.prepare("SELECT idx, seq FROM device_capture_parts INDEXED BY device_capture_parts_upload WHERE device_id = ? AND stream_id = ? AND upload_id = ?");
+    const one = this.db.prepare("SELECT data FROM device_capture_parts WHERE device_id = ? AND stream_id = ? AND seq = ? AND upload_id = ? AND idx = ?");
+    const places = () => {
+      const at = new Map<number, number>();
+      // Of a chunk staged under two numbers, the first staged one is read.
+      for (const r of list.all(dev, st, sha256) as { idx: number; seq: number }[]) if (!at.has(r.idx)) at.set(r.idx, r.seq);
+      return at;
+    };
+    let at = places();
+    const read = (idx: number) => {
+      const seq = at.get(idx);
+      return seq === undefined ? undefined : (one.get(dev, st, seq, sha256, idx) as { data: string } | undefined)?.data;
+    };
+    // A chunk can be removed, and staged again under another number, after its place was read: then the places are read again.
+    return (idx) => read(idx) ?? ((at = places()), read(idx));
   }
 
   /** One chunk in its own write; a chunk written again (a retry after a crash) replaces the earlier one. */
@@ -960,11 +978,14 @@ export class DeviceCaptureStore {
    * claim another hash or total than the reference.
    */
   gitBlobStaged(deviceId: string, streamId: string, ref: GitBlobRef, limit = 1000): { missing: number[]; bad: number } {
-    const have = new Set((this.db.prepare("SELECT DISTINCT idx FROM device_capture_parts WHERE device_id = ? AND stream_id = ? AND upload_id = ?").all(deviceId, streamId, ref.sha256) as { idx: number }[]).map((r) => r.idx));
+    // The hint keeps the cost to the chunks of this blob: the planner can prefer the primary key, which walks those of the whole stream.
+    const staged = this.db
+      .prepare("SELECT idx, sha256 <> ? OR total <> ? AS bad FROM device_capture_parts INDEXED BY device_capture_parts_upload WHERE device_id = ? AND stream_id = ? AND upload_id = ?")
+      .all(ref.sha256, ref.total, deviceId, streamId, ref.sha256) as { idx: number; bad: number }[];
+    const have = new Set(staged.map((r) => r.idx));
     const missing: number[] = [];
     for (let i = 0; i < ref.total && missing.length < limit; i++) if (!have.has(i)) missing.push(i);
-    const bad = this.db.prepare("SELECT COUNT(*) AS n FROM device_capture_parts WHERE device_id = ? AND stream_id = ? AND upload_id = ? AND (sha256 <> ? OR total <> ?)").get(deviceId, streamId, ref.sha256, ref.sha256, ref.total) as { n: number | bigint };
-    return { missing, bad: Number(bad.n) };
+    return { missing, bad: staged.filter((r) => r.bad).length };
   }
 
   /** The part bodies of one cut, in order. */
@@ -976,8 +997,10 @@ export class DeviceCaptureStore {
     this.db.prepare("DELETE FROM device_capture_parts WHERE device_id = ? AND stream_id = ? AND seq = ? AND upload_id = ?").run(deviceId, streamId, seq, uploadId);
   }
 
-  deletePartsBefore(cutoffMs: number): number {
-    return Number((this.db.prepare("DELETE FROM device_capture_parts WHERE received_at < ?").run(cutoffMs) as { changes: number | bigint }).changes);
+  /** Deletes at most `limit` staged parts received before the cutoff; returns how many went, so the caller loops with a yield in between. */
+  deletePartsBeforeStep(cutoffMs: number, limit: number): number {
+    const r = this.db.prepare("DELETE FROM device_capture_parts WHERE rowid IN (SELECT rowid FROM device_capture_parts WHERE received_at < ? LIMIT ?)").run(cutoffMs, limit) as { changes: number | bigint };
+    return Number(r.changes);
   }
 
   /**
