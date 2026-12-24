@@ -11,7 +11,8 @@ import {
 } from '@/lib/api/knowledge-api';
 import { useTeams, useAgents } from '@/services';
 import { useLatestRequest } from '@/lib/useLatestRequest';
-import { assetsApi, type Asset } from '@/lib/teamApi';
+import { assetsApi } from '@/lib/teamApi';
+import type { OwnerLeftAsset } from '@/lib/api/assets';
 import { readAuth } from '@/components/LoginGate';
 import { tea, confirmThenRun } from '@/lib/tea-bridge';
 import { isValidGitUrl, isSshGitUrl, formatRepoName, SSH_SOURCE_ID, type ScopeTab, type StatusFilter, type SubView, type ViewMode } from '../constants/code-constants';
@@ -21,7 +22,10 @@ export function useCodeSources() {
   const [sources, setSources] = useState<CodeGraphDetail[]>([]);
   // Private code graphs of people who are no active members. `sources` also holds their details, so that they can be
   // opened.
-  const [ownerLeft, setOwnerLeft] = useState<{ teamId: string | null; rows: Asset[] }>({ teamId: null, rows: [] });
+  const [ownerLeft, setOwnerLeft] = useState<{ teamId: string | null; rows: OwnerLeftAsset[] }>({
+    teamId: null,
+    rows: [],
+  });
   const [loading, setLoading] = useState(false);
   // 默认展示 Agent 资产（fixed），避免用户误以为自己的资产在「团队资产」里
   const [scopeTab, setScopeTab] = useState<ScopeTab>('fixed');
@@ -137,6 +141,7 @@ export function useCodeSources() {
           id: a.asset_id,
           name: detail ? `${formatRepoName(detail.repo_name, detail.repo_url)} (${detail.branch})` : a.name,
           ownerUserId: a.owner_user_id,
+          ownerName: a.owner_display_name,
           canOpen: !!detail,
         };
       }),

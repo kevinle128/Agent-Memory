@@ -172,6 +172,10 @@ const { useCodeSources } = await import('../web/src/pages/CodePage/hooks/useCode
 
 const record = (id: string) => ({ asset_id: id, name: id, owner_user_id: 'usr-left' });
 const groupIds = (items: Array<{ id: string }>) => items.map((i) => i.id);
+/** Rows of Core: with the display name of the old owner, and without it, as for a user who has none. */
+const NAMED_AND_NOT = [{ ...record('named'), owner_display_name: 'Oanh Nguyen' }, record('nameless')];
+const OWNER_NAMES = [['named', 'Oanh Nguyen'], ['nameless', undefined]];
+const ownerNames = (items: Array<{ id: string; ownerName?: string }>) => items.map((i) => [i.id, i.ownerName]);
 
 beforeEach(() => {
   shownTeam = 'team-a';
@@ -223,6 +227,13 @@ describe('the memory page', () => {
     expect(groupIds(page.result.ownerLeftItems)).toEqual([]);
     await answer('list team-b', { items: [{ id: 'shared-b', title: 'shared-b', layer_counts: {} }] });
     expect(groupIds(page.result.ownerLeftItems)).toEqual(['private-b']);
+  });
+
+  it('gives the group the display name of each old owner that Core names', async () => {
+    const page = await open();
+    await answer('list team-a', { items: [] });
+    await answer('ownerLeft team-a', NAMED_AND_NOT);
+    expect(ownerNames(page.result.ownerLeftItems)).toEqual(OWNER_NAMES);
   });
 
   it('deletes the row of the dialog after a change of the team', async () => {
@@ -319,6 +330,14 @@ describe.each([
     await answer('ownerLeft team-b', []);
     expect(groupIds(page.result.ownerLeftItems)).toEqual([]);
     expect(listed(page)).toEqual([]);
+  });
+
+  it('gives the group the display name of each old owner that Core names', async () => {
+    const page = await open();
+    await answer('list team-a', []);
+    await answer('ownerLeft team-a', NAMED_AND_NOT);
+    for (const { asset_id } of NAMED_AND_NOT) await answer(`detail ${asset_id}`, detail(asset_id));
+    expect(ownerNames(page.result.ownerLeftItems)).toEqual(OWNER_NAMES);
   });
 
   it('shares and deletes the row of the dialog after a change of the team, and leaves the shown team as it is', async () => {
