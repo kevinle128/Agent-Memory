@@ -85,9 +85,13 @@ describe("the switch", () => {
     started.stop();
   });
 
+  afterEach(() => void vi.unstubAllEnvs());
+
   it("on: the gateway starts the worker on the capture database", () => {
     const h = setup();
     open.push({ cleanup: h.cleanup });
+    // The gateway reads the switch of the second capture file from the environment; only there may a new file get the tables.
+    vi.stubEnv("CAPTURE_SESSIONS_FILE", "on");
     const started = startGatewayCapture(`${h.dir}/on.db`, { skillSuggestions: { enabled: true } });
     expect(started.gateway.skillSuggestions).not.toBeNull();
     expect(tables(started.gateway.deviceCaptureStore).sort()).toEqual(

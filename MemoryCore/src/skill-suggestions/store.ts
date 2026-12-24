@@ -160,6 +160,16 @@ export class SkillSuggestionStore {
     `);
   }
 
+  /**
+   * Takes the start row over from the other capture file, when the write file has none. Without it, every session that began
+   * before the switch of files would count as one from before the search was turned on. The rest of the state stays there.
+   */
+  carryStart(): void {
+    if (!this.db.prepare("SELECT 1 FROM pragma_database_list WHERE name = 'other'").get()) return;
+    if (!this.db.prepare("SELECT 1 FROM other.sqlite_master WHERE type = 'table' AND name = 'skill_suggestion_start'").get()) return;
+    this.db.exec("INSERT OR IGNORE INTO main.skill_suggestion_start (id, started_at) SELECT id, started_at FROM other.skill_suggestion_start WHERE id = 1");
+  }
+
   /** The time the search was first turned on. It is written once: a restart, or off and on again, keeps the first value. */
   startedAt(now: number): number {
     this.db.prepare("INSERT OR IGNORE INTO skill_suggestion_start (id, started_at) VALUES (1, ?)").run(now);

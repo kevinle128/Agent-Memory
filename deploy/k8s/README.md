@@ -66,6 +66,16 @@ Core stays on `stateBackend: local` in `config/core.yaml`. Core uses Redis only 
 When it is on, Core pushes the pool logins to Devices and only Devices refresh the pool tokens (see ADR 0004).
 The `redis` pod and its PVC are deployed. The PVCs carry `Prune=false`, so removing one from Git never deletes data.
 
+## Backup of the captured sessions
+
+Core keeps the captured sessions in SQLite files in the metadata folder of the instance, on the `memory-core-data` volume: `metadata.history.db`, and `sessions.db` when `CAPTURE_SESSIONS_FILE` was `on`. A backup needs both files.
+
+- Copy each file with `sqlite3 <file> "VACUUM INTO '<copy>'"`. This gives one complete file. It reads the whole file, and the copy needs its own disk space.
+- `sessions.db`: make the copy at any time. Core continues to write. The `-wal` file holds all that Core writes during the copy, so the volume needs free space for it too. Core uses that space again, but the file does not become smaller while Core runs.
+- `metadata.history.db` while `CAPTURE_SESSIONS_FILE` is `on`: make the copy at any time, because Core only reads this file.
+- `metadata.history.db` while the switch is `off`: stop Core before the copy. The copy holds a lock that blocks the writes of Core. While a write waits, Core answers no request, and after 5 seconds the write fails.
+- Do not copy `sessions.db` or `metadata.history.db` with `cp` while Core runs. `sessions.db` is in WAL mode, so a part of its data is in the `-wal` file beside it. `metadata.history.db` keeps its rollback journal, so a copy that is made during a write can be torn.
+
 ## Deploy path
 
 A push to `master` runs `.github/workflows/deploy.yml`. It builds and pushes

@@ -111,6 +111,7 @@ describe("on a capture database of realistic size", () => {
   let worker: ReturnType<typeof startSkillSuggestions>;
 
   it("starts without reading the capture tables", async () => {
+    new SkillSuggestionStore(store.connection()).init();
     const r = await recorded(() => (worker = startSkillSuggestions(true, { capture: store, idleMs: 600_000, run: async (s) => void runs.push(s), now: () => clock.now, log: { warn: (m) => console.log(m) } })));
     report("start", r.ms, r.sql);
     expect([...r.sql.keys()].filter((s) => /device_capture/i.test(s))).toEqual([]);

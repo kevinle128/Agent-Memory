@@ -299,7 +299,10 @@ describe("on the gateway", () => {
       skillSuggestions: SkillSuggestionWorker;
     };
     const start = (TdaiGateway.prototype as unknown as { startDeviceCapture(this: unknown, dbPath: string, instanceId: string): DeviceCaptureService }).startDeviceCapture;
+    // Only with the second capture file on may a new file get the tables of the search.
+    vi.stubEnv("CAPTURE_SESSIONS_FILE", "on");
     const capture = start.call(gateway, `${h.dir}/gateway.db`, "instance-1");
+    vi.unstubAllEnvs();
     cleanups.push(h.cleanup, () => {
       server.close();
       gateway.skillSuggestions.stop();

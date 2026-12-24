@@ -1,17 +1,23 @@
 /**
  * The capture history on its own SQLite file beside the Core metadata file. Its own connection and its own tables, like the
- * login store. Nothing here is encrypted: a row body is the gzip of the row JSON (any gzip tool opens it), and the injected
- * recall and the project of a turn are plain text.
+ * login store. Nothing here is encrypted: a row body is gzip (any gzip tool opens it), and the injected recall and the project
+ * of a turn are plain text.
+ *
+ * There can be a second file, `sessions.db`, with the same tables. A switch names the file that takes the writes (`main`); the
+ * other one is attached read-only as `other`. Reads use both files. A row of `sessions.db` has the form of `row-form.ts`.
  */
 
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { gunzip, gunzipSync, gzip, gzipSync } from "node:zlib";
 import { buildProjectIdentity } from "./project-identity.js";
 import { READ_ALL, type ReadScope } from "./read-access.js";
+import { openRow, packSessionRow } from "./row-form.js";
+import { copyRows, deleteRows, Step, type Range } from "./stepped-copy.js";
 import type { SkillLoad, SkillLoadHow } from "./skill-loads.js";
 import type { TimelineItem } from "./timeline.js";
 
@@ -225,11 +231,53 @@ export function mapGitBlobs(g: GitMark, f: (b: GitBlob) => GitBlob): GitMark {
 export const captureDbPath = (metadataDbPath: string): string =>
   metadataDbPath === ":memory:" ? metadataDbPath : metadataDbPath.replace(/(\.[A-Za-z0-9]+)?$/, ".history.db");
 
+/** The second capture file, beside the history file. */
+export const sessionsDbPath = (historyDbPath: string): string => path.join(path.dirname(historyDbPath), "sessions.db");
+
+export interface CaptureStoreOptions {
+  /** Writes go to `sessions.db`. Off (the default), they go to the history file as before. */
+  sessionsFile?: boolean;
+}
+
+type Sqlite = typeof import("node:sqlite").DatabaseSync;
+
+/**
+ * Records which file takes the writes, in a short connection of its own, and returns the generation: it goes up at each change.
+ * `complete` says whether the schema of the sessions file is whole; a crash while it was made leaves it without its last index.
+ */
+function recordSwitch(Db: Sqlite, sessionsFile: string, to: "sessions" | "old"): { gen: number; complete: boolean } {
+  const db = new Db(sessionsFile);
+  try {
+    db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL");
+    // The file is attached read-only next, so no commit may stay in its write-ahead log only.
+    if (to === "old") db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    db.exec("CREATE TABLE IF NOT EXISTS device_capture_switch (id INTEGER PRIMARY KEY CHECK (id = 1), write_file TEXT NOT NULL, gen INTEGER NOT NULL, changed_at INTEGER NOT NULL)");
+    const complete = !!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'device_capture_turns_open'").get();
+    const row = db.prepare("SELECT write_file, gen FROM device_capture_switch WHERE id = 1").get() as { write_file: string; gen: number } | undefined;
+    if (row?.write_file === to) return { gen: Number(row.gen), complete };
+    const gen = Number(row?.gen ?? 0) + 1;
+    db.prepare("INSERT OR REPLACE INTO device_capture_switch (id, write_file, gen, changed_at) VALUES (1, ?, ?, ?)").run(to, gen, Date.now());
+    return { gen, complete };
+  } finally {
+    db.close();
+  }
+}
+
+/** A journal that a crash left is rolled back by one read of a writable connection; a read-only attach cannot do that. */
+function rollBackJournal(Db: Sqlite, file: string): void {
+  if (!existsSync(`${file}-journal`)) return;
+  const db = new Db(file);
+  try {
+    db.exec("PRAGMA busy_timeout = 5000");
+    db.prepare("SELECT 1 FROM sqlite_master LIMIT 1").get();
+  } finally {
+    db.close();
+  }
+}
+
 const nodeRequire = createRequire(import.meta.url);
 /** The stored bytes of a turn that one step of a read takes. */
 const READ_STEP_BYTES = 4 * 1024 * 1024;
-/** One stored body as its row. */
-const decodeRow = async (body: Buffer) => JSON.parse((await gunzipAsync(body)).toString("utf8")) as CaptureRow;
 const TURN = "device_id = ? AND stream_id = ? AND turn_id = ?";
 /** What a turn gets when its rows changed after it was built: every step runs again, and a build that read the older rows does not mark it done. */
 const REOPEN = "timeline_done = 0, l0_done = 0, langfuse_done = 0, langfuse_failed = 0, langfuse_tries = 0, langfuse_next_at = 0, rev = rev + 1, recorded = 1";
@@ -251,6 +299,45 @@ const STEP_SQL: Record<TurnStep, { ready: string; waits: string }> = {
   l0: { ready: "t.l0_done = 0 AND t.timeline_done = 1 AND t.resolved = 1", waits: "p.l0_done = 0" },
   langfuse: { ready: "t.langfuse_done = 0 AND t.langfuse_failed = 0 AND t.langfuse_next_at <= ?", waits: "p.langfuse_done = 0 AND p.langfuse_failed = 0" },
 };
+
+/** A capture file as a statement names it: the one that takes the writes, or the one attached read-only. */
+type File = "main" | "other";
+const otherOf = (file: File): File => (file === "main" ? "other" : "main");
+
+/** The names a turn is found by. */
+export type TurnKey = Pick<TurnRecord, "deviceId" | "streamId" | "turnId">;
+
+/** A write met a stream or a turn whose copy from the other file is not complete. Nothing is stored; the next try completes it. */
+export class CopyPending extends Error {
+  /** `turn` is the turn to copy before the next try; the take-over of a stream needs no name, a write starts with it. */
+  constructor(readonly turn?: TurnKey) {
+    super("the copy from the other capture file is not complete");
+  }
+}
+
+const TURN_FIELDS = [
+  "device_id", "stream_id", "turn_id", "user_id", "session_id", "tool", "agent_key", "pid", "start_seq", "end_seq", "ended_at", "injected", "project",
+  "complete", "l0_done", "recorded", "langfuse_done", "langfuse_tries", "langfuse_next_at", "timeline_done", "task_claim", "task_claim_kind", "task_id",
+  "team_id", "resolved", "l0_rounds", "rev", "digest", "langfuse_failed",
+];
+const TURN_COLUMNS = TURN_FIELDS.join(", ");
+
+/** Leaves out a copy of the turn `a` of `file` that the other file replaced. A move raises `rev`, so two copies never have the same one. */
+const isCurrent = (file: File, a = "t") =>
+  `NOT EXISTS (SELECT 1 FROM ${otherOf(file)}.device_capture_turns c WHERE c.device_id = ${a}.device_id AND c.stream_id = ${a}.stream_id AND c.turn_id = ${a}.turn_id AND c.rev ${file === "main" ? ">" : ">="} ${a}.rev)`;
+
+/** The phases of the take-over of a stream and of the copy of a turn; the last one of each says that its last step may run. */
+const STREAM_PHASES = [1, 2, 3, 4, 5];
+const TURN_PHASES = [1, 2, 3, 4, 100];
+const COPY_STREAM = "copy-stream:";
+const COPY_TURN = "copy-turn:";
+/** Marks, in the batches table of a file, the generation of the switch in which the file took a stream over. No real device id starts so. */
+const HANDOVER = "handover:";
+
+/** A statement after the last step of a move changes one turn; no row means the write would report what it did not do. */
+function changedOne(changes: number | bigint): void {
+  if (Number(changes) !== 1) throw new Error("a turn that moved was not marked");
+}
 
 /** Where a stream's processing stands, for paging over streams. */
 export interface StreamRef {
@@ -322,10 +409,10 @@ const SKILL_LOAD_TURN = "l.device_id = t.device_id AND l.stream_id = t.stream_id
  * The pids under which the rows of one agent are stored, NULL included. In the index of the rows `pid` stands before `seq`,
  * so a lookup needs both the agent and a pid to reach a range of numbers. Binds: device, stream, agent.
  */
-const AGENT_PIDS = `WITH RECURSIVE pids(pid) AS (
+const agentPids = (rows: string) => `WITH RECURSIVE pids(pid) AS (
     VALUES (NULL)
     UNION
-    SELECT (SELECT MIN(k.pid) FROM device_capture_rows k INDEXED BY device_capture_rows_key
+    SELECT (SELECT MIN(k.pid) FROM ${rows} k INDEXED BY device_capture_rows_key
             WHERE k.device_id = ? AND k.stream_id = ? AND k.agent_key = ? AND k.pid > COALESCE(pids.pid, -9e999))
     FROM pids
   ) `;
@@ -334,10 +421,11 @@ const AGENT_PIDS = `WITH RECURSIVE pids(pid) AS (
  * How a statement reaches the rows of a turn's key, so that it reads only those rows. The index is named: left to choose,
  * SQLite can take the primary key and read every row of the range.
  */
-function rowsByKey(t: TurnRecord) {
-  const indexed = (a: string) => `device_capture_rows ${a} INDEXED BY device_capture_rows_key`;
+function rowsByKey(t: TurnRecord, file?: File) {
+  const table = file ? `${file}.device_capture_rows` : "device_capture_rows";
+  const indexed = (a: string) => `${table} ${a} INDEXED BY device_capture_rows_key`;
   return t.agentKey
-    ? { pids: AGENT_PIDS, pidArgs: [t.deviceId, t.streamId, t.agentKey], key: t.agentKey, from: (a: string) => `pids CROSS JOIN ${indexed(a)}`, where: (a: string) => `${a}.agent_key = ? AND ${a}.pid IS pids.pid` }
+    ? { pids: agentPids(table), pidArgs: [t.deviceId, t.streamId, t.agentKey], key: t.agentKey, from: (a: string) => `pids CROSS JOIN ${indexed(a)}`, where: (a: string) => `${a}.agent_key = ? AND ${a}.pid IS pids.pid` }
     : { pids: "", pidArgs: [], key: t.pid, from: indexed, where: (a: string) => `${a}.agent_key IS NULL AND ${a}.pid IS ?` };
 }
 
@@ -352,14 +440,39 @@ export class DeviceCaptureStore {
    * turns and what it writes are stored together. A throw rolls back only what it wrote: the capture write still commits.
    */
   onTurnsChanged?: (turns: TurnChange[]) => void;
+  /** Set before `init` by a feature that keeps tables beside the capture tables of `sessions.db`; never run on the history file. */
+  sessionsSchema?: (db: DatabaseSync) => void;
+  /** Runs inside the write transaction of a timeline, after its items, when `main` is `sessions.db`. */
+  sessionsTimeline?: (turn: TurnRecord, items: TimelineItem[]) => void;
+  /** `main` is `sessions.db`. */
+  private sessions = false;
+  /** The file that takes no writes is attached as `other`. */
+  private attached = false;
+  /** The generation of the switch, when there is a sessions file. */
+  private gen = 0;
 
-  constructor(private readonly dbPath: string) {}
+  constructor(
+    private readonly dbPath: string,
+    private readonly options: CaptureStoreOptions = {},
+  ) {}
 
   init(): void {
     const { DatabaseSync: Db } = nodeRequire("node:sqlite") as typeof import("node:sqlite");
     if (this.dbPath !== ":memory:") mkdirSync(path.dirname(this.dbPath), { recursive: true });
-    this.db = new Db(this.dbPath);
+    const sessionsFile = this.dbPath === ":memory:" ? null : sessionsDbPath(this.dbPath);
+    this.sessions = sessionsFile !== null && this.options.sessionsFile === true;
+    let other: string | null = null;
+    if (sessionsFile !== null && (this.sessions || existsSync(sessionsFile))) {
+      const { gen, complete } = recordSwitch(Db, sessionsFile, this.sessions ? "sessions" : "old");
+      this.gen = gen;
+      if (!this.sessions) other = complete ? sessionsFile : null;
+      else if (existsSync(this.dbPath)) other = this.dbPath;
+    }
+    if (this.sessions && other !== null) rollBackJournal(Db, other);
+    this.db = new Db(this.sessions ? sessionsFile! : this.dbPath);
     this.db.exec("PRAGMA busy_timeout = 5000");
+    // An acknowledged batch lets the device drop its copy, so a commit must survive a loss of power.
+    if (this.sessions) this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL");
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS device_capture_batches (
         device_id TEXT NOT NULL, batch_id TEXT NOT NULL, stream_id TEXT NOT NULL, user_id TEXT NOT NULL,
@@ -487,6 +600,18 @@ export class DeviceCaptureStore {
     this.db.exec("CREATE INDEX IF NOT EXISTS device_capture_turns_agent_end ON device_capture_turns (device_id, stream_id, agent_key, end_seq) WHERE agent_key IS NOT NULL");
     this.db.exec("CREATE INDEX IF NOT EXISTS device_capture_turns_pid_end ON device_capture_turns (device_id, stream_id, pid, end_seq) WHERE agent_key IS NULL");
     this.db.exec("CREATE INDEX IF NOT EXISTS device_capture_turns_pending_timeline ON device_capture_turns (device_id, stream_id, end_seq) WHERE complete = 1 AND recorded = 1 AND timeline_done = 0");
+    if (this.sessions) {
+      this.sessionsSchema?.(this.db);
+      // Made last: its presence says that the schema is whole. The history file does not get it.
+      this.db.exec("CREATE INDEX IF NOT EXISTS device_capture_turns_open ON device_capture_turns (device_id, stream_id, end_seq) WHERE complete = 0");
+    }
+    this.attached = other !== null;
+    if (other !== null) this.db.prepare("ATTACH DATABASE ? AS other").run(`${pathToFileURL(other).href}?mode=ro`);
+  }
+
+  /** The stored body of a new row, in the form of the file that takes the writes. */
+  pack(row: CaptureRow): Promise<Buffer> {
+    return this.sessions ? packSessionRow(row) : packRow(row);
   }
 
   private addMissingColumns(table: string, columns: Record<string, string>): void {
@@ -506,6 +631,11 @@ export class DeviceCaptureStore {
   }
 
   /** For the tables of a feature that must commit with the turns. */
+  /** With the switch off, the history file takes the writes and gets no new table: a feature starts only when its table is there. */
+  mayKeep(table: string): boolean {
+    return this.sessions || !!this.db.prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?").get(table);
+  }
+
   connection(): DatabaseSync {
     return this.db;
   }
@@ -547,15 +677,272 @@ export class DeviceCaptureStore {
     }
   }
 
+  // ── the two capture files ────────────────────────────────────────────────────────────────────
+
+  private files(): File[] {
+    return this.attached ? ["main", "other"] : ["main"];
+  }
+
+  /** One select of the turns `t` for each file, joined, of current copies only. */
+  private turnSelect(where: string, args: (string | number | null)[], o: { columns?: string; index?: string } = {}): { sql: string; args: (string | number | null)[] } {
+    const files = this.files();
+    const sql = files
+      .map((f) => `SELECT ${o.columns ?? TURN_COLUMNS} FROM ${f}.device_capture_turns t ${o.index ? `INDEXED BY ${o.index} ` : ""}WHERE ${where}${this.attached ? ` AND ${isCurrent(f)}` : ""}`)
+      .join(" UNION ALL ");
+    return { sql, args: files.flatMap(() => args) };
+  }
+
+  /** The generation in which `file` took the stream over. Without a marker the history file is at 0 and the sessions file at -1. */
+  private markerGen(file: File, dev: string, st: string): number {
+    const r = this.db.prepare(`SELECT from_seq FROM ${file}.device_capture_batches WHERE device_id = ? AND batch_id = ?`).get(HANDOVER + dev, st) as { from_seq: number } | undefined;
+    if (r) return Number(r.from_seq);
+    return (file === "main") === this.sessions ? -1 : 0;
+  }
+
+  /** The file that holds the state of the stream: its row, its pending gaps and its waiting pieces. */
+  private live(dev: string, st: string): File {
+    return this.attached && this.markerGen("other", dev, st) > this.markerGen("main", dev, st) ? "other" : "main";
+  }
+
+  /**
+   * The phase that a copy of this generation reached; anything else starts the copy again. The row of a turn copy holds in
+   * `received_at` the `rev` that the copy read, so a turn that changed in the other file since then is copied again too.
+   */
+  private phaseOf(device: string, id: string, phases: number[], rev?: number): number {
+    const r = this.db.prepare("SELECT from_seq, to_seq, received_at FROM main.device_capture_batches WHERE device_id = ? AND batch_id = ?").get(device, id) as { from_seq: number; to_seq: number; received_at: number } | undefined;
+    return r && Number(r.from_seq) === this.gen && (rev === undefined || Number(r.received_at) === rev) && phases.includes(Number(r.to_seq)) ? Number(r.to_seq) : 1;
+  }
+
+  private setPhase(device: string, id: string, st: string, userId: string, phase: number, receivedAt = Date.now()): void {
+    this.db.prepare("INSERT OR REPLACE INTO main.device_capture_batches (device_id, batch_id, stream_id, user_id, from_seq, to_seq, received_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run(device, id, st, userId, this.gen, phase, receivedAt);
+  }
+
+  private dropPhase(device: string, id: string): void {
+    this.db.prepare("DELETE FROM main.device_capture_batches WHERE device_id = ? AND batch_id = ?").run(device, id);
+  }
+
+  private writeMarker(dev: string, st: string, userId: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO main.device_capture_batches (device_id, batch_id, stream_id, user_id, from_seq, to_seq, received_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (device_id, batch_id) DO UPDATE SET from_seq = excluded.from_seq, to_seq = excluded.to_seq`,
+      )
+      .run(HANDOVER + dev, st, st, userId, this.gen, this.gen, Date.now());
+  }
+
+  /**
+   * Takes a stream over into the write file before its first write of this generation: copies its pending gaps, its waiting
+   * pieces and what hangs on its open marks, in steps with other work between them. The last step is part of that write. The
+   * caller holds the lock of the stream.
+   */
+  async takeOver(dev: string, st: string, userId: string): Promise<void> {
+    if (!this.attached) {
+      // With no history file to take from, the stream is marked so that a later switch finds its state here.
+      if (this.sessions && this.markerGen("main", dev, st) < 0) this.tx(() => this.writeMarker(dev, st, userId));
+      return;
+    }
+    if (this.live(dev, st) === "main") return;
+    // Where the walk over the open marks stands; after a stop it starts again and passes over the marks that are ready.
+    const marksAfter: { at: [number, string] } = { at: [-1, ""] };
+    while (!this.tx(() => this.takeOverStep(dev, st, userId, marksAfter))) await new Promise<void>((r) => setImmediate(r));
+  }
+
+  private takeOverStep(dev: string, st: string, userId: string, marksAfter: { at: [number, string] }): boolean {
+    const step = new Step();
+    const gaps: Range = { table: "device_capture_gaps", columns: "device_id, stream_id, kind, from_seq, to_seq, turn_id, state, reason, first_seen_at, closed_at", where: "device_id = ? AND stream_id = ? AND state = 'pending'", args: [dev, st], key: ["from_seq", "kind", "turn_id"] };
+    const pieces: Range = { table: "device_capture_pieces", columns: "device_id, stream_id, piece_id, kind, start_seq, end_seq, payload, received_at", where: "device_id = ? AND stream_id = ?", args: [dev, st], key: ["piece_id"] };
+    const phases = [
+      // What an earlier generation left in the write file.
+      () => deleteRows(this.db, gaps, step) && deleteRows(this.db, pieces, step),
+      () => copyRows(this.db, "other", gaps, step),
+      () => copyRows(this.db, "other", pieces, step),
+      () => this.copyOpenMarks(dev, st, step, marksAfter),
+    ];
+    let phase = this.phaseOf(COPY_STREAM + dev, st, STREAM_PHASES);
+    while (phase <= phases.length && phases[phase - 1]!()) phase += 1;
+    this.setPhase(COPY_STREAM + dev, st, st, userId, phase);
+    return phase > phases.length;
+  }
+
+  /** An open mark stays where it is until it completes, so that its move needs no more than its last step then. */
+  private copyOpenMarks(dev: string, st: string, step: Step, after: { at: [number, string] }): boolean {
+    const open = this.db.prepare(
+      "SELECT turn_id, end_seq FROM other.device_capture_turns INDEXED BY device_capture_turns_stream_end WHERE device_id = ? AND stream_id = ? AND end_seq > ? AND (end_seq, turn_id) > (?, ?) AND complete = 0 ORDER BY end_seq, turn_id",
+    );
+    for (const m of open.iterate(dev, st, this.throughSeq(dev, st) ?? 0, ...after.at) as Iterable<{ turn_id: string; end_seq: number }>) {
+      if (!this.copyTurn({ deviceId: dev, streamId: st, turnId: m.turn_id }, step)) return false;
+      after.at = [m.end_seq, m.turn_id];
+    }
+    return true;
+  }
+
+  /** Inside the transaction of a write of the stream state: the last step of the take-over, when the stream still lives in the other file. */
+  private goLive(dev: string, st: string): void {
+    if (this.live(dev, st) === "main") return;
+    const done = this.db.prepare("SELECT user_id, from_seq, to_seq FROM main.device_capture_batches WHERE device_id = ? AND batch_id = ?").get(COPY_STREAM + dev, st) as { user_id: string; from_seq: number; to_seq: number } | undefined;
+    if (!done || Number(done.from_seq) !== this.gen || Number(done.to_seq) !== STREAM_PHASES.at(-1)) throw new CopyPending();
+    this.db.prepare("DELETE FROM main.device_capture_streams WHERE device_id = ? AND stream_id = ?").run(dev, st);
+    this.db.prepare("INSERT INTO main.device_capture_streams (device_id, stream_id, user_id, through_seq) SELECT device_id, stream_id, user_id, through_seq FROM other.device_capture_streams WHERE device_id = ? AND stream_id = ?").run(dev, st);
+    this.writeMarker(dev, st, done.user_id);
+    this.dropPhase(COPY_STREAM + dev, st);
+  }
+
+  private writeStream<T>(dev: string, st: string, fn: () => T): T {
+    if (this.live(dev, st) === "main") return fn();
+    return this.tx(() => {
+      this.goLive(dev, st);
+      return fn();
+    });
+  }
+
+  /** The copy of a turn that counts: the one with the highest `rev`. */
+  private currentTurn(t: TurnKey): { file: File; rev: number; userId: string } | null {
+    let best: { file: File; rev: number; userId: string } | null = null;
+    for (const file of this.files()) {
+      const r = this.db.prepare(`SELECT rev, user_id FROM ${file}.device_capture_turns WHERE ${TURN}`).get(t.deviceId, t.streamId, t.turnId) as { rev: number; user_id: string } | undefined;
+      if (r && (!best || Number(r.rev) > best.rev)) best = { file, rev: Number(r.rev), userId: r.user_id };
+    }
+    return best;
+  }
+
+  /** The file that holds what hangs on the current copy of a turn: its items, its L0 links and its notices. */
+  private fileOfTurn(t: TurnKey): File {
+    return this.attached ? (this.currentTurn(t)?.file ?? "main") : "main";
+  }
+
+  /**
+   * Copies what hangs on turns of the other file, before a write that moves them. Call it before each mark of a step and before a
+   * write that opens turns again or completes them; the caller runs one copy of a turn at a time. Turns share a step, so a write
+   * that moves many turns does not wait for one transaction for each.
+   */
+  async prepareMoves(turns: TurnKey[]): Promise<void> {
+    if (!this.attached) return;
+    const left = turns.filter((t) => this.currentTurn(t)?.file === "other");
+    for (let next = 0; next < left.length; ) {
+      if (next > 0) await new Promise<void>((r) => setImmediate(r));
+      this.tx(() => {
+        const step = new Step();
+        while (next < left.length && this.copyTurn(left[next]!, step)) next += 1;
+      });
+    }
+  }
+
+  /** One step of the copy of what hangs on a turn whose current copy is in the other file. True when the turn can move. */
+  private copyTurn(t: TurnKey, step: Step): boolean {
+    if (!step.takeTurn()) return false;
+    const current = this.currentTurn(t);
+    if (current?.file !== "other") return true;
+    const id = JSON.stringify([t.streamId, t.turnId]);
+    let phase = this.phaseOf(COPY_TURN + t.deviceId, id, TURN_PHASES, current.rev);
+    if (phase === TURN_PHASES.at(-1)) return true;
+    const of = { where: TURN, args: [t.deviceId, t.streamId, t.turnId] };
+    const items: Range = { table: "device_capture_items", columns: "device_id, stream_id, turn_id, idx, item", key: ["idx"], large: "item", ...of };
+    const links: Range = { table: "device_capture_turn_l0", columns: "device_id, stream_id, turn_id, l0_id", key: ["l0_id"], ...of };
+    const notices: Range = { table: "device_capture_l1_outbox", columns: "device_id, stream_id, turn_id, round_total, rounds, team_id, agent_id, sent", key: ["round_total"], ...of };
+    const phases = [
+      // A stale copy of an earlier generation in the write file.
+      () => deleteRows(this.db, items, step) && deleteRows(this.db, links, step) && deleteRows(this.db, notices, step),
+      () => copyRows(this.db, "other", items, step),
+      () => copyRows(this.db, "other", links, step),
+      () => copyRows(this.db, "other", { ...notices, where: `${TURN} AND sent = 0` }, step),
+    ];
+    while (phase <= phases.length && phases[phase - 1]!()) phase += 1;
+    const ready = phase > phases.length;
+    this.setPhase(COPY_TURN + t.deviceId, id, t.streamId, current.userId, ready ? TURN_PHASES.at(-1)! : phase, current.rev);
+    return ready;
+  }
+
+  /**
+   * The last step of a move, inside the transaction of the write that needs it: the turn row goes to the write file with a higher
+   * `rev`. Returns that `rev`, or null when the turn needed no move.
+   */
+  private move(t: TurnKey): number | null {
+    if (!this.attached) return null;
+    const current = this.currentTurn(t);
+    if (current?.file !== "other") return null;
+    const id = JSON.stringify([t.streamId, t.turnId]);
+    if (this.phaseOf(COPY_TURN + t.deviceId, id, TURN_PHASES, current.rev) !== TURN_PHASES.at(-1)) throw new CopyPending({ deviceId: t.deviceId, streamId: t.streamId, turnId: t.turnId });
+    const res = this.db
+      .prepare(`INSERT OR REPLACE INTO main.device_capture_turns (${TURN_COLUMNS}) SELECT ${TURN_FIELDS.map((f) => (f === "rev" ? "rev + 1" : f)).join(", ")} FROM other.device_capture_turns WHERE ${TURN}`)
+      .run(t.deviceId, t.streamId, t.turnId);
+    changedOne(res.changes);
+    this.dropPhase(COPY_TURN + t.deviceId, id);
+    return current.rev + 1;
+  }
+
+  /** A mark of a step, with the move of the turn in the same transaction when the turn is in the other file. */
+  private mark(t: TurnKey, fn: (moved: boolean) => void): void {
+    if (!this.attached) return fn(false);
+    this.tx(() => fn(this.move(t) !== null));
+  }
+
+  /** The open marks of the other file that end in `(through, upTo]`. */
+  private openMarksOfOther(dev: string, st: string, upTo: number): string[] {
+    if (!this.attached) return [];
+    const sql = `SELECT turn_id FROM other.device_capture_turns t INDEXED BY device_capture_turns_stream_end WHERE device_id = ? AND stream_id = ? AND end_seq > ? AND end_seq <= ? AND complete = 0 AND ${isCurrent("other")}`;
+    return (this.db.prepare(sql).all(dev, st, this.throughSeq(dev, st) ?? 0, upTo) as { turn_id: string }[]).map((r) => r.turn_id);
+  }
+
+  /** The turns of `ids` whose current copy a write must first copy. */
+  private toMove(dev: string, st: string, ids: Iterable<string>): TurnKey[] {
+    return [...new Set(ids)].map((turnId) => ({ deviceId: dev, streamId: st, turnId })).filter((t) => this.currentTurn(t)?.file === "other");
+  }
+
+  /**
+   * The turns of the other file that `insertBatch` of this batch will open again or complete. It asks with the statements that
+   * the write uses. A write that meets a turn that is not copied stores nothing, so a turn missed here costs one retry.
+   */
+  movesOfBatch(o: { deviceId: string; streamId: string; fromSeq: number; toSeq: number; rows: CaptureRow[]; marks: CaptureTurnMark[]; lostMarks?: LostMark[]; ordered?: boolean }): TurnKey[] {
+    if (!this.attached) return [];
+    const { deviceId: dev, streamId: st } = o;
+    const through = this.throughSeq(dev, st) ?? (o.ordered ? 0 : Math.max(o.fromSeq - 1, 0));
+    const clash = this.digestClash(o);
+    if (clash && o.ordered) return this.toMove(dev, st, this.turnsInRange(dev, st, clash.seq, clash.seq, []));
+    const ids: string[] = [];
+    const fresh = o.rows.filter((r) => r.kind !== "gap" && !this.files().some((f) => this.db.prepare(`SELECT 1 FROM ${f}.device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq = ?`).get(dev, st, r.seq)));
+    for (const reply of fresh.filter((r) => r.kind === "res" && r.ex)) {
+      const own = o.rows.filter((r) => r.kind === "req" && r.ex === reply.ex).map((r) => r.seq);
+      const request = Math.min(this.requestSeq(dev, st, reply.ex!) ?? Infinity, ...own);
+      if (request !== Infinity) ids.push(...this.turnsOfReply(dev, st, reply, request));
+    }
+    for (const m of o.marks) {
+      if (this.currentTurn({ deviceId: dev, streamId: st, turnId: m.turn_id })) continue;
+      const next = this.nextTurn(dev, st, { agentKey: m.key.agent || null, pid: m.key.pid ?? null }, m.end_seq);
+      if (next) ids.push(next);
+    }
+    const late = fresh.filter((r) => r.seq <= through);
+    const ranges = runsOf(late.map((r) => r.seq));
+    for (const r of o.rows) if (r.kind === "gap") ranges.push([r.seq, r.gap_to!]);
+    for (const l of o.lostMarks ?? []) ranges.push([l.end_seq, l.end_seq]);
+    const exs = [...new Set(late.map((r) => r.ex).filter((e): e is string => !!e))];
+    for (const [lo, hi] of ranges) ids.push(...this.turnsInRange(dev, st, lo, hi, exs));
+    ids.push(...this.openMarksOfOther(dev, st, o.rows.length > 0 ? Math.max(through, o.toSeq) : through));
+    return this.toMove(dev, st, ids);
+  }
+
+  /** The turns of the other file that a forced hole will complete. */
+  movesOfHole(dev: string, st: string, upTo: number): TurnKey[] {
+    return this.toMove(dev, st, this.openMarksOfOther(dev, st, upTo));
+  }
+
+  /** The turns of the other file that `skipPiece` will open again or complete. */
+  movesOfSkip(dev: string, st: string, pieceId: string): TurnKey[] {
+    if (!this.attached) return [];
+    const piece = this.db.prepare(`SELECT end_seq FROM ${this.live(dev, st)}.device_capture_pieces WHERE device_id = ? AND stream_id = ? AND piece_id = ?`).get(dev, st, pieceId) as { end_seq: number } | undefined;
+    const through = this.throughSeq(dev, st) ?? 0;
+    if (!piece || piece.end_seq <= through) return [];
+    return this.toMove(dev, st, [...this.turnsInRange(dev, st, through + 1, piece.end_seq, []), ...this.openMarksOfOther(dev, st, piece.end_seq)]);
+  }
+
   // ── ingest ───────────────────────────────────────────────────────────────────────────────────
 
   batchSeen(deviceId: string, batchId: string): boolean {
-    return !!this.db.prepare("SELECT 1 FROM device_capture_batches WHERE device_id = ? AND batch_id = ?").get(deviceId, batchId);
+    return this.files().some((f) => !!this.db.prepare(`SELECT 1 FROM ${f}.device_capture_batches WHERE device_id = ? AND batch_id = ?`).get(deviceId, batchId));
   }
 
   /** The number up to which the stream is held, or null when Core does not know the stream. */
   throughSeq(deviceId: string, streamId: string): number | null {
-    const row = this.db.prepare("SELECT through_seq FROM device_capture_streams WHERE device_id = ? AND stream_id = ?").get(deviceId, streamId) as { through_seq: number } | undefined;
+    const row = this.db.prepare(`SELECT through_seq FROM ${this.live(deviceId, streamId)}.device_capture_streams WHERE device_id = ? AND stream_id = ?`).get(deviceId, streamId) as { through_seq: number } | undefined;
     return row ? row.through_seq : null;
   }
 
@@ -575,6 +962,7 @@ export class DeviceCaptureStore {
   } {
     return this.tx(() => {
       const { deviceId: dev, streamId: st, now } = o;
+      this.goLive(dev, st);
       let through0 = this.throughSeq(dev, st);
       if (through0 === null) {
         // A legacy stream that Core does not know starts at the first batch: what the device pruned before it is gone and never comes.
@@ -591,12 +979,14 @@ export class DeviceCaptureStore {
       const insertRow = this.db.prepare(
         "INSERT OR IGNORE INTO device_capture_rows (device_id, stream_id, seq, user_id, kind, tool, ex, agent_key, pid, t, body, digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       );
+      // A number that the other file holds is held: a resend after a switch stores nothing twice.
+      const inOther = this.attached ? this.db.prepare("SELECT 1 FROM other.device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq = ?") : null;
       let stored = 0;
       const replies: CaptureRow[] = [];
       // Rows that land at or below `through`: a fill of a gap or of an old hole. The turns that read them are built again.
       const late: CaptureRow[] = [];
       o.rows.forEach((r, i) => {
-        if (r.kind === "gap") return;
+        if (r.kind === "gap" || inOther?.get(dev, st, r.seq)) return;
         const res = insertRow.run(dev, st, r.seq, o.userId, r.kind, r.tool ?? null, r.ex ?? null, r.agent || null, r.pid ?? null, r.t, o.bodies[i]!, r.d ?? null) as { changes: number | bigint };
         stored += Number(res.changes);
         if (Number(res.changes) > 0) {
@@ -635,6 +1025,8 @@ export class DeviceCaptureStore {
         const project = p.projectKey && p.projectHash ? JSON.stringify({ key: p.projectKey, hash: p.projectHash, name: p.projectName }) : null;
         const claim = m.task_id || null;
         const kind = m.task_id === undefined ? "absent" : claim ? "id" : "none";
+        // A turn is stored once, whichever file holds it.
+        if (this.attached && this.currentTurn({ deviceId: dev, streamId: st, turnId: m.turn_id })) continue;
         const res = insertTurn.run(dev, st, m.turn_id, o.userId, m.session_id, m.tool, m.key.agent || null, m.key.pid ?? null, m.end_seq, m.ended_at, typeof m.injected === "string" ? m.injected || null : null, project, claim, kind, m.d ?? null) as { changes: number | bigint };
         if (Number(res.changes) > 0 && this.reopenSuccessor(dev, st, m)) lateMarks += 1;
         // The git rows belong to the turn row: a turn stored already keeps the git state it has.
@@ -675,13 +1067,12 @@ export class DeviceCaptureStore {
     // `inner` are the blobs a manifest names: linked to the turn as well, so the blob route serves them under the turn's read scope.
     const used = new Set<string>(inner);
     mapGitBlobs(g, (b) => (typeof b !== "string" && used.add(b.sha256), b));
-    const sizeCheck = this.db.prepare("SELECT 1 FROM device_capture_git_blobs WHERE sha256 = ?");
-    for (const sha of inner) if (!sizeCheck.get(sha)) throw new GitBlobMissing(sha);
+    for (const sha of inner) if (!this.hasGitBlob(sha)) throw new GitBlobMissing(sha);
     // The size comes from the stored blob, not from the reference: a later reference may claim another size for the same hash.
-    const sizeOf = this.db.prepare("SELECT size FROM device_capture_git_blobs WHERE sha256 = ?");
+    const sizeOf = this.files().map((f) => this.db.prepare(`SELECT size FROM ${f}.device_capture_git_blobs WHERE sha256 = ?`));
     const stored = mapGitBlobs(g, (b) => {
       if (typeof b === "string") return b;
-      const meta = sizeOf.get(b.sha256) as { size: number | bigint } | undefined;
+      const meta = sizeOf.reduce<{ size: number | bigint } | undefined>((found, q) => found ?? (q.get(b.sha256) as { size: number | bigint } | undefined), undefined);
       if (!meta) throw new GitBlobMissing(b.sha256);
       return { sha256: b.sha256, size: Number(meta.size) } as unknown as GitBlob;
     });
@@ -762,12 +1153,13 @@ export class DeviceCaptureStore {
 
   /** True when the blob is stored whole. */
   hasGitBlob(sha256: string): boolean {
-    return !!this.db.prepare("SELECT 1 FROM device_capture_git_blobs WHERE sha256 = ?").get(sha256);
+    return this.files().some((f) => !!this.db.prepare(`SELECT 1 FROM ${f}.device_capture_git_blobs WHERE sha256 = ?`).get(sha256));
   }
 
   /** The git state of a turn as stored, or null when it has none. */
   gitOf(t: TurnRecord): { pane: string; tree_hash?: string; checkpoint?: unknown; changes?: unknown; error?: string; manifest?: unknown } | null {
-    const rows = this.db.prepare("SELECT kind, pane, tree_hash, body FROM device_capture_git WHERE device_id = ? AND stream_id = ? AND turn_id = ?").all(t.deviceId, t.streamId, t.turnId) as { kind: string; pane: string; tree_hash: string | null; body: Uint8Array }[];
+    // The git rows stay in the file that stored the turn first.
+    const rows = this.files().flatMap((f) => this.db.prepare(`SELECT kind, pane, tree_hash, body FROM ${f}.device_capture_git WHERE device_id = ? AND stream_id = ? AND turn_id = ?`).all(t.deviceId, t.streamId, t.turnId)) as { kind: string; pane: string; tree_hash: string | null; body: Uint8Array }[];
     if (rows.length === 0) return null;
     const out: { pane: string; tree_hash?: string; checkpoint?: unknown; changes?: unknown; error?: string; manifest?: unknown } = { pane: rows[0]!.pane };
     for (const r of rows) {
@@ -782,18 +1174,23 @@ export class DeviceCaptureStore {
 
   /** True when the turn names this blob. */
   turnNamesGitBlob(t: TurnRecord, sha256: string): boolean {
-    return !!this.db.prepare("SELECT 1 FROM device_capture_git_blob_refs WHERE device_id = ? AND stream_id = ? AND turn_id = ? AND sha256 = ?").get(t.deviceId, t.streamId, t.turnId, sha256);
+    return this.files().some((f) => !!this.db.prepare(`SELECT 1 FROM ${f}.device_capture_git_blob_refs WHERE device_id = ? AND stream_id = ? AND turn_id = ? AND sha256 = ?`).get(t.deviceId, t.streamId, t.turnId, sha256));
   }
 
   /** A slice of a stored blob: the bytes from `offset`, at most `length`, reading only the chunks that overlap it. Null when the blob is not stored. */
   gitBlobSlice(sha256: string, offset: number, length: number): { size: number; data: Buffer } | null {
-    const meta = this.db.prepare("SELECT size FROM device_capture_git_blobs WHERE sha256 = ?").get(sha256) as { size: number | bigint } | undefined;
-    if (!meta) return null;
+    let found: { file: File; size: number | bigint } | undefined;
+    for (const file of this.files()) {
+      const r = this.db.prepare(`SELECT size FROM ${file}.device_capture_git_blobs WHERE sha256 = ?`).get(sha256) as { size: number | bigint } | undefined;
+      if (r) found ??= { file, size: r.size };
+    }
+    if (!found) return null;
+    const meta = found;
     const size = Number(meta.size);
     const end = Math.min(size, offset + length);
     if (offset >= end) return { size, data: Buffer.alloc(0) };
     const chunks = this.db
-      .prepare("SELECT off, len, data FROM device_capture_git_blob_chunks WHERE sha256 = ? AND off < ? AND off + len > ? ORDER BY idx")
+      .prepare(`SELECT off, len, data FROM ${meta.file}.device_capture_git_blob_chunks WHERE sha256 = ? AND off < ? AND off + len > ? ORDER BY idx`)
       .all(sha256, end, offset) as { off: number | bigint; len: number | bigint; data: Uint8Array }[];
     const parts = chunks.map((c) => {
       const raw = gunzipSync(c.data);
@@ -809,9 +1206,9 @@ export class DeviceCaptureStore {
     const shas = (this.db.prepare("SELECT sha256 FROM device_capture_git_blob_refs WHERE device_id = ? AND stream_id = ? AND turn_id = ?").all(t.deviceId, t.streamId, t.turnId) as { sha256: string }[]).map((r) => r.sha256);
     this.db.prepare("DELETE FROM device_capture_git WHERE device_id = ? AND stream_id = ? AND turn_id = ?").run(t.deviceId, t.streamId, t.turnId);
     this.db.prepare("DELETE FROM device_capture_git_blob_refs WHERE device_id = ? AND stream_id = ? AND turn_id = ?").run(t.deviceId, t.streamId, t.turnId);
-    const left = this.db.prepare("SELECT 1 FROM device_capture_git_blob_refs WHERE sha256 = ? LIMIT 1");
+    const left = this.files().map((f) => this.db.prepare(`SELECT 1 FROM ${f}.device_capture_git_blob_refs WHERE sha256 = ? LIMIT 1`));
     for (const sha of shas) {
-      if (left.get(sha)) continue;
+      if (left.some((q) => q.get(sha))) continue;
       this.db.prepare("DELETE FROM device_capture_git_blob_chunks WHERE sha256 = ?").run(sha);
       this.db.prepare("DELETE FROM device_capture_git_blobs WHERE sha256 = ?").run(sha);
     }
@@ -819,20 +1216,23 @@ export class DeviceCaptureStore {
 
   /** The first row or mark whose digest differs from the stored one under the same number or turn id. A missing digest on either side is no clash. */
   private digestClash(o: { deviceId: string; streamId: string; rows: CaptureRow[]; marks: CaptureTurnMark[] }): { seq: number; turnId?: string } | null {
-    const row = this.db.prepare("SELECT digest FROM device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq = ?");
+    const rowIn = this.files().map((f) => this.db.prepare(`SELECT digest FROM ${f}.device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq = ?`));
     for (const r of o.rows) {
       if (r.kind === "gap" || !r.d) continue;
-      const have = row.get(o.deviceId, o.streamId, r.seq) as { digest: string | null } | undefined;
-      if (have?.digest && have.digest !== r.d) return { seq: r.seq };
+      for (const row of rowIn) {
+        const have = row.get(o.deviceId, o.streamId, r.seq) as { digest: string | null } | undefined;
+        if (have?.digest && have.digest !== r.d) return { seq: r.seq };
+      }
     }
-    const turn = this.db.prepare(`SELECT digest FROM device_capture_turns WHERE ${TURN}`);
-    const gitRow = this.db.prepare("SELECT digest FROM device_capture_git WHERE device_id = ? AND stream_id = ? AND turn_id = ? LIMIT 1");
+    const gitRows = this.files().map((f) => this.db.prepare(`SELECT digest FROM ${f}.device_capture_git WHERE device_id = ? AND stream_id = ? AND turn_id = ? LIMIT 1`));
     for (const m of o.marks) {
       if (!m.d) continue;
-      const have = turn.get(o.deviceId, o.streamId, m.turn_id) as { digest: string | null } | undefined;
+      const file = this.fileOfTurn({ deviceId: o.deviceId, streamId: o.streamId, turnId: m.turn_id });
+      const have = this.db.prepare(`SELECT digest FROM ${file}.device_capture_turns WHERE ${TURN}`).get(o.deviceId, o.streamId, m.turn_id) as { digest: string | null } | undefined;
       if (have?.digest && have.digest !== m.d) return { seq: m.end_seq, turnId: m.turn_id };
       // A turn stored before it carried a digest can still hold git rows under another one.
-      if (m.git) {
+      if (!m.git) continue;
+      for (const gitRow of gitRows) {
         const g = gitRow.get(o.deviceId, o.streamId, m.turn_id) as { digest: string | null } | undefined;
         if (g?.digest && g.digest !== m.d) return { seq: m.end_seq, turnId: m.turn_id };
       }
@@ -847,8 +1247,8 @@ export class DeviceCaptureStore {
     for (const t of this.readyTurns(dev, st, through, after)) {
       const startSeq = this.previousEnd(t);
       if (this.hasRowsOfKey(t, startSeq) || this.hasGap(dev, st, startSeq, t.endSeq)) {
-        this.markComplete(t, startSeq);
-        completed.push({ ...t, startSeq, complete: true });
+        const rev = this.markComplete(t, startSeq);
+        completed.push({ ...t, startSeq, complete: true, rev });
       } else {
         this.markNotRecorded(t, startSeq);
       }
@@ -857,36 +1257,51 @@ export class DeviceCaptureStore {
     return { completed, count };
   }
 
+  /** The first complete turn of a key that ends after `endSeq`. */
+  private nextTurn(dev: string, st: string, key: { agentKey: string | null; pid: number | null }, endSeq: number): string | undefined {
+    const keyed = key.agentKey ? "agent_key = ?" : "agent_key IS NULL AND pid IS ?";
+    const q = this.turnSelect(`device_id = ? AND stream_id = ? AND ${keyed} AND complete = 1 AND end_seq > ?`, [dev, st, key.agentKey ? key.agentKey : key.pid, endSeq], { columns: "turn_id, end_seq, ended_at" });
+    return (this.db.prepare(`${q.sql} ORDER BY end_seq, ended_at, turn_id LIMIT 1`).get(...q.args) as { turn_id: string } | undefined)?.turn_id;
+  }
+
+  /** The complete turns that hold a number of `lo..hi` or read an exchange of `exs` from their own rows, and the turn after each agy one. */
+  private turnsInRange(dev: string, st: string, lo: number, hi: number, exs: string[]): Set<string> {
+    const marks = exs.map(() => "?").join(", ");
+    const reads = exs.length === 0 ? "" : this.files()
+      .map((f) => ` OR EXISTS (SELECT 1 FROM ${f}.device_capture_rows r INDEXED BY device_capture_rows_ex WHERE r.device_id = t.device_id AND r.stream_id = t.stream_id AND r.ex IN (${marks})
+        AND r.seq > t.start_seq AND r.seq <= t.end_seq AND r.agent_key IS t.agent_key AND (t.agent_key IS NOT NULL OR r.pid IS t.pid))`)
+      .join("");
+    const args = [dev, st, hi, lo, ...(exs.length === 0 ? [] : this.files().flatMap(() => exs))];
+    const q = this.turnSelect(`device_id = ? AND stream_id = ? AND complete = 1 AND ((start_seq < ? AND end_seq >= ?)${reads})`, args, { columns: "turn_id, tool, agent_key, pid, end_seq" });
+    const hit = this.db.prepare(q.sql).all(...q.args) as { turn_id: string; tool: string; agent_key: string | null; pid: number | null; end_seq: number }[];
+    const ids = new Set(hit.map((h) => h.turn_id));
+    for (const h of hit) {
+      if (h.tool !== "agy") continue;
+      const next = this.nextTurn(dev, st, { agentKey: h.agent_key, pid: h.pid }, h.end_seq);
+      if (next) ids.add(next);
+    }
+    return ids;
+  }
+
+  /** Opens a complete turn again, after its move when the other file holds it. */
+  private reopen(dev: string, st: string, turnId: string, set: string, args: number[] = []): void {
+    const moved = this.move({ deviceId: dev, streamId: st, turnId });
+    const rows = this.db.prepare(`UPDATE device_capture_turns SET ${set} WHERE ${TURN} ${CHANGED}`).all(...args, dev, st, turnId);
+    if (moved !== null) changedOne(rows.length);
+    this.noteReopened(rows);
+  }
+
   /** A turn that arrives with a lower end than a complete turn of its key takes its place before it: the successor starts at the new end and is built again. */
   private reopenSuccessor(dev: string, st: string, m: CaptureTurnMark): boolean {
-    const keyed = m.key.agent ? "agent_key = ?" : "agent_key IS NULL AND pid IS ?";
-    const next = this.db
-      .prepare(`SELECT turn_id FROM device_capture_turns WHERE device_id = ? AND stream_id = ? AND ${keyed} AND complete = 1 AND end_seq > ? ORDER BY end_seq, ended_at, turn_id LIMIT 1`)
-      .get(dev, st, m.key.agent ? m.key.agent : (m.key.pid ?? null), m.end_seq) as { turn_id: string } | undefined;
+    const next = this.nextTurn(dev, st, { agentKey: m.key.agent || null, pid: m.key.pid ?? null }, m.end_seq);
     if (!next) return false;
-    this.noteReopened(this.db.prepare(`UPDATE device_capture_turns SET start_seq = ?, ${REOPEN} WHERE ${TURN} ${CHANGED}`).all(m.end_seq, dev, st, next.turn_id));
+    this.reopen(dev, st, next, `start_seq = ?, ${REOPEN}`, [m.end_seq]);
     return true;
   }
 
   /** Builds again every complete turn that holds a number of `lo..hi`, or reads an exchange of `exs` from its own rows, and the turn after an agy turn that is built again. */
   private reopenRange(dev: string, st: string, lo: number, hi: number, exs: string[]): void {
-    const marks = exs.map(() => "?").join(", ");
-    const reads = exs.length === 0 ? "" : ` OR EXISTS (SELECT 1 FROM device_capture_rows r INDEXED BY device_capture_rows_ex WHERE r.device_id = t.device_id AND r.stream_id = t.stream_id AND r.ex IN (${marks})
-        AND r.seq > t.start_seq AND r.seq <= t.end_seq AND r.agent_key IS t.agent_key AND (t.agent_key IS NOT NULL OR r.pid IS t.pid))`;
-    const hit = this.db
-      .prepare(`SELECT turn_id, tool, agent_key, pid, end_seq FROM device_capture_turns t WHERE device_id = ? AND stream_id = ? AND complete = 1 AND ((start_seq < ? AND end_seq >= ?)${reads})`)
-      .all(dev, st, hi, lo, ...exs) as { turn_id: string; tool: string; agent_key: string | null; pid: number | null; end_seq: number }[];
-    const ids = new Set(hit.map((h) => h.turn_id));
-    for (const h of hit) {
-      if (h.tool !== "agy") continue;
-      const keyed = h.agent_key ? "agent_key = ?" : "agent_key IS NULL AND pid IS ?";
-      const next = this.db
-        .prepare(`SELECT turn_id FROM device_capture_turns WHERE device_id = ? AND stream_id = ? AND ${keyed} AND complete = 1 AND end_seq > ? ORDER BY end_seq, ended_at, turn_id LIMIT 1`)
-        .get(dev, st, h.agent_key ? h.agent_key : h.pid, h.end_seq) as { turn_id: string } | undefined;
-      if (next) ids.add(next.turn_id);
-    }
-    const up = this.db.prepare(`UPDATE device_capture_turns SET ${REOPEN} WHERE ${TURN} ${CHANGED}`);
-    for (const id of ids) this.noteReopened(up.all(dev, st, id));
+    for (const id of this.turnsInRange(dev, st, lo, hi, exs)) this.reopen(dev, st, id, REOPEN);
   }
 
   // ── gaps, pieces and the two cursors ─────────────────────────────────────────────────────────
@@ -917,19 +1332,32 @@ export class DeviceCaptureStore {
   }
 
   /**
+   * The gaps of a stream that are not filled and meet `where` (on `g`). The file that holds the stream has all its pending gaps;
+   * of the other file only closed gaps count, and only those that the first does not hold.
+   */
+  private gapSelect(dev: string, st: string, where: string, args: number[]): { sql: string; args: (string | number)[] } {
+    const one = (f: File) => `SELECT g.kind, g.from_seq, g.to_seq, g.turn_id, g.state, g.reason FROM ${f}.device_capture_gaps g WHERE g.device_id = ? AND g.stream_id = ? AND g.state <> 'filled' AND ${where}`;
+    if (!this.attached) return { sql: one("main"), args: [dev, st, ...args] };
+    const live = this.live(dev, st);
+    const sql = `${one(live)} UNION ALL ${one(otherOf(live))} AND g.state <> 'pending'
+      AND NOT EXISTS (SELECT 1 FROM ${live}.device_capture_gaps k WHERE k.device_id = g.device_id AND k.stream_id = g.stream_id AND k.kind = g.kind AND k.from_seq = g.from_seq AND k.turn_id = g.turn_id)`;
+    return { sql, args: [dev, st, ...args, dev, st, ...args] };
+  }
+
+  /**
    * True when a gap that is not filled lies in the number range `(start, end]`: a turn with no rows there is not empty, its rows
    * are lost or on their way. Numbers before the first batch of a legacy stream are not counted: the device pruned them before
    * Core knew the stream, so a turn in them held nothing Core could have had.
    */
   private hasGap(dev: string, st: string, start: number, end: number): boolean {
-    return !!this.db.prepare("SELECT 1 FROM device_capture_gaps WHERE device_id = ? AND stream_id = ? AND state <> 'filled' AND reason <> 'before_first_batch' AND from_seq <= ? AND to_seq > ? LIMIT 1").get(dev, st, end, start);
+    const q = this.gapSelect(dev, st, "g.reason <> 'before_first_batch' AND g.from_seq <= ? AND g.to_seq > ?", [end, start]);
+    return !!this.db.prepare(`${q.sql} LIMIT 1`).get(...q.args);
   }
 
   /** The gaps that show in a turn, oldest first: those that lie in its range, and a lost mark whose end is in it. */
   gapsOf(t: TurnRecord): GapRecord[] {
-    const rows = this.db
-      .prepare("SELECT kind, from_seq, to_seq, turn_id, state, reason FROM device_capture_gaps WHERE device_id = ? AND stream_id = ? AND state <> 'filled' AND from_seq <= ? AND to_seq > ? ORDER BY from_seq, kind")
-      .all(t.deviceId, t.streamId, t.endSeq, t.startSeq) as { kind: GapRecord["kind"]; from_seq: number; to_seq: number; turn_id: string; state: GapRecord["state"]; reason: string }[];
+    const q = this.gapSelect(t.deviceId, t.streamId, "g.from_seq <= ? AND g.to_seq > ?", [t.endSeq, t.startSeq]);
+    const rows = this.db.prepare(`${q.sql} ORDER BY from_seq, kind`).all(...q.args) as { kind: GapRecord["kind"]; from_seq: number; to_seq: number; turn_id: string; state: GapRecord["state"]; reason: string }[];
     return rows.map((r) => ({ kind: r.kind, fromSeq: r.from_seq, toSeq: r.to_seq, turnId: r.turn_id, state: r.state, reason: r.reason }));
   }
 
@@ -945,48 +1373,51 @@ export class DeviceCaptureStore {
    */
   cursors(dev: string, st: string): { through: number; stored: number } {
     const through = this.throughSeq(dev, st) ?? 0;
-    const g = this.db.prepare("SELECT MIN(from_seq) AS m FROM device_capture_gaps WHERE device_id = ? AND stream_id = ? AND kind = 'row' AND state = 'pending'").get(dev, st) as { m: number | null };
+    const g = this.db.prepare(`SELECT MIN(from_seq) AS m FROM ${this.live(dev, st)}.device_capture_gaps WHERE device_id = ? AND stream_id = ? AND kind = 'row' AND state = 'pending'`).get(dev, st) as { m: number | null };
     return { through, stored: g.m === null ? through : Math.min(through, g.m - 1) };
   }
 
   pendingGaps(dev: string, st: string): { from: number; to: number }[] {
-    return (this.db.prepare("SELECT from_seq, to_seq FROM device_capture_gaps WHERE device_id = ? AND stream_id = ? AND kind = 'row' AND state = 'pending' ORDER BY from_seq").all(dev, st) as { from_seq: number; to_seq: number }[]).map((r) => ({ from: r.from_seq, to: r.to_seq }));
+    return (this.db.prepare(`SELECT from_seq, to_seq FROM ${this.live(dev, st)}.device_capture_gaps WHERE device_id = ? AND stream_id = ? AND kind = 'row' AND state = 'pending' ORDER BY from_seq`).all(dev, st) as { from_seq: number; to_seq: number }[]).map((r) => ({ from: r.from_seq, to: r.to_seq }));
   }
 
   /** Records a piece that arrived ahead of a hole. Returns true when the piece is new; a piece seen before is not counted again, and gets its payload back. */
   addPiece(o: { deviceId: string; streamId: string; pieceId: string; startSeq: number; endSeq: number; payload: boolean; now: number }): boolean {
-    const res = this.db
-      .prepare("INSERT OR IGNORE INTO device_capture_pieces (device_id, stream_id, piece_id, kind, start_seq, end_seq, payload, received_at) VALUES (?, ?, ?, 'batch', ?, ?, ?, ?)")
-      .run(o.deviceId, o.streamId, o.pieceId, o.startSeq, o.endSeq, o.payload ? 1 : 0, o.now) as { changes: number | bigint };
-    if (Number(res.changes) === 0 && o.payload) this.setPayload(o.deviceId, o.streamId, o.pieceId, true);
-    return Number(res.changes) > 0;
+    return this.writeStream(o.deviceId, o.streamId, () => {
+      const res = this.db
+        .prepare("INSERT OR IGNORE INTO device_capture_pieces (device_id, stream_id, piece_id, kind, start_seq, end_seq, payload, received_at) VALUES (?, ?, ?, 'batch', ?, ?, ?, ?)")
+        .run(o.deviceId, o.streamId, o.pieceId, o.startSeq, o.endSeq, o.payload ? 1 : 0, o.now) as { changes: number | bigint };
+      if (Number(res.changes) === 0 && o.payload) this.setPayload(o.deviceId, o.streamId, o.pieceId, true);
+      return Number(res.changes) > 0;
+    });
   }
 
   setPayload(dev: string, st: string, pieceId: string, held: boolean): void {
-    this.db.prepare("UPDATE device_capture_pieces SET payload = ? WHERE device_id = ? AND stream_id = ? AND piece_id = ?").run(held ? 1 : 0, dev, st, pieceId);
+    this.writeStream(dev, st, () => void this.db.prepare("UPDATE device_capture_pieces SET payload = ? WHERE device_id = ? AND stream_id = ? AND piece_id = ?").run(held ? 1 : 0, dev, st, pieceId));
   }
 
   hasPiece(dev: string, st: string, pieceId: string): boolean {
-    return !!this.db.prepare("SELECT 1 FROM device_capture_pieces WHERE device_id = ? AND stream_id = ? AND piece_id = ?").get(dev, st, pieceId);
+    return !!this.db.prepare(`SELECT 1 FROM ${this.live(dev, st)}.device_capture_pieces WHERE device_id = ? AND stream_id = ? AND piece_id = ?`).get(dev, st, pieceId);
   }
 
   deletePiece(dev: string, st: string, pieceId: string): void {
-    this.db.prepare("DELETE FROM device_capture_pieces WHERE device_id = ? AND stream_id = ? AND piece_id = ?").run(dev, st, pieceId);
+    this.writeStream(dev, st, () => void this.db.prepare("DELETE FROM device_capture_pieces WHERE device_id = ? AND stream_id = ? AND piece_id = ?").run(dev, st, pieceId));
   }
 
   /** The lowest piece the cursor has reached: a batch that starts at or below `through + 1`. */
   nextReadyPiece(dev: string, st: string): { pieceId: string; startSeq: number; endSeq: number; payload: boolean } | null {
     const through = this.throughSeq(dev, st) ?? 0;
     const r = this.db
-      .prepare("SELECT piece_id, start_seq, end_seq, payload FROM device_capture_pieces WHERE device_id = ? AND stream_id = ? AND kind = 'batch' AND start_seq <= ? ORDER BY start_seq, piece_id LIMIT 1")
+      .prepare(`SELECT piece_id, start_seq, end_seq, payload FROM ${this.live(dev, st)}.device_capture_pieces WHERE device_id = ? AND stream_id = ? AND kind = 'batch' AND start_seq <= ? ORDER BY start_seq, piece_id LIMIT 1`)
       .get(dev, st, through + 1) as { piece_id: string; start_seq: number; end_seq: number; payload: number } | undefined;
     return r ? { pieceId: r.piece_id, startSeq: r.start_seq, endSeq: r.end_seq, payload: r.payload === 1 } : null;
   }
 
   /** How many pieces the stream holds, and the ranges whose payload is gone and must be sent again. */
   pieceState(dev: string, st: string): { count: number; resend: { from: number; to: number }[] } {
-    const n = this.db.prepare("SELECT COUNT(*) AS n FROM device_capture_pieces WHERE device_id = ? AND stream_id = ?").get(dev, st) as { n: number | bigint };
-    const lost = this.db.prepare("SELECT start_seq, end_seq FROM device_capture_pieces WHERE device_id = ? AND stream_id = ? AND kind = 'batch' AND payload = 0 ORDER BY start_seq").all(dev, st) as { start_seq: number; end_seq: number }[];
+    const file = this.live(dev, st);
+    const n = this.db.prepare(`SELECT COUNT(*) AS n FROM ${file}.device_capture_pieces WHERE device_id = ? AND stream_id = ?`).get(dev, st) as { n: number | bigint };
+    const lost = this.db.prepare(`SELECT start_seq, end_seq FROM ${file}.device_capture_pieces WHERE device_id = ? AND stream_id = ? AND kind = 'batch' AND payload = 0 ORDER BY start_seq`).all(dev, st) as { start_seq: number; end_seq: number }[];
     return { count: Number(n.n), resend: lost.map((r) => ({ from: r.start_seq, to: r.end_seq })) };
   }
 
@@ -998,7 +1429,7 @@ export class DeviceCaptureStore {
     const through = this.throughSeq(dev, st) ?? 0;
     const r = this.db
       .prepare(
-        `SELECT COUNT(*) AS n, MIN(CASE WHEN kind = 'batch' THEN start_seq END) AS rs, MIN(CASE WHEN kind = 'mark' THEN end_seq END) AS me FROM device_capture_pieces
+        `SELECT COUNT(*) AS n, MIN(CASE WHEN kind = 'batch' THEN start_seq END) AS rs, MIN(CASE WHEN kind = 'mark' THEN end_seq END) AS me FROM ${this.live(dev, st)}.device_capture_pieces
          WHERE device_id = ? AND stream_id = ? AND ((kind = 'batch' AND start_seq > ?) OR (kind = 'mark' AND end_seq > ?))`,
       )
       .get(dev, st, through + 1, through) as { n: number | bigint; rs: number | null; me: number | null };
@@ -1010,6 +1441,7 @@ export class DeviceCaptureStore {
   /** Processes past the open hole: it becomes a pending gap, `through` moves to its end, and the marks that reach it complete. */
   forceHole(o: { deviceId: string; userId: string; streamId: string; now: number }): { from: number; to: number; completed: TurnRecord[]; completedCount: number } | null {
     return this.tx(() => {
+      this.goLive(o.deviceId, o.streamId);
       const h = this.hole(o.deviceId, o.streamId);
       if (!h) return null;
       this.db.prepare("INSERT OR IGNORE INTO device_capture_streams (device_id, stream_id, user_id, through_seq) VALUES (?, ?, ?, 0)").run(o.deviceId, o.streamId, o.userId);
@@ -1027,6 +1459,7 @@ export class DeviceCaptureStore {
   skipPiece(o: { deviceId: string; streamId: string; pieceId: string; reason: string; now: number }): { from: number; to: number; completed: TurnRecord[] } | null {
     return this.tx(() => {
       const { deviceId: dev, streamId: st } = o;
+      this.goLive(dev, st);
       const piece = this.db.prepare("SELECT end_seq FROM device_capture_pieces WHERE device_id = ? AND stream_id = ? AND piece_id = ?").get(dev, st, o.pieceId) as { end_seq: number } | undefined;
       this.deletePiece(dev, st, o.pieceId);
       const through = this.throughSeq(dev, st) ?? 0;
@@ -1093,7 +1526,26 @@ export class DeviceCaptureStore {
 
   /** True when the stored request of this exchange was dropped on receipt. */
   isDroppedExchange(deviceId: string, streamId: string, ex: string): boolean {
-    return !!this.db.prepare("SELECT 1 FROM device_capture_rows INDEXED BY device_capture_rows_ex WHERE device_id = ? AND stream_id = ? AND ex = ? AND kind = 'dropped' LIMIT 1").get(deviceId, streamId, ex);
+    return this.files().some((f) => !!this.db.prepare(`SELECT 1 FROM ${f}.device_capture_rows INDEXED BY device_capture_rows_ex WHERE device_id = ? AND stream_id = ? AND ex = ? AND kind = 'dropped' LIMIT 1`).get(deviceId, streamId, ex));
+  }
+
+  /** The number of the request row of an exchange, or null. */
+  private requestSeq(dev: string, st: string, ex: string): number | null {
+    const seqs = this.files()
+      .map((f) => (this.db.prepare(`SELECT MIN(seq) AS s FROM ${f}.device_capture_rows INDEXED BY device_capture_rows_ex WHERE device_id = ? AND stream_id = ? AND ex = ? AND kind = 'req'`).get(dev, st, ex) as { s: number | null }).s)
+      .filter((s): s is number => s !== null);
+    return seqs.length > 0 ? Math.min(...seqs) : null;
+  }
+
+  /** The complete turns that hold the request of a reply and ended before the reply came. */
+  private turnsOfReply(dev: string, st: string, reply: CaptureRow, request: number): string[] {
+    const keyed = reply.agent ? "agent_key = ?" : "agent_key IS NULL AND pid IS ?";
+    const q = this.turnSelect(
+      `device_id = ? AND stream_id = ? AND ${keyed} AND complete = 1 AND recorded = 1 AND start_seq < ? AND end_seq >= ? AND end_seq < ?`,
+      [dev, st, reply.agent ? reply.agent : (reply.pid ?? null), request, request, reply.seq],
+      { columns: "turn_id" },
+    );
+    return (this.db.prepare(q.sql).all(...q.args) as { turn_id: string }[]).map((r) => r.turn_id);
   }
 
   /**
@@ -1102,16 +1554,11 @@ export class DeviceCaptureStore {
    * is built again, and its L0 and Langfuse trace follow, so the reply is not lost.
    */
   private reopenTurnOfReply(deviceId: string, streamId: string, reply: CaptureRow): void {
-    const request = this.db.prepare("SELECT MIN(seq) AS s FROM device_capture_rows INDEXED BY device_capture_rows_ex WHERE device_id = ? AND stream_id = ? AND ex = ? AND kind = 'req'").get(deviceId, streamId, reply.ex!) as { s: number | null };
-    if (request.s === null) return;
-    const keyed = reply.agent ? "agent_key = ?" : "agent_key IS NULL AND pid IS ?";
-    const reopened = this.db
-      .prepare(
-        `UPDATE device_capture_turns SET timeline_done = 0, l0_done = 0, langfuse_done = 0, langfuse_failed = 0, langfuse_tries = 0, langfuse_next_at = 0, rev = rev + 1
-         WHERE device_id = ? AND stream_id = ? AND ${keyed} AND complete = 1 AND recorded = 1 AND start_seq < ? AND end_seq >= ? AND end_seq < ? ${CHANGED}`,
-      )
-      .all(deviceId, streamId, reply.agent ? reply.agent : (reply.pid ?? null), request.s, request.s, reply.seq);
-    this.noteReopened(reopened);
+    const request = this.requestSeq(deviceId, streamId, reply.ex!);
+    if (request === null) return;
+    for (const id of this.turnsOfReply(deviceId, streamId, reply, request)) {
+      this.reopen(deviceId, streamId, id, "timeline_done = 0, l0_done = 0, langfuse_done = 0, langfuse_failed = 0, langfuse_tries = 0, langfuse_next_at = 0, rev = rev + 1");
+    }
   }
 
   // ── turns ────────────────────────────────────────────────────────────────────────────────────
@@ -1131,10 +1578,15 @@ export class DeviceCaptureStore {
 
   /**
    * Marks whose rows have all arrived and that are not complete yet, oldest end first. Only marks that end above `after` are
-   * read: each write that moves `through` or adds a mark completes its marks in the same transaction, so the ones below are done.
+   * read, in each file: each write that moves `through` or adds a mark completes its marks in the same transaction, so the
+   * ones below are done.
    */
   readyTurns(deviceId: string, streamId: string, through: number, after: number): TurnRecord[] {
-    return (this.db.prepare("SELECT * FROM device_capture_turns WHERE device_id = ? AND stream_id = ? AND complete = 0 AND end_seq > ? AND end_seq <= ? ORDER BY end_seq, ended_at, turn_id").all(deviceId, streamId, after, through) as Record<string, unknown>[]).map((r) => this.turnOf(r));
+    const files = this.files();
+    const sql = files
+      .map((f) => `SELECT ${TURN_COLUMNS} FROM ${f}.device_capture_turns t WHERE device_id = ? AND stream_id = ? AND complete = 0 AND end_seq > ? AND end_seq <= ?${this.attached ? ` AND ${isCurrent(f)}` : ""}`)
+      .join(" UNION ALL ");
+    return (this.db.prepare(`${sql} ORDER BY end_seq, ended_at, turn_id`).all(...files.flatMap(() => [deviceId, streamId, after, through])) as Record<string, unknown>[]).map((r) => this.turnOf(r));
   }
 
   /**
@@ -1151,12 +1603,17 @@ export class DeviceCaptureStore {
     if (o.stream) (scope += " AND t.device_id = ? AND t.stream_id = ?", args.push(o.stream.deviceId, o.stream.streamId));
     // Sorted by the wait, SQLite would otherwise read an index that also holds the turns that are left out.
     const index = o.tried ? "INDEXED BY device_capture_turns_waiting_langfuse " : "";
-    const sql = `SELECT t.* FROM device_capture_turns t ${index}WHERE t.complete = 1 AND ${ready}${scope}
-        AND NOT EXISTS (SELECT 1 FROM device_capture_turns p WHERE p.device_id = t.device_id AND p.stream_id = t.stream_id AND p.complete = 1 AND ${waits}
-          AND (p.end_seq, p.ended_at, p.turn_id) < (t.end_seq, t.ended_at, t.turn_id))
-        ORDER BY ${o.tried ? "t.langfuse_next_at, " : ""}t.device_id, t.stream_id, t.end_seq, t.ended_at, t.turn_id LIMIT ?`;
+    const current = (f: File, a: string) => (this.attached ? ` AND ${isCurrent(f, a)}` : "");
+    // An earlier turn of the stream that waits holds a turn back, whichever file holds it.
+    const earlier = this.files()
+      .map((f) => ` AND NOT EXISTS (SELECT 1 FROM ${f}.device_capture_turns p WHERE p.device_id = t.device_id AND p.stream_id = t.stream_id AND p.complete = 1 AND ${waits}
+          AND (p.end_seq, p.ended_at, p.turn_id) < (t.end_seq, t.ended_at, t.turn_id)${current(f, "p")})`)
+      .join("");
+    const sql = `${this.files()
+      .map((f) => `SELECT ${TURN_COLUMNS} FROM ${f}.device_capture_turns t ${index}WHERE t.complete = 1 AND ${ready}${scope}${current(f, "t")}${earlier}`)
+      .join(" UNION ALL ")} ORDER BY ${o.tried ? "langfuse_next_at, " : ""}device_id, stream_id, end_seq, ended_at, turn_id LIMIT ?`;
     // One stream has one head, and the order of the stream's index finds it first.
-    return (this.db.prepare(sql).all(...args, o.stream ? 1 : limit) as Record<string, unknown>[]).map((r) => this.turnOf(r));
+    return (this.db.prepare(sql).all(...this.files().flatMap(() => args), o.stream ? 1 : limit) as Record<string, unknown>[]).map((r) => this.turnOf(r));
   }
 
   turnsWithoutL0(limit: number): TurnRecord[] {
@@ -1168,17 +1625,18 @@ export class DeviceCaptureStore {
    * same number counts as earlier, so a turn that added no rows gets none instead of its predecessor's.
    */
   previousEnd(t: TurnRecord): number {
-    const r = (t.agentKey
-      ? this.db.prepare("SELECT MAX(end_seq) AS m FROM device_capture_turns WHERE device_id = ? AND stream_id = ? AND agent_key = ? AND turn_id != ? AND (end_seq < ? OR (end_seq = ? AND complete = 1))").get(t.deviceId, t.streamId, t.agentKey, t.turnId, t.endSeq, t.endSeq)
-      : this.db.prepare("SELECT MAX(end_seq) AS m FROM device_capture_turns WHERE device_id = ? AND stream_id = ? AND agent_key IS NULL AND pid IS ? AND turn_id != ? AND (end_seq < ? OR (end_seq = ? AND complete = 1))").get(t.deviceId, t.streamId, t.pid, t.turnId, t.endSeq, t.endSeq)) as { m: number | null };
-    return r.m ?? 0;
+    const key = t.agentKey ? "agent_key = ?" : "agent_key IS NULL AND pid IS ?";
+    // Every copy of a turn has its end number, and a turn never opens again as a mark, so the stale copies change nothing.
+    const ends = this.files().map((f) => (this.db.prepare(`SELECT MAX(end_seq) AS m FROM ${f}.device_capture_turns WHERE device_id = ? AND stream_id = ? AND ${key} AND turn_id != ? AND end_seq <= ? AND (end_seq < ? OR complete = 1)`).get(t.deviceId, t.streamId, t.agentKey ? t.agentKey : t.pid, t.turnId, t.endSeq, t.endSeq) as { m: number | null }).m ?? 0);
+    return Math.max(...ends);
   }
 
   /** True when the stream holds at least one row of the turn's key in `(startSeq, endSeq]`. */
   hasRowsOfKey(t: TurnRecord, startSeq: number): boolean {
-    const { pids, pidArgs, key, from, where } = rowsByKey(t);
-    const r = this.db.prepare(`${pids}SELECT 1 FROM ${from("r")} WHERE r.device_id = ? AND r.stream_id = ? AND ${where("r")} AND r.seq > ? AND r.seq <= ? LIMIT 1`).get(...pidArgs, t.deviceId, t.streamId, key, startSeq, t.endSeq);
-    return !!r;
+    return this.files().some((f) => {
+      const { pids, pidArgs, key, from, where } = rowsByKey(t, f);
+      return !!this.db.prepare(`${pids}SELECT 1 FROM ${from("r")} WHERE r.device_id = ? AND r.stream_id = ? AND ${where("r")} AND r.seq > ? AND r.seq <= ? LIMIT 1`).get(...pidArgs, t.deviceId, t.streamId, key, startSeq, t.endSeq);
+    });
   }
 
   /**
@@ -1194,7 +1652,7 @@ export class DeviceCaptureStore {
       const rows: CaptureRow[] = [];
       for (let next = 0; next < listed.length; ) {
         if (next > 0) await new Promise<void>((r) => setImmediate(r));
-        const bodies: Buffer[] = [];
+        const bodies: { src: string; body: Buffer }[] = [];
         // A row over the size of a step is a step of its own.
         for (let size = 0; next < listed.length && (bodies.length === 0 || size + listed[next]!.bytes <= READ_STEP_BYTES); next++) {
           const { src, seq, bytes } = listed[next]!;
@@ -1202,10 +1660,10 @@ export class DeviceCaptureStore {
           if (!get) bodyOf.set(src, (get = this.db.prepare(`SELECT body FROM ${src}.device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq = ?`)));
           const row = get.get(t.deviceId, t.streamId, seq) as { body: Buffer } | undefined;
           if (!row) continue read;
-          bodies.push(row.body);
+          bodies.push({ src, body: row.body });
           size += bytes;
         }
-        for (const row of await Promise.all(bodies.map(decodeRow))) rows.push(row);
+        for (const row of await Promise.all(bodies.map((b) => openRow((b.src === "main") === this.sessions, b.body)))) rows.push(row);
       }
       return rows;
     }
@@ -1216,18 +1674,36 @@ export class DeviceCaptureStore {
    * the exchange, so a reply that ends after the next turn began stays with its request, and the next turn does not take it.
    */
   async rowsOfTurn(t: TurnRecord, startSeq: number): Promise<CaptureRow[]> {
-    const { pids, pidArgs, key, from, where } = rowsByKey(t);
-    const sql = `${pids}SELECT src, seq, bytes FROM (
-        SELECT 'main' AS src, r.seq, length(r.body) AS bytes FROM ${from("r")}
+    const parts: string[] = [];
+    const args: (string | number | null)[] = [];
+    // The rows of a turn can lie in both files, and a request in one with its reply in the other.
+    for (const f of this.files()) {
+      const { pids, pidArgs, key, from, where } = rowsByKey(t, f);
+      const asked = this.files()
+        .map((g) => `EXISTS (SELECT 1 FROM ${g}.device_capture_rows q INDEXED BY device_capture_rows_ex WHERE q.device_id = r.device_id AND q.stream_id = r.stream_id AND q.ex = r.ex AND q.kind = 'req' AND q.seq <= ?)`)
+        .join(" OR ");
+      parts.push(`SELECT * FROM (${pids}SELECT '${f}' AS src, r.seq AS seq, length(r.body) AS bytes FROM ${from("r")}
         WHERE r.device_id = ? AND r.stream_id = ? AND r.seq > ? AND r.seq <= ? AND ${where("r")}
-          AND NOT (r.kind = 'res' AND EXISTS (SELECT 1 FROM device_capture_rows q INDEXED BY device_capture_rows_ex WHERE q.device_id = r.device_id AND q.stream_id = r.stream_id AND q.ex = r.ex AND q.kind = 'req' AND q.seq <= ?))
-        UNION ALL
-        SELECT 'main' AS src, late.seq, length(late.body) AS bytes FROM ${from("q")}
-        CROSS JOIN device_capture_rows late INDEXED BY device_capture_rows_ex ON late.device_id = q.device_id AND late.stream_id = q.stream_id AND late.ex = q.ex
-        WHERE q.device_id = ? AND q.stream_id = ? AND q.kind = 'req' AND q.seq > ? AND q.seq <= ? AND ${where("q")} AND late.kind = 'res' AND late.seq > ?
-      ) ORDER BY seq`;
-    const args = [...pidArgs, t.deviceId, t.streamId, startSeq, t.endSeq, key, startSeq, t.deviceId, t.streamId, startSeq, t.endSeq, key, t.endSeq];
-    return this.readInSteps(t, sql, args);
+          AND NOT (r.kind = 'res' AND (${asked})))`);
+      args.push(...pidArgs, t.deviceId, t.streamId, startSeq, t.endSeq, key, ...this.files().map(() => startSeq));
+      // The replies after the turn can lie in either file. One walk of this file's requests feeds the lookup of both, so a
+      // large turn is not walked once more for each file.
+      const late = this.files()
+        .map((g) => `SELECT '${g}' AS src, late.seq AS seq, length(late.body) AS bytes FROM requests
+          CROSS JOIN ${g}.device_capture_rows late INDEXED BY device_capture_rows_ex ON late.device_id = ? AND late.stream_id = ? AND late.ex = requests.ex
+          WHERE late.kind = 'res' AND late.seq > ?`)
+        .join(" UNION ALL ");
+      parts.push(`SELECT * FROM (${pids ? `${pids.trimEnd()}, ` : "WITH "}requests(ex) AS MATERIALIZED (SELECT q.ex FROM ${from("q")}
+        WHERE q.device_id = ? AND q.stream_id = ? AND q.kind = 'req' AND q.seq > ? AND q.seq <= ? AND ${where("q")}) ${late})`);
+      args.push(...pidArgs, t.deviceId, t.streamId, startSeq, t.endSeq, key, ...this.files().flatMap(() => [t.deviceId, t.streamId, t.endSeq]));
+    }
+    return this.readInSteps(t, this.oneRowEach(parts), args);
+  }
+
+  /** The list of `readInSteps` over the files: one row for each number, the copy of the write file when both hold it. */
+  private oneRowEach(parts: string[]): string {
+    const all = parts.join(" UNION ALL ");
+    return this.attached ? `SELECT MIN(src) AS src, seq, bytes FROM (${all}) GROUP BY seq ORDER BY seq` : `SELECT src, seq, bytes FROM (${all}) ORDER BY seq`;
   }
 
   /**
@@ -1239,18 +1715,24 @@ export class DeviceCaptureStore {
     const marks = exchanges.map(() => "?").join(", ");
     const keyed = t.agentKey ? "agent_key = ?" : "agent_key IS NULL AND pid IS ?";
     // Without the hint SQLite walks the key's whole stream up to `upToSeq` to skip the ORDER BY sort.
-    const sql = `SELECT 'main' AS src, seq, length(body) AS bytes FROM device_capture_rows INDEXED BY device_capture_rows_ex WHERE device_id = ? AND stream_id = ? AND seq <= ? AND ex IN (${marks}) AND ${keyed} ORDER BY seq`;
-    return this.readInSteps(t, sql, [t.deviceId, t.streamId, upToSeq, ...exchanges, t.agentKey ? t.agentKey : t.pid]);
+    const parts = this.files().map((f) => `SELECT '${f}' AS src, seq, length(body) AS bytes FROM ${f}.device_capture_rows INDEXED BY device_capture_rows_ex WHERE device_id = ? AND stream_id = ? AND seq <= ? AND ex IN (${marks}) AND ${keyed}`);
+    return this.readInSteps(t, this.oneRowEach(parts), this.files().flatMap(() => [t.deviceId, t.streamId, upToSeq, ...exchanges, t.agentKey ? t.agentKey : t.pid]));
   }
 
-  markComplete(t: TurnRecord, startSeq: number): void {
-    this.db.prepare(`UPDATE device_capture_turns SET complete = 1, start_seq = ?, langfuse_done = 0 WHERE ${TURN}`).run(startSeq, t.deviceId, t.streamId, t.turnId);
+  /** Returns the `rev` of the completed turn. */
+  markComplete(t: TurnRecord, startSeq: number): number {
+    const moved = this.move(t);
+    const res = this.db.prepare(`UPDATE device_capture_turns SET complete = 1, start_seq = ?, langfuse_done = 0 WHERE ${TURN}`).run(startSeq, t.deviceId, t.streamId, t.turnId);
+    if (moved !== null) changedOne(res.changes);
     this.changed.push({ userId: t.userId, sessionId: t.sessionId, agentKey: t.agentKey, endedAt: t.endedAt });
+    return moved ?? t.rev;
   }
 
   /** A turn whose rows never arrived is complete but empty: nothing to write to L0 or to send to Langfuse. */
   private markNotRecorded(t: TurnRecord, startSeq: number): void {
-    this.db.prepare(`UPDATE device_capture_turns SET complete = 1, start_seq = ?, recorded = 0, timeline_done = 1, l0_done = 1, langfuse_done = 1 WHERE ${TURN}`).run(startSeq, t.deviceId, t.streamId, t.turnId);
+    const moved = this.move(t);
+    const res = this.db.prepare(`UPDATE device_capture_turns SET complete = 1, start_seq = ?, recorded = 0, timeline_done = 1, l0_done = 1, langfuse_done = 1 WHERE ${TURN}`).run(startSeq, t.deviceId, t.streamId, t.turnId);
+    if (moved !== null) changedOne(res.changes);
   }
 
   turnsWithoutLangfuse(limit: number, now: number): TurnRecord[] {
@@ -1259,25 +1741,31 @@ export class DeviceCaptureStore {
 
   /** Marks the turn sent unless a late reply reopened it since `t` was read. */
   setLangfuseDone(t: TurnRecord): void {
-    this.db.prepare(`UPDATE device_capture_turns SET langfuse_done = 1 WHERE ${TURN} AND rev = ?`).run(t.deviceId, t.streamId, t.turnId, t.rev);
+    this.mark(t, (moved) => void this.db.prepare(`UPDATE device_capture_turns SET langfuse_done = 1 WHERE ${TURN} AND rev = ?`).run(t.deviceId, t.streamId, t.turnId, t.rev + Number(moved)));
   }
 
   /** Langfuse could not be reached: the turn waits until `nextAt` and no try is counted. A turn reopened since `t` was read does not wait. */
   deferLangfuse(t: TurnRecord, nextAt: number): void {
-    this.db.prepare(`UPDATE device_capture_turns SET langfuse_next_at = ? WHERE ${TURN} AND rev = ?`).run(nextAt, t.deviceId, t.streamId, t.turnId, t.rev);
+    this.mark(t, (moved) => void this.db.prepare(`UPDATE device_capture_turns SET langfuse_next_at = ? WHERE ${TURN} AND rev = ?`).run(nextAt, t.deviceId, t.streamId, t.turnId, t.rev + Number(moved)));
   }
 
   /** Langfuse refused the turn: counts one try and returns the tries so far. A refusal of a revision a late reply replaced counts nothing. */
   addLangfuseTry(t: TurnRecord): number {
-    // The last refusal ends the turn in place: `langfuse_failed` reads as done for the turns behind it.
-    this.db.prepare(`UPDATE device_capture_turns SET langfuse_tries = langfuse_tries + 1, langfuse_failed = CASE WHEN langfuse_tries + 1 >= ? THEN 1 ELSE 0 END WHERE ${TURN} AND rev = ?`).run(LANGFUSE_MAX_TRIES, t.deviceId, t.streamId, t.turnId, t.rev);
-    const r = this.db.prepare(`SELECT langfuse_tries AS n FROM device_capture_turns WHERE ${TURN}`).get(t.deviceId, t.streamId, t.turnId) as { n: number } | undefined;
-    return r?.n ?? LANGFUSE_MAX_TRIES;
+    let tries = LANGFUSE_MAX_TRIES;
+    this.mark(t, (moved) => {
+      // The wait after a try is marked for the same read of the turn, so `t` takes the `rev` that the move gave it.
+      if (moved) t.rev += 1;
+      // The last refusal ends the turn in place: `langfuse_failed` reads as done for the turns behind it.
+      this.db.prepare(`UPDATE device_capture_turns SET langfuse_tries = langfuse_tries + 1, langfuse_failed = CASE WHEN langfuse_tries + 1 >= ? THEN 1 ELSE 0 END WHERE ${TURN} AND rev = ?`).run(LANGFUSE_MAX_TRIES, t.deviceId, t.streamId, t.turnId, t.rev);
+      const r = this.db.prepare(`SELECT langfuse_tries AS n FROM device_capture_turns WHERE ${TURN}`).get(t.deviceId, t.streamId, t.turnId) as { n: number } | undefined;
+      tries = r?.n ?? LANGFUSE_MAX_TRIES;
+    });
+    return tries;
   }
 
   /** True when the L0 of the turn is written. */
   isL0Done(t: TurnRecord): boolean {
-    const r = this.db.prepare(`SELECT l0_done FROM device_capture_turns WHERE ${TURN}`).get(t.deviceId, t.streamId, t.turnId) as { l0_done: number } | undefined;
+    const r = this.db.prepare(`SELECT l0_done FROM ${this.fileOfTurn(t)}.device_capture_turns WHERE ${TURN}`).get(t.deviceId, t.streamId, t.turnId) as { l0_done: number } | undefined;
     return !!r?.l0_done;
   }
 
@@ -1287,13 +1775,16 @@ export class DeviceCaptureStore {
 
   /** The turn as it is stored now, or null when it is gone. */
   turnOfKey(t: TurnRecord): TurnRecord | null {
-    const r = this.db.prepare(`SELECT * FROM device_capture_turns WHERE ${TURN}`).get(t.deviceId, t.streamId, t.turnId) as Record<string, unknown> | undefined;
+    const r = this.db.prepare(`SELECT * FROM ${this.fileOfTurn(t)}.device_capture_turns WHERE ${TURN}`).get(t.deviceId, t.streamId, t.turnId) as Record<string, unknown> | undefined;
     return r ? this.turnOf(r) : null;
   }
 
   /** The checked task and the team of the turn; the step is done whatever they are, so the turn is not tried again. */
   setTaskAndTeam(t: TurnRecord, taskId: string | null, teamId: string | null): void {
-    this.db.prepare(`UPDATE device_capture_turns SET task_id = ?, team_id = ?, resolved = 1 WHERE ${TURN}`).run(taskId, teamId, t.deviceId, t.streamId, t.turnId);
+    this.mark(t, (moved) => {
+      const res = this.db.prepare(`UPDATE device_capture_turns SET task_id = ?, team_id = ?, resolved = 1 WHERE ${TURN}`).run(taskId, teamId, t.deviceId, t.streamId, t.turnId);
+      if (moved) changedOne(res.changes);
+    });
   }
 
   /**
@@ -1304,10 +1795,11 @@ export class DeviceCaptureStore {
    */
   setL0(t: TurnRecord, ids: string[], rounds = 0, o: { stale?: string[]; notice?: { teamId: string; agentId: string } } = {}): boolean {
     return this.tx(() => {
+      const rev = t.rev + Number(this.move(t) !== null);
       // The links go in even when the turn was reopened: the rows are written, and the removal of the turn finds them by their links.
       const ins = this.db.prepare("INSERT OR IGNORE INTO device_capture_turn_l0 (device_id, stream_id, turn_id, l0_id) VALUES (?, ?, ?, ?)");
       for (const id of ids) ins.run(t.deviceId, t.streamId, t.turnId, id);
-      const res = this.db.prepare(`UPDATE device_capture_turns SET l0_done = 1, l0_rounds = MAX(l0_rounds, ?) WHERE ${TURN} AND rev = ?`).run(rounds, t.deviceId, t.streamId, t.turnId, t.rev) as { changes: number | bigint };
+      const res = this.db.prepare(`UPDATE device_capture_turns SET l0_done = 1, l0_rounds = MAX(l0_rounds, ?) WHERE ${TURN} AND rev = ?`).run(rounds, t.deviceId, t.streamId, t.turnId, rev) as { changes: number | bigint };
       if (Number(res.changes) === 0) return false;
       const del = this.db.prepare("DELETE FROM device_capture_turn_l0 WHERE device_id = ? AND stream_id = ? AND turn_id = ? AND l0_id = ?");
       for (const id of o.stale ?? []) del.run(t.deviceId, t.streamId, t.turnId, id);
@@ -1328,19 +1820,26 @@ export class DeviceCaptureStore {
     let scope = "";
     if (o.after) (scope += " AND (o.device_id, o.stream_id) > (?, ?)", args.push(o.after.deviceId, o.after.streamId));
     if (o.stream) (scope += " AND o.device_id = ? AND o.stream_id = ?", args.push(o.stream.deviceId, o.stream.streamId));
-    const join = (a: string, t: string) => `JOIN device_capture_turns ${t} ON ${t}.device_id = ${a}.device_id AND ${t}.stream_id = ${a}.stream_id AND ${t}.turn_id = ${a}.turn_id`;
-    const sql = `SELECT o.*, t.session_id, t.user_id FROM device_capture_l1_outbox o ${join("o", "t")} WHERE o.sent = 0${scope}
-        AND NOT EXISTS (SELECT 1 FROM device_capture_l1_outbox q ${join("q", "u")} WHERE q.device_id = o.device_id AND q.stream_id = o.stream_id AND q.sent = 0
-          AND (u.end_seq, u.ended_at, u.turn_id, q.round_total) < (t.end_seq, t.ended_at, t.turn_id, o.round_total))
-        ORDER BY o.device_id, o.stream_id, t.end_seq, t.ended_at, t.turn_id, o.round_total LIMIT ?`;
-    return (this.db.prepare(sql).all(...args, o.stream ? 1 : limit) as Record<string, unknown>[]).map((r) => ({
+    const join = (f: File, a: string, t: string) => `${f}.device_capture_l1_outbox ${a} JOIN ${f}.device_capture_turns ${t} ON ${t}.device_id = ${a}.device_id AND ${t}.stream_id = ${a}.stream_id AND ${t}.turn_id = ${a}.turn_id`;
+    const current = (f: File, t: string) => (this.attached ? ` AND ${isCurrent(f, t)}` : "");
+    const earlier = this.files()
+      .map((f) => ` AND NOT EXISTS (SELECT 1 FROM ${join(f, "q", "u")} WHERE q.device_id = o.device_id AND q.stream_id = o.stream_id AND q.sent = 0${current(f, "u")}
+          AND (u.end_seq, u.ended_at, u.turn_id, q.round_total) < (t.end_seq, t.ended_at, t.turn_id, o.round_total))`)
+      .join("");
+    const sql = `${this.files()
+      .map((f) => `SELECT o.device_id AS device_id, o.stream_id AS stream_id, o.turn_id AS turn_id, o.round_total AS round_total, o.rounds, o.team_id, o.agent_id, t.session_id, t.user_id, t.end_seq AS end_seq, t.ended_at AS ended_at FROM ${join(f, "o", "t")} WHERE o.sent = 0${scope}${current(f, "t")}${earlier}`)
+      .join(" UNION ALL ")} ORDER BY device_id, stream_id, end_seq, ended_at, turn_id, round_total LIMIT ?`;
+    return (this.db.prepare(sql).all(...this.files().flatMap(() => args), o.stream ? 1 : limit) as Record<string, unknown>[]).map((r) => ({
       deviceId: String(r.device_id), streamId: String(r.stream_id), turnId: String(r.turn_id), sessionId: String(r.session_id), userId: String(r.user_id),
       teamId: String(r.team_id), agentId: String(r.agent_id), roundTotal: Number(r.round_total), rounds: Number(r.rounds),
     }));
   }
 
   markNoticeSent(n: NoticeRecord): void {
-    this.db.prepare("UPDATE device_capture_l1_outbox SET sent = 1 WHERE device_id = ? AND stream_id = ? AND turn_id = ? AND round_total = ?").run(n.deviceId, n.streamId, n.turnId, n.roundTotal);
+    this.mark(n, (moved) => {
+      const res = this.db.prepare("UPDATE device_capture_l1_outbox SET sent = 1 WHERE device_id = ? AND stream_id = ? AND turn_id = ? AND round_total = ?").run(n.deviceId, n.streamId, n.turnId, n.roundTotal);
+      if (moved) changedOne(res.changes);
+    });
   }
 
   // ── blocked heads ────────────────────────────────────────────────────────────────────────────
@@ -1373,9 +1872,8 @@ export class DeviceCaptureStore {
   /** The newest earlier turn of the same key that holds rows. */
   previousTurnOfKey(t: TurnRecord): TurnRecord | null {
     const keyed = t.agentKey ? "agent_key = ?" : "agent_key IS NULL AND pid IS ?";
-    const r = this.db
-      .prepare(`SELECT * FROM device_capture_turns WHERE device_id = ? AND stream_id = ? AND ${keyed} AND complete = 1 AND recorded = 1 AND end_seq < ? ORDER BY end_seq DESC LIMIT 1`)
-      .get(t.deviceId, t.streamId, t.agentKey ? t.agentKey : t.pid, t.endSeq) as Record<string, unknown> | undefined;
+    const q = this.turnSelect(`device_id = ? AND stream_id = ? AND ${keyed} AND complete = 1 AND recorded = 1 AND end_seq < ?`, [t.deviceId, t.streamId, t.agentKey ? t.agentKey : t.pid, t.endSeq]);
+    const r = this.db.prepare(`${q.sql} ORDER BY end_seq DESC LIMIT 1`).get(...q.args) as Record<string, unknown> | undefined;
     return r ? this.turnOf(r) : null;
   }
 
@@ -1384,14 +1882,14 @@ export class DeviceCaptureStore {
    * the index on (user, end time) bounds it and not the one that starts with (user, team).
    */
   sessionTurns(userId: string, sessionId: string, from: number, to: number): TurnRecord[] {
-    const sql = "SELECT * FROM device_capture_turns INDEXED BY device_capture_turns_user_ended WHERE user_id = ? AND ended_at >= ? AND ended_at <= ? AND session_id = ? AND complete = 1 ORDER BY ended_at, stream_id, end_seq";
-    return (this.db.prepare(sql).all(userId, from, to, sessionId) as Record<string, unknown>[]).map((r) => this.turnOf(r));
+    const q = this.turnSelect("user_id = ? AND ended_at >= ? AND ended_at <= ? AND session_id = ? AND complete = 1", [userId, from, to, sessionId], { index: "device_capture_turns_user_ended" });
+    return (this.db.prepare(`${q.sql} ORDER BY ended_at, stream_id, end_seq`).all(...q.args) as Record<string, unknown>[]).map((r) => this.turnOf(r));
   }
 
   /** The complete turns of one session that belong to one team, oldest first. The index on (user, team, end time) bounds it. */
   teamSessionTurns(userId: string, teamId: string, sessionId: string): TurnRecord[] {
-    const sql = "SELECT * FROM device_capture_turns INDEXED BY device_capture_turns_user_team WHERE user_id = ? AND team_id = ? AND session_id = ? AND complete = 1 ORDER BY ended_at, stream_id, end_seq";
-    return (this.db.prepare(sql).all(userId, teamId, sessionId) as Record<string, unknown>[]).map((r) => this.turnOf(r));
+    const q = this.turnSelect("user_id = ? AND team_id = ? AND session_id = ? AND complete = 1", [userId, teamId, sessionId], { index: "device_capture_turns_user_team" });
+    return (this.db.prepare(`${q.sql} ORDER BY ended_at, stream_id, end_seq`).all(...q.args) as Record<string, unknown>[]).map((r) => this.turnOf(r));
   }
 
   /**
@@ -1399,14 +1897,14 @@ export class DeviceCaptureStore {
    * session, so it walks the user's turns from the oldest and stops at the first one of the session.
    */
   firstSessionTurnEnd(userId: string, sessionId: string, before: number): number | null {
-    const sql = "SELECT ended_at FROM device_capture_turns INDEXED BY device_capture_turns_user_ended WHERE user_id = ? AND ended_at < ? AND session_id = ? ORDER BY ended_at LIMIT 1";
-    const r = this.db.prepare(sql).get(userId, before, sessionId) as { ended_at: number } | undefined;
+    const q = this.turnSelect("user_id = ? AND ended_at < ? AND session_id = ?", [userId, before, sessionId], { columns: "ended_at", index: "device_capture_turns_user_ended" });
+    const r = this.db.prepare(`${q.sql} ORDER BY ended_at LIMIT 1`).get(...q.args) as { ended_at: number } | undefined;
     return r ? Number(r.ended_at) : null;
   }
 
   /** The items of a turn in order. */
   itemsOf(t: Pick<TurnRecord, "deviceId" | "streamId" | "turnId">): TimelineItem[] {
-    return (this.db.prepare("SELECT item FROM device_capture_items WHERE device_id = ? AND stream_id = ? AND turn_id = ? ORDER BY idx").all(t.deviceId, t.streamId, t.turnId) as { item: string }[]).map((r) => JSON.parse(r.item) as TimelineItem);
+    return (this.db.prepare(`SELECT item FROM ${this.fileOfTurn(t)}.device_capture_items WHERE device_id = ? AND stream_id = ? AND turn_id = ? ORDER BY idx`).all(t.deviceId, t.streamId, t.turnId) as { item: string }[]).map((r) => JSON.parse(r.item) as TimelineItem);
   }
 
   private replaceItems(t: TurnRecord, items: TimelineItem[]): void {
@@ -1432,11 +1930,14 @@ export class DeviceCaptureStore {
     const writes = since === null ? [] : [{ turn: t, loads }, ...(previous ? [{ turn: previous.turn, loads: previous.loads ?? [] }] : [])]
       .map((w) => ({ turn: w.turn, loads: w.loads.length > 0 && this.firstSessionTurnEnd(w.turn.userId, w.turn.sessionId, since) !== null ? [] : w.loads }));
     return this.tx(() => {
+      const rev = t.rev + Number(this.move(t) !== null);
       if (!this.hasTurn(t)) return undefined;
+      if (previous) this.move(previous.turn);
       this.replaceItems(t, items);
       const keptPrevious = previous && this.hasTurn(previous.turn);
       if (keptPrevious) this.replaceItems(previous.turn, previous.items);
-      this.db.prepare(`UPDATE device_capture_turns SET timeline_done = 1 WHERE ${TURN} AND rev = ?`).run(t.deviceId, t.streamId, t.turnId, t.rev);
+      if (this.sessions) this.sessionsTimeline?.(t, items);
+      this.db.prepare(`UPDATE device_capture_turns SET timeline_done = 1 WHERE ${TURN} AND rev = ?`).run(t.deviceId, t.streamId, t.turnId, rev);
       if (writes.length === 0) return undefined;
       this.db.exec("SAVEPOINT skill_loads");
       let failure: string | undefined;
@@ -1496,14 +1997,14 @@ export class DeviceCaptureStore {
     const scoped = scopeCondition(filter.scope ?? READ_ALL);
     where.push(scoped.sql);
     args.push(...scoped.args);
-    return (this.db.prepare(`SELECT * FROM device_capture_turns WHERE ${where.join(" AND ")} ORDER BY ended_at DESC LIMIT ? OFFSET ?`).all(...args, limit, offset) as Record<string, unknown>[]).map((r) => this.turnOf(r));
+    const q = this.turnSelect(where.join(" AND "), args);
+    return (this.db.prepare(`${q.sql} ORDER BY ended_at DESC LIMIT ? OFFSET ?`).all(...q.args, limit, offset) as Record<string, unknown>[]).map((r) => this.turnOf(r));
   }
 
   /** The teams of a user's turns (a turn with no team has none), or only those of turns with this checked task. */
   teamIdsOf(userId: string, taskId?: string): string[] {
-    const rows = taskId
-      ? this.db.prepare("SELECT DISTINCT team_id FROM device_capture_turns WHERE user_id = ? AND task_id = ? AND team_id IS NOT NULL").all(userId, taskId)
-      : this.db.prepare("SELECT DISTINCT team_id FROM device_capture_turns WHERE user_id = ? AND team_id IS NOT NULL").all(userId);
+    const q = this.turnSelect(`user_id = ?${taskId ? " AND task_id = ?" : ""} AND team_id IS NOT NULL`, taskId ? [userId, taskId] : [userId], { columns: "team_id" });
+    const rows = this.db.prepare(`SELECT DISTINCT team_id FROM (${q.sql})`).all(...q.args);
     return (rows as { team_id: string }[]).map((r) => r.team_id);
   }
 
@@ -1515,7 +2016,8 @@ export class DeviceCaptureStore {
 
   oldestTurnAt(userId: string, scope: ReadScope = READ_ALL): number | null {
     const scoped = scopeCondition(scope);
-    const r = this.db.prepare(`SELECT MIN(ended_at) AS m FROM device_capture_turns WHERE user_id = ? AND complete = 1 AND ${scoped.sql}`).get(userId, ...scoped.args) as { m: number | null };
+    const q = this.turnSelect(`user_id = ? AND complete = 1 AND ${scoped.sql}`, [userId, ...scoped.args], { columns: "MIN(ended_at) AS m" });
+    const r = this.db.prepare(`SELECT MIN(m) AS m FROM (${q.sql})`).get(...q.args) as { m: number | null };
     return r.m;
   }
 
@@ -1531,7 +2033,7 @@ export class DeviceCaptureStore {
   // ── removal of a turn ────────────────────────────────────────────────────────────────────────
 
   l0IdsOfTurn(t: TurnRecord): string[] {
-    return (this.db.prepare("SELECT l0_id FROM device_capture_turn_l0 WHERE device_id = ? AND stream_id = ? AND turn_id = ?").all(t.deviceId, t.streamId, t.turnId) as { l0_id: string }[]).map((r) => r.l0_id);
+    return (this.db.prepare(`SELECT l0_id FROM ${this.fileOfTurn(t)}.device_capture_turn_l0 WHERE device_id = ? AND stream_id = ? AND turn_id = ?`).all(t.deviceId, t.streamId, t.turnId) as { l0_id: string }[]).map((r) => r.l0_id);
   }
 
   /** The turn, its rows, its items, its L0 links, in one transaction. The L0 rows themselves are the caller's, and go first. */
