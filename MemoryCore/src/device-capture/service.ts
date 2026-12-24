@@ -171,7 +171,7 @@ const MAX_GIT_VALUE = 2048;
 const BLOB_PARTS_MAX = 10_000_000;
 const GIT_SHA = /^[0-9a-f]{40,64}$/;
 const MAX_GIT_PATH = 4096;
-/** Staged chunks deleted per statement while a blob is cleared, so no single delete holds the loop for long. */
+/** Staged chunks deleted per statement while a blob is cleared or old parts are removed, so no single delete holds the loop for long. */
 const CLEAR_STEP = 16;
 /** At most this many missing chunk indexes are named in one answer. */
 const MISSING_LISTED = 1000;
@@ -328,6 +328,8 @@ export class DeviceCaptureService {
   /** Turns whose L0 is being written now: a second writer (an upload, the retry tick) skips them. */
   private readonly inFlight = new Set<string>();
   private tickTimer: NodeJS.Timeout | undefined;
+  /** Set by `stop`: work that runs in steps ends before its next one, as the store is closed after. */
+  private stopped = false;
   /** When each blocked stream and step was last logged (memory only: a restart logs the block again once). */
   private readonly blockLogged = new Map<string, number>();
   /** The pass that runs now: a second ask joins it instead of starting another. */
@@ -711,6 +713,8 @@ export class DeviceCaptureService {
     const { store } = this.d;
     const report: { sha256: string; missing?: number[]; restart?: true }[] = [];
     for (const b of blobs) {
+      // A batch can name thousands of blobs: other work runs between two of them. The lock of the stream holds its parts and batches back.
+      await new Promise<void>((r) => setImmediate(r));
       if (store.hasGitBlob(b.sha256)) continue;
       const s = store.gitBlobStaged(id, stream, b, MISSING_LISTED);
       if (s.bad > 0) {
@@ -738,9 +742,12 @@ export class DeviceCaptureService {
         await new Promise<void>((r) => setImmediate(r));
       }
     } else {
+      const chunk = store.gitBlobReader(id, stream, ref.sha256);
       for (let idx = 0; idx < ref.total; idx++) {
-        const part = store.gitBlobPart(id, stream, ref.sha256, idx);
-        if (part !== undefined) pieces.push(Buffer.from(part, "base64"));
+        const part = chunk(idx);
+        // A chunk that is gone leaves the manifest short, which the check below refuses.
+        if (part === undefined) break;
+        pieces.push(Buffer.from(part, "base64"));
         await new Promise<void>((r) => setImmediate(r));
       }
     }
@@ -797,8 +804,9 @@ export class DeviceCaptureService {
     const hash = createHash("sha256");
     let off = 0;
     let ok = true;
+    const chunk = store.gitBlobReader(id, stream, ref.sha256);
     for (let idx = 0; idx < ref.total && ok; idx++) {
-      const part = store.gitBlobPart(id, stream, ref.sha256, idx);
+      const part = chunk(idx);
       const bytes = part === undefined ? undefined : Buffer.from(part, "base64");
       if (!bytes || bytes.length === 0) {
         ok = false;
@@ -1329,14 +1337,24 @@ export class DeviceCaptureService {
    * deleted by age.
    */
   async runRetention(): Promise<{ parts: number; ok: boolean }> {
+    // One cutoff for the whole run: a part that arrives between two steps is not old.
+    const cutoff = this.d.now() - PART_TTL_MS;
+    let parts = 0;
+    let ok = true;
     try {
-      const parts = this.d.store.deletePartsBefore(this.d.now() - PART_TTL_MS);
-      if (parts > 0) this.d.log.info(`device-capture: dropped ${parts} staged parts that no batch used`);
-      return { parts, ok: true };
+      // A few at a time with other work in between, as a blob is cleared; what a stop leaves goes at the next start.
+      while (!this.stopped) {
+        const removed = this.d.store.deletePartsBeforeStep(cutoff, CLEAR_STEP);
+        if (removed === 0) break;
+        parts += removed;
+        await new Promise<void>((r) => setImmediate(r));
+      }
     } catch (error) {
       this.d.log.warn(`device-capture: cleanup of staged parts failed (${(error as Error).name}); it runs again at the next step`);
-      return { parts: 0, ok: false };
+      ok = false;
     }
+    if (parts > 0) this.d.log.info(`device-capture: dropped ${parts} staged parts that no batch used`);
+    return { parts, ok };
   }
 
   /** The staged-part cleanup once at start and then every `everyMs` (a day); also finishes L0 that waited for an identity. */
@@ -1351,6 +1369,7 @@ export class DeviceCaptureService {
   }
 
   stop(): void {
+    this.stopped = true;
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
     if (this.tickTimer) clearInterval(this.tickTimer);
