@@ -1342,13 +1342,14 @@ describe("team catalog member requests", () => {
     h = createSkillHarness();
     const d = reqDeps();
     const request = await submit(d);
-    const origRead = h.resources.readResource.bind(h.resources);
+    const resources = (h.core as unknown as { resources: SkillResourceStore }).resources;
+    const origRead = resources.readResource.bind(resources);
     let releaseRead!: () => void;
     let firstReadStarted!: () => void;
     const started = new Promise<void>((resolve) => { firstReadStarted = resolve; });
     const gate = new Promise<void>((resolve) => { releaseRead = resolve; });
     let paused = false;
-    vi.spyOn(h.resources, "readResource").mockImplementation(async (...args) => {
+    vi.spyOn(resources, "readResource").mockImplementation(async (...args) => {
       if (!paused) {
         paused = true;
         firstReadStarted();
