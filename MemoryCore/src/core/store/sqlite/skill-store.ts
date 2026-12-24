@@ -26,6 +26,7 @@ import {
   LOCAL_SKILL_INVENTORY_DDL,
   TEAM_CATALOG_DDL,
   TEAM_CATALOG_ADDED_COLUMNS,
+  TEAM_CATALOG_SOURCE_COLUMNS,
   TEAM_CATALOG_REQUESTS_DDL,
   TEAM_CATALOG_REQUEST_ADDED_COLUMNS,
   TEAM_CATALOG_VERSIONS_DDL,
@@ -72,6 +73,8 @@ import {
   type TeamCatalogRequestRecord,
   type TeamCatalogRequestStatus,
   type TeamCatalogRequestTransition,
+  teamCatalogSource,
+  type TeamCatalogSource,
   type TeamCatalogStore,
   type TeamCatalogVersionRecord,
   type TeamCatalogVersionSummary,
@@ -296,6 +299,9 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
     this.addMissingColumns("team_catalog_requests", TEAM_CATALOG_REQUEST_ADDED_COLUMNS);
     this.db.exec(TEAM_CATALOG_VERSIONS_DDL);
     this.backfillTeamCatalogVersions();
+    for (const table of ["team_catalog_items", "team_catalog_requests", "team_catalog_versions"]) {
+      this.addMissingColumns(table, TEAM_CATALOG_SOURCE_COLUMNS);
+    }
     this.db.exec(LOCAL_SKILL_USAGE_DDL);
     this.addMissingColumns("local_skill_usage_events", LOCAL_SKILL_USAGE_ADDED_COLUMNS);
     this.db.exec(SKILL_COPIES_DDL);
@@ -1265,11 +1271,12 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
     if (!this.writeTeamCatalogItemRow(row, baseVersion)) return false;
     this.db.prepare(
       `INSERT INTO team_catalog_versions (${TEAM_CATALOG_VERSION_COLUMNS})
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       row.item_id, row.team_id, row.kind, row.name, row.version, row.content_hash, row.file_count,
       row.total_bytes, JSON.stringify(row.files), row.description, row.note, row.updated_by,
       row.approved_by, history.request_id, history.changes === null ? null : JSON.stringify(history.changes), row.updated_at_ms,
+      row.upstream_url, row.upstream_path, row.upstream_commit, row.upstream_entry,
     );
     return true;
   }
@@ -1285,7 +1292,8 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
       const updated = this.db.prepare(
         `UPDATE team_catalog_items
             SET description=?, version=?, content_hash=?, file_count=?, total_bytes=?,
-                manifest_json=?, updated_by=?, approved_by=?, note=?, updated_at_ms=?
+                manifest_json=?, updated_by=?, approved_by=?, note=?, updated_at_ms=?,
+                upstream_url=?, upstream_path=?, upstream_commit=?, upstream_entry=?
           WHERE team_id=? AND kind=? AND name=? AND version=?`,
       ).run(
         row.description,
@@ -1298,6 +1306,10 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
         row.approved_by,
         row.note,
         row.updated_at_ms,
+        row.upstream_url,
+        row.upstream_path,
+        row.upstream_commit,
+        row.upstream_entry,
         row.team_id,
         row.kind,
         row.name,
@@ -1309,7 +1321,7 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
       `INSERT INTO team_catalog_items (
          ${TEAM_CATALOG_ITEM_COLUMNS}
        )
-       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
         WHERE NOT EXISTS (
           SELECT 1 FROM team_catalog_items WHERE team_id=? AND kind=? AND name=?
         )
@@ -1332,6 +1344,10 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
       row.note,
       row.created_at_ms,
       row.updated_at_ms,
+      row.upstream_url,
+      row.upstream_path,
+      row.upstream_commit,
+      row.upstream_entry,
       row.team_id,
       row.kind,
       row.name,
@@ -1435,12 +1451,13 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
       ).run(row.submitted_by, row.submitted_at_ms, row.team_id, row.kind, row.name, row.submitted_by);
       this.db.prepare(
         `INSERT INTO team_catalog_requests (${TEAM_CATALOG_REQUEST_COLUMNS})
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         row.request_id, row.team_id, row.kind, row.name, row.description, row.content_hash,
         row.file_count, row.total_bytes, JSON.stringify(row.files), row.base_version, row.note,
         row.submitted_by, row.submitted_at_ms, row.status, row.decided_by, row.decided_at_ms,
         row.reject_reason, row.result_version,
+        row.upstream_url, row.upstream_path, row.upstream_commit, row.upstream_entry,
       );
       return { ok: true, replaced: previous.map((entry) => entry.request_id) };
     });
@@ -1462,10 +1479,12 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
         const wrote = input.advance
           ? this.writeTeamCatalogRow(input.item, Number(reqRow.base_version), input)
           : (this.db.prepare(
-            `UPDATE team_catalog_items SET updated_by=?, approved_by=?, updated_at_ms=?
+            `UPDATE team_catalog_items SET updated_by=?, approved_by=?, updated_at_ms=?,
+                upstream_url=?, upstream_path=?, upstream_commit=?, upstream_entry=?
               WHERE item_id=? AND version=?`,
           ).run(
             input.item.updated_by, input.item.approved_by, input.item.updated_at_ms,
+            input.item.upstream_url, input.item.upstream_path, input.item.upstream_commit, input.item.upstream_entry,
             input.item.item_id, input.item.version,
           ).changes ?? 0) > 0;
         if (!wrote) throw new ApprovalConflict();
@@ -1663,12 +1682,14 @@ function toSkillCopyRecord({ manifest_json, ...row }: SkillCopyRowRaw): SkillCop
 class ApprovalConflict extends Error {}
 
 const TEAM_CATALOG_ITEM_COLUMNS = `item_id, team_id, kind, name, description, version, content_hash, file_count,
-  total_bytes, manifest_json, updated_by, approved_by, note, created_at_ms, updated_at_ms`;
+  total_bytes, manifest_json, updated_by, approved_by, note, created_at_ms, updated_at_ms,
+  upstream_url, upstream_path, upstream_commit, upstream_entry`;
 
 const TEAM_CATALOG_VERSION_COLUMNS = `item_id, team_id, kind, name, version, content_hash, file_count, total_bytes,
-  manifest_json, description, note, updated_by, approved_by, request_id, changes_json, created_at_ms`;
+  manifest_json, description, note, updated_by, approved_by, request_id, changes_json, created_at_ms,
+  upstream_url, upstream_path, upstream_commit, upstream_entry`;
 
-interface TeamCatalogVersionRowRaw {
+interface TeamCatalogVersionRowRaw extends TeamCatalogSource {
   item_id: string;
   team_id: string;
   kind: string;
@@ -1704,10 +1725,11 @@ function toTeamCatalogVersionSummary(row: TeamCatalogVersionRowRaw): TeamCatalog
     request_id: row.request_id ?? null,
     changes: row.changes_json === null ? null : (JSON.parse(row.changes_json) as TeamCatalogFileChange[]),
     created_at_ms: Number(row.created_at_ms),
+    ...teamCatalogSource(row),
   };
 }
 
-interface TeamCatalogRowRaw {
+interface TeamCatalogRowRaw extends TeamCatalogSource {
   item_id: string;
   team_id: string;
   kind: string;
@@ -1742,6 +1764,7 @@ function toTeamCatalogRecord(row: TeamCatalogRowRaw): TeamCatalogRecord {
     created_at_ms: Number(row.created_at_ms),
     updated_at_ms: Number(row.updated_at_ms),
     files: parseCatalogManifest(row.manifest_json),
+    ...teamCatalogSource(row),
   };
 }
 
@@ -1760,9 +1783,9 @@ function parseCatalogManifest(json: string): TeamCatalogRecord["files"] {
 
 const TEAM_CATALOG_REQUEST_COLUMNS = `request_id, team_id, kind, name, description, content_hash, file_count,
   total_bytes, manifest_json, base_version, note, submitted_by, submitted_at_ms, status, decided_by,
-  decided_at_ms, reject_reason, result_version`;
+  decided_at_ms, reject_reason, result_version, upstream_url, upstream_path, upstream_commit, upstream_entry`;
 
-interface TeamCatalogRequestRowRaw {
+interface TeamCatalogRequestRowRaw extends TeamCatalogSource {
   request_id: string;
   team_id: string;
   kind: string;
@@ -1804,5 +1827,6 @@ function toTeamCatalogRequestRecord(row: TeamCatalogRequestRowRaw): TeamCatalogR
     reject_reason: row.reject_reason ?? null,
     result_version: nullableNumber(row.result_version),
     files: parseCatalogManifest(row.manifest_json),
+    ...teamCatalogSource(row),
   };
 }

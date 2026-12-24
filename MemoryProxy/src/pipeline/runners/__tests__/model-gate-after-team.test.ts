@@ -91,7 +91,7 @@ function prime(rows: InstanceUpstreamRow[], accounts: PoolAccount[]): void {
 
 /** Session init that registers the session in `team`, as the real state machine does. */
 const registersIn = (agentSource: string, sessionId: string, team: string) => async (): Promise<unknown> => {
-  await registerPoolTestSession(agentSource, sessionId, team);
+  await registerPoolTestSession(SPACE, agentSource, sessionId, team);
   return {
     proceed: true, response: null, wentThroughStateMachine: true,
     initResult: {
@@ -478,7 +478,7 @@ describe("WorkBuddy runner: model gate and model source after the team settles",
   it("a pool source of a registered session team is gated by the pricing table", async () => {
     setup(["team-a"]);
     prime([defaultRow(["workbuddy"]), source("team-a")], [account(source("team-a"))]);
-    await registerPoolTestSession("codex", SESSION, "team-a");
+    await registerPoolTestSession(SPACE, "codex", SESSION, "team-a");
     orchestrate.mockImplementation(async () => ({
       proceed: true, response: null, wentThroughStateMachine: false,
       initResult: { intercepted: false, bypassed: false, justRegistered: false,

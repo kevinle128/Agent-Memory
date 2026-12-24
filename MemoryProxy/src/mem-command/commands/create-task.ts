@@ -79,6 +79,7 @@ export async function executeCreateTask(ctx: MemCommandContext): Promise<MemComm
   // ── confirm 分支 ────────────────────────────────────────────────────────
   if (subcommand === "confirm") {
     const result = await confirmPendingTaskAction({
+      userId: ctx.userId,
       sessionKey: ctx.sessionKey,
       agentSource: ctx.agentSource,
       config: ctx.config,
@@ -124,6 +125,7 @@ export async function executeCreateTask(ctx: MemCommandContext): Promise<MemComm
   // ── cancel 分支 ─────────────────────────────────────────────────────────
   if (subcommand === "cancel") {
     const result = await cancelPendingTaskAction({
+      userId: ctx.userId,
       sessionKey: ctx.sessionKey,
       agentSource: ctx.agentSource,
       config: ctx.config,
@@ -156,6 +158,7 @@ export async function executeCreateTask(ctx: MemCommandContext): Promise<MemComm
   }
 
   const result = await createTaskFromSession({
+    userId: ctx.userId,
     sessionKey: ctx.sessionKey,
     agentSource: ctx.agentSource,
     config: ctx.config,

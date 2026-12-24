@@ -83,7 +83,7 @@ describe.each(flows)("session init ($name)", ({ key, run }) => {
 
     expect(ensureCalls).toEqual([{ panelBaseUrl: PANEL, teamId: "tm-1" }]);
     expect(result.bypassed).not.toBe(true);
-    expect(getSessionStore().get(key)).toMatchObject({
+    expect(getSessionStore().getForLastUser(key)?.state).toMatchObject({
       status: "initialized",
       sessionInfo: { agent_id: "agt-new", team_id: "tm-1" },
     });
@@ -94,7 +94,7 @@ describe.each(flows)("session init ($name)", ({ key, run }) => {
     await run(fakeClient(), config());
 
     expect(ensureCalls).toHaveLength(0);
-    expect(getSessionStore().get(key)).toMatchObject({ sessionInfo: { agent_id: "agt-own" } });
+    expect(getSessionStore().getForLastUser(key)?.state).toMatchObject({ sessionInfo: { agent_id: "agt-own" } });
   });
 
   it("bypasses as before when the Panel is unreachable", async () => {
@@ -105,7 +105,7 @@ describe.each(flows)("session init ($name)", ({ key, run }) => {
 
     expect(ensureCalls).toHaveLength(1);
     expect(result.bypassed).toBe(true);
-    expect(getSessionStore().get(key)).toMatchObject({ status: "initialized", bypassed: true });
+    expect(getSessionStore().getForLastUser(key)?.state).toMatchObject({ status: "initialized", bypassed: true });
   });
 
   it("bypasses without calling the Panel when panelBaseUrl is unset", async () => {
@@ -130,7 +130,7 @@ describe.each(flows)("session init ($name)", ({ key, run }) => {
     expect(first.intercepted).toBe(true);
     expect(ensureCalls).toHaveLength(0);
 
-    const state = store.get(key)!;
+    const state = store.getForLastUser(key)!.state;
     expect(state.status).toBe("pending_team_select");
     // Answer the team question the way each client's form does: by the team name.
     const answer = [{ role: "user", content: "tm-2" }];
@@ -162,7 +162,7 @@ describe.each(["codex", "workbuddy", "codebuddy"])("preset team without an agent
     }
     expect(result.intercepted).toBe(false);
     expect(result.bypassed).not.toBe(true);
-    expect(getSessionStore().get(`${source}:s1`)).toMatchObject({
+    expect(getSessionStore().getForLastUser(`${source}:s1`)?.state).toMatchObject({
       status: "initialized",
       sessionInfo: { agent_id: "agt-new", team_id: "tm-1" },
     });
@@ -177,7 +177,7 @@ describe.each(["codex", "workbuddy", "codebuddy"])("preset team without an agent
 
     expect(result.intercepted).toBe(false);
     expect(result.bypassed).toBe(true);
-    expect(getSessionStore().get(`${source}:s1`)).toMatchObject({ status: "initialized", bypassed: true });
+    expect(getSessionStore().getForLastUser(`${source}:s1`)?.state).toMatchObject({ status: "initialized", bypassed: true });
   });
 });
 

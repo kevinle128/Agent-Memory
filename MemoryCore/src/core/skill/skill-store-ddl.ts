@@ -222,6 +222,17 @@ export const TEAM_CATALOG_ADDED_COLUMNS: ReadonlyArray<{ name: string; ddl: stri
 ];
 
 /**
+ * GitHub source of a plugin package, on the request, on the version and, as the current value, on the item.
+ * Core stores and returns these values and never opens the address.
+ */
+export const TEAM_CATALOG_SOURCE_COLUMNS: ReadonlyArray<{ name: string; ddl: string }> = [
+  { name: "upstream_url", ddl: "upstream_url TEXT" },
+  { name: "upstream_path", ddl: "upstream_path TEXT" },
+  { name: "upstream_commit", ddl: "upstream_commit TEXT" },
+  { name: "upstream_entry", ddl: "upstream_entry TEXT" },
+];
+
+/**
  * One row per version that Core created, so the version list keeps its note, people, time and
  * change list after the next publish overwrites team_catalog_items. changes_json is NULL on the row
  * that the first backfill wrote: history starts at the version present at rollout.

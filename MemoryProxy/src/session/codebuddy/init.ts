@@ -19,7 +19,7 @@ import type {
   TeamOption,
 } from "../types.js";
 import { DEFAULT_TASK_LABEL } from "../types.js";
-import { SessionStore } from "../store.js";
+import type { SessionStore, UserSessions } from "../store.js";
 import { buildSessionInfo } from "../registrar.js";
 import { injectSessionContextWithToggles } from "../context-injector.js";
 import type { MetadataClient } from "../../meta/client.js";
@@ -401,7 +401,7 @@ export async function completeRegistration(
   sessionKey: string,
   userId: string | null,
   config: SessionInitConfig,
-  store: SessionStore,
+  store: UserSessions,
   messages: MessageArr,
   metadataClient?: MetadataClient,
   userKey?: string,
@@ -551,7 +551,7 @@ async function advanceFromKnownTeamAuto(
   compositeKey: string,
   userId: string | null,
   config: SessionInitConfig,
-  store: SessionStore,
+  store: UserSessions,
   messages: MessageArr,
   reqCtx: SessionRequestContext,
   metadataClient: MetadataClient | undefined,
@@ -685,10 +685,12 @@ export async function handleSessionInit(
   agentSource: string = "codebuddy",
 ): Promise<SessionInitResult> {
   const compositeKey = `${agentSource}:${sessionKey}`;
-  const prevStatus = store.get(compositeKey)?.status ?? "uninitialized";
+  // Each read and write below goes to the sessions of this user.
+  const sessions = store.forUser(userId, spaceId);
+  const prevStatus = sessions.get(compositeKey)?.status ?? "uninitialized";
   try {
     const result = await handleSessionInitInner(
-      sessionKey, userId, messages, config, store, reqCtx,
+      sessionKey, userId, messages, config, sessions, reqCtx,
       metadataClient, userKey, spaceId, presetIdentity, agentSource,
     );
     // codex-only 后置增强：把最新 state 里的 codexPageIndex 塞进 formData,
@@ -696,7 +698,7 @@ export async function handleSessionInit(
     // handleSessionInitInner 内部所有 return { intercepted: true } 站点都
     // 不用逐个改。CB 客户端会忽略这些字段。
     if (agentSource === "codex" && result.intercepted && result.formData) {
-      const latest = store.get(compositeKey);
+      const latest = sessions.get(compositeKey);
       if (latest?.codexPageIndex) {
         result.formData = withCodexPageIndex(result.formData, latest.codexPageIndex);
       }
@@ -704,7 +706,7 @@ export async function handleSessionInit(
     return result;
   } finally {
     emitSessionInitTelemetryIfCompleted({
-      store,
+      store: sessions,
       compositeKey,
       prevStatus,
       agentSource,
@@ -717,7 +719,7 @@ async function handleSessionInitInner(
   userId: string | null,
   messages: MessageArr,
   config: SessionInitConfig,
-  store: SessionStore,
+  store: UserSessions,
   reqCtx: SessionRequestContext,
   metadataClient?: MetadataClient,
   userKey?: string,

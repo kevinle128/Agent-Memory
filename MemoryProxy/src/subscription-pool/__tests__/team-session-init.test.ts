@@ -69,7 +69,7 @@ const modelCalls = (calls: RecordedCall[]): RecordedCall[] =>
 
 /** The result of an init that registered the session in `team`, after it wrote the state. */
 async function registersIn(team: string): Promise<unknown> {
-  await registerPoolTestSession("claude-code", SESSION, team);
+  await registerPoolTestSession(SPACE, "claude-code", SESSION, team);
   return {
     proceed: true, response: null, wentThroughStateMachine: true,
     initResult: {
@@ -124,7 +124,7 @@ describe("team of a request while session init runs", () => {
     prime([accountOf("team-a"), accountOf("team-b")]);
     orchestrate.mockImplementation(async () => {
       const keyId = `claude-code:${SESSION}`;
-      await getSessionStore().set(keyId, {
+      await getSessionStore().forUser(POOL_TEST_USER, SPACE).set(keyId, {
         status: "initialized", keyId, startedAt: Date.now(), attemptCount: 0, userId: POOL_TEST_USER,
         bypassed: true, sessionInfo: null, selectedTeamId: "team-a",
       } as SessionInitState);
@@ -192,7 +192,7 @@ describe("team of a request while session init runs", () => {
 
   it("does not run the fallback again for a session that init already registered", async () => {
     prime([accountOf("team-a"), accountOf("team-b")]);
-    await registerPoolTestSession("claude-code", SESSION, "team-a");
+    await registerPoolTestSession(SPACE, "claude-code", SESSION, "team-a");
     orchestrate.mockResolvedValue({
       proceed: true, response: null, wentThroughStateMachine: false,
       initResult: {
@@ -241,7 +241,7 @@ describe("team of a request while session init runs", () => {
     it("a session whose team changed during init uses the new team in the same turn", async () => {
       primeCodex([codexAccountOf("team-a"), codexAccountOf("team-b")]);
       orchestrate.mockImplementation(async () => {
-        await registerPoolTestSession("codex", SESSION, "team-a");
+        await registerPoolTestSession(SPACE, "codex", SESSION, "team-a");
         return {
           proceed: true, response: null, wentThroughStateMachine: true,
           initResult: {

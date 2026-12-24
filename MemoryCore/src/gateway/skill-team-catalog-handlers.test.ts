@@ -2,6 +2,7 @@
  * Team catalog routes: package hash, zip or files, permissions, and sqlite rows.
  */
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -960,7 +961,7 @@ describe("team catalog member requests", () => {
         moved = true;
         const row = {
           item_id: "tcat-race", team_id: "team-1", kind: "plugin" as const, name: "tool", description: "", version: 1,
-          content_hash: "x", file_count: 0, total_bytes: 0, updated_by: "user-admin", approved_by: null, note: "",
+          content_hash: "x", file_count: 0, total_bytes: 0, updated_by: "user-admin", approved_by: null, note: "", upstream_url: null, upstream_path: null, upstream_commit: null, upstream_entry: null,
           created_at_ms: 1, updated_at_ms: 1, files: [],
         };
         expect(seedTeamCatalogRow(h!.db, h!.store, row, 0)).toBe(true);
@@ -1050,7 +1051,7 @@ describe("team catalog member requests", () => {
     }
     const row = {
       item_id: "tcat-legacy", team_id: "team-1", kind: "plugin" as const, name: "tool", description: "old", version: 1,
-      content_hash: "legacy", file_count: 2, total_bytes: 20, updated_by: "user-admin", approved_by: null, note: "",
+      content_hash: "legacy", file_count: 2, total_bytes: 20, updated_by: "user-admin", approved_by: null, note: "", upstream_url: null, upstream_path: null, upstream_commit: null, upstream_entry: null,
       created_at_ms: 1, updated_at_ms: 1,
       files: paths.map((path) => ({ path, size_bytes: 10, is_executable: path === paths[1] })),
     };
@@ -1190,6 +1191,151 @@ describe("team catalog member requests", () => {
       unchanged: false,
       item: { version: 2, description: "kept description" },
     });
+  });
+
+  const item = { team_id: "team-1", kind: "plugin", name: "tool" };
+  const noSource = { upstream_url: null, upstream_path: null, upstream_commit: null, upstream_entry: null };
+  const oldSource = {
+    upstream_url: "https://github.com/octo/plugins",
+    upstream_path: "plugins/tool",
+    upstream_commit: "a".repeat(40),
+    upstream_entry: "https://github.com/octo/marketplace#tool",
+  };
+  const newSource = {
+    upstream_url: "https://github.com/octo/moved",
+    upstream_path: "",
+    upstream_commit: "b".repeat(40),
+    upstream_entry: "https://github.com/octo/marketplace#tool-next",
+  };
+
+  async function approve(d: SkillRouterDeps, over: Record<string, unknown> = {}) {
+    const request = await submit(d, over);
+    const res = await handleTeamCatalogRequestApprove({ user_key: "key-admin", request_id: request.request_id }, auth, "r", d);
+    expect(res.code, JSON.stringify(res)).toBe(0);
+    return res.data as { item: Row; unchanged: boolean };
+  }
+
+  /** The source as every read route of the item shows it: item get, item list, newest version row. */
+  async function storedSources(d: SkillRouterDeps): Promise<Row[]> {
+    const got = await handleTeamCatalogGet({ user_key: "key-member", ...item }, auth, "r", d);
+    const listed = await handleTeamCatalogList({ user_key: "key-member", team_id: "team-1", kind: "plugin" }, auth, "r", d);
+    const history = await handleTeamCatalogHistoryList({ user_key: "key-member", ...item }, auth, "r", d);
+    return [
+      (got.data as { item: Row }).item,
+      (listed.data as { items: Row[] }).items[0]!,
+      (history.data as { versions: Row[] }).versions[0]!,
+    ];
+  }
+
+  it("keeps the source of a request on the request, the item and the version", async () => {
+    h = createSkillHarness();
+    const d = reqDeps();
+    const request = await submit(d, oldSource);
+    expect(request).toMatchObject(oldSource);
+    const got = await handleTeamCatalogRequestGet({ user_key: "key-admin", request_id: request.request_id }, auth, "r", d);
+    expect((got.data as { request: Row }).request).toMatchObject(oldSource);
+    const listed = await handleTeamCatalogRequestList({ user_key: "key-member" }, auth, "r", d);
+    expect((listed.data as { mine: Row[] }).mine[0]).toMatchObject(oldSource);
+    await handleTeamCatalogRequestApprove({ user_key: "key-admin", request_id: request.request_id }, auth, "r", d);
+    for (const row of await storedSources(d)) expect(row).toMatchObject(oldSource);
+    const version = await handleTeamCatalogHistoryGet({ user_key: "key-member", ...item, version: 1 }, auth, "r", d);
+    expect((version.data as { version: Row }).version).toMatchObject(oldSource);
+  });
+
+  it("stores no source for a package that was sent without one", async () => {
+    h = createSkillHarness();
+    const d = reqDeps();
+    await approve(d);
+    for (const row of await storedSources(d)) expect(row).toMatchObject(noSource);
+  });
+
+  it("keeps the item's source when a later request carries none", async () => {
+    h = createSkillHarness();
+    const d = reqDeps();
+    await approve(d, oldSource);
+    await approve(d, { base_version: 1, files: [manifest("local edit")] });
+    for (const row of await storedSources(d)) expect(row).toMatchObject({ ...oldSource, version: 2 });
+  });
+
+  it("takes the four values of a request as one set and never mixes old and new", async () => {
+    h = createSkillHarness();
+    const d = reqDeps();
+    await approve(d, oldSource);
+    await approve(d, { base_version: 1, files: [manifest("synced")], ...newSource });
+    for (const row of await storedSources(d)) expect(row).toMatchObject(newSource);
+    await approve(d, { base_version: 2, files: [manifest("url only")], upstream_url: oldSource.upstream_url });
+    for (const row of await storedSources(d)) expect(row).toMatchObject({ ...noSource, upstream_url: oldSource.upstream_url });
+  });
+
+  it("moves the item's source without a new version when the package is unchanged", async () => {
+    h = createSkillHarness();
+    const d = reqDeps();
+    await approve(d, oldSource);
+    const same = await approve(d, { base_version: 1, ...newSource });
+    expect(same).toMatchObject({ unchanged: true, item: { ...newSource, version: 1 } });
+    const [got, listed, version] = await storedSources(d);
+    expect(got).toMatchObject(newSource);
+    expect(listed).toMatchObject(newSource);
+    expect(version).toMatchObject(oldSource);
+  });
+
+  it("leaves the stored source alone when a request is withdrawn or rejected", async () => {
+    h = createSkillHarness();
+    const d = reqDeps();
+    await approve(d, oldSource);
+    const withdrawn = await submit(d, { base_version: 1, ...newSource });
+    await handleTeamCatalogRequestWithdraw({ user_key: "key-member", request_id: withdrawn.request_id }, auth, "r", d);
+    const rejected = await submit(d, { base_version: 1, ...newSource });
+    await handleTeamCatalogRequestReject({ user_key: "key-admin", request_id: rejected.request_id }, auth, "r", d);
+    for (const row of await storedSources(d)) expect(row).toMatchObject(oldSource);
+  });
+
+  it("accepts only a GitHub repository address without a login, and no unknown source field", async () => {
+    h = createSkillHarness();
+    const d = reqDeps();
+    for (const over of [
+      { upstream_url: "https://user:token@github.com/octo/plugins" },
+      { upstream_url: "http://github.com/octo/plugins" },
+      { upstream_url: "https://example.com/octo/plugins" },
+      { upstream_url: "https://github.com/octo" },
+      { upstream_url: "https://github.com/octo/plugins/tree/main" },
+      { upstream_url: "https://github.com/octo/plugins?token=x" },
+      { upstream_ref: "main" },
+    ]) {
+      const res = await handleTeamCatalogRequestSubmit(submitBody(over), auth, "r", d);
+      expect(res.code, JSON.stringify(over)).toBe(40001);
+    }
+    const lookup = await handleTeamCatalogGet({ user_key: "key-member", ...item, ...oldSource }, auth, "r", d);
+    expect(lookup.code).toBe(40001);
+  });
+
+  it("never opens the stored address: no socket, fetch, lookup or child process", async () => {
+    h = createSkillHarness();
+    const d = reqDeps();
+    const require = createRequire(import.meta.url);
+    const fail = () => { throw new Error("network is closed in this test"); };
+    const childProcess = require("node:child_process");
+    const spies = [
+      vi.spyOn(globalThis, "fetch").mockImplementation(fail),
+      vi.spyOn(require("node:net").Socket.prototype, "connect").mockImplementation(fail),
+      vi.spyOn(require("node:dns"), "lookup").mockImplementation(fail),
+      ...["spawn", "exec", "execFile", "fork", "spawnSync", "execSync", "execFileSync"]
+        .map((name) => vi.spyOn(childProcess, name).mockImplementation(fail)),
+    ];
+    syncBuiltinESMExports();
+    try {
+      const request = await submit(d, oldSource);
+      await handleTeamCatalogRequestGet({ user_key: "key-admin", request_id: request.request_id }, auth, "r", d);
+      await handleTeamCatalogRequestApprove({ user_key: "key-admin", request_id: request.request_id }, auth, "r", d);
+      for (const row of await storedSources(d)) expect(row).toMatchObject(oldSource);
+      for (const spy of spies) expect(spy).not.toHaveBeenCalled();
+      // The guard itself must be able to fail.
+      const { connect } = await import("node:net");
+      expect(() => connect(443, "github.com")).toThrow("network is closed");
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+      syncBuiltinESMExports();
+    }
   });
 
   it("serializes getTeamCatalogRequest with concurrent withdraw so staged files are not unlinked mid-read", async () => {

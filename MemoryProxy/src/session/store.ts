@@ -8,24 +8,17 @@
  *
  * See docs/design/2026-07-10-cos-ttl-nottl-split-plan.md §4.3.
  *
- * ── Identity binding ──────────────────────────────────────────────────────
- * Public API keeps a single `keyId: string` as the L1 map key
- * (historically `${agentSource}:${sessionKey}` from handler.ts). Repo calls
- * however now require `(userId, agentSource, sessionId)`. To avoid rippling
- * that tuple through every `store.set(...)` call site in the session-init
- * state machine, the store maintains a keyId → identity map (`identities`):
- * callers invoke `bind(keyId, identity)` **once** when they have identity in
- * hand, and subsequent `set` / `delete` / `getOrRecover` pull the identity
- * back out. When no identity has been bound (e.g. anonymous / systemUser
- * requests that never rendezvous with auth), repo writes silently no-op.
- *
- * `getOrRecover` also takes an explicit identity param — it's the primary
- * entry point on every turn, so binding-through-that-path is guaranteed.
+ * ── A session belongs to its user ─────────────────────────────────────────
+ * The key of a state in memory, of a recovery in progress and of a stored row is
+ * space, user, client and session id. A caller names the user with {@link SessionStore.forUser}
+ * or with the identity of `getOrRecover` / `peekForTeam`; a keyId is `${agentSource}:${sessionId}`.
+ * Readers that have a session id and no user (the bridges, refresh-cache, force-archive) use
+ * {@link SessionStore.getForLastUser}.
  */
 
-import type { SessionInitState, SessionInitStatus, SessionInfo, AgentDetail, TaskDetail } from "./types.js";
+import type { SessionInitState, SessionInfo, AgentDetail, TaskDetail } from "./types.js";
 import { getSessionRepo, type SessionRepo } from "../db/sessionRepo.js";
-import type { BindingRepo, SessionBinding } from "../db/binding-repo.js";
+import type { BindingOwner, BindingRepo, SessionBinding } from "../db/binding-repo.js";
 import type { MetadataClient } from "../meta/client.js";
 import { isDshRuntimeContextSnapshot } from "../common/user-query-extractor.js";
 import type { PresetIdentity } from "./preset.js";
@@ -77,6 +70,54 @@ export type SessionTeamPeek =
   | { state: "pending"; teamId: string | null }
   | { state: "registered"; teamId: string | null };
 
+/** The key in memory. JSON keeps the four parts apart, whatever characters they hold. */
+function memoryKey(id: SessionIdentity): string {
+  // Stored rows name an empty space "_default".
+  const space = spaceOf(id) === "_default" ? "" : spaceOf(id);
+  return JSON.stringify([space, id.userId || "anonymous", id.agentSource, id.sessionId]);
+}
+
+function keyIdOf(id: SessionIdentity): string {
+  return `${id.agentSource}:${id.sessionId}`;
+}
+
+/** Space part of a memory key: stored rows name an empty space "_default". */
+function normSpace(spaceId: string | undefined): string {
+  return !spaceId || spaceId === "_default" ? "" : spaceId;
+}
+
+/** Key of the last-user index of one space. */
+function spaceKeyIdOf(spaceId: string | undefined, keyId: string): string {
+  return JSON.stringify([normSpace(spaceId), keyId]);
+}
+
+function ownerOf(id: SessionIdentity): BindingOwner {
+  return { userId: id.userId, agentSource: id.agentSource };
+}
+
+/**
+ * Whether the shared record is one that a request may resume from: the user's own, or a bypass that
+ * names no user; and of this client, when it names one.
+ */
+function sharedIsFor(shared: SessionBinding, id: SessionIdentity): boolean {
+  if (shared.agentSource && shared.agentSource !== id.agentSource) return false;
+  return shared.userId ? shared.userId === id.userId : shared.outcome === "bypassed";
+}
+
+/** A stored row without a user takes it from its key; a row that names another user is not used. */
+function isStateOf(state: SessionInitState, userId: string): boolean {
+  const stored = state.userId ?? state.sessionInfo?.user_id;
+  return !stored || !userId || stored === userId;
+}
+
+/** The sessions of one user in one space. */
+export interface UserSessions {
+  get(keyId: string): SessionInitState | undefined;
+  set(keyId: string, state: SessionInitState): Promise<void>;
+  /** For a reset: after it, no binding brings the old choice back. */
+  forgetBinding(keyId: string): Promise<void>;
+}
+
 function peekOfState(state: SessionInitState): SessionTeamPeek {
   if (state.status === "initialized") {
     const teamId = state.bypassed
@@ -88,9 +129,11 @@ function peekOfState(state: SessionInitState): SessionTeamPeek {
 }
 
 export class SessionStore {
-  private states = new Map<string, SessionInitState>();
-  /** keyId → identity map — populated via {@link bind} to keep repo/binding writes user-namespaced. */
-  private identities = new Map<string, SessionIdentity>();
+  private states = new Map<string, { identity: SessionIdentity; state: SessionInitState }>();
+  /** keyId → memory key of the user who used the id last, for readers that have no user. */
+  private lastUser = new Map<string, string>();
+  /** [space, keyId] → memory key of the user who used the id last in that space. */
+  private lastUserInSpace = new Map<string, string>();
   private ttlMs: number;
   private repo?: SessionRepo;
   private bindingRepo?: BindingRepo;
@@ -121,37 +164,74 @@ export class SessionStore {
     return this.bindingRepo;
   }
 
+  forUser(userId: string | null | undefined, spaceId?: string): UserSessions {
+    const identity = (keyId: string): SessionIdentity => {
+      const at = keyId.indexOf(":");
+      return {
+        userId: userId || "anonymous",
+        agentSource: keyId.slice(0, at),
+        sessionId: keyId.slice(at + 1),
+        spaceId,
+      };
+    };
+    return {
+      get: (keyId) => this.read(identity(keyId)),
+      set: (keyId, state) => this.write(identity(keyId), state),
+      forgetBinding: (keyId) => this.forgetBinding(identity(keyId)),
+    };
+  }
+
   /**
-   * Associate a keyId with a full (userId, agentSource, sessionId) identity so
-   * that later {@link set} / {@link delete} / {@link getOrRecover} calls can
-   * route writes to `SessionRepo` / `BindingRepo` in the correct namespace.
-   *
-   * Callers with identity in hand (handler.ts, session-init entry points,
-   * hydrateFromDb) invoke this once per keyId. Anonymous callers or L1-only
-   * consumers (e.g. skill-bridge's `store.get`) can skip binding — the store
-   * silently degrades to memory-only for such keys.
+   * For a reader that has a session id and no user. Gives the session of the user who used the id
+   * last. With a `spaceId`, only a session of that space (or one stored without a space) counts, so a
+   * request never gets the session of another space. Without one, any space, as the shared binding
+   * record does.
    */
-  bind(keyId: string, identity: SessionIdentity): void {
-    this.identities.set(keyId, identity);
+  getForLastUser(
+    keyId: string,
+    spaceId?: string,
+  ): { state: SessionInitState; userId: string; spaceId?: string } | undefined {
+    let entry: { identity: SessionIdentity; state: SessionInitState } | undefined;
+    if (normSpace(spaceId)) {
+      entry = this.states.get(this.lastUserInSpace.get(spaceKeyIdOf(spaceId, keyId)) ?? "");
+      if (!entry) entry = this.states.get(this.lastUserInSpace.get(spaceKeyIdOf(undefined, keyId)) ?? "");
+    } else {
+      entry = this.states.get(this.lastUser.get(keyId) ?? "");
+    }
+    if (!entry) return undefined;
+    const state = this.read(entry.identity);
+    return state && { state, userId: entry.identity.userId, spaceId: entry.identity.spaceId };
   }
 
-  /** Test-only helper: expose the identity map for assertions. */
-  getBoundIdentity(keyId: string): SessionIdentity | undefined {
-    return this.identities.get(keyId);
-  }
-
-  get(keyId: string): SessionInitState | undefined {
-    const state = this.states.get(keyId);
+  private read(identity: SessionIdentity): SessionInitState | undefined {
+    const key = memoryKey(identity);
+    const state = this.states.get(key)?.state;
     if (!state) return undefined;
 
     if (state.status !== "initialized" && Date.now() - state.startedAt > this.ttlMs) {
-      this.states.delete(keyId);
-      const id = this.identities.get(keyId);
-      if (id) this.repo?.deleteBySessionId(spaceOf(id), id.userId, id.agentSource, id.sessionId);
+      this.states.delete(key);
+      if (this.lastUser.get(keyIdOf(identity)) === key) this.lastUser.delete(keyIdOf(identity));
+      const spaceKey = spaceKeyIdOf(identity.spaceId, keyIdOf(identity));
+      if (this.lastUserInSpace.get(spaceKey) === key) this.lastUserInSpace.delete(spaceKey);
+      this.repo?.deleteBySessionId(spaceOf(identity), identity.userId, identity.agentSource, identity.sessionId);
       return undefined;
     }
 
     return state;
+  }
+
+  private remember(identity: SessionIdentity, state: SessionInitState): void {
+    const key = memoryKey(identity);
+    this.states.set(key, { identity, state });
+    this.markLastUser(identity, key);
+  }
+
+  /** Records `key` as the last user of the id, globally and in its space. */
+  private markLastUser(identity: SessionIdentity, key: string, onlyIfAbsent = false): void {
+    const keyId = keyIdOf(identity);
+    const spaceKey = spaceKeyIdOf(identity.spaceId, keyId);
+    if (!onlyIfAbsent || !this.lastUser.has(keyId)) this.lastUser.set(keyId, key);
+    if (!onlyIfAbsent || !this.lastUserInSpace.has(spaceKey)) this.lastUserInSpace.set(spaceKey, key);
   }
 
   /**
@@ -177,7 +257,7 @@ export class SessionStore {
   /**
    * L1 write + L2a await write-through + L2b fire-and-forget binding。
    *
-   * ⚠ 契约：`await store.set(...)` 完成时，L2a repo 已被 await（成功或静默失败）。
+   * ⚠ 契约：`await set(...)` 完成时，L2a repo 已被 await（成功或静默失败）。
    * 见 2026-07-13 修复：原来 fire-and-forget 语义在多节点部署下会让 pod A
    * 关流时 COS PUT 还在飞，pod B 的 turn-2 因 L2a miss 直接掉进 tryHistoryScan
    * 兜底 → bypass → 请求透传 LLM。
@@ -185,17 +265,18 @@ export class SessionStore {
    * L2b binding 仍是 fire-and-forget —— 只在 `initialized` 状态写入，属于
    * "小纸条"型持久化，用于长睡对话唤醒；写延迟不影响 pending 状态跨节点恢复。
    */
-  async set(keyId: string, state: SessionInitState): Promise<void> {
+  private async write(identity: SessionIdentity, state: SessionInitState): Promise<void> {
     // `__recoverySource` is a transient hint produced by getOrRecover() only,
     // and must not leak into L1/L2a/L2b persistence. Strip it defensively here
     // so future callers who forward a getOrRecover() result into set() don't
-    // pollute the repo (业务 caller 目前都从 store.get() 拿 state，本身没有该
+    // pollute the repo (业务 caller 目前都从 get() 拿 state，本身没有该
     // 字段；这里是最后一道兜底).
     if (state.__recoverySource !== undefined) {
       const { __recoverySource: _drop, ...clean } = state;
       void _drop;
       state = clean as SessionInitState;
     }
+    if (!state.userId) state = { ...state, userId: identity.userId };
     // resetFlow / resetEpoch 自动继承 —— pre-hook 写入这两个字段后,form 流程会
     // 经过多次 state 转换（pending_asset_confirm → pending_team_select → ...）,
     // 每次转换点若手工 new 一个 state 对象很容易漏掉这俩字段,导致 completeRegistration
@@ -203,7 +284,7 @@ export class SessionStore {
     // 请求被透传给 LLM 产生幻觉响应。
     // 保守做法：只在新 state 未显式声明这俩字段（值为 undefined）时,从旧 state
     // 继承一次。显式传 false / 具体值的 caller 不会被覆盖。
-    const prev = this.states.get(keyId);
+    const prev = this.states.get(memoryKey(identity))?.state;
     if (prev) {
       if (state.resetFlow === undefined && prev.resetFlow !== undefined) {
         state = { ...state, resetFlow: prev.resetFlow };
@@ -212,14 +293,7 @@ export class SessionStore {
         state = { ...state, resetEpoch: prev.resetEpoch };
       }
     }
-    this.states.set(keyId, state);
-    const id = this.identities.get(keyId);
-    if (!id) {
-      // No identity bound → this keyId is L1-only (anonymous session, tests
-      // that bypass bind, etc.). Skip repo/binding persistence rather than
-      // fabricating a partial identity.
-      return;
-    }
+    this.remember(identity, state);
     // L2a write-through —— MUST await；见方法头注释。
     // 二次防御性 catch：契约要求实现方（KvSessionRepo / RedisSessionRepo /
     // SqliteSessionRepo）内部静默降级不抛，但接口层再兜一层，保证任何后来
@@ -227,76 +301,109 @@ export class SessionStore {
     // caller —— L1 已成功写入，主流程不因 L2a 写失败挂掉。
     if (this.repo) {
       try {
-        await this.repo.upsert(spaceOf(id), id.userId, id.agentSource, id.sessionId, state);
+        await this.repo.upsert(spaceOf(identity), identity.userId, identity.agentSource, identity.sessionId, state);
       } catch (err) {
         console.warn(
-          `[session] L2a upsert failed for ${keyId}: ` +
+          `[session] L2a upsert failed for ${keyIdOf(identity)}: ` +
             (err instanceof Error ? err.message : String(err)),
         );
       }
     }
     // L2b: only write binding on terminal states
     // await 而非 fire-and-forget，保持与 L2a 一致的契约：
-    // `await store.set(...)` return 时，L1 / L2a / L2b 三层都已 durable。
+    // `await set(...)` return 时，L1 / L2a / L2b 三层都已 durable。
     // 每个 session 只会在初始化终态触发一次，成本可控。
-    if (state.status === "initialized" && this.bindingRepo) {
+    if (state.status === "initialized") {
       // agentSource / userKey 现在存进 binding 内部字段(不再在 key 里),
       // 让 bridge 只凭 (spaceId, sessionId) 就能反查回完整身份。
       // 见 docs/design/2026-08-03-binding-flatten.md。
       const binding: SessionBinding = state.bypassed
         ? {
             outcome: "bypassed",
-            userId: state.userId,
+            userId: identity.userId,
             // A bypassed session keeps the team it chose (no sessionInfo), so peekForTeam can find it.
             teamId: state.selectedTeamId ?? state.sessionInfo?.team_id,
             agentId: state.sessionInfo?.agent_id,
             taskId: state.sessionInfo?.task_id,
-            agentSource: id.agentSource,
+            agentSource: identity.agentSource,
             userKey: state.sessionInfo?.user_key,
           }
         : {
             outcome: "initialized",
-            userId: state.sessionInfo?.user_id || state.userId,
+            userId: identity.userId,
             teamId: state.sessionInfo?.team_id,
             agentId: state.sessionInfo?.agent_id,
             taskId: state.sessionInfo?.task_id,
-            agentSource: id.agentSource,
+            agentSource: identity.agentSource,
             userKey: state.sessionInfo?.user_key,
           };
-      try {
-        await this.bindingRepo.putBinding(spaceOf(id), id.sessionId, binding);
-      } catch (err) {
-        console.warn(
-          `[session] L2b binding write failed for ${keyId}: ` +
-            (err instanceof Error ? err.message : String(err)),
-        );
-      }
+      await this.writeBinding(identity, binding);
     }
   }
 
-  delete(keyId: string): void {
-    this.states.delete(keyId);
-    const id = this.identities.get(keyId);
-    if (!id) return;
-    this.repo?.deleteBySessionId(spaceOf(id), id.userId, id.agentSource, id.sessionId);
-    void this.bindingRepo
-      ?.deleteBinding(spaceOf(id), id.sessionId)
-      .catch(() => {});
+  /** The own record first, then the shared one. */
+  private async writeBinding(identity: SessionIdentity, binding: SessionBinding): Promise<void> {
+    await this.guardBinding(identity, "write", (repo) =>
+      repo.putOwnBinding(spaceOf(identity), identity.sessionId, ownerOf(identity), binding));
+    await this.writeSharedBinding(identity, binding);
   }
 
-  getStatus(keyId: string): SessionInitStatus {
-    return this.get(keyId)?.status ?? "uninitialized";
+  private async writeSharedBinding(identity: SessionIdentity, binding: SessionBinding): Promise<void> {
+    await this.guardBinding(identity, "keep", (repo) => this.keepSharedBinding(repo, identity));
+    await this.guardBinding(identity, "write", (repo) => repo.putBinding(spaceOf(identity), identity.sessionId, binding));
+  }
+
+  /**
+   * Before the shared record changes, keeps what it holds for another user or client as the own
+   * record of that one, unless they have one. Returns the shared record.
+   */
+  private async keepSharedBinding(repo: BindingRepo, identity: SessionIdentity): Promise<SessionBinding | null> {
+    const shared = await repo.getBinding(spaceOf(identity), identity.sessionId);
+    if (shared?.userId) {
+      const owner = { userId: shared.userId, agentSource: shared.agentSource ?? identity.agentSource };
+      if (owner.userId !== identity.userId || owner.agentSource !== identity.agentSource) {
+        await repo.keepOwnBinding(spaceOf(identity), identity.sessionId, owner, shared);
+      }
+    }
+    return shared;
+  }
+
+  private async forgetBinding(identity: SessionIdentity): Promise<void> {
+    // The shared record first: once the own one is gone, nothing may remain that would be kept again.
+    await this.guardBinding(identity, "delete", async (repo) => {
+      const shared = await this.keepSharedBinding(repo, identity);
+      // Only a record of this owner: the user and the client of the reset, where it names them.
+      if (
+        shared &&
+        (!shared.userId || shared.userId === identity.userId) &&
+        (!shared.agentSource || shared.agentSource === identity.agentSource)
+      ) {
+        await repo.deleteBinding(spaceOf(identity), identity.sessionId);
+      }
+    });
+    await this.guardBinding(identity, "delete", (repo) =>
+      repo.deleteOwnBinding(spaceOf(identity), identity.sessionId, ownerOf(identity)));
+  }
+
+  /** A binding that can not be written is logged and stops no request. */
+  private async guardBinding(
+    identity: SessionIdentity,
+    operation: string,
+    run: (repo: BindingRepo) => Promise<unknown>,
+  ): Promise<void> {
+    if (!this.bindingRepo) return;
+    try {
+      await run(this.bindingRepo);
+    } catch (err) {
+      console.warn(
+        `[session] L2b binding ${operation} failed for ${keyIdOf(identity)}: ` +
+          (err instanceof Error ? err.message : String(err)),
+      );
+    }
   }
 
   cleanup(): void {
-    const now = Date.now();
-    for (const [keyId, state] of this.states) {
-      if (state.status !== "initialized" && now - state.startedAt > this.ttlMs) {
-        this.states.delete(keyId);
-        const id = this.identities.get(keyId);
-        if (id) this.repo?.deleteBySessionId(spaceOf(id), id.userId, id.agentSource, id.sessionId);
-      }
-    }
+    for (const { identity } of this.states.values()) this.read(identity);
   }
 
   async hydrateFromDb(): Promise<number> {
@@ -305,19 +412,18 @@ export class SessionStore {
       const rows = await this.repo.loadAllInitialized();
       let loaded = 0;
       for (const row of rows) {
-        // L1 key convention matches handler.ts / init.ts entry sites:
-        //   `${agentSource}:${sessionId}`
-        // Also bind full identity so subsequent set() persists back through
-        // the correct (userId, agentSource, sessionId) key path.
-        const keyId = `${row.agentSource}:${row.sessionId}`;
-        if (!this.states.has(keyId)) {
-          this.states.set(keyId, row.state);
-          this.identities.set(keyId, {
-            userId: row.userId,
-            agentSource: row.agentSource,
-            sessionId: row.sessionId,
-            spaceId: row.spaceId || undefined,
-          });
+        // The same rule as `probeL2a`: memory only holds a state under the key of its own user.
+        if (!isStateOf(row.state, row.userId)) continue;
+        const identity = {
+          userId: row.userId,
+          agentSource: row.agentSource,
+          sessionId: row.sessionId,
+          spaceId: row.spaceId || undefined,
+        };
+        const key = memoryKey(identity);
+        if (!this.states.has(key)) {
+          this.states.set(key, { identity, state: row.state });
+          this.markLastUser(identity, key, true);
           loaded++;
         }
       }
@@ -335,8 +441,8 @@ export class SessionStore {
   }
 
   /**
-   * Read-only look at the team of a session. It reads L1, then L2a, then the L2b binding row, and
-   * compares the user on every layer (L1 `get` does not). It never rebuilds a state from the
+   * Read-only look at the team of a session of the user. It reads L1, then L2a, then the L2b binding
+   * rows. It never rebuilds a state from the
    * binding, never scans the history, never calls Core and never writes, so a routing decision
    * can use it before session init has run.
    *
@@ -344,21 +450,17 @@ export class SessionStore {
    * multi-node setup, so L2a is read first and the L1 state is the fallback when L2a has none.
    */
   async peekForTeam(keyId: string, identity: SessionIdentity): Promise<SessionTeamPeek> {
-    const userMatches = (state: SessionInitState): boolean => {
-      const stored = state.userId ?? state.sessionInfo?.user_id;
-      return !stored || !identity.userId || stored === identity.userId;
-    };
     const live = (state: SessionInitState): boolean =>
       state.status === "initialized" || Date.now() - state.startedAt <= this.ttlMs;
 
-    const l1 = this.states.get(keyId);
-    const l1Usable = l1 !== undefined && userMatches(l1) && live(l1);
+    const l1 = this.states.get(memoryKey(identity))?.state;
+    const l1Usable = l1 !== undefined && live(l1);
     if (l1Usable && l1.status === "initialized") return peekOfState(l1);
 
     if (this.repo) {
       try {
         const row = await this.repo.getBySessionId(spaceOf(identity), identity.userId, identity.agentSource, identity.sessionId);
-        if (row && userMatches(row) && live(row)) return peekOfState(row);
+        if (row && isStateOf(row, identity.userId) && live(row)) return peekOfState(row);
       } catch {
         // A failed read counts as a miss, the same as in getOrRecover.
       }
@@ -367,9 +469,14 @@ export class SessionStore {
 
     if (this.bindingRepo) {
       try {
-        const binding = await this.bindingRepo.getBinding(spaceOf(identity), identity.sessionId);
-        if (binding && (!binding.userId || !identity.userId || binding.userId === identity.userId)) {
-          return { state: "registered", teamId: binding.teamId || null };
+        const own = await this.bindingRepo
+          .getOwnBinding(spaceOf(identity), identity.sessionId, ownerOf(identity))
+          .catch(() => null);
+        if (own) return { state: "registered", teamId: own.teamId || null };
+        const shared = await this.bindingRepo.getBinding(spaceOf(identity), identity.sessionId);
+        // A bypass that names no user still counts, but its team does not.
+        if (shared && sharedIsFor(shared, identity)) {
+          return { state: "registered", teamId: (shared.userId && shared.teamId) || null };
         }
       } catch {
         // A failed read counts as a miss.
@@ -393,9 +500,6 @@ export class SessionStore {
     identity: SessionIdentity,
     ctx: RecoveryContext,
   ): Promise<SessionInitState | undefined> {
-    // Bind identity for downstream set()/delete()/probeL2a callchain.
-    this.identities.set(keyId, identity);
-
     // Step 1: L1
     //
     // ⚠ Terminal 状态（`initialized`，含 `bypassed`）L1 才权威 —— 一旦定型
@@ -419,7 +523,7 @@ export class SessionStore {
     // 代价：每轮多一次 storage GET（~50ms COS）。
     // 多节点无状态设计：L1 仅作为 L2a miss 时的降级 fallback（COS 抖动），
     // 不作为权威源。session-reset 可能在任意 pod 执行，L1 initialized 不可信。
-    const l1 = this.get(keyId);
+    const l1 = this.read(identity);
     // 不对 initialized 做 L1 短路 —— 一律走 L2a 拿权威状态。
 
     // Step 2: L2a SessionRepo (Redis / SQLite / ProxyStorage) — full SessionInitState.
@@ -448,9 +552,10 @@ export class SessionStore {
     // initialized 写），最终 `tryHistoryScan` 无条件 bypass —— 反而更糟。
     // 这里回退到 L1 是 "宁可用略旧但可用的状态" 的 graceful degradation。
     //
-    // zombie / user-mismatch 已在 `this.get()` 与 `probeL2a` 内部各自 invalidate，
-    // 走到这里的 l1 一定是 fresh + user 匹配的。
+    // zombie 已在 `this.read()` 内部 invalidate；L1 的 key 带 user，走到这里的 l1
+    // 一定是 fresh + 本 user 的。
     if (l1) {
+      this.markLastUser(identity, memoryKey(identity));
       console.log(`[cache] session=${keyId} L1 fallback (L2a miss, status=${l1.status})`);
       return this.tagRecoverySource(l1, "l1");
     }
@@ -461,12 +566,14 @@ export class SessionStore {
       const scanned = await this.tryHistoryScan(keyId, identity, ctx);
       return scanned ? this.tagRecoverySource(scanned, "history-scan") : undefined;
     }
-    let binding: SessionBinding | null;
-    try {
-      binding = await this.bindingRepo.getBinding(spaceOf(identity), identity.sessionId);
-    } catch {
-      binding = null;
-    }
+    // The own record of this user first. The shared record holds the last user of the id, so it
+    // counts only when `sharedIsFor` this request.
+    const space = spaceOf(identity);
+    const [own, shared] = await Promise.all([
+      this.bindingRepo.getOwnBinding(space, identity.sessionId, ownerOf(identity)).catch(() => null),
+      this.bindingRepo.getBinding(space, identity.sessionId).catch(() => null),
+    ]);
+    const binding = own ?? (shared && sharedIsFor(shared, identity) ? shared : null);
     if (!binding) {
       console.log(`[cache] session=${keyId} miss (no binding) → history-scan`);
       const scanned = await this.tryHistoryScan(keyId, identity, ctx);
@@ -475,20 +582,11 @@ export class SessionStore {
     console.log(`[cache] session=${keyId} L2b binding hit outcome=${binding.outcome} → rebuild`);
 
     // Async touch (refresh 30d TTL, don't await)
-    void this.bindingRepo
-      .touchLastSeen(spaceOf(identity), identity.sessionId)
-      .catch(() => {});
+    if (own) void this.bindingRepo.touchOwnBinding(space, identity.sessionId, ownerOf(identity)).catch(() => {});
+    if (shared?.userId === identity.userId) void this.bindingRepo.touchLastSeen(space, identity.sessionId).catch(() => {});
 
     // Step 3.1: bypassed outcome → construct bypass state
     if (binding.outcome === "bypassed") {
-      // A bypass binding of another user does not apply to this caller (same policy as doRebuild):
-      // drop it so session init runs for this user and the old owner's team is not overwritten.
-      if (binding.userId && identity.userId && binding.userId !== identity.userId) {
-        console.log(`[session-recover] ${keyId} bypass user mismatch (bound=${binding.userId}, current=${identity.userId}), invalidating`);
-        await this.bindingRepo.deleteBinding(spaceOf(identity), identity.sessionId);
-        return undefined;
-      }
-      const userId = binding.userId || identity.userId;
       const state: SessionInitState = {
         status: "initialized",
         keyId,
@@ -498,15 +596,25 @@ export class SessionStore {
         sessionInfo: null,
         agentDetail: null,
         taskDetail: null,
-        ...(userId ? { userId } : {}),
-        ...(binding.teamId ? { selectedTeamId: binding.teamId } : {}),
+        userId: identity.userId,
+        ...(binding.userId && binding.teamId ? { selectedTeamId: binding.teamId } : {}),
       };
-      await this.set(keyId, state);
+      await this.write(identity, state);
       return this.tagRecoverySource(state, "l2b");
     }
 
     // Step 3.2: initialized outcome → rebuild via kernel
     const rebuilt = await this.rebuildFromBinding(keyId, identity, binding, ctx);
+    // A rebuilt session is kept as the user's own record, and the shared record holds its last user.
+    if (rebuilt && !rebuilt.bypassed) {
+      // Without the task that the rebuild found to be gone.
+      const kept = { ...binding, taskId: rebuilt.sessionInfo?.task_id };
+      if (!own) {
+        await this.guardBinding(identity, "keep", (repo) =>
+          repo.keepOwnBinding(space, identity.sessionId, ownerOf(identity), kept));
+      }
+      if (shared?.userId !== identity.userId) await this.writeSharedBinding(identity, kept);
+    }
     return rebuilt ? this.tagRecoverySource(rebuilt, "l2b") : undefined;
   }
 
@@ -584,7 +692,7 @@ export class SessionStore {
     }
 
     // Promote back to L1 so subsequent turns don't hit the repo at all.
-    this.states.set(keyId, row);
+    this.remember(identity, row.userId ? row : { ...row, userId: identity.userId });
     console.log(
       `[session-recover] ${keyId} L2a hit status=${row.status} (agent=${row.sessionInfo?.agent_id ?? "-"}, task=${row.sessionInfo?.task_id ?? "-"})`,
     );
@@ -598,11 +706,12 @@ export class SessionStore {
     binding: SessionBinding,
     ctx: RecoveryContext,
   ): Promise<SessionInitState | undefined> {
-    const inFlight = this.recoveryInFlight.get(keyId);
+    const key = memoryKey(identity);
+    const inFlight = this.recoveryInFlight.get(key);
     if (inFlight) return inFlight;
     const p = this.doRebuild(keyId, identity, binding, ctx)
-      .finally(() => this.recoveryInFlight.delete(keyId));
-    this.recoveryInFlight.set(keyId, p);
+      .finally(() => this.recoveryInFlight.delete(key));
+    this.recoveryInFlight.set(key, p);
     return p;
   }
 
@@ -612,13 +721,6 @@ export class SessionStore {
     binding: SessionBinding,
     ctx: RecoveryContext,
   ): Promise<SessionInitState | undefined> {
-    // Step 4.1: user mismatch → invalidate binding
-    if (binding.userId && identity.userId && binding.userId !== identity.userId) {
-      console.log(`[session-recover] ${keyId} user mismatch (bound=${binding.userId}, current=${identity.userId}), invalidating`);
-      await this.bindingRepo?.deleteBinding(spaceOf(identity), identity.sessionId);
-      return undefined;
-    }
-
     if (!ctx.metadataClient) {
       // No client → can't recover, degrade to one-shot bypass
       console.warn(`[session-recover] ${keyId} no metadataClient, one-shot bypass`);
@@ -673,7 +775,7 @@ export class SessionStore {
     // Step 4.3: dispatch
     if (agentNotFound) {
       console.log(`[session-recover] ${keyId} agent ${binding.agentId} not found, deleting binding`);
-      await this.bindingRepo?.deleteBinding(spaceOf(identity), identity.sessionId);
+      await this.forgetBinding(identity);
       return undefined;
     }
     if (anyKernelError) {
@@ -688,11 +790,7 @@ export class SessionStore {
     if (taskNotFound) {
       console.log(`[session-recover] ${keyId} task ${binding.taskId} not found, keeping agent`);
       // Update binding to drop taskId
-      await this.bindingRepo?.putBinding(
-        spaceOf(identity),
-        identity.sessionId,
-        { ...binding, taskId: undefined },
-      );
+      await this.writeBinding(identity, { ...binding, userId: identity.userId, taskId: undefined });
       taskDetail = null;
     }
 
@@ -702,7 +800,7 @@ export class SessionStore {
     // 恢复 chat_memory 检索时不再降级为 self-only。
     const sessionInfo: SessionInfo = {
       session_id: identity.sessionId,
-      user_id: binding.userId || identity.userId,
+      user_id: identity.userId,
       team_id: binding.teamId || "",
       agent_id: binding.agentId || "",
       task_id: taskDetail ? binding.taskId : undefined,
@@ -718,13 +816,13 @@ export class SessionStore {
       attemptCount: 0,
       bypassed: false,
       sessionInfo,
-      userId: binding.userId,
+      userId: identity.userId,
       agentDetail,
       taskDetail,
     };
 
     // Step 4.5: write back to L1 + L2a
-    this.states.set(keyId, rebuilt);
+    this.remember(identity, rebuilt);
     // await write-through 与 SessionStore.set 保持一致契约（见其头注释）：
     // 让恢复出的 rebuilt 状态在返回前已落 L2a，避免同 session 后续轮次
     // 若又打到别的 pod 时再走一次 rebuildFromBinding 的开销。

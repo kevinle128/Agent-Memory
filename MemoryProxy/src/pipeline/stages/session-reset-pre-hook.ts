@@ -105,10 +105,10 @@ export async function stageSessionResetPreHook(
   const { getSessionStore } = await import("../../session/store.js");
   const store = getSessionStore();
   const compositeKey = input.compositeKeyOverride ?? `${agentSource}:${sessionKey}`;
-  store.bind(compositeKey, { userId: userId || "anonymous", agentSource, sessionId: sessionKey, spaceId });
+  const sessions = store.forUser(userId, spaceId);
 
   // 强制归档旧 agent 的 skill buffer (best-effort)
-  const oldState = store.get(compositeKey);
+  const oldState = sessions.get(compositeKey);
   if (oldState?.status === "initialized" && oldState.sessionInfo && config.coreSkill?.endpoint) {
     const si = oldState.sessionInfo as unknown as Record<string, string>;
     if (si.space_id && si.user_id && si.team_id && si.agent_id) {
@@ -135,7 +135,7 @@ export async function stageSessionResetPreHook(
   }
 
   const resetEpoch = Date.now();
-  await store.set(compositeKey, {
+  await sessions.set(compositeKey, {
     status: "uninitialized",
     keyId: sessionKey,
     startedAt: resetEpoch,
@@ -143,9 +143,8 @@ export async function stageSessionResetPreHook(
     userId: userId || "anonymous",
     resetEpoch,
     resetFlow: true,
-  } as unknown as Parameters<typeof store.set>[1]);
-  const bindingRepo = store.getBindingRepo();
-  if (bindingRepo) await bindingRepo.deleteBinding(spaceId, sessionKey).catch(() => { /* best-effort */ });
+  } as unknown as Parameters<typeof sessions.set>[1]);
+  await sessions.forgetBinding(compositeKey);
   console.log(`[mem-command:pre] session-reset session=${sessionKey} → falling through to pop form`);
 
   // Note: void c 参数保留 (未来 stage 可能需要 header access), 当前不使用
