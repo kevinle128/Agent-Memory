@@ -5,6 +5,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { agyUserMessage, codexUserMessage, extractContentText, extractCurrentTurnUserMessage, isAgySystemNotice } from "./l0-extract.js";
 import { groupByExchange } from "./langfuse-trace.js";
 import { asArray, asRecord, codexAuxiliary, jsonOf, parseJson, pathOf, readHttp, sseEvents, str, wsMessagesRaw } from "./parse.js";
@@ -390,6 +391,57 @@ function agyCall(c: Collector, seq: number, ts: number, callId: string, fc: Reco
   else c.call(seq, ts, callId, str(fc.name), fc.args ?? null);
 }
 
+/** The text, the thought text and the function calls of the parts of one model answer. */
+function agyAnswer(parts: Record<string, unknown>[]) {
+  let answer = "";
+  let thought = "";
+  const calls: Record<string, unknown>[] = [];
+  for (const part of parts) {
+    if (part.functionCall) calls.push(asRecord(part.functionCall));
+    else if (part.thought && typeof part.text === "string") thought += part.text;
+    else if (typeof part.text === "string") answer += part.text;
+  }
+  return { answer, thought, calls };
+}
+
+/** The parts of the model answer in a response body, streamed or not. */
+function agyReplyParts(body: Buffer): Record<string, unknown>[] {
+  const text = body.toString("utf8");
+  let chunks = text.trimStart().startsWith("data:") || text.includes("\ndata:") ? sseEvents(text) : [];
+  if (chunks.length === 0) {
+    const v = parseJsonAny(text);
+    chunks = (Array.isArray(v) ? v : v ? [v] : []).map(asRecord);
+  }
+  return chunks.flatMap((chunk) => asArray(asRecord(chunk.response ?? chunk).candidates).slice(0, 1).flatMap((cand) => partsOf(asRecord(asRecord(cand).content))));
+}
+
+/** What identifies a model answer: its text and its calls. Null when it has neither. */
+function agyAnswerKey(parts: Record<string, unknown>[]): unknown {
+  const { answer, calls } = agyAnswer(parts);
+  const made = calls.map((fc) => [fc.name, fc.args ?? null, str(fc.id)]);
+  return made.length > 0 || answer.trim() ? [answer, made] : null;
+}
+
+/**
+ * The response row of the request that produced the model content `history[n]`: a request with n contents and the same
+ * first content, whose reply is that content. A side request, or a request from before the history was compacted, does not
+ * pass. Undefined when no stored request passes, or more than one does (a retry of the same history): the row is never guessed.
+ */
+async function agyProducer(requests: AgyRequest[], history: Record<string, unknown>[], n: number): Promise<CaptureRow | undefined> {
+  const want = agyAnswerKey(partsOf(history[n]!));
+  if (want === null) return undefined;
+  const found: CaptureRow[] = [];
+  for (const r of requests) {
+    if (r.contents.length !== n || !isDeepStrictEqual(r.contents[0], history[0])) continue;
+    const resRow = lastOf(r.group, "res");
+    if (!resRow) continue;
+    await pause();
+    const res = readHttp(bytes(resRow));
+    if (res && isDeepStrictEqual(agyAnswerKey(agyReplyParts(res.body)), want)) found.push(resRow);
+  }
+  return found.length === 1 ? found[0] : undefined;
+}
+
 async function agyTurn(c: Collector, groups: CaptureRow[][], ctx: TimelineContext, unreadable: (group: CaptureRow[]) => void): Promise<void> {
   const requests = await agyRequests(groups, unreadable);
   const newest = requests.at(-1);
@@ -405,16 +457,19 @@ async function agyTurn(c: Collector, groups: CaptureRow[][], ctx: TimelineContex
   const from = question + 1;
   const { row } = best;
   let modelCalls: { id: string; name: string; id2: string; used: boolean }[] = [];
-  best.contents.forEach((content, i) => {
-    if (i < from) return;
+  for (const [i, content] of best.contents.entries()) {
+    if (i < from) continue;
     const model = content.role === "model";
+    // A model answer sits on the row of the response that gave it, so that each answer has its own row. Anything else, and
+    // an answer whose request is not stored, stays on the row of the request that holds the history.
+    const at = (model && (await agyProducer(requests, best.contents, i))) || row;
     const calls: typeof modelCalls = [];
     partsOf(content).forEach((p, pi) => {
       if (p.functionCall) {
         const fc = asRecord(p.functionCall);
         const id = callIdOf(fc, [i, pi]);
         calls.push({ id, name: str(fc.name), id2: str(fc.id), used: false });
-        agyCall(c, row.seq, row.t, id, fc);
+        agyCall(c, at.seq, at.t, id, fc);
       } else if (p.functionResponse) {
         const fr = asRecord(p.functionResponse);
         // The results answer the calls of the model content before them, by call id when the wire has one, else by name in order.
@@ -423,38 +478,21 @@ async function agyTurn(c: Collector, groups: CaptureRow[][], ctx: TimelineContex
         target.used = true;
         const v = asRecord(fr.response);
         c.result(target.id, textOf(v.error != null ? v.error : (v.output ?? v)), v.error != null);
-      } else if (typeof p.text === "string" && p.thought) c.text("reasoning", row.seq, row.t, p.text);
+      } else if (typeof p.text === "string" && p.thought) c.text("reasoning", at.seq, at.t, p.text);
       else if (typeof p.text === "string" && p.text.trim()) {
-        if (model) c.assistantOnce(row.seq, row.t, p.text);
-        else c.text("system_message", row.seq, row.t, p.text);
+        if (model) c.assistantOnce(at.seq, at.t, p.text);
+        else c.text("system_message", at.seq, at.t, p.text);
       }
     });
     if (model) modelCalls = calls;
-  });
+  }
 
   const resRow = lastOf(best.group, "res");
   const res = readHttp(bytes(resRow));
   if (!resRow || !res) return;
   const status = statusOf(res);
-  const text = res.body.toString("utf8");
-  if (status >= 400) return c.error(resRow.seq, resRow.t, status, text);
-  let chunks = text.trimStart().startsWith("data:") || text.includes("\ndata:") ? sseEvents(text) : [];
-  if (chunks.length === 0) {
-    const v = parseJsonAny(text);
-    chunks = (Array.isArray(v) ? v : v ? [v] : []).map(asRecord);
-  }
-  let answer = "";
-  let thought = "";
-  const calls: Record<string, unknown>[] = [];
-  for (const chunk of chunks) {
-    for (const cand of asArray(asRecord(chunk.response ?? chunk).candidates).slice(0, 1)) {
-      for (const part of asArray(asRecord(asRecord(cand).content).parts).map(asRecord)) {
-        if (part.functionCall) calls.push(asRecord(part.functionCall));
-        else if (part.thought && typeof part.text === "string") thought += part.text;
-        else if (typeof part.text === "string") answer += part.text;
-      }
-    }
-  }
+  if (status >= 400) return c.error(resRow.seq, resRow.t, status, res.body.toString("utf8"));
+  const { answer, thought, calls } = agyAnswer(agyReplyParts(res.body));
   if (thought.trim()) c.text("reasoning", resRow.seq, resRow.t, thought);
   c.assistantOnce(resRow.seq, resRow.t, answer);
   calls.forEach((fc, k) => agyCall(c, resRow.seq, resRow.t, callIdOf(fc, ["res", k]), fc));
