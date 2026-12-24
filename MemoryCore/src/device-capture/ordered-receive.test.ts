@@ -181,10 +181,38 @@ describe.each([
     });
 
     it("messages of one stream that race each other are applied in the order of their lock", async () => {
-      const h = start();
+      // The piece E(3) is ahead of the stream, so its receive holds the stream's lock while it waits inside `put`.
+      const buffer = make().buffer;
+      const put = buffer.put.bind(buffer);
+      let entered!: () => void;
+      let release!: () => void;
+      const inPut = new Promise<void>((resolve) => { entered = resolve; });
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      buffer.put = async (key, bytes) => {
+        entered();
+        await gate;
+        return put(key, bytes);
+      };
+      const h = setup(buffer);
       // An old connection and its replacement can both be mid-flight: the stream's lock gives them one order.
-      const out = await Promise.all([E(3), E(1), E(2)].map((b) => h.service.receiveFrame(DEV, h.frame(1, b), CALLER)));
-      expect(out.map((o) => (o as unknown as Reply).status)).toEqual([202, 200, 200]);
+      const answered: Reply[] = [];
+      const receive = async (b: CaptureBatch) => {
+        answered.push((await h.service.receiveFrame(DEV, h.frame(1, b), CALLER)) as unknown as Reply);
+      };
+      const third = receive(E(3));
+      await inPut;
+      const first = receive(E(1));
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(answered).toEqual([]);
+      expect(rowSeqs(h)).toEqual([]);
+      release();
+      await Promise.all([third, first]);
+      await receive(E(2));
+      expect(answered).toMatchObject([
+        { status: 202, data: { batch_id: "b3", through: 0 } },
+        { status: 200, data: { batch_id: "b1", through: 3 } },
+        { status: 200, data: { batch_id: "b2", through: 9 } },
+      ]);
       await h.service.settle();
       expect(rowSeqs(h)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
       expect(h.logs.filter((l) => l.includes("stored batch")).map((l) => /range=(\d+-\d+)/.exec(l)![1])).toEqual(["1-3", "4-6", "7-9"]);
