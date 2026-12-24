@@ -1,0 +1,23 @@
+{
+ "tool": "claude",
+ "exchanges": [
+  {
+   "messages": [{ "role": "user", "content": [{ "type": "text", "text": "release it" }] }],
+   "reply": [{ "type": "tool_use", "id": "tu1", "name": "Skill", "input": { "skill": "release-steps" } }]
+  },
+  {
+   "messages": [
+    { "role": "user", "content": [{ "type": "text", "text": "release it" }] },
+    { "role": "assistant", "content": [{ "type": "tool_use", "id": "tu1", "name": "Skill", "input": { "skill": "release-steps" } }] },
+    {
+     "role": "user",
+     "content": [
+      { "type": "tool_result", "tool_use_id": "tu1", "content": "Launching skill: release-steps" },
+      { "type": "text", "text": "Base directory for this skill: /home/u1/.claude/skills/release-steps\n\nThird.\n\nARGUMENTS: v2" }
+     ]
+    }
+   ],
+   "reply": [{ "type": "text", "text": "Done." }]
+  }
+ ]
+}

@@ -387,6 +387,8 @@ export interface MemoryTdaiConfig {
   llmCallLog: LlmCallLogConfig;
   /** The search for repeated tasks in captured sessions. Off unless `enabled` is true: it sends model, embedding and judge calls. */
   skillSuggestions: { enabled: boolean };
+  /** Which skills each captured turn loaded. Off unless `enabled` is true; turns from before it was first on get none. */
+  skillLoads: { enabled: boolean };
   /**
    * Optional Skill module config. Pass-through to `resolveSkillConfig()` at
    * the host wiring layer; defaults are applied there. When absent, the
@@ -703,6 +705,7 @@ export function parseConfig(raw: Record<string, unknown> | undefined): MemoryTda
       sessionActiveWindowHours: num(pipelineGroup, "sessionActiveWindowHours") ?? 24,
     },
     skillSuggestions: { enabled: bool(obj(c, "skillSuggestions"), "enabled") ?? false },
+    skillLoads: { enabled: bool(obj(c, "skillLoads"), "enabled") ?? false },
     recall: {
       enabled: bool(recallGroup, "enabled") ?? true,
       maxResults: num(recallGroup, "maxResults") ?? 5,

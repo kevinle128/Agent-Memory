@@ -6,9 +6,10 @@
 
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { agyUserMessage, codexUserMessage, extractContentText, extractCurrentTurnUserMessage, isAgySystemNotice } from "./l0-extract.js";
+import { agyUserMessage, codexUserMessage, extractContentText, extractCurrentTurnUserMessage, isAgySystemNotice, SKILL_BODY_PREFIX } from "./l0-extract.js";
 import { groupByExchange } from "./langfuse-trace.js";
 import { asArray, asRecord, codexAuxiliary, jsonOf, parseJson, pathOf, readHttp, sseEvents, str, wsMessagesRaw } from "./parse.js";
+import { findSkillLoads, type SkillBodyPart, type SkillLoad } from "./skill-loads.js";
 import type { CaptureRow } from "./store.js";
 
 export type TimelineTool = "claude" | "codex" | "agy";
@@ -53,6 +54,10 @@ export interface TimelineResult {
   unreadable: { ex: string; reason: string }[];
   /** Exchanges that could not be read at all (each also gives an `unreadable request` item). */
   failed: number;
+  /** The skills the turn loaded. */
+  loads: SkillLoad[];
+  /** Set when the loads could not be found; the items are still complete. */
+  loadError?: string;
 }
 
 const REASON_BEFORE_HISTORY = "the socket opened before the stored history began";
@@ -83,6 +88,7 @@ const pause = () => new Promise<void>((r) => setImmediate(r));
 
 class Collector {
   readonly items: TimelineItem[] = [];
+  readonly bodies: SkillBodyPart[] = [];
   private readonly perSeq = new Map<number, number>();
   private readonly calls = new Map<string, ToolCallItem>();
   private readonly seen = new Set<string>();
@@ -152,6 +158,16 @@ function claudeExchange(c: Collector, group: CaptureRow[], ctx: TimelineContext)
   const all = body.messages as unknown[];
   const slice = all.slice(all.findLastIndex((m) => asRecord(m).role === "assistant") + 1);
   const results = slice.flatMap((m) => (asRecord(m).role === "user" ? asArray(asRecord(m).content) : [])).map(asRecord).filter((b) => b.type === "tool_result");
+  // The message rules drop a skill body, which the human did not type, so it is read here.
+  const resultIds: string[] = [];
+  slice.forEach((m, i) => {
+    if (asRecord(m).role !== "user") return;
+    asArray(asRecord(m).content).map(asRecord).forEach((b, k) => {
+      if (b.type === "tool_result") resultIds.push(str(b.tool_use_id));
+      const text = b.type === "text" ? str(b.text).trimStart() : "";
+      if (text.startsWith(SKILL_BODY_PREFIX)) c.bodies.push({ at: `${all.length - slice.length + i}.${k}`, seq: reqRow.seq, ts: reqRow.t, text, resultIds: [...resultIds] });
+    });
+  });
   const user = extractCurrentTurnUserMessage(slice, ctx.injected);
   // Without the class header, a prompt with no human text and no tool result is an internal one of the tool (suggestion mode).
   // A main request keeps its reply even then: an agent message or an attachment can be all the prompt holds.
@@ -591,5 +607,5 @@ export async function buildTimeline(tool: TimelineTool, rows: CaptureRow[], ctx:
       });
     }
   }
-  return { items: c.items, unreadable: [...unreadable.values()], failed };
+  return { items: c.items, unreadable: [...unreadable.values()], failed, ...findSkillLoads(tool, c.items, c.bodies) };
 }

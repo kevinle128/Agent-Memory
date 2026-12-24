@@ -208,3 +208,32 @@ describe("skill usage routes", () => {
     expect(saved.code).toBe(50301);
   });
 });
+
+describe("skill usage event without the session keys", () => {
+  it("is stored and listed with the same fields", async () => {
+    h = createSkillHarness();
+    const d = deps({ "key-a": "user-a" });
+    expect((await handleUsageRecord({ user_key: "key-a", events: [event({ event_id: "evt-1" })] }, auth, "r", d)).data).toEqual({ recorded: 1, duplicates: 0 });
+    const listed = await handleUsageList({ user_key: "key-a" }, auth, "r", d);
+    expect((listed.data as { items: unknown[] }).items).toEqual([{ usage_id: 1, event_id: "evt-1", machine_id: "machine-a", harness: "cursor", source: "team", skill_name: "plugin:demo", root_kind: "cursor_user", relative_path: "demo/SKILL.md", content_hash: HASH, used_at_ms: 10 }]);
+  });
+});
+
+describe("skill usage event with the session keys", () => {
+  const columns = () =>
+    ((h!.core as unknown as { store: { db: { prepare(sql: string): { all(): unknown[] } } } }).store.db.prepare("SELECT agent_id, turn_id, call_id FROM local_skill_usage_events ORDER BY usage_id").all());
+
+  it("stores the agent, turn and call, and null when they are left out", async () => {
+    h = createSkillHarness();
+    const d = deps({ "key-a": "user-a" });
+    const saved = await handleUsageRecord({ user_key: "key-a", events: [event({ event_id: "evt-1", agent_id: "agent-1", turn_id: "turn-1", call_id: "call-1" }), event({ event_id: "evt-2" })] }, auth, "r", d);
+    expect(saved.data).toEqual({ recorded: 2, duplicates: 0 });
+    expect(columns()).toEqual([{ agent_id: "agent-1", turn_id: "turn-1", call_id: "call-1" }, { agent_id: null, turn_id: null, call_id: null }]);
+  });
+
+  it("still refuses a field it does not know", async () => {
+    h = createSkillHarness();
+    const out = await handleUsageRecord({ user_key: "key-a", events: [event({ session_id: "s" })] }, auth, "r", deps({ "key-a": "user-a" }));
+    expect(out.code).toBe(40001);
+  });
+});
