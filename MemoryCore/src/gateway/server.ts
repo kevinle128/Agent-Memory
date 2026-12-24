@@ -205,7 +205,7 @@ function createConsoleLogger(): Logger {
  * triggered by the combination of env reads and the documented route
  * comments above.
  */
-import { resolveMaxBodyBytes, resolvePanelBaseUrl, resolveSessionMaxBodyBytes } from "../utils/env-config.js";
+import { resolveCaptureSessionsFile, resolveMaxBodyBytes, resolvePanelBaseUrl, resolveSessionMaxBodyBytes } from "../utils/env-config.js";
 
 const MAX_BODY_BYTES = resolveMaxBodyBytes();
 const SESSION_MAX_BODY_BYTES = resolveSessionMaxBodyBytes();
@@ -937,7 +937,7 @@ export class TdaiGateway {
    * the instance (the one the proxy writes to), and the pipeline of L1 extraction is told as after any other L0 write.
    */
   private startDeviceCapture(dbPath: string, instanceId: string, buffer?: CaptureBuffer): DeviceCaptureService {
-    const store = new DeviceCaptureStore(captureDbPath(dbPath));
+    const store = new DeviceCaptureStore(captureDbPath(dbPath), { sessionsFile: resolveCaptureSessionsFile() });
     store.init();
     this.deviceCaptureStore = store;
     const l0Store = async () => {

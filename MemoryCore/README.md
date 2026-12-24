@@ -223,8 +223,9 @@ Environment variables override file configuration. Common settings:
 | `TDAI_LLM_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible API URL |
 | `TDAI_LLM_MODEL` | `gpt-4o` | LLM model |
 | `TDAI_SKILL_ENABLED` | File configuration | Force-enable the Skill module |
+| `CAPTURE_SESSIONS_FILE` | `off` | `on` stores new captured sessions in `sessions.db` (see [Captured sessions](#captured-sessions)) |
 
-The search for repeated tasks in captured sessions is off by default. Set `memory.skillSuggestions.enabled: true` to turn it on. It runs a session after it has been idle, and only a session that started after the setting was first on. It reads the history with the server model, and it needs the [embedding provider](../docs/embedding-provider.md) and the [decision provider](../docs/decision-provider.md). Each of these calls costs money.
+The search for repeated tasks in captured sessions is off by default. Set `memory.skillSuggestions.enabled: true` to turn it on. It runs a session after it has been idle, and only a session that started after the setting was first on. It reads the history with the server model, and it needs the [embedding provider](../docs/embedding-provider.md) and the [decision provider](../docs/decision-provider.md). Each of these calls costs money. With `CAPTURE_SESSIONS_FILE` off, the search starts only when the file of the captured sessions already has its tables; otherwise the server logs why it did not start.
 
 Configuration templates:
 
@@ -240,6 +241,20 @@ Configuration templates:
 - BM25 works without an external embedding service; an OpenAI-compatible embedding API can be configured when needed.
 
 Every business request should identify its memory instance through `x-tdai-service-id`. New adapters should use the v3 data plane and always provide Team, Agent, and User isolation dimensions.
+
+### Captured sessions
+
+The sessions that device capture receives are in `metadata.history.db`, next to the metadata database. With `CAPTURE_SESSIONS_FILE=on`, new sessions go to `sessions.db` in the same folder. Core does not write to `metadata.history.db` then: it attaches that file read-only and reads both files. At start it only rolls back a journal that a crash left there. A session that continues after the change moves over as far as it changes.
+
+`sessions.db` is in WAL mode. `metadata.history.db` keeps its rollback journal.
+
+- Set it back to `off` to write to `metadata.history.db` again. Core then reads `sessions.db` too, and nothing is lost.
+- After the switch was `on`, do not start an image that does not know `sessions.db`. It does not show what is in that file, and it can store a row twice.
+- Back up each file with `VACUUM INTO`, for example `sqlite3 sessions.db "VACUUM INTO 'sessions-backup.db'"`. This gives one complete file. It reads the whole file, and the copy needs its own disk space.
+  - `sessions.db`: make the copy at any time. Core continues to write. The `-wal` file holds all that Core writes during the copy. Core uses that space again, but the file does not become smaller while Core runs.
+  - `metadata.history.db` while the switch is `on`: make the copy at any time, because Core only reads this file.
+  - `metadata.history.db` while the switch is `off`: stop Core first. The copy holds a lock that blocks the writes of Core. While a write waits, Core does no other work, and after 5 seconds the write fails.
+- Do not copy a file with `cp` while Core runs. A part of the data of `sessions.db` is in the `-wal` file beside it, and a copy of `metadata.history.db` that is made during a write can be torn.
 
 ## Project layout
 

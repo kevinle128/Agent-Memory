@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import type { AddressInfo, Server } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadGatewayConfig } from "./config.js";
 import { TdaiGateway } from "./server.js";
 
@@ -24,6 +24,7 @@ beforeEach(() => {
   process.env.DEVICE_LOGIN_KEYS = `k1:${randomBytes(32).toString("base64")}`;
 });
 afterEach(() => {
+  vi.unstubAllEnvs();
   for (const key of ENV) {
     if (saved[key] === undefined) delete process.env[key];
     else process.env[key] = saved[key];
@@ -55,6 +56,8 @@ async function get(enabled: boolean) {
 
 describe("session history of a running gateway", () => {
   it("adds the tasks while skill suggestions are on", async () => {
+    // The gateway reads the switch of the second capture file from the environment; only there may a new file get the tables.
+    vi.stubEnv("CAPTURE_SESSIONS_FILE", "on");
     const answer = await get(true);
     expect(answer.code).toBe(0);
     expect(answer.data.skill_suggestions).toEqual({ started_at: expect.any(String), tools: [], run: null, tasks: [] });

@@ -2,7 +2,7 @@
 
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { StandaloneHostAdapter } from "../adapters/standalone/host-adapter.js";
 import { parseConfig } from "../config.js";
 import { TdaiCore } from "../core/tdai-core.js";
@@ -269,7 +269,10 @@ describe("on the gateway", () => {
       skillSuggestions: SkillSuggestionWorker;
     };
     const start = (TdaiGateway.prototype as unknown as { startDeviceCapture(this: unknown, dbPath: string, instanceId: string): DeviceCaptureService }).startDeviceCapture;
+    // Only with the second capture file on may a new file get the tables of the search.
+    vi.stubEnv("CAPTURE_SESSIONS_FILE", "on");
     const capture = start.call(gateway, `${h.dir}/gateway.db`, "instance-1");
+    vi.unstubAllEnvs();
     cleanups.push(h.cleanup, () => {
       server.close();
       gateway.skillSuggestions.stop();

@@ -94,6 +94,14 @@ export function resolveCaptureBodyLimits(): { decoded: number } {
   };
 }
 
+/**
+ * Whether new capture data is written to `sessions.db` beside the capture history file (`on`), or to the history file itself
+ * (`off`, the default). Read once at start. Source: `CAPTURE_SESSIONS_FILE`.
+ */
+export function resolveCaptureSessionsFile(): boolean {
+  return (ENV.CAPTURE_SESSIONS_FILE ?? "").trim().toLowerCase() === "on";
+}
+
 /** Address of the Panel service that makes a user's default agent. Empty when not set. Source: `PANEL_BASE_URL`. */
 export function resolvePanelBaseUrl(): string {
   return (ENV.PANEL_BASE_URL ?? "").trim();
