@@ -186,7 +186,7 @@ function modelOf(input: RawPart[]): string | undefined {
 /** The rows of a turn per exchange, in the order the exchanges began. Rows without an exchange belong to none. */
 export function groupByExchange(rows: CaptureRow[]): CaptureRow[][] {
   const groups = new Map<string, CaptureRow[]>();
-  for (const r of rows) if (r.ex) (groups.get(r.ex) ?? groups.set(r.ex, []).get(r.ex)!).push(r);
+  for (const r of rows) if (r.ex && r.kind !== "dropped") (groups.get(r.ex) ?? groups.set(r.ex, []).get(r.ex)!).push(r);
   return [...groups.values()];
 }
 

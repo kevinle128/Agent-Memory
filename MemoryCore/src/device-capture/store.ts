@@ -111,6 +111,7 @@ export interface CaptureRow {
   d?: string;
   /** kind "gap": the plugin proves the numbers `seq` to `gap_to` are gone, and why. */
   gap_to?: number;
+  /** Also kind "dropped": why Core kept only the number and the digest of the row. */
   reason?: string;
 }
 
@@ -1028,6 +1029,11 @@ export class DeviceCaptureStore {
   deletePartsBeforeStep(cutoffMs: number, limit: number): number {
     const r = this.db.prepare("DELETE FROM device_capture_parts WHERE rowid IN (SELECT rowid FROM device_capture_parts WHERE received_at < ? LIMIT ?)").run(cutoffMs, limit) as { changes: number | bigint };
     return Number(r.changes);
+  }
+
+  /** True when the stored request of this exchange was dropped on receipt. */
+  isDroppedExchange(deviceId: string, streamId: string, ex: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM device_capture_rows INDEXED BY device_capture_rows_ex WHERE device_id = ? AND stream_id = ? AND ex = ? AND kind = 'dropped' LIMIT 1").get(deviceId, streamId, ex);
   }
 
   /**

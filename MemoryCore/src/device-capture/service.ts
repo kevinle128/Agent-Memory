@@ -266,6 +266,9 @@ function validateRow(r: CaptureRow, b: { from_seq: number; to_seq: number }, bad
   if (r.kind === "gap" && (!isInt(r.gap_to) || r.gap_to < r.seq || r.gap_to > b.to_seq || !GAP_REASONS.has(r.reason ?? ""))) bad("gap marker");
 }
 
+/** A `POST /api/event_logging...` request; 32 base64 characters hold its request line that far. */
+const isTelemetry = (r: CaptureRow) => r.kind === "req" && typeof r.raw === "string" && Buffer.from(r.raw.slice(0, 32), "base64").toString("latin1").startsWith("POST /api/event_logging");
+
 /** The socket takes a batch whose rows cover `from_seq..to_seq` one after the other, a gap marker standing for the numbers it names. */
 function checkOrdered(b: CaptureBatch): void {
   if (b.rows.length === 0) return;
@@ -590,20 +593,26 @@ export class DeviceCaptureService {
     // Compressed before the transaction opens, so the write lock is not held while zlib runs. A reference has no body yet.
     let rows = batch.rows;
     let marks = batch.turns;
-    const bodies = await Promise.all(rows.map((r) => (r.parts || r.kind === "gap" ? Buffer.alloc(0) : packRow(r))));
+    // A rebuilt row, under the digest of its reference, and as it came up.
+    let cut: { full: CaptureRow; row: CaptureRow } | undefined;
     if (ref) {
       // One value is rebuilt per batch, so memory holds at most that value plus a small request.
       const text = this.rebuild(id, batch.stream_id, ref, named);
       if (ref.row) {
         const row = this.parseRebuilt(text, ref.seq, batch, named);
         const at = rows.findIndex((r) => r.parts);
-        bodies[at] = await packRow(row);
-        // Only the columns the store reads stay: the body string is dropped with the rest.
-        rows = rows.map((r, i) => (i === at ? { seq: row.seq, t: row.t, kind: row.kind, tool: row.tool, ex: row.ex, agent: row.agent, pid: row.pid, d: r.d ?? row.d } : r));
+        const full = { ...row, d: rows[at]!.d ?? row.d };
+        cut = { full, row };
+        rows = rows.map((r, i) => (i === at ? full : r));
       } else {
         marks = marks.map((m) => (m.injected && typeof m.injected === "object" ? { ...m, injected: text } : m));
       }
     }
+    rows = this.dropTelemetry(id, batch.stream_id, rows);
+    const bodies = await Promise.all(rows.map((r) => (r.kind === "gap" ? Buffer.alloc(0) : packRow(r === cut?.full ? cut.row : r))));
+    // Of a rebuilt row only the columns the store reads stay: the body string is dropped with the rest.
+    rows = rows.map((r) => (r === cut?.full ? { seq: r.seq, t: r.t, kind: r.kind, tool: r.tool, ex: r.ex, agent: r.agent, pid: r.pid, d: r.d } : r));
+    cut = undefined;
     const late = o.recheck?.();
     if (late) return late;
     // A blob is moved into the blob store in small steps before the batch is written, so the write holds the file for a moment only.
@@ -636,6 +645,19 @@ export class DeviceCaptureService {
     // Every accepted upload also retries the turns that waited (no identity yet, a busy store).
     this.requestDrain();
     return { duplicate: false, stored: result.stored, turnsCompleted: result.completedCount, through: result.through };
+  }
+
+  /**
+   * The telemetry of a coding tool is not kept: the request and its reply become rows of kind `dropped`, which hold their numbers
+   * and digests only. A reply can come in a later batch than its request.
+   */
+  private dropTelemetry(id: string, stream: string, rows: CaptureRow[]): CaptureRow[] {
+    const requests = new Set(rows.filter(isTelemetry));
+    const exchanges = new Set([...requests].map((r) => r.ex));
+    return rows.map((r) => {
+      const reply = r.kind === "res" && !!r.ex && (exchanges.has(r.ex) || this.d.store.isDroppedExchange(id, stream, r.ex));
+      return reply || requests.has(r) ? { seq: r.seq, t: r.t, kind: "dropped", ex: r.ex, tool: r.tool, host: r.host, agent: r.agent, pid: r.pid, d: r.d, reason: "telemetry" } : r;
+    });
   }
 
   private queueJobs(device: { userId: string }, caller: CaptureCaller | undefined, completed: TurnRecord[]): void {
