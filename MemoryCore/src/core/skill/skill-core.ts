@@ -61,6 +61,8 @@ import {
   teamCatalogFileKey,
   teamCatalogStorageKey,
   teamCatalogSummary,
+  teamCatalogSource,
+  type TeamCatalogSource,
   TEAM_CATALOG_MAX_PENDING_PER_SUBMITTER,
   TEAM_CATALOG_CLOSED_REQUEST_RETENTION_MS,
   TEAM_CATALOG_REQUEST_TTL_MS,
@@ -1048,7 +1050,7 @@ export class SkillCore {
     submitted_by: string;
     files?: TeamCatalogSourceFile[];
     zip_base64?: string;
-  }): Promise<{ request: TeamCatalogRequestSummary; replaced_request_ids: string[] }> {
+  } & Partial<TeamCatalogSource>): Promise<{ request: TeamCatalogRequestSummary; replaced_request_ids: string[] }> {
     const store = this.requireTeamCatalogStore();
     const files = await this.loadCatalogPackage(input.kind, input);
     return this.serializeCatalogWrite(async () => {
@@ -1083,6 +1085,7 @@ export class SkillCore {
           reject_reason: null,
           result_version: null,
           files: metas,
+          ...teamCatalogSource(input),
         };
         // The store re-checks base_version and the per-submitter cap in the same transaction as the insert.
         const inserted = store.insertTeamCatalogRequest(record, TEAM_CATALOG_MAX_PENDING_PER_SUBMITTER);
@@ -1180,6 +1183,10 @@ export class SkillCore {
       const contentHash = teamCatalogContentHash(files);
       const now = this.now();
       const advance = !existing || existing.content_hash !== contentHash || existing.description !== found.description;
+      // Edits and suggestions send no source, so they keep the item's. A request that sends any of
+      // the four replaces all four: an old address must not pair with a new commit.
+      const sent = Object.values(teamCatalogSource(found)).some((value) => value !== null);
+      const source = teamCatalogSource(sent ? found : existing ?? {});
       let item: TeamCatalogRecord;
       let changes: TeamCatalogFileChange[] | null = [];
       if (advance) {
@@ -1216,9 +1223,10 @@ export class SkillCore {
           created_at_ms: existing?.created_at_ms ?? now,
           updated_at_ms: now,
           files: metas,
+          ...source,
         };
       } else {
-        item = { ...existing!, updated_by: found.submitted_by, approved_by: input.approved_by, updated_at_ms: now };
+        item = { ...existing!, updated_by: found.submitted_by, approved_by: input.approved_by, updated_at_ms: now, ...source };
       }
       const outcome = store.commitTeamCatalogApproval({
         item,

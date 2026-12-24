@@ -38,7 +38,25 @@ export interface TeamCatalogFileMeta {
   key?: string;
 }
 
-export interface TeamCatalogItemSummary {
+/** Where a plugin package came from on GitHub; all null when no request named a source. */
+export interface TeamCatalogSource {
+  upstream_url: string | null;
+  upstream_path: string | null;
+  upstream_commit: string | null;
+  upstream_entry: string | null;
+}
+
+/** The four values as one set; an omitted value is null. */
+export function teamCatalogSource(value: Partial<TeamCatalogSource>): TeamCatalogSource {
+  return {
+    upstream_url: value.upstream_url ?? null,
+    upstream_path: value.upstream_path ?? null,
+    upstream_commit: value.upstream_commit ?? null,
+    upstream_entry: value.upstream_entry ?? null,
+  };
+}
+
+export interface TeamCatalogItemSummary extends TeamCatalogSource {
   item_id: string;
   team_id: string;
   kind: TeamCatalogKind;
@@ -67,7 +85,7 @@ export interface TeamCatalogFileChange {
 }
 
 /** What a version looked like when Core created it. `changes` is null on the first row of an item that existed before history was kept. */
-export interface TeamCatalogVersionSummary {
+export interface TeamCatalogVersionSummary extends TeamCatalogSource {
   item_id: string;
   team_id: string;
   kind: TeamCatalogKind;
@@ -136,7 +154,7 @@ export function teamCatalogStorageKey(meta: TeamCatalogFileMeta): string {
 }
 
 /** A member's package waiting for a team admin. Staged bytes live in SkillResourceStore under request_id, version 1. */
-export interface TeamCatalogRequestSummary {
+export interface TeamCatalogRequestSummary extends TeamCatalogSource {
   request_id: string;
   team_id: string;
   kind: TeamCatalogKind;
@@ -342,6 +360,7 @@ export function teamCatalogSummary(record: TeamCatalogRecord): TeamCatalogItemSu
     note: record.note,
     created_at_ms: record.created_at_ms,
     updated_at_ms: record.updated_at_ms,
+    ...teamCatalogSource(record),
   };
 }
 
