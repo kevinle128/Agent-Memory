@@ -10,6 +10,9 @@ function newExternalAssetId(assetType: AssetType): string {
   return `${prefix}-${suffix}`;
 }
 
+/** A row of the list of absent owners: Core adds the display name of the old owner, when they have one. */
+export type OwnerLeftAsset = Asset & { owner_display_name?: string };
+
 export const assetsApi = {
   /** 列出 team 资产（支持按 type/status/owner 筛选） */
   list: (
@@ -29,8 +32,8 @@ export const assetsApi = {
    * to a team admin and the System Admin; for everybody else the list is empty. A memory row has no visibility and no
    * status, so both tests keep it.
    */
-  ownerLeft: async (teamId: string, assetType: AssetType): Promise<Asset[]> => {
-    const rows = await assetsApi.list(teamId, { asset_type: assetType, owner_left: true });
+  ownerLeft: async (teamId: string, assetType: AssetType): Promise<OwnerLeftAsset[]> => {
+    const rows: OwnerLeftAsset[] = await assetsApi.list(teamId, { asset_type: assetType, owner_left: true });
     return rows.filter((a) => a.visibility !== 'team' && !['archived', 'deprecated', 'failed'].includes(a.status));
   },
 

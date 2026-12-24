@@ -7,7 +7,8 @@ import { useTranslation } from 'react-i18next';
 import { knowledgeApi, wikiProgressPercent, wikiStageLabel, type GraphData, type WikiDetail, type WikiPage, type SourceProviderMeta, type WikiCrawlOptions, type WikiSourceListResult } from '@/lib/api/knowledge-api';
 import { useTeams, useAgents } from '@/services';
 import { useLatestRequest } from '@/lib/useLatestRequest';
-import { assetsApi, type Asset } from '@/lib/teamApi';
+import { assetsApi } from '@/lib/teamApi';
+import type { OwnerLeftAsset } from '@/lib/api/assets';
 import { readAuth } from '@/components/LoginGate';
 import { tea, confirmThenRun } from '@/lib/tea-bridge';
 import { findExistingRawFilenames, formatOverwriteFilenames } from '../utils/wiki-upload-utils';
@@ -17,7 +18,10 @@ export function useWikiSources() {
   const { t } = useTranslation();
   const [sources, setSources] = useState<WikiDetail[]>([]);
   // Private wikis of people who are no active members. `sources` also holds their details, so that they can be opened.
-  const [ownerLeft, setOwnerLeft] = useState<{ teamId: string | null; rows: Asset[] }>({ teamId: null, rows: [] });
+  const [ownerLeft, setOwnerLeft] = useState<{ teamId: string | null; rows: OwnerLeftAsset[] }>({
+    teamId: null,
+    rows: [],
+  });
   const [loading, setLoading] = useState(false);
   // 默认展示 Agent 资产（fixed），避免用户误以为自己的资产在「团队资产」里
   const [scopeTab, setScopeTab] = useState<WikiScopeTab>('fixed');
@@ -298,6 +302,7 @@ export function useWikiSources() {
         id: a.asset_id,
         name: a.name,
         ownerUserId: a.owner_user_id,
+        ownerName: a.owner_display_name,
         canOpen: sources.some((source) => source.wiki_id === a.asset_id),
       })),
     [ownerLeft, sources, activeTeamId],

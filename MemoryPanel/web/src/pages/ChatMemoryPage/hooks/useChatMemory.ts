@@ -8,7 +8,8 @@ import { useAgents, useTeams } from '@/services';
 import { useLatestRequest } from '@/lib/useLatestRequest';
 import { readAuth } from '@/components/LoginGate';
 import { tea, confirmThenRun } from '@/lib/tea-bridge';
-import { assetsApi, chatMemoryApi, type Asset, type ChatMemoryBlock, type ChatMemorySearchHit } from '@/lib/teamApi';
+import { assetsApi, chatMemoryApi, type ChatMemoryBlock, type ChatMemorySearchHit } from '@/lib/teamApi';
+import type { OwnerLeftAsset } from '@/lib/api/assets';
 import { type MemoryBlock, type MemoryLayer, type ScopeTab } from '../constants/types';
 import { useScopeTabLabels } from '../constants/constants';
 import {
@@ -45,7 +46,10 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
   const [blocks, setBlocks] = useState<MemoryBlock[]>([]);
   // Memories of people who are no active members: only their name and owner, for an admin. The rows are those of
   // `teamId`, and only the page of that team shows them.
-  const [ownerLeft, setOwnerLeft] = useState<{ teamId: string | null; rows: Asset[] }>({ teamId: null, rows: [] });
+  const [ownerLeft, setOwnerLeft] = useState<{ teamId: string | null; rows: OwnerLeftAsset[] }>({
+    teamId: null,
+    rows: [],
+  });
   // The team of `blocks`.
   const [listTeamId, setListTeamId] = useState<string | null>(null);
   const [blocksLoading, setBlocksLoading] = useState(false);
@@ -561,7 +565,12 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
     const listed = new Set(blocks.map((b) => b.id));
     return ownerLeft.rows
       .filter((a) => !listed.has(a.asset_id))
-      .map((a) => ({ id: a.asset_id, name: a.name, ownerUserId: a.owner_user_id }));
+      .map((a) => ({
+        id: a.asset_id,
+        name: a.name,
+        ownerUserId: a.owner_user_id,
+        ownerName: a.owner_display_name,
+      }));
   }, [ownerLeft, blocks, blocksLoading, listTeamId, activeTeamId]);
 
   async function handleDeleteOwnerLeft(id: string, name: string) {
