@@ -17,7 +17,7 @@ import { SkillVersioning } from "../core/skill/skill-versioning.js";
 import { SqliteSkillStore } from "../core/store/sqlite/skill-store.js";
 import { LocalStorageBackend } from "../core/storage/local-backend.js";
 import { StorageAdapter } from "../core/storage/adapter.js";
-import { PLUGIN_MANIFEST_PATHS, TeamCatalogError, teamCatalogFileKey } from "../core/skill/team-catalog.js";
+import { PLUGIN_MANIFEST_PATHS, TeamCatalogError, teamCatalogContentHash, teamCatalogFileKey } from "../core/skill/team-catalog.js";
 import {
   handleTeamCatalogDelete,
   handleTeamCatalogGet,
@@ -29,6 +29,7 @@ import {
   handleTeamCatalogRequestList,
   handleTeamCatalogRequestReject,
   handleTeamCatalogRequestSubmit,
+  handleTeamCatalogRequestSubmitChanges,
   handleTeamCatalogRequestWithdraw,
   handleTeamCatalogUpsert,
   makeSkillRouteTable,
@@ -1401,6 +1402,228 @@ describe("team catalog member requests", () => {
     const after = await h.core.getTeamCatalogRequest(request.request_id);
     expect(after?.request.status).toBe("withdrawn");
     expect(after?.files).toEqual([]);
+  });
+
+  describe("request/submit-changes", () => {
+    type Source = { path: string; content: string; encoding: "utf-8"; is_executable?: boolean };
+
+    const text = (path: string, content: string, is_executable = false): Source => ({ path, content, encoding: "utf-8", is_executable });
+
+    function hashOf(files: Source[]): string {
+      return teamCatalogContentHash(files.map((file) => ({
+        path: file.path,
+        bytes: Buffer.from(file.content, "utf8"),
+        is_executable: file.is_executable === true,
+      })));
+    }
+
+    const base: Source[] = [manifest(), text("bin/run.sh", "echo hi\n", true), text("docs/a.md", "a")];
+
+    /** The base package is the live version 1 of the plugin `tool`. */
+    async function liveBase(d: SkillRouterDeps, files: Source[] = base): Promise<void> {
+      const request = await submit(d, { files });
+      const approved = await handleTeamCatalogRequestApprove({ user_key: "key-admin", request_id: request.request_id }, auth, "r", d);
+      expect(approved.code, JSON.stringify(approved)).toBe(0);
+    }
+
+    function changesBody(member: Source[], over: Record<string, unknown> = {}) {
+      return {
+        user_key: "key-member",
+        team_id: "team-1",
+        kind: "plugin",
+        name: "tool",
+        base_version: 1,
+        content_hash: hashOf(member),
+        files: [],
+        deleted: [],
+        ...over,
+      };
+    }
+
+    const send = (d: SkillRouterDeps, body: unknown) => handleTeamCatalogRequestSubmitChanges(body, auth, "r", d);
+
+    function stored() {
+      return {
+        requests: h!.db.prepare("SELECT COUNT(*) AS c FROM team_catalog_requests WHERE status='pending'").get(),
+        all: h!.db.prepare("SELECT COUNT(*) AS c FROM team_catalog_requests").get(),
+      };
+    }
+
+    /** Every byte the harness holds, so a refused send can be shown to leave nothing behind. */
+    function storedFiles(): string[] {
+      const rows = h!.db.prepare("PRAGMA database_list").all() as Array<{ file: string }>;
+      return readdirSync(join(rows[0]!.file, "..", "files"), { recursive: true }).map(String).sort();
+    }
+
+    async function packageOf(d: SkillRouterDeps, requestId: string) {
+      const res = await handleTeamCatalogRequestGet({ user_key: "key-admin", request_id: requestId }, auth, "r", d);
+      expect(res.code, JSON.stringify(res)).toBe(0);
+      return (res.data as { files: Array<{ path: string; content: string; is_executable: boolean }> }).files;
+    }
+
+    async function versionOf(d: SkillRouterDeps, version: number) {
+      const res = await handleTeamCatalogHistoryGet({ user_key: "key-member", team_id: "team-1", kind: "plugin", name: "tool", version }, auth, "r", d);
+      expect(res.code, JSON.stringify(res)).toBe(0);
+      return res.data as {
+        files: Array<{ path: string; content: string; is_executable: boolean }>;
+        version: { changes: Array<{ path: string; change: string }> };
+      };
+    }
+
+    const bytesView = (files: Array<{ path: string; content: string; is_executable: boolean }>) =>
+      files.map((file) => [file.path, Buffer.from(file.content, "base64").toString("utf8"), file.is_executable]);
+    const sourceView = (files: Source[]) =>
+      [...files].sort((a, b) => (a.path < b.path ? -1 : 1)).map((file) => [file.path, file.content, file.is_executable === true]);
+
+    it("is a registered route", () => {
+      expect(makeSkillRouteTable()["/v3/skill/team-catalog/request/submit-changes"]).toBeTypeOf("function");
+    });
+
+    it("builds the full package from the live version and the changes of a large plugin", async () => {
+      h = createSkillHarness();
+      const d = reqDeps();
+      const large: Source[] = [manifest(), ...Array.from({ length: 736 }, (_, i) => text(`skills/s${i}/SKILL.md`, `body ${i}`, i % 50 === 0))];
+      expect(large).toHaveLength(737);
+      await liveBase(d, large);
+
+      const changed = Array.from({ length: 9 }, (_, i) => text(`skills/s${i + 1}/SKILL.md`, `new body ${i}`));
+      const added = text("skills/extra/SKILL.md", "added");
+      const removed = "skills/s700/SKILL.md";
+      const byPath = new Map(large.map((file) => [file.path, file]));
+      for (const file of [...changed, added]) byPath.set(file.path, file);
+      byPath.delete(removed);
+      const member = [...byPath.values()];
+
+      const res = await send(d, changesBody(member, { files: [...changed, added], deleted: [removed], note: "tune skills" }));
+      expect(res.code, JSON.stringify(res)).toBe(0);
+      const request = (res.data as { request: RequestView & { file_count: number; total_bytes: number } }).request;
+      expect((res.data as { replaced_request_ids: string[] }).replaced_request_ids).toEqual([]);
+
+      const full = await submit(d, { user_key: "key-member2", base_version: 1, files: member }) as RequestView & { file_count: number; total_bytes: number };
+      expect([request.content_hash, request.file_count, request.total_bytes]).toEqual([full.content_hash, full.file_count, full.total_bytes]);
+      expect(request).toMatchObject({ content_hash: hashOf(member), base_version: 1, status: "pending" });
+      expect(bytesView(await packageOf(d, request.request_id))).toEqual(sourceView(member));
+
+      const approved = await handleTeamCatalogRequestApprove({ user_key: "key-admin", request_id: request.request_id }, auth, "r", d);
+      expect(approved.code, JSON.stringify(approved)).toBe(0);
+      expect((approved.data as { item: { version: number } }).item.version).toBe(2);
+
+      const second = await versionOf(d, 2);
+      expect(bytesView(second.files)).toEqual(sourceView(member));
+      expect(second.version.changes).toEqual(
+        [
+          ...changed.map((file) => ({ path: file.path, change: "modified" })),
+          { path: added.path, change: "added" },
+          { path: removed, change: "deleted" },
+        ].sort((a, b) => (a.path < b.path ? -1 : 1)),
+      );
+      expect(bytesView((await versionOf(d, 1)).files)).toEqual(sourceView(large));
+    }, 60_000);
+
+    it("takes a change of only the executable bit, with an upper-case hash", async () => {
+      h = createSkillHarness();
+      const d = reqDeps();
+      await liveBase(d);
+      const flipped = text("bin/run.sh", "echo hi\n", false);
+      const member = base.map((file) => (file.path === flipped.path ? flipped : file));
+      const res = await send(d, changesBody(member, { files: [flipped], content_hash: hashOf(member).toUpperCase() }));
+      expect(res.code, JSON.stringify(res)).toBe(0);
+      const files = await packageOf(d, (res.data as { request: RequestView }).request.request_id);
+      expect(files.find((file) => file.path === flipped.path)!.is_executable).toBe(false);
+    });
+
+    it("refuses a wrong content hash and stores nothing", async () => {
+      h = createSkillHarness();
+      const d = reqDeps();
+      await liveBase(d);
+      const before = [stored(), storedFiles()];
+      const hash = hashOf(base);
+      const res = await send(d, changesBody(base, { content_hash: (hash[0] === "0" ? "1" : "0") + hash.slice(1) }));
+      expect(res.code, JSON.stringify(res)).toBe(40001);
+      expect(res.message).toContain("does not match");
+      expect([stored(), storedFiles()]).toEqual(before);
+    });
+
+    it("answers stale before it looks at the hash when the base version is not live", async () => {
+      h = createSkillHarness();
+      const d = reqDeps();
+      await liveBase(d);
+      for (const content_hash of [hashOf(base), "0".repeat(64)]) {
+        const res = await send(d, changesBody(base, { base_version: 2, content_hash }));
+        expect(res.code, JSON.stringify(res)).toBe(40901);
+        expect(res.data).toEqual({ error_code: "TEAM_CATALOG_REQUEST_STALE", current_version: 1 });
+      }
+    });
+
+    it("answers stale with current version 0 when there is no item of that name", async () => {
+      h = createSkillHarness();
+      const res = await send(reqDeps(), changesBody(base, { name: "absent" }));
+      expect(res.code, JSON.stringify(res)).toBe(40901);
+      expect(res.data).toEqual({ error_code: "TEAM_CATALOG_REQUEST_STALE", current_version: 0 });
+    });
+
+    it("refuses lists that do not describe one change of the base", async () => {
+      h = createSkillHarness();
+      const d = reqDeps();
+      await liveBase(d);
+      const next = text("docs/a.md", "next");
+      const member = base.map((file) => (file.path === next.path ? next : file));
+      const without = base.filter((file) => file.path !== next.path);
+      const bodies = {
+        "deleted path not in the base": changesBody(member, { files: [next], deleted: ["no/such.md"] }),
+        "path in both lists": changesBody(member, { files: [next], deleted: [next.path] }),
+        "duplicate path in files": changesBody(member, { files: [text("docs/a.md", "first"), next] }),
+        "duplicate path in deleted": changesBody(without, { deleted: [next.path, next.path] }),
+      };
+      const before = stored();
+      for (const [label, body] of Object.entries(bodies)) {
+        const res = await send(d, body);
+        expect(res.code, `${label}: ${JSON.stringify(res)}`).toBe(40001);
+        expect(res.message, label).not.toContain("does not match");
+      }
+      expect(stored()).toEqual(before);
+    });
+
+    it("applies the limits and the manifest rule to the built package", async () => {
+      h = createSkillHarness();
+      const d = reqDeps();
+      await liveBase(d);
+      const big = text("docs/big.md", "a".repeat(5_000_001));
+      expect((await send(d, changesBody([...base, big], { files: [big] }))).code).toBe(41301);
+      const noManifest = base.filter((file) => file.path !== manifest().path);
+      expect((await send(d, changesBody(noManifest, { deleted: [manifest().path] }))).code).toBe(40001);
+    });
+
+    it("refuses a non-member like request/submit does", async () => {
+      h = createSkillHarness();
+      const d = reqDeps();
+      await liveBase(d);
+      const res = await send(d, changesBody(base, { user_key: "key-out" }));
+      const full = await handleTeamCatalogRequestSubmit(submitBody({ user_key: "key-out" }), auth, "r", d);
+      expect([res.code, res.data]).toEqual([full.code, full.data]);
+      expect(res.data).toEqual({ error_code: "TEAM_CATALOG_MEMBER_REQUIRED" });
+    });
+
+    it("replaces the earlier pending request of the same member and item", async () => {
+      h = createSkillHarness();
+      const d = reqDeps();
+      await liveBase(d);
+      const first = await send(d, changesBody(base));
+      const second = await send(d, changesBody(base));
+      expect(second.code, JSON.stringify(second)).toBe(0);
+      expect((second.data as { replaced_request_ids: string[] }).replaced_request_ids)
+        .toEqual([(first.data as { request: RequestView }).request.request_id]);
+    });
+
+    it("refuses an unknown field, base version 0, and a skill", async () => {
+      h = createSkillHarness();
+      const d = reqDeps();
+      await liveBase(d);
+      for (const over of [{ description: "x" }, { base_version: 0 }, { base_version: undefined }, { kind: "skill" }, { deleted: undefined }]) {
+        const res = await send(d, changesBody(base, over));
+        expect(res.code, JSON.stringify(over)).toBe(40001);
+      }
+    });
   });
 });
 

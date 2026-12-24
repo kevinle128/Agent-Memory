@@ -1051,8 +1051,65 @@ export class SkillCore {
     files?: TeamCatalogSourceFile[];
     zip_base64?: string;
   } & Partial<TeamCatalogSource>): Promise<{ request: TeamCatalogRequestSummary; replaced_request_ids: string[] }> {
-    const store = this.requireTeamCatalogStore();
+    this.requireTeamCatalogStore();
     const files = await this.loadCatalogPackage(input.kind, input);
+    return this.stageTeamCatalogRequest(input, files);
+  }
+
+  /**
+   * Stage a request from the changes of the live version. The built package gets the same checks as a
+   * full submit, and its hash must be the hash of the package that the member has.
+   */
+  async submitTeamCatalogChanges(input: {
+    team_id: string;
+    kind: TeamCatalogKind;
+    name: string;
+    base_version: number;
+    note?: string;
+    submitted_by: string;
+    content_hash: string;
+    files: TeamCatalogSourceFile[];
+    deleted: string[];
+  }): Promise<{ request: TeamCatalogRequestSummary; replaced_request_ids: string[] }> {
+    const existing = this.requireTeamCatalogStore().getTeamCatalogItem(input.team_id, input.kind, input.name);
+    // Stale comes before the hash check: a moved catalog must not read as a damaged package.
+    if (!existing || existing.version !== input.base_version) {
+      throw staleBase(existing?.version ?? 0, input.base_version);
+    }
+    const base: TeamCatalogSourceFile[] = await this.readCatalogFiles(existing.item_id, existing.version, existing.files);
+    const built = new Map(base.map((file) => [file.path, file]));
+    for (const path of input.deleted) {
+      if (!built.delete(path)) {
+        throw new TeamCatalogError("INVALID", `deleted path is not in the base version or is listed twice: ${path}`);
+      }
+    }
+    const listed = new Set(input.deleted);
+    for (const file of input.files) {
+      if (listed.has(file.path)) throw new TeamCatalogError("INVALID", `path is listed twice: ${file.path}`);
+      listed.add(file.path);
+      built.set(file.path, file);
+    }
+    const files = await this.loadCatalogPackage(input.kind, { files: [...built.values()] });
+    if (teamCatalogContentHash(files) !== input.content_hash.toLowerCase()) {
+      throw new TeamCatalogError("INVALID", "the built package does not match the sent content_hash");
+    }
+    return this.stageTeamCatalogRequest(input, files);
+  }
+
+  /** Store a checked package as a pending request. */
+  private async stageTeamCatalogRequest(
+    input: {
+      team_id: string;
+      kind: TeamCatalogKind;
+      name: string;
+      description?: string;
+      base_version: number;
+      note?: string;
+      submitted_by: string;
+    } & Partial<TeamCatalogSource>,
+    files: TeamCatalogBytesFile[],
+  ): Promise<{ request: TeamCatalogRequestSummary; replaced_request_ids: string[] }> {
+    const store = this.requireTeamCatalogStore();
     return this.serializeCatalogWrite(async () => {
       await this.sweepRequests();
       const existing = store.getTeamCatalogItem(input.team_id, input.kind, input.name);
@@ -1096,13 +1153,7 @@ export class SkillCore {
             { limit: TEAM_CATALOG_MAX_PENDING_PER_SUBMITTER },
           );
         }
-        if (!inserted.ok) {
-          throw new TeamCatalogError(
-            "STALE",
-            `catalog item is at v${inserted.current_version}, the package was based on v${input.base_version}`,
-            { current_version: inserted.current_version },
-          );
-        }
+        if (!inserted.ok) throw staleBase(inserted.current_version, input.base_version);
         replaced = inserted.replaced;
       } catch (err) {
         await this.removeCatalogVersion(requestId, 1);
@@ -1753,4 +1804,12 @@ function buildZip(
   // 但运行时完全兼容（Uint8Array + opts tuple 就是合法的 ZippableFile）。
   const zipped = zipSync(files as unknown as Parameters<typeof zipSync>[0]);
   return Buffer.from(zipped);
+}
+
+function staleBase(currentVersion: number, baseVersion: number): TeamCatalogError {
+  return new TeamCatalogError(
+    "STALE",
+    `catalog item is at v${currentVersion}, the package was based on v${baseVersion}`,
+    { current_version: currentVersion },
+  );
 }

@@ -19,6 +19,7 @@ const CATALOG_TRANSFER_ACTIONS = new Set([
   'team-catalog/get',
   'team-catalog/history/get',
   'team-catalog/request/submit',
+  'team-catalog/request/submit-changes',
   'team-catalog/request/get',
   'team-catalog/request/approve',
   'skill-copy/send',
