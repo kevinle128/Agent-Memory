@@ -618,7 +618,8 @@ export class DeviceCaptureStore {
       const exs = [...new Set(late.map((r) => r.ex).filter((e): e is string => !!e))];
       for (const [lo, hi] of reopen) this.reopenRange(dev, st, lo, hi, exs);
       // Completion shares the transaction: a crash cannot leave the batch stored with its turns open.
-      const done = this.completeReady(dev, st, through);
+      // Every mark at or below the old `through` is complete already, except a mark that this batch brought late.
+      const done = this.completeReady(dev, st, through, o.marks.reduce((low, m) => Math.min(low, m.end_seq - 1), through0));
       return { stored, through, missing, completed: done.completed, completedCount: done.count, clash: !!clash, lateMarks };
     });
   }
@@ -780,10 +781,10 @@ export class DeviceCaptureStore {
   }
 
   /** Completes the marks whose rows are all here, oldest end first. A turn with no rows of its key is empty, unless a gap covers its range. */
-  private completeReady(dev: string, st: string, through: number): { completed: TurnRecord[]; count: number } {
+  private completeReady(dev: string, st: string, through: number, after: number): { completed: TurnRecord[]; count: number } {
     const completed: TurnRecord[] = [];
     let count = 0;
-    for (const t of this.readyTurns(dev, st, through)) {
+    for (const t of this.readyTurns(dev, st, through, after)) {
       const startSeq = this.previousEnd(t);
       if (this.hasRowsOfKey(t, startSeq) || this.hasGap(dev, st, startSeq, t.endSeq)) {
         this.markComplete(t, startSeq);
@@ -954,7 +955,7 @@ export class DeviceCaptureStore {
       this.db.prepare("INSERT OR IGNORE INTO device_capture_streams (device_id, stream_id, user_id, through_seq) VALUES (?, ?, ?, 0)").run(o.deviceId, o.streamId, o.userId);
       this.addGap(o.deviceId, o.streamId, "row", h.from, h.to, "", "pending", "not_received", o.now);
       this.setThrough(o.deviceId, o.streamId, h.to);
-      const done = this.completeReady(o.deviceId, o.streamId, h.to);
+      const done = this.completeReady(o.deviceId, o.streamId, h.to, h.from - 1);
       return { from: h.from, to: h.to, completed: done.completed, completedCount: done.count };
     });
   }
@@ -973,7 +974,7 @@ export class DeviceCaptureStore {
       this.addGap(dev, st, "row", through + 1, piece.end_seq, "", "pending", o.reason, o.now);
       this.setThrough(dev, st, piece.end_seq);
       this.reopenRange(dev, st, through + 1, piece.end_seq, []);
-      return { from: through + 1, to: piece.end_seq, completed: this.completeReady(dev, st, piece.end_seq).completed };
+      return { from: through + 1, to: piece.end_seq, completed: this.completeReady(dev, st, piece.end_seq, through).completed };
     });
   }
 
@@ -1063,9 +1064,12 @@ export class DeviceCaptureStore {
     };
   }
 
-  /** Marks whose rows have all arrived and that are not complete yet, oldest end first. */
-  readyTurns(deviceId: string, streamId: string, through: number): TurnRecord[] {
-    return (this.db.prepare("SELECT * FROM device_capture_turns WHERE device_id = ? AND stream_id = ? AND complete = 0 AND end_seq <= ? ORDER BY end_seq, ended_at, turn_id").all(deviceId, streamId, through) as Record<string, unknown>[]).map((r) => this.turnOf(r));
+  /**
+   * Marks whose rows have all arrived and that are not complete yet, oldest end first. Only marks that end above `after` are
+   * read: each write that moves `through` or adds a mark completes its marks in the same transaction, so the ones below are done.
+   */
+  readyTurns(deviceId: string, streamId: string, through: number, after: number): TurnRecord[] {
+    return (this.db.prepare("SELECT * FROM device_capture_turns WHERE device_id = ? AND stream_id = ? AND complete = 0 AND end_seq > ? AND end_seq <= ? ORDER BY end_seq, ended_at, turn_id").all(deviceId, streamId, after, through) as Record<string, unknown>[]).map((r) => this.turnOf(r));
   }
 
   /**
@@ -1346,14 +1350,20 @@ export class DeviceCaptureStore {
     items.forEach((item, i) => ins.run(t.deviceId, t.streamId, t.turnId, i, JSON.stringify(item)));
   }
 
+  private hasTurn(t: TurnRecord): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM device_capture_turns WHERE ${TURN}`).get(t.deviceId, t.streamId, t.turnId);
+  }
+
   /**
    * The turn's items replace any earlier ones, in one transaction; `previous` rewrites the items of the turn before it. The turn
-   * stays pending when a late reply reopened it since `t` was read: the next drain builds it again from all its rows.
+   * stays pending when a late reply reopened it since `t` was read: the next drain builds it again from all its rows. Other work
+   * runs while the items are built, so a turn can be deleted meanwhile: nothing is stored for a turn that is gone.
    */
   setTimeline(t: TurnRecord, items: TimelineItem[], previous?: { turn: TurnRecord; items: TimelineItem[] }): void {
     this.tx(() => {
+      if (!this.hasTurn(t)) return;
       this.replaceItems(t, items);
-      if (previous) this.replaceItems(previous.turn, previous.items);
+      if (previous && this.hasTurn(previous.turn)) this.replaceItems(previous.turn, previous.items);
       this.db.prepare(`UPDATE device_capture_turns SET timeline_done = 1 WHERE ${TURN} AND rev = ?`).run(t.deviceId, t.streamId, t.turnId, t.rev);
     });
   }

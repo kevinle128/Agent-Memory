@@ -372,11 +372,11 @@ describe("agy", () => {
     const first = (await buildTimeline("agy", agyRows(1, "e1", [human("read it")], [chunk(fcall("read", { path: "x" }))]), ctx)).items;
     expect(calls(first)[0]!.status).toBe("pending");
     const next = agyRows(10, "e2", [human("read it"), agyContent("model", fcall("read", { path: "x" })), agyContent("user", fresp("read", { error: "no such file" })), agyContent("model", { text: "It failed." }), human("thanks")], [chunk({ text: "welcome" })]);
-    const filled = fillPendingFromNextTurn(first, next)!;
+    const filled = (await fillPendingFromNextTurn(first, next))!;
     expect(calls(filled)[0]).toMatchObject({ status: "failed", error: "no such file" });
     // The items that were passed in are not changed.
     expect(calls(first)[0]!.status).toBe("pending");
-    expect(fillPendingFromNextTurn(filled, next)).toBeNull();
+    expect(await fillPendingFromNextTurn(filled, next)).toBeNull();
   });
 
   const brokenAgy = (seq: number, ex: string): CaptureRow[] => {
@@ -410,13 +410,13 @@ describe("agy", () => {
   it("an unreadable request in the next turn does not stop the results of the turn before from being filled", async () => {
     const first = (await buildTimeline("agy", agyRows(1, "e1", [human("read it")], [chunk(fcall("read", { path: "x" }))]), ctx)).items;
     const next = [...brokenAgy(10, "e2"), ...agyRows(11, "e3", [human("read it"), agyContent("model", fcall("read", { path: "x" })), agyContent("user", fresp("read", { output: "content" })), human("thanks")], [chunk({ text: "welcome" })])];
-    expect(calls(fillPendingFromNextTurn(first, next)!)[0]).toMatchObject({ status: "ok", result: "content" });
+    expect(calls((await fillPendingFromNextTurn(first, next))!)[0]).toMatchObject({ status: "ok", result: "content" });
   });
 
   it("two pending calls of the same name take the results of the next turn in order", async () => {
     const first = (await buildTimeline("agy", agyRows(1, "e1", [human("two")], [chunk(fcall("read", { n: 1 }), fcall("read", { n: 2 }))]), ctx)).items;
     const history = [human("two"), agyContent("model", fcall("read", { n: 1 }), fcall("read", { n: 2 })), agyContent("user", fresp("read", { output: "one" }), fresp("read", { error: "two failed" })), human("next")];
-    const filled = fillPendingFromNextTurn(first, agyRows(10, "e2", history, [chunk({ text: "ok" })]))!;
+    const filled = (await fillPendingFromNextTurn(first, agyRows(10, "e2", history, [chunk({ text: "ok" })])))!;
     expect(calls(filled).map((c) => [c.status, c.result ?? c.error])).toEqual([["ok", "one"], ["failed", "two failed"]]);
   });
 });
@@ -480,5 +480,40 @@ describe("building a timeline", () => {
     const a = (await buildTimeline("claude", rows, ctx)).items;
     expect((await buildTimeline("claude", rows, ctx)).items).toEqual(a);
     expect(new Set(a.map((i) => i.id)).size).toBe(a.length);
+  });
+});
+
+// A large turn has many large exchanges. Without a pause between them, nothing else of the process runs until the whole turn is read.
+describe("other work during a build", () => {
+  /** How many turns of the event loop other work gets while `run` is in progress. */
+  async function turnsOfOtherWork(run: () => unknown): Promise<number> {
+    let turns = 0;
+    let running = true;
+    const tick = () => void (running && (turns++, setImmediate(tick)));
+    setImmediate(tick);
+    await run();
+    running = false;
+    return turns;
+  }
+  const codexHttpRows = (seq: number, ex: string, question: string): CaptureRow[] => [
+    { seq, t: T, kind: "req", ex, tool: "codex", raw: httpRequest("/backend-api/codex/responses", { model: "gpt", input: [userItem(question)] }).toString("base64") },
+    { seq: seq + 1, t: T, kind: "res", ex, tool: "codex", raw: httpResponse(200, sse(...answerEvents("ok"))).toString("base64") },
+  ];
+  const agyExchanges = (from: number) => [0, 2, 4].flatMap((n) => agyRows(from + n, `e${from + n}`, [human("read it")], [chunk(fcall("read", { path: "x" }))]));
+
+  it.each([
+    ["claude", "claude", () => [1, 3, 5].flatMap((n) => claudeRows(n, `e${n}`, [userText(`q${n}`)], [{ type: "text", text: "ok" }]))],
+    ["codex over HTTP", "codex", () => [1, 3, 5].flatMap((n) => codexHttpRows(n, `h${n}`, `q${n}`))],
+    ["one codex socket with decoded messages", "codex", () => socketRows(1, [1, 2, 3].map((n) => ({ c2s: create(userItem(`q${n}`)), s2c: answerEvents("ok") })))],
+    ["agy", "agy", () => agyExchanges(1)],
+  ] as const)("runs between two exchanges: %s", async (_what, tool, rows) => {
+    const input = rows();
+    expect(await turnsOfOtherWork(() => buildTimeline(tool, input, ctx))).toBeGreaterThanOrEqual(2);
+  });
+
+  it("runs between two requests of the turn that fills the pending calls", async () => {
+    const first = (await buildTimeline("agy", agyRows(1, "e1", [human("read it")], [chunk(fcall("read", { path: "x" }))]), ctx)).items;
+    const next = agyExchanges(10);
+    expect(await turnsOfOtherWork(() => fillPendingFromNextTurn(first, next))).toBeGreaterThanOrEqual(2);
   });
 });

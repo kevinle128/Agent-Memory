@@ -1080,7 +1080,7 @@ export class DeviceCaptureService {
     }
     // agy answers the calls of a turn's last reply in the next turn's first request: fill them into the turn before.
     const before = turn.tool === "agy" ? store.previousTurnOfKey(turn) : null;
-    const filled = before ? fillPendingFromNextTurn(store.itemsOf(before), rows) : null;
+    const filled = before ? await fillPendingFromNextTurn(store.itemsOf(before), rows) : null;
     store.setTimeline(turn, [...built.items, ...this.gapItems(turn, rows)], before && filled ? { turn: before, items: filled } : undefined);
     return built.failed;
   }
