@@ -1,0 +1,218 @@
+{
+ "tool": "claude",
+ "exchanges": [
+  {
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "check the release"
+      }
+     ]
+    }
+   ],
+   "reply": [
+    {
+     "type": "tool_use",
+     "id": "b1",
+     "name": "Bash",
+     "input": {
+      "command": "cat /home/u1/.claude/skills/release-steps/SKILL.md"
+     }
+    },
+    {
+     "type": "tool_use",
+     "id": "b2",
+     "name": "Bash",
+     "input": {
+      "command": "head -n 10 /home/u1/.claude/skills/db-notes/SKILL.md"
+     }
+    },
+    {
+     "type": "tool_use",
+     "id": "b3",
+     "name": "Bash",
+     "input": {
+      "command": "grep -n deploy /home/u1/.claude/skills/release-steps/SKILL.md"
+     }
+    },
+    {
+     "type": "tool_use",
+     "id": "b4",
+     "name": "Bash",
+     "input": {
+      "command": "cat /home/u1/.claude/skills/gone/SKILL.md"
+     }
+    },
+    {
+     "type": "tool_use",
+     "id": "b5",
+     "name": "Bash",
+     "input": {
+      "command": "sed -i '' s/a/b/ /home/u1/.claude/skills/db-notes/SKILL.md"
+     }
+    },
+    {
+     "type": "tool_use",
+     "id": "b6",
+     "name": "Bash",
+     "input": {
+      "command": "cat /home/u1/.claude/skills/empty/SKILL.md"
+     }
+    },
+    {
+     "type": "tool_use",
+     "id": "b7",
+     "name": "Bash",
+     "input": {
+      "command": "cat /home/u1/.claude/skills/long-notes/SKILL.md"
+     }
+    },
+    {
+     "type": "tool_use",
+     "id": "b8",
+     "name": "Bash",
+     "input": {
+      "command": "cat /home/u1/.claude/skills/api-notes/SKILL.md"
+     }
+    }
+   ]
+  },
+  {
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "check the release"
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "tool_use",
+       "id": "b1",
+       "name": "Bash",
+       "input": {
+        "command": "cat /home/u1/.claude/skills/release-steps/SKILL.md"
+       }
+      },
+      {
+       "type": "tool_use",
+       "id": "b2",
+       "name": "Bash",
+       "input": {
+        "command": "head -n 10 /home/u1/.claude/skills/db-notes/SKILL.md"
+       }
+      },
+      {
+       "type": "tool_use",
+       "id": "b3",
+       "name": "Bash",
+       "input": {
+        "command": "grep -n deploy /home/u1/.claude/skills/release-steps/SKILL.md"
+       }
+      },
+      {
+       "type": "tool_use",
+       "id": "b4",
+       "name": "Bash",
+       "input": {
+        "command": "cat /home/u1/.claude/skills/gone/SKILL.md"
+       }
+      },
+      {
+       "type": "tool_use",
+       "id": "b5",
+       "name": "Bash",
+       "input": {
+        "command": "sed -i '' s/a/b/ /home/u1/.claude/skills/db-notes/SKILL.md"
+       }
+      },
+      {
+       "type": "tool_use",
+       "id": "b6",
+       "name": "Bash",
+       "input": {
+        "command": "cat /home/u1/.claude/skills/empty/SKILL.md"
+       }
+      },
+      {
+       "type": "tool_use",
+       "id": "b7",
+       "name": "Bash",
+       "input": {
+        "command": "cat /home/u1/.claude/skills/long-notes/SKILL.md"
+       }
+      },
+      {
+       "type": "tool_use",
+       "id": "b8",
+       "name": "Bash",
+       "input": {
+        "command": "cat /home/u1/.claude/skills/api-notes/SKILL.md"
+       }
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "tool_result",
+       "tool_use_id": "b1",
+       "content": "---\nname: release-steps\n---\n# Release steps\nShell cwd was reset to /work/repo"
+      },
+      {
+       "type": "tool_result",
+       "tool_use_id": "b2",
+       "content": "---\nname: db-notes\n---"
+      },
+      {
+       "type": "tool_result",
+       "tool_use_id": "b3",
+       "content": "3:deploy"
+      },
+      {
+       "type": "tool_result",
+       "tool_use_id": "b4",
+       "content": "cat: /home/u1/.claude/skills/gone/SKILL.md: No such file or directory",
+       "is_error": true
+      },
+      {
+       "type": "tool_result",
+       "tool_use_id": "b5",
+       "content": "(Bash completed with no output)"
+      },
+      {
+       "type": "tool_result",
+       "tool_use_id": "b6",
+       "content": "(Bash completed with no output)"
+      },
+      {
+       "type": "tool_result",
+       "tool_use_id": "b7",
+       "content": "<persisted-output>\nOutput too large (48.8KB). Full output saved to: /tmp/out.txt\n\nPreview (first 2KB):\n---\nname: long-notes\n</persisted-output>"
+      },
+      {
+       "type": "tool_result",
+       "tool_use_id": "b8",
+       "content": "/home/u1/.profile: line 2: no such file\n---\nname: api-notes\n---"
+      }
+     ]
+    }
+   ],
+   "reply": [
+    {
+     "type": "text",
+     "text": "Done."
+    }
+   ]
+  }
+ ]
+}

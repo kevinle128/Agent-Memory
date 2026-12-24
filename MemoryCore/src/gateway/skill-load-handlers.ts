@@ -41,8 +41,6 @@ const ROOT_DIRS: Record<string, string> = {
   agy_gemini_user: ".gemini/skills",
   omp_user: ".omp/agent/skills",
 };
-/** The plugin folder of a harness configuration folder, such as `~/.claude/plugins/`. */
-const PLUGIN_ROOT = /\/\.(claude|codex|cursor|gemini|omp|agents)\/plugins\//;
 /** A user's home folder, as a tool can write it. */
 const HOME = /^(~|\$HOME|\$\{HOME\}|\/root|(\/|[A-Za-z]:\/)(Users|home)\/[^/]+)$/;
 
@@ -119,7 +117,8 @@ function resolver(core: SkillCore | undefined, teamId: string) {
     return value;
   };
 
-  async function coreSkill(c: SkillCore, name: string, sha: string, how: string): Promise<Resolved | undefined> {
+  /** The Core skills of this name that have a version with the text. */
+  async function coreMatches(c: SkillCore, name: string, sha: string, how: string): Promise<Resolved[]> {
     const named = await once(`core:${name}`, async () => (await c.list({ team_id: teamId, filters: { name_prefix: name }, pagination: { limit: VERSION_LIMIT } })).items.filter((s) => s.name === name));
     const found: Resolved[] = [];
     for (const s of named) {
@@ -127,14 +126,14 @@ function resolver(core: SkillCore | undefined, teamId: string) {
       const equal = versions.filter((v) => hashAsLoaded(v.content, how) === sha);
       if (equal.length > 0) found.push({ skill: { kind: "core", skill_id: s.skill_id }, version: only(equal)?.version ?? "unknown" });
     }
-    return only(found);
+    return found;
   }
 
-  async function pluginSkill(c: SkillCore, folder: string, path: string, sha: string, how: string): Promise<Resolved | undefined> {
+  /** The team plugin skills of this folder name that have a version with the text; every plugin of the team is compared. */
+  async function pluginMatches(c: SkillCore, folder: string, sha: string, how: string): Promise<Resolved[]> {
     const items = await once("plugins", () => ifSupported(() => c.listTeamCatalog([teamId], "plugin"), []));
     const found = new Map<string, { item_id: string; path: string; versions: number[] }>();
-    // A plugin keeps its name as a folder on the machine, so only that plugin's versions are read.
-    for (const item of items.filter((i) => path.replaceAll("\\", "/").includes(`/${i.name}/`))) {
+    for (const item of items) {
       const history = await once(`history:${item.item_id}`, async () => c.listTeamCatalogVersions({ team_id: teamId, kind: "plugin", name: item.name, limit: VERSION_LIMIT }));
       for (const { version } of history) {
         const files = await once(`files:${item.item_id}:${version}`, async () => (await c.getTeamCatalogVersion({ team_id: teamId, kind: "plugin", name: item.name, version }))?.files ?? []);
@@ -147,8 +146,7 @@ function resolver(core: SkillCore | undefined, teamId: string) {
         }
       }
     }
-    const match = only([...found.values()]);
-    return match && { skill: { kind: "team_plugin", item_id: match.item_id, path: match.path }, version: only(match.versions) ?? "unknown" };
+    return [...found.values()].map((match) => ({ skill: { kind: "team_plugin", item_id: match.item_id, path: match.path }, version: only(match.versions) ?? "unknown" }));
   }
 
   async function localSkill(c: SkillCore, { turn, load }: StoredSkillLoad): Promise<Resolved | undefined> {
@@ -158,8 +156,10 @@ function resolver(core: SkillCore | undefined, teamId: string) {
     const row = only(rows.filter((r) => deviceIdOf(turn.userId, r.machine_id) === turn.deviceId && isInventoryFile(path, r)));
     if (!row) return undefined;
     const skill: SkillKey = { kind: "local", user_id: turn.userId, machine_id: row.machine_id, harness: row.harness, root_kind: row.root_kind, relative_path: row.relative_path };
-    // The inventory holds the latest file of each folder: a read of an older one equals no stored version.
-    return { skill, version: load.how === "read" && load.sha256 === row.content_hash.toLowerCase() ? load.sha256 : "unknown" };
+    // A complete read by Codex or Antigravity is the version also when the inventory, which holds only the latest file of
+    // each folder, lists another hash. Any other load has a version only when the two are equal. A partial read has no hash.
+    const sha = load.how === "read" && (turn.tool !== "claude" || load.sha256 === row.content_hash.toLowerCase()) ? load.sha256 : null;
+    return { skill, version: sha ?? "unknown" };
   }
 
   return async function resolve(stored: StoredSkillLoad): Promise<Resolved> {
@@ -168,14 +168,9 @@ function resolver(core: SkillCore | undefined, teamId: string) {
     if (!core) return unknown;
     const folder = load.path ? folderOf(load.path) : shortName(load.name);
     if (load.sha256) {
-      const sha = load.sha256;
-      const asCore = () => coreSkill(core, folder, sha, load.how);
-      const asPlugin = async () => (load.path ? pluginSkill(core, folder, load.path, sha, load.how) : undefined);
-      // A file under a harness plugin installation (`.claude/plugins/`, `.codex/plugins/`, ...) is first a plugin skill,
-      // even when a core skill has the same name and text. A `plugins` folder of a repository is not an installation.
-      const underPlugin = PLUGIN_ROOT.test(load.path?.replaceAll("\\", "/") ?? "");
-      const byText = underPlugin ? ((await asPlugin()) ?? (await asCore())) : ((await asCore()) ?? (await asPlugin()));
-      if (byText) return byText;
+      const byText = [...(await coreMatches(core, folder, load.sha256, load.how)), ...(await pluginMatches(core, folder, load.sha256, load.how))];
+      // The text decides before the path. A text that two stored skills hold does not say which of them was loaded.
+      if (byText.length > 0) return only(byText) ?? unknown;
     }
     return (load.path ? await localSkill(core, stored) : undefined) ?? unknown;
   };

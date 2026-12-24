@@ -1115,10 +1115,10 @@ The loads of one skill in one team, oldest first. The caller is an active member
 
 | Field | Content |
 |---|---|
-| `skill` | The `kind` and fields above, or `{ "kind": "unknown" }` when no stored skill matches |
-| `version` | Core skill version or team catalog version whose text is the loaded text; for a local skill the SHA-256 of a complete read when it equals the hash that the inventory lists for the file; else `"unknown"`, also when more than one version has the text |
+| `skill` | The `kind` and fields above, or `{ "kind": "unknown" }` when no stored skill matches. A stored version with the loaded text (Core or team plugin) decides before the path of a local skill. When two stored skills hold the text, for example a Core skill and a team plugin skill, the load is unknown |
+| `version` | Core skill version or team catalog version whose text is the loaded text, `"unknown"` when more than one version has it. For a local skill: the SHA-256 of a complete Codex or Antigravity read, also when the inventory lists another hash, or of a complete Claude read when the inventory lists the same hash. Else `"unknown"` |
 | `name`, `path` | The skill folder and the `SKILL.md` path as the tool saw it; `path` is `null` for `skill_call` |
-| `how` | `body` (the skill text in a Claude request), `skill_call` (a Claude `Skill` call with no text), `read` (the tool read `SKILL.md`) |
+| `how` | `body` (the skill text in a Claude request), `skill_call` (a Claude `Skill` call with no text), `read` (a `Read`, a file view, or a shell command of Codex or Claude `Bash` that prints `SKILL.md`). A shell or view read has a hash only when its text starts with the `---` line |
 | `partial` | Only a part of the file was read |
 | `edited` | The same turn also wrote this file |
 | `session_id`, `device_id`, `stream_id`, `turn_id`, `item_key` | The load's place. `item_key` is the timeline item of the call or of the request; a call that reads two skills adds `#2` to the second |

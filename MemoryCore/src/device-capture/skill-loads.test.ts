@@ -108,44 +108,64 @@ describe("skill loads of a turn", () => {
 const shellCall = (cmd: string, output: string, id = "s2.0"): TimelineItem => ({ id, type: "tool_call", ts: T, call_id: "k", name: "exec_command", args: { cmd }, status: "ok", result: output });
 const readBy = (cmd: string, output = "text") => detectSkillLoads("codex", [shellCall(cmd, output)]).map((l) => [l.name, l.partial ? "partial" : "full"]);
 
+/** Commands that print a SKILL.md, and whether they print all of it. */
+const PRINTS = [
+  ["cat a/SKILL.md", "full"],
+  ["nl -ba a/SKILL.md", "full"],
+  ["Get-Content .\\a\\SKILL.md", "full"],
+  ["type a\\SKILL.md", "full"],
+  ["less a/SKILL.md", "full"],
+  ["sed -n 1,80p a/SKILL.md", "partial"],
+  ["tail -n 20 a/SKILL.md", "partial"],
+  ["cat a/SKILL.md | head -50", "partial"],
+  ["cat a/SKILL.md | cut -c1-90", "partial"],
+  ["cat a/{SKILL.md,lib/run.mjs}", "full"],
+  ["cat \"$W/a/SKILL.md\"", "full"],
+  ["Get-Content -TotalCount 20 a/SKILL.md", "partial"],
+] as const;
+/** Commands that name a SKILL.md and do not load it. */
+const NOT_LOADS = [
+  "rg -n deploy a/SKILL.md",
+  "rg -n type a/SKILL.md",
+  "grep -r x . --include SKILL.md",
+  "ls a/SKILL.md",
+  "find . -name SKILL.md",
+  "wc -l a/SKILL.md",
+  "cat a/SKILL.md | grep name",
+  "sed -i s/x/y/ a/SKILL.md",
+  "head -5 skills/*/SKILL.md",
+  "cat a/SKILL.md.bak",
+  "cat notes.md > a/SKILL.md",
+  "git show HEAD:a/SKILL.md",
+];
+
 describe("codex shell commands", () => {
-  it.each([
-    ["cat a/SKILL.md", "full"],
-    ["nl -ba a/SKILL.md", "full"],
-    ["Get-Content .\\a\\SKILL.md", "full"],
-    ["type a\\SKILL.md", "full"],
-    ["less a/SKILL.md", "full"],
-    ["sed -n 1,80p a/SKILL.md", "partial"],
-    ["tail -n 20 a/SKILL.md", "partial"],
-    ["cat a/SKILL.md | head -50", "partial"],
-    ["cat a/SKILL.md | cut -c1-90", "partial"],
-    ["cat a/{SKILL.md,lib/run.mjs}", "full"],
-    ["cat \"$W/a/SKILL.md\"", "full"],
-    ["Get-Content -TotalCount 20 a/SKILL.md", "partial"],
-  ])("`%s` is a %s read", (cmd, how) => {
+  it.each(PRINTS)("`%s` is a %s read", (cmd, how) => {
     expect(readBy(cmd)).toEqual([["a", how]]);
   });
 
-  it.each([
-    "rg -n deploy a/SKILL.md",
-    "rg -n type a/SKILL.md",
-    "grep -r x . --include SKILL.md",
-    "ls a/SKILL.md",
-    "find . -name SKILL.md",
-    "wc -l a/SKILL.md",
-    "cat a/SKILL.md | grep name",
-    "sed -i s/x/y/ a/SKILL.md",
-    "head -5 skills/*/SKILL.md",
-    "cat a/SKILL.md.bak",
-    "cat notes.md > a/SKILL.md",
-    "git show HEAD:a/SKILL.md",
-  ])("`%s` is not a load", (cmd) => {
+  it.each(NOT_LOADS)("`%s` is not a load", (cmd) => {
     expect(readBy(cmd)).toEqual([]);
   });
 
   it("is not a load when the output is empty or says that the file is missing", () => {
     expect(readBy("cat a/SKILL.md", "")).toEqual([]);
     expect(readBy("cat a/SKILL.md", "cat: a/SKILL.md: No such file or directory")).toEqual([]);
+  });
+
+  it("has the hash of the text that one cat prints, when it starts with the frontmatter line", () => {
+    const [load] = detectSkillLoads("codex", [shellCall("cat a/SKILL.md", "---\nname: a\n---\nSteps.\n")]);
+    expect(load).toMatchObject({ partial: false, sha256: skillTextSha("---\nname: a\n---\nSteps.\n") });
+  });
+
+  it("is a load with no hash when a line is printed before the file", () => {
+    const [load] = detectSkillLoads("codex", [shellCall("cat a/SKILL.md", "/home/u1/.profile: line 2: no such file\n---\nname: a\n---\nSteps.\n")]);
+    expect(load).toMatchObject({ name: "a", partial: false, sha256: null });
+  });
+
+  it("is a load with no hash for an agy view that does not start with the frontmatter line", () => {
+    const view = (result: string): TimelineItem => ({ id: "s2.0", type: "tool_call", ts: T, call_id: "k", name: "read_file", args: { Path: "/w/a/SKILL.md" }, status: "ok", result });
+    expect(detectSkillLoads("agy", [view("Showing lines 1-1 of 1\n1: # Steps")])).toMatchObject([{ partial: false, sha256: null }]);
   });
 
   it("is partial with no hash when Codex cut the output", () => {
@@ -166,5 +186,61 @@ describe("codex shell commands", () => {
   it.each(["sed -i s/x/y/ /w/a/SKILL.md", "echo x >> a/SKILL.md", "printf y > ./a/SKILL.md"])("`%s` in the same turn marks the read as edited", (write) => {
     const loads = detectSkillLoads("codex", [shellCall("cat /w/a/SKILL.md", "text"), shellCall(write, "done", "s4.0")]);
     expect(loads.map((l) => l.edited)).toEqual([true]);
+  });
+});
+
+const bashCall = (command: string, result: string, id = "s2.0", status: "ok" | "failed" = "ok"): TimelineItem => ({ id, type: "tool_call", ts: T, call_id: "k", name: "Bash", args: { command }, status, result });
+const bashLoads = (...items: TimelineItem[]) => detectSkillLoads("claude", items);
+
+describe("claude bash commands", () => {
+  const FILE = "---\nname: a\n---\nSteps.";
+
+  it("gives the loads of the fixture: a full and a head read, a cut output, and a line before the file", async () => {
+    const H = "/home/u1/.claude/skills";
+    expect(await found("claude-bash")).toEqual([
+      ["release-steps", "read", "full", "-", "b1", `${H}/release-steps/SKILL.md`, sha("---\nname: release-steps\n---\n# Release steps\n")],
+      ["db-notes", "read", "partial", "edited", "b2", `${H}/db-notes/SKILL.md`, null],
+      ["long-notes", "read", "partial", "-", "b7", `${H}/long-notes/SKILL.md`, null],
+      ["api-notes", "read", "full", "-", "b8", `${H}/api-notes/SKILL.md`, null],
+    ]);
+  });
+
+  it.each(PRINTS)("`%s` is a %s read", (cmd, how) => {
+    expect(bashLoads(bashCall(cmd, "text")).map((l) => [l.name, l.partial ? "partial" : "full"])).toEqual([["a", how]]);
+  });
+
+  it.each(NOT_LOADS)("`%s` is not a load", (cmd) => {
+    expect(bashLoads(bashCall(cmd, "text"))).toEqual([]);
+  });
+
+  it("is not a load when the call failed, printed nothing or says that the file is missing", () => {
+    expect(bashLoads(bashCall("cat a/SKILL.md", FILE, "s2.0", "failed"))).toEqual([]);
+    expect(bashLoads(bashCall("cat a/SKILL.md", "(Bash completed with no output)"))).toEqual([]);
+    expect(bashLoads(bashCall("cat a/SKILL.md", "(Bash completed with no output)\nShell cwd was reset to /w"))).toEqual([]);
+    expect(bashLoads(bashCall("cat a/SKILL.md; true", "cat: a/SKILL.md: No such file or directory"))).toEqual([]);
+  });
+
+  it("has the hash of the file: the tool drops its final line break and can add a notice after it", () => {
+    expect(bashLoads(bashCall("cat a/SKILL.md", FILE))[0]).toMatchObject({ partial: false, sha256: skillTextSha(`${FILE}\n`) });
+    expect(bashLoads(bashCall("cat a/SKILL.md", `${FILE}\nShell cwd was reset to /work/repo`))[0]!.sha256).toBe(skillTextSha(`${FILE}\n`));
+  });
+
+  it("removes the notice only when it is the appended last line", () => {
+    const quoted = `${FILE}\nShell cwd was reset to /x is what the tool prints.\nEnd.`;
+    expect(bashLoads(bashCall("cat a/SKILL.md", quoted))[0]!.sha256).toBe(skillTextSha(`${quoted}\n`));
+    const inline = `${FILE} Shell cwd was reset to /x`;
+    expect(bashLoads(bashCall("cat a/SKILL.md", inline))[0]!.sha256).toBe(skillTextSha(`${inline}\n`));
+  });
+
+  it("has no hash when a line is printed before the file, and is partial when the tool cut the output", () => {
+    expect(bashLoads(bashCall("cat a/SKILL.md", `warning\n${FILE}`))[0]).toMatchObject({ partial: false, sha256: null });
+    expect(bashLoads(bashCall("cat a/SKILL.md", `${FILE}\n... [1200 characters truncated] ...\nend`))[0]).toMatchObject({ partial: true, sha256: null });
+  });
+
+  it.each(["sed -i s/x/y/ /w/a/SKILL.md", "echo x >> a/SKILL.md", "printf y > ./a/SKILL.md", "apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: a/SKILL.md\n*** End Patch\nEOF"])("`%s` in the same turn marks every load of the file as edited", (write) => {
+    const read: TimelineItem = { id: "s3.0", type: "tool_call", ts: T, call_id: "r", name: "Read", args: { file_path: "/w/a/SKILL.md" }, status: "ok", result: "1\tSteps." };
+    const body = { at: "0.0", seq: 1, ts: T, text: "Base directory for this skill: /w/a\n\nSteps.", resultIds: [] };
+    const loads = detectSkillLoads("claude", [read, bashCall("cat /w/a/SKILL.md", FILE), bashCall(write, "done", "s4.0")], [body]);
+    expect(loads.map((l) => [l.how, l.edited])).toEqual([["body", true], ["read", true], ["read", true]]);
   });
 });

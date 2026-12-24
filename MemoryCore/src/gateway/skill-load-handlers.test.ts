@@ -1,12 +1,14 @@
 /** The read routes of skill loads: who may read them, and which skill and version a load is. */
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { createSkillHarness, skillMd, type SkillHarness } from "../core/skill/__contract__/skill-core-harness.js";
+import { DeviceCaptureService } from "../device-capture/service.js";
 import { skillTextSha, type SkillLoad } from "../device-capture/skill-loads.js";
 import { DeviceCaptureStore } from "../device-capture/store.js";
+import { httpRequest, httpResponse } from "../device-capture/test-support.js";
 import { deviceIdOf } from "../device-logins/identity.js";
 import { makeSkillLoadRouteTable } from "./skill-load-handlers.js";
 
@@ -126,7 +128,7 @@ describe("the skill and version of a load", () => {
     expect(data.loads.map((l: any) => [l.skill, l.version])).toEqual([[core, 3], [core, 2], [{ kind: "unknown" }, "unknown"], [{ kind: "unknown" }, "unknown"]]);
   });
 
-  it("is the local skill of the same user, machine and home folder; the version is the hash only when it is the listed one", async () => {
+  it("is the local skill of the same user, machine and home folder", async () => {
     const hash = skillTextSha("# local\n");
     h.core.replaceLocalSkillInventory({ user_id: "ana", machine_id: "machine-a", items: [{ harness: "codex", source: "user", name: "local-notes", root_kind: "codex_user", relative_path: "local-notes/SKILL.md", content_hash: hash }] });
     const mine = { kind: "local", user_id: "ana", machine_id: "machine-a", harness: "codex", root_kind: "codex_user", relative_path: "local-notes/SKILL.md" };
@@ -134,18 +136,28 @@ describe("the skill and version of a load", () => {
     const s = turn("ana", [
       read({ sha256: hash }),
       read({ itemKey: "s2.0", partial: true }),
-      read({ itemKey: "s3.0", sha256: skillTextSha("an older file") }),
-      read({ itemKey: "s4.0", sha256: hash, path: "/work/repo/plugins/local-notes/SKILL.md" }),
+      read({ itemKey: "s3.0", sha256: hash, path: "/work/repo/plugins/local-notes/SKILL.md" }),
       // A project copy of the same name is not the skill of the home folder.
-      read({ itemKey: "s5.0", sha256: hash, path: "/work/repo/.codex/skills/local-notes/SKILL.md" }),
+      read({ itemKey: "s4.0", sha256: hash, path: "/work/repo/.codex/skills/local-notes/SKILL.md" }),
     ], { tool: "codex" });
     const { data } = await session("admin", "ana", s);
     const unknown = [{ kind: "unknown" }, "unknown"];
-    expect(data.loads.map((l: any) => [l.skill, l.version])).toEqual([[mine, hash], [mine, "unknown"], [mine, "unknown"], unknown, unknown]);
+    expect(data.loads.map((l: any) => [l.skill, l.version])).toEqual([[mine, hash], [mine, "unknown"], unknown, unknown]);
 
-    expect((await ofSkill("ana", mine)).data).toMatchObject({ total: 3, flagged: 0 });
-    expect((await ofSkill("admin", mine)).data.loads).toHaveLength(3);
+    expect((await ofSkill("ana", mine)).data).toMatchObject({ total: 2, flagged: 0 });
+    expect((await ofSkill("admin", mine)).data.loads).toHaveLength(2);
     expect((await ofSkill("ben", mine)).code).toBe(403);
+  });
+
+  it("has the hash of a complete Codex or Antigravity read as its version, also when the inventory lists another one", async () => {
+    h.core.replaceLocalSkillInventory({ user_id: "ana", machine_id: "machine-a", items: [{ harness: "codex", source: "user", name: "local-notes", root_kind: "codex_user", relative_path: "local-notes/SKILL.md", content_hash: skillTextSha("the latest file") }] });
+    const older = skillTextSha("an older file");
+    const read = (over: Partial<SkillLoad>) => load({ how: "read", name: "local-notes", path: "/home/u1/.codex/skills/local-notes/SKILL.md", sha256: older, ...over });
+    const versions = async (tool: string, loads: SkillLoad[]) => (await session("admin", "ana", turn("ana", loads, { tool }))).data.loads.map((l: any) => [l.skill.kind, l.version]);
+    expect(await versions("codex", [read({}), read({ itemKey: "s2.0", partial: true, sha256: null })])).toEqual([["local", older], ["local", "unknown"]]);
+    expect(await versions("agy", [read({}), read({ itemKey: "s2.0", partial: true, sha256: null })])).toEqual([["local", older], ["local", "unknown"]]);
+    // A Claude read is not named by that rule: it has a version only when the inventory lists the same hash.
+    expect(await versions("claude", [read({})])).toEqual([["local", "unknown"]]);
   });
 
   it("is the project skill only in the workspace whose hash the inventory lists", async () => {
@@ -180,43 +192,95 @@ describe("the skill and version of a load", () => {
     expect(data.loads.map((l: any) => [l.skill, l.version])).toEqual([[key, 1], [key, "unknown"]]);
     expect((await ofSkill("ana", key)).data).toMatchObject({ loads: [], total: 2, flagged: 1 });
   });
+});
 
-  it("is the team plugin skill for a plugin path even when a core skill has the same name and text", async () => {
-    const skill = await coreSkill("alpha");
+describe("a load that more than one stored skill can be", () => {
+  const publishPlugin = async (name: string, body: string) => {
     const files = [
-      { path: ".claude-plugin/plugin.json", content: JSON.stringify({ name: "kit" }), encoding: "utf-8" as const },
-      { path: "skills/alpha/SKILL.md", content: skillMd("alpha", skill.bodies[0]), encoding: "utf-8" as const },
+      { path: ".claude-plugin/plugin.json", content: JSON.stringify({ name, version: "1" }), encoding: "utf-8" as const },
+      { path: "skills/alpha/SKILL.md", content: skillMd("alpha", body), encoding: "utf-8" as const },
     ];
-    const { request } = await h.core.submitTeamCatalogRequest({ team_id: "team-1", kind: "plugin", name: "kit", description: "kit", base_version: 0, submitted_by: "admin", files: files as never });
+    const { request } = await h.core.submitTeamCatalogRequest({ team_id: "team-1", kind: "plugin", name, description: name, base_version: 0, submitted_by: "admin", files: files as never });
     await h.core.approveTeamCatalogRequest({ request_id: request.request_id, approved_by: "admin" });
-    const sha256 = skillTextSha(skill.bodies[0]!);
-    const s = turn("ben", [load({ path: "/home/u1/.claude/plugins/cache/team/kit/1.0.0/skills/alpha/SKILL.md", sha256 }), load({ itemKey: "s2.0", sha256 })]);
-    const { data } = await session("admin", "ben", s);
-    const item = h.core.listTeamCatalog(["team-1"], "plugin")[0]!;
-    expect(data.loads.map((l: any) => [l.skill, l.version])).toEqual([
-      [{ kind: "team_plugin", item_id: item.item_id, path: "skills/alpha/SKILL.md" }, 1],
-      [{ kind: "core", skill_id: skill.id }, 1],
-    ]);
+  };
+  /** An inventory row whose folder matches the loaded path, so a path match is possible too. */
+  const listLocally = (root_kind: string, harness: "claude" | "codex" | "agy", relative_path: string) =>
+    h.core.replaceLocalSkillInventory({ user_id: "ana", machine_id: "machine-a", items: [{ harness, source: "user", name: "alpha", root_kind, relative_path, content_hash: skillTextSha("x") }] });
+  const resolved = async (path: string, sha256: string, over: Partial<SkillLoad> = {}, tool = "claude") =>
+    (await session("admin", "ana", turn("ana", [load({ path, sha256, ...over })], { tool }))).data.loads.map((l: any) => [l.skill.kind, l.version]);
+
+  const PATHS = [
+    ["a Claude plugin cache", "/home/u1/.claude/plugins/cache/team/kit/1.0.0/skills/alpha/SKILL.md"],
+    ["an Antigravity plugin folder", "/home/u1/.gemini/config/plugins/kit/skills/alpha/SKILL.md"],
+    ["a repository", "/work/repo/.claude/skills/alpha/SKILL.md"],
+  ] as const;
+
+  it.each(PATHS)("is unknown when a Core skill and a team plugin skill hold the text, loaded from %s", async (_, path) => {
+    const skill = await coreSkill("alpha");
+    await publishPlugin("kit", skill.bodies[0]!);
+    expect(await resolved(path, skillTextSha(skill.bodies[0]!))).toEqual([["unknown", "unknown"]]);
   });
 
-  it("stays the core skill for a repository plugins folder that is no plugin installation", async () => {
+  it("is unknown when two Core skills with the same name hold the text and one plugin skill does too", async () => {
     const skill = await coreSkill("alpha");
-    const files = [
-      { path: ".claude-plugin/plugin.json", content: JSON.stringify({ name: "kit" }), encoding: "utf-8" as const },
-      { path: "skills/alpha/SKILL.md", content: skillMd("alpha", skill.bodies[0]), encoding: "utf-8" as const },
-    ];
-    const { request } = await h.core.submitTeamCatalogRequest({ team_id: "team-1", kind: "plugin", name: "kit", description: "kit", base_version: 0, submitted_by: "admin", files: files as never });
-    await h.core.approveTeamCatalogRequest({ request_id: request.request_id, approved_by: "admin" });
-    const sha256 = skillTextSha(skill.bodies[0]!);
-    const s = turn("ben", [
-      load({ path: "/work/repo/plugins/kit/skills/alpha/SKILL.md", sha256 }),
-      load({ itemKey: "s1.1", path: "/work/repo/.cache/plugins/kit/skills/alpha/SKILL.md", sha256 }),
+    await h.core.create({ team_id: "team-1", agent_id: "agent-2", user_id: "ben", name: "alpha", content: skillMd("alpha", skill.bodies[0]) });
+    await publishPlugin("kit", skill.bodies[0]!);
+    expect(await resolved(PATHS[0][1], skillTextSha(skill.bodies[0]!))).toEqual([["unknown", "unknown"]]);
+  });
+
+  it("is not given to a local skill when two stored skills hold its text", async () => {
+    await publishPlugin("kit", "Shared.");
+    await publishPlugin("tools", "Shared.");
+    listLocally("claude_user", "claude", "alpha/SKILL.md");
+    expect(await resolved("/home/u1/.claude/skills/alpha/SKILL.md", skillTextSha("Shared."))).toEqual([["unknown", "unknown"]]);
+  });
+
+  it("is the stored skill whose text it is, before the local skill whose path it is", async () => {
+    const skill = await coreSkill("alpha");
+    listLocally("claude_user", "claude", "alpha/SKILL.md");
+    const path = "/home/u1/.claude/skills/alpha/SKILL.md";
+    expect(await resolved(path, skillTextSha(skill.bodies[1]!))).toEqual([["core", 2]]);
+    await publishPlugin("kit", "Plugin only.");
+    expect(await resolved(path, skillTextSha("Plugin only."))).toEqual([["team_plugin", 1]]);
+    expect(await resolved(path, skillTextSha("In no stored skill."))).toEqual([["local", "unknown"]]);
+  });
+
+  it("is the one plugin skill with the text, also when the path does not name the plugin", async () => {
+    await publishPlugin("kit", "Plugin only.");
+    expect(await resolved("/work/repo/.claude/skills/alpha/SKILL.md", skillTextSha("Plugin only."))).toEqual([["team_plugin", 1]]);
+  });
+});
+
+describe("a Claude skill body, from the request to the read route", () => {
+  it("is found by the timeline, stored with the turn and read with the version whose body it is", async () => {
+    const skill = await coreSkill("release-steps");
+    const service = new DeviceCaptureService({
+      store,
+      sink: { upsert: async () => undefined, deleteIds: async () => undefined },
+      resolveIdentity: async () => ({ teamId: "team-1", identity: { teamId: "team-1", agentId: "agent-1", taskId: "default" }, reason: null }),
+      afterL0: async () => undefined,
+      now: () => T0 + 10_000,
+      log: { info: () => undefined, warn: () => undefined },
+    });
+    const { exchanges } = JSON.parse(readFileSync(new URL("../device-capture/__fixtures__/skill-loads-claude-body.json", import.meta.url), "utf8")) as { exchanges: { messages: unknown[]; reply: unknown[] }[] };
+    const rows = exchanges.flatMap((x, i) => {
+      const common = { t: T0, ex: `e${i}`, tool: "claude" as const, agent: "ag1", pid: null };
+      return [
+        { ...common, seq: i * 2 + 1, kind: "req", raw: httpRequest("/v1/messages?beta=true", { model: "m", max_tokens: 100, messages: x.messages }).toString("base64") },
+        { ...common, seq: i * 2 + 2, kind: "res", status: 200, raw: httpResponse(200, JSON.stringify({ content: x.reply }), { type: "application/json" }).toString("base64") },
+      ];
+    });
+    await service.ingest({ deviceId: "dev-a", userId: "ana" }, {
+      batch_id: "b1", stream_id: "s1", from_seq: 1, to_seq: rows.length, rows,
+      turns: [{ turn_id: "body-turn", session_id: "sess-body", tool: "claude", key: { agent: "ag1", pid: null }, end_seq: rows.length, ended_at: T0 + 1000, injected: null }],
+    });
+    await service.settle();
+
+    const key = { kind: "core", skill_id: skill.id };
+    expect((await session("admin", "ana", "sess-body")).data.loads).toEqual([
+      expect.objectContaining({ skill: key, version: 3, how: "body", name: "release-steps", path: "/home/u1/.claude/skills/release-steps/SKILL.md", call_id: "tu1", partial: false, edited: false }),
     ]);
-    const { data } = await session("admin", "ben", s);
-    expect(data.loads.map((l: any) => [l.skill, l.version])).toEqual([
-      [{ kind: "core", skill_id: skill.id }, 1],
-      [{ kind: "core", skill_id: skill.id }, 1],
-    ]);
+    expect((await ofSkill("ana", key)).data).toMatchObject({ total: 1, flagged: 0 });
   });
 });
 

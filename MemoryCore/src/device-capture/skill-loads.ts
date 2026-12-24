@@ -53,6 +53,12 @@ function unnumbered(text: string, number: RegExp): string | null {
   return lines.every((l) => number.test(l)) ? lines.map((l) => l.replace(number, "")).join("\n") : null;
 }
 
+/**
+ * The hash of a printed or viewed SKILL.md, or null when the text does not start with its frontmatter line. Core keeps the
+ * hash and not the text, so a hash with a warning or another line before the file could not be corrected later.
+ */
+const fileSha = (text: string) => (/^---\r?\n/.test(text) ? skillTextSha(text) : null);
+
 // ── claude ───────────────────────────────────────────────────────────────────────────────────────
 
 function claudeLoads(items: TimelineItem[], bodies: SkillBodyPart[]): Found[] {
@@ -97,10 +103,11 @@ function claudeLoads(items: TimelineItem[], bodies: SkillBodyPart[]): Found[] {
     const text = partial ? null : unnumbered(c.result, /^\s*\d+(\t|→)/);
     out.push({ itemKey: c.id, callId: c.call_id, how: "read", name: folderOf(path), path, partial, sha256: text === null ? null : skillTextSha(text), ts: c.ts });
   }
+  out.push(...shellLoads(items, ["Bash"], claudeOutputText, CLAUDE_CUT));
   return out;
 }
 
-// ── codex ────────────────────────────────────────────────────────────────────────────────────────
+// ── shell reads: the Codex shell and the Claude `Bash` tool ──────────────────────────────────────
 
 const CODEX_SHELL = ["exec", "exec_command", "shell"];
 const PRINT = "cat|sed|head|tail|nl|bat|less|Get-Content|type";
@@ -109,7 +116,8 @@ const PRINT = "cat|sed|head|tail|nl|bat|less|Get-Content|type";
  * tool opens a command string. A program name that is an argument of another command does not match.
  */
 const PRINT_COMMAND = new RegExp(`(?:^\\s*(?:(?:do|then|else|sudo|time)\\s+)?|(?:\\bcmd\\s*:\\s*|-l?c\\s+|\\()\\s*["']?)[({\\s]*(${PRINT})\\s+(.*)$`);
-const TRUNCATED = /Warning: truncated output|tokens truncated|Total output lines/;
+const CODEX_CUT = /Warning: truncated output|tokens truncated|Total output lines/;
+const CLAUDE_CUT = /^<persisted-output>|\[\d+ (characters|lines) truncated\]/;
 
 /** The command of a shell call: the `cmd` or `command` of the arguments, or the JavaScript text of the `exec` tool. */
 function commandText(args: unknown): string {
@@ -168,6 +176,15 @@ function codexOutputText(result: string): string {
   }
 }
 
+/**
+ * What a Claude `Bash` call printed. The tool can add a line about the working folder, has its own words for an empty
+ * output, and drops the final line break of the output, which is put back: a file without one then matches nothing.
+ */
+function claudeOutputText(result: string): string {
+  const printed = result.replace(/(^|\n)Shell cwd was reset to [^\n]*$/, "");
+  return printed.trim() && printed !== "(Bash completed with no output)" ? `${printed}\n` : "";
+}
+
 /** True when the call ran nothing but one `cat` of one file, so its output is that file. */
 function isWholeFile(args: unknown): boolean {
   let command: string | undefined = commandText(args);
@@ -177,18 +194,19 @@ function isWholeFile(args: unknown): boolean {
   return /^\s*cat\s+("[^"]*"|'[^']*'|[^\s;|&<>'"]+)\s*$/.test(command ?? "");
 }
 
-function codexLoads(items: TimelineItem[]): Found[] {
+/** The loads of the shell calls that print a SKILL.md. `printedText` takes off what the tool adds to the output. */
+function shellLoads(items: TimelineItem[], tools: readonly string[], printedText: (result: string) => string, cut: RegExp): Found[] {
   const out: Found[] = [];
-  for (const c of okCalls(items, CODEX_SHELL)) {
-    const output = codexOutputText(c.result ?? "");
+  for (const c of okCalls(items, tools)) {
+    const output = printedText(c.result ?? "");
     if (!output.trim()) continue;
-    const truncated = TRUNCATED.test(c.result ?? "");
+    const truncated = cut.test(c.result ?? "");
     const errors = output.split("\n").filter((l) => /No such file or directory|Permission denied/.test(l));
     const read = [...printedSkillFiles(commandText(c.args))].filter(([path]) => !errors.some((l) => l.includes(path.replace(/^~/, ""))));
     read.forEach(([path, partial], i) => {
       const whole = !partial && !truncated && read.length === 1 && isWholeFile(c.args);
       // One call that prints two skills is two loads; the key stays unique in the turn.
-      out.push({ itemKey: i === 0 ? c.id : `${c.id}#${i + 1}`, callId: c.call_id, how: "read", name: folderOf(path), path, partial: partial || truncated, sha256: whole ? skillTextSha(output) : null, ts: c.ts });
+      out.push({ itemKey: i === 0 ? c.id : `${c.id}#${i + 1}`, callId: c.call_id, how: "read", name: folderOf(path), path, partial: partial || truncated, sha256: whole ? fileSha(output) : null, ts: c.ts });
     });
   }
   return out;
@@ -206,26 +224,33 @@ function agyLoads(items: TimelineItem[]): Found[] {
     const partial = !!range && (range[1] !== "1" || range[2] !== range[3]);
     // The view shows no final line break; a file without one gives a hash that matches nothing.
     const text = partial || !range ? null : unnumbered(lines.join("\n"), /^\d+: /);
-    out.push({ itemKey: c.id, callId: c.call_id, how: "read", name: folderOf(path), path, partial, sha256: text === null ? null : skillTextSha(`${text}\n`), ts: c.ts });
+    out.push({ itemKey: c.id, callId: c.call_id, how: "read", name: folderOf(path), path, partial, sha256: text === null ? null : fileSha(`${text}\n`), ts: c.ts });
   }
   return out;
 }
 
 // ── writes of the same turn ──────────────────────────────────────────────────────────────────────
 
+/** The SKILL.md paths that a shell command or a patch writes. */
+function shellWrites(text: string): string[] {
+  const patterns = [
+    /\*\*\* (?:Add File|Update File|Delete File|Move to): (.*?SKILL\.md)/g,
+    />>?\s*["']?([^\s"'|;&<>()]*SKILL\.md)/g,
+    /\bsed\s+(?:[^;|&\n]*\s)?-i[^;|&\n]*?([^\s"'|;&<>()]*SKILL\.md)/g,
+  ];
+  return patterns.flatMap((pattern) => [...text.matchAll(pattern)].map((m) => m[1]!));
+}
+
 /** The SKILL.md paths that the turn wrote. */
 function writtenSkillFiles(tool: TimelineTool, items: TimelineItem[]): string[] {
+  if (tool === "agy") return [];
   const done = calls(items).filter((c) => c.status !== "failed");
-  if (tool === "claude") return done.filter((c) => /^(Edit|Write|MultiEdit)$/.test(c.name)).map((c) => str(asRecord(c.args).file_path)).filter(isSkillFile);
-  if (tool !== "codex") return [];
-  const out: string[] = [];
-  for (const c of done.filter((c) => c.name === "apply_patch" || CODEX_SHELL.includes(c.name))) {
-    const text = commandText(c.args);
-    for (const m of text.matchAll(/\*\*\* (?:Add File|Update File|Delete File|Move to): (.*?SKILL\.md)/g)) out.push(m[1]!);
-    for (const m of text.matchAll(/>>?\s*["']?([^\s"'|;&<>()]*SKILL\.md)/g)) out.push(m[1]!);
-    for (const m of text.matchAll(/\bsed\s+(?:[^;|&\n]*\s)?-i[^;|&\n]*?([^\s"'|;&<>()]*SKILL\.md)/g)) out.push(m[1]!);
-  }
-  return out;
+  const shells = tool === "claude" ? ["Bash"] : ["apply_patch", ...CODEX_SHELL];
+  const fileTools = tool === "claude" ? done.filter((c) => /^(Edit|Write|MultiEdit)$/.test(c.name)) : [];
+  return [
+    ...fileTools.map((c) => str(asRecord(c.args).file_path)).filter(isSkillFile),
+    ...done.filter((c) => shells.includes(c.name)).flatMap((c) => shellWrites(commandText(c.args))),
+  ];
 }
 
 /** True when two paths name one file; one of them can be relative to the folder of the call. */
@@ -244,7 +269,7 @@ export function findSkillLoads(tool: TimelineTool, items: TimelineItem[], bodies
 }
 
 export function detectSkillLoads(tool: TimelineTool, items: TimelineItem[], bodies: SkillBodyPart[] = []): SkillLoad[] {
-  const found = tool === "claude" ? claudeLoads(items, bodies) : tool === "codex" ? codexLoads(items) : agyLoads(items);
+  const found = tool === "claude" ? claudeLoads(items, bodies) : tool === "codex" ? shellLoads(items, CODEX_SHELL, codexOutputText, CODEX_CUT) : agyLoads(items);
   if (found.length === 0) return [];
   const written = writtenSkillFiles(tool, items);
   return found.map((f) => ({ ...f, edited: f.path !== null && written.some((w) => sameFile(w, f.path!)) }));
