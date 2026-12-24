@@ -16,6 +16,7 @@ export function UserBadge({
   title,
   youText,
   getTitle,
+  name,
 }: {
   userId: string;
   /** 是否为当前用户（决定是否追加“你”标记） */
@@ -26,8 +27,11 @@ export function UserBadge({
   youText: string;
   /** 基于 displayName 生成 hover 提示的回调（优先于 title） */
   getTitle?: (displayName: string) => string;
+  /** A name that the caller already has. It is shown, and the user is not looked up. */
+  name?: string;
 }) {
-  const displayName = useUserDisplayName(userId);
+  const lookedUp = useUserDisplayName(name ? null : userId);
+  const displayName = name || lookedUp;
   const resolvedTitle = getTitle
     ? getTitle(displayName || userId)
     : (title ?? userId);
