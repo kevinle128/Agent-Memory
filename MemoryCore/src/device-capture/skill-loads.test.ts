@@ -330,6 +330,7 @@ describe("claude bash reads that the two signs do not decide are recorded", () =
     ["all lines from one line on", "tail -n +5 a/SKILL.md"],
     ["all lines but the last ones", "head -n -5 a/SKILL.md"],
     ["a count of characters", "head -c 400 a/SKILL.md"],
+    ["a count written in the long form", "head --lines=20 a/SKILL.md"],
   ])("%s: `%s`", (_, cmd) => {
     expect(loadedBy(cmd)).toEqual([["a", "partial"]]);
   });
@@ -343,6 +344,7 @@ describe("claude bash reads that the two signs do not decide are recorded", () =
     ["a loop whose list is not all in skills/", 'for d in skills/a other/b; do cat "$d/SKILL.md"; done', "text", "$d", "full"],
     ["a path from another command", "cat $(find . -name SKILL.md)", "text", "", "full"],
     ["a path under a folder that the command went to", "cd skills && cat a/SKILL.md", "text", "a", "full"],
+    ["a written path in a while-read loop", "while read -r x; do cat a/SKILL.md; done", "text", "a", "full"],
   ])("%s: `%s`", (_, cmd, output, name, how) => {
     expect(loadedBy(cmd, output)).toEqual([[name, how]]);
   });
