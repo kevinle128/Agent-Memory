@@ -2,10 +2,11 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { gunzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DeviceCaptureService, type CaptureBatch, type CaptureRow, type CaptureTurnMark, type L0Sink } from "./service.js";
-import { DeviceCaptureStore, captureDbPath } from "./store.js";
+import { DeviceCaptureStore, captureDbPath, type TurnRecord } from "./store.js";
+import type { LangfuseSender } from "./langfuse-export.js";
 import { RECALL, claudeSse, httpRequest, httpResponse, sse, wsFramesShared } from "./test-support.js";
 import { resolveCaptureBodyLimits } from "../utils/env-config.js";
 import { buildProjectIdentity } from "./project-identity.js";
@@ -20,7 +21,7 @@ afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
-function setup(over: { identity?: (userId: string) => Promise<{ teamId: string; agentId: string; taskId: string } | null>} = {}) {
+function setup(over: { identity?: (userId: string) => Promise<{ teamId: string; agentId: string; taskId: string } | null>; langfuse?: LangfuseSender } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), "dc-"));
   dirs.push(dir);
   const file = path.join(dir, "metadata.db");
@@ -47,6 +48,7 @@ function setup(over: { identity?: (userId: string) => Promise<{ teamId: string; 
       return i ? { teamId: i.teamId, identity: i, reason: null } : { teamId: null, identity: null, reason: "no_team" };
     },
     afterL0: async (n) => void notified.push(n),
+    ...(over.langfuse ? { langfuse: over.langfuse } : {}),
     now: () => clock.now,
     log: { info: (m) => logs.push(m), warn: (m) => logs.push(m) },
   });
@@ -1101,5 +1103,140 @@ describe("values that go up as staged parts", () => {
     for (const o of bad) expect(() => h.service.ingestPart(A, { ...ok, ...o } as never), JSON.stringify(Object.keys(o))).toThrow();
     expect(() => h.service.ingestPart(A, ok)).not.toThrow();
     expect(() => h.service.ingestPart(A, { ...ok, seq: 0, upload_id: "zero" })).not.toThrow();
+  });
+});
+
+describe("the rows of a turn are read in steps", () => {
+  /** Text that the gzip of a stored row can not make much smaller. */
+  const noise = (bytes: number) => randomBytes(bytes).toString("base64");
+  const MB = 1024 * 1024;
+
+  function rowStore() {
+    const store = new DeviceCaptureStore(":memory:");
+    store.init();
+    const db = (store as unknown as { db: DatabaseSync }).db;
+    const add = (row: CaptureRow, agent: string | null, pid: number | null = null) => {
+      db.prepare("INSERT INTO device_capture_rows (device_id, stream_id, seq, user_id, kind, ex, agent_key, pid, t, body) VALUES ('d', 's', ?, 'u', ?, ?, ?, ?, 0, ?)")
+        .run(row.seq, row.kind, row.ex ?? null, agent, pid, gzipSync(JSON.stringify(row)));
+      return row;
+    };
+    return { store, db, add };
+  }
+  const row = (seq: number, kind: CaptureRow["kind"], ex: string, raw = `row ${seq}`): CaptureRow => ({ seq, t: 0, kind, ex, raw });
+  const turn = (agentKey: string | null, pid: number | null, startSeq: number, endSeq: number) =>
+    ({ deviceId: "d", streamId: "s", turnId: "t1", userId: "u", agentKey, pid, startSeq, endSeq }) as TurnRecord;
+
+  /** An earlier turn with a socket, then a turn of six rows in several steps with a row over one step and two replies that do not go by their place. */
+  function turnOfSeveralSteps(agent: string | null, pid: number | null) {
+    const h = rowStore();
+    const put = (r: CaptureRow) => h.add(r, agent, pid);
+    const earlier = [put(row(1, "ws-open", "sock")), put(row(2, "req", "old")), put(row(3, "ws-frame", "sock", noise(2 * MB)))];
+    const own = [
+      put(row(5, "ws-frame", "sock", noise(2 * MB))),
+      // seq 6 answers the request of the earlier turn: it is that turn's.
+      put(row(7, "req", "a", noise(2 * MB))),
+      put(row(8, "res", "a", noise(6 * MB))),
+      put(row(9, "ws-frame", "sock", noise(2 * MB))),
+      put(row(10, "req", "b")),
+    ];
+    const oldReply = put(row(6, "res", "old"));
+    put(row(12, "req", "next"));
+    // A reply that came after the end of the turn, to a request inside it.
+    const late = put(row(14, "res", "b", noise(2 * MB)));
+    return { ...h, t: turn(agent, pid, 4, 10), earlier, oldReply, rows: [...own, late] };
+  }
+
+  it.each([["an agent key", "a", null], ["no agent key", null, 7]])("gives the same rows in the same order for a turn with %s", async (_what, agent, pid) => {
+    const h = turnOfSeveralSteps(agent, pid);
+    expect(await h.store.rowsOfTurn(h.t, h.t.startSeq)).toEqual(h.rows);
+    expect(await h.store.rowsOfExchanges(h.t, ["sock"], h.t.startSeq)).toEqual([h.earlier[0], h.earlier[2]]);
+    h.store.close();
+  });
+
+  it("lets other work run between two steps, and gives no rows of a turn that is deleted meanwhile", async () => {
+    const h = turnOfSeveralSteps("a", null);
+    const read = h.store.rowsOfTurn(h.t, h.t.startSeq);
+    let removed = 0;
+    setImmediate(() => (removed = h.store.deleteTurn(h.t)));
+    expect(await read).toEqual([]);
+    expect(removed).toBe(h.rows.length);
+    h.store.close();
+  });
+
+  it("gives the turn as it was when the read began: a row that arrives between two steps is in the next read", async () => {
+    const h = turnOfSeveralSteps("a", null);
+    const read = h.store.rowsOfTurn(h.t, h.t.startSeq);
+    let added: CaptureRow | undefined;
+    setImmediate(() => (added = h.add(row(15, "res", "b"), "a")));
+    expect(await read).toEqual(h.rows);
+    expect(await h.store.rowsOfTurn(h.t, h.t.startSeq)).toEqual([...h.rows, added]);
+    h.store.close();
+  });
+
+  it("lists the rows of a socket through the index of the exchanges", async () => {
+    const h = turnOfSeveralSteps("a", null);
+    const prepare = h.db.prepare.bind(h.db);
+    const seen: string[] = [];
+    h.db.prepare = (sql: string) => (seen.push(sql), prepare(sql));
+    await h.store.rowsOfExchanges(h.t, ["sock"], h.t.startSeq);
+    h.db.prepare = prepare;
+    const plan = (prepare(`EXPLAIN QUERY PLAN ${seen[0]}`).all(...Array(seen[0]!.match(/\?/g)!.length).fill(1)) as { detail: string }[]).map((r) => r.detail);
+    expect(plan).toEqual([expect.stringMatching(/USING INDEX device_capture_rows_ex/)]);
+    h.store.close();
+  });
+
+  /** A service whose one turn has two large exchanges, so its read takes several steps. Langfuse is down while it is stored. */
+  async function serviceWithLargeTurn() {
+    let up = false;
+    const bodies: string[] = [];
+    const h = setup({ langfuse: { send: async (json) => (up ? (bodies.push(json), { outcome: "sent" }) : { outcome: "down" }) } });
+    const answer = (seq: number, question: string) => claudeExchange(seq, "ag1", question, "an answer");
+    const rows = [...answer(1, `first ${noise(3 * MB)}`), ...answer(4, `second ${noise(3 * MB)}`)];
+    await h.service.ingest(A, batch("b1", 1, 5, rows.slice(0, 5), [mark("t1", "ag1", 5)]));
+    up = true;
+    h.clock.now += 3 * 60_000;
+    const count = (table: string, where = "1 = 1") => Number((h.store.connection().prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE ${where}`).get() as { n: number }).n);
+    return { ...h, bodies, lastRow: rows[5]!, count, t: () => h.store.turnsOf("user-a", 1, 0)[0]! };
+  }
+
+  it("sends nothing of a turn that is deleted while its rows are read for Langfuse", async () => {
+    const h = await serviceWithLargeTurn();
+    const t = h.t();
+    const pass = h.service.exportPass();
+    setImmediate(() => h.store.deleteTurn(t));
+    await pass;
+    // Not even the root span goes out: no trace of the turn is left.
+    expect(h.bodies).toEqual([]);
+    expect(h.count("device_capture_turns")).toBe(0);
+    expect(h.logs.filter((l) => l.includes("unreadable:") || l.includes("are unreadable") || l.includes("export failed"))).toEqual([]);
+  });
+
+  it("stores no item of a turn that is deleted while its rows are read for the timeline", async () => {
+    const h = await serviceWithLargeTurn();
+    const t = h.t();
+    h.store.connection().exec("UPDATE device_capture_turns SET timeline_done = 0; DELETE FROM device_capture_items");
+    const build = h.service.buildTimelines();
+    setImmediate(() => h.store.deleteTurn(t));
+    await build;
+    expect(h.count("device_capture_items")).toBe(0);
+  });
+
+  it("does not mark a turn as sent when a late reply arrives while its rows are read; the next pass has the reply", async () => {
+    const h = await serviceWithLargeTurn();
+    const pass = h.service.exportPass();
+    setImmediate(() => void h.replyOnly(A, batch("b2", 6, 6, [h.lastRow])));
+    await pass;
+    await h.service.settle();
+    await h.service.exportPass();
+    // The root closes each build of the turn: the first build has one reply, the last one both.
+    const builds = [""];
+    for (const body of h.bodies) {
+      builds[builds.length - 1] += body;
+      if (body.includes('"name":"device-turn"')) builds.push("");
+    }
+    const outputs = (json: string) => (json.match(/langfuse\.observation\.output/g) ?? []).length;
+    // The last element is the empty start of a build that did not come.
+    expect([outputs(builds[0]!), outputs(builds.at(-2)!)]).toEqual([1, 2]);
+    expect(h.count("device_capture_turns", "langfuse_done = 1")).toBe(1);
   });
 });

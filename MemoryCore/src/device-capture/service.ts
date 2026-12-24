@@ -126,10 +126,10 @@ const MAX_MARKS = 500;
 const DAY_MS = 86_400_000;
 /** A provisioning job that has not started within this time is dropped with its key. */
 const JOB_MAX_WAIT_MS = 2 * 60_000;
-/** A pass sends at most this many turns and this many bytes (the first turn of a pass goes whole, however large). */
+/** A pass begins at most this many turns, and no further one after this many bytes (a turn that began goes whole, however large). */
 const LANGFUSE_PASS_TURNS = 50;
 const LANGFUSE_PASS_BYTES = 32 * 1024 * 1024;
-/** After Langfuse could not be reached, no pass asks it again for this long. */
+/** After Langfuse could not take a body, no pass asks it again for this long. A turn whose POST broke waits twice as long after each try. */
 const LANGFUSE_BACKOFF_MS = 2 * 60_000;
 /** The drain asks again this often with no upload: it retries what a block held back and has no part in the rule for holes. */
 const DRAIN_TICK_MS = 60_000;
@@ -335,6 +335,8 @@ export class DeviceCaptureService {
   /** The pass that runs now: a second ask joins it instead of starting another. */
   private langfuseRun: Promise<void> | undefined;
   private langfuseBlockedUntil = 0;
+  /** True when the next pass begins with a turn that already has a counted try, so new turns cannot keep it waiting. */
+  private langfuseRetryNext = false;
   /** The drain that runs now, and whether it is asked for again while it runs. */
   private drainRun: Promise<void> | undefined;
   private drainAgain = false;
@@ -1211,8 +1213,8 @@ export class DeviceCaptureService {
   // ── Langfuse export ──────────────────────────────────────────────────────────────────────────
 
   /**
-   * Sends complete turns that Langfuse does not have yet, oldest first, one at a time. It does not depend on the L0 or on the
-   * owner's session default. A pass that is asked while one runs joins the running one. Resolves when the pass is over.
+   * Sends complete turns that Langfuse does not have yet, one at a time and each in one or more bodies. It does not depend on the
+   * L0 or on the owner's session default. A pass that is asked while one runs joins the running one. Resolves when the pass is over.
    */
   exportPass(): Promise<void> {
     if (!this.d.langfuse) return Promise.resolve();
@@ -1222,53 +1224,102 @@ export class DeviceCaptureService {
     return this.langfuseRun;
   }
 
+  /**
+   * A pass takes the turns without a counted try, the first of each stream. A retry pass first takes one turn with a counted try,
+   * the one that is due the longest; it is every other pass while such a turn is due, and any pass with no other turn to take.
+   */
   private async runLangfuse(sender: LangfuseSender): Promise<void> {
     const { store, log } = this.d;
     try {
       if (this.d.now() < this.langfuseBlockedUntil) return;
-      let tried = 0;
+      let turns = 0;
       let bytes = 0;
       let halted = false;
-      await this.eachHead("langfuse", (o) => store.headTurns("langfuse", HEAD_PAGE, { ...o, now: this.d.now() }), async (turn) => {
-        if (tried >= LANGFUSE_PASS_TURNS) {
+      let posted = false;
+
+      const send = async (turn: TurnRecord): Promise<boolean | string> => {
+        if (turns >= LANGFUSE_PASS_TURNS || (turns > 0 && bytes >= LANGFUSE_PASS_BYTES)) {
           halted = true;
           return false;
         }
-        let json: string;
+        let part = 0;
+        let size = 0;
+        // True while the next body is read from the rows and built.
+        let building = true;
         try {
-          json = (await buildTurnPayload(turn, groupByExchange(await this.rowsForTurn(turn)))).json;
+          const rows = await this.rowsForTurn(turn);
+          // Deleted while its rows were read: not even its root span goes out, and there is no turn left to mark.
+          if (!store.turnOfKey(turn)) return true;
+          for await (const json of buildTurnPayload(turn, groupByExchange(rows))) {
+            building = false;
+            part += 1;
+            size = Buffer.byteLength(json);
+            if (part === 1) turns += 1;
+            bytes += size;
+            const at = performance.now();
+            const r = await sender.send(json);
+            const why = r.outcome === "sent" ? "" : "status" in r && r.status ? `HTTP ${r.status}` : (("error" in r && r.error) || "error");
+            if (r.outcome !== "down") {
+              posted = true;
+              log.info(`device-capture: Langfuse POST turn=${turn.turnId} part=${part} bytes=${size} ms=${Math.round(performance.now() - at)} outcome=${r.outcome}${why ? ` ${why}` : ""}`);
+            }
+            if (r.outcome === "permanent") return this.countTry(turn, "refused", why, size, part - 1);
+            if (r.outcome !== "sent") {
+              const next = this.d.now() + LANGFUSE_BACKOFF_MS;
+              this.langfuseBlockedUntil = next;
+              halted = true;
+              // Health was good and the connection broke: this turn may be the cause.
+              if (r.outcome === "broken") return this.countTry(turn, "broke", why, size, part - 1);
+              // Langfuse is down or the keys are wrong: nothing is lost, the turn waits, no try is counted, and the stream waits with it.
+              store.deferLangfuse(turn, next);
+              log.warn(`device-capture: Langfuse export waits (${why})`);
+              return `Langfuse unavailable: ${why}`;
+            }
+            building = true;
+          }
         } catch (e) {
+          if (!building) throw e;
           // Rows that cannot be opened stay unreadable: it counts like a refusal.
-          return this.refused(turn, 0, `unreadable: ${(e as Error).name}`);
+          return this.countTry(turn, "refused", `unreadable: ${(e as Error).name}`, size, part);
         }
-        if (tried > 0 && bytes + json.length > LANGFUSE_PASS_BYTES) {
-          halted = true;
-          return false;
-        }
-        tried += 1;
-        bytes += json.length;
-        const r = await sender.send(json);
-        if (r.outcome === "sent") return (store.setLangfuseDone(turn), true);
-        if (r.outcome === "permanent") return this.refused(turn, json.length, `HTTP ${r.status}`);
-        // Langfuse is down or the keys are wrong: nothing is lost, the turn waits, no try is counted, and the stream waits with it.
-        const next = this.d.now() + LANGFUSE_BACKOFF_MS;
-        store.deferLangfuse(turn, next);
-        this.langfuseBlockedUntil = next;
-        halted = true;
-        log.warn(`device-capture: Langfuse export waits (${r.status ? `HTTP ${r.status}` : (r.error ?? "error")})`);
-        return `Langfuse unavailable: ${r.status ? `HTTP ${r.status}` : (r.error ?? "error")}`;
-      }, { skip: new Set(), halt: () => halted });
+        store.setLangfuseDone(turn);
+        return true;
+      };
+
+      const skip = new Set<string>();
+      const run = (heads: (o: { after: StreamRef | null; stream?: StreamRef }) => TurnRecord[]) => this.eachHead("langfuse", heads, send, { skip, halt: () => halted });
+      const good = (limit: number, o: { after?: StreamRef | null; stream?: StreamRef } = {}) => store.headTurns("langfuse", limit, { ...o, now: this.d.now(), tried: false });
+      let retry: TurnRecord | undefined = store.headTurns("langfuse", 1, { now: this.d.now(), tried: true })[0];
+      const retryPass = retry !== undefined && (this.langfuseRetryNext || good(1).length === 0);
+      if (retryPass) {
+        await run(() => {
+          const one = retry ? [retry] : [];
+          retry = undefined;
+          return one;
+        });
+      }
+      await run((o) => good(HEAD_PAGE, o));
+      // Only a pass with a POST changes the kind of the next one, so an outage uses up no turn.
+      if (posted) this.langfuseRetryNext = !retryPass;
     } catch (e) {
       log.warn(`device-capture: Langfuse export failed: ${(e as Error).name}`);
     }
   }
 
-  /** A refusal counts a try. The last one ends the turn in place (true), so the turns behind it go on; before that it blocks its stream. */
-  private refused(turn: TurnRecord, size: number, why: string): boolean | string {
+  /**
+   * Counts one try of a turn: a refusal or a broken connection. The last one ends the turn in place (true), so the turns behind
+   * it go on; before that it blocks its stream. A refused turn is due again at once, a broken one after a wait that doubles.
+   */
+  private countTry(turn: TurnRecord, how: "refused" | "broke", why: string, size: number, partsUp: number): boolean | string {
     const tries = this.d.store.addLangfuseTry(turn);
-    if (tries < LANGFUSE_MAX_TRIES) return `Langfuse refused: ${why}`;
-    this.d.log.warn(`device-capture: Langfuse refused turn ${turn.turnId} ${tries} times (${why}, ${size} bytes); it is not sent again`);
-    return true;
+    const what = how === "refused" ? "refused" : "broke the connection for";
+    if (tries >= LANGFUSE_MAX_TRIES) {
+      this.d.log.warn(`device-capture: Langfuse ${what} turn ${turn.turnId} ${tries} times (${why}, ${size} bytes, ${partsUp} parts went up); it is not sent again`);
+      return true;
+    }
+    // The time of a refusal puts the turn behind a retry that has waited longer.
+    this.d.store.deferLangfuse(turn, this.d.now() + (how === "broke" ? LANGFUSE_BACKOFF_MS * 2 ** tries : 0));
+    return `Langfuse ${what} the turn: ${why}`;
   }
 
   // ── reads: the owner's ───────────────────────────────────────────────────────────────────────
