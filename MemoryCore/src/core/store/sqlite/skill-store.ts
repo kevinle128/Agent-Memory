@@ -30,6 +30,7 @@ import {
   TEAM_CATALOG_REQUESTS_DDL,
   TEAM_CATALOG_REQUEST_ADDED_COLUMNS,
   TEAM_CATALOG_VERSIONS_DDL,
+  LOCAL_SKILL_USAGE_ADDED_COLUMNS,
   LOCAL_SKILL_USAGE_DDL,
   SKILL_COPIES_DDL,
   SKILL_FTS_DDL,
@@ -65,6 +66,7 @@ import {
   type ListTeamCatalogRequestsInput,
   type TeamCatalogApprovalCommit,
   type TeamCatalogFileChange,
+  type TeamCatalogFileMeta,
   type TeamCatalogInsertResult,
   type TeamCatalogKind,
   type TeamCatalogRecord,
@@ -301,6 +303,7 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
       this.addMissingColumns(table, TEAM_CATALOG_SOURCE_COLUMNS);
     }
     this.db.exec(LOCAL_SKILL_USAGE_DDL);
+    this.addMissingColumns("local_skill_usage_events", LOCAL_SKILL_USAGE_ADDED_COLUMNS);
     this.db.exec(SKILL_COPIES_DDL);
     // 迁移：删除旧版 (team_id, name) 唯一索引（v2 重构后改为 team_id + owner_agent_id + name）
     this.db.exec("DROP INDEX IF EXISTS uniq_skills_team_name_head");
@@ -1240,6 +1243,22 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
     return row ? { ...toTeamCatalogVersionSummary(row), files: parseCatalogManifest(row.manifest_json) } : null;
   }
 
+  listTeamCatalogVersionsWithFile(teamId: string, kind: TeamCatalogKind, path: string, limit: number): Array<{ item_id: string; version: number; file: TeamCatalogFileMeta }> {
+    // A deleted item keeps no version rows, so every row here belongs to a current item.
+    const rows = this.db.prepare(
+      `SELECT v.item_id, v.version, f.value AS file FROM team_catalog_versions v, json_each(v.manifest_json) f
+        WHERE v.team_id=? AND v.kind=? AND json_extract(f.value, '$.path')=?
+        ORDER BY v.item_id, v.version DESC`,
+    ).all(teamId, kind, path) as unknown as Array<{ item_id: string; version: number; file: string }>;
+    const count = new Map<string, number>();
+    return rows
+      .filter((row) => {
+        count.set(row.item_id, (count.get(row.item_id) ?? 0) + 1);
+        return count.get(row.item_id)! <= limit;
+      })
+      .map((row) => ({ item_id: row.item_id, version: Number(row.version), file: JSON.parse(row.file) as TeamCatalogFileMeta }));
+  }
+
   /**
    * Writes the item row and, only when that row changed, the version row of the same version.
    * Callers must run inside a write transaction.
@@ -1542,8 +1561,8 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
     const insert = this.db.prepare(
       `INSERT OR IGNORE INTO local_skill_usage_events (
          user_id, event_id, machine_id, harness, source, skill_name,
-         root_kind, relative_path, content_hash, used_at_ms
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         root_kind, relative_path, content_hash, used_at_ms, agent_id, turn_id, call_id
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     let recorded = 0;
     let duplicates = 0;
@@ -1561,6 +1580,9 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
           event.relative_path,
           event.content_hash,
           event.used_at_ms,
+          event.agent_id ?? null,
+          event.turn_id ?? null,
+          event.call_id ?? null,
         );
         if ((result.changes ?? 0) === 0) duplicates += 1;
         else recorded += 1;

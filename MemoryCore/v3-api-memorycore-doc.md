@@ -90,13 +90,13 @@ v3 接口按鉴权方式分四层（均需 `Authorization: Bearer <KERNEL_AUTH_T
 | Chat-Memory | 1 | `/v3/chat-memory/*` |
 | Memory-Prompt | 7 | `/v3/memory-prompt/*` |
 | Memory-Generation-Log | 2 | `/v3/memory-generation-log/*` |
-| Session-History | 2 | `/v3/session-history/*` |
+| Session-History | 4 | `/v3/session-history/*` |
 | LLM-Call 日志 + Persona 重生成 | 3 | `/v3/llm-call/*`、`/v3/persona/*` |
 | Meta 元数据 | 55 | `/v3/meta/*` |
 | Internal Meta | 4 | `/v3/internal/meta/*` |
 | Instance Destroy | 1 | `/v3/instance/destroy` |
 
-**合计 114 个接口。**
+**合计 116 个接口。**
 
 ---
 
@@ -707,6 +707,12 @@ direct-trigger 手动归档一次会话切片（等价一次独立 skill 抽取�
 | created_at_ms / updated_at_ms | number | ms epoch |
 | metadata | object? | 自定义元数据（若有） |
 
+### POST /v3/skill/usage/record
+
+Usage events of the caller, sent by the client. **Body:** `user_key`, `events` (1 to 200). Each event: `machine_id`, `harness`, `source`, `skill_name`, and optionally `event_id`, `root_kind`, `relative_path`, `content_hash`, `used_at_ms`, `agent_id`, `turn_id`, `call_id` (the agent, turn and tool call of the use; 1 to 256 characters). Any other field is refused.
+
+**`data`:** `{ recorded, duplicates }`; an `event_id` that the user sent before is a duplicate.
+
 ---
 
 ## 3.3 Knowledge 明细（5）
@@ -1018,7 +1024,7 @@ An L1 log can have `decisions`, one entry for each memory that the run extracted
 
 ---
 
-## 3.6B Session-History (2)
+## 3.6B Session-History (4)
 
 What one session gave to memory. For the Panel. Both routes use `POST` and need `team_id`. Only the SQLite store serves them; another store answers `501`. A step that ran before this version has no record.
 
@@ -1062,6 +1068,48 @@ A document that no longer exists has `record_id` only. L0 messages come from `co
 | `tasks` | `task_id`, `label`, `work_kind`, `model_calls`, `summary`, `items` (first and last captured item of each run of the task, from 1), `steps` and `group` |
 | `tasks[].steps` | `step` (1 split, 2 size, 3 summary, 4 similar tasks, 5 check of the pairs, 6 group, 7 skill), `status` (`passed`, `stopped`, `waiting`, `failed`), `reason`, `provider?`, `at`, `model`, `prompt_version`, and `scores`, `probabilities`, `guide`, `fit` or `skill` where the step has them |
 | `tasks[].group` | The group as it is now: `sessions`, `title`, `reason`, `skill`, `skill_state` (`checked`, `not_checked`), `skill_reason`, `skill_by_name`. `null` when the task is in no group |
+
+### Skill loads
+
+Which skills the captured sessions loaded. A load is a fact, not a use: these routes give no use count and no score. Loads are recorded while `memory.skillLoads.enabled` is on (default off). A session whose first turn ended before the setting was first on gets no loads.
+
+Both routes need `user_key`, and the read rule is applied to that user. A wrong key is `401`, a caller without the right is `403`, and a gateway without device capture is `503`.
+
+#### POST /v3/session-history/skill-loads/session
+
+The loads of one session, oldest first. For a team admin, the team owner or a system admin.
+
+**Body:** `user_key`, `team_id`, `user_id` (owner of the session), `session_id`.
+
+**`data`:** `{ loads, recording_since, no_record_before?, not_recorded }`. `recording_since` is when the setting was first on, or `null`. `no_record_before` is that time again, and is there only when the session began before it. `not_recorded` names what is not seen: `claude_subagent_loads`, and, while `CAPTURE_SESSIONS_FILE` is off, `loads_while_capture_sessions_file_off`. Both routes return this list. The loads are stored in `sessions.db`.
+
+#### POST /v3/session-history/skill-loads/skill
+
+The loads of one skill in one team, oldest first. The caller is an active member of the team.
+
+**Body:** `user_key`, `team_id`, `skill`. `skill` is one of:
+
+| `kind` | Fields |
+|---|---|
+| `core` | `skill_id` |
+| `team_plugin` | `item_id`, `path` (of the `SKILL.md` in the plugin) |
+| `local` | `user_id` (owner), `machine_id`, `harness`, `root_kind`, `relative_path` |
+
+**`data`:** `{ skill, loads, total, flagged, not_recorded }`. `flagged` is the number of loads with `edited`, out of `total`. A team admin gets all loads of the team. A member gets their own loads; for a team skill (a Core skill with visibility `team`, or a team plugin skill) `total` and `flagged` count all users. A private Core skill is for its owner and the team admins. A local skill is for its owner and the team admins.
+
+#### A load
+
+| Field | Content |
+|---|---|
+| `skill` | The `kind` and fields above, or `{ "kind": "unknown" }` when no stored skill matches. Only stored skills of the same folder name are compared, for a team plugin its file `skills/<folder>/SKILL.md`. A stored version with the loaded text (Core or team plugin) decides before the path of a local skill. When two stored skills hold the text, for example a Core skill and a team plugin skill, the load is unknown |
+| `version` | Core skill version or team catalog version whose text is the loaded text, `"unknown"` when more than one version has it. For a local skill: the SHA-256 of a complete Codex or Antigravity read, also when the inventory lists another hash, or of a complete Claude read when the inventory lists the same hash. Else `"unknown"` |
+| `name`, `path` | The skill folder and the `SKILL.md` path as the tool saw it; `path` is `null` for `skill_call` |
+| `how` | `body` (the skill text in a Claude request), `skill_call` (a Claude `Skill` call with no text), `read` (a `Read`, a file view, or a shell command of Codex or Claude `Bash` that prints `SKILL.md`). A shell or view read has a hash only when its text starts with the `---` line. A Claude `Bash` command is no load when it prints at most 60 lines of the file by its own count (`head`, `tail`, `sed -n 'A,Bp'`; several prints of one file add up), or when it reads the file by a relative path that starts with `skills/` |
+| `partial` | Only a part of the file was read |
+| `edited` | The same turn also wrote this file |
+| `session_id`, `device_id`, `stream_id`, `turn_id`, `item_key` | The load's place. `item_key` is the timeline item of the call or of the request; a call that reads two skills adds `#2` to the second |
+| `call_id` | The tool call, or `null` |
+| `user_id`, `project`, `harness`, `ts` | From the turn: its user, `{ key, name }` or `null`, `claude`, `codex` or `agy`; and the time |
 
 ## 3.7 Meta 元数据（55）
 

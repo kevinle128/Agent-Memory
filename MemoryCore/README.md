@@ -225,6 +225,8 @@ Environment variables override file configuration. Common settings:
 | `TDAI_SKILL_ENABLED` | File configuration | Force-enable the Skill module |
 | `CAPTURE_SESSIONS_FILE` | `off` | `on` stores new captured sessions in `sessions.db` (see [Captured sessions](#captured-sessions)) |
 
+The record of which skills each captured turn loaded is off by default. Set `memory.skillLoads.enabled: true` to turn it on. It makes no model call. Core stores the time it was first on, and a session that began before that time gets no record. The record is stored in `sessions.db`, so it needs `CAPTURE_SESSIONS_FILE=on`. With that switch off, Core records no load; the read routes still return what `sessions.db` holds and say in `not_recorded` that new loads are missing.
+
 The search for repeated tasks in captured sessions is off by default. Set `memory.skillSuggestions.enabled: true` to turn it on. It runs a session after it has been idle, and only a session that started after the setting was first on. It reads the history with the server model, and it needs the [embedding provider](../docs/embedding-provider.md) and the [decision provider](../docs/decision-provider.md). Each of these calls costs money. With `CAPTURE_SESSIONS_FILE` off, the search starts only when the file of the captured sessions already has its tables; otherwise the server logs why it did not start.
 
 Configuration templates:

@@ -43,7 +43,7 @@ export function stripAgentMessages(text: string): string {
   return out + text.slice(pos);
 }
 
-const SKILL_BODY_PREFIX = "Base directory for this skill:";
+export const SKILL_BODY_PREFIX = "Base directory for this skill:";
 
 export function extractContentText(content: unknown): string {
   if (typeof content === "string") return content;

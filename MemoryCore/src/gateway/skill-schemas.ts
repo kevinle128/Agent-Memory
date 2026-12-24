@@ -673,6 +673,8 @@ export type TeamCatalogGetRequest = z.infer<typeof teamCatalogGetSchema>;
 export type TeamCatalogHistoryListRequest = z.infer<typeof teamCatalogHistoryListSchema>;
 export type TeamCatalogHistoryGetRequest = z.infer<typeof teamCatalogHistoryGetSchema>;
 
+const usageKeySchema = z.string().regex(/^[^\p{C}]{1,256}$/u, "must be 1-256 characters without control characters").optional();
+
 const usageEventSchema = z.object({
   event_id: z.string().optional().superRefine((value, ctx) => {
     if (value === undefined) return;
@@ -694,6 +696,9 @@ const usageEventSchema = z.object({
   }),
   content_hash: z.string().regex(/^[0-9a-fA-F]{64}$/, "content_hash must be 64 hex characters").optional(),
   used_at_ms: z.number().int().nonnegative().optional(),
+  agent_id: usageKeySchema,
+  turn_id: usageKeySchema,
+  call_id: usageKeySchema,
 }).strict();
 
 export const usageRecordSchema = z.object({

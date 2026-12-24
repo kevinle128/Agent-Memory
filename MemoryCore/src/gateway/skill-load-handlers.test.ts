@@ -1,0 +1,385 @@
+/** The read routes of skill loads: who may read them, and which skill and version a load is. */
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { createSkillHarness, skillMd, type SkillHarness } from "../core/skill/__contract__/skill-core-harness.js";
+import { SkillResourceStore } from "../core/skill/skill-resource-store.js";
+import { teamCatalogFileKey } from "../core/skill/team-catalog.js";
+import { DeviceCaptureService } from "../device-capture/service.js";
+import { skillTextSha, type SkillLoad } from "../device-capture/skill-loads.js";
+import { DeviceCaptureStore } from "../device-capture/store.js";
+import { httpRequest, httpResponse } from "../device-capture/test-support.js";
+import { deviceIdOf } from "../device-logins/identity.js";
+import { makeSkillLoadRouteTable } from "./skill-load-handlers.js";
+
+const AUTH = { serviceId: "default", apiKey: "key" };
+const T0 = Date.parse("2026-12-09T04:00:00Z");
+
+/** Team members by key; `gone` left the team, `outside` never was in it. */
+const USERS: Record<string, { role?: string; status?: string; userType?: string }> = {
+  admin: { role: "admin", status: "active" },
+  ana: { role: "member", status: "active" },
+  ben: { role: "member", status: "active" },
+  owner: {},
+  gone: { role: "member", status: "removed" },
+  outside: {},
+  root: { userType: "system_admin" },
+};
+
+let dir: string;
+let store: DeviceCaptureStore;
+let h: SkillHarness;
+/** The visibility and owner of each Core skill's asset. */
+let assets: Record<string, { visibility: string; owner: string }>;
+let turnNo = 0;
+
+/** A start of Core over the same folder, with the sessions file switched on or off. */
+function open(sessionsFile: boolean) {
+  store = new DeviceCaptureStore(path.join(dir, "capture.db"), { sessionsFile });
+  store.init();
+  store.enableSkillLoads(T0);
+}
+
+beforeEach(() => {
+  dir = mkdtempSync(path.join(tmpdir(), "skill-load-routes-"));
+  open(true);
+  h = createSkillHarness();
+  assets = {};
+});
+afterEach(() => {
+  store.close();
+  h.dispose();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+const meta = {
+  isConfiguredMemorySystemUserKey: () => false,
+  verifyAuth: async (key: string) => (USERS[key] ? { user_id: key, user_type: USERS[key].userType ?? "normal" } : null),
+  getTeamMember: async (teamId: string, userId: string) => (teamId === "team-1" && USERS[userId]?.status ? USERS[userId] : null),
+  getTeamById: async () => ({ owner_user_id: "owner" }),
+  getAssetById: async (id: string) => (assets[id] ? { visibility: assets[id].visibility } : null),
+  checkAssetPermission: async ({ user_id, asset_id }: { user_id: string; asset_id: string }) => ({
+    allowed: !!assets[asset_id] && (assets[asset_id].owner === user_id || assets[asset_id].visibility === "team"),
+  }),
+};
+
+async function call(route: "session" | "skill", body: unknown) {
+  const handler = makeSkillLoadRouteTable()[`/v3/session-history/skill-loads/${route}`]!;
+  return (await handler(body, AUTH, "r", { getSkillLoadStore: () => store, getSkillCore: () => h.core, getMetadataService: async () => meta })) as { code: number; data: any };
+}
+
+const load = (over: Partial<SkillLoad> = {}): SkillLoad => ({ itemKey: "s1.0", callId: null, how: "body", name: "alpha", path: "/home/u1/.claude/skills/alpha/SKILL.md", partial: false, edited: false, sha256: null, ts: T0 + 1000, ...over });
+
+/** One stored turn of a user with its loads; returns its session id. */
+function turn(userId: string, loads: SkillLoad[], o: { teamId?: string; sessionId?: string; tool?: string; endedAt?: number; stream?: string } = {}): string {
+  const turnId = `t${++turnNo}`;
+  const sessionId = o.sessionId ?? `sess-${turnId}`;
+  store.connection().prepare("INSERT INTO device_capture_turns (device_id, stream_id, turn_id, user_id, session_id, tool, end_seq, ended_at, complete, team_id) VALUES (?, ?, ?, ?, ?, ?, 1, ?, 1, ?)")
+    .run(deviceIdOf(userId, "machine-a"), o.stream ?? "s1", turnId, userId, sessionId, o.tool ?? "claude", o.endedAt ?? T0 + 1000, o.teamId ?? "team-1");
+  expect(store.setTimeline(store.turnsOf(userId, 1, 0, { turnId })[0]!, [], undefined, loads)).toBeUndefined();
+  return sessionId;
+}
+
+const session = (userKey: string, userId: string, sessionId: string, teamId = "team-1") => call("session", { user_key: userKey, team_id: teamId, user_id: userId, session_id: sessionId });
+const ofSkill = (userKey: string, skill: unknown, teamId = "team-1") => call("skill", { user_key: userKey, team_id: teamId, skill });
+
+/** A team skill with three versions; `bodies[n]` is the body of version n + 1. */
+async function coreSkill(name: string, visibility = "team", owner = "ana") {
+  const bodies = ["First.", "Second.", "Third."];
+  const ids = { team_id: "team-1", agent_id: "agent-1", user_id: owner };
+  const made = await h.core.create({ ...ids, name, content: skillMd(name, bodies[0]) });
+  for (const [i, body] of bodies.slice(1).entries()) await h.core.update({ ...ids, skill_id: made.skill_id, expected_version: i + 1, content: skillMd(name, body) });
+  assets[made.skill_id] = { visibility, owner };
+  return { id: made.skill_id, bodies };
+}
+
+describe("loads of one session", () => {
+  it("are for a team admin, the team owner and a system admin only", async () => {
+    const s = turn("ana", [load()]);
+    for (const key of ["admin", "owner", "root"]) expect((await session(key, "ana", s)).code).toBe(0);
+    for (const key of ["ana", "ben", "gone", "outside"]) expect((await session(key, "ana", s)).code).toBe(403);
+    expect((await session("nobody", "ana", s)).code).toBe(401);
+    expect((await session("admin", "ana", s, "team-2")).code).toBe(403);
+  });
+
+  it("show the loads of both streams, with their turn's fields and what is not recorded", async () => {
+    const s = turn("ana", [load()], { sessionId: "sess-x" });
+    turn("ana", [load({ name: "beta", path: null, how: "skill_call", callId: "c1" })], { sessionId: "sess-x", stream: "s2", tool: "codex" });
+    const { data } = await session("admin", "ana", s);
+    expect(data.loads.map((l: any) => [l.name, l.stream_id, l.harness, l.skill.kind, l.version])).toEqual([["alpha", "s1", "claude", "unknown", "unknown"], ["beta", "s2", "codex", "unknown", "unknown"]]);
+    expect(data.loads[0]).toMatchObject({ session_id: "sess-x", user_id: "ana", item_key: "s1.0", how: "body", partial: false, edited: false, project: null, ts: new Date(T0 + 1000).toISOString() });
+    expect(data.recording_since).toBe(new Date(T0).toISOString());
+    expect(data).not.toHaveProperty("no_record_before");
+    expect(data.not_recorded).toEqual(["claude_subagent_loads"]);
+  });
+
+  it("are still read with the sessions file switched off, and say that new loads are not recorded", async () => {
+    const skill = await coreSkill("alpha");
+    const s = turn("ana", [load({ sha256: skillTextSha(skill.bodies[2]!) })]);
+    store.close();
+    open(false);
+    for (const { data } of [await session("admin", "ana", s), await ofSkill("admin", { kind: "core", skill_id: skill.id })]) {
+      expect(data.loads.map((l: any) => l.name)).toEqual(["alpha"]);
+      expect(data.not_recorded).toEqual(["claude_subagent_loads", "loads_while_capture_sessions_file_off"]);
+    }
+  });
+
+  it("say that there is no record of a session that began before the start", async () => {
+    const s = turn("ana", [], { sessionId: "old", endedAt: T0 - 1000 });
+    expect((await session("admin", "ana", s)).data).toMatchObject({ loads: [], no_record_before: new Date(T0).toISOString() });
+  });
+});
+
+describe("the skill and version of a load", () => {
+  it("is the Core version whose body the Claude text equals; a partial read is unknown", async () => {
+    const skill = await coreSkill("alpha");
+    const s = turn("ana", [
+      load({ sha256: skillTextSha(skill.bodies[2]!) }),
+      load({ itemKey: "s2.0", how: "read", sha256: skillTextSha(skillMd("alpha", skill.bodies[1])) }),
+      load({ itemKey: "s3.0", how: "read", partial: true }),
+      load({ itemKey: "s4.0", sha256: skillTextSha("Some other text.") }),
+    ]);
+    const { data } = await session("admin", "ana", s);
+    const core = { kind: "core", skill_id: skill.id };
+    expect(data.loads.map((l: any) => [l.skill, l.version])).toEqual([[core, 3], [core, 2], [{ kind: "unknown" }, "unknown"], [{ kind: "unknown" }, "unknown"]]);
+  });
+
+  it("is the local skill of the same user, machine and home folder", async () => {
+    const hash = skillTextSha("# local\n");
+    h.core.replaceLocalSkillInventory({ user_id: "ana", machine_id: "machine-a", items: [{ harness: "codex", source: "user", name: "local-notes", root_kind: "codex_user", relative_path: "local-notes/SKILL.md", content_hash: hash }] });
+    const mine = { kind: "local", user_id: "ana", machine_id: "machine-a", harness: "codex", root_kind: "codex_user", relative_path: "local-notes/SKILL.md" };
+    const read = (over: Partial<SkillLoad>) => load({ how: "read", name: "local-notes", path: "/home/u1/.codex/skills/local-notes/SKILL.md", ...over });
+    const s = turn("ana", [
+      read({ sha256: hash }),
+      read({ itemKey: "s2.0", partial: true }),
+      read({ itemKey: "s3.0", sha256: hash, path: "/work/repo/plugins/local-notes/SKILL.md" }),
+      // A project copy of the same name is not the skill of the home folder.
+      read({ itemKey: "s4.0", sha256: hash, path: "/work/repo/.codex/skills/local-notes/SKILL.md" }),
+    ], { tool: "codex" });
+    const { data } = await session("admin", "ana", s);
+    const unknown = [{ kind: "unknown" }, "unknown"];
+    expect(data.loads.map((l: any) => [l.skill, l.version])).toEqual([[mine, hash], [mine, "unknown"], unknown, unknown]);
+
+    expect((await ofSkill("ana", mine)).data).toMatchObject({ total: 2, flagged: 0 });
+    expect((await ofSkill("admin", mine)).data.loads).toHaveLength(2);
+    expect((await ofSkill("ben", mine)).code).toBe(403);
+  });
+
+  it("has the hash of a complete Codex or Antigravity read as its version, also when the inventory lists another one", async () => {
+    h.core.replaceLocalSkillInventory({ user_id: "ana", machine_id: "machine-a", items: [{ harness: "codex", source: "user", name: "local-notes", root_kind: "codex_user", relative_path: "local-notes/SKILL.md", content_hash: skillTextSha("the latest file") }] });
+    const older = skillTextSha("an older file");
+    const read = (over: Partial<SkillLoad>) => load({ how: "read", name: "local-notes", path: "/home/u1/.codex/skills/local-notes/SKILL.md", sha256: older, ...over });
+    const versions = async (tool: string, loads: SkillLoad[]) => (await session("admin", "ana", turn("ana", loads, { tool }))).data.loads.map((l: any) => [l.skill.kind, l.version]);
+    expect(await versions("codex", [read({}), read({ itemKey: "s2.0", partial: true, sha256: null })])).toEqual([["local", older], ["local", "unknown"]]);
+    expect(await versions("agy", [read({}), read({ itemKey: "s2.0", partial: true, sha256: null })])).toEqual([["local", older], ["local", "unknown"]]);
+    // A Claude read is not named by that rule: it has a version only when the inventory lists the same hash.
+    expect(await versions("claude", [read({})])).toEqual([["local", "unknown"]]);
+  });
+
+  it("is the project skill only in the workspace whose hash the inventory lists", async () => {
+    const workspace = "/work/repo";
+    const relative_path = `ws-${skillTextSha(workspace).slice(0, 12)}/build-steps/SKILL.md`;
+    h.core.replaceLocalSkillInventory({ user_id: "ana", machine_id: "machine-a", items: [{ harness: "claude", source: "project", name: "build-steps", root_kind: "claude_project", relative_path, content_hash: skillTextSha("x") }] });
+    const read = (itemKey: string, at: string) => load({ itemKey, how: "read", name: "build-steps", path: `${at}/.claude/skills/build-steps/SKILL.md` });
+    const s = turn("ana", [read("s1.0", workspace), read("s2.0", "/work/other")]);
+    const { data } = await session("admin", "ana", s);
+    expect(data.loads.map((l: any) => l.skill.kind)).toEqual(["local", "unknown"]);
+  });
+
+  it("is the team plugin skill and catalog version whose file the text equals", async () => {
+    const publish = async (body: string, extra: string) => {
+      const existing = h.core.listTeamCatalog(["team-1"], "plugin")[0];
+      const files = [
+        { path: ".claude-plugin/plugin.json", content: JSON.stringify({ name: "kit", version: extra }), encoding: "utf-8" as const },
+        { path: "skills/alpha/SKILL.md", content: skillMd("alpha", body), encoding: "utf-8" as const },
+      ];
+      const { request } = await h.core.submitTeamCatalogRequest({ team_id: "team-1", kind: "plugin", name: "kit", description: "kit", base_version: existing?.version ?? 0, submitted_by: "admin", files: files as never });
+      await h.core.approveTeamCatalogRequest({ request_id: request.request_id, approved_by: "admin" });
+    };
+    await publish("First.", "1");
+    await publish("Second.", "2");
+    await publish("Second.", "3");
+    const pluginPath = "/home/u1/.claude/plugins/cache/team/kit/1.0.0/skills/alpha/SKILL.md";
+    const s = turn("ben", [load({ path: pluginPath, sha256: skillTextSha("First.") }), load({ itemKey: "s2.0", path: pluginPath, sha256: skillTextSha("Second."), edited: true })]);
+    const { data } = await session("admin", "ben", s);
+    const item = h.core.listTeamCatalog(["team-1"], "plugin")[0]!;
+    const key = { kind: "team_plugin", item_id: item.item_id, path: "skills/alpha/SKILL.md" };
+    // Two versions hold the second text, so which of them was loaded is not known.
+    expect(data.loads.map((l: any) => [l.skill, l.version])).toEqual([[key, 1], [key, "unknown"]]);
+    expect((await ofSkill("ana", key)).data).toMatchObject({ loads: [], total: 2, flagged: 1 });
+  });
+});
+
+describe("a load that more than one stored skill can be", () => {
+  const publishPlugin = async (name: string, body: string) => {
+    const files = [
+      { path: ".claude-plugin/plugin.json", content: JSON.stringify({ name, version: "1" }), encoding: "utf-8" as const },
+      { path: "skills/alpha/SKILL.md", content: skillMd("alpha", body), encoding: "utf-8" as const },
+    ];
+    const { request } = await h.core.submitTeamCatalogRequest({ team_id: "team-1", kind: "plugin", name, description: name, base_version: 0, submitted_by: "admin", files: files as never });
+    await h.core.approveTeamCatalogRequest({ request_id: request.request_id, approved_by: "admin" });
+  };
+  /** An inventory row whose folder matches the loaded path, so a path match is possible too. */
+  const listLocally = (root_kind: string, harness: "claude" | "codex" | "agy", relative_path: string) =>
+    h.core.replaceLocalSkillInventory({ user_id: "ana", machine_id: "machine-a", items: [{ harness, source: "user", name: "alpha", root_kind, relative_path, content_hash: skillTextSha("x") }] });
+  const resolved = async (path: string, sha256: string, over: Partial<SkillLoad> = {}, tool = "claude") =>
+    (await session("admin", "ana", turn("ana", [load({ path, sha256, ...over })], { tool }))).data.loads.map((l: any) => [l.skill.kind, l.version]);
+
+  const PATHS = [
+    ["a Claude plugin cache", "/home/u1/.claude/plugins/cache/team/kit/1.0.0/skills/alpha/SKILL.md"],
+    ["an Antigravity plugin folder", "/home/u1/.gemini/config/plugins/kit/skills/alpha/SKILL.md"],
+    ["a repository", "/work/repo/.claude/skills/alpha/SKILL.md"],
+  ] as const;
+
+  it.each(PATHS)("is unknown when a Core skill and a team plugin skill hold the text, loaded from %s", async (_, path) => {
+    const skill = await coreSkill("alpha");
+    await publishPlugin("kit", skill.bodies[0]!);
+    expect(await resolved(path, skillTextSha(skill.bodies[0]!))).toEqual([["unknown", "unknown"]]);
+  });
+
+  it("is unknown when two Core skills with the same name hold the text and one plugin skill does too", async () => {
+    const skill = await coreSkill("alpha");
+    await h.core.create({ team_id: "team-1", agent_id: "agent-2", user_id: "ben", name: "alpha", content: skillMd("alpha", skill.bodies[0]) });
+    await publishPlugin("kit", skill.bodies[0]!);
+    expect(await resolved(PATHS[0][1], skillTextSha(skill.bodies[0]!))).toEqual([["unknown", "unknown"]]);
+  });
+
+  it("is not given to a local skill when two stored skills hold its text", async () => {
+    await publishPlugin("kit", "Shared.");
+    await publishPlugin("tools", "Shared.");
+    listLocally("claude_user", "claude", "alpha/SKILL.md");
+    expect(await resolved("/home/u1/.claude/skills/alpha/SKILL.md", skillTextSha("Shared."))).toEqual([["unknown", "unknown"]]);
+  });
+
+  it("is the stored skill whose text it is, before the local skill whose path it is", async () => {
+    const skill = await coreSkill("alpha");
+    listLocally("claude_user", "claude", "alpha/SKILL.md");
+    const path = "/home/u1/.claude/skills/alpha/SKILL.md";
+    expect(await resolved(path, skillTextSha(skill.bodies[1]!))).toEqual([["core", 2]]);
+    await publishPlugin("kit", "Plugin only.");
+    expect(await resolved(path, skillTextSha("Plugin only."))).toEqual([["team_plugin", 1]]);
+    expect(await resolved(path, skillTextSha("In no stored skill."))).toEqual([["local", "unknown"]]);
+  });
+
+  it("is unknown when two Core skills with the same name hold the text, also when the path is in the inventory", async () => {
+    const skill = await coreSkill("alpha");
+    await h.core.create({ team_id: "team-1", agent_id: "agent-2", user_id: "ben", name: "alpha", content: skillMd("alpha", skill.bodies[0]) });
+    listLocally("claude_user", "claude", "alpha/SKILL.md");
+    expect(await resolved("/home/u1/.claude/skills/alpha/SKILL.md", skillTextSha(skill.bodies[0]!))).toEqual([["unknown", "unknown"]]);
+  });
+
+  it("is found by reading only the skill file of that folder, in the plugins that hold it", async () => {
+    const publish = async (name: string, folder: string, body: string, release: string) => {
+      const existing = h.core.listTeamCatalog(["team-1"], "plugin").find((i) => i.name === name);
+      const files = [
+        { path: ".claude-plugin/plugin.json", content: JSON.stringify({ name, version: release }), encoding: "utf-8" as const },
+        { path: `skills/${folder}/SKILL.md`, content: skillMd(folder, body), encoding: "utf-8" as const },
+        { path: `skills/${folder}/notes.md`, content: "notes", encoding: "utf-8" as const },
+      ];
+      const { request } = await h.core.submitTeamCatalogRequest({ team_id: "team-1", kind: "plugin", name, description: name, base_version: existing?.version ?? 0, submitted_by: "admin", files: files as never });
+      await h.core.approveTeamCatalogRequest({ request_id: request.request_id, approved_by: "admin" });
+    };
+    for (const n of [1, 2, 3, 4, 5]) await publish(`other-${n}`, `beta-${n}`, "Other.", "1");
+    await publish("kit", "alpha", "Old.", "1");
+    await publish("kit", "alpha", "New.", "2");
+    await publish("tools", "alpha", "Tools.", "1");
+    await coreSkill("gamma");
+    const items = new Map(h.core.listTeamCatalog(["team-1"], "plugin").map((i) => [i.item_id, i.name]));
+    const reads = vi.spyOn(SkillResourceStore.prototype, "readResource");
+    const versions = vi.spyOn(h.core, "listVersions");
+
+    expect(await resolved("/work/repo/.claude/skills/alpha/SKILL.md", skillTextSha("Old."))).toEqual([["team_plugin", 1]]);
+    expect(reads.mock.calls.map(([id, version]) => `${items.get(id)}@${version}`).sort()).toEqual(["kit@1", "kit@2", "tools@1"]);
+    expect(new Set(reads.mock.calls.map((c) => c[2]))).toEqual(new Set([teamCatalogFileKey("skills/alpha/SKILL.md")]));
+    // A Core skill of another folder is not read either.
+    expect(versions).not.toHaveBeenCalled();
+    vi.restoreAllMocks();
+  });
+
+  it("is the one plugin skill with the text, also when the path does not name the plugin", async () => {
+    await publishPlugin("kit", "Plugin only.");
+    expect(await resolved("/work/repo/.claude/skills/alpha/SKILL.md", skillTextSha("Plugin only."))).toEqual([["team_plugin", 1]]);
+  });
+});
+
+describe("a Claude skill body, from the request to the read route", () => {
+  it("is found by the timeline, stored with the turn and read with the version whose body it is", async () => {
+    const skill = await coreSkill("release-steps");
+    const service = new DeviceCaptureService({
+      store,
+      sink: { upsert: async () => undefined, deleteIds: async () => undefined },
+      resolveIdentity: async () => ({ teamId: "team-1", identity: { teamId: "team-1", agentId: "agent-1", taskId: "default" }, reason: null }),
+      afterL0: async () => undefined,
+      now: () => T0 + 10_000,
+      log: { info: () => undefined, warn: () => undefined },
+    });
+    const { exchanges } = JSON.parse(readFileSync(new URL("../device-capture/__fixtures__/skill-loads-claude-body.json", import.meta.url), "utf8")) as { exchanges: { messages: unknown[]; reply: unknown[] }[] };
+    const rows = exchanges.flatMap((x, i) => {
+      const common = { t: T0, ex: `e${i}`, tool: "claude" as const, agent: "ag1", pid: null };
+      return [
+        { ...common, seq: i * 2 + 1, kind: "req", raw: httpRequest("/v1/messages?beta=true", { model: "m", max_tokens: 100, messages: x.messages }).toString("base64") },
+        { ...common, seq: i * 2 + 2, kind: "res", status: 200, raw: httpResponse(200, JSON.stringify({ content: x.reply }), { type: "application/json" }).toString("base64") },
+      ];
+    });
+    await service.ingest({ deviceId: "dev-a", userId: "ana" }, {
+      batch_id: "b1", stream_id: "s1", from_seq: 1, to_seq: rows.length, rows,
+      turns: [{ turn_id: "body-turn", session_id: "sess-body", tool: "claude", key: { agent: "ag1", pid: null }, end_seq: rows.length, ended_at: T0 + 1000, injected: null }],
+    });
+    await service.settle();
+
+    const key = { kind: "core", skill_id: skill.id };
+    expect((await session("admin", "ana", "sess-body")).data.loads).toEqual([
+      expect.objectContaining({ skill: key, version: 3, how: "body", name: "release-steps", path: "/home/u1/.claude/skills/release-steps/SKILL.md", call_id: "tu1", partial: false, edited: false }),
+    ]);
+    expect((await ofSkill("ana", key)).data).toMatchObject({ total: 1, flagged: 0 });
+  });
+});
+
+describe("loads of one skill", () => {
+  it("give a member their own loads and the totals of the team, and an admin all of them", async () => {
+    const skill = await coreSkill("alpha");
+    const sha256 = skillTextSha(skill.bodies[0]!);
+    turn("ana", [load({ sha256 })]);
+    turn("ben", [load({ sha256, edited: true })]);
+    turn("ben", [load({ sha256, name: "other", path: "/home/u1/.claude/skills/other/SKILL.md" })]);
+    const key = { kind: "core", skill_id: skill.id };
+    const ana = (await ofSkill("ana", key)).data;
+    expect([ana.loads.map((l: any) => l.user_id), ana.total, ana.flagged]).toEqual([["ana"], 2, 1]);
+    const admin = (await ofSkill("admin", key)).data;
+    expect([admin.loads.map((l: any) => l.user_id), admin.total, admin.flagged]).toEqual([["ana", "ben"], 2, 1]);
+    expect(admin).not.toHaveProperty("uses");
+    expect(admin).not.toHaveProperty("score");
+  });
+
+  it("show a private skill to its owner and the admins only", async () => {
+    const skill = await coreSkill("alpha", "private", "ana");
+    const sha256 = skillTextSha(skill.bodies[0]!);
+    turn("ana", [load({ sha256 })]);
+    turn("ben", [load({ sha256 })]);
+    const key = { kind: "core", skill_id: skill.id };
+    expect((await ofSkill("ben", key)).code).toBe(403);
+    expect((await ofSkill("ana", key)).data).toMatchObject({ total: 1, flagged: 0 });
+    expect((await ofSkill("admin", key)).data.loads).toHaveLength(2);
+  });
+
+  it("give nothing to a person outside the team or who left it", async () => {
+    const skill = await coreSkill("alpha");
+    turn("gone", [load({ sha256: skillTextSha(skill.bodies[0]!) })]);
+    const key = { kind: "core", skill_id: skill.id };
+    for (const who of ["gone", "outside", "root"]) expect((await ofSkill(who, key)).code).toBe(403);
+    expect((await ofSkill("ana", key, "team-2")).code).toBe(403);
+  });
+
+  it("refuse a field that the request does not have", async () => {
+    expect((await ofSkill("ana", { kind: "core", skill_id: "x", name: "alpha" })).code).toBe(400);
+  });
+});
+
+describe("an unknown skill", () => {
+  it("is not found, whatever its kind", async () => {
+    expect((await ofSkill("admin", { kind: "core", skill_id: "skl_none" })).code).toBe(404);
+    expect((await ofSkill("admin", { kind: "team_plugin", item_id: "none", path: "skills/a/SKILL.md" })).code).toBe(404);
+  });
+});

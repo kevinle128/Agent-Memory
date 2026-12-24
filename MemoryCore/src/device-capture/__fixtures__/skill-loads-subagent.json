@@ -1,0 +1,31 @@
+{
+ "tool": "claude",
+ "exchanges": [
+  {
+   "headers": {
+    "x-claude-code-agent-id": "sub-1"
+   },
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "sub task"
+      },
+      {
+       "type": "text",
+       "text": "Base directory for this skill: /home/u1/.claude/skills/log-check\n\n# Log check"
+      }
+     ]
+    }
+   ],
+   "reply": [
+    {
+     "type": "text",
+     "text": "Ok."
+    }
+   ]
+  }
+ ]
+}
