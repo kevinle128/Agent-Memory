@@ -23,7 +23,7 @@ configMapGenerator:
 # value quoted: an unquoted all-digit sha would be read as a number.
 images:
   - name: ghcr.io/kevinle128/agent-memory-core
-    newTag: "3b252fb"
+    newTag: "b7785af"
   - name: ghcr.io/kevinle128/agent-memory-hub
     newTag: "3b252fb"
   - name: ghcr.io/kevinle128/agent-memory-proxy
