@@ -216,7 +216,9 @@ describe("subscription pool provider calls", () => {
       state: started.state,
       redirectUri: "https://platform.claude.com/oauth/code/callback",
     }));
-    expect(adapter.fetchUsage).toHaveBeenCalledWith("access-new", "acct-9", { projectId: null });
+    expect(adapter.fetchUsage).toHaveBeenCalledWith("access-new", "acct-9", {
+      projectId: null, accountId: account.account_id, previousWindows: [],
+    });
     expect(account.usage).toMatchObject({ windows: [expect.objectContaining({ name: "five_hour", used_pct: 40 })] });
   });
 
@@ -260,7 +262,9 @@ describe("subscription pool provider calls", () => {
       expect(account).toMatchObject({ provider: "antigravity", provider_account_id: "pool@example.com", project_id: "proj-1", created: true });
       expect(JSON.stringify(account)).not.toContain("access-new");
       expect(adapter.exchangeCode).toHaveBeenCalledWith(expect.objectContaining({ code: "code-1", codeVerifier: "", redirectUri: REDIRECT }));
-      expect(adapter.fetchUsage).toHaveBeenCalledWith("access-new", "pool@example.com", { projectId: "proj-1" });
+      expect(adapter.fetchUsage).toHaveBeenCalledWith("access-new", "pool@example.com", {
+        projectId: "proj-1", accountId: account.account_id, previousWindows: [],
+      });
     });
 
     it("rejects a pasted code without the state, because nothing else binds it to this login", async () => {

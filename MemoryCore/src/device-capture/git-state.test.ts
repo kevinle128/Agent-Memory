@@ -330,13 +330,18 @@ describe("moving a blob does not hold the event loop", () => {
     const quiet = Math.max(...(await watch(1500)));
 
     const answers: number[] = [];
-    const writes: number[] = [];
-    const realPut = h.store.putGitBlobChunk.bind(h.store);
-    h.store.putGitBlobChunk = (...a) => {
-      const t0 = performance.now();
-      realPut(...a);
-      writes.push(performance.now() - t0);
-    };
+    // Each call below is one write of its own (a single statement or one transaction), timed by itself.
+    const writes: { name: string; ms: number }[] = [];
+    const store = h.store as unknown as Record<string, (...args: unknown[]) => unknown>;
+    for (const name of ["putGitBlobChunk", "finishGitBlob", "deleteGitBlobUploadStep", "insertBatch", "setTimeline", "setTaskAndTeam", "setL0"]) {
+      const real = store[name]!.bind(h.store);
+      store[name] = (...args) => {
+        const t0 = performance.now();
+        const out = real(...args);
+        writes.push({ name, ms: performance.now() - t0 });
+        return out;
+      };
+    }
     const lags = await watch(0, async () => {
       let done = false;
       const upload = h.service.ingest(A, turn("big", gitWith(ref))).finally(() => (done = true));
@@ -349,13 +354,15 @@ describe("moving a blob does not hold the event loop", () => {
       await upload;
     });
     expect(answers.length).toBeGreaterThan(20);
-    // One chunk is one write of its own, and a single write of 192 KB can stall for a while when many test files hit the disk at once.
-    // That stall is the size of a chunk, not of the blob, so it is taken out: everything else (hashing, compressing, the reads
-    // that ran meanwhile, clearing the staged chunks) must keep the loop free to within 200 ms beyond an idle timer.
-    expect(writes).toHaveLength(ref.total);
-    const slowestWrite = Math.max(...writes);
+    // A single write can stall for a while on a slow or busy disk. That stall is the size of one small write, not of the blob,
+    // so the slowest one is taken out: everything else (hashing, compressing, the reads that ran meanwhile, the other writes)
+    // must keep the loop free to within 200 ms beyond an idle timer.
+    expect(writes.filter((w) => w.name === "putGitBlobChunk")).toHaveLength(ref.total);
+    // The clean-up deletes at most 16 staged chunks in one step (CLEAR_STEP, not exported); one long delete must not pass as a single write.
+    expect(writes.filter((w) => w.name === "deleteGitBlobUploadStep").length).toBeGreaterThanOrEqual(ref.total / 16);
+    const slowest = writes.reduce((a, b) => (b.ms > a.ms ? b : a));
     const longest = Math.max(...lags, ...answers);
-    expect(longest - slowestWrite - quiet, `longest delay ${longest} ms, idle ${quiet} ms, slowest chunk write ${slowestWrite} ms`).toBeLessThan(200);
+    expect(longest - slowest.ms - quiet, `longest delay ${longest} ms, idle ${quiet} ms, slowest write ${slowest.name} ${slowest.ms} ms`).toBeLessThan(200);
     expect(h.count("device_capture_git_blob_chunks")).toBe(ref.total);
     expect(h.count("device_capture_parts")).toBe(0);
     const tail = h.service.gitBlobSlice("user-a", READ_ALL, { turnId: "big", sha256: ref.sha256, offset: size - 100, length: 100 })!;
