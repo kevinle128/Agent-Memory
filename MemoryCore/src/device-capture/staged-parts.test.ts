@@ -287,14 +287,18 @@ describe("a batch that is refused for missing chunks", () => {
 });
 
 describe("chunks that change while their blob is moved", () => {
-  /** Runs `between` after the first chunk of the move is written. */
+  /** Runs `between` after the first chunk of the move is read. */
   async function move(h: H, c: Cut, between: () => void) {
     await putChunks(h, c);
-    const real = h.store.putGitBlobChunk.bind(h.store);
+    const real = h.store.gitBlobReader.bind(h.store);
     let done = false;
-    h.store.putGitBlobChunk = (...args) => {
-      real(...args);
-      if (!done) ((done = true), between());
+    h.store.gitBlobReader = (...args) => {
+      const read = real(...args);
+      return (idx) => {
+        const part = read(idx);
+        if (!done) ((done = true), between());
+        return part;
+      };
     };
     return send(h, batchOf(changes([c.ref])));
   }

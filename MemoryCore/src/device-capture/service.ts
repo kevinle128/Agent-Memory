@@ -19,7 +19,7 @@ import type { IdentityResult, TaskClaim } from "./identity.js";
 import type { Provisioner } from "./default-agent.js";
 import { readScope, type ReadAccessDeps, type ReadScope, type Viewer } from "./read-access.js";
 import { DEFAULT_TASK_SENTINEL } from "../metadata/types.js";
-import { DeviceCaptureStore, GitBlobMissing, LANGFUSE_MAX_TRIES, mapGitBlobs, packRow, type CaptureRow, type CaptureTurnMark, type GapRecord, type GitBlob, type GitBlobRef, type GitMark, type LostMark, type PartsRef, type StreamRef, type TurnRecord } from "./store.js";
+import { DeviceCaptureStore, GitBlobMissing, LANGFUSE_MAX_TRIES, mapGitBlobs, packRow, type CaptureRow, type CaptureTurnMark, type GapRecord, type GitBlob, type GitBlobChunk, type GitBlobRef, type GitMark, type LostMark, type PartsRef, type StreamRef, type TurnRecord } from "./store.js";
 
 export type { CaptureRow, CaptureTurnMark, LostMark, PartsRef } from "./store.js";
 
@@ -173,6 +173,9 @@ const GIT_SHA = /^[0-9a-f]{40,64}$/;
 const MAX_GIT_PATH = 4096;
 /** Staged chunks deleted per statement while a blob is cleared or old parts are removed, so no single delete holds the loop for long. */
 const CLEAR_STEP = 16;
+/** Moved chunks are written in one transaction up to this many, or this many unpacked bytes: one disk flush for the whole group. */
+const GROUP_CHUNKS = 64;
+const GROUP_BYTES = 4 * 1024 * 1024;
 /** At most this many missing chunk indexes are named in one answer. */
 const MISSING_LISTED = 1000;
 /** One answer of the blob route carries at most this many bytes of the blob (base64 makes it a third larger). */
@@ -796,59 +799,85 @@ export class DeviceCaptureService {
     while (this.d.store.deleteGitBlobUploadStep(id, stream, sha256, CLEAR_STEP) > 0) await new Promise<void>((r) => setImmediate(r));
   }
 
-  /** Blobs being moved now, by hash: a second batch that names the same blob waits for the first instead of writing the same chunks. */
+  /** Blobs being moved now, by hash: a second batch that names the same blob waits for the first instead of writing the same chunks. It never rejects. */
   private readonly blobMoves = new Map<string, Promise<void>>();
 
-  private async moveGitBlobs(id: string, stream: string, blobs: GitBlobRef[], named: string): Promise<void> {
-    for (const b of blobs) {
-      for (let running = this.blobMoves.get(b.sha256); running; running = this.blobMoves.get(b.sha256)) await running.catch(() => undefined);
-      if (this.d.store.hasGitBlob(b.sha256)) {
-        // Chunks a crash left staged after the blob was stored are not needed.
-        await this.clearStagedBlob(id, stream, b.sha256);
-        continue;
-      }
-      const job = this.moveGitBlob(id, stream, b, named);
-      this.blobMoves.set(b.sha256, job);
-      try {
-        await job;
-      } finally {
-        this.blobMoves.delete(b.sha256);
-      }
-    }
-  }
-
   /**
-   * Moves one blob from its staged chunks into the blob store: each chunk is read, hashed, compressed off the event loop and written
-   * in its own small write, and the loop is given back after every chunk. A chunk written again after a crash replaces the earlier one.
-   * The blob counts as stored only when every chunk is in and the hash and size of the whole match; otherwise its chunks go, and the
-   * device is asked to send it again.
+   * Moves blobs from their staged chunks into the blob store. Each chunk is read, hashed and compressed off the event loop, with the
+   * loop given back after it; the chunks are written in groups, so memory holds one group and the disk is flushed once for many files.
+   * A blob counts as stored only when every chunk is in and the hash and size of the whole match; otherwise its chunks go, and the
+   * device is asked to send it again. A chunk written again after a crash replaces the earlier one.
    */
-  private async moveGitBlob(id: string, stream: string, ref: GitBlobRef, named: string): Promise<void> {
+  private async moveGitBlobs(id: string, stream: string, blobs: GitBlobRef[], named: string): Promise<void> {
     const { store } = this.d;
-    const hash = createHash("sha256");
-    let off = 0;
-    let ok = true;
-    const chunk = store.gitBlobReader(id, stream, ref.sha256);
-    for (let idx = 0; idx < ref.total && ok; idx++) {
-      const part = chunk(idx);
-      const bytes = part === undefined ? undefined : Buffer.from(part, "base64");
-      if (!bytes || bytes.length === 0) {
-        ok = false;
-        break;
-      }
-      hash.update(bytes);
-      store.putGitBlobChunk(ref.sha256, idx, off, bytes.length, await gzipAsync(bytes));
-      off += bytes.length;
+    let chunks: GitBlobChunk[] = [];
+    let done: GitBlobRef[] = [];
+    let bytes = 0;
+    // Blobs of this batch that count as being moved: each one until its last group is written, or the batch fails.
+    const held = new Map<string, () => void>();
+    const release = (sha256: string) => {
+      this.blobMoves.delete(sha256);
+      held.get(sha256)?.();
+      held.delete(sha256);
+    };
+    const full = () => chunks.length >= GROUP_CHUNKS || bytes >= GROUP_BYTES;
+    const write = async () => {
+      if (chunks.length === 0 && done.length === 0) return;
+      const written = done;
+      const left = store.putGitBlobGroup(id, stream, chunks, written, CLEAR_STEP);
+      [chunks, done, bytes] = [[], [], 0];
+      for (const b of written) release(b.sha256);
+      for (const sha256 of left) await this.clearStagedBlob(id, stream, sha256);
       await new Promise<void>((r) => setImmediate(r));
+    };
+    try {
+      for (const b of blobs) {
+        for (let running = this.blobMoves.get(b.sha256); running; running = this.blobMoves.get(b.sha256)) {
+          // Written before the wait: two batches that each hold a blob the other one waits for would never end.
+          await write();
+          await running;
+        }
+        if (store.hasGitBlob(b.sha256)) {
+          // Chunks a crash left staged after the blob was stored are not needed.
+          await this.clearStagedBlob(id, stream, b.sha256);
+          continue;
+        }
+        this.blobMoves.set(b.sha256, new Promise<void>((r) => held.set(b.sha256, r)));
+        const hash = createHash("sha256");
+        let off = 0;
+        let ok = true;
+        const chunk = store.gitBlobReader(id, stream, b.sha256);
+        for (let idx = 0; idx < b.total; idx++) {
+          const part = chunk(idx);
+          const data = part === undefined ? undefined : Buffer.from(part, "base64");
+          if (!data || data.length === 0) {
+            ok = false;
+            break;
+          }
+          hash.update(data);
+          chunks.push({ sha256: b.sha256, idx, off, len: data.length, gz: await gzipAsync(data) });
+          off += data.length;
+          bytes += data.length;
+          await new Promise<void>((r) => setImmediate(r));
+          // The group of the last chunk is written after the whole was checked, so that it can mark the blob stored.
+          if (idx < b.total - 1 && full()) await write();
+        }
+        if (ok && off === b.size && hash.digest("hex") === b.sha256) {
+          done.push(b);
+          if (full()) await write();
+          continue;
+        }
+        // The blobs before the wrong one are right and are kept; nothing of the wrong one is.
+        chunks = chunks.filter((c) => c.sha256 !== b.sha256);
+        await write();
+        store.dropGitBlobChunks(b.sha256);
+        await this.clearStagedBlob(id, stream, b.sha256);
+        this.refuse("parts_missing", named, "the staged git blob does not match its reference", { blobs: [{ sha256: b.sha256, restart: true }] });
+      }
+      await write();
+    } finally {
+      for (const sha256 of held.keys()) release(sha256);
     }
-    if (ok && off === ref.size && hash.digest("hex") === ref.sha256) {
-      store.finishGitBlob(ref);
-      await this.clearStagedBlob(id, stream, ref.sha256);
-      return;
-    }
-    store.dropGitBlobChunks(ref.sha256);
-    await this.clearStagedBlob(id, stream, ref.sha256);
-    this.refuse("parts_missing", named, "the staged git blob does not match its reference", { blobs: [{ sha256: ref.sha256, restart: true }] });
   }
 
   /** The row a reference stands for. It passes the same checks as an inline row, and keeps the number the reference gave. */

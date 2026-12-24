@@ -194,6 +194,15 @@ export class GitBlobMissing extends Error {
   }
 }
 
+/** A chunk of a blob, packed and ready to be written. */
+export interface GitBlobChunk {
+  sha256: string;
+  idx: number;
+  off: number;
+  len: number;
+  gz: Buffer;
+}
+
 /** The blobs a git mark names, stored form: a reference keeps its hash and size only. */
 export type StoredGitBlob = string | { sha256: string; size: number };
 
@@ -654,8 +663,9 @@ export class DeviceCaptureStore {
     for (const sha of used) link.run(dev, st, m.turn_id, sha);
   }
 
-  // The steps of moving a blob from its staged chunks into the blob store. The caller runs them one chunk at a time between
-  // yields to the event loop; a blob is stored (in `device_capture_git_blobs`) only after every chunk is in and the whole checks out.
+  // The steps of moving a blob from its staged chunks into the blob store. The caller reads them one chunk at a time between
+  // yields to the event loop and writes them in groups; a blob is stored (in `device_capture_git_blobs`) only after every chunk
+  // is in and the whole checks out.
 
   /**
    * A reader of the staged chunks of one blob: the base64 text of chunk `idx`, or undefined when it is not staged. Where each
@@ -680,7 +690,7 @@ export class DeviceCaptureStore {
     return (idx) => read(idx) ?? ((at = places()), read(idx));
   }
 
-  /** One chunk in its own write; a chunk written again (a retry after a crash) replaces the earlier one. */
+  /** One chunk; a chunk written again (a retry after a crash) replaces the earlier one. */
   putGitBlobChunk(sha256: string, idx: number, off: number, len: number, gz: Buffer): void {
     this.db.prepare("INSERT OR REPLACE INTO device_capture_git_blob_chunks (sha256, idx, off, len, data) VALUES (?, ?, ?, ?, ?)").run(sha256, idx, off, len, gz);
   }
@@ -688,6 +698,22 @@ export class DeviceCaptureStore {
   /** Marks the blob stored. Called only after every chunk is in and the hash and size of the whole were checked. */
   finishGitBlob(ref: GitBlobRef): void {
     this.db.prepare("INSERT OR IGNORE INTO device_capture_git_blobs (sha256, size, total) VALUES (?, ?, ?)").run(ref.sha256, ref.size, ref.total);
+  }
+
+  /**
+   * One transaction for a group of chunks: all of them, and for each blob in `done` (every chunk in, hash and size checked) the mark
+   * that it is stored and one step of the delete of its staged chunks. Returns the blobs whose step was full, so more may be staged.
+   */
+  putGitBlobGroup(dev: string, st: string, chunks: GitBlobChunk[], done: GitBlobRef[], clearStep: number): string[] {
+    return this.tx(() => {
+      for (const c of chunks) this.putGitBlobChunk(c.sha256, c.idx, c.off, c.len, c.gz);
+      const left: string[] = [];
+      for (const ref of done) {
+        this.finishGitBlob(ref);
+        if (this.deleteGitBlobUploadStep(dev, st, ref.sha256, clearStep) === clearStep) left.push(ref.sha256);
+      }
+      return left;
+    });
   }
 
   /** Removes chunks of a blob that is not marked stored (a wrong blob, or what a crash left). */

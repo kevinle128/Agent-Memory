@@ -8,7 +8,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { DeviceCaptureService, type CaptureBatch, type CaptureError, type L0Sink } from "./service.js";
 import { gzipSync } from "node:zlib";
@@ -28,18 +28,22 @@ afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
-function setup() {
+function newFile(): string {
   const dir = mkdtempSync(path.join(tmpdir(), "dcg-"));
   dirs.push(dir);
-  const file = path.join(dir, "metadata.db");
+  return path.join(dir, "metadata.db");
+}
+
+function setup(file = newFile()) {
   const store = new DeviceCaptureStore(file);
   store.init();
   const sink: L0Sink = { upsert: async () => undefined, deleteIds: async () => undefined };
+  const clock = { now: T0 };
   const service = new DeviceCaptureService({
     store,
     sink,
     resolveIdentity: async () => ({ teamId: "team-1", identity: { teamId: "team-1", agentId: "agent-1", taskId: "default" }, reason: null }),
-    now: () => T0,
+    now: () => clock.now,
     log: { info: () => undefined, warn: () => undefined },
   });
   const count = (table: string) => {
@@ -48,7 +52,7 @@ function setup() {
     db.close();
     return n;
   };
-  return { service, store, file, count };
+  return { service, store, file, clock, count };
 }
 type H = ReturnType<typeof setup>;
 
@@ -330,10 +334,10 @@ describe("moving a blob does not hold the event loop", () => {
     const quiet = Math.max(...(await watch(1500)));
 
     const answers: number[] = [];
-    // Each call below is one write of its own (a single statement or one transaction), timed by itself.
+    // The writes are timed one by one. The steps inside a group write are listed too, to count them.
     const writes: { name: string; ms: number }[] = [];
     const store = h.store as unknown as Record<string, (...args: unknown[]) => unknown>;
-    for (const name of ["putGitBlobChunk", "finishGitBlob", "deleteGitBlobUploadStep", "insertBatch", "setTimeline", "setTaskAndTeam", "setL0"]) {
+    for (const name of ["putGitBlobGroup", "putGitBlobChunk", "finishGitBlob", "deleteGitBlobUploadStep", "insertBatch", "setTimeline", "setTaskAndTeam", "setL0"]) {
       const real = store[name]!.bind(h.store);
       store[name] = (...args) => {
         const t0 = performance.now();
@@ -648,4 +652,242 @@ describe("the initialised submodules of a checkpoint", () => {
     }
     expect(h.count("device_capture_turns")).toBe(0);
   });
+});
+
+/**
+ * Counts, at the store connection, the write transactions that change the tables a blob is moved through: a statement on its own,
+ * or one transaction. `after` runs when such a transaction has ended. No disk flush: only the number of writes is under test.
+ */
+function moveWrites(h: H, after: (n: number) => void = () => undefined) {
+  const db = h.store.connection();
+  db.exec("PRAGMA journal_mode = MEMORY; PRAGMA synchronous = OFF");
+  const writes = { n: 0 };
+  let open = false;
+  let dirty = false;
+  const exec = db.exec.bind(db);
+  db.exec = (sql) => {
+    exec(sql);
+    if (sql.startsWith("BEGIN")) [open, dirty] = [true, false];
+    else if (sql === "ROLLBACK") open = false;
+    else if (sql === "COMMIT") {
+      open = false;
+      if (dirty) after(++writes.n);
+    }
+  };
+  const prepare = db.prepare.bind(db);
+  db.prepare = (sql) => {
+    const statement = prepare(sql);
+    if (!/^\s*(INSERT|DELETE|UPDATE)\b/.test(sql) || !/\bdevice_capture_(git_blobs|git_blob_chunks|parts)\b/.test(sql)) return statement;
+    const run = statement.run.bind(statement);
+    statement.run = ((...args: SQLInputValue[]) => {
+      const out = run(...args);
+      if (Number(out.changes) > 0) {
+        if (open) dirty = true;
+        else after(++writes.n);
+      }
+      return out;
+    }) as typeof statement.run;
+    return statement;
+  };
+  return writes;
+}
+
+describe("the files of a turn are written in groups", () => {
+  const files = (count: number, size = 40) => Array.from({ length: count }, () => randomBytes(size));
+  const untracked = (refs: GitBlobRef[]): GitMark => ({ pane: "p", changes: { repos: [{ path: ".", diff: "", untracked: refs.map((data, i) => ({ path: `f${i}`, mode: 0o100644, data })) }] } });
+  const whole = (h: H, blob: Buffer) => h.store.gitBlobSlice(sha(blob), 0, blob.length)?.data.equals(blob) ?? false;
+  const stored = (h: H, blobs: Buffer[]) => blobs.map((b) => h.store.hasGitBlob(sha(b)));
+  const rowsOf = (h: H, table: "device_capture_parts" | "device_capture_git_blob_chunks", hash: string) =>
+    Number((h.store.connection().prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE ${table === "device_capture_parts" ? "upload_id" : "sha256"} = ?`).get(hash) as { n: number }).n);
+  /** Ten small files, one of 40 chunks, ten small: the first group ends inside the large one. */
+  const mixed = () => [...files(10), randomBytes(40 * CHUNK), ...files(10)];
+
+  it("300 small files of one mark are moved in a few write transactions", async () => {
+    const h = setup();
+    const blobs = files(300);
+    const refs = blobs.map((b) => stage(h, b));
+    const writes = moveWrites(h);
+    await h.service.ingest(A, turn("t1", untracked(refs)));
+    expect(writes.n).toBeLessThanOrEqual(6);
+    expect(blobs.every((b) => whole(h, b))).toBe(true);
+    expect(h.count("device_capture_parts")).toBe(0);
+  }, 120_000);
+
+  // A file of more than 16 staged chunks has the rest deleted in further steps: the 20 MB file has 5 groups and 6 such steps, the
+  // large file among small ones 2 groups and 2 steps.
+  it.each([
+    ["64 small files", () => files(64), 1],
+    ["65 small files", () => files(65), 2],
+    ["files that reach 4 MB before there are 64", () => files(30, CHUNK), 2],
+    ["one file of 20 MB", () => files(1, 20 * 1024 * 1024 + 123), 11],
+    ["small files and one large file", mixed, 4],
+  ])("%s: the number of write transactions, and every file reads back with no staged chunk left", async (_name, make, expected) => {
+    const h = setup();
+    const blobs = make();
+    const refs = blobs.map((b) => stage(h, b));
+    // Staged a second time under another number.
+    for (const b of blobs.slice(0, 3)) if (b.length <= CHUNK) stage(h, b, { seq: 1 });
+    const writes = moveWrites(h);
+    await h.service.ingest(A, turn("t1", untracked(refs)));
+    expect(blobs.every((b) => whole(h, b))).toBe(true);
+    expect(h.count("device_capture_parts")).toBe(0);
+    expect(writes.n).toBe(expected);
+  }, 120_000);
+
+  it.each([
+    ["between two files", () => files(70), 64],
+    ["in the middle of a large file", mixed, 10],
+  ])("a process that dies after the first write %s keeps the first group whole, and the batch sent again stores all", async (_name, make, first) => {
+    const h = setup();
+    const blobs = make();
+    const b = turn("t1", untracked(blobs.map((x) => stage(h, x))));
+    // Nothing reaches the file after the first write of the move.
+    moveWrites(h, (n) => n === 1 && h.store.connection().close());
+    await expect(h.service.ingest(A, b)).rejects.toThrow();
+    const again = setup(h.file);
+    expect(stored(again, blobs)).toEqual(blobs.map((_, i) => i < first));
+    expect(blobs.slice(0, first).every((x) => whole(again, x))).toBe(true);
+    await again.service.ingest(A, b);
+    expect(blobs.every((x) => whole(again, x))).toBe(true);
+    expect(again.count("device_capture_parts")).toBe(0);
+  }, 120_000);
+
+  it.each([
+    ["first", 10, 0, 40],
+    ["a middle", 10, 5, 40],
+    ["last", 10, 9, 40],
+    ["a large, over two groups,", 11, 5, 40 * CHUNK],
+  ])("a wrong hash in %s file of a group stores the files before it, and only that file is asked for again", async (_name, count, at, size) => {
+    const h = setup();
+    const blobs = Array.from({ length: count }, (_, i) => randomBytes(i === at ? size : 40));
+    const wrong = blobs[at]!;
+    const refs = blobs.map((b, i) => (i === at ? stage(h, randomBytes(size), { claim: sha(b) }) : stage(h, b)));
+    const b = turn("t1", untracked(refs));
+    const e = await failure(h.service.ingest(A, b));
+    expect(e.code).toBe("parts_missing");
+    expect(e.data).toEqual({ blobs: [{ sha256: sha(wrong), restart: true }] });
+    expect(stored(h, blobs)).toEqual(blobs.map((_, i) => i < at));
+    expect(blobs.map((x) => rowsOf(h, "device_capture_parts", sha(x)))).toEqual(blobs.map((_, i) => (i > at ? 1 : 0)));
+    expect(rowsOf(h, "device_capture_git_blob_chunks", sha(wrong))).toBe(0);
+    stage(h, wrong);
+    await h.service.ingest(A, b);
+    expect(blobs.every((x) => whole(h, x))).toBe(true);
+    expect(h.count("device_capture_parts")).toBe(0);
+  }, 120_000);
+
+  it.each([
+    ["the first file", 1],
+    ["the third file", 3],
+  ])("a write that fails at %s of a group stores nothing of it, and the batch sent again stores all", async (_name, failAt) => {
+    const h = setup();
+    const blobs = files(10);
+    const b = turn("t1", untracked(blobs.map((x) => stage(h, x))));
+    const real = h.store.finishGitBlob.bind(h.store);
+    let calls = 0;
+    h.store.finishGitBlob = (ref) => {
+      if (++calls === failAt) throw new Error("database is locked");
+      real(ref);
+    };
+    await expect(h.service.ingest(A, b)).rejects.toThrow("database is locked");
+    expect(h.count("device_capture_git_blobs")).toBe(0);
+    expect(h.count("device_capture_parts")).toBe(10);
+    await h.service.ingest(A, b);
+    expect(blobs.every((x) => whole(h, x))).toBe(true);
+    expect(h.count("device_capture_parts")).toBe(0);
+  });
+
+  it("chunks that the clean-up removes between two groups ask for that file again, and the first group stays", async () => {
+    const h = setup();
+    const blobs = files(70);
+    h.clock.now = T0 - 2 * DAY;
+    const b = turn("t1", untracked(blobs.map((x) => stage(h, x))));
+    h.clock.now = T0;
+    let cleaned: Promise<unknown> | undefined;
+    moveWrites(h, () => (cleaned ??= h.service.runRetention()));
+    const e = await failure(h.service.ingest(A, b));
+    await cleaned;
+    expect(e.code).toBe("parts_missing");
+    expect(e.data).toEqual({ blobs: [{ sha256: sha(blobs[64]!), restart: true }] });
+    expect(stored(h, blobs)).toEqual(blobs.map((_, i) => i < 64));
+    expect(blobs.slice(0, 64).every((x) => whole(h, x))).toBe(true);
+    expect(rowsOf(h, "device_capture_git_blob_chunks", sha(blobs[64]!))).toBe(0);
+    for (const x of blobs.slice(64)) stage(h, x);
+    await h.service.ingest(A, b);
+    expect(blobs.every((x) => whole(h, x))).toBe(true);
+    expect(h.count("device_capture_parts")).toBe(0);
+  }, 120_000);
+
+  describe("two streams that name the same files", () => {
+    /** The same files staged by a second stream, and its batch. */
+    const second = (h: H, blobs: Buffer[], refs: GitBlobRef[]): CaptureBatch => {
+      for (const b of blobs) h.service.ingestPart(A, { stream_id: "s2", seq: 0, upload_id: sha(b), sha256: sha(b), total: 1, index: 0, data: b.toString("base64") });
+      return { ...turn("t2", untracked(refs)), stream_id: "s2" };
+    };
+
+    it.each([
+      ["the same order", false],
+      ["the opposite order", true],
+    ])("in %s, sent at the same time: both end and each file is stored once", async (_name, reversed) => {
+      const h = setup();
+      // No disk flush: the time limit is there for a wait without end, not for a slow disk.
+      h.store.connection().exec("PRAGMA journal_mode = MEMORY; PRAGMA synchronous = OFF");
+      const blobs = files(150);
+      const refs = blobs.map((b) => stage(h, b));
+      const one = turn("t1", untracked(refs));
+      const two = second(h, blobs, reversed ? [...refs].reverse() : refs);
+      await Promise.all([h.service.ingest(A, one), h.service.ingest(A, two)]);
+      expect(blobs.every((b) => whole(h, b))).toBe(true);
+      expect(h.count("device_capture_git_blob_chunks")).toBe(blobs.length);
+      expect(h.count("device_capture_turns")).toBe(2);
+      expect(h.count("device_capture_parts")).toBe(0);
+    }, 20_000);
+
+    it("the one that moves fails: the other moves the file from its own staged chunks", async () => {
+      const h = setup();
+      const blobs = files(5);
+      const refs = blobs.map((b) => stage(h, b));
+      const one = turn("t1", untracked(refs));
+      const two = second(h, blobs, refs);
+      const real = h.store.finishGitBlob.bind(h.store);
+      let calls = 0;
+      h.store.finishGitBlob = (ref) => {
+        if (++calls === 1) throw new Error("database is locked");
+        real(ref);
+      };
+      const out = await Promise.allSettled([h.service.ingest(A, one), h.service.ingest(A, two)]);
+      expect(out.map((o) => o.status).sort()).toEqual(["fulfilled", "rejected"]);
+      expect(blobs.every((b) => whole(h, b))).toBe(true);
+      expect(h.count("device_capture_turns")).toBe(1);
+    }, 20_000);
+  });
+
+  it("2,000 small files are moved while other requests and timers keep running with a small delay", async () => {
+    const h = setup();
+    h.store.connection().exec("PRAGMA journal_mode = MEMORY; PRAGMA synchronous = OFF");
+    const refs = files(2000).map((b) => stage(h, b));
+    await h.service.ingest(A, turn("earlier", undefined));
+    const lags: number[] = [];
+    let last = performance.now();
+    const timer = setInterval(() => {
+      const now = performance.now();
+      lags.push(now - last - 10);
+      last = now;
+    }, 10);
+    // A quiet stretch first: on a busy machine the timer itself is late.
+    await sleep(500);
+    const quiet = Math.max(...lags.splice(0));
+    let done = false;
+    let answers = 0;
+    const upload = h.service.ingest(A, turn("big", untracked(refs))).finally(() => (done = true));
+    while (!done) {
+      await h.service.history("user-a", READ_ALL, { limit: 10, offset: 0 });
+      answers++;
+      await sleep(20);
+    }
+    await upload;
+    clearInterval(timer);
+    expect(answers).toBeGreaterThan(5);
+    expect(Math.max(...lags) - quiet).toBeLessThan(200);
+    expect(h.count("device_capture_git_blobs")).toBe(2000);
+  }, 120_000);
 });
