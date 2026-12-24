@@ -13,6 +13,7 @@
  * check health to dynamically downgrade to pure semantic search.
  */
 
+import { previewLogText } from "../../utils/redact-log-text.js";
 import type { Logger } from "../types.js";
 
 // ============================
@@ -119,7 +120,7 @@ export class BM25Client {
       if (!resp.ok) {
         const errBody = await resp.text().catch(() => "(unreadable)");
         this.logger?.warn(
-          `${TAG} ${path} HTTP ${resp.status}: ${errBody.slice(0, 200)}`,
+          `${TAG} ${path} HTTP ${resp.status}: ${previewLogText(errBody, 200)}`,
         );
         return [];
       }

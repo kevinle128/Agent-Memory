@@ -9,6 +9,7 @@
  * 4. No contamination from the main agent's context
  */
 
+import { previewLogText } from "./redact-log-text.js";
 import fs from "node:fs/promises";
 import fsSync from "node:fs";
 import path from "node:path";
@@ -500,10 +501,10 @@ export class CleanContextRunner {
         this.logger?.warn?.(`${TAG} run() empty output after ${totalMs}ms (import=${importElapsedMs}ms, agent=${agentElapsedMs}ms) — treating as empty result`);
         // [l1-debug] EMPTY_DUMP — dump the full result shape so we can see where text went
         try {
-          const dump = JSON.stringify(result, (_k, v) => {
-            if (typeof v === "string" && v.length > 500) return v.slice(0, 500) + `…(+${v.length - 500})`;
+          const dump = previewLogText(JSON.stringify(result, (_k, v) => {
+            if (typeof v === "string" && v.length > 500) return previewLogText(v, 500) + `…(+${v.length - 500})`;
             return v;
-          }).slice(0, 2048);
+          }), 2048);
           this.logger?.warn?.(`${TAG} [l1-debug] EMPTY_DUMP taskId=${params.taskId}, resultJson=${dump}`);
         } catch (dumpErr) {
           this.logger?.warn?.(`${TAG} [l1-debug] EMPTY_DUMP taskId=${params.taskId}, dumpFailed=${dumpErr instanceof Error ? dumpErr.message : String(dumpErr)}`);

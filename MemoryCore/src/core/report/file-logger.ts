@@ -11,6 +11,7 @@
  * 日志写入量小且不频繁，同步开销可忽略。
  */
 
+import { redactLogText } from "../../utils/redact-log-text.js";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -57,7 +58,7 @@ export class FileLogger {
       this.initFile();
     } catch (err) {
       this.disabled = true;
-      process.stderr.write(`[file-logger] failed to init log file: ${err}\n`);
+      process.stderr.write(redactLogText(`[file-logger] failed to init log file: ${err}\n`));
     }
   }
 
@@ -107,8 +108,7 @@ export class FileLogger {
       line += ` ${JSON.stringify(sorted)}`;
     }
 
-    line += "\n";
-    return line;
+    return `${redactLogText(line)}\n`;
   }
 
   private writeLine(line: string): void {
@@ -159,7 +159,7 @@ export class FileLogger {
       this.cleanOldBackups();
     } catch (err) {
       this.disabled = true;
-      process.stderr.write(`[file-logger] failed to rotate: ${err}\n`);
+      process.stderr.write(redactLogText(`[file-logger] failed to rotate: ${err}\n`));
     }
   }
 

@@ -21,6 +21,7 @@ const SECRET_BODY_ACTIONS = new Set([
   'instance-upstream/decision/create',
   'instance-upstream/decision/update',
   'webhook/register',
+  'subscription-pool/account/oauth-start',
   'subscription-pool/account/oauth-complete',
 ]);
 

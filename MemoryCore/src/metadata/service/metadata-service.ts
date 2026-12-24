@@ -12,6 +12,7 @@
  * 不感知具体后端（SQLite / MongoDB），保证存储可切换。
  */
 
+import { errorLogText } from "../../utils/redact-log-text.js";
 import { DuplicateUserKeyError, type IMetadataStore } from "../store/interface.js";
 // UserSessionDefaultService (v3.3): 值 import, 用于 MetadataService.userSessionDefault
 // 懒初始化。循环 import 风险: 该 service 回头 import MetadataError (值) + MetadataService
@@ -609,13 +610,13 @@ export class MetadataService {
       } catch (err) {
         console.warn(
           `[init-admin] 默认 Agent 创建失败，已跳过 (user=${created.user_id})`,
-          err instanceof Error ? err.message : err,
+          errorLogText(err),
         );
       }
     } catch (err) {
       console.warn(
         `[init-admin] 默认 Team 创建失败，已跳过 (user=${created.user_id})`,
-        err instanceof Error ? err.message : err,
+        errorLogText(err),
       );
     }
 
@@ -1079,7 +1080,7 @@ export class MetadataService {
     }
 
     console.info(
-      `[META] revokeUserKey: user_id=${entity.user_id} key_id=${entity.key_id} key_prefix=${maskUserKey(entity.key_value)}`,
+      `[META] revokeUserKey: user_id=${entity.user_id} key_id=${entity.key_id}`,
     );
     await this.store.revokeUserKey(keyId, { promoteNextDefault: true });
   }
@@ -1261,7 +1262,7 @@ export class MetadataService {
       // 用 console.warn 与 v2-router.handleConversationAdd 里同类 catch 保持一致。
       console.warn(
         `[META] createAgent: ensureChatMemoryAsset failed (agent=${agent.agent_id} team=${agent.team_id}): ` +
-        (err instanceof Error ? err.message : String(err)),
+        errorLogText(err),
       );
     }
     return agent;
@@ -2775,6 +2776,7 @@ export class MetadataService {
 
   async unlinkTaskAgentForCaller(taskId: string, agentId: string, ctx: V3AuthContext): Promise<void> {
     await this.assertCallerMayChangeTask(ctx, taskId);
+    await this.requireReadableAgent(ctx, agentId);
     return this.unlinkTaskAgent(taskId, agentId);
   }
 
@@ -2949,6 +2951,11 @@ export class MetadataService {
     const callerId = this.requireCallerId(ctx);
     if (input.granted_by !== callerId) {
       throw new MetadataError("permission_denied", "granted_by must match caller");
+    }
+    // The subject is looked up after the right on the asset, so a refused caller learns nothing about it.
+    if (input.subject_type === "agent") await this.requireReadableAgent(ctx, input.subject_id);
+    else if (input.subject_type === "user" && !(await this.getUserById(input.subject_id))) {
+      throw new MetadataError("user_not_found", `not found: ${input.subject_id}`);
     }
     return this.grantAcl(input);
   }

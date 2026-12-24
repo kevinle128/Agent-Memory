@@ -91,8 +91,8 @@ export type MaybePromise<T> = T | Promise<T>;
  * Store 层直接抛此错，独立于业务层 MetadataError（避免存储层反向依赖 service）。
  */
 export class DuplicateUserKeyError extends Error {
-  constructor(public readonly keyValue: string) {
-    super(`user_key already exists: ${keyValue}`);
+  constructor() {
+    super("user_key already exists");
     this.name = "DuplicateUserKeyError";
   }
 }

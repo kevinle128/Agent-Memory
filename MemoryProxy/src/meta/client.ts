@@ -18,6 +18,7 @@
  * PAGINATION_HARD_LIMIT (500). Exceeding that logs a warning and truncates.
  */
 
+import { previewLogText, redactLogText } from "../report/redact-log-text.js";
 import type { CoreSkillConfig } from "../types.js";
 
 type Fetcher = typeof fetch;
@@ -734,9 +735,9 @@ export class MetadataClient {
         detail = await resp.text();
       } catch { /* ignore */ }
       console.log(
-        `[wb-debug] metadata-client req path=${path} status=${resp.status} url=${url} serviceId=${this.serviceId} userKey.len=${this.userKey?.length ?? 0} userKey.prefix=${(this.userKey ?? "").slice(0, 20)} serviceToken.len=${this.serviceToken?.length ?? 0} body.len=${detail.length} body.head=${detail.slice(0, 300)}`,
+        redactLogText(`[wb-debug] metadata-client req path=${path} status=${resp.status} url=${url} serviceId=${this.serviceId} userKey.len=${this.userKey?.length ?? 0} serviceToken.len=${this.serviceToken?.length ?? 0} body.len=${detail.length} body.head=${previewLogText(detail, 300)}`),
       );
-      throw new Error(`${TAG} ${path} HTTP ${resp.status}${detail ? `: ${detail.slice(0, 200)}` : ""}`);
+      throw new Error(`${TAG} ${path} HTTP ${resp.status}${detail ? `: ${previewLogText(detail, 200)}` : ""}`);
     }
 
     const env = (await resp.json()) as CoreEnvelope<T>;

@@ -140,10 +140,3 @@ export function toMemorySystemVerifyUser(user: UserEntity): UserEntity {
     metadata_json: "{}",
   };
 }
-
-/** 启动日志用：脱敏 key 前缀。 */
-export function maskMemorySystemUserKeyForLog(userKey: string): string {
-  if (!userKey.startsWith(USER_KEY_PREFIX)) return "****";
-  const tail = userKey.slice(-4);
-  return `${USER_KEY_PREFIX}****${tail}`;
-}

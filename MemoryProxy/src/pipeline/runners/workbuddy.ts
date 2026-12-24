@@ -17,6 +17,7 @@
  * 那部分需要引入大量 config/session 依赖，先隔离出来降低回归面。
  */
 
+import { previewLogText } from "../../report/redact-log-text.js";
 import type { Context } from "hono";
 import type { ProxyConfig } from "../../types.js";
 import { apiKeyToKeyId, extractBearerToken, opikCreateTrace, uuidv7 } from "../../opik.js";
@@ -686,7 +687,7 @@ async function forwardToUpstream(
           startTime,
           endTime: new Date().toISOString(),
           input: buildLangfuseRequestInput(body),
-          statusMessage: `fetch_failed: ${msg}`.slice(0, 500),
+          statusMessage: previewLogText(`fetch_failed: ${msg}`, 500),
           extraTags: ["error"],
           observationMetadata: {
             stage: "forward",

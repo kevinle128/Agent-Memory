@@ -11,6 +11,7 @@
  * JSONL usage logger and the pipeline tracker for backward compatibility.
  */
 
+import { redactLogText } from "./report/redact-log-text.js";
 import { appendFile, mkdir } from "node:fs/promises";
 import { resolve, dirname } from "node:path";
 import type { LogEntry, ProxyConfig } from "./types.js";
@@ -37,7 +38,10 @@ async function ensureDir(dir: string): Promise<void> {
 }
 
 /** Append a single usage log entry as a JSON line. Fire-and-forget (no await needed). */
-export function writeLog(config: ProxyConfig, entry: LogEntry): void {
+export function writeLog(config: ProxyConfig, raw: LogEntry): void {
+  // The error answer of a provider can repeat a key.
+  const usage = (raw as { usage?: Record<string, unknown> }).usage;
+  const entry = typeof usage?.body === "string" ? { ...raw, usage: { ...usage, body: redactLogText(usage.body) } } as LogEntry : raw;
   // ── ClickHouse async write (if enabled) ──────────────────────────────────
     if (config.clickhouse.enabled && (entry.event === "usage" || entry.event === "analyzer_usage")) {
     writeClickHouse({
@@ -71,7 +75,7 @@ export function writeLog(config: ProxyConfig, entry: LogEntry): void {
   const logPath = getDailyLogPath(config.log.file);
   const dir = dirname(logPath);
 
-  const line = JSON.stringify(entry) + "\n";
+  const line = JSON.stringify({ ...entry, upstreamUrl: redactLogText(entry.upstreamUrl) }) + "\n";
   ensureDir(dir)
     .then(() => appendFile(logPath, line, "utf-8"))
     .catch((err: unknown) => {
@@ -175,7 +179,7 @@ export function createPipeline(
 
   function pipeLog(stage: string, detail: string): void {
     // Also write to stderr for real-time tail observation
-    const line = `${ts()} ${tag} ${stage} ${detail}`;
+    const line = redactLogText(`${ts()} ${tag} ${stage} ${detail}`);
     process.stderr.write(line + "\n");
     stages.push(stage);
   }

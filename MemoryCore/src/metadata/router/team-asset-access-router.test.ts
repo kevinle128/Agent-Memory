@@ -583,4 +583,84 @@ describe("access to assets through the meta routes", () => {
       expect((await store.getAssetById(made.asset_id))?.owner_user_id).toBe(left.userId);
     });
   });
+
+  describe("the agent named in a grant or an unlink", () => {
+    const grantTo = (caller: Person, assetId: string, agentId: string) =>
+      call("acl/grant", caller, { asset_id: assetId, subject_type: "agent", subject_id: agentId, permission: "read", granted_by: caller.userId });
+    const unlink = (caller: Person, taskId: string, agentId: string) =>
+      call("task-agent/unlink", caller, { task_id: taskId, agent_id: agentId });
+    const grants = async (assetId: string) => (await store.listAclByAsset(assetId)).items.length;
+
+    async function taskOf(who: Person): Promise<{ taskId: string; agentId: string }> {
+      const { task_id } = await store.createTask({ team_id: teamA, creator_user_id: who.userId, title: `task-${++serial}` });
+      const agentId = await agentOf(who);
+      await store.linkTaskAgent(task_id, agentId);
+      return { taskId: task_id, agentId };
+    }
+
+    it("answers an agent of a team that the caller may not read as an unknown agent, for a grant", async () => {
+      const id = await assetOf(member, "llm_wiki");
+      const hidden = await agentOf(outsider, teamB);
+      const before = await grants(id);
+      const reply = await grantTo(member, id, hidden);
+      expect(reply.status).toBe(404);
+      expect(reply.body.message).toContain("agent_not_found");
+      expect(shape(reply, hidden)).toEqual(shape(await grantTo(member, id, UNKNOWN), UNKNOWN));
+      expect(await grants(id)).toBe(before);
+    });
+
+    it("answers it in the same way for an unlink", async () => {
+      const { taskId, agentId } = await taskOf(member);
+      const hidden = await agentOf(outsider, teamB);
+      const reply = await unlink(member, taskId, hidden);
+      expect(reply.status).toBe(404);
+      expect(reply.body.message).toContain("agent_not_found");
+      expect(shape(reply, hidden)).toEqual(shape(await unlink(member, taskId, UNKNOWN), UNKNOWN));
+      expect((await unlink(member, taskId, agentId)).status).toBe(200);
+      expect((await store.listTaskAgents(taskId)).items).toHaveLength(0);
+    });
+
+    it.each([
+      ["another member", () => other, 403],
+      ["a person without a team", () => stranger, 404],
+    ] as const)("checks the right of %s before the agent", async (_label, caller, status) => {
+      const id = await assetOf(member, "llm_wiki");
+      const { taskId, agentId } = await taskOf(member);
+      for (const [ask, known] of [
+        [(agent: string) => grantTo(caller(), id, agent), agentId],
+        [(agent: string) => unlink(caller(), taskId, agent), agentId],
+      ] as const) {
+        const reply = await ask(known);
+        expect(reply.status).toBe(status);
+        expect(shape(reply, known)).toEqual(shape(await ask(UNKNOWN), UNKNOWN));
+      }
+    });
+
+    it("lets a team admin grant the wiki of a person who left to an agent of the team only", async () => {
+      const id = await assetOf(left, "llm_wiki");
+      const own = await agentOf(left);
+      await leave();
+      expect((await grantTo(admin, id, own)).status).toBe(200);
+      const hidden = await agentOf(outsider, teamB);
+      expect(shape(await grantTo(admin, id, hidden), hidden)).toEqual(shape(await grantTo(admin, id, UNKNOWN), UNKNOWN));
+    });
+
+    it("keeps the right of a system admin to grant to an agent of any team", async () => {
+      const id = await assetOf(root, "llm_wiki");
+      expect((await grantTo(root, id, await agentOf(outsider, teamB))).status).toBe(200);
+      expect((await grantTo(root, id, UNKNOWN)).status).toBe(404);
+    });
+
+    it("says that a user is unknown only to a caller who may change the asset", async () => {
+      const id = await assetOf(member, "llm_wiki");
+      const toUser = (caller: Person, userId: string) =>
+        call("acl/grant", caller, { asset_id: id, subject_type: "user", subject_id: userId, permission: "read", granted_by: caller.userId });
+      for (const caller of [other, stranger]) {
+        expect(shape(await toUser(caller, admin.userId), admin.userId)).toEqual(shape(await toUser(caller, UNKNOWN), UNKNOWN));
+      }
+      const reply = await toUser(member, UNKNOWN);
+      expect(reply.status).toBe(404);
+      expect(reply.body.message).toContain("user_not_found");
+    });
+  });
 });

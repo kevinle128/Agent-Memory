@@ -23,6 +23,7 @@
  *   `setCoreSkillClient(...)`.
  */
 
+import { previewLogText } from "../report/redact-log-text.js";
 import type { CoreSkillConfig } from "../types.js";
 
 type Fetcher = typeof fetch;
@@ -464,7 +465,7 @@ export class CoreSkillClient {
 
     if (!resp.ok) {
       const text = await resp.text().catch(() => "");
-      throw new Error(`${TAG} ${path} HTTP ${resp.status}: ${text.slice(0, 200)}`);
+      throw new Error(`${TAG} ${path} HTTP ${resp.status}: ${previewLogText(text, 200)}`);
     }
 
     let env: CoreEnvelope<T>;

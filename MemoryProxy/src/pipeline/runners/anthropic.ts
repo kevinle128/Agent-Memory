@@ -7,6 +7,7 @@
  * leak into the handler. All routing logic is encapsulated in the private module.
  */
 
+import { previewLogText } from "../../report/redact-log-text.js";
 import type { Context } from "hono";
 import { withSessionProject } from "../../project-scope/session-workspace.js";
 import { createHash } from "node:crypto";
@@ -1568,7 +1569,7 @@ export async function runAnthropicPipeline(
     if (!retried && upstreamResp.status >= 400 && upstreamResp.status < 500) {
       const [errStream, clientStream] = upstreamResp.body.tee();
       const errText = await new Response(errStream).text();
-      pipe.error("UPSTREAM_4xx", `status=${upstreamResp.status} body=${errText.slice(0, 1000)}`);
+      pipe.error("UPSTREAM_4xx", `status=${upstreamResp.status} body=${previewLogText(errText, 1000)}`);
       writeLog(config, {
         timestamp: new Date().toISOString(),
         event: "usage",
@@ -1577,7 +1578,7 @@ export async function runAnthropicPipeline(
         sessionKey,
         upstreamUrl: target.url,
         stream: true,
-        usage: { error: true, status: upstreamResp.status, body: errText.slice(0, 500) },
+        usage: { error: true, status: upstreamResp.status, body: previewLogText(errText, 500) },
         ...responseLogMeta,
         routedFrom,
         spaceId,
@@ -1591,7 +1592,7 @@ export async function runAnthropicPipeline(
           endTime: new Date().toISOString(),
           input: langfuseInput,
           status: upstreamResp.status,
-          statusMessage: errText.slice(0, 500),
+          statusMessage: previewLogText(errText, 500),
           extraTags: ["error"],
           observationMetadata: { stage: "upstream", stream: true, ...debugMetadata, ...(providerRequestId ? { upstream_request_id: providerRequestId } : {}) },
         });
@@ -1847,7 +1848,7 @@ export async function runAnthropicPipeline(
       pipe.error("LANGFUSE_SPAN", langfuseErr);
     }
   } else if (upstreamResp.status >= 400) {
-    pipe.error("UPSTREAM_4xx", `status=${upstreamResp.status} body=${respText.slice(0, 1000)}`);
+    pipe.error("UPSTREAM_4xx", `status=${upstreamResp.status} body=${previewLogText(respText, 1000)}`);
     try {
       langfuseReportFailure({
         lf,
@@ -1856,7 +1857,7 @@ export async function runAnthropicPipeline(
         endTime,
         input: langfuseInput,
         status: upstreamResp.status,
-        statusMessage: respText.slice(0, 500),
+        statusMessage: previewLogText(respText, 500),
         extraTags: ["error"],
         observationMetadata: { stage: "upstream", stream: false, ...debugMetadata, ...(providerRequestId ? { upstream_request_id: providerRequestId } : {}) },
       });
@@ -2199,7 +2200,7 @@ function consumeAnthropicStream(stream: ReadableStream<Uint8Array>, ctx: Anthrop
             endTime,
             input: ctx.langfuseInput,
             status: ctx.upstreamStatus,
-            statusMessage: errorBodyHead.slice(0, 500),
+            statusMessage: previewLogText(errorBodyHead, 500),
             extraTags: ["error"],
             observationMetadata: {
               stage: "upstream", stream: true, retried, ...ctx.debugMetadata,
@@ -2218,7 +2219,7 @@ function consumeAnthropicStream(stream: ReadableStream<Uint8Array>, ctx: Anthrop
             ? langfuseReplyStatus(reply)
             : {
                 level: "ERROR" as const,
-                statusMessage: `stream incomplete: stream read failed ${readError}`.slice(0, 500),
+                statusMessage: previewLogText(`stream incomplete: stream read failed ${readError}`, 500),
                 metadata: { stream_incomplete: true, stream_incomplete_reason: "stream read failed" },
               };
           langfuseReportGeneration({
@@ -2369,8 +2370,8 @@ function consumeAnthropicStream(stream: ReadableStream<Uint8Array>, ctx: Anthrop
         if (done) break;
 
         const chunk = decoder.decode(value, { stream: true });
-        if (ctx.upstreamStatus >= 400 && errorBodyHead.length < 500) {
-          errorBodyHead += chunk.slice(0, 500 - errorBodyHead.length);
+        if (ctx.upstreamStatus >= 400 && errorBodyHead.length < 5000) {
+          errorBodyHead += chunk.slice(0, 5000 - errorBodyHead.length);
         }
         sseBuf += chunk;
 

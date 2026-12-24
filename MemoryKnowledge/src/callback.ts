@@ -12,10 +12,13 @@
  * Also supports fire-and-forget ingest_progress callbacks during wiki ingest.
  */
 
+import { previewLogText } from "./redact-log-text.js";
+import { inspect } from "node:util";
+import { createLogger } from "./logger.js";
 import type { LlmConfig } from "./config.js";
 import type { IngestProgress, ProgressFn } from "./engines/wiki/manager.js";
 
-const TAG = "[callback]";
+const log = createLogger("callback");
 const RETRY_DELAY_MS = 1000;
 
 export interface StatusCallbackPayload {
@@ -83,15 +86,15 @@ export async function callbackTMC(
         return;
       }
       const respText = await resp.text().catch(() => "(unreadable)");
-      console.warn(`${TAG} TMC callback HTTP ${resp.status} for ${payload.knowledge_id} (attempt ${attempt + 1}): ${respText.slice(0, 500)}`);
+      log.warn(`TMC callback HTTP ${resp.status} for ${payload.knowledge_id} (attempt ${attempt + 1}): ${previewLogText(respText, 500)}`);
     } catch (err) {
-      console.warn(`${TAG} TMC callback failed for ${payload.knowledge_id} (attempt ${attempt + 1}/${2}):`, err);
+      log.warn(`TMC callback failed for ${payload.knowledge_id} (attempt ${attempt + 1}/${2}): ${inspect(err)}`);
     }
     if (attempt === 0) {
       await new Promise((r) => setTimeout(r, RETRY_DELAY_MS));
     }
   }
-  console.error(`${TAG} TMC callback gave up after 2 attempts for ${payload.knowledge_id} (type=${payload.type}, status=${payload.status})`);
+  log.error(`TMC callback gave up after 2 attempts for ${payload.knowledge_id} (type=${payload.type}, status=${payload.status})`);
 }
 
 /**
@@ -107,7 +110,7 @@ export function sendProgressCallback(tmcCallbackUrl: string, payload: IngestProg
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(5000),
   }).catch((err) => {
-    console.warn(`${TAG} progress callback failed for ${payload.wiki_id}:`, err);
+    log.warn(`progress callback failed for ${payload.wiki_id}: ${inspect(err)}`);
   });
 }
 
@@ -149,7 +152,7 @@ export async function generateWikiSummary(
   llm: LlmConfig,
 ): Promise<string> {
   if (pages.length === 0) {
-    console.warn(`${TAG} wiki summary skipped: no pages for ${wikiId}`);
+    log.warn(`wiki summary skipped: no pages for ${wikiId}`);
     return "";
   }
 
@@ -164,7 +167,7 @@ export async function generateWikiSummary(
 包含的页面：
 ${pageList}`;
 
-  console.info(`${TAG} wiki summary LLM call start for ${wikiId} (model=${llm.model}, protocol=${llm.protocol}, pages=${pages.length})`);
+  log.info(`wiki summary LLM call start for ${wikiId} (model=${llm.model}, protocol=${llm.protocol}, pages=${pages.length})`);
   try {
     const client = createLlmClient(llm);
     const text = await client.chat({
@@ -175,10 +178,10 @@ ${pageList}`;
       label: `wiki-summary`,
     });
     const result = text.slice(0, 256); // enforce ≤256 char limit
-    console.info(`${TAG} wiki summary LLM call done for ${wikiId} (len=${result.length}, empty=${result.length === 0})`);
+    log.info(`wiki summary LLM call done for ${wikiId} (len=${result.length}, empty=${result.length === 0})`);
     return result;
   } catch (err) {
-    console.error(`${TAG} wiki summary generation failed for ${wikiId}:`, err);
+    log.error(`wiki summary generation failed for ${wikiId}: ${inspect(err)}`);
     return "";
   }
 }

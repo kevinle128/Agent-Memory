@@ -13,6 +13,7 @@
  *   - `/health` 通过 `getEffectiveBackend()` 暴露 requested vs effective
  *   - memory 永不失败但明确不持久化，仅兜底以保证进程不 crash。
  */
+import { redactLogText } from "../report/redact-log-text.js";
 import { createRequire } from "node:module";
 import type { ProxyStorage, ProxyStorageType } from "./proxy-storage.js";
 import { MemoryStorage } from "./memory-storage.js";
@@ -146,9 +147,9 @@ export function getProxyStorage(config: StorageConfig): ProxyStorage {
         `${TAG} !!! FATAL !!! backend cos init failed and fallback is DISABLED — ` +
           `cos is the only valid multi-node backend; refusing to degrade to ` +
           `process-local storage. Fix the deployment (cost-guard submodule / shark / STS) ` +
-          `and restart. Cause: ${_lastError}`,
+          `and restart. Cause: ${redactLogText(_lastError)}`,
       );
-      throw new Error(`${TAG} cos backend init failed (no fallback) — ${_lastError}`);
+      throw new Error(`${TAG} cos backend init failed (no fallback) — ${redactLogText(_lastError)}`);
     }
   }
 
@@ -161,7 +162,7 @@ export function getProxyStorage(config: StorageConfig): ProxyStorage {
       if (backend !== _requested) {
         // 降级 = 高危事件，用 error 级别（老代码是 warn，被淹没了）
         console.error(
-          `${TAG} !!! DEGRADED !!! backend ${_requested} unavailable — using ${backend} instead${_lastError ? ` (${_lastError})` : ""}`,
+          `${TAG} !!! DEGRADED !!! backend ${_requested} unavailable — using ${backend} instead${_lastError ? ` (${redactLogText(_lastError)})` : ""}`,
         );
         if (backend === "memory" || backend === "fs" || backend === "sqlite") {
           console.error(
@@ -179,7 +180,7 @@ export function getProxyStorage(config: StorageConfig): ProxyStorage {
     } catch (err) {
       _lastError = err instanceof Error ? err.message : String(err);
       // 装配失败也升级为 error（之前是 warn）
-      console.error(`${TAG} backend ${backend} init failed: ${_lastError}`);
+      console.error(`${TAG} backend ${backend} init failed: ${redactLogText(_lastError)}`);
     }
   }
 

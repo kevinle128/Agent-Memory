@@ -15,6 +15,7 @@
  * 公开 API 签名保持不变，调用方无需修改。
  */
 
+import { redactLogAttrs, redactLogError, redactLogText } from "../../utils/redact-log-text.js";
 import { FileLogger } from "./file-logger.js";
 import { getObservabilityBackend } from "./factory.js";
 
@@ -38,7 +39,8 @@ export const obsLogger = {
    */
   info(eventName: string, attrs: LogAttrs = {}): void {
     try {
-      getObservabilityBackend().log.info(eventName, attrs);
+      attrs = redactLogAttrs(attrs);
+      getObservabilityBackend().log.info(redactLogText(eventName), attrs);
       // 同时写入本地日志文件
       obsFileLogger.write("INFO", eventName, attrs as Record<string, unknown>);
     } catch {
@@ -51,7 +53,8 @@ export const obsLogger = {
    */
   warn(eventName: string, attrs: LogAttrs = {}): void {
     try {
-      getObservabilityBackend().log.warn(eventName, attrs);
+      attrs = redactLogAttrs(attrs);
+      getObservabilityBackend().log.warn(redactLogText(eventName), attrs);
       // 同时写入本地日志文件
       obsFileLogger.write("WARN", eventName, attrs as Record<string, unknown>);
     } catch {
@@ -66,8 +69,10 @@ export const obsLogger = {
     try {
       if (error) {
         attrs = { ...attrs, "error.message": error.message, "error.type": error.name };
+        error = redactLogError(error);
       }
-      getObservabilityBackend().log.error(eventName, attrs, error);
+      attrs = redactLogAttrs(attrs);
+      getObservabilityBackend().log.error(redactLogText(eventName), attrs, error);
       // 同时写入本地日志文件
       obsFileLogger.write("ERROR", eventName, attrs as Record<string, unknown>);
     } catch {
