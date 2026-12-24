@@ -27,7 +27,7 @@
      "id": "b2",
      "name": "Bash",
      "input": {
-      "command": "head -n 10 /home/u1/.claude/skills/db-notes/SKILL.md"
+      "command": "sed -n 1,80p /home/u1/.claude/skills/db-notes/SKILL.md"
      }
     },
     {
@@ -77,6 +77,22 @@
      "input": {
       "command": "cat /home/u1/.claude/skills/api-notes/SKILL.md"
      }
+    },
+    {
+     "type": "tool_use",
+     "id": "b9",
+     "name": "Bash",
+     "input": {
+      "command": "head -n 10 /home/u1/.claude/skills/log-check/SKILL.md"
+     }
+    },
+    {
+     "type": "tool_use",
+     "id": "b10",
+     "name": "Bash",
+     "input": {
+      "command": "cat skills/draft-notes/SKILL.md"
+     }
     }
    ]
   },
@@ -107,7 +123,7 @@
        "id": "b2",
        "name": "Bash",
        "input": {
-        "command": "head -n 10 /home/u1/.claude/skills/db-notes/SKILL.md"
+        "command": "sed -n 1,80p /home/u1/.claude/skills/db-notes/SKILL.md"
        }
       },
       {
@@ -157,6 +173,22 @@
        "input": {
         "command": "cat /home/u1/.claude/skills/api-notes/SKILL.md"
        }
+      },
+      {
+       "type": "tool_use",
+       "id": "b9",
+       "name": "Bash",
+       "input": {
+        "command": "head -n 10 /home/u1/.claude/skills/log-check/SKILL.md"
+       }
+      },
+      {
+       "type": "tool_use",
+       "id": "b10",
+       "name": "Bash",
+       "input": {
+        "command": "cat skills/draft-notes/SKILL.md"
+       }
       }
      ]
     },
@@ -203,6 +235,16 @@
        "type": "tool_result",
        "tool_use_id": "b8",
        "content": "/home/u1/.profile: line 2: no such file\n---\nname: api-notes\n---"
+      },
+      {
+       "type": "tool_result",
+       "tool_use_id": "b9",
+       "content": "---\nname: log-check\n---"
+      },
+      {
+       "type": "tool_result",
+       "tool_use_id": "b10",
+       "content": "---\nname: draft-notes\n---"
       }
      ]
     }

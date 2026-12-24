@@ -103,7 +103,7 @@ function claudeLoads(items: TimelineItem[], bodies: SkillBodyPart[]): Found[] {
     const text = partial ? null : unnumbered(c.result, /^\s*\d+(\t|→)/);
     out.push({ itemKey: c.id, callId: c.call_id, how: "read", name: folderOf(path), path, partial, sha256: text === null ? null : skillTextSha(text), ts: c.ts });
   }
-  out.push(...shellLoads(items, ["Bash"], claudeOutputText, CLAUDE_CUT));
+  out.push(...shellLoads(items, ["Bash"], claudeOutputText, CLAUDE_CUT, isClaudeWorkRead));
   return out;
 }
 
@@ -137,27 +137,76 @@ function expandBraces(path: string): string[] {
   return m ? m[2]!.split(",").flatMap((part) => expandBraces(`${m[1]}${part}${m[3]}`)) : [path];
 }
 
-/** The SKILL.md files that a command prints, and whether only a part of each. */
-function printedSkillFiles(text: string): Map<string, boolean> {
-  const out = new Map<string, boolean>();
+/** The most lines that a Claude `Bash` call can print of a skill and still not load it. */
+const SHORT_READ = 60;
+
+/** The words of a command: a quoted part can start a word (`"$dir"/SKILL.md`); a quote after a word closes the command string around it. */
+const words = (text: string) => (text.match(/(?:"[^"]*"|'[^']*')+[^\s'"]*|[^\s'"]+/g) ?? []).map((t) => t.replace(/["']/g, ""));
+
+/** The number of lines that one stage of a pipeline lets through, or null when the command does not fix it. */
+function lineLimit(program: string, args: string[]): number | null {
+  const tokens = args.map((a) => a.replace(/[)\]}]+$/, ""));
+  if (program === "head" || program === "tail") {
+    const at = tokens.findIndex((t) => /^[-+]/.test(t) && !/^-[qv]$/.test(t));
+    if (at < 0) return 10;
+    // `-n 20`, `-n20` or `-20`
+    const count = tokens[at] === "-n" ? /^\d+$/.exec(tokens[at + 1] ?? "")?.[0] : /^-n?(\d+)$/.exec(tokens[at]!)?.[1];
+    return count === undefined ? null : Number(count);
+  }
+  if (program !== "sed" || !tokens.some((t) => /^-[a-z]*n/.test(t))) return null;
+  const ranges = tokens.map((t) => /^(\d+)(?:,(\d+))?p$/.exec(t)).filter((m) => m !== null);
+  const [range] = ranges;
+  if (!range || ranges.length > 1) return null;
+  return range[2] === undefined ? 1 : Math.max(Number(range[2]) - Number(range[1]) + 1, 1);
+}
+
+interface Printed {
+  partial: boolean;
+  /** The lines that the command prints of the file, all its prints added; null when a print has no fixed count. */
+  lines: number | null;
+}
+
+/** The SKILL.md files that a command prints. */
+function printedSkillFiles(text: string): Map<string, Printed> {
+  const out = new Map<string, Printed>();
   for (const [first, ...rest] of pipelines(text)) {
     const m = PRINT_COMMAND.exec(first!);
     if (!m) continue;
     const [, program, args] = m as unknown as [string, string, string];
-    // A quoted part can start a word (`"$dir"/SKILL.md`); a quote after a word closes the command string around it.
-    const tokens = (args.match(/(?:"[^"]*"|'[^']*')+[^\s'"]*|[^\s'"]+/g) ?? []).map((t) => t.replace(/["']/g, ""));
+    const tokens = words(args);
     // `sed` prints a file only with -n; with -i it writes it.
     if (program === "sed" && (!tokens.some((t) => /^-[a-z]*n/.test(t)) || tokens.some((t) => t.startsWith("-i")))) continue;
     // Output that goes on to a search or a count does not reach the model; `cut` only shortens its lines.
     const next = rest.map((s) => s.trim().split(/\s+/)[0]!);
     if (next.some((p) => !/^(cat|cut|sed|head|tail|nl|bat|less)$/.test(p))) continue;
     const partial = /^(sed|head|tail)$/.test(program) || next.some((p) => /^(cut|sed|head|tail)$/.test(p)) || tokens.some((t) => /^(-TotalCount|-Head|-Tail|-First|-r$|--line-range)/i.test(t));
+    const limits = [lineLimit(program, tokens), ...rest.map((s) => lineLimit(s.trim().split(/\s+/)[0]!, words(s).slice(1)))].filter((n) => n !== null);
+    const lines = limits.length > 0 ? Math.min(...limits) : null;
     for (const path of tokens.flatMap(expandBraces).map((p) => p.replace(/[)\]}]+$/, ""))) {
-      if (isSkillFile(path)) out.set(path, (out.get(path) ?? true) && partial);
+      if (!isSkillFile(path)) continue;
+      const before = out.get(path) ?? { partial: true, lines: 0 };
+      out.set(path, { partial: before.partial && partial, lines: before.lines === null || lines === null ? null : before.lines + lines });
     }
   }
   return out;
 }
+
+/**
+ * True when a path, as the command writes it, is in a `skills/` folder below the working folder: the source of a skill.
+ * A variable of a loop counts when every item of its written list is in such a folder.
+ */
+function inSourceFolder(path: string, command: string): boolean {
+  if (/^(\.\/)?skills\//.test(path)) return true;
+  const name = /^\$\{?(\w+)\}?\//.exec(path)?.[1];
+  const list = name && new RegExp(`\\bfor\\s+${name}\\s+in\\s+([^;\\n]+)`).exec(command)?.[1];
+  return !!list && words(list).every((item) => /^(\.\/)?skills\//.test(item));
+}
+
+/**
+ * A Claude `Bash` read of a short part, or of a skill in its source folder, is not a load: such reads are mostly work on
+ * the skill. Every case that these two signs do not decide stays a load.
+ */
+const isClaudeWorkRead = (path: string, lines: number | null, command: string) => (lines !== null && lines <= SHORT_READ) || inSourceFolder(path, command);
 
 /** What a shell call printed, without the header that Codex puts before it. */
 function codexOutputText(result: string): string {
@@ -182,7 +231,7 @@ function codexOutputText(result: string): string {
  * a file that ends otherwise matches nothing, or a stored text that differs from it in that white space only.
  */
 function claudeOutputText(result: string): string {
-  const printed = result.replace(/(^|\n)Shell cwd was reset to [^\n]*$/, "");
+  const printed = result.replace(/(^|\n)Shell cwd was reset to [^\n]*\n?$/, "");
   if (printed === "" || printed === "(Bash completed with no output)") return "";
   return printed.endsWith("\n") ? printed : `${printed}\n`;
 }
@@ -197,15 +246,16 @@ function isWholeFile(args: unknown): boolean {
 }
 
 /** The loads of the shell calls that print a SKILL.md. `printedText` takes off what the tool adds to the output. */
-function shellLoads(items: TimelineItem[], tools: readonly string[], printedText: (result: string) => string, cut: RegExp): Found[] {
+function shellLoads(items: TimelineItem[], tools: readonly string[], printedText: (result: string) => string, cut: RegExp, noLoad?: typeof isClaudeWorkRead): Found[] {
   const out: Found[] = [];
   for (const c of okCalls(items, tools)) {
     const output = printedText(c.result ?? "");
     if (!output.trim()) continue;
     const truncated = cut.test(c.result ?? "");
     const errors = output.split("\n").filter((l) => /No such file or directory|Permission denied/.test(l));
-    const read = [...printedSkillFiles(commandText(c.args))].filter(([path]) => !errors.some((l) => l.includes(path.replace(/^~/, ""))));
-    read.forEach(([path, partial], i) => {
+    const command = commandText(c.args);
+    const read = [...printedSkillFiles(command)].filter(([path, { lines }]) => !errors.some((l) => l.includes(path.replace(/^~/, ""))) && !noLoad?.(path, lines, command));
+    read.forEach(([path, { partial }], i) => {
       const whole = !partial && !truncated && read.length === 1 && isWholeFile(c.args);
       // One call that prints two skills is two loads; the key stays unique in the turn.
       out.push({ itemKey: i === 0 ? c.id : `${c.id}#${i + 1}`, callId: c.call_id, how: "read", name: folderOf(path), path, partial: partial || truncated, sha256: whole ? fileSha(output) : null, ts: c.ts });

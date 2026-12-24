@@ -205,8 +205,11 @@ describe("claude bash commands", () => {
     ]);
   });
 
-  it.each(PRINTS)("`%s` is a %s read", (cmd, how) => {
-    expect(bashLoads(bashCall(cmd, "text")).map((l) => [l.name, l.partial ? "partial" : "full"])).toEqual([["a", how]]);
+  /** The commands of the shared table that print at most 60 lines, which a Claude `Bash` call does not load. */
+  const SHORT = ["tail -n 20 a/SKILL.md", "cat a/SKILL.md | head -50"];
+
+  it.each(PRINTS)("`%s` is a %s read, or no load when it is short", (cmd, how) => {
+    expect(bashLoads(bashCall(cmd, "text")).map((l) => [l.name, l.partial ? "partial" : "full"])).toEqual(SHORT.includes(cmd) ? [] : [["a", how]]);
   });
 
   it.each(NOT_LOADS)("`%s` is not a load", (cmd) => {
@@ -223,6 +226,11 @@ describe("claude bash commands", () => {
   it("has the hash of the file: the tool drops its final line break and can add a notice after it", () => {
     expect(bashLoads(bashCall("cat a/SKILL.md", FILE))[0]).toMatchObject({ partial: false, sha256: skillTextSha(`${FILE}\n`) });
     expect(bashLoads(bashCall("cat a/SKILL.md", `${FILE}\nShell cwd was reset to /work/repo`))[0]!.sha256).toBe(skillTextSha(`${FILE}\n`));
+  });
+
+  it("removes the notice when one line break ends it", () => {
+    expect(bashLoads(bashCall("cat a/SKILL.md", `${FILE}\nShell cwd was reset to /work\n`))[0]!.sha256).toBe(skillTextSha(`${FILE}\n`));
+    expect(bashLoads(bashCall("cat a/SKILL.md", "(Bash completed with no output)\nShell cwd was reset to /work\n"))).toEqual([]);
   });
 
   it.each([
@@ -250,5 +258,110 @@ describe("claude bash commands", () => {
     const body = { at: "0.0", seq: 1, ts: T, text: "Base directory for this skill: /w/a\n\nSteps.", resultIds: [] };
     const loads = detectSkillLoads("claude", [read, bashCall("cat /w/a/SKILL.md", FILE), bashCall(write, "done", "s4.0")], [body]);
     expect(loads.map((l) => [l.how, l.edited])).toEqual([["body", true], ["read", true], ["read", true]]);
+  });
+});
+
+/** Name and reading of each load of one Claude `Bash` command whose output is `text`. */
+const loadedBy = (command: string, output = "text") => bashLoads(bashCall(command, output)).map((l) => [l.name, l.partial ? "partial" : "full"]);
+
+describe("claude bash reads of a short part", () => {
+  it.each([
+    "head -n 20 a/SKILL.md",
+    "head -20 a/SKILL.md",
+    "head -n5 a/SKILL.md",
+    "tail -n 20 a/SKILL.md",
+    "tail -20 a/SKILL.md",
+    "head a/SKILL.md",
+    "tail a/SKILL.md",
+    "sed -n '1,20p' a/SKILL.md",
+    "sed -n 40,60p a/SKILL.md",
+    "sed -n '7p' a/SKILL.md",
+    "head -n 60 a/SKILL.md",
+    "sed -n 1,60p a/SKILL.md",
+    "cat a/SKILL.md | head -20",
+    "cat -n a/SKILL.md | sed -n 8,12p",
+    "sed -n 1,200p a/SKILL.md | head -40",
+    "head -n 100 a/SKILL.md | tail -n 10",
+    "head -5 a/SKILL.md 2>/dev/null",
+    "cd /work/repo && head -5 a/SKILL.md",
+  ])("`%s` is no load", (cmd) => {
+    expect(loadedBy(cmd)).toEqual([]);
+  });
+
+  it.each(["head -n 61 a/SKILL.md", "sed -n 1,61p a/SKILL.md", "tail -n 200 a/SKILL.md", "cat a/SKILL.md | head -61"])("`%s` prints more than 60 lines and is a load", (cmd) => {
+    expect(loadedBy(cmd)).toEqual([["a", "partial"]]);
+  });
+
+  it("adds the lines of all prints of one file", () => {
+    expect(loadedBy("sed -n 1,29p a/SKILL.md; sed -n 60,90p a/SKILL.md")).toEqual([]);
+    expect(loadedBy("sed -n 1,30p a/SKILL.md; sed -n 60,90p a/SKILL.md")).toEqual([["a", "partial"]]);
+    // One print without a count keeps the load, and the `cat` shows the whole file.
+    expect(loadedBy("head -5 a/SKILL.md; cat a/SKILL.md")).toEqual([["a", "full"]]);
+  });
+
+  it("decides each file of a command on its own", () => {
+    expect(loadedBy("head -40 a/SKILL.md; head -40 b/SKILL.md")).toEqual([]);
+    expect(loadedBy("head -5 a/SKILL.md; cat b/SKILL.md")).toEqual([["b", "full"]]);
+  });
+});
+
+describe("claude bash reads of a skill's source folder", () => {
+  it.each([
+    "cat skills/a/SKILL.md",
+    "cat ./skills/a/SKILL.md",
+    'cat "skills/a/SKILL.md"',
+    "cat skills/{a,b}/SKILL.md",
+    "cat skills/*/SKILL.md",
+    "for s in one two; do cat skills/step-$s/SKILL.md; done",
+    "cat skills/$name/SKILL.md",
+    'for d in skills/a skills/b; do cat "$d/SKILL.md"; done',
+    'for d in skills/*; do cat "${d}/SKILL.md"; done',
+    'for f in skills/*/SKILL.md; do cat "$f"; done',
+    'for d in ./skills/a; do cat $d/SKILL.md; done',
+  ])("`%s` is no load", (cmd) => {
+    expect(loadedBy(cmd)).toEqual([]);
+  });
+});
+
+describe("claude bash reads that the two signs do not decide are recorded", () => {
+  it.each([
+    ["a range written by a variable", 'sed -n "${from},${to}p" a/SKILL.md'],
+    ["a range written by a pattern", "sed -n '/^## Steps/,/^## End/p' a/SKILL.md"],
+    ["all lines from one line on", "tail -n +5 a/SKILL.md"],
+    ["all lines but the last ones", "head -n -5 a/SKILL.md"],
+    ["a count of characters", "head -c 400 a/SKILL.md"],
+  ])("%s: `%s`", (_, cmd) => {
+    expect(loadedBy(cmd)).toEqual([["a", "partial"]]);
+  });
+
+  it.each([
+    ["an output that the tool cut", "cat a/SKILL.md", "---\n... [1200 characters truncated] ...\nend", "a", "partial"],
+    ["an absolute path into a skills folder", "cat /work/repo/skills/a/SKILL.md", "text", "a", "full"],
+    ["a path under the home folder", "cat ~/.claude/skills/a/SKILL.md", "text", "a", "full"],
+    ["a path that starts with a variable", 'cat "$root/skills/a/SKILL.md"', "text", "a", "full"],
+    ["a path that is all in a variable", 'cat "$S/SKILL.md"', "text", "$S", "full"],
+    ["a loop whose list is not all in skills/", 'for d in skills/a other/b; do cat "$d/SKILL.md"; done', "text", "$d", "full"],
+    ["a path from another command", "cat $(find . -name SKILL.md)", "text", "", "full"],
+    ["a path under a folder that the command went to", "cd skills && cat a/SKILL.md", "text", "a", "full"],
+  ])("%s: `%s`", (_, cmd, output, name, how) => {
+    expect(loadedBy(cmd, output)).toEqual([[name, how]]);
+  });
+
+  it("adds no load for a range that awk selects: awk was never a print program", () => {
+    expect(loadedBy("awk 'NR<=20' /work/repo/a/SKILL.md")).toEqual([]);
+    expect(loadedBy("cat /work/repo/a/SKILL.md | awk 'NR<=20'")).toEqual([]);
+  });
+});
+
+describe("the tools that keep their rules", () => {
+  it("Codex and the Claude Read tool load a short part of a skill in a skills folder", () => {
+    const codex = detectSkillLoads("codex", [shellCall("head -5 skills/a/SKILL.md", "text")]);
+    const read: TimelineItem = { id: "s2.0", type: "tool_call", ts: T, call_id: "r", name: "Read", args: { file_path: "/work/repo/skills/a/SKILL.md", limit: 5 }, status: "ok", result: "1\ttext" };
+    for (const loads of [codex, bashLoads(read)]) expect(loads.map((l) => [l.name, l.partial])).toEqual([["a", true]]);
+  });
+
+  it("Antigravity loads a view of a short part of a skill in a skills folder", () => {
+    const view: TimelineItem = { id: "s2.0", type: "tool_call", ts: T, call_id: "k", name: "read_file", args: { Path: "skills/a/SKILL.md" }, status: "ok", result: "Showing lines 1-5 of 40\n1: ---" };
+    expect(detectSkillLoads("agy", [view]).map((l) => [l.name, l.partial])).toEqual([["a", true]]);
   });
 });
