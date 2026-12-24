@@ -128,6 +128,19 @@ describe("stored skill loads", () => {
     expect(names(h.loads())).toEqual(["beta"]);
   });
 
+  it("are not written for a turn that was removed while its timeline was built", async () => {
+    const h = setup();
+    await h.send({ turn: "t1", agent: "ag1", rows: readTurn("alpha") });
+    await h.send({ turn: "t2", agent: "ag1", rows: readTurn("beta") });
+    const [first, second] = ["t1", "t2"].map((turnId) => h.store.turnsOf("user-a", 1, 0, { turnId })[0]!);
+    const { load } = h.loads()[0]!;
+    h.store.deleteTurn(first!);
+    const stored = () => h.store.connection().prepare("SELECT turn_id, skill_name FROM device_capture_skill_loads ORDER BY turn_id").all().map((r) => `${r.turn_id}:${r.skill_name}`);
+    expect(h.store.setTimeline(first!, [], undefined, [load])).toBeUndefined();
+    expect(h.store.setTimeline(second!, [], { turn: first!, items: [], loads: [load] }, [load])).toBeUndefined();
+    expect(stored()).toEqual(["t2:alpha"]);
+  });
+
   it("of two streams with the same agent, turn id and item key stay two, and the session shows both", async () => {
     const h = setup();
     await h.send({ turn: "t1", agent: "ag1", rows: readTurn("alpha") });
@@ -181,7 +194,8 @@ describe("stored skill loads", () => {
     await h.rebuild("t1");
     vi.restoreAllMocks();
     expect(inWrite.some((sql) => sql.includes("device_capture_skill_loads"))).toBe(true);
-    expect(inWrite.filter((sql) => /SELECT[\s\S]*device_capture_turns/.test(sql))).toEqual([]);
+    // The only read of the turns is the check, by primary key, that the written turn is still there.
+    expect(inWrite.filter((sql) => /SELECT[\s\S]*device_capture_turns/.test(sql))).toEqual(["SELECT 1 FROM device_capture_turns WHERE device_id = ? AND stream_id = ? AND turn_id = ?"]);
 
     const planOf = (read: () => unknown) => {
       const sql: string[] = [];

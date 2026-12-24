@@ -64,7 +64,8 @@ spec:
               valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: TDAI_METADATA_DEFAULT_TEAM_NAME, optional: true } }
             # A team catalog upload carries a whole plugin (10 MB of files, a third more as base64); Core refuses a larger body with 413.
             - { name: MEMORY_MAX_BODY_BYTES, value: "16777216" }
-            - { name: LANGFUSE_ENABLED, value: "true" }
+            # The export of captured turns is paused. The turns wait in Core and are sent when this is "true" again.
+            - { name: LANGFUSE_ENABLED, value: "false" }
             - name: LANGFUSE_HOST
               valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: LANGFUSE_HOST } }
             - name: LANGFUSE_PUBLIC_KEY

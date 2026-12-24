@@ -7,7 +7,7 @@
 import { mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { gunzip, gunzipSync, gzip, gzipSync } from "node:zlib";
 import { buildProjectIdentity } from "./project-identity.js";
@@ -112,6 +112,7 @@ export interface CaptureRow {
   d?: string;
   /** kind "gap": the plugin proves the numbers `seq` to `gap_to` are gone, and why. */
   gap_to?: number;
+  /** Also kind "dropped": why Core kept only the number and the digest of the row. */
   reason?: string;
 }
 
@@ -194,6 +195,15 @@ export class GitBlobMissing extends Error {
   }
 }
 
+/** A chunk of a blob, packed and ready to be written. */
+export interface GitBlobChunk {
+  sha256: string;
+  idx: number;
+  off: number;
+  len: number;
+  gz: Buffer;
+}
+
 /** The blobs a git mark names, stored form: a reference keeps its hash and size only. */
 export type StoredGitBlob = string | { sha256: string; size: number };
 
@@ -216,6 +226,10 @@ export const captureDbPath = (metadataDbPath: string): string =>
   metadataDbPath === ":memory:" ? metadataDbPath : metadataDbPath.replace(/(\.[A-Za-z0-9]+)?$/, ".history.db");
 
 const nodeRequire = createRequire(import.meta.url);
+/** The stored bytes of a turn that one step of a read takes. */
+const READ_STEP_BYTES = 4 * 1024 * 1024;
+/** One stored body as its row. */
+const decodeRow = async (body: Buffer) => JSON.parse((await gunzipAsync(body)).toString("utf8")) as CaptureRow;
 const TURN = "device_id = ? AND stream_id = ? AND turn_id = ?";
 /** What a turn gets when its rows changed after it was built: every step runs again, and a build that read the older rows does not mark it done. */
 const REOPEN = "timeline_done = 0, l0_done = 0, langfuse_done = 0, langfuse_failed = 0, langfuse_tries = 0, langfuse_next_at = 0, rev = rev + 1, recorded = 1";
@@ -303,6 +317,29 @@ export interface StoredSkillLoad {
 const SHORT_SKILL_NAME = "substr(skill_name, instr(skill_name, ':') + 1)";
 const SKILL_LOAD_COLUMNS = "l.item_key, l.call_id, l.how, l.skill_name, l.skill_path, l.partial, l.edited, l.sha256, l.loaded_at";
 const SKILL_LOAD_TURN = "l.device_id = t.device_id AND l.stream_id = t.stream_id AND l.turn_id = t.turn_id";
+
+/**
+ * The pids under which the rows of one agent are stored, NULL included. In the index of the rows `pid` stands before `seq`,
+ * so a lookup needs both the agent and a pid to reach a range of numbers. Binds: device, stream, agent.
+ */
+const AGENT_PIDS = `WITH RECURSIVE pids(pid) AS (
+    VALUES (NULL)
+    UNION
+    SELECT (SELECT MIN(k.pid) FROM device_capture_rows k INDEXED BY device_capture_rows_key
+            WHERE k.device_id = ? AND k.stream_id = ? AND k.agent_key = ? AND k.pid > COALESCE(pids.pid, -9e999))
+    FROM pids
+  ) `;
+
+/**
+ * How a statement reaches the rows of a turn's key, so that it reads only those rows. The index is named: left to choose,
+ * SQLite can take the primary key and read every row of the range.
+ */
+function rowsByKey(t: TurnRecord) {
+  const indexed = (a: string) => `device_capture_rows ${a} INDEXED BY device_capture_rows_key`;
+  return t.agentKey
+    ? { pids: AGENT_PIDS, pidArgs: [t.deviceId, t.streamId, t.agentKey], key: t.agentKey, from: (a: string) => `pids CROSS JOIN ${indexed(a)}`, where: (a: string) => `${a}.agent_key = ? AND ${a}.pid IS pids.pid` }
+    : { pids: "", pidArgs: [], key: t.pid, from: indexed, where: (a: string) => `${a}.agent_key IS NULL AND ${a}.pid IS ?` };
+}
 
 export class DeviceCaptureStore {
   private db!: DatabaseSync;
@@ -624,7 +661,8 @@ export class DeviceCaptureStore {
       const exs = [...new Set(late.map((r) => r.ex).filter((e): e is string => !!e))];
       for (const [lo, hi] of reopen) this.reopenRange(dev, st, lo, hi, exs);
       // Completion shares the transaction: a crash cannot leave the batch stored with its turns open.
-      const done = this.completeReady(dev, st, through);
+      // Every mark at or below the old `through` is complete already, except a mark that this batch brought late.
+      const done = this.completeReady(dev, st, through, o.marks.reduce((low, m) => Math.min(low, m.end_seq - 1), through0));
       return { stored, through, missing, completed: done.completed, completedCount: done.count, clash: !!clash, lateMarks };
     });
   }
@@ -658,15 +696,34 @@ export class DeviceCaptureStore {
     for (const sha of used) link.run(dev, st, m.turn_id, sha);
   }
 
-  // The steps of moving a blob from its staged chunks into the blob store. The caller runs them one chunk at a time between
-  // yields to the event loop; a blob is stored (in `device_capture_git_blobs`) only after every chunk is in and the whole checks out.
+  // The steps of moving a blob from its staged chunks into the blob store. The caller reads them one chunk at a time between
+  // yields to the event loop and writes them in groups; a blob is stored (in `device_capture_git_blobs`) only after every chunk
+  // is in and the whole checks out.
 
-  /** The base64 text of one staged chunk, or undefined. */
-  gitBlobPart(dev: string, st: string, sha256: string, idx: number): string | undefined {
-    return (this.db.prepare("SELECT data FROM device_capture_parts WHERE device_id = ? AND stream_id = ? AND upload_id = ? AND idx = ? LIMIT 1").get(dev, st, sha256, idx) as { data: string } | undefined)?.data;
+  /**
+   * A reader of the staged chunks of one blob: the base64 text of chunk `idx`, or undefined when it is not staged. Where each
+   * chunk lies is read once, so that a chunk is then found by its whole primary key: no index holds (upload, idx), and a look-up
+   * by the two would walk the chunks of the blob from the first one each time.
+   */
+  gitBlobReader(dev: string, st: string, sha256: string): (idx: number) => string | undefined {
+    const list = this.db.prepare("SELECT idx, seq FROM device_capture_parts INDEXED BY device_capture_parts_upload WHERE device_id = ? AND stream_id = ? AND upload_id = ?");
+    const one = this.db.prepare("SELECT data FROM device_capture_parts WHERE device_id = ? AND stream_id = ? AND seq = ? AND upload_id = ? AND idx = ?");
+    const places = () => {
+      const at = new Map<number, number>();
+      // Of a chunk staged under two numbers, the first staged one is read.
+      for (const r of list.all(dev, st, sha256) as { idx: number; seq: number }[]) if (!at.has(r.idx)) at.set(r.idx, r.seq);
+      return at;
+    };
+    let at = places();
+    const read = (idx: number) => {
+      const seq = at.get(idx);
+      return seq === undefined ? undefined : (one.get(dev, st, seq, sha256, idx) as { data: string } | undefined)?.data;
+    };
+    // A chunk can be removed, and staged again under another number, after its place was read: then the places are read again.
+    return (idx) => read(idx) ?? ((at = places()), read(idx));
   }
 
-  /** One chunk in its own write; a chunk written again (a retry after a crash) replaces the earlier one. */
+  /** One chunk; a chunk written again (a retry after a crash) replaces the earlier one. */
   putGitBlobChunk(sha256: string, idx: number, off: number, len: number, gz: Buffer): void {
     this.db.prepare("INSERT OR REPLACE INTO device_capture_git_blob_chunks (sha256, idx, off, len, data) VALUES (?, ?, ?, ?, ?)").run(sha256, idx, off, len, gz);
   }
@@ -674,6 +731,22 @@ export class DeviceCaptureStore {
   /** Marks the blob stored. Called only after every chunk is in and the hash and size of the whole were checked. */
   finishGitBlob(ref: GitBlobRef): void {
     this.db.prepare("INSERT OR IGNORE INTO device_capture_git_blobs (sha256, size, total) VALUES (?, ?, ?)").run(ref.sha256, ref.size, ref.total);
+  }
+
+  /**
+   * One transaction for a group of chunks: all of them, and for each blob in `done` (every chunk in, hash and size checked) the mark
+   * that it is stored and one step of the delete of its staged chunks. Returns the blobs whose step was full, so more may be staged.
+   */
+  putGitBlobGroup(dev: string, st: string, chunks: GitBlobChunk[], done: GitBlobRef[], clearStep: number): string[] {
+    return this.tx(() => {
+      for (const c of chunks) this.putGitBlobChunk(c.sha256, c.idx, c.off, c.len, c.gz);
+      const left: string[] = [];
+      for (const ref of done) {
+        this.finishGitBlob(ref);
+        if (this.deleteGitBlobUploadStep(dev, st, ref.sha256, clearStep) === clearStep) left.push(ref.sha256);
+      }
+      return left;
+    });
   }
 
   /** Removes chunks of a blob that is not marked stored (a wrong blob, or what a crash left). */
@@ -768,10 +841,10 @@ export class DeviceCaptureStore {
   }
 
   /** Completes the marks whose rows are all here, oldest end first. A turn with no rows of its key is empty, unless a gap covers its range. */
-  private completeReady(dev: string, st: string, through: number): { completed: TurnRecord[]; count: number } {
+  private completeReady(dev: string, st: string, through: number, after: number): { completed: TurnRecord[]; count: number } {
     const completed: TurnRecord[] = [];
     let count = 0;
-    for (const t of this.readyTurns(dev, st, through)) {
+    for (const t of this.readyTurns(dev, st, through, after)) {
       const startSeq = this.previousEnd(t);
       if (this.hasRowsOfKey(t, startSeq) || this.hasGap(dev, st, startSeq, t.endSeq)) {
         this.markComplete(t, startSeq);
@@ -942,7 +1015,7 @@ export class DeviceCaptureStore {
       this.db.prepare("INSERT OR IGNORE INTO device_capture_streams (device_id, stream_id, user_id, through_seq) VALUES (?, ?, ?, 0)").run(o.deviceId, o.streamId, o.userId);
       this.addGap(o.deviceId, o.streamId, "row", h.from, h.to, "", "pending", "not_received", o.now);
       this.setThrough(o.deviceId, o.streamId, h.to);
-      const done = this.completeReady(o.deviceId, o.streamId, h.to);
+      const done = this.completeReady(o.deviceId, o.streamId, h.to, h.from - 1);
       return { from: h.from, to: h.to, completed: done.completed, completedCount: done.count };
     });
   }
@@ -961,7 +1034,7 @@ export class DeviceCaptureStore {
       this.addGap(dev, st, "row", through + 1, piece.end_seq, "", "pending", o.reason, o.now);
       this.setThrough(dev, st, piece.end_seq);
       this.reopenRange(dev, st, through + 1, piece.end_seq, []);
-      return { from: through + 1, to: piece.end_seq, completed: this.completeReady(dev, st, piece.end_seq).completed };
+      return { from: through + 1, to: piece.end_seq, completed: this.completeReady(dev, st, piece.end_seq, through).completed };
     });
   }
 
@@ -993,11 +1066,14 @@ export class DeviceCaptureStore {
    * claim another hash or total than the reference.
    */
   gitBlobStaged(deviceId: string, streamId: string, ref: GitBlobRef, limit = 1000): { missing: number[]; bad: number } {
-    const have = new Set((this.db.prepare("SELECT DISTINCT idx FROM device_capture_parts WHERE device_id = ? AND stream_id = ? AND upload_id = ?").all(deviceId, streamId, ref.sha256) as { idx: number }[]).map((r) => r.idx));
+    // The hint keeps the cost to the chunks of this blob: the planner can prefer the primary key, which walks those of the whole stream.
+    const staged = this.db
+      .prepare("SELECT idx, sha256 <> ? OR total <> ? AS bad FROM device_capture_parts INDEXED BY device_capture_parts_upload WHERE device_id = ? AND stream_id = ? AND upload_id = ?")
+      .all(ref.sha256, ref.total, deviceId, streamId, ref.sha256) as { idx: number; bad: number }[];
+    const have = new Set(staged.map((r) => r.idx));
     const missing: number[] = [];
     for (let i = 0; i < ref.total && missing.length < limit; i++) if (!have.has(i)) missing.push(i);
-    const bad = this.db.prepare("SELECT COUNT(*) AS n FROM device_capture_parts WHERE device_id = ? AND stream_id = ? AND upload_id = ? AND (sha256 <> ? OR total <> ?)").get(deviceId, streamId, ref.sha256, ref.sha256, ref.total) as { n: number | bigint };
-    return { missing, bad: Number(bad.n) };
+    return { missing, bad: staged.filter((r) => r.bad).length };
   }
 
   /** The part bodies of one cut, in order. */
@@ -1009,8 +1085,15 @@ export class DeviceCaptureStore {
     this.db.prepare("DELETE FROM device_capture_parts WHERE device_id = ? AND stream_id = ? AND seq = ? AND upload_id = ?").run(deviceId, streamId, seq, uploadId);
   }
 
-  deletePartsBefore(cutoffMs: number): number {
-    return Number((this.db.prepare("DELETE FROM device_capture_parts WHERE received_at < ?").run(cutoffMs) as { changes: number | bigint }).changes);
+  /** Deletes at most `limit` staged parts received before the cutoff; returns how many went, so the caller loops with a yield in between. */
+  deletePartsBeforeStep(cutoffMs: number, limit: number): number {
+    const r = this.db.prepare("DELETE FROM device_capture_parts WHERE rowid IN (SELECT rowid FROM device_capture_parts WHERE received_at < ? LIMIT ?)").run(cutoffMs, limit) as { changes: number | bigint };
+    return Number(r.changes);
+  }
+
+  /** True when the stored request of this exchange was dropped on receipt. */
+  isDroppedExchange(deviceId: string, streamId: string, ex: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM device_capture_rows INDEXED BY device_capture_rows_ex WHERE device_id = ? AND stream_id = ? AND ex = ? AND kind = 'dropped' LIMIT 1").get(deviceId, streamId, ex);
   }
 
   /**
@@ -1046,26 +1129,32 @@ export class DeviceCaptureStore {
     };
   }
 
-  /** Marks whose rows have all arrived and that are not complete yet, oldest end first. */
-  readyTurns(deviceId: string, streamId: string, through: number): TurnRecord[] {
-    return (this.db.prepare("SELECT * FROM device_capture_turns WHERE device_id = ? AND stream_id = ? AND complete = 0 AND end_seq <= ? ORDER BY end_seq, ended_at, turn_id").all(deviceId, streamId, through) as Record<string, unknown>[]).map((r) => this.turnOf(r));
+  /**
+   * Marks whose rows have all arrived and that are not complete yet, oldest end first. Only marks that end above `after` are
+   * read: each write that moves `through` or adds a mark completes its marks in the same transaction, so the ones below are done.
+   */
+  readyTurns(deviceId: string, streamId: string, through: number, after: number): TurnRecord[] {
+    return (this.db.prepare("SELECT * FROM device_capture_turns WHERE device_id = ? AND stream_id = ? AND complete = 0 AND end_seq > ? AND end_seq <= ? ORDER BY end_seq, ended_at, turn_id").all(deviceId, streamId, after, through) as Record<string, unknown>[]).map((r) => this.turnOf(r));
   }
 
   /**
    * The turns a step can take up now: for each stream the first turn, in `(end_seq, ended_at, turn_id)` order, that still waits for
    * the step, if it is ready for it. A turn behind one that waits is never listed, so a step never runs out of order in a stream.
    * `after` pages over streams (a stream is listed once, whatever the state of the others); `stream` asks for one stream only.
+   * For the Langfuse step, `tried` keeps the heads with a counted try (true, the longest due first) or without one (false).
    */
-  headTurns(step: TurnStep, limit: number, o: { now?: number; after?: StreamRef | null; stream?: StreamRef } = {}): TurnRecord[] {
+  headTurns(step: TurnStep, limit: number, o: { now?: number; after?: StreamRef | null; stream?: StreamRef; tried?: boolean } = {}): TurnRecord[] {
     const { ready, waits } = STEP_SQL[step];
     const args: (string | number)[] = step === "langfuse" ? [o.now ?? 0] : [];
-    let scope = "";
+    let scope = o.tried === undefined ? "" : ` AND t.langfuse_tries ${o.tried ? ">" : "="} 0`;
     if (o.after) (scope += " AND (t.device_id, t.stream_id) > (?, ?)", args.push(o.after.deviceId, o.after.streamId));
     if (o.stream) (scope += " AND t.device_id = ? AND t.stream_id = ?", args.push(o.stream.deviceId, o.stream.streamId));
-    const sql = `SELECT t.* FROM device_capture_turns t WHERE t.complete = 1 AND ${ready}${scope}
+    // Sorted by the wait, SQLite would otherwise read an index that also holds the turns that are left out.
+    const index = o.tried ? "INDEXED BY device_capture_turns_waiting_langfuse " : "";
+    const sql = `SELECT t.* FROM device_capture_turns t ${index}WHERE t.complete = 1 AND ${ready}${scope}
         AND NOT EXISTS (SELECT 1 FROM device_capture_turns p WHERE p.device_id = t.device_id AND p.stream_id = t.stream_id AND p.complete = 1 AND ${waits}
           AND (p.end_seq, p.ended_at, p.turn_id) < (t.end_seq, t.ended_at, t.turn_id))
-        ORDER BY t.device_id, t.stream_id, t.end_seq, t.ended_at, t.turn_id LIMIT ?`;
+        ORDER BY ${o.tried ? "t.langfuse_next_at, " : ""}t.device_id, t.stream_id, t.end_seq, t.ended_at, t.turn_id LIMIT ?`;
     // One stream has one head, and the order of the stream's index finds it first.
     return (this.db.prepare(sql).all(...args, o.stream ? 1 : limit) as Record<string, unknown>[]).map((r) => this.turnOf(r));
   }
@@ -1087,13 +1176,39 @@ export class DeviceCaptureStore {
 
   /** True when the stream holds at least one row of the turn's key in `(startSeq, endSeq]`. */
   hasRowsOfKey(t: TurnRecord, startSeq: number): boolean {
-    const keyed = t.agentKey ? "agent_key = ?" : "agent_key IS NULL AND pid IS ?";
-    const r = this.db.prepare(`SELECT 1 FROM device_capture_rows WHERE device_id = ? AND stream_id = ? AND ${keyed} AND seq > ? AND seq <= ? LIMIT 1`).get(t.deviceId, t.streamId, t.agentKey ? t.agentKey : t.pid, startSeq, t.endSeq);
+    const { pids, pidArgs, key, from, where } = rowsByKey(t);
+    const r = this.db.prepare(`${pids}SELECT 1 FROM ${from("r")} WHERE r.device_id = ? AND r.stream_id = ? AND ${where("r")} AND r.seq > ? AND r.seq <= ? LIMIT 1`).get(...pidArgs, t.deviceId, t.streamId, key, startSeq, t.endSeq);
     return !!r;
   }
 
-  private async open(rows: { body: Buffer }[]): Promise<CaptureRow[]> {
-    return Promise.all(rows.map(async (r) => JSON.parse((await gunzipAsync(r.body)).toString("utf8")) as CaptureRow));
+  /**
+   * The rows that `list` names, in its order. `list` gives for each row `src`, the database that holds it (a fixed text of the
+   * statement, never a value from outside), `seq` and the stored size. The bodies are then read by primary key in steps, and other
+   * work of the process runs between two steps. A listed row that is gone means a turn was deleted meanwhile: the read begins
+   * again, so a part of a turn is never returned.
+   */
+  private async readInSteps(t: TurnRecord, list: string, args: (string | number | null)[]): Promise<CaptureRow[]> {
+    read: for (;;) {
+      const listed = this.db.prepare(list).all(...args) as { src: string; seq: number; bytes: number }[];
+      const bodyOf = new Map<string, StatementSync>();
+      const rows: CaptureRow[] = [];
+      for (let next = 0; next < listed.length; ) {
+        if (next > 0) await new Promise<void>((r) => setImmediate(r));
+        const bodies: Buffer[] = [];
+        // A row over the size of a step is a step of its own.
+        for (let size = 0; next < listed.length && (bodies.length === 0 || size + listed[next]!.bytes <= READ_STEP_BYTES); next++) {
+          const { src, seq, bytes } = listed[next]!;
+          let get = bodyOf.get(src);
+          if (!get) bodyOf.set(src, (get = this.db.prepare(`SELECT body FROM ${src}.device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq = ?`)));
+          const row = get.get(t.deviceId, t.streamId, seq) as { body: Buffer } | undefined;
+          if (!row) continue read;
+          bodies.push(row.body);
+          size += bytes;
+        }
+        for (const row of await Promise.all(bodies.map(decodeRow))) rows.push(row);
+      }
+      return rows;
+    }
   }
 
   /**
@@ -1101,19 +1216,18 @@ export class DeviceCaptureStore {
    * the exchange, so a reply that ends after the next turn began stays with its request, and the next turn does not take it.
    */
   async rowsOfTurn(t: TurnRecord, startSeq: number): Promise<CaptureRow[]> {
-    const key = t.agentKey ? t.agentKey : t.pid;
-    const keyed = (a: string) => (t.agentKey ? `${a}.agent_key = ?` : `${a}.agent_key IS NULL AND ${a}.pid IS ?`);
-    const sql = `SELECT body FROM (
-        SELECT r.body, r.seq FROM device_capture_rows r
-        WHERE r.device_id = ? AND r.stream_id = ? AND r.seq > ? AND r.seq <= ? AND ${keyed("r")}
+    const { pids, pidArgs, key, from, where } = rowsByKey(t);
+    const sql = `${pids}SELECT src, seq, bytes FROM (
+        SELECT 'main' AS src, r.seq, length(r.body) AS bytes FROM ${from("r")}
+        WHERE r.device_id = ? AND r.stream_id = ? AND r.seq > ? AND r.seq <= ? AND ${where("r")}
           AND NOT (r.kind = 'res' AND EXISTS (SELECT 1 FROM device_capture_rows q INDEXED BY device_capture_rows_ex WHERE q.device_id = r.device_id AND q.stream_id = r.stream_id AND q.ex = r.ex AND q.kind = 'req' AND q.seq <= ?))
         UNION ALL
-        SELECT late.body, late.seq FROM device_capture_rows q
-        JOIN device_capture_rows late INDEXED BY device_capture_rows_ex ON late.device_id = q.device_id AND late.stream_id = q.stream_id AND late.ex = q.ex
-        WHERE q.device_id = ? AND q.stream_id = ? AND q.kind = 'req' AND q.seq > ? AND q.seq <= ? AND ${keyed("q")} AND late.kind = 'res' AND late.seq > ?
+        SELECT 'main' AS src, late.seq, length(late.body) AS bytes FROM ${from("q")}
+        CROSS JOIN device_capture_rows late INDEXED BY device_capture_rows_ex ON late.device_id = q.device_id AND late.stream_id = q.stream_id AND late.ex = q.ex
+        WHERE q.device_id = ? AND q.stream_id = ? AND q.kind = 'req' AND q.seq > ? AND q.seq <= ? AND ${where("q")} AND late.kind = 'res' AND late.seq > ?
       ) ORDER BY seq`;
-    const args = [t.deviceId, t.streamId, startSeq, t.endSeq, key, startSeq, t.deviceId, t.streamId, startSeq, t.endSeq, key, t.endSeq];
-    return this.open(this.db.prepare(sql).all(...args) as { body: Buffer }[]);
+    const args = [...pidArgs, t.deviceId, t.streamId, startSeq, t.endSeq, key, startSeq, t.deviceId, t.streamId, startSeq, t.endSeq, key, t.endSeq];
+    return this.readInSteps(t, sql, args);
   }
 
   /**
@@ -1125,8 +1239,8 @@ export class DeviceCaptureStore {
     const marks = exchanges.map(() => "?").join(", ");
     const keyed = t.agentKey ? "agent_key = ?" : "agent_key IS NULL AND pid IS ?";
     // Without the hint SQLite walks the key's whole stream up to `upToSeq` to skip the ORDER BY sort.
-    const sql = `SELECT body FROM device_capture_rows INDEXED BY device_capture_rows_ex WHERE device_id = ? AND stream_id = ? AND seq <= ? AND ex IN (${marks}) AND ${keyed} ORDER BY seq`;
-    return this.open(this.db.prepare(sql).all(t.deviceId, t.streamId, upToSeq, ...exchanges, t.agentKey ? t.agentKey : t.pid) as { body: Buffer }[]);
+    const sql = `SELECT 'main' AS src, seq, length(body) AS bytes FROM device_capture_rows INDEXED BY device_capture_rows_ex WHERE device_id = ? AND stream_id = ? AND seq <= ? AND ex IN (${marks}) AND ${keyed} ORDER BY seq`;
+    return this.readInSteps(t, sql, [t.deviceId, t.streamId, upToSeq, ...exchanges, t.agentKey ? t.agentKey : t.pid]);
   }
 
   markComplete(t: TurnRecord, startSeq: number): void {
@@ -1301,9 +1415,14 @@ export class DeviceCaptureStore {
     items.forEach((item, i) => ins.run(t.deviceId, t.streamId, t.turnId, i, JSON.stringify(item)));
   }
 
+  private hasTurn(t: TurnRecord): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM device_capture_turns WHERE ${TURN}`).get(t.deviceId, t.streamId, t.turnId);
+  }
+
   /**
    * The turn's items replace any earlier ones, in one transaction; `previous` rewrites the items of the turn before it. The turn
-   * stays pending when a late reply reopened it since `t` was read: the next drain builds it again from all its rows.
+   * stays pending when a late reply reopened it since `t` was read: the next drain builds it again from all its rows. Other work
+   * runs while the items are built, so a turn can be deleted meanwhile: nothing is stored for a turn that is gone.
    * The skill loads of each turn replace its earlier ones too. Returns why they could not be stored; the items are stored then.
    */
   setTimeline(t: TurnRecord, items: TimelineItem[], previous?: { turn: TurnRecord; items: TimelineItem[]; loads?: SkillLoad[] }, loads: SkillLoad[] = []): string | undefined {
@@ -1313,14 +1432,16 @@ export class DeviceCaptureStore {
     const writes = since === null ? [] : [{ turn: t, loads }, ...(previous ? [{ turn: previous.turn, loads: previous.loads ?? [] }] : [])]
       .map((w) => ({ turn: w.turn, loads: w.loads.length > 0 && this.firstSessionTurnEnd(w.turn.userId, w.turn.sessionId, since) !== null ? [] : w.loads }));
     return this.tx(() => {
+      if (!this.hasTurn(t)) return undefined;
       this.replaceItems(t, items);
-      if (previous) this.replaceItems(previous.turn, previous.items);
+      const keptPrevious = previous && this.hasTurn(previous.turn);
+      if (keptPrevious) this.replaceItems(previous.turn, previous.items);
       this.db.prepare(`UPDATE device_capture_turns SET timeline_done = 1 WHERE ${TURN} AND rev = ?`).run(t.deviceId, t.streamId, t.turnId, t.rev);
       if (writes.length === 0) return undefined;
       this.db.exec("SAVEPOINT skill_loads");
       let failure: string | undefined;
       try {
-        for (const w of writes) this.replaceSkillLoads(w.turn, w.loads);
+        for (const w of writes) if (w.turn === t || keptPrevious) this.replaceSkillLoads(w.turn, w.loads);
       } catch (error) {
         this.db.exec("ROLLBACK TO skill_loads");
         failure = (error as Error).message;

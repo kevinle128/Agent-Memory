@@ -179,6 +179,9 @@ const ADMIN_MANAGED_ASSETS: ReadonlySet<AssetType> = new Set(["llm_wiki", "code_
 const ADMIN_DELETABLE_ASSETS: ReadonlySet<AssetType> = new Set([...ADMIN_MANAGED_ASSETS, "chat_memory"]);
 /** What a list of the assets of absent owners holds of a memory: enough to name it and to delete its record. */
 type MemoryName = Pick<AssetEntity, "asset_id" | "team_id" | "asset_type" | "name" | "owner_user_id">;
+/** What each row of that list says about the old owner, when they have a display name. Never the login name. */
+type OldOwner = { owner_display_name?: string };
+type AbsentOwnerRow = (AssetEntity | MemoryName) & OldOwner;
 /**
  * Asset ids that stand for an object which the service keeps: a memory of a team and an agent, or a skill (`skl-` is
  * the prefix of every skill id of SkillCore). The service makes these records itself.
@@ -1528,7 +1531,7 @@ export class MetadataService {
   async listAssetsForCaller(
     params: { team_id: string; owner_left?: boolean } & AssetFilter & PaginationParams,
     ctx: V3AuthContext,
-  ): Promise<PaginatedResult<AssetEntity | MemoryName>> {
+  ): Promise<PaginatedResult<AssetEntity | AbsentOwnerRow>> {
     const pagination = this.pag(params);
     const { team_id, owner_left, limit: _limit, offset: _offset, ...filter } = params;
     if (owner_left) return this.listAssetsOfAbsentOwners(team_id, pagination, filter, ctx);
@@ -1568,25 +1571,34 @@ export class MetadataService {
     pagination: PaginationParams,
     filter: AssetFilter,
     ctx: V3AuthContext,
-  ): Promise<PaginatedResult<AssetEntity | MemoryName>> {
-    const result: Array<AssetEntity | MemoryName> = [];
+  ): Promise<PaginatedResult<AbsentOwnerRow>> {
+    const result: AbsentOwnerRow[] = [];
     if (!ctx.isSystemAdmin && !(ctx.userId && (await this.isActiveTeamAdmin(teamId, ctx.userId)))) {
       return paginateArray(result, pagination);
     }
-    const absent = new Map<string, boolean>();
+    // Each owner is read one time in a request: null for an active member.
+    const owners = new Map<string, OldOwner | null>();
     const limit = 100;
     for (let offset = 0; ; offset += limit) {
       const page = await this.store.listAssetsByTeam(teamId, { limit, offset }, filter);
       for (const asset of page.items) {
         const { asset_id, team_id, asset_type, name, owner_user_id } = asset;
-        let gone = absent.get(owner_user_id);
-        if (gone === undefined) absent.set(owner_user_id, (gone = await this.isNoActiveMember(teamId, owner_user_id)));
-        if (!gone) continue;
-        result.push(asset_type === "chat_memory" ? { asset_id, team_id, asset_type, name, owner_user_id } : asset);
+        let owner = owners.get(owner_user_id);
+        if (owner === undefined) owners.set(owner_user_id, (owner = await this.absentOwner(teamId, owner_user_id)));
+        if (!owner) continue;
+        const row = asset_type === "chat_memory" ? { asset_id, team_id, asset_type, name, owner_user_id } : asset;
+        result.push({ ...row, ...owner });
       }
       if (offset + page.items.length >= page.total) break;
     }
     return paginateArray(result, pagination);
+  }
+
+  /** What a row of that list says about an owner who is no active member of the team; null for an active member. */
+  private async absentOwner(teamId: string, userId: string): Promise<OldOwner | null> {
+    if (!(await this.isNoActiveMember(teamId, userId))) return null;
+    const displayName = (await this.store.getUserById(userId))?.display_name?.trim();
+    return displayName ? { owner_display_name: displayName } : {};
   }
 
   async touchAssetUsage(assetId: string): Promise<void> {

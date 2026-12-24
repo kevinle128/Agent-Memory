@@ -222,6 +222,14 @@
   flex-shrink: 0;
 }
 
+/* In the list of absent owners a long name wraps inside its row. Elsewhere a badge stays on one line. */
+._owner-left ._alp-badge {
+  flex-shrink: 1;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 ._alp-badge-you {
   color: var(--tea-color-text-brand-default);
   font-weight: 500;

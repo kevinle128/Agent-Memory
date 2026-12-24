@@ -20,7 +20,7 @@ import type { IdentityResult, TaskClaim } from "./identity.js";
 import type { Provisioner } from "./default-agent.js";
 import { readScope, type ReadAccessDeps, type ReadScope, type Viewer } from "./read-access.js";
 import { DEFAULT_TASK_SENTINEL } from "../metadata/types.js";
-import { DeviceCaptureStore, GitBlobMissing, LANGFUSE_MAX_TRIES, mapGitBlobs, packRow, type CaptureRow, type CaptureTurnMark, type GapRecord, type GitBlob, type GitBlobRef, type GitMark, type LostMark, type PartsRef, type StreamRef, type TurnRecord } from "./store.js";
+import { DeviceCaptureStore, GitBlobMissing, LANGFUSE_MAX_TRIES, mapGitBlobs, packRow, type CaptureRow, type CaptureTurnMark, type GapRecord, type GitBlob, type GitBlobChunk, type GitBlobRef, type GitMark, type LostMark, type PartsRef, type StreamRef, type TurnRecord } from "./store.js";
 
 export type { CaptureRow, CaptureTurnMark, LostMark, PartsRef } from "./store.js";
 
@@ -127,10 +127,10 @@ const MAX_MARKS = 500;
 const DAY_MS = 86_400_000;
 /** A provisioning job that has not started within this time is dropped with its key. */
 const JOB_MAX_WAIT_MS = 2 * 60_000;
-/** A pass sends at most this many turns and this many bytes (the first turn of a pass goes whole, however large). */
+/** A pass begins at most this many turns, and no further one after this many bytes (a turn that began goes whole, however large). */
 const LANGFUSE_PASS_TURNS = 50;
 const LANGFUSE_PASS_BYTES = 32 * 1024 * 1024;
-/** After Langfuse could not be reached, no pass asks it again for this long. */
+/** After Langfuse could not take a body, no pass asks it again for this long. A turn whose POST broke waits twice as long after each try. */
 const LANGFUSE_BACKOFF_MS = 2 * 60_000;
 /** The drain asks again this often with no upload: it retries what a block held back and has no part in the rule for holes. */
 const DRAIN_TICK_MS = 60_000;
@@ -172,8 +172,11 @@ const MAX_GIT_VALUE = 2048;
 const BLOB_PARTS_MAX = 10_000_000;
 const GIT_SHA = /^[0-9a-f]{40,64}$/;
 const MAX_GIT_PATH = 4096;
-/** Staged chunks deleted per statement while a blob is cleared, so no single delete holds the loop for long. */
+/** Staged chunks deleted per statement while a blob is cleared or old parts are removed, so no single delete holds the loop for long. */
 const CLEAR_STEP = 16;
+/** Moved chunks are written in one transaction up to this many, or this many unpacked bytes: one disk flush for the whole group. */
+const GROUP_CHUNKS = 64;
+const GROUP_BYTES = 4 * 1024 * 1024;
 /** At most this many missing chunk indexes are named in one answer. */
 const MISSING_LISTED = 1000;
 /** One answer of the blob route carries at most this many bytes of the blob (base64 makes it a third larger). */
@@ -267,6 +270,9 @@ function validateRow(r: CaptureRow, b: { from_seq: number; to_seq: number }, bad
   if (r.kind === "gap" && (!isInt(r.gap_to) || r.gap_to < r.seq || r.gap_to > b.to_seq || !GAP_REASONS.has(r.reason ?? ""))) bad("gap marker");
 }
 
+/** A `POST /api/event_logging...` request; 32 base64 characters hold its request line that far. */
+const isTelemetry = (r: CaptureRow) => r.kind === "req" && typeof r.raw === "string" && Buffer.from(r.raw.slice(0, 32), "base64").toString("latin1").startsWith("POST /api/event_logging");
+
 /** The socket takes a batch whose rows cover `from_seq..to_seq` one after the other, a gap marker standing for the numbers it names. */
 function checkOrdered(b: CaptureBatch): void {
   if (b.rows.length === 0) return;
@@ -329,11 +335,15 @@ export class DeviceCaptureService {
   /** Turns whose L0 is being written now: a second writer (an upload, the retry tick) skips them. */
   private readonly inFlight = new Set<string>();
   private tickTimer: NodeJS.Timeout | undefined;
+  /** Set by `stop`: work that runs in steps ends before its next one, as the store is closed after. */
+  private stopped = false;
   /** When each blocked stream and step was last logged (memory only: a restart logs the block again once). */
   private readonly blockLogged = new Map<string, number>();
   /** The pass that runs now: a second ask joins it instead of starting another. */
   private langfuseRun: Promise<void> | undefined;
   private langfuseBlockedUntil = 0;
+  /** True when the next pass begins with a turn that already has a counted try, so new turns cannot keep it waiting. */
+  private langfuseRetryNext = false;
   /** The drain that runs now, and whether it is asked for again while it runs. */
   private drainRun: Promise<void> | undefined;
   private drainAgain = false;
@@ -587,20 +597,26 @@ export class DeviceCaptureService {
     // Compressed before the transaction opens, so the write lock is not held while zlib runs. A reference has no body yet.
     let rows = batch.rows;
     let marks = batch.turns;
-    const bodies = await Promise.all(rows.map((r) => (r.parts || r.kind === "gap" ? Buffer.alloc(0) : packRow(r))));
+    // A rebuilt row, under the digest of its reference, and as it came up.
+    let cut: { full: CaptureRow; row: CaptureRow } | undefined;
     if (ref) {
       // One value is rebuilt per batch, so memory holds at most that value plus a small request.
       const text = this.rebuild(id, batch.stream_id, ref, named);
       if (ref.row) {
         const row = this.parseRebuilt(text, ref.seq, batch, named);
         const at = rows.findIndex((r) => r.parts);
-        bodies[at] = await packRow(row);
-        // Only the columns the store reads stay: the body string is dropped with the rest.
-        rows = rows.map((r, i) => (i === at ? { seq: row.seq, t: row.t, kind: row.kind, tool: row.tool, ex: row.ex, agent: row.agent, pid: row.pid, d: r.d ?? row.d } : r));
+        const full = { ...row, d: rows[at]!.d ?? row.d };
+        cut = { full, row };
+        rows = rows.map((r, i) => (i === at ? full : r));
       } else {
         marks = marks.map((m) => (m.injected && typeof m.injected === "object" ? { ...m, injected: text } : m));
       }
     }
+    rows = this.dropTelemetry(id, batch.stream_id, rows);
+    const bodies = await Promise.all(rows.map((r) => (r.kind === "gap" ? Buffer.alloc(0) : packRow(r === cut?.full ? cut.row : r))));
+    // Of a rebuilt row only the columns the store reads stay: the body string is dropped with the rest.
+    rows = rows.map((r) => (r === cut?.full ? { seq: r.seq, t: r.t, kind: r.kind, tool: r.tool, ex: r.ex, agent: r.agent, pid: r.pid, d: r.d } : r));
+    cut = undefined;
     const late = o.recheck?.();
     if (late) return late;
     // A blob is moved into the blob store in small steps before the batch is written, so the write holds the file for a moment only.
@@ -633,6 +649,19 @@ export class DeviceCaptureService {
     // Every accepted upload also retries the turns that waited (no identity yet, a busy store).
     this.requestDrain();
     return { duplicate: false, stored: result.stored, turnsCompleted: result.completedCount, through: result.through };
+  }
+
+  /**
+   * The telemetry of a coding tool is not kept: the request and its reply become rows of kind `dropped`, which hold their numbers
+   * and digests only. A reply can come in a later batch than its request.
+   */
+  private dropTelemetry(id: string, stream: string, rows: CaptureRow[]): CaptureRow[] {
+    const requests = new Set(rows.filter(isTelemetry));
+    const exchanges = new Set([...requests].map((r) => r.ex));
+    return rows.map((r) => {
+      const reply = r.kind === "res" && !!r.ex && (exchanges.has(r.ex) || this.d.store.isDroppedExchange(id, stream, r.ex));
+      return reply || requests.has(r) ? { seq: r.seq, t: r.t, kind: "dropped", ex: r.ex, tool: r.tool, host: r.host, agent: r.agent, pid: r.pid, d: r.d, reason: "telemetry" } : r;
+    });
   }
 
   private queueJobs(device: { userId: string }, caller: CaptureCaller | undefined, completed: TurnRecord[]): void {
@@ -712,6 +741,8 @@ export class DeviceCaptureService {
     const { store } = this.d;
     const report: { sha256: string; missing?: number[]; restart?: true }[] = [];
     for (const b of blobs) {
+      // A batch can name thousands of blobs: other work runs between two of them. The lock of the stream holds its parts and batches back.
+      await new Promise<void>((r) => setImmediate(r));
       if (store.hasGitBlob(b.sha256)) continue;
       const s = store.gitBlobStaged(id, stream, b, MISSING_LISTED);
       if (s.bad > 0) {
@@ -739,9 +770,12 @@ export class DeviceCaptureService {
         await new Promise<void>((r) => setImmediate(r));
       }
     } else {
+      const chunk = store.gitBlobReader(id, stream, ref.sha256);
       for (let idx = 0; idx < ref.total; idx++) {
-        const part = store.gitBlobPart(id, stream, ref.sha256, idx);
-        if (part !== undefined) pieces.push(Buffer.from(part, "base64"));
+        const part = chunk(idx);
+        // A chunk that is gone leaves the manifest short, which the check below refuses.
+        if (part === undefined) break;
+        pieces.push(Buffer.from(part, "base64"));
         await new Promise<void>((r) => setImmediate(r));
       }
     }
@@ -766,58 +800,85 @@ export class DeviceCaptureService {
     while (this.d.store.deleteGitBlobUploadStep(id, stream, sha256, CLEAR_STEP) > 0) await new Promise<void>((r) => setImmediate(r));
   }
 
-  /** Blobs being moved now, by hash: a second batch that names the same blob waits for the first instead of writing the same chunks. */
+  /** Blobs being moved now, by hash: a second batch that names the same blob waits for the first instead of writing the same chunks. It never rejects. */
   private readonly blobMoves = new Map<string, Promise<void>>();
 
-  private async moveGitBlobs(id: string, stream: string, blobs: GitBlobRef[], named: string): Promise<void> {
-    for (const b of blobs) {
-      for (let running = this.blobMoves.get(b.sha256); running; running = this.blobMoves.get(b.sha256)) await running.catch(() => undefined);
-      if (this.d.store.hasGitBlob(b.sha256)) {
-        // Chunks a crash left staged after the blob was stored are not needed.
-        await this.clearStagedBlob(id, stream, b.sha256);
-        continue;
-      }
-      const job = this.moveGitBlob(id, stream, b, named);
-      this.blobMoves.set(b.sha256, job);
-      try {
-        await job;
-      } finally {
-        this.blobMoves.delete(b.sha256);
-      }
-    }
-  }
-
   /**
-   * Moves one blob from its staged chunks into the blob store: each chunk is read, hashed, compressed off the event loop and written
-   * in its own small write, and the loop is given back after every chunk. A chunk written again after a crash replaces the earlier one.
-   * The blob counts as stored only when every chunk is in and the hash and size of the whole match; otherwise its chunks go, and the
-   * device is asked to send it again.
+   * Moves blobs from their staged chunks into the blob store. Each chunk is read, hashed and compressed off the event loop, with the
+   * loop given back after it; the chunks are written in groups, so memory holds one group and the disk is flushed once for many files.
+   * A blob counts as stored only when every chunk is in and the hash and size of the whole match; otherwise its chunks go, and the
+   * device is asked to send it again. A chunk written again after a crash replaces the earlier one.
    */
-  private async moveGitBlob(id: string, stream: string, ref: GitBlobRef, named: string): Promise<void> {
+  private async moveGitBlobs(id: string, stream: string, blobs: GitBlobRef[], named: string): Promise<void> {
     const { store } = this.d;
-    const hash = createHash("sha256");
-    let off = 0;
-    let ok = true;
-    for (let idx = 0; idx < ref.total && ok; idx++) {
-      const part = store.gitBlobPart(id, stream, ref.sha256, idx);
-      const bytes = part === undefined ? undefined : Buffer.from(part, "base64");
-      if (!bytes || bytes.length === 0) {
-        ok = false;
-        break;
-      }
-      hash.update(bytes);
-      store.putGitBlobChunk(ref.sha256, idx, off, bytes.length, await gzipAsync(bytes));
-      off += bytes.length;
+    let chunks: GitBlobChunk[] = [];
+    let done: GitBlobRef[] = [];
+    let bytes = 0;
+    // Blobs of this batch that count as being moved: each one until its last group is written, or the batch fails.
+    const held = new Map<string, () => void>();
+    const release = (sha256: string) => {
+      this.blobMoves.delete(sha256);
+      held.get(sha256)?.();
+      held.delete(sha256);
+    };
+    const full = () => chunks.length >= GROUP_CHUNKS || bytes >= GROUP_BYTES;
+    const write = async () => {
+      if (chunks.length === 0 && done.length === 0) return;
+      const written = done;
+      const left = store.putGitBlobGroup(id, stream, chunks, written, CLEAR_STEP);
+      [chunks, done, bytes] = [[], [], 0];
+      for (const b of written) release(b.sha256);
+      for (const sha256 of left) await this.clearStagedBlob(id, stream, sha256);
       await new Promise<void>((r) => setImmediate(r));
+    };
+    try {
+      for (const b of blobs) {
+        for (let running = this.blobMoves.get(b.sha256); running; running = this.blobMoves.get(b.sha256)) {
+          // Written before the wait: two batches that each hold a blob the other one waits for would never end.
+          await write();
+          await running;
+        }
+        if (store.hasGitBlob(b.sha256)) {
+          // Chunks a crash left staged after the blob was stored are not needed.
+          await this.clearStagedBlob(id, stream, b.sha256);
+          continue;
+        }
+        this.blobMoves.set(b.sha256, new Promise<void>((r) => held.set(b.sha256, r)));
+        const hash = createHash("sha256");
+        let off = 0;
+        let ok = true;
+        const chunk = store.gitBlobReader(id, stream, b.sha256);
+        for (let idx = 0; idx < b.total; idx++) {
+          const part = chunk(idx);
+          const data = part === undefined ? undefined : Buffer.from(part, "base64");
+          if (!data || data.length === 0) {
+            ok = false;
+            break;
+          }
+          hash.update(data);
+          chunks.push({ sha256: b.sha256, idx, off, len: data.length, gz: await gzipAsync(data) });
+          off += data.length;
+          bytes += data.length;
+          await new Promise<void>((r) => setImmediate(r));
+          // The group of the last chunk is written after the whole was checked, so that it can mark the blob stored.
+          if (idx < b.total - 1 && full()) await write();
+        }
+        if (ok && off === b.size && hash.digest("hex") === b.sha256) {
+          done.push(b);
+          if (full()) await write();
+          continue;
+        }
+        // The blobs before the wrong one are right and are kept; nothing of the wrong one is.
+        chunks = chunks.filter((c) => c.sha256 !== b.sha256);
+        await write();
+        store.dropGitBlobChunks(b.sha256);
+        await this.clearStagedBlob(id, stream, b.sha256);
+        this.refuse("parts_missing", named, "the staged git blob does not match its reference", { blobs: [{ sha256: b.sha256, restart: true }] });
+      }
+      await write();
+    } finally {
+      for (const sha256 of held.keys()) release(sha256);
     }
-    if (ok && off === ref.size && hash.digest("hex") === ref.sha256) {
-      store.finishGitBlob(ref);
-      await this.clearStagedBlob(id, stream, ref.sha256);
-      return;
-    }
-    store.dropGitBlobChunks(ref.sha256);
-    await this.clearStagedBlob(id, stream, ref.sha256);
-    this.refuse("parts_missing", named, "the staged git blob does not match its reference", { blobs: [{ sha256: ref.sha256, restart: true }] });
   }
 
   /** The row a reference stands for. It passes the same checks as an inline row, and keeps the number the reference gave. */
@@ -1071,7 +1132,7 @@ export class DeviceCaptureService {
     }
     // agy answers the calls of a turn's last reply in the next turn's first request: fill them into the turn before.
     const before = turn.tool === "agy" ? store.previousTurnOfKey(turn) : null;
-    const filled = before ? fillPendingFromNextTurn(store.itemsOf(before), rows) : null;
+    const filled = before ? await fillPendingFromNextTurn(store.itemsOf(before), rows) : null;
     const rewritten = before && filled ? { turn: before, items: filled, ...findSkillLoads("agy", filled) } : undefined;
     const notStored = store.setTimeline(turn, [...built.items, ...this.gapItems(turn, rows)], rewritten, built.loads);
     const loadFailure = notStored ?? built.loadError ?? rewritten?.loadError;
@@ -1207,8 +1268,8 @@ export class DeviceCaptureService {
   // ── Langfuse export ──────────────────────────────────────────────────────────────────────────
 
   /**
-   * Sends complete turns that Langfuse does not have yet, oldest first, one at a time. It does not depend on the L0 or on the
-   * owner's session default. A pass that is asked while one runs joins the running one. Resolves when the pass is over.
+   * Sends complete turns that Langfuse does not have yet, one at a time and each in one or more bodies. It does not depend on the
+   * L0 or on the owner's session default. A pass that is asked while one runs joins the running one. Resolves when the pass is over.
    */
   exportPass(): Promise<void> {
     if (!this.d.langfuse) return Promise.resolve();
@@ -1218,53 +1279,102 @@ export class DeviceCaptureService {
     return this.langfuseRun;
   }
 
+  /**
+   * A pass takes the turns without a counted try, the first of each stream. A retry pass first takes one turn with a counted try,
+   * the one that is due the longest; it is every other pass while such a turn is due, and any pass with no other turn to take.
+   */
   private async runLangfuse(sender: LangfuseSender): Promise<void> {
     const { store, log } = this.d;
     try {
       if (this.d.now() < this.langfuseBlockedUntil) return;
-      let tried = 0;
+      let turns = 0;
       let bytes = 0;
       let halted = false;
-      await this.eachHead("langfuse", (o) => store.headTurns("langfuse", HEAD_PAGE, { ...o, now: this.d.now() }), async (turn) => {
-        if (tried >= LANGFUSE_PASS_TURNS) {
+      let posted = false;
+
+      const send = async (turn: TurnRecord): Promise<boolean | string> => {
+        if (turns >= LANGFUSE_PASS_TURNS || (turns > 0 && bytes >= LANGFUSE_PASS_BYTES)) {
           halted = true;
           return false;
         }
-        let json: string;
+        let part = 0;
+        let size = 0;
+        // True while the next body is read from the rows and built.
+        let building = true;
         try {
-          json = (await buildTurnPayload(turn, groupByExchange(await this.rowsForTurn(turn)))).json;
+          const rows = await this.rowsForTurn(turn);
+          // Deleted while its rows were read: not even its root span goes out, and there is no turn left to mark.
+          if (!store.turnOfKey(turn)) return true;
+          for await (const json of buildTurnPayload(turn, groupByExchange(rows))) {
+            building = false;
+            part += 1;
+            size = Buffer.byteLength(json);
+            if (part === 1) turns += 1;
+            bytes += size;
+            const at = performance.now();
+            const r = await sender.send(json);
+            const why = r.outcome === "sent" ? "" : "status" in r && r.status ? `HTTP ${r.status}` : (("error" in r && r.error) || "error");
+            if (r.outcome !== "down") {
+              posted = true;
+              log.info(`device-capture: Langfuse POST turn=${turn.turnId} part=${part} bytes=${size} ms=${Math.round(performance.now() - at)} outcome=${r.outcome}${why ? ` ${why}` : ""}`);
+            }
+            if (r.outcome === "permanent") return this.countTry(turn, "refused", why, size, part - 1);
+            if (r.outcome !== "sent") {
+              const next = this.d.now() + LANGFUSE_BACKOFF_MS;
+              this.langfuseBlockedUntil = next;
+              halted = true;
+              // Health was good and the connection broke: this turn may be the cause.
+              if (r.outcome === "broken") return this.countTry(turn, "broke", why, size, part - 1);
+              // Langfuse is down or the keys are wrong: nothing is lost, the turn waits, no try is counted, and the stream waits with it.
+              store.deferLangfuse(turn, next);
+              log.warn(`device-capture: Langfuse export waits (${why})`);
+              return `Langfuse unavailable: ${why}`;
+            }
+            building = true;
+          }
         } catch (e) {
+          if (!building) throw e;
           // Rows that cannot be opened stay unreadable: it counts like a refusal.
-          return this.refused(turn, 0, `unreadable: ${(e as Error).name}`);
+          return this.countTry(turn, "refused", `unreadable: ${(e as Error).name}`, size, part);
         }
-        if (tried > 0 && bytes + json.length > LANGFUSE_PASS_BYTES) {
-          halted = true;
-          return false;
-        }
-        tried += 1;
-        bytes += json.length;
-        const r = await sender.send(json);
-        if (r.outcome === "sent") return (store.setLangfuseDone(turn), true);
-        if (r.outcome === "permanent") return this.refused(turn, json.length, `HTTP ${r.status}`);
-        // Langfuse is down or the keys are wrong: nothing is lost, the turn waits, no try is counted, and the stream waits with it.
-        const next = this.d.now() + LANGFUSE_BACKOFF_MS;
-        store.deferLangfuse(turn, next);
-        this.langfuseBlockedUntil = next;
-        halted = true;
-        log.warn(`device-capture: Langfuse export waits (${r.status ? `HTTP ${r.status}` : (r.error ?? "error")})`);
-        return `Langfuse unavailable: ${r.status ? `HTTP ${r.status}` : (r.error ?? "error")}`;
-      }, { skip: new Set(), halt: () => halted });
+        store.setLangfuseDone(turn);
+        return true;
+      };
+
+      const skip = new Set<string>();
+      const run = (heads: (o: { after: StreamRef | null; stream?: StreamRef }) => TurnRecord[]) => this.eachHead("langfuse", heads, send, { skip, halt: () => halted });
+      const good = (limit: number, o: { after?: StreamRef | null; stream?: StreamRef } = {}) => store.headTurns("langfuse", limit, { ...o, now: this.d.now(), tried: false });
+      let retry: TurnRecord | undefined = store.headTurns("langfuse", 1, { now: this.d.now(), tried: true })[0];
+      const retryPass = retry !== undefined && (this.langfuseRetryNext || good(1).length === 0);
+      if (retryPass) {
+        await run(() => {
+          const one = retry ? [retry] : [];
+          retry = undefined;
+          return one;
+        });
+      }
+      await run((o) => good(HEAD_PAGE, o));
+      // Only a pass with a POST changes the kind of the next one, so an outage uses up no turn.
+      if (posted) this.langfuseRetryNext = !retryPass;
     } catch (e) {
       log.warn(`device-capture: Langfuse export failed: ${(e as Error).name}`);
     }
   }
 
-  /** A refusal counts a try. The last one ends the turn in place (true), so the turns behind it go on; before that it blocks its stream. */
-  private refused(turn: TurnRecord, size: number, why: string): boolean | string {
+  /**
+   * Counts one try of a turn: a refusal or a broken connection. The last one ends the turn in place (true), so the turns behind
+   * it go on; before that it blocks its stream. A refused turn is due again at once, a broken one after a wait that doubles.
+   */
+  private countTry(turn: TurnRecord, how: "refused" | "broke", why: string, size: number, partsUp: number): boolean | string {
     const tries = this.d.store.addLangfuseTry(turn);
-    if (tries < LANGFUSE_MAX_TRIES) return `Langfuse refused: ${why}`;
-    this.d.log.warn(`device-capture: Langfuse refused turn ${turn.turnId} ${tries} times (${why}, ${size} bytes); it is not sent again`);
-    return true;
+    const what = how === "refused" ? "refused" : "broke the connection for";
+    if (tries >= LANGFUSE_MAX_TRIES) {
+      this.d.log.warn(`device-capture: Langfuse ${what} turn ${turn.turnId} ${tries} times (${why}, ${size} bytes, ${partsUp} parts went up); it is not sent again`);
+      return true;
+    }
+    // The time of a refusal puts the turn behind a retry that has waited longer.
+    this.d.store.deferLangfuse(turn, this.d.now() + (how === "broke" ? LANGFUSE_BACKOFF_MS * 2 ** tries : 0));
+    return `Langfuse ${what} the turn: ${why}`;
   }
 
   // ── reads: the owner's ───────────────────────────────────────────────────────────────────────
@@ -1333,14 +1443,24 @@ export class DeviceCaptureService {
    * deleted by age.
    */
   async runRetention(): Promise<{ parts: number; ok: boolean }> {
+    // One cutoff for the whole run: a part that arrives between two steps is not old.
+    const cutoff = this.d.now() - PART_TTL_MS;
+    let parts = 0;
+    let ok = true;
     try {
-      const parts = this.d.store.deletePartsBefore(this.d.now() - PART_TTL_MS);
-      if (parts > 0) this.d.log.info(`device-capture: dropped ${parts} staged parts that no batch used`);
-      return { parts, ok: true };
+      // A few at a time with other work in between, as a blob is cleared; what a stop leaves goes at the next start.
+      while (!this.stopped) {
+        const removed = this.d.store.deletePartsBeforeStep(cutoff, CLEAR_STEP);
+        if (removed === 0) break;
+        parts += removed;
+        await new Promise<void>((r) => setImmediate(r));
+      }
     } catch (error) {
       this.d.log.warn(`device-capture: cleanup of staged parts failed (${(error as Error).name}); it runs again at the next step`);
-      return { parts: 0, ok: false };
+      ok = false;
     }
+    if (parts > 0) this.d.log.info(`device-capture: dropped ${parts} staged parts that no batch used`);
+    return { parts, ok };
   }
 
   /** The staged-part cleanup once at start and then every `everyMs` (a day); also finishes L0 that waited for an identity. */
@@ -1355,6 +1475,7 @@ export class DeviceCaptureService {
   }
 
   stop(): void {
+    this.stopped = true;
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
     if (this.tickTimer) clearInterval(this.tickTimer);

@@ -10,6 +10,8 @@ export interface OwnerLeftItem {
   id: string;
   name: string;
   ownerUserId: string;
+  /** The display name of the old owner, when Core gives one. */
+  ownerName?: string;
   /** False when the detail of the item can not be read, so there is nothing to open. */
   canOpen?: boolean;
 }
@@ -30,11 +32,16 @@ export function OwnerLeftGroup({
   return (
     <Card>
       <Card.Body title={t('ownerLeft.title')}>
-        <ul className="m-0 list-none p-0" data-testid="owner-left">
+        <ul className="_owner-left m-0 list-none p-0" data-testid="owner-left">
           {items.map((item) => (
             <li key={item.id} className="flex flex-wrap items-center gap-2 py-2">
               <span className="min-w-0 flex-1 basis-40 break-all font-medium">{item.name}</span>
-              <UserBadge userId={item.ownerUserId} isCurrentUser={false} youText="" />
+              <UserBadge
+                userId={item.ownerUserId}
+                name={item.ownerName}
+                isCurrentUser={false}
+                youText=""
+              />
               <span className="ml-auto flex flex-wrap items-center gap-2">
                 {onOpen && item.canOpen && (
                   <Button type="weak" onClick={() => onOpen(item)}>

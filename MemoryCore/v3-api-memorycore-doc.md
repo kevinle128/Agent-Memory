@@ -1363,7 +1363,7 @@ Deleting a task or a team deletes its sessions. Deleting a user keeps the sessio
 - `acl/list` is for the owner and for any active team admin.
 - `asset/delete` of a `chat_memory` removes the record, its bindings and its grants. It does not remove content. The service makes the record again when the agent is used.
 - `asset/create`: an `asset_id` that starts with `chat_memory-` or `skl-` (the ids of skills) is for the service only. A caller who is not a system admin gets 403 `permission_denied`.
-- `asset/list` with `owner_left: true` lists the assets of the team whose owner is no active member of it, for an active team admin and a system admin. Every other caller gets an empty page. The other filters and the paging apply to this list. A `chat_memory` row holds only `asset_id`, `team_id`, `asset_type`, `name` and `owner_user_id`; being in this list gives no right to read the memory.
+- `asset/list` with `owner_left: true` lists the assets of the team whose owner is no active member of it, for an active team admin and a system admin. Every other caller gets an empty page. The other filters and the paging apply to this list. Each row also holds `owner_display_name`, the `display_name` of the old owner, when that user has one; no login name and no email is given, and no other answer has this field. A `chat_memory` row holds only `asset_id`, `team_id`, `asset_type`, `name`, `owner_user_id` and `owner_display_name`; being in this list gives no right to read the memory.
 
 ### 3.7.10 Agent-Fixed-Asset（4）
 

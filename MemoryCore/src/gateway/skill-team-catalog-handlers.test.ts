@@ -1300,6 +1300,25 @@ describe("team catalog member requests", () => {
       { upstream_url: "https://github.com/octo" },
       { upstream_url: "https://github.com/octo/plugins/tree/main" },
       { upstream_url: "https://github.com/octo/plugins?token=x" },
+      { upstream_url: "https://github.com/octo/." },
+      { upstream_url: "https://github.com/octo/.." },
+      { upstream_url: "https://github.com/oc:to/plugins" },
+      { upstream_url: "https://github.com/octo/plug:ins" },
+      { upstream_url: "https://github.com/octo/plug\\ins" },
+      { upstream_url: "https://github.com/octo\\x/plugins" },
+      { upstream_url: "https://github.com/octo/plugins;x" },
+      { upstream_url: "https://github.com/oc;to/plugins" },
+      { upstream_url: "https://github.com/octo/plugins&x" },
+      { upstream_url: "https://github.com/octo/plug$ins" },
+      { upstream_url: "https://github.com/octo/plug%2Fins" },
+      { upstream_url: "https://github.com/octo/plug'ins" },
+      { upstream_url: "https://github.com/octo/(plugins)" },
+      { upstream_url: "https://github.com/oc_to/plugins" },
+      { upstream_url: "https://github.com/oc.to/plugins" },
+      { upstream_url: "https://github.com//plugins" },
+      { upstream_url: "https://github.com/octo/" },
+      { upstream_url: "https://github.com/octo//plugins" },
+      { upstream_url: "https://github.com/octo/plugins/" },
       { upstream_ref: "main" },
     ]) {
       const res = await handleTeamCatalogRequestSubmit(submitBody(over), auth, "r", d);
@@ -1307,6 +1326,18 @@ describe("team catalog member requests", () => {
     }
     const lookup = await handleTeamCatalogGet({ user_key: "key-member", ...item, ...oldSource }, auth, "r", d);
     expect(lookup.code).toBe(40001);
+  });
+
+  it("accepts the characters that GitHub allows in owner and repository names", async () => {
+    h = createSkillHarness();
+    const d = reqDeps();
+    for (const upstream_url of [
+      "https://github.com/Octo-9/plugins",
+      "https://github.com/octo/my-plugin_v2.1",
+      "https://github.com/octo/.github",
+    ]) {
+      expect(await submit(d, { upstream_url })).toMatchObject({ upstream_url });
+    }
   });
 
   it("never opens the stored address: no socket, fetch, lookup or child process", async () => {
@@ -1342,13 +1373,14 @@ describe("team catalog member requests", () => {
     h = createSkillHarness();
     const d = reqDeps();
     const request = await submit(d);
-    const origRead = h.resources.readResource.bind(h.resources);
+    const resources = (h.core as unknown as { resources: SkillResourceStore }).resources;
+    const origRead = resources.readResource.bind(resources);
     let releaseRead!: () => void;
     let firstReadStarted!: () => void;
     const started = new Promise<void>((resolve) => { firstReadStarted = resolve; });
     const gate = new Promise<void>((resolve) => { releaseRead = resolve; });
     let paused = false;
-    vi.spyOn(h.resources, "readResource").mockImplementation(async (...args) => {
+    vi.spyOn(resources, "readResource").mockImplementation(async (...args) => {
       if (!paused) {
         paused = true;
         firstReadStarted();

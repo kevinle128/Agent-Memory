@@ -4,7 +4,7 @@
  * record of a memory. A caller who may not read the team gets the answer of an unknown id. Real router, SQLite store
  * in memory.
  */
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type http from "node:http";
 import { SqliteMetadataStore } from "../store/sqlite-adapter.js";
 import { MetadataService } from "../service/metadata-service.js";
@@ -430,9 +430,73 @@ describe("access to assets through the meta routes", () => {
         content_ref: "a content", metadata_json: "{\"note\":1}", confidence: 1,
       });
       await leave();
-      expect(rows(await list(caller()))).toEqual([
+      expect(rows(await list(caller()))).toStrictEqual([
         { asset_id: assetId, team_id: teamA, asset_type: "chat_memory", name: "Memory of the agent", owner_user_id: left.userId },
       ]);
+    });
+
+    describe("the name of the old owner", () => {
+      const nameOf = (who: Person, display_name: string) => store.updateUser(who.userId, { display_name });
+      const nameless = (row: object) => !("owner_display_name" in row);
+
+      it.each([
+        ["a team admin", () => admin],
+        ["a system admin", () => root],
+      ])("gives %s the display name with a wiki, a code graph and a memory", async (_label, caller) => {
+        await nameOf(left, "Oanh Nguyen");
+        for (const kind of ["llm_wiki", "code_graph", "chat_memory"] as const) await assetOf(left, kind);
+        await leave();
+        const given = rows(await list(caller()));
+        expect(Object.fromEntries(given.map((row) => [row.asset_type, row.owner_display_name]))).toEqual({
+          llm_wiki: "Oanh Nguyen", code_graph: "Oanh Nguyen", chat_memory: "Oanh Nguyen",
+        });
+        expect(JSON.stringify(given)).not.toContain("@example.com");
+      });
+
+      it("adds one field to a memory row, and no other", async () => {
+        await nameOf(left, "Oanh Nguyen");
+        const assetId = await assetOf(left, "chat_memory");
+        await leave();
+        expect(rows(await list(admin))).toStrictEqual([
+          { asset_id: assetId, team_id: teamA, asset_type: "chat_memory", name: assetId, owner_user_id: left.userId, owner_display_name: "Oanh Nguyen" },
+        ]);
+      });
+
+      it("leaves the field out for an owner with no name, with a blank name and for an unknown owner", async () => {
+        await nameOf(other, "   ");
+        await assetOf(left, "llm_wiki");
+        await assetOf(other, "llm_wiki");
+        await store.createAsset({ asset_id: "wiki-of-nobody", team_id: teamA, asset_type: "llm_wiki", name: "of nobody", owner_user_id: "usr-unknown", source_type: "manual", visibility: "private" });
+        await leave();
+        await store.removeTeamMember(teamA, other.userId);
+        const given = rows(await list(admin));
+        expect(given).toHaveLength(3);
+        expect(given.filter(nameless)).toHaveLength(3);
+      });
+
+      it("reads each old owner one time in a request, and no owner who is a member", async () => {
+        await nameOf(left, "Oanh Nguyen");
+        for (const kind of KINDS) await assetOf(left, kind);
+        await assetOf(member, "llm_wiki");
+        await leave();
+        const read = vi.spyOn(store, "getUserById");
+        expect(rows(await list(admin))).toHaveLength(KINDS.length);
+        const readsOf = (who: Person) => read.mock.calls.filter(([id]) => id === who.userId).length;
+        expect([readsOf(left), readsOf(member)]).toEqual([1, 0]);
+      });
+
+      it("adds the field to no other answer", async () => {
+        await nameOf(left, "Oanh Nguyen");
+        const id = await assetOf(left, "llm_wiki", "team");
+        await leave();
+        const others = [
+          ...rows(await call("asset/list", admin, { team_id: teamA, limit: 100 })),
+          ...rows(await call("asset/list-accessible", admin, { user_id: admin.userId, team_id: teamA, limit: 100 })),
+          (await call("asset/get", admin, { asset_id: id })).body.data as object,
+        ];
+        expect(others).toHaveLength(3);
+        expect(others.filter(nameless)).toHaveLength(3);
+      });
     });
 
     it("keeps a listed private memory closed to a team admin", async () => {
