@@ -34,10 +34,12 @@ describe('FetchSkillKernelAdapter', () => {
 
   it('gives a request submit, review download, and approve the longer timeout', async () => {
     const { skill, postEnvelope } = adapter(15_000);
-    for (const action of ['team-catalog/request/submit', 'team-catalog/request/get', 'team-catalog/request/approve']) {
+    const actions = ['team-catalog/request/submit', 'team-catalog/request/get', 'team-catalog/request/approve', 'team-catalog/request/submit-changes'];
+    for (const action of actions) {
       await skill.invoke(action, {}, ctx);
     }
     expect(postEnvelope.mock.calls.map(timeoutOf)).toEqual([
+      CATALOG_TRANSFER_TIMEOUT_MS,
       CATALOG_TRANSFER_TIMEOUT_MS,
       CATALOG_TRANSFER_TIMEOUT_MS,
       CATALOG_TRANSFER_TIMEOUT_MS,

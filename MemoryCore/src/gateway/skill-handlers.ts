@@ -28,7 +28,7 @@
  *   TEAM_CATALOG_ADMIN_REQUIRED        → 40301 (upsert for every caller, because direct writes are closed;
  *                                               delete, request approve/reject/review by a non-admin;
  *                                               a member can use team-catalog/request/submit instead)
- *   TEAM_CATALOG_MEMBER_REQUIRED       → 40301 (request submit/list by a non-member)
+ *   TEAM_CATALOG_MEMBER_REQUIRED       → 40301 (request submit/submit-changes/list by a non-member)
  *   TEAM_CATALOG_REQUEST_FORBIDDEN     → 40301 (request get/withdraw by someone who is not the submitter or an admin,
  *                                               or whose active membership of the request's team ended)
  *   (history/list and history/get answer a non-member with the same 40301 as get; an unknown version is 40401)
@@ -76,6 +76,7 @@ import {
   teamCatalogHistoryListSchema,
   teamCatalogHistoryGetSchema,
   teamCatalogRequestSubmitSchema,
+  teamCatalogRequestSubmitChangesSchema,
   teamCatalogRequestListSchema,
   teamCatalogRequestIdBodySchema,
   teamCatalogRequestRejectSchema,
@@ -2388,6 +2389,34 @@ export async function handleTeamCatalogRequestSubmit(
 }
 
 /**
+ * `POST /v3/skill/team-catalog/request/submit-changes` — the same request as `request/submit`, but the caller
+ * sends only the changes of the live version.
+ */
+export async function handleTeamCatalogRequestSubmitChanges(
+  body: unknown,
+  auth: V2AuthContext,
+  requestId: string,
+  deps: SkillRouterDeps,
+): Promise<ApiResponseEnvelope> {
+  const parsed = teamCatalogRequestSubmitChangesSchema.safeParse(body);
+  if (!parsed.success) return errorEnvelope(40001, formatZodErr(parsed.error), requestId);
+  const caller = await resolveCatalogUser(parsed.data.user_key, auth, deps, requestId);
+  if (!caller.ok) return caller.envelope;
+  if (!(await catalogReadAllowed(caller.meta, caller.userId, caller.isSystemAdmin, parsed.data.team_id))) {
+    return memberRequired(requestId);
+  }
+  const loaded = await resolveInventoryCore(auth, deps, requestId);
+  if (!loaded.ok) return loaded.envelope;
+  try {
+    const { user_key: _userKey, ...changes } = parsed.data;
+    const result = await loaded.core.submitTeamCatalogChanges({ ...changes, submitted_by: caller.userId });
+    return successEnvelope(result, requestId);
+  } catch (e) {
+    return catalogFailure(e, requestId, deps);
+  }
+}
+
+/**
  * `POST /v3/skill/team-catalog/request/list` — `review`: pending requests of the teams where the
  * caller is admin; `mine`: the caller's own requests in any status, in teams where the caller is an active member. Both newest first, bounded by limit.
  */
@@ -2944,6 +2973,7 @@ export function makeSkillRouteTable(): Record<string, SkillHandler> {
     "/v3/skill/team-catalog/history/list": handleTeamCatalogHistoryList,
     "/v3/skill/team-catalog/history/get": handleTeamCatalogHistoryGet,
     "/v3/skill/team-catalog/request/submit": handleTeamCatalogRequestSubmit,
+    "/v3/skill/team-catalog/request/submit-changes": handleTeamCatalogRequestSubmitChanges,
     "/v3/skill/team-catalog/request/list": handleTeamCatalogRequestList,
     "/v3/skill/team-catalog/request/get": handleTeamCatalogRequestGet,
     "/v3/skill/team-catalog/request/approve": handleTeamCatalogRequestApprove,

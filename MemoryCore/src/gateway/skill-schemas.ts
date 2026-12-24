@@ -626,6 +626,21 @@ export const teamCatalogRequestSubmitSchema = z.object({
   }
 });
 
+export const teamCatalogRequestSubmitChangesSchema = teamCatalogDeleteSchema
+  .extend({
+    kind: z.literal("plugin"),
+    note: z.string().max(1000).optional(),
+    /** The changes apply to a version that the server has, so 0 is not possible. */
+    base_version: z.number().int().min(1),
+    /** Hash of the full package of the member; the built package must give the same hash. */
+    content_hash: localInventoryItemSchema.shape.content_hash,
+    /** Every added or changed file. */
+    files: z.array(teamCatalogFileSchema),
+    /** Paths of the base version that the package of the member does not have. */
+    deleted: z.array(z.string()),
+  })
+  .strict();
+
 export const teamCatalogHistoryListSchema = teamCatalogDeleteSchema.extend({
   limit: z.number().int().min(1).max(200).optional(),
 }).strict();

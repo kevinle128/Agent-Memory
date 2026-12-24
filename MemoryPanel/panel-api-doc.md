@@ -260,6 +260,7 @@ POST /api/v1/meta/agent/create
 | team-catalog/history/list | 目录历史列表 |
 | team-catalog/history/get | 查目录历史版本 |
 | team-catalog/request/submit | 提交目录变更请求 |
+| team-catalog/request/submit-changes | 只用相对当前版本的改动提交目录变更请求 |
 | team-catalog/request/list | 变更请求列表 |
 | team-catalog/request/get | 查单个变更请求 |
 | team-catalog/request/approve | 批准变更请求 |
