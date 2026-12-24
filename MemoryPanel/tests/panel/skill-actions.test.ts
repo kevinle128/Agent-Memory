@@ -31,6 +31,10 @@ describe('skill action allowlist', () => {
     'team-catalog/request/withdraw',
     'usage/record',
     'usage/list',
+    'sync/send',
+    'sync/list',
+    'sync/stop',
+    'sync/allow',
   ])('allows %s', (action) => {
     expect(isAllowedSkillAction(action)).toBe(true);
   });
@@ -56,8 +60,8 @@ describe('skill action allowlist', () => {
     }
   });
 
-  it('takes the user key of every skill copy action from the header', () => {
-    for (const action of SKILL_ACTIONS.filter((name) => name.startsWith('skill-copy/') || name.startsWith('team-skills/'))) {
+  it('takes the user key of every skill copy and sync action from the header', () => {
+    for (const action of SKILL_ACTIONS.filter((name) => name.startsWith('skill-copy/') || name.startsWith('team-skills/') || name.startsWith('sync/'))) {
       expect(SKILL_USER_KEY_ACTIONS).toContain(action);
     }
   });

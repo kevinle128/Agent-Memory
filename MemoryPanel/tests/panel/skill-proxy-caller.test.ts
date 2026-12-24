@@ -44,6 +44,8 @@ const key = (user: string) => h.world.keyOf(user);
 
 const PROPOSAL_ACTIONS = ['proposals/list', 'proposals/approve', 'proposals/reject'];
 const DECISIONS = ['proposals/approve', 'proposals/reject'];
+// These look the stored skill up first; `skill-access.test.ts` covers what they send.
+const ONE_SKILL_ACTIONS = ['get', 'versions', 'versions/diff', 'files/read', 'rollback'];
 
 describe('skill proxy user of a proposal request', () => {
   it.each(PROPOSAL_ACTIONS)('takes the user from the signed-in key on %s', async (action) => {
@@ -51,37 +53,40 @@ describe('skill proxy user of a proposal request', () => {
       skillCalls.mockClear();
       const res = await send(action, key(user), { team_id: 'A', user_id: 'ann', proposal_id: 'p1' });
       expect(res.status).toBe(200);
-      expect(sent()).toEqual({ team_id: 'A', user_id: user, proposal_id: 'p1' });
+      expect(sent()).toEqual({ team_id: 'A', user_id: user, proposal_id: 'p1', user_key: key(user) });
     }
   });
 
   it.each(PROPOSAL_ACTIONS)('adds the signed-in user when %s names none', async (action) => {
     await send(action, key('mia'), { team_id: 'A' });
-    expect(sent()).toEqual({ team_id: 'A', user_id: 'mia' });
+    expect(sent()).toEqual({ team_id: 'A', user_id: 'mia', user_key: key('mia') });
   });
 
   it.each(['ann', 'root'])('lists with the own id of %s: a team admin, and a system admin who is no member', async (user) => {
     await send('proposals/list', key(user), { team_id: 'A' });
-    expect(sent()).toEqual({ team_id: 'A', user_id: user });
+    expect(sent()).toEqual({ team_id: 'A', user_id: user, user_key: key(user) });
   });
 
   it.each(DECISIONS)('names the team admin on %s', async (action) => {
     await send(action, key('ann'), { team_id: 'A', proposal_id: 'p1' });
-    expect(sent()).toEqual({ team_id: 'A', proposal_id: 'p1', user_id: 'ann' });
+    expect(sent()).toEqual({ team_id: 'A', proposal_id: 'p1', user_id: 'ann', user_key: key('ann') });
   });
 
   it.each(DECISIONS)('passes %s of a skill owner who is no team admin on to Core', async (action) => {
     const res = await send(action, key('olly'), { team_id: 'A', user_id: 'olly', proposal_id: 'p1' });
     expect(res.status).toBe(200);
-    expect(skillCalls).toHaveBeenCalledWith(action, { team_id: 'A', user_id: 'olly', proposal_id: 'p1' }, expect.anything());
+    const body = { team_id: 'A', user_id: 'olly', proposal_id: 'p1', user_key: key('olly') };
+    expect(skillCalls).toHaveBeenCalledWith(action, body, expect.anything());
   });
 
   // The other actions have their own checks, which `skill-access.test.ts` covers.
-  it.each([...SKILL_USER_KEY_ACTIONS])('keeps the user_id of the body on %s', async (action) => {
-    await send(action, key('mia'), { team_id: 'A', user_id: 'ann' });
-    const userKey = (SKILL_USER_KEY_ACTIONS as readonly string[]).includes(action) ? { user_key: key('mia') } : {};
-    expect(sent()).toEqual({ team_id: 'A', user_id: 'ann', ...userKey });
-  });
+  it.each(SKILL_USER_KEY_ACTIONS.filter((a) => !a.startsWith('proposals/') && !ONE_SKILL_ACTIONS.includes(a)))(
+    'keeps the user_id of the body on %s',
+    async (action) => {
+      await send(action, key('mia'), { team_id: 'A', user_id: 'ann' });
+      expect(sent()).toEqual({ team_id: 'A', user_id: 'ann', user_key: key('mia') });
+    },
+  );
 });
 
 describe('actions that the Panel no longer serves', () => {

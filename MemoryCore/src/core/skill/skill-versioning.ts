@@ -34,6 +34,8 @@ export interface AppendVersionContext {
   task_id?: string;
   /** Scope and audit values stored on the new version row. */
   audit?: AppendVersionAudit;
+  /** Visibility of the asset that a create makes, when it is not the default of the asset. */
+  asset_visibility?: "team";
 }
 
 export interface AppendVersionMutation {
@@ -90,6 +92,7 @@ export interface SkillVersioningOptions {
     description: string;
     /** Origin of the new skill, for the asset `source_type`. */
     origin?: SkillOrigin;
+    asset_visibility?: "team";
   }) => Promise<void>;
 }
 
@@ -197,6 +200,7 @@ export class SkillVersioning {
           name: mut.name,
           description: mut.description,
           origin: ctx.audit?.origin,
+          asset_visibility: ctx.asset_visibility,
         });
       } catch (assetErr) {
         // 反向删 skill DB。deleteSkill 本身也可能失败（DB 挂了），
@@ -394,6 +398,8 @@ export class SkillVersioning {
        * shark 记账出现负偏差。
        */
       reportVdbDelta?: boolean;
+      /** Removes the rows in place of `deleteAllVersions`, in one store transaction. */
+      removeRows?: () => void;
     },
   ): Promise<number> {
     const reportDelta = opts?.reportVdbDelta ?? true;
@@ -403,7 +409,13 @@ export class SkillVersioning {
     const versions = await this.store.listVersions(skillId, teamId, { limit: 1000, offset: 0 });
 
     // 2. 物理删 DB 行
-    const deleted = await this.store.deleteAllVersions(skillId, teamId);
+    let deleted: number;
+    if (opts?.removeRows) {
+      opts.removeRows();
+      deleted = versions.length;
+    } else {
+      deleted = await this.store.deleteAllVersions(skillId, teamId);
+    }
     if (deleted <= 0) {
       // 什么都没删（skill 不存在 / team 不匹配）→ 不上报，不清 storage
       return 0;
@@ -426,6 +438,24 @@ export class SkillVersioning {
     }
 
     return deleted;
+  }
+
+  /** Removes the rows of a synced copy and reports them. `removeRows` is one store transaction. */
+  async removeSyncedCopy(skillId: string, teamId: string, removeRows: () => void): Promise<void> {
+    const versions = await this.store.listVersions(skillId, teamId, { limit: 1000, offset: 0 });
+    removeRows();
+    this.onSkillVdbChanged?.(-versions.length);
+  }
+
+  /** Removes the files of a skill whose rows are gone. A failure is only logged; false asks for another try. */
+  async removeSkillFiles(skillId: string): Promise<boolean> {
+    try {
+      await this.storage.rmdir(this.resources.skillDir(skillId));
+      return true;
+    } catch {
+      this.logger?.warn(`[skill-delete] storage rmdir failed for ${skillId}`);
+      return false;
+    }
   }
 
   // ─────────────────────────────────────────────────

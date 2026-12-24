@@ -112,6 +112,7 @@ export interface SkillAssetHooks {
     name: string;
     description: string;
     origin?: SkillOrigin;
+    asset_visibility?: "team";
   }) => Promise<void>;
   onSkillAccessed?: (skill: Skill) => void;
   onSkillArchived?: (params: { skill_id: string; team_id?: string }) => void;

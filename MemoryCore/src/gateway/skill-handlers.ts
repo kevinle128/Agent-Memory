@@ -93,12 +93,13 @@ import type { ApiResponseEnvelope, V2AuthContext } from "./v2-schemas.js";
 import { authenticateV3 } from "../metadata/router/auth.js";
 import { SkillCopyError, groupTeamSkills, type SkillCopyRecord } from "../core/skill/skill-copy.js";
 import { SkillApprovalRequiredError, SkillCoreError, type SkillCore } from "../core/skill/skill-core.js";
+import { SkillSyncError, type SyncedCopyAssets } from "../core/skill/skill-sync.js";
 import { SkillResourceError } from "../core/skill/skill-resource-store.js";
 import { TeamCatalogError, type TeamCatalogVersionSummary } from "../core/skill/team-catalog.js";
 import type { SkillChangeProposal } from "../core/skill/skill-proposal-types.js";
 import type { SkillExtractor } from "../core/skill/skill-extractor.js";
 import type { Logger } from "../core/types.js";
-import type { Skill, ResolvedSkillConfig } from "../core/skill/types.js";
+import { SYNCED_ORIGIN, type Skill, type ResolvedSkillConfig } from "../core/skill/types.js";
 import { isVisibleToProject, listVisibleSkills, searchVisibleSkills } from "../core/skill/skill-project-view.js";
 import { DEFAULT_COMPRESS_OPTIONS } from "../core/skill/conversation-add/message-compressor.js";
 import { DEFAULT_OVERSIZE_OPTIONS } from "../core/skill/conversation-add/oversize-strategy.js";
@@ -283,8 +284,42 @@ function logWriteFailure(event: string, fields: Record<string, unknown>, e: unkn
   obsLogger.error(event, fields, e instanceof Error ? e : undefined);
 }
 
-function formatZodErr(err: ZodError): string {
+export function formatZodErr(err: ZodError): string {
   return err.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ");
+}
+
+// ═════════════════════════════════════════════════════════════════════
+//  Read rule of a synced copy
+// ═════════════════════════════════════════════════════════════════════
+
+/**
+ * True when the request may not see the skill: the skill is a synced copy, and the `user_key` of the body is not
+ * that of its owner or of a current admin of its team. Every current member of the team reads a shared copy, but
+ * with `forProposals` only an admin passes there: no person owns a third-party skill, and a suggestion stays for an
+ * admin. The `user_id` of a body is a claim of the client, so it gives no access. The request of an ordinary skill
+ * is not looked at.
+ */
+async function isCopyClosedTo(
+  core: SkillCore,
+  skillId: string,
+  body: unknown,
+  auth: V2AuthContext,
+  deps: SkillRouterDeps,
+  requestId: string,
+  forProposals = false,
+): Promise<boolean> {
+  const teamId = await core.syncedCopyTeam(skillId);
+  if (teamId === null) return false;
+  const userKey = (body as { user_key?: unknown }).user_key;
+  if (typeof userKey !== "string" || !userKey) return true;
+  const caller = await resolveCatalogUser(userKey, auth, deps, requestId);
+  if (!caller.ok) return true;
+  const member = await caller.meta.getTeamMember(teamId, caller.userId);
+  if (member?.status !== "active") return true;
+  if (member.role === "admin") return false;
+  const asset = await caller.meta.getAssetById(skillId);
+  if (asset?.visibility === "team") return forProposals;
+  return asset?.owner_user_id !== caller.userId;
 }
 
 // ═════════════════════════════════════════════════════════════════════
@@ -298,6 +333,9 @@ function formatZodErr(err: ZodError): string {
  * 修复 (2026-07-04)：service 模式下 read handlers 之前只用 getSkillCore()（standalone
  * SQLite），导致写入 per-instance TCVDB 后读却查空 SQLite。现在读/写路径对齐同一套
  * store 解析逻辑。
+ *
+ * A request that names a synced copy that is closed to it goes on with an id that names nothing, so each route
+ * gives its own answer for an unknown id.
  */
 async function precheck<T>(
   schema: { safeParse(b: unknown): { success: true; data: T } | { success: false; error: ZodError } },
@@ -305,6 +343,8 @@ async function precheck<T>(
   auth: V2AuthContext,
   deps: SkillRouterDeps,
   requestId: string,
+  /** The route filters its rows itself: a list of a closed skill is empty, not refused. */
+  filtersRows = false,
 ): Promise<{ ok: true; core: SkillCore; data: T } | { ok: false; envelope: ApiResponseEnvelope }> {
   let core: SkillCore | undefined;
   if (deps.resolveSkillCore) {
@@ -316,6 +356,17 @@ async function precheck<T>(
   if (!core) return { ok: false, envelope: errorEnvelope(404, "Skill module not enabled", requestId) };
   const parsed = schema.safeParse(body);
   if (!parsed.success) return { ok: false, envelope: errorEnvelope(40001, formatZodErr(parsed.error), requestId) };
+  const { skill_id } = parsed.data as { skill_id?: string };
+  if (skill_id !== undefined && !filtersRows) {
+    try {
+      if (await isCopyClosedTo(core, skill_id, body, auth, deps, requestId)) {
+        obsLogger.warn("skill.precheck.closed_copy", { req_id: requestId, skill_id });
+        return { ok: true, core, data: { ...parsed.data, skill_id: "" } };
+      }
+    } catch (e) {
+      return { ok: false, envelope: mapCoreError(e, requestId) };
+    }
+  }
   return { ok: true, core, data: parsed.data };
 }
 
@@ -323,25 +374,7 @@ async function precheck<T>(
  * 写路径的 precheck：与 precheck 逻辑完全一致，只是名字更明确表达"写入语义"。
  * 保留以维持既有 handler 命名一致性；两者可以合并，但先保持向后兼容。
  */
-async function precheckWrite<T>(
-  schema: { safeParse(b: unknown): { success: true; data: T } | { success: false; error: ZodError } },
-  body: unknown,
-  auth: V2AuthContext,
-  deps: SkillRouterDeps,
-  requestId: string,
-): Promise<{ ok: true; core: SkillCore; data: T } | { ok: false; envelope: ApiResponseEnvelope }> {
-  let core: SkillCore | undefined;
-  if (deps.resolveSkillCore) {
-    core = await deps.resolveSkillCore(auth.serviceId);
-  }
-  if (!core) {
-    core = deps.getSkillCore();
-  }
-  if (!core) return { ok: false, envelope: errorEnvelope(404, "Skill module not enabled", requestId) };
-  const parsed = schema.safeParse(body);
-  if (!parsed.success) return { ok: false, envelope: errorEnvelope(40001, formatZodErr(parsed.error), requestId) };
-  return { ok: true, core, data: parsed.data };
-}
+const precheckWrite = precheck;
 
 // 把 Skill 行形成 SkillSummary 形态（不带 content；带 manifest 当 detail 时再加）
 // 字段对齐设计文档 §3.4 SkillSummary。
@@ -447,6 +480,15 @@ function toProposalView(p: SkillChangeProposal) {
 //  Handlers
 // ═════════════════════════════════════════════════════════════════════
 
+async function isSyncedCopy(core: SkillCore, skillId: string): Promise<boolean> {
+  try {
+    return (await core.get({ skill_id: skillId })).origin === SYNCED_ORIGIN;
+  } catch (e) {
+    if ((e as { code?: string }).code === "SKILL_NOT_FOUND") return false;
+    throw e;
+  }
+}
+
 export async function handleCreate(body: unknown, auth: V2AuthContext, requestId: string, deps: SkillRouterDeps): Promise<ApiResponseEnvelope> {
   const t0 = Date.now();
   const pre = await precheckWrite(createRequestSchema, body, auth, deps, requestId);
@@ -462,6 +504,12 @@ export async function handleCreate(body: unknown, auth: V2AuthContext, requestId
   }
 
   try {
+    // A synced copy stays out of selection, and a fork would put its content in an agent.
+    const forkedFrom = pre.data.metadata?.forked_from?.skill_id;
+    if (typeof forkedFrom === "string" && (await isSyncedCopy(pre.core, forkedFrom))) {
+      obsLogger.warn("skill.handleCreate.done", { req_id: requestId, code: 40001, dur_ms: Date.now() - t0, reason: "forked_synced_copy" });
+      return errorEnvelope(40001, "a synced copy cannot be forked", requestId, { error_code: "SKILL_SYNC_COPY_NOT_FORKABLE" });
+    }
     const r = await pre.core.create(pre.data);
     try { trace.report("skill.create", { skill_id: r.skill_id, team_id: r.team_id, agent_id: r.owner_agent_id, name: r.name }); } catch { /* noop */ }
 
@@ -565,6 +613,8 @@ export async function handleDelete(body: unknown, _auth: V2AuthContext, requestI
   try {
     const hidden = await refuseHidden(pre.core, pre.data, requestId, "skill.handleDelete.done", t0);
     if (hidden) return hidden;
+    await pre.core.assertDeletableSkill(pre.data, async () =>
+      deps.getMetadataService && syncedCopyAssets(await deps.getMetadataService(_auth.serviceId)));
     const r = await pre.core.delete(pre.data);
 
     // ── asset 物理删除兜底：DELETE meta_assets + 级联清 agent 绑定 / ACL ──
@@ -604,6 +654,8 @@ export async function handleDelete(body: unknown, _auth: V2AuthContext, requestI
     return successEnvelope(r, requestId);
   } catch (e) {
     obsLogger.error("skill.handleDelete.done", { req_id: requestId, dur_ms: Date.now() - t0, skill_id: pre.data.skill_id, expected_version: pre.data.expected_version }, e instanceof Error ? e : undefined);
+    // The same error as the stop route gives for this copy.
+    if (e instanceof SkillSyncError) return errorEnvelope(40001, e.message, requestId, { error_code: `SKILL_SYNC_${e.code}` });
     return mapCoreError(e, requestId, deps, { skill_id: pre.data.skill_id, expected_version: pre.data.expected_version });
   }
 }
@@ -862,17 +914,23 @@ export async function handleVersionsDiff(body: unknown, auth: V2AuthContext, req
 /** `POST /v3/skill/proposals/list` — newest first; filter by status, agent or skill. */
 export async function handleProposalsList(body: unknown, auth: V2AuthContext, requestId: string, deps: SkillRouterDeps): Promise<ApiResponseEnvelope> {
   const t0 = Date.now();
-  const pre = await precheck(proposalsListRequestSchema, body, auth, deps, requestId);
+  const pre = await precheck(proposalsListRequestSchema, body, auth, deps, requestId, true);
   if (!pre.ok) { obsLogger.warn("skill.handleProposalsList.done", { req_id: requestId, code: pre.envelope.code, dur_ms: Date.now() - t0, reason: "precheck" }); return pre.envelope; }
   try {
+    const open = new Map<string, Promise<boolean>>();
+    const isOpen = (p: SkillChangeProposal) => {
+      let verdict = open.get(p.skill_id);
+      if (!verdict) {
+        verdict = isCopyClosedTo(pre.core, p.skill_id, body, auth, deps, requestId, true).then((closed) => !closed);
+        open.set(p.skill_id, verdict);
+      }
+      return verdict;
+    };
     // A list without a user keeps the earlier behavior: no viewer filter.
-    const r = pre.data.user_id && pre.data.team_id
-      ? await listDecidableProposals(
-        pre.core,
-        pre.data,
-        await proposalGate(pre.data.team_id, { user_id: pre.data.user_id, agent_id: pre.data.agent_id }, auth, deps),
-      )
-      : await pre.core.listProposals(pre.data);
+    const gate = pre.data.user_id && pre.data.team_id
+      ? await proposalGate(pre.data.team_id, { user_id: pre.data.user_id, agent_id: pre.data.agent_id }, auth, deps)
+      : undefined;
+    const r = await listDecidableProposals(pre.core, pre.data, isOpen, gate);
     const owners = await proposalOwners(r.items, auth, deps);
     obsLogger.info("skill.handleProposalsList.done", { req_id: requestId, code: 0, dur_ms: Date.now() - t0, items: r.items.length, total: r.total });
     return successEnvelope(
@@ -974,24 +1032,26 @@ async function proposalOwners(
 const PROPOSAL_SCAN_PAGE = 200;
 
 /**
- * Proposals the user may decide on. An admin gets the normal paginated list.
- * For any other user, all matching proposals are read, filtered, and then
- * paginated, so `total` counts only the proposals that the user can see.
+ * Proposals of skills that are open to the request and, with a gate, that the user may decide on. All matching
+ * proposals are read, filtered, and then paginated, so `total` counts only the proposals of the answer.
  */
 async function listDecidableProposals(
   core: SkillCore,
   input: Parameters<SkillCore["listProposals"]>[0],
-  gate: ProposalGate,
+  isOpen: (proposal: SkillChangeProposal) => Promise<boolean>,
+  gate?: ProposalGate,
 ): Promise<{ items: SkillChangeProposal[]; total: number }> {
-  if (gate.allowsAll) return core.listProposals(input);
   const visible: SkillChangeProposal[] = [];
   for (let offset = 0; ; offset += PROPOSAL_SCAN_PAGE) {
     const page = await core.listProposals({ ...input, pagination: { limit: PROPOSAL_SCAN_PAGE, offset } });
-    for (const p of page.items) if (await gate.allows(p)) visible.push(p);
+    for (const p of page.items) {
+      if (await isOpen(p) && (!gate || gate.allowsAll || await gate.allows(p))) visible.push(p);
+    }
     if (page.items.length < PROPOSAL_SCAN_PAGE || offset + page.items.length >= page.total) break;
   }
   const offset = input.pagination?.offset ?? 0;
-  const limit = input.pagination?.limit ?? visible.length;
+  // An admin and a list without a user keep the page size of the store.
+  const limit = input.pagination?.limit ?? (!gate || gate.allowsAll ? 50 : visible.length);
   return { items: visible.slice(offset, offset + limit), total: visible.length };
 }
 
@@ -1013,7 +1073,8 @@ async function handleProposalDecision(
   try {
     // team_id is part of the lookup: a proposal of another team reads as not found.
     const proposal = await pre.core.getProposal(proposal_id, team_id);
-    if (!proposal) {
+    // A proposal holds the text of its skill, so it is closed with the skill; a shared copy gives it to admins only.
+    if (!proposal || await isCopyClosedTo(pre.core, proposal.skill_id, body, auth, deps, requestId, true)) {
       obsLogger.info(event, { req_id: requestId, code: 40401, dur_ms: Date.now() - t0, proposal_id, reason: "not_found" });
       return errorEnvelope(40401, "SKILL_PROPOSAL_NOT_FOUND: proposal not found", requestId);
     }
@@ -1262,7 +1323,7 @@ async function resolveActivityHits(args: {
   await Promise.all(candidates.map(async (c) => {
     try {
       const head = await core.get({ skill_id: c.skill_id, team_id });
-      if (hiddenByView(view, head)) return;
+      if (head.origin === SYNCED_ORIGIN || hiddenByView(view, head)) return;
       const eventTs = Date.parse(String(c.last_active_ts));    // ISO → ms; 失败为 NaN
       const eventTsSafe = Number.isFinite(eventTs) ? eventTs : 0;
       // CH JSONEachRow 对 UInt64 count 默认返回 string (output_format_json_quote_64bit_integers=1);
@@ -1940,7 +2001,7 @@ async function resolveInventoryCaller(
   return { ok: true, userId: result.ctx.userId };
 }
 
-async function resolveInventoryCore(
+export async function resolveInventoryCore(
   auth: V2AuthContext,
   deps: SkillRouterDeps,
   requestId: string,
@@ -2036,9 +2097,36 @@ type CatalogMeta = {
     pagination: { limit: number; offset: number },
   ): Promise<{ items: Array<{ user_id: string; status?: string }>; total: number }>;
   getUserById(userId: string): Promise<{ username?: string; display_name?: string | null } | null>;
+  getAssetById(assetId: string): Promise<{ owner_user_id?: string; visibility?: string } | null>;
+  listAssetsByTeam(
+    teamId: string,
+    pagination: { limit: number; offset: number },
+    filter: { asset_type: "skill"; owner_user_id: string },
+  ): Promise<{ items: Array<{ asset_id: string; visibility: string; source_type: string }>; total: number }>;
 };
 
-async function resolveCatalogUser(
+/** The sync of machine skills reads who owns a copy from the asset of the copy. */
+export function skillOwnerLookup(meta: CatalogMeta) {
+  return async (skillId: string): Promise<string | null> => (await meta.getAssetById(skillId))?.owner_user_id ?? null;
+}
+
+export function syncedCopyAssets(meta: CatalogMeta): SyncedCopyAssets {
+  return {
+    ownerOf: skillOwnerLookup(meta),
+    listOf: async (teamId, ownerId) => {
+      const copies = [];
+      for (let offset = 0; ; offset += 100) {
+        const page = await meta.listAssetsByTeam(teamId, { limit: 100, offset }, { asset_type: "skill", owner_user_id: ownerId });
+        for (const asset of page.items) {
+          if (asset.source_type === SYNCED_ORIGIN) copies.push({ skill_id: asset.asset_id, visibility: asset.visibility });
+        }
+        if (offset + page.items.length >= page.total || page.items.length === 0) return copies;
+      }
+    },
+  };
+}
+
+export async function resolveCatalogUser(
   userKey: string,
   auth: V2AuthContext,
   deps: SkillRouterDeps,
@@ -2069,13 +2157,19 @@ async function catalogWriteAllowed(meta: CatalogMeta, userId: string, isSystemAd
   return member?.status === "active" && member.role === "admin";
 }
 
+/** A current admin of the team. A system admin gets no pass: personal copies are for the admins of their team. */
+export async function isActiveTeamAdmin(meta: CatalogMeta, teamId: string, userId: string): Promise<boolean> {
+  const member = await meta.getTeamMember(teamId, userId);
+  return member?.status === "active" && member.role === "admin";
+}
+
 async function catalogReadAllowed(meta: CatalogMeta, userId: string, isSystemAdmin: boolean, teamId: string): Promise<boolean> {
   if (isSystemAdmin) return true;
   const member = await meta.getTeamMember(teamId, userId);
   return member?.status === "active";
 }
 
-async function activeCatalogTeamIds(meta: CatalogMeta, userId: string): Promise<string[]> {
+export async function activeCatalogTeamIds(meta: CatalogMeta, userId: string): Promise<string[]> {
   const ids: string[] = [];
   let offset = 0;
   const limit = 100;
@@ -2099,7 +2193,7 @@ function adminRequired(requestId: string): ApiResponseEnvelope {
   });
 }
 
-function catalogFailure(e: unknown, requestId: string, deps: SkillRouterDeps): ApiResponseEnvelope {
+export function catalogFailure(e: unknown, requestId: string, deps: SkillRouterDeps): ApiResponseEnvelope {
   if (e instanceof TeamCatalogError) {
     if (e.code === "UNSUPPORTED") {
       return errorEnvelope(50301, "team catalog requires the sqlite skill store", requestId);
@@ -2580,7 +2674,10 @@ export async function handleUsageRecord(
   const loaded = await resolveInventoryCore(auth, deps, requestId);
   if (!loaded.ok) return loaded.envelope;
   try {
-    const result = loaded.core.recordLocalSkillUsage({
+    // Read once for the batch. Only a team that the user is an active member of reaches Core.
+    const named = parsed.data.events.some((event) => event.team_id !== undefined);
+    const teams = new Set(named ? await activeCatalogTeamIds(caller.meta, caller.userId) : []);
+    const { answers, ...saved } = await loaded.core.recordLocalSkillUsage({
       user_id: caller.userId,
       events: parsed.data.events.map((event) => ({
         event_id: event.event_id ?? randomUUID(),
@@ -2591,13 +2688,17 @@ export async function handleUsageRecord(
         root_kind: event.root_kind ?? null,
         relative_path: event.relative_path ?? null,
         content_hash: event.content_hash ? event.content_hash.toLowerCase() : null,
+        folder_hash: event.folder_hash ? event.folder_hash.toLowerCase() : null,
+        team_id: event.team_id && teams.has(event.team_id) ? event.team_id : null,
         used_at_ms: event.used_at_ms,
         agent_id: event.agent_id,
         turn_id: event.turn_id,
         call_id: event.call_id,
       })),
-    });
-    return successEnvelope(result, requestId);
+    }, skillOwnerLookup(caller.meta));
+    if (!named) return successEnvelope(saved, requestId);
+    // One answer for each event that names a team, in event order; null when Core gives none.
+    return successEnvelope({ ...saved, answers: answers.filter((_, i) => parsed.data.events[i]!.team_id !== undefined) }, requestId);
   } catch (e) {
     return catalogFailure(e, requestId, deps);
   }
@@ -2615,9 +2716,14 @@ export async function handleUsageList(
   if (!caller.ok) return caller.envelope;
   const loaded = await resolveInventoryCore(auth, deps, requestId);
   if (!loaded.ok) return loaded.envelope;
+  const { owner_user_id: owner = caller.userId, team_id } = parsed.data;
   try {
+    if (owner !== caller.userId && !(team_id && await isActiveTeamAdmin(caller.meta, team_id, caller.userId))) {
+      return errorEnvelope(40301, "only the owner or a team admin reads this", requestId, { error_code: "SKILL_SYNC_READ_REFUSED" });
+    }
     const items = loaded.core.listLocalSkillUsage({
-      user_id: caller.userId,
+      user_id: owner,
+      team_id,
       machine_id: parsed.data.machine_id,
       harness: parsed.data.harness,
       skill_name: parsed.data.skill_name,

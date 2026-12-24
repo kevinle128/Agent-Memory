@@ -54,6 +54,10 @@ const RULES: Record<SkillAction, Rule> = {
   'team-catalog/request/withdraw': 'open',
   'usage/record': 'open',
   'usage/list': 'open',
+  'sync/send': 'open',
+  'sync/list': 'open',
+  'sync/stop': 'open',
+  'sync/allow': 'open',
 };
 
 interface Skill {
@@ -146,7 +150,7 @@ export async function checkSkillAccess(
     if (skillId) {
       const env = await deps.skillKernel.invoke(
         'get',
-        { skill_id: skillId, include_content: false, include_manifest: false },
+        { skill_id: skillId, include_content: false, include_manifest: false, user_key: ctx.userKey },
         ctx,
       );
       if (env.code !== 0 && env.code !== 40401) throw new Error(`skill/get failed with code ${env.code}`);

@@ -271,11 +271,17 @@ export interface SkillProposeResult {
 /** Where a skill is visible: to every session, or only to sessions of one project. */
 export type SkillScope = "global" | "project";
 
+/**
+ * Origin of a private copy that was synced from a machine. The store list and search and the unique
+ * name index leave these skills out, always with `origin IS NOT`.
+ */
+export const SYNCED_ORIGIN = "machine_sync";
+
 /** How a skill came to exist. Stays the same across the versions of one skill. */
-export type SkillOrigin = "extracted" | "manual" | "template";
+export type SkillOrigin = "extracted" | "manual" | "template" | typeof SYNCED_ORIGIN;
 
 /** What produced one version row. */
-export type SkillChangeSource = "extracted" | "manual" | "rollback" | "promotion" | "template";
+export type SkillChangeSource = "extracted" | "manual" | "rollback" | "promotion" | "template" | "machine_sync";
 
 /**
  * Placement of a skill. Stored on every version row so that a version read
@@ -319,7 +325,10 @@ export interface SkillVersionAudit {
 }
 
 /** Scope and audit values a writer passes to `appendVersion`. All optional so old callers keep working. */
-export interface AppendVersionAudit extends Partial<SkillPlacement>, Partial<SkillVersionAudit> {}
+export interface AppendVersionAudit extends Partial<SkillPlacement>, Partial<SkillVersionAudit> {
+  /** Hash of the whole synced folder. Only a version that a machine sent has one. */
+  folder_hash?: string;
+}
 
 /**
  * skill 主表的一行。每行 = (skill_id, version) 一个不可变快照。

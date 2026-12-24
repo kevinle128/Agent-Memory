@@ -35,8 +35,11 @@ async function post(api: Hono, action: string, body: Record<string, unknown>, us
   });
 }
 
+// These look the stored skill up first; `skill-access.test.ts` covers their key.
+const ONE_SKILL_ACTIONS = ['get', 'versions', 'versions/diff', 'files/read', 'rollback'];
+
 describe('local inventory proxy user key', () => {
-  it.each(SKILL_USER_KEY_ACTIONS)(
+  it.each(SKILL_USER_KEY_ACTIONS.filter((a) => !ONE_SKILL_ACTIONS.includes(a)))(
     'binds %s user_key to the authenticated header',
     async (action) => {
       const invoke = vi.fn(async () => ({ code: 0, message: 'ok', request_id: 'r', data: { items: [] } }));

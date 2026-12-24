@@ -86,8 +86,8 @@ export function serializeChangeSummary(items: readonly string[]): string {
 }
 
 const SCOPES: ReadonlySet<string> = new Set(["global", "project"]);
-const ORIGINS: ReadonlySet<string> = new Set(["extracted", "manual", "template"]);
-const SOURCES: ReadonlySet<string> = new Set(["extracted", "manual", "rollback", "promotion", "template"]);
+const ORIGINS: ReadonlySet<string> = new Set(["extracted", "manual", "template", "machine_sync"]);
+const SOURCES: ReadonlySet<string> = new Set(["extracted", "manual", "rollback", "promotion", "template", "machine_sync"]);
 
 /**
  * Turn raw stored values into typed ones. A value outside the known set
