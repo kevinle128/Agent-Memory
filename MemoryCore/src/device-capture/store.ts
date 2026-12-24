@@ -7,7 +7,7 @@
 import { mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { gunzip, gunzipSync, gzip, gzipSync } from "node:zlib";
 import { buildProjectIdentity } from "./project-identity.js";
@@ -215,6 +215,10 @@ export const captureDbPath = (metadataDbPath: string): string =>
   metadataDbPath === ":memory:" ? metadataDbPath : metadataDbPath.replace(/(\.[A-Za-z0-9]+)?$/, ".history.db");
 
 const nodeRequire = createRequire(import.meta.url);
+/** The stored bytes of a turn that one step of a read takes. */
+const READ_STEP_BYTES = 4 * 1024 * 1024;
+/** One stored body as its row. */
+const decodeRow = async (body: Buffer) => JSON.parse((await gunzipAsync(body)).toString("utf8")) as CaptureRow;
 const TURN = "device_id = ? AND stream_id = ? AND turn_id = ?";
 /** What a turn gets when its rows changed after it was built: every step runs again, and a build that read the older rows does not mark it done. */
 const REOPEN = "timeline_done = 0, l0_done = 0, langfuse_done = 0, langfuse_failed = 0, langfuse_tries = 0, langfuse_next_at = 0, rev = rev + 1, recorded = 1";
@@ -1068,17 +1072,20 @@ export class DeviceCaptureStore {
    * The turns a step can take up now: for each stream the first turn, in `(end_seq, ended_at, turn_id)` order, that still waits for
    * the step, if it is ready for it. A turn behind one that waits is never listed, so a step never runs out of order in a stream.
    * `after` pages over streams (a stream is listed once, whatever the state of the others); `stream` asks for one stream only.
+   * For the Langfuse step, `tried` keeps the heads with a counted try (true, the longest due first) or without one (false).
    */
-  headTurns(step: TurnStep, limit: number, o: { now?: number; after?: StreamRef | null; stream?: StreamRef } = {}): TurnRecord[] {
+  headTurns(step: TurnStep, limit: number, o: { now?: number; after?: StreamRef | null; stream?: StreamRef; tried?: boolean } = {}): TurnRecord[] {
     const { ready, waits } = STEP_SQL[step];
     const args: (string | number)[] = step === "langfuse" ? [o.now ?? 0] : [];
-    let scope = "";
+    let scope = o.tried === undefined ? "" : ` AND t.langfuse_tries ${o.tried ? ">" : "="} 0`;
     if (o.after) (scope += " AND (t.device_id, t.stream_id) > (?, ?)", args.push(o.after.deviceId, o.after.streamId));
     if (o.stream) (scope += " AND t.device_id = ? AND t.stream_id = ?", args.push(o.stream.deviceId, o.stream.streamId));
-    const sql = `SELECT t.* FROM device_capture_turns t WHERE t.complete = 1 AND ${ready}${scope}
+    // Sorted by the wait, SQLite would otherwise read an index that also holds the turns that are left out.
+    const index = o.tried ? "INDEXED BY device_capture_turns_waiting_langfuse " : "";
+    const sql = `SELECT t.* FROM device_capture_turns t ${index}WHERE t.complete = 1 AND ${ready}${scope}
         AND NOT EXISTS (SELECT 1 FROM device_capture_turns p WHERE p.device_id = t.device_id AND p.stream_id = t.stream_id AND p.complete = 1 AND ${waits}
           AND (p.end_seq, p.ended_at, p.turn_id) < (t.end_seq, t.ended_at, t.turn_id))
-        ORDER BY t.device_id, t.stream_id, t.end_seq, t.ended_at, t.turn_id LIMIT ?`;
+        ORDER BY ${o.tried ? "t.langfuse_next_at, " : ""}t.device_id, t.stream_id, t.end_seq, t.ended_at, t.turn_id LIMIT ?`;
     // One stream has one head, and the order of the stream's index finds it first.
     return (this.db.prepare(sql).all(...args, o.stream ? 1 : limit) as Record<string, unknown>[]).map((r) => this.turnOf(r));
   }
@@ -1105,8 +1112,34 @@ export class DeviceCaptureStore {
     return !!r;
   }
 
-  private async open(rows: { body: Buffer }[]): Promise<CaptureRow[]> {
-    return Promise.all(rows.map(async (r) => JSON.parse((await gunzipAsync(r.body)).toString("utf8")) as CaptureRow));
+  /**
+   * The rows that `list` names, in its order. `list` gives for each row `src`, the database that holds it (a fixed text of the
+   * statement, never a value from outside), `seq` and the stored size. The bodies are then read by primary key in steps, and other
+   * work of the process runs between two steps. A listed row that is gone means a turn was deleted meanwhile: the read begins
+   * again, so a part of a turn is never returned.
+   */
+  private async readInSteps(t: TurnRecord, list: string, args: (string | number | null)[]): Promise<CaptureRow[]> {
+    read: for (;;) {
+      const listed = this.db.prepare(list).all(...args) as { src: string; seq: number; bytes: number }[];
+      const bodyOf = new Map<string, StatementSync>();
+      const rows: CaptureRow[] = [];
+      for (let next = 0; next < listed.length; ) {
+        if (next > 0) await new Promise<void>((r) => setImmediate(r));
+        const bodies: Buffer[] = [];
+        // A row over the size of a step is a step of its own.
+        for (let size = 0; next < listed.length && (bodies.length === 0 || size + listed[next]!.bytes <= READ_STEP_BYTES); next++) {
+          const { src, seq, bytes } = listed[next]!;
+          let get = bodyOf.get(src);
+          if (!get) bodyOf.set(src, (get = this.db.prepare(`SELECT body FROM ${src}.device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq = ?`)));
+          const row = get.get(t.deviceId, t.streamId, seq) as { body: Buffer } | undefined;
+          if (!row) continue read;
+          bodies.push(row.body);
+          size += bytes;
+        }
+        for (const row of await Promise.all(bodies.map(decodeRow))) rows.push(row);
+      }
+      return rows;
+    }
   }
 
   /**
@@ -1115,17 +1148,17 @@ export class DeviceCaptureStore {
    */
   async rowsOfTurn(t: TurnRecord, startSeq: number): Promise<CaptureRow[]> {
     const { pids, pidArgs, key, from, where } = rowsByKey(t);
-    const sql = `${pids}SELECT body FROM (
-        SELECT r.body, r.seq FROM ${from("r")}
+    const sql = `${pids}SELECT src, seq, bytes FROM (
+        SELECT 'main' AS src, r.seq, length(r.body) AS bytes FROM ${from("r")}
         WHERE r.device_id = ? AND r.stream_id = ? AND r.seq > ? AND r.seq <= ? AND ${where("r")}
           AND NOT (r.kind = 'res' AND EXISTS (SELECT 1 FROM device_capture_rows q INDEXED BY device_capture_rows_ex WHERE q.device_id = r.device_id AND q.stream_id = r.stream_id AND q.ex = r.ex AND q.kind = 'req' AND q.seq <= ?))
         UNION ALL
-        SELECT late.body, late.seq FROM ${from("q")}
+        SELECT 'main' AS src, late.seq, length(late.body) AS bytes FROM ${from("q")}
         CROSS JOIN device_capture_rows late INDEXED BY device_capture_rows_ex ON late.device_id = q.device_id AND late.stream_id = q.stream_id AND late.ex = q.ex
         WHERE q.device_id = ? AND q.stream_id = ? AND q.kind = 'req' AND q.seq > ? AND q.seq <= ? AND ${where("q")} AND late.kind = 'res' AND late.seq > ?
       ) ORDER BY seq`;
     const args = [...pidArgs, t.deviceId, t.streamId, startSeq, t.endSeq, key, startSeq, t.deviceId, t.streamId, startSeq, t.endSeq, key, t.endSeq];
-    return this.open(this.db.prepare(sql).all(...args) as { body: Buffer }[]);
+    return this.readInSteps(t, sql, args);
   }
 
   /**
@@ -1137,8 +1170,8 @@ export class DeviceCaptureStore {
     const marks = exchanges.map(() => "?").join(", ");
     const keyed = t.agentKey ? "agent_key = ?" : "agent_key IS NULL AND pid IS ?";
     // Without the hint SQLite walks the key's whole stream up to `upToSeq` to skip the ORDER BY sort.
-    const sql = `SELECT body FROM device_capture_rows INDEXED BY device_capture_rows_ex WHERE device_id = ? AND stream_id = ? AND seq <= ? AND ex IN (${marks}) AND ${keyed} ORDER BY seq`;
-    return this.open(this.db.prepare(sql).all(t.deviceId, t.streamId, upToSeq, ...exchanges, t.agentKey ? t.agentKey : t.pid) as { body: Buffer }[]);
+    const sql = `SELECT 'main' AS src, seq, length(body) AS bytes FROM device_capture_rows INDEXED BY device_capture_rows_ex WHERE device_id = ? AND stream_id = ? AND seq <= ? AND ex IN (${marks}) AND ${keyed} ORDER BY seq`;
+    return this.readInSteps(t, sql, [t.deviceId, t.streamId, upToSeq, ...exchanges, t.agentKey ? t.agentKey : t.pid]);
   }
 
   markComplete(t: TurnRecord, startSeq: number): void {
