@@ -866,28 +866,49 @@ describe("the files of a turn are written in groups", () => {
     h.store.connection().exec("PRAGMA journal_mode = MEMORY; PRAGMA synchronous = OFF");
     const refs = files(2000).map((b) => stage(h, b));
     await h.service.ingest(A, turn("earlier", undefined));
-    const lags: number[] = [];
-    let last = performance.now();
-    const timer = setInterval(() => {
-      const now = performance.now();
-      lags.push(now - last - 10);
-      last = now;
-    }, 10);
-    // A quiet stretch first: on a busy machine the timer itself is late.
-    await sleep(500);
-    const quiet = Math.max(...lags.splice(0));
-    let done = false;
+    // Wall time counts waits for the disk and for a free CPU, so it fails on a slow or busy host. The test counts the files
+    // written in one turn of the event loop, and compares the CPU time of one stop with the CPU time of the whole upload.
+    const filesPerTurn: number[] = [];
+    let ended = false;
     let answers = 0;
-    const upload = h.service.ingest(A, turn("big", untracked(refs))).finally(() => (done = true));
-    while (!done) {
-      await h.service.history("user-a", READ_ALL, { limit: 10, offset: 0 });
-      answers++;
-      await sleep(20);
-    }
-    await upload;
-    clearInterval(timer);
+    let inTurn = 0;
+    const putGroup = h.store.putGitBlobGroup.bind(h.store);
+    h.store.putGitBlobGroup = (id, stream, chunks, done, clearStep) => {
+      if (inTurn === 0)
+        setImmediate(() => {
+          filesPerTurn.push(inTurn);
+          inTurn = 0;
+          // One request after each turn that writes. It counts when its answer comes before the upload ends.
+          void h.service.history("user-a", READ_ALL, { limit: 10, offset: 0 }).then(() => ended || answers++);
+        });
+      inTurn += chunks.length;
+      return putGroup(id, stream, chunks, done, clearStep);
+    };
+    const cpuSince = (since: NodeJS.CpuUsage) => {
+      const { user, system } = process.cpuUsage(since);
+      return (user + system) / 1000;
+    };
+    const start = process.cpuUsage();
+    let last = start;
+    let longest = 0;
+    let total = 0;
+    const note = () => {
+      longest = Math.max(longest, cpuSince(last));
+      last = process.cpuUsage();
+    };
+    const timer = setInterval(note, 10);
+    await h.service.ingest(A, turn("big", untracked(refs))).finally(() => {
+      note();
+      total = cpuSince(start);
+      clearInterval(timer);
+      ended = true;
+    });
+    // The count of the last turn closes in this turn.
+    await new Promise<void>((r) => setImmediate(r));
     expect(answers).toBeGreaterThan(5);
-    expect(Math.max(...lags) - quiet).toBeLessThan(200);
+    expect(Math.max(...filesPerTurn)).toBeLessThanOrEqual(64);
+    expect(filesPerTurn.reduce((a, b) => a + b, 0)).toBe(2000);
+    expect(longest / total, `longest stop ${Math.round(longest)} ms of ${Math.round(total)} ms CPU time`).toBeLessThan(0.25);
     expect(h.count("device_capture_git_blobs")).toBe(2000);
   }, 120_000);
 });
