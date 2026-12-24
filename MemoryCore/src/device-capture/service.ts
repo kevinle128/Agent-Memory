@@ -19,7 +19,7 @@ import type { IdentityResult, TaskClaim } from "./identity.js";
 import type { Provisioner } from "./default-agent.js";
 import { readScope, type ReadAccessDeps, type ReadScope, type Viewer } from "./read-access.js";
 import { DEFAULT_TASK_SENTINEL } from "../metadata/types.js";
-import { DeviceCaptureStore, GitBlobMissing, LANGFUSE_MAX_TRIES, mapGitBlobs, packRow, type CaptureRow, type CaptureTurnMark, type GapRecord, type GitBlob, type GitBlobChunk, type GitBlobRef, type GitMark, type LostMark, type PartsRef, type StreamRef, type TurnRecord } from "./store.js";
+import { CopyPending, DeviceCaptureStore, type TurnKey, GitBlobMissing, LANGFUSE_MAX_TRIES, mapGitBlobs, type CaptureRow, type CaptureTurnMark, type GapRecord, type GitBlob, type GitBlobChunk, type GitBlobRef, type GitMark, type LostMark, type PartsRef, type StreamRef, type TurnRecord } from "./store.js";
 
 export type { CaptureRow, CaptureTurnMark, LostMark, PartsRef } from "./store.js";
 
@@ -420,6 +420,29 @@ export class DeviceCaptureService {
     return run;
   }
 
+  /** Copies what hangs on turns that are still in the history file, before the store moves them. One copy of a stream's turns runs at a time. */
+  private async moveTurns(turns: TurnKey[]): Promise<void> {
+    if (turns.length === 0) return;
+    await this.locked(`move\u0000${turns[0]!.deviceId}\u0000${turns[0]!.streamId}`, () => this.d.store.prepareMoves(turns));
+  }
+
+  private moveTurn(t: TurnKey): Promise<void> {
+    return this.moveTurns([t]);
+  }
+
+  /**
+   * A write of a receipt. When it met a turn that was not copied, the copy is made before the error goes out, so the next try
+   * of the upload stores; without it, the same look ahead would miss the same turn for ever.
+   */
+  private async preparing<T>(write: () => T): Promise<T> {
+    try {
+      return write();
+    } catch (e) {
+      if (e instanceof CopyPending && e.turn) await this.moveTurn(e.turn);
+      throw e;
+    }
+  }
+
   private receivePart(device: { deviceId: string }, p: CapturePart): Promise<void> {
     const stream = typeof p?.stream_id === "string" ? p.stream_id : "";
     return this.locked(`${device.deviceId}\u0000${stream}`, async () => this.ingestPart(device, p));
@@ -444,6 +467,7 @@ export class DeviceCaptureService {
     const st = batch.stream_id;
     return this.locked(`${dev}\u0000${st}`, async () => {
       const { store, log } = this.d;
+      await store.takeOver(dev, st, device.userId);
       const duplicate = store.batchSeen(dev, batch.batch_id);
       const ahead = batch.rows.length > 0 && batch.from_seq > (store.throughSeq(dev, st) ?? 0) + 1;
       if (ahead) {
@@ -507,7 +531,8 @@ export class DeviceCaptureService {
       }
       const hole = store.hole(dev, st);
       if (!hole || hole.pieces < FORCE_AT_PIECES) break;
-      const forced = store.forceHole({ deviceId: dev, userId: device.userId, streamId: st, now: this.d.now() });
+      await this.moveTurns(store.movesOfHole(dev, st, hole.to));
+      const forced = await this.preparing(() => store.forceHole({ deviceId: dev, userId: device.userId, streamId: st, now: this.d.now() }));
       for (const e of store.takeEvents()) log.info(e);
       if (!forced) break;
       log.warn(`device-capture: processed past a hole device=${dev} stream=${st} range=${forced.from}-${forced.to} pieces=${hole.pieces}`);
@@ -535,7 +560,8 @@ export class DeviceCaptureService {
       // Content that differs from what is stored stays out; its gap item says so. Anything else is tried again from a resend.
       if (e instanceof CaptureError && e.code === "conflict") {
         // Its range becomes a pending gap, so the loss shows and the pieces behind it are not held for rows that will never match.
-        const skipped = store.skipPiece({ deviceId: dev, streamId: st, pieceId, reason: "conflict", now: this.d.now() });
+        await this.moveTurns(store.movesOfSkip(dev, st, pieceId));
+        const skipped = await this.preparing(() => store.skipPiece({ deviceId: dev, streamId: st, pieceId, reason: "conflict", now: this.d.now() }));
         await this.buffer.del(key);
         for (const ev of store.takeEvents()) log.info(ev);
         if (skipped) {
@@ -575,6 +601,7 @@ export class DeviceCaptureService {
     }
     const early = this.checkNew(id, batch, named);
     if (early) return early;
+    await this.d.store.takeOver(id, batch.stream_id, device.userId);
     // The same batch can arrive twice while this one compresses (a retry after a timeout): look again before the write.
     return this.commit(device, batch, ref, named, { ordered: false, caller, recheck: () => this.checkNew(id, batch, named) });
   }
@@ -612,7 +639,7 @@ export class DeviceCaptureService {
       }
     }
     rows = this.dropTelemetry(id, batch.stream_id, rows);
-    const bodies = await Promise.all(rows.map((r) => (r.kind === "gap" ? Buffer.alloc(0) : packRow(r === cut?.full ? cut.row : r))));
+    const bodies = await Promise.all(rows.map((r) => (r.kind === "gap" ? Buffer.alloc(0) : store.pack(r === cut?.full ? cut.row : r))));
     // Of a rebuilt row only the columns the store reads stay: the body string is dropped with the rest.
     rows = rows.map((r) => (r === cut?.full ? { seq: r.seq, t: r.t, kind: r.kind, tool: r.tool, ex: r.ex, agent: r.agent, pid: r.pid, d: r.d } : r));
     cut = undefined;
@@ -626,8 +653,9 @@ export class DeviceCaptureService {
     for (let attempt = 0; !result; attempt++) {
       ({ blobs: gitBlobs, inner: manifestBlobs } = await this.stagedGitBlobs(id, batch.stream_id, marks, named));
       await this.moveGitBlobs(id, batch.stream_id, gitBlobs, named);
+      await this.moveTurns(store.movesOfBatch({ deviceId: id, streamId: batch.stream_id, fromSeq: batch.from_seq, toSeq: batch.to_seq, rows, marks, lostMarks: batch.lost_marks, ordered: o.ordered }));
       try {
-        result = store.insertBatch({ deviceId: id, userId: device.userId, streamId: batch.stream_id, batchId: batch.batch_id, fromSeq: batch.from_seq, toSeq: batch.to_seq, rows, bodies, marks, lostMarks: batch.lost_marks, now: this.d.now(), usedUploads: ref ? [{ seq: ref.seq, uploadId: ref.ref.upload_id }] : [], gitBlobs, manifestBlobs, ordered: o.ordered });
+        result = await this.preparing(() => store.insertBatch({ deviceId: id, userId: device.userId, streamId: batch.stream_id, batchId: batch.batch_id, fromSeq: batch.from_seq, toSeq: batch.to_seq, rows, bodies, marks, lostMarks: batch.lost_marks, now: this.d.now(), usedUploads: ref ? [{ seq: ref.seq, uploadId: ref.ref.upload_id }] : [], gitBlobs, manifestBlobs, ordered: o.ordered }));
       } catch (e) {
         if (!(e instanceof GitBlobMissing) || attempt > 0) throw e;
       }
@@ -1023,6 +1051,7 @@ export class DeviceCaptureService {
     if (!afterL0) return Promise.resolve(0);
     return this.eachHead("notice", (o) => store.nextNotices(HEAD_PAGE, o), async (n) => {
       await afterL0({ sessionId: n.sessionId, teamId: n.teamId, agentId: n.agentId, userId: n.userId, rounds: n.rounds, key: `capture:${n.deviceId}:${n.streamId}:${n.turnId}:${n.roundTotal}` });
+      await this.moveTurn(n);
       store.markNoticeSent(n);
       return true;
     }, { skip });
@@ -1063,6 +1092,7 @@ export class DeviceCaptureService {
       ? await this.d.checkTask({ sessionId: turn.sessionId, userId: turn.userId, endedAt: turn.endedAt, claim: turn.taskClaim, kind: turn.taskClaimKind })
       : { taskId: null, teamId: null, refused: turn.taskClaimKind === "id" };
     const who = await this.identityOf(turn.userId, checked.taskId ? checked.teamId : null);
+    await this.moveTurn(turn);
     this.d.store.setTaskAndTeam(turn, checked.taskId, who.teamId);
     return { refused: checked.refused };
   }
@@ -1119,6 +1149,7 @@ export class DeviceCaptureService {
       // Rows that cannot be opened stay so; the turn gets a mark of it and the turns behind it go on.
       log.warn(`device-capture: rows of a turn are unreadable device=${turn.deviceId} stream=${turn.streamId} turn=${turn.turnId}: ${(e as Error).name}`);
       const item: TimelineItem = { id: "s0.0", type: "error", ts: turn.endedAt, status: "unreadable", text: "unreadable request" };
+      await this.moveTurn(turn);
       store.setTimeline(turn, [item]);
       return 1;
     }
@@ -1132,6 +1163,8 @@ export class DeviceCaptureService {
     // agy answers the calls of a turn's last reply in the next turn's first request: fill them into the turn before.
     const before = turn.tool === "agy" ? store.previousTurnOfKey(turn) : null;
     const filled = before ? await fillPendingFromNextTurn(store.itemsOf(before), rows) : null;
+    await this.moveTurn(turn);
+    if (before && filled) await this.moveTurn(before);
     store.setTimeline(turn, [...built.items, ...this.gapItems(turn, rows)], before && filled ? { turn: before, items: filled } : undefined);
     return built.failed;
   }
@@ -1258,6 +1291,7 @@ export class DeviceCaptureService {
     const total = messages.filter((m) => m.role === "user").length;
     // A late reply that reopened the turn meanwhile leaves it pending: the next pass writes it with the reply.
     // The rounds this write adds are queued for L1 in the same step as the turn's state, and told to the pipeline afterwards in turn order.
+    await this.moveTurn(turn);
     return store.setL0(turn, ids, total, { stale, notice: this.d.afterL0 ? { teamId: identity.teamId, agentId: identity.agentId } : undefined });
   }
 
@@ -1322,6 +1356,7 @@ export class DeviceCaptureService {
               // Health was good and the connection broke: this turn may be the cause.
               if (r.outcome === "broken") return this.countTry(turn, "broke", why, size, part - 1);
               // Langfuse is down or the keys are wrong: nothing is lost, the turn waits, no try is counted, and the stream waits with it.
+              await this.moveTurn(turn);
               store.deferLangfuse(turn, next);
               log.warn(`device-capture: Langfuse export waits (${why})`);
               return `Langfuse unavailable: ${why}`;
@@ -1333,6 +1368,7 @@ export class DeviceCaptureService {
           // Rows that cannot be opened stay unreadable: it counts like a refusal.
           return this.countTry(turn, "refused", `unreadable: ${(e as Error).name}`, size, part);
         }
+        await this.moveTurn(turn);
         store.setLangfuseDone(turn);
         return true;
       };
@@ -1361,7 +1397,8 @@ export class DeviceCaptureService {
    * Counts one try of a turn: a refusal or a broken connection. The last one ends the turn in place (true), so the turns behind
    * it go on; before that it blocks its stream. A refused turn is due again at once, a broken one after a wait that doubles.
    */
-  private countTry(turn: TurnRecord, how: "refused" | "broke", why: string, size: number, partsUp: number): boolean | string {
+  private async countTry(turn: TurnRecord, how: "refused" | "broke", why: string, size: number, partsUp: number): Promise<boolean | string> {
+    await this.moveTurn(turn);
     const tries = this.d.store.addLangfuseTry(turn);
     const what = how === "refused" ? "refused" : "broke the connection for";
     if (tries >= LANGFUSE_MAX_TRIES) {

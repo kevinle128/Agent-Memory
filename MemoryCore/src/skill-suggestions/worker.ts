@@ -74,6 +74,7 @@ export class SkillSuggestionWorker {
 
   start(): void {
     this.store.init();
+    this.store.carryStart();
     this.startedAt = this.store.startedAt(this.o.now());
     this.store.recover();
     this.o.capture.onTurnsChanged = (turns) => this.store.noteTurns(turns, this.o.now(), this.o.idleMs);
@@ -159,6 +160,10 @@ export async function itemsByTeam(capture: Pick<DeviceCaptureStore, "itemsOf">, 
 /** Starts the search when `memory.skillSuggestions.enabled` is on. Off: no table, no state row and no run. */
 export function startSkillSuggestions(enabled: boolean, o: SkillSuggestionOptions): SkillSuggestionWorker | null {
   if (!enabled) return null;
+  if (!o.capture.mayKeep("skill_suggestion_start")) {
+    o.log.warn("skill-suggestions: not started: the capture sessions file is off and the history file has no tables of the search");
+    return null;
+  }
   const worker = new SkillSuggestionWorker(o);
   worker.start();
   return worker;

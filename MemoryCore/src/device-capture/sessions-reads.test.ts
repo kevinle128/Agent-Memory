@@ -1,0 +1,174 @@
+/** Lists and rows over two capture files give what one file gives that holds the newest copy of each turn only. */
+
+import { createHash, randomBytes } from "node:crypto";
+import { afterEach, describe, expect, it } from "vitest";
+import { READ_ALL } from "./read-access.js";
+import type { CaptureRow, TurnRecord } from "./store.js";
+import { AGENT, batch, DEV, exchanges, mark, rig, rowFixtures, sha, STREAM, type Rig } from "./sessions-test-support.js";
+
+const rigs: Rig[] = [];
+const make = () => (rigs.push(rig()), rigs.at(-1)!);
+afterEach(() => {
+  for (const r of rigs.splice(0)) r.remove();
+});
+
+const blob = Buffer.from("patch of a file in the working tree");
+const blobRef = { sha256: createHash("sha256").update(blob).digest("hex"), size: blob.length, total: 1 };
+const git = { pane: AGENT, tree_hash: sha("tree"), changes: { repos: [{ path: ".", diff: blobRef, untracked: [] }] } };
+const inSession = (turnId: string, endSeq: number, session: string) => ({ ...mark(turnId, endSeq), session_id: session });
+
+/** Three periods that leave turns in both files, moved turns and stale copies, over two sessions. */
+async function upload(h: Rig, switches: boolean[]) {
+  h.open(switches[0]!);
+  await h.frame(2, { stream_id: STREAM, seq: 3, upload_id: blobRef.sha256, sha256: blobRef.sha256, total: 1, index: 0, data: blob.toString("base64") });
+  const asked = exchanges(1).slice(0, 2);
+  await h.send(batch(asked, [{ ...mark("t1", 2), git }]));
+  await h.send(batch(exchanges(3, 1), [inSession("t2", 5, "session-2")]));
+  await h.send(batch(exchanges(6), [mark("t3", 8)]));
+  h.open(switches[1]!);
+  // The late reply moves t1; t4 and t5 are new.
+  await h.send(batch([{ ...exchanges(1)[2]!, seq: 9 }]));
+  await h.send(batch(exchanges(10), [mark("t4", 12)]));
+  await h.send(batch(exchanges(13), [inSession("t5", 15, "session-2")]));
+  h.open(switches[2]!);
+  await h.send(batch(exchanges(16), [mark("t6", 18)]));
+  // A late mark takes rows from t3, which moves, and t7 itself is new.
+  await h.send(batch(exchanges(19), [mark("t7", 7)]));
+  await h.drain();
+}
+
+const plain = (turns: TurnRecord[]) => turns.map(({ rev: _rev, ...t }) => t);
+
+/** Every list of the owner, in small pages. */
+async function lists(h: Rig) {
+  const { service, store } = h;
+  const user = DEV.userId;
+  const pages = async <T>(page: (offset: number) => Promise<{ items: T[]; next: number | null }>) => {
+    const out: { items: T[]; next: number | null }[] = [];
+    for (let offset: number | null = 0; offset !== null; offset = out.at(-1)!.next) out.push(await page(offset));
+    return out;
+  };
+  return {
+    history: await pages(async (offset) => {
+      const p = await service.history(user, READ_ALL, { limit: 2, offset });
+      return { items: p.turns, next: p.next_offset };
+    }),
+    exported: await pages(async (offset) => {
+      const p = await service.exportAll(user, READ_ALL, { offset, maxBytes: 2_000 });
+      return { items: p.lines, next: p.next_offset };
+    }),
+    turnsOf: [0, 2, 4, 6].map((offset) => plain(store.turnsOf(user, 2, offset, { scope: READ_ALL }))),
+    sessionTurns: ["session-1", "session-2"].map((s) => plain(store.sessionTurns(user, s, 0, Number.MAX_SAFE_INTEGER))),
+    teamSessionTurns: ["session-1", "session-2"].map((s) => plain(store.teamSessionTurns(user, "team-1", s))),
+    firstEnd: ["session-1", "session-2"].map((s) => store.firstSessionTurnEnd(user, s, Number.MAX_SAFE_INTEGER)),
+    teams: store.teamIdsOf(user),
+    oldest: service.oldestTurnAt(user, READ_ALL),
+    slice: service.gitBlobSlice(user, READ_ALL, { turnId: "t1", sha256: blobRef.sha256, offset: 6, length: 9 }),
+  };
+}
+
+describe("the lists over two capture files", () => {
+  it("give the pages that one file with only the newest copies gives", async () => {
+    const one = make();
+    await upload(one, [false, false, false]);
+    const two = make();
+    await upload(two, [false, true, false]);
+    // The case holds stale copies: some turn has a copy in each file.
+    const copies = (file: string) => two.query<{ turn_id: string }>(file, "SELECT turn_id FROM device_capture_turns").map((t) => t.turn_id);
+    expect(copies(two.old).filter((id) => copies(two.sessions).includes(id))).not.toEqual([]);
+    expect(await lists(two)).toEqual(await lists(one));
+  });
+});
+
+/** The fixtures of every tool as one turn of its own key each, with numbers in the order of the list. */
+function numbered(): { rows: CaptureRow[]; from: number; agent: string }[] {
+  let seq = 1;
+  return rowFixtures.map(([, rows], i) => {
+    const agent = `fx-${i}`;
+    const out = rows.map((r) => ({ ...r, seq: seq++, agent, pid: null }));
+    return { rows: out, from: out[0]!.seq, agent };
+  });
+}
+
+describe("the rows of a turn", () => {
+  it.each([
+    ["from the history file", (turns: CaptureRow[][]) => [turns.flat(), [] as CaptureRow[]]],
+    ["from the sessions file", (turns: CaptureRow[][]) => [[] as CaptureRow[], turns.flat()]],
+    ["from both files", (turns: CaptureRow[][]) => [turns.flatMap((t) => t.slice(0, Math.ceil(t.length / 2))), turns.flatMap((t) => t.slice(Math.ceil(t.length / 2)))]],
+  ])("read %s as they were sent", async (_name, split) => {
+    const h = make();
+    const turns = numbered();
+    // Numbers must arrive in order, so the half of a turn that goes first takes the lower numbers.
+    let seq = 1;
+    const [first, second] = split(turns.map((t) => t.rows)).map((rows) => rows.map((r) => ({ ...r, seq: seq++ })));
+    const marks = turns.map((t) => ({ ...mark(t.agent, Math.max(...[...first!, ...second!].filter((r) => r.agent === t.agent).map((r) => r.seq)), t.agent), tool: t.rows[0]!.tool as "claude" }));
+    h.open(false);
+    // The marks come with the first rows, so a turn is complete when its last row arrives.
+    if (first!.length > 0) await h.send(batch(first!, second!.length === 0 ? marks : []));
+    h.open(true);
+    if (second!.length > 0) await h.send(batch(second!, marks));
+    // Each file holds its part, so the read below is of the files that the case names.
+    const stored = (file: string) => h.query<{ n: number }>(file, "SELECT COUNT(*) AS n FROM device_capture_rows")[0]?.n ?? 0;
+    expect([stored(h.old), stored(h.sessions)]).toEqual([first!.length, second!.length]);
+    const exported = await h.service.exportAll(DEV.userId, READ_ALL, { offset: 0 });
+    const read = exported.lines.flatMap((line) => (JSON.parse(line) as { rows: CaptureRow[] }).rows);
+    const hash = (rows: CaptureRow[]) => rows.map((r) => sha(JSON.stringify(r))).sort();
+    expect(hash(read)).toEqual(hash([...first!, ...second!]));
+
+    const one = make();
+    one.open(false);
+    await one.send(batch([...first!, ...second!], marks));
+    await one.drain();
+    await h.drain();
+    const timelines = (r: Rig) => turns.map((t) => r.store.itemsOf(r.store.turnOfKey({ deviceId: DEV.deviceId, streamId: STREAM, turnId: t.agent, agentKey: t.agent } as never)!));
+    expect(timelines(one).some((items) => items.length > 0)).toBe(true);
+    expect(timelines(h)).toEqual(timelines(one));
+  });
+});
+
+const MiB = 1024 * 1024;
+
+describe("a read of the history file above the size of one step", () => {
+  it("gives at most 4 MiB of a git blob at once", async () => {
+    const h = make();
+    h.open(false);
+    // A part holds 192 KiB, so its base64 text is at the limit of a part.
+    const large = randomBytes(5 * MiB);
+    const PART = 192 * 1024;
+    const ref = { sha256: createHash("sha256").update(large).digest("hex"), size: large.length, total: Math.ceil(large.length / PART) };
+    for (let index = 0; index < ref.total; index++) {
+      await h.frame(2, { stream_id: STREAM, seq: 3, upload_id: ref.sha256, sha256: ref.sha256, total: ref.total, index, data: large.subarray(index * PART, (index + 1) * PART).toString("base64") });
+    }
+    await h.send(batch(exchanges(1).slice(0, 2), [{ ...mark("t1", 2), git: { ...git, changes: { repos: [{ path: ".", diff: ref, untracked: [] }] } } }]));
+    h.open(true);
+    const slice = h.service.gitBlobSlice(DEV.userId, READ_ALL, { turnId: "t1", sha256: ref.sha256, offset: 1, length: ref.size })!;
+    expect(slice.length).toBe(4 * MiB);
+    expect(Buffer.from(slice.data, "base64").equals(large.subarray(1, 1 + 4 * MiB))).toBe(true);
+  });
+
+  it("reads the rows of a turn in steps of at most 4 MB", async () => {
+    const h = make();
+    h.open(false);
+    // Nine rows of about 600 KiB each as they are stored: six fit in a step of 4 MiB. A batch takes one of them.
+    const rows = exchanges(1, 3).map((r) => ({ ...r, raw: randomBytes(600 * 1024).toString("base64") }));
+    for (const [i, row] of rows.entries()) await h.send(batch([row], i === rows.length - 1 ? [mark("big", rows.length)] : []));
+    h.open(true);
+    const db = h.store.connection();
+    const prepare = db.prepare.bind(db);
+    let bodies = 0;
+    db.prepare = ((sql: string) => {
+      const statement = prepare(sql);
+      if (sql.startsWith("SELECT body FROM other.device_capture_rows")) {
+        const get = statement.get.bind(statement);
+        statement.get = ((...args: never[]) => (bodies++, get(...args))) as typeof statement.get;
+      }
+      return statement;
+    }) as typeof db.prepare;
+    const turn = h.store.turnOfKey({ deviceId: DEV.deviceId, streamId: STREAM, turnId: "big", agentKey: AGENT } as never)!;
+    const reading = h.store.rowsOfTurn(turn, turn.startSeq);
+    // What ran before the call gave the process back is the first step.
+    expect(bodies).toBe(6);
+    expect(await reading).toHaveLength(rows.length);
+    expect(bodies).toBe(rows.length);
+  });
+});

@@ -6,16 +6,18 @@ import path from "node:path";
 import { DeviceCaptureService, type CaptureBatch, type CaptureRow, type CaptureTurnMark, type L0Sink } from "../device-capture/service.js";
 import { DeviceCaptureStore } from "../device-capture/store.js";
 import { httpRequest, httpResponse, sse } from "../device-capture/test-support.js";
+import { SkillSuggestionStore } from "./store.js";
 import { startSkillSuggestions, type DueSession } from "./worker.js";
 
 export const T0 = Date.parse("2026-12-20T04:00:00Z");
 export const IDLE_MS = 600_000;
 export const USER = { deviceId: "dev-a", userId: "user-a" };
 
-export function setup() {
-  const dir = mkdtempSync(path.join(tmpdir(), "ss-"));
+/** `dir` opens an earlier folder again, as a restart of Core does; `sessionsFile` sets the switch of the second capture file. */
+export function setup(o: { dir?: string; sessionsFile?: boolean } = {}) {
+  const dir = o.dir ?? mkdtempSync(path.join(tmpdir(), "ss-"));
   const file = path.join(dir, "metadata.db");
-  const store = new DeviceCaptureStore(file);
+  const store = new DeviceCaptureStore(file, { sessionsFile: o.sessionsFile });
   store.init();
   const clock = { now: T0 };
   /** Sessions whose history cannot be written, and users with no team. */
@@ -59,7 +61,11 @@ export function setup() {
   const h: { handler: (s: DueSession) => Promise<void> } = {
     handler: async (s) => void runs.push(s),
   };
-  const start = () => startSkillSuggestions(true, { capture: store, idleMs: IDLE_MS, run: (s) => h.handler(s), now: () => clock.now, log: { warn: (m) => logs.push(m) } })!;
+  const start = () => {
+    // As on an install where the search ran before: with the switch off, the history file gets no new table.
+    new SkillSuggestionStore(store.connection()).init();
+    return startSkillSuggestions(true, { capture: store, idleMs: IDLE_MS, run: (s) => h.handler(s), now: () => clock.now, log: { warn: (m) => logs.push(m) } })!;
+  };
   const state = (sessionId: string) =>
     store.connection().prepare("SELECT * FROM skill_suggestion_sessions WHERE session_id = ?").get(sessionId) as
       | { user_id: string; status: string; reason: string; tries: number; next_at: number; first_turn_end: number; last_turn_end: number; covered_turn_end: number | null }
