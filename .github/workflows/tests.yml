@@ -1,0 +1,113 @@
+name: Tests
+
+on:
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+# Cancel previous runs for the same PR / branch
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: Core tests (${{ matrix.shard }}/4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    defaults:
+      run:
+        working-directory: MemoryCore
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      # npm 10 cannot install this tree; see pr-ci.yml.
+      - name: Use npm 11
+        run: npm install -g npm@11.21.3
+      - name: Install
+        run: npm install --ignore-scripts
+      - name: Test
+        run: npx vitest run --shard=${{ matrix.shard }}/4 --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/report.json"
+      - name: Summary
+        if: always()
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/test-summary.sh" "$RUNNER_TEMP/report.json" "Core tests (${{ matrix.shard }}/4)"
+
+  panel:
+    name: Panel tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: MemoryPanel
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      # Some tests load the web app, so its dependencies are needed too.
+      - name: Install
+        run: |
+          npm ci
+          cd web && npm ci
+      - name: Test
+        run: npx vitest run --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/report.json"
+      - name: Summary
+        if: always()
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/test-summary.sh" "$RUNNER_TEMP/report.json" "Panel tests"
+
+  proxy:
+    name: Proxy tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: MemoryProxy
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - name: Install
+        run: npm ci
+      - name: Test
+        run: npx vitest run --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/report.json"
+      - name: Summary
+        if: always()
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/test-summary.sh" "$RUNNER_TEMP/report.json" "Proxy tests"
+
+  knowledge:
+    name: Knowledge tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: MemoryKnowledge
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      # pnpm 10 reads the list of allowed build scripts from package.json; better-sqlite3 needs its script.
+      - name: Install
+        run: npx -y pnpm@10.34.10 install --ignore-workspace
+      - name: Test
+        run: npx vitest run --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/report.json"
+      - name: Summary
+        if: always()
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/test-summary.sh" "$RUNNER_TEMP/report.json" "Knowledge tests"

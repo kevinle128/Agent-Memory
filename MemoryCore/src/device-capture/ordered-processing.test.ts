@@ -275,11 +275,14 @@ describe("ordered processing of a stream", () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
     h.service.startRetention();
     await vi.advanceTimersByTimeAsync(60_000);
-    await vi.waitFor(() => expect(h.l0.size).toBe(60));
-    expect(h.keys).toHaveLength(30);
-    expect(h.store.blockCount()).toBe(0);
+    // The turns are written one by one and counted by a later step of the same tick, which can take longer than 1 second.
+    await vi.waitFor(() => {
+      expect(h.l0.size).toBe(60);
+      expect(h.keys).toHaveLength(30);
+      expect(h.store.blockCount()).toBe(0);
+    }, { timeout: 30_000 });
     h.close();
-  });
+  }, 60_000);
 });
 
 describe("Langfuse in order", () => {
