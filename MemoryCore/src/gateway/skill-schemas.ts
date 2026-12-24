@@ -695,6 +695,9 @@ const usageEventSchema = z.object({
     if (reason) ctx.addIssue({ code: z.ZodIssueCode.custom, message: reason });
   }),
   content_hash: z.string().regex(/^[0-9a-fA-F]{64}$/, "content_hash must be 64 hex characters").optional(),
+  // Hash of the whole used folder, and the team of the session. With a team, the reply answers the event.
+  folder_hash: z.string().regex(/^[0-9a-fA-F]{64}$/, "folder_hash must be 64 hex characters").optional(),
+  team_id: z.string().min(1).max(128).optional(),
   used_at_ms: z.number().int().nonnegative().optional(),
   agent_id: usageKeySchema,
   turn_id: usageKeySchema,
@@ -708,6 +711,9 @@ export const usageRecordSchema = z.object({
 
 export const usageListSchema = z.object({
   user_key: z.string().min(1).max(512),
+  // Another person's uses: only for an admin of the team, and only the uses of that team.
+  owner_user_id: z.string().min(1).max(128).optional(),
+  team_id: z.string().min(1).max(128).optional(),
   machine_id: MACHINE_ID.optional(),
   harness: z.enum(LOCAL_SKILL_HARNESSES).optional(),
   skill_name: z.string().optional().superRefine((value, ctx) => {
@@ -731,3 +737,51 @@ export const forceArchiveRequestSchema = z.object({
   task_id: z.string().optional(),
 });
 export type ForceArchiveRequest = z.infer<typeof forceArchiveRequestSchema>;
+
+// ─── Copies synced from a machine ────────────────────────────────────
+
+const relativeFolderPath = z.string().superRefine((value, ctx) => {
+  const reason = relativeSkillPathError(value);
+  if (reason) ctx.addIssue({ code: z.ZodIssueCode.custom, message: reason });
+});
+const sourceText = z.string().min(1).max(512).regex(/^[^\p{C}]+$/u, "must not contain control characters").optional();
+
+export const skillSyncSendSchema = z.object({
+  user_key: z.string().min(1).max(512),
+  team_id: z.string().min(1).max(128),
+  machine_id: MACHINE_ID,
+  harness: z.enum(LOCAL_SKILL_HARNESSES),
+  root_kind: z.string().regex(/^[a-z0-9_]{1,64}$/, "root_kind must be a short label"),
+  relative_path: relativeFolderPath,
+  // Project skill.
+  git_remote: sourceText,
+  repo_path: sourceText,
+  // Third-party plugin skill.
+  marketplace: sourceText,
+  plugin: sourceText,
+  skill_path: sourceText,
+  folder_hash: z.string().regex(/^[0-9a-fA-F]{64}$/, "folder_hash must be 64 hex characters").optional(),
+  files: z.array(teamCatalogFileSchema).min(1).max(SKILL_COPY_MAX_FILES).optional(),
+  reason: z.enum(SKILL_COPY_SEND_REASONS).optional(),
+  reason_path: relativeFolderPath.optional(),
+}).strict()
+  .refine((v) => (v.files === undefined) !== (v.reason === undefined), { message: "provide exactly one of files or reason" })
+  .refine((v) => v.files === undefined || v.folder_hash !== undefined, { message: "files need folder_hash" })
+  .refine((v) => v.reason_path === undefined || v.reason === "secret_found", { message: "reason_path belongs to secret_found" })
+  .refine((v) => (v.git_remote === undefined) === (v.repo_path === undefined), { message: "git_remote and repo_path come together" })
+  .refine((v) => new Set([v.marketplace === undefined, v.plugin === undefined, v.skill_path === undefined]).size === 1, {
+    message: "marketplace, plugin and skill_path come together",
+  });
+
+export const skillSyncListSchema = z.object({
+  user_key: z.string().min(1).max(512),
+  team_id: z.string().min(1).max(128),
+  owner_user_id: z.string().min(1).max(128),
+}).strict();
+
+/** One synced copy, for `sync/stop` and `sync/allow`. */
+export const skillSyncCopySchema = z.object({
+  user_key: z.string().min(1).max(512),
+  team_id: z.string().min(1).max(128),
+  skill_id: z.string().min(1).max(64),
+}).strict();

@@ -11,6 +11,7 @@
  *   - 一期 allow-only 模型。
  */
 
+import { SYNCED_ORIGIN } from "../../core/skill/types.js";
 import type { AssetEntity, TeamMemberEntity, AclEntity, Permission } from "../types.js";
 
 export interface PermCheckLogger {
@@ -154,8 +155,10 @@ export function roleDefaultCovers(role: TeamMemberEntity["role"], action: Permis
  */
 export function canBindAsset(
   agent: Pick<import("../types.js").AgentEntity, "team_id" | "owner_user_id">,
-  asset: Pick<AssetEntity, "visibility" | "team_id" | "owner_user_id">,
+  asset: Pick<AssetEntity, "visibility" | "team_id" | "owner_user_id" | "source_type">,
 ): boolean {
+  // A bound asset is selected for the agent, and a synced copy is left out of selection.
+  if (asset.source_type === SYNCED_ORIGIN) return false;
   switch (asset.visibility) {
     case "team":
       return asset.team_id === agent.team_id;

@@ -22,7 +22,7 @@ export function createSkillWorld() {
   const teams = new Map<string, string>();
   const members = new Map<string, { role: Role; status: 'active' | 'removed' }>();
   const agents = new Map<string, { team_id: string; owner_user_id: string }>();
-  const assets = new Map<string, { team_id: string; owner_user_id: string; visibility: Visibility }>();
+  const assets = new Map<string, { team_id: string; owner_user_id: string; visibility: Visibility; source_type?: string }>();
   const grants = new Set<string>();
   const skills = new Map<string, FakeSkill>();
   /** Every call to Core, in order: meta actions by name, skill actions with a `skill:` prefix. */
@@ -111,6 +111,18 @@ export function createSkillWorld() {
     }
   }
 
+  /**
+   * Core answers a synced copy only to the `user_key` of its owner or of an admin of its team, and to every member
+   * for a shared copy. Otherwise the copy reads as an unknown id.
+   */
+  function closedCopy(skillId: string, userKey: unknown): boolean {
+    const asset = assets.get(skillId);
+    if (asset?.source_type !== 'machine_sync') return false;
+    const user = String(userKey ?? '').replace(/^key-/, '');
+    const role = activeRole(asset.team_id, user);
+    return !role || (role !== 'admin' && asset.visibility !== 'team' && asset.owner_user_id !== user);
+  }
+
   function skill(action: string, body: Record<string, unknown>) {
     calls.push(`skill:${action}`);
     skillBodies.push({ action, body });
@@ -122,6 +134,9 @@ export function createSkillWorld() {
       .filter((s) => !body.team_id || s.team_id === body.team_id)
       .filter((s) => !agentId || s.owner_agent_id === agentId)
       .filter((s) => !filters.name_prefix || s.name.startsWith(filters.name_prefix));
+    if (action !== 'proposals/list' && closedCopy(String(body.skill_id), body.user_key)) {
+      return failure(40401, 'SKILL_NOT_FOUND');
+    }
     switch (action) {
       case 'get': {
         const found = skills.get(String(body.skill_id));
@@ -165,6 +180,11 @@ export function createSkillWorld() {
       const agent = agents.get(agentId)!;
       skills.set(skill_id, { skill_id, team_id: agent.team_id, owner_agent_id: agentId, name });
       if (visibility) assets.set(skill_id, { team_id: agent.team_id, owner_user_id: agent.owner_user_id, visibility });
+    },
+    /** A copy synced from a machine: no owner agent, and an asset of the user who sent it that names the sync. */
+    addSyncedSkill(skill_id: string, team_id: string, owner_user_id: string, visibility: Visibility = 'private') {
+      skills.set(skill_id, { skill_id, team_id, owner_agent_id: '', name: skill_id });
+      assets.set(skill_id, { team_id, owner_user_id, visibility, source_type: 'machine_sync' });
     },
     grant(assetId: string, user: string, ...actions: string[]) {
       for (const action of actions) grants.add(`${assetId}|${user}|${action}`);

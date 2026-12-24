@@ -268,6 +268,10 @@ POST /api/v1/meta/agent/create
 | team-catalog/request/withdraw | 撤回变更请求 |
 | usage/record | 记录使用次数 |
 | usage/list | 使用统计列表 |
+| sync/send | 上传机器上用过的 skill 目录（私有副本），或上报无法同步的原因 |
+| sync/list | 查某人在一个团队里的同步副本（本人或团队管理员） |
+| sync/stop | 团队管理员删除同步副本的内容 |
+| sync/allow | 团队管理员允许该副本重新同步 |
 
 **错误**：未知 action 返回 `404 UNKNOWN_SKILL_ACTION`。
 

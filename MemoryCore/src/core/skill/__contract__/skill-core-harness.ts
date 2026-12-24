@@ -5,6 +5,7 @@
  */
 
 import { mkdtempSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -15,7 +16,7 @@ import { StorageAdapter } from "../../storage/adapter.js";
 import { SqliteSkillStore } from "../../store/sqlite/skill-store.js";
 import { SkillCore, type SkillCoreOptions } from "../skill-core.js";
 import { SkillResourceStore } from "../skill-resource-store.js";
-import { SkillVersioning } from "../skill-versioning.js";
+import { SkillVersioning, type SkillVersioningOptions } from "../skill-versioning.js";
 
 export const PROJECT_A = "aaaaaaaaaaaaaaaa";
 export const PROJECT_B = "bbbbbbbbbbbbbbbb";
@@ -28,21 +29,30 @@ export function skillMd(name: string, body = "Do the thing."): string {
 export interface SkillHarness {
   core: SkillCore;
   store: SqliteSkillStore;
+  resources: SkillResourceStore;
   db: DatabaseSync;
   setMode(mode: MemoryPromptMode): void;
   dispose(): void;
 }
 
 export function createSkillHarness(
-  opts: { mode?: MemoryPromptMode; coreOptions?: Partial<SkillCoreOptions> } = {},
+  opts: {
+    mode?: MemoryPromptMode;
+    coreOptions?: Partial<SkillCoreOptions>;
+    /** Above 0: the store has the vector table, as with embedding on. */
+    dimensions?: number;
+    onSkillCreated?: SkillVersioningOptions["onSkillCreated"];
+  } = {},
 ): SkillHarness {
   const dir = mkdtempSync(join(tmpdir(), "skill-harness-"));
-  const db = new DatabaseSync(join(dir, "skills.db"));
-  const store = new SqliteSkillStore({ db, dimensions: 0 });
+  const dimensions = opts.dimensions ?? 0;
+  const db = new DatabaseSync(join(dir, "skills.db"), { allowExtension: dimensions > 0 });
+  if (dimensions > 0) createRequire(import.meta.url)("sqlite-vec").load(db);
+  const store = new SqliteSkillStore({ db, dimensions });
   store.init();
   const storage = new StorageAdapter(new LocalStorageBackend(join(dir, "files")));
   const resources = new SkillResourceStore({ storage });
-  const versioning = new SkillVersioning({ store, resources, storage });
+  const versioning = new SkillVersioning({ store, resources, storage, onSkillCreated: opts.onSkillCreated });
   let mode: MemoryPromptMode = opts.mode ?? "code";
   const core = new SkillCore({
     store,
@@ -54,6 +64,7 @@ export function createSkillHarness(
   return {
     core,
     store,
+    resources,
     db,
     setMode: (m) => { mode = m; },
     dispose: () => {

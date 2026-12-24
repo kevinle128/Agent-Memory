@@ -26,6 +26,7 @@
 import { parseSkillFile, validateSkillFile } from "./skill-format.js";
 import { SkillApprovalRequiredError, SkillCoreError, type SkillCoreErrorCode } from "./skill-errors.js";
 import {
+  assertNotSyncedCopy,
   SkillChangeService,
   type ChangePlacement,
   type SubmitResult,
@@ -49,6 +50,26 @@ import {
   type LocalSkillUsageEventWrite,
   type LocalSkillUsageRow,
 } from "./local-skill-usage.js";
+import {
+  answerSyncedFolder,
+  findServedForStoppedUse,
+  asSkillSyncStore,
+  assertRemovableCopy,
+  listSyncedSkills,
+  ownedBy,
+  receiveSyncedFolder,
+  type SkillOwnerLookup,
+  type SyncedCopyAssets,
+  reportUnsyncedFolder,
+  SkillSyncError,
+  type ReceiveSyncedSkillInput,
+  type ReceiveSyncedSkillResult,
+  type SkillSyncAnswer,
+  type SkillSyncStore,
+  type SyncedSkillView,
+} from "./skill-sync.js";
+import { obsLogger } from "../report/obs-logger.js";
+import { SYNCED_ORIGIN } from "./types.js";
 import {
   asTeamCatalogStore,
   assertTeamCatalogPackage,
@@ -452,7 +473,7 @@ export class SkillCore {
   }
 
   async update(input: UpdateInput): Promise<Skill> {
-    const head = await this.requireHead(input.skill_id, input.team_id);
+    const head = await this.requireWritableHead(input.skill_id, input.team_id);
     if (input.agent_id) assertOwnerWrap(head, input.agent_id, input.team_id);
     assertVersionFreshWrap(head, input.expected_version);
 
@@ -476,7 +497,7 @@ export class SkillCore {
   }
 
   async patch(input: PatchInput): Promise<Skill> {
-    const head = await this.requireHead(input.skill_id, input.team_id);
+    const head = await this.requireWritableHead(input.skill_id, input.team_id);
     if (input.agent_id) assertOwnerWrap(head, input.agent_id, input.team_id);
     assertVersionFreshWrap(head, input.expected_version);
 
@@ -513,6 +534,13 @@ export class SkillCore {
     }
   }
 
+  /** The team of the synced copy with this id, or null. Reading it is not an access of the skill. */
+  async syncedCopyTeam(skillId: string): Promise<string | null> {
+    if (!asSkillSyncStore(this.store)) return null;
+    const [latest] = await this.store.listVersions(skillId, undefined, { limit: 1 });
+    return latest?.origin === SYNCED_ORIGIN ? latest.team_id : null;
+  }
+
   async delete(input: DeleteInput): Promise<{ skill_id: string; archived: boolean }> {
     // 语义：物理真删除（2026-07 变更，原为软删）。
     // - head 不存在（skill 不存在 / 已被删）→ SKILL_NOT_FOUND
@@ -525,7 +553,11 @@ export class SkillCore {
     if (input.agent_id) assertOwnerWrap(head, input.agent_id, input.team_id);
 
     // 物理删除所有版本 + 清 storage + 汇总上报 shark(-N)
-    const deleted = await this.versioning.deleteSkill(input.skill_id, input.team_id);
+    // A synced copy goes with its proposals, in the same transaction as its versions.
+    const sync = head.origin === SYNCED_ORIGIN ? asSkillSyncStore(this.store) : null;
+    const deleted = await this.versioning.deleteSkill(input.skill_id, input.team_id, sync
+      ? { removeRows: () => sync.removeSyncedSkill({ team_id: head.team_id, skill_id: input.skill_id }) }
+      : undefined);
 
     // fire-and-forget：asset 状态同步失败不回滚 delete
     // deleted > 0 才触发 —— 与 store.deleteAllVersions 语义对齐
@@ -539,7 +571,7 @@ export class SkillCore {
   }
 
   async writeFiles(input: WriteFilesInput): Promise<Skill> {
-    const head = await this.requireHead(input.skill_id, input.team_id);
+    const head = await this.requireWritableHead(input.skill_id, input.team_id);
     if (input.agent_id) assertOwnerWrap(head, input.agent_id, input.team_id);
     assertVersionFreshWrap(head, input.expected_version);
 
@@ -563,7 +595,7 @@ export class SkillCore {
   }
 
   async removeFiles(input: RemoveFilesInput): Promise<Skill> {
-    const head = await this.requireHead(input.skill_id, input.team_id);
+    const head = await this.requireWritableHead(input.skill_id, input.team_id);
     if (input.agent_id) assertOwnerWrap(head, input.agent_id, input.team_id);
     assertVersionFreshWrap(head, input.expected_version);
 
@@ -948,6 +980,16 @@ export class SkillCore {
       throw new SkillCoreError("SKILL_FRONTMATTER_INVALID", (e as Error).message);
     }
     return file;
+  }
+
+  /**
+   * The head for a write request. A synced copy is refused here, before a change can wait as a proposal:
+   * a proposal from a write request would make an open proposal of the copy stale.
+   */
+  private async requireWritableHead(skillId: string, teamId?: string): Promise<Skill> {
+    const head = await this.requireHead(skillId, teamId);
+    assertNotSyncedCopy(head);
+    return head;
   }
 
   private async requireHead(skillId: string, teamId?: string): Promise<Skill> {
@@ -1511,19 +1553,47 @@ export class SkillCore {
     return { version, files: await this.readCatalogFiles(found.item_id, found.version, metas) };
   }
 
-  recordLocalSkillUsage(input: {
+  async recordLocalSkillUsage(input: {
     user_id: string;
     events: Array<Omit<LocalSkillUsageEventWrite, "used_at_ms" | "root_kind" | "relative_path" | "content_hash"> & {
       used_at_ms?: number;
       root_kind?: string | null;
       relative_path?: string | null;
       content_hash?: string | null;
+      /** A team that the caller checked: the user is an active member of it. */
+      team_id?: string | null;
+      folder_hash?: string | null;
     }>;
-  }): { recorded: number; duplicates: number } {
+  }, ownerOf: SkillOwnerLookup): Promise<{ recorded: number; duplicates: number; answers: Array<SkillSyncAnswer | null> }> {
     const store = asLocalSkillUsageStore(this.store);
     if (!store) throw new Error("LOCAL_SKILL_USAGE_UNSUPPORTED");
+    const sync = asSkillSyncStore(this.store);
+    // Owners are read before the insert: a failed read then stores nothing, and the plugin can send the
+    // batch again. Nothing waits after this, so a stop cannot come between the read and the write of a binding.
+    const owned = await ownedBy(ownerOf, input.user_id, input.events.flatMap((event) =>
+      sync && event.team_id && event.folder_hash
+        ? sync.findSyncedVersions({ team_id: event.team_id, folder_hash: event.folder_hash }).map((v) => v.skill_id)
+        : []));
+    const folderKey = (event: (typeof input.events)[number]) =>
+      sync && event.team_id && event.folder_hash && event.root_kind && event.relative_path
+        ? {
+            team_id: event.team_id, user_id: input.user_id, machine_id: event.machine_id, harness: event.harness,
+            root_kind: event.root_kind, relative_path: event.relative_path,
+          }
+        : null;
+    // Only a content that a stop holds needs a search of the server's own skills. Undefined: it failed.
+    const served = await Promise.all(input.events.map(async (event) => {
+      const key = folderKey(event);
+      if (!key) return null;
+      try {
+        return await findServedForStoppedUse(this, sync!, key, event.folder_hash!, event.skill_name);
+      } catch (e) {
+        obsLogger.warn("skill.usage.answer_failed", { team_id: key.team_id, error: (e as Error).name });
+        return undefined;
+      }
+    }));
     const now = this.now();
-    return store.recordLocalSkillUsage({
+    const saved = store.recordLocalSkillUsage({
       user_id: input.user_id,
       events: input.events.map((event) => ({
         event_id: event.event_id,
@@ -1535,11 +1605,131 @@ export class SkillCore {
         relative_path: event.relative_path ?? null,
         content_hash: event.content_hash ?? null,
         used_at_ms: event.used_at_ms ?? now,
+        team_id: event.team_id ?? null,
         agent_id: event.agent_id,
         turn_id: event.turn_id,
         call_id: event.call_id,
       })),
     });
+    // Answered after the insert and for a duplicate too: a plugin that lost the reply sends the event again.
+    const answers = input.events.map((event, i) => {
+      const key = folderKey(event);
+      const link = served[i];
+      if (!key || link === undefined) return null;
+      try {
+        return answerSyncedFolder(sync!, key, event.folder_hash!, owned, link);
+      } catch (e) {
+        // The events are stored. A failed call would tell the plugin that nothing was.
+        obsLogger.warn("skill.usage.answer_failed", { team_id: key.team_id, error: (e as Error).name });
+        return null;
+      }
+    });
+    return { ...saved, answers };
+  }
+
+  // ───────────────────────────────────────────────────────────────────
+  //  Copies synced from a machine. Writes run one at a time: two sends of one content make one copy.
+  // ───────────────────────────────────────────────────────────────────
+
+  async receiveSyncedSkill(
+    input: Omit<ReceiveSyncedSkillInput, "files"> & { files: TeamCatalogSourceFile[] },
+    copies: SyncedCopyAssets,
+  ): Promise<ReceiveSyncedSkillResult> {
+    const store = this.requireSkillSyncStore();
+    const files = await this.loadCatalogPackage("skill", { files: input.files });
+    return this.serializeCatalogWrite(async () => {
+      const owned = await copies.listOf(input.team_id, input.user_id);
+      await this.sweepRemovedCopyFiles(store, input.team_id, owned.map((c) => c.skill_id));
+      try {
+        return await receiveSyncedFolder(this, store, { ...input, files }, copies.ownerOf);
+      } catch (e) {
+        if (e instanceof SkillSyncError) throw e;
+        toCoreError(e);
+      }
+    });
+  }
+
+  reportUnsyncedSkill(input: Parameters<typeof reportUnsyncedFolder>[1]): Promise<void> {
+    const store = this.requireSkillSyncStore();
+    return this.serializeCatalogWrite(async () => reportUnsyncedFolder(store, input));
+  }
+
+  listSyncedSkills(input: { team_id: string; user_id: string }, copies: SyncedCopyAssets): Promise<SyncedSkillView[]> {
+    return listSyncedSkills(this, this.requireSkillSyncStore(), input, copies);
+  }
+
+  /** Removes the content of a synced copy and keeps the stop record. Safe to repeat. */
+  stopSkillSync(input: { team_id: string; skill_id: string; admin_user_id: string }, copies: SyncedCopyAssets): Promise<void> {
+    const store = this.requireSkillSyncStore();
+    return this.serializeCatalogWrite(async () => {
+      const ownerId = await copies.ownerOf(input.skill_id);
+      const owned = ownerId ? await copies.listOf(input.team_id, ownerId) : [];
+      const ids = owned.map((c) => c.skill_id);
+      const asset = owned.find((c) => c.skill_id === input.skill_id);
+      if (await assertRemovableCopy(this, store, input.team_id, input.skill_id, asset)) {
+        await this.versioning.removeSyncedCopy(input.skill_id, input.team_id, () => store.removeSyncedSkill({
+          team_id: input.team_id,
+          skill_id: input.skill_id,
+          // A copy with no asset has no owner: only the folders bound to it are then stopped.
+          stop: { owner_user_id: ownerId ?? "", stopped_by: input.admin_user_id, stopped_at_ms: this.now() },
+        }));
+        ids.push(input.skill_id);
+      }
+      await this.sweepRemovedCopyFiles(store, input.team_id, ids);
+    });
+  }
+
+  /** Throws when the skill is the shared third-party copy, which no route removes. */
+  async assertDeletableSkill(
+    input: { skill_id: string; team_id?: string },
+    copiesOf: () => Promise<SyncedCopyAssets | undefined>,
+  ): Promise<void> {
+    const head = await this.store.getHead(input.skill_id, input.team_id);
+    if (head?.origin !== SYNCED_ORIGIN) return;
+    // A copy is made only through the metadata service, which holds the asset of the copy.
+    const copies = await copiesOf();
+    if (!copies) return;
+    const ownerId = await copies.ownerOf(input.skill_id);
+    const asset = ownerId ? (await copies.listOf(head.team_id!, ownerId)).find((c) => c.skill_id === input.skill_id) : undefined;
+    await assertRemovableCopy(this, this.requireSkillSyncStore(), head.team_id!, input.skill_id, asset);
+  }
+
+  /** Removes the stop record, so that the next use sends the folder again. */
+  allowSkillSync(input: { team_id: string; skill_id: string }): Promise<{ folders: number }> {
+    const store = this.requireSkillSyncStore();
+    return this.serializeCatalogWrite(async () => {
+      // Before the record goes: it is what names the directories that still have to be removed.
+      await this.sweepRemovedCopyFiles(store, input.team_id);
+      return { folders: store.allowSyncedSkill(input.team_id, input.skill_id) };
+    });
+  }
+
+  /**
+   * Removes the files of copies whose rows are gone. A copy with a stop record is named by that record.
+   * A copy with no folder is named only by its asset, so the asset goes after the files and a failure is tried again.
+   */
+  private async sweepRemovedCopyFiles(store: SkillSyncStore, teamId: string, assetIds: string[] = []): Promise<void> {
+    const gone = new Set<string>();
+    for (const id of assetIds) {
+      // A person can make an asset row with a chosen id, but not with the prefix of a skill id.
+      if (/^skl-[0-9A-Za-z]+$/.test(id) && !(await this.store.getHeadIncludingArchived(id))) gone.add(id);
+    }
+    for (const id of new Set([...gone, ...store.findSyncStops(teamId).map((stop) => stop.skill_id)])) {
+      if (!(await this.versioning.removeSkillFiles(id)) || !gone.has(id)) continue;
+      try { this.onSkillArchived?.({ skill_id: id, team_id: teamId }); }
+      catch { /* swallow */ }
+    }
+  }
+
+  private requireSkillSyncStore(): SkillSyncStore {
+    const store = asSkillSyncStore(this.store);
+    if (!store) throw new SkillSyncError("UNSUPPORTED", "skill sync requires the sqlite skill store");
+    return store;
+  }
+
+  /** The team catalog of the store, or null when the store keeps none. */
+  teamCatalogStore() {
+    return asTeamCatalogStore(this.store);
   }
 
   listLocalSkillUsage(input: ListLocalSkillUsageInput): LocalSkillUsageRow[] {

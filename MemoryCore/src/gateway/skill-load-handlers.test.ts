@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createSkillHarness, skillMd, type SkillHarness } from "../core/skill/__contract__/skill-core-harness.js";
 import { SkillResourceStore } from "../core/skill/skill-resource-store.js";
-import { teamCatalogFileKey } from "../core/skill/team-catalog.js";
+import { teamCatalogContentHash, teamCatalogFileKey } from "../core/skill/team-catalog.js";
 import { DeviceCaptureService } from "../device-capture/service.js";
 import { skillTextSha, type SkillLoad } from "../device-capture/skill-loads.js";
 import { DeviceCaptureStore } from "../device-capture/store.js";
@@ -144,6 +144,21 @@ describe("the skill and version of a load", () => {
     const { data } = await session("admin", "ana", s);
     const core = { kind: "core", skill_id: skill.id };
     expect(data.loads.map((l: any) => [l.skill, l.version])).toEqual([[core, 3], [core, 2], [{ kind: "unknown" }, "unknown"], [{ kind: "unknown" }, "unknown"]]);
+  });
+
+  it("is not a private synced copy that holds the same text", async () => {
+    const content = skillMd("alpha", "Mine.");
+    await h.core.receiveSyncedSkill({
+      user_id: "ana", team_id: "team-1", machine_id: "machine-a", harness: "claude", root_kind: "claude_user",
+      relative_path: "alpha/SKILL.md",
+      folder_hash: teamCatalogContentHash([{ path: "SKILL.md", bytes: Buffer.from(content), is_executable: false }]),
+      files: [{ path: "SKILL.md", content, encoding: "utf-8" }],
+    }, { ownerOf: async () => "ana", listOf: async () => [] });
+    const s = turn("ana", [load({ how: "read", sha256: skillTextSha(content) })]);
+
+    const { data } = await session("admin", "ana", s);
+
+    expect(data.loads.map((l: any) => l.skill)).toEqual([{ kind: "unknown" }]);
   });
 
   it("is the local skill of the same user, machine and home folder", async () => {

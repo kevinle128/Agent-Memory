@@ -448,6 +448,8 @@ sessions/<source>/<team-id>/<user-id>/<session-id>/subagents/<subagent-id>/<star
 
 **错误**：`40001`(参数/frontmatter 不一致)、`42201`(重名)、`42204`(重名且在另一范围/项目)、`42205`(项目 skill 缺合法 `project_hash`；`code` 模式下 extracted skill 缺项目)、`4291`(配额超限)、`50304`(skill_id 连续碰撞)。
 
+A copy synced from a machine cannot be forked: when `metadata.forked_from.skill_id` names one, the answer is `40001` with `data.error_code` `SKILL_SYNC_COPY_NOT_FORKABLE`.
+
 **范围与审计字段（可选，新增）**
 
 | 字段 | 类型 | 说明 |
@@ -462,7 +464,7 @@ sessions/<source>/<team-id>/<user-id>/<session-id>/subagents/<subagent-id>/<star
 
 > `update` / `patch` / `files/write` / `files/remove` 同样接受 `change_source`、`change_reason`、`change_summary`、`source_session_id`。
 > `code` 模式（实例 `promptMode`）：`origin=extracted` 必须是 `scope=project` 且 `project_hash` 合法；`chat` 模式不受此限。
-> 全局 skill 上 `change_source=extracted` 的修改**不产生新版本**，而是创建待审批提案，响应 `data` 为 `{ applied: false, skill_id, proposal }`（`code` 为 0）。
+> 全局 skill 上 `change_source=extracted` 的修改**不产生新版本**，而是创建待审批提案，响应 `data` 为 `{ applied: false, skill_id, proposal }`（`code` 为 0）。 A synced copy is the exception: the write is refused and no proposal is made (see the read rule of a synced copy below).
 
 **示例**
 
@@ -504,6 +506,8 @@ sessions/<source>/<team-id>/<user-id>/<session-id>/subagents/<subagent-id>/<star
 物理删除（**2026-07 变更，原为软删**）：删除全部版本 + 清 storage，级联清 meta_asset / ACL / agent 绑定。
 
 **请求体**：`skill_id`、`expected_version`、`team_id?` + id 字段。
+
+The shared copy of a third-party plugin skill (see `/v3/skill/sync/stop`) is not removed: `40001` with `data.error_code` `SKILL_SYNC_SHARED_COPY`. A personal synced copy is removed as any skill, with its proposals, and no stop record is kept. See the read rule of a synced copy below.
 
 **响应** `data`：`{ skill_id, archived: boolean }`，`archived` 语义为「删除成功」`deleted > 0`（**非归档状态**，真删也复用该字段）。
 
@@ -709,9 +713,58 @@ direct-trigger 手动归档一次会话切片（等价一次独立 skill 抽取�
 
 ### POST /v3/skill/usage/record
 
-Usage events of the caller, sent by the client. **Body:** `user_key`, `events` (1 to 200). Each event: `machine_id`, `harness`, `source`, `skill_name`, and optionally `event_id`, `root_kind`, `relative_path`, `content_hash`, `used_at_ms`, `agent_id`, `turn_id`, `call_id` (the agent, turn and tool call of the use; 1 to 256 characters). Any other field is refused.
+Usage events of the caller, sent by the client. **Body:** `user_key`, `events` (1 to 200). Each event: `machine_id`, `harness`, `source`, `skill_name`, and optionally `event_id`, `root_kind`, `relative_path`, `content_hash`, `folder_hash`, `team_id`, `used_at_ms`, `agent_id`, `turn_id`, `call_id` (the agent, turn and tool call of the use; 1 to 256 characters). Any other field is refused.
 
-**`data`:** `{ recorded, duplicates }`; an `event_id` that the user sent before is a duplicate.
+`folder_hash` is the team catalog content hash of the whole used folder (64 hex). `team_id` is the team of the session. Core stores `team_id` only when the user is an active member of that team; a system admin gets no pass.
+
+**`data`:** `{ recorded, duplicates }`; an `event_id` that the user sent before is a duplicate. When an event has a `team_id`, `data` also has `answers`: one entry for each event with a `team_id`, in event order. An entry is `"need"` (send the folder), `"have"` (Core holds this content), `"stopped"` (an admin removed the copy, see `/v3/skill/sync/stop`; send nothing), or `null` (no answer: not a member, or `folder_hash`, `root_kind` or `relative_path` is missing). A duplicate event is answered again.
+
+An answer with a 5xx code (`50001`, `50301`) means that nothing of the batch was stored, so the client can send it again. After the events are stored, a folder that cannot be answered gets `null` in `answers` and the call succeeds.
+
+### POST /v3/skill/usage/list
+
+**Body:** `user_key`, and optionally `machine_id`, `harness`, `skill_name`, `limit`, `owner_user_id`, `team_id`. Without `owner_user_id` the caller reads their own uses. Another person's uses need `team_id`, and the caller must be an admin of that team; only the uses stored with that team are returned.
+
+### POST /v3/skill/sync/send
+
+The machine of the owner sends a used skill folder. **Body:** `user_key`, `team_id`, `machine_id`, `harness`, `root_kind`, `relative_path`; for a project skill `git_remote` and `repo_path`; for a third-party plugin skill `marketplace`, `plugin` and `skill_path`. Then exactly one of:
+
+- `folder_hash` and `files`: 1 to 1000 entries `{ path, content, encoding: "utf-8" | "base64", is_executable? }` with `SKILL.md` at the root. One file is at most 5 MB and the folder at most 50 MB.
+- `reason`: why the folder cannot be sent (`not_found`, `too_large`, `too_many_files`, `secret_found`, `unreadable`, `not_a_skill`, `case_collision`), and for `secret_found` optionally `reason_path`. `folder_hash` is optional.
+
+**`data`:** `{ answer: "have" | "stopped", skill_id }` for files (`skill_id` is null when a team catalog skill already holds the folder; with `"stopped"` it names the removed copy), `{}` for a reason.
+
+**Errors:** 40301 `SKILL_SYNC_MEMBER_REQUIRED`; 40001 `SKILL_SYNC_HASH_MISMATCH`, `SKILL_SYNC_SECRET_FILE`, or an invalid body or package; 41301 too large.
+
+### POST /v3/skill/sync/list
+
+**Body:** `user_key`, `team_id`, `owner_user_id`. For that person or an admin of the team, else 40301 `SKILL_SYNC_READ_REFUSED`.
+
+**`data`:** `{ items }`. Each item: `skill_id`, `name`, `version`, `stopped` (`{ by, at_ms }` or null) and `folders`: `machine_id`, `harness`, `root_kind`, `relative_path`, `folder_hashes` (oldest first), `synced_version`, `present` (in the last inventory of the machine), `reason` (`{ code, path }` or null).
+
+There are three kinds of item:
+
+- A copy: `skill_id`, `name` and `version` are set, `stopped` is null. The list holds the copies that a folder of this person feeds, and then every other copy that this person owns in the team, with `folders: []`. A folder that gets a new skill name starts a new copy, so the old copy has no folder of this person.
+- A stopped copy: `skill_id` and `stopped` are set, `name` and `version` are null. It is given once, with the folders of this person that are bound to it, also when there are none.
+- A folder with no copy: `skill_id`, `name`, `version` and `stopped` are null, with one folder. The folder was never synced, or its copy is gone with no stop record (removed by `/v3/skill/delete`, or stopped and then allowed). With no `reason`, it waits for its next send.
+
+### POST /v3/skill/sync/stop, POST /v3/skill/sync/allow
+
+**Body:** `user_key`, `team_id`, `skill_id`. For an admin of the team only, else 40301 `SKILL_SYNC_ADMIN_REQUIRED`. `stop` removes the content of the copy (versions, files, search rows, proposals) and keeps the stop record and the recorded uses. `allow` removes the stop record; its `data` is `{ folders }`.
+
+The stop record holds the team, the owner, the copy id, the admin, the time and the folder hashes of the versions that the copy had. It holds no name, file or skill text. `folders` in the answer of `allow` counts the folders that are bound to the copy.
+
+`/v3/skill/usage/record` and `/v3/skill/sync/send` answer `"stopped"` in two cases. First, the folder is bound to a removed copy: this holds for any content and for every user whose folder is bound to it. Second, a folder of the copy's owner in the same team has one of the recorded hashes. The second case holds for every `root_kind`, also with `marketplace`, `plugin` and `skill_path`. It does not apply to a folder that is linked to a skill that the server already holds; at a use, which carries no files, that skill is found by the `skill_name` of the event or by the folder name. A folder that is stopped only by its hash gets no binding, so `/v3/skill/sync/list` does not show it. One `allow` removes the record of one copy; a hash that another stopped copy also had stays stopped until that copy is allowed too.
+
+Both work by `skill_id`, also for a copy with no folder. A second `stop` succeeds while the record is there. A file that fails to go is removed at a later `stop` or `send` for a copy of the same owner. A shared third-party copy is not removed; a copy with no folder that the team can see counts as shared.
+
+**Errors:** 40401 `SKILL_SYNC_NOT_FOUND`; 40001 `SKILL_SYNC_NOT_A_COPY`, `SKILL_SYNC_SHARED_COPY`.
+
+The content of a synced copy changes only from the machine of its owner, through `/v3/skill/sync/send`. For every caller that the read rule below lets see the copy, `update`, `patch`, `rollback`, `files/write` and `files/remove` on a synced copy answer `40001`. `update`, `patch`, `files/write` and `files/remove` do so for every `change_source`, also `extracted`, and make no proposal. `proposals/approve` answers `40001` to a caller that the read rule lets see the proposals of the copy. A proposal on a synced copy can still be made inside Core; a refused approve leaves it `pending`.
+
+**Read rule of a synced copy.** Every skill route that takes a `skill_id` or a `proposal_id` answers a synced copy only when the body has a `user_key` of its owner or of a current admin of its team; every current member of the team is also answered for a third-party copy. The routes are `get`, `versions`, `versions/diff`, `files/read`, `export`, `update`, `patch`, `delete`, `rollback`, `mark-template`, `files/write`, `files/remove`, `proposals/approve` and `proposals/reject`. Any other request, also with no `user_key` or with a system admin who is not an admin of the team, gets the answer of an unknown id. `user_id` in the body gives no access. The proposals of a third-party copy (`proposals/list`, `approve`, `reject`) are for the current admins of the team only; the member who sent the copy first gets the answer of an unknown id too. `proposals/list` leaves out the proposals of a copy that is closed to the key, with or without `skill_id` and `user_id`; `total` does not count them. The extraction skill tools answer `SKILL_NOT_FOUND` for every synced copy. A skill that is no synced copy is answered as before; its request needs no `user_key`.
+
+The server writes the asset record of a synced copy (`source_type` `machine_sync`) when it makes the copy and when it removes it; its visibility is private for a personal copy and team for a third-party copy. A caller cannot write it. `POST /v3/meta/asset/update` (every field, also with the stored value), `asset/delete`, `asset/touch-usage`, `acl/grant`, `acl/revoke`, and `asset/create` with that `source_type`, answer 403. `agent-fixed-asset/set` with a copy in the list answers 409 `asset_not_bindable`, and no agent holds a copy. A member who leaves the team loses access, and the copies stay on the server.
 
 ---
 
@@ -1343,6 +1396,8 @@ Deleting a task or a team deletes its sessions. Deleting a user keeps the sessio
 | `POST /asset/list` | 按 team 列表 |
 | `POST /asset/list-accessible` | 按权限列出可访问资产 |
 | `POST /asset/touch-usage` | 触碰使用（更新 last_used_at） |
+
+`source_type` 为 `machine_sync` 的资产（同步副本）只由服务端写入：对它的 `asset/update`、`asset/delete`、`asset/touch-usage`、`acl/grant`、`acl/revoke`，以及用该 `source_type` 的 `asset/create`，一律返回 403；`agent-fixed-asset/set` 返回 409 `asset_not_bindable`。
 
 **create 请求体**：`asset_id`、`team_id`、`asset_type`(skill/llm_wiki/code_graph/chat_memory)、`name`、`owner_user_id`、`source_type`、`description?`、`source_ref?`、`visibility?`、`status?`、`confidence?`、`expires_at?`、`content_ref?`、`metadata_json?`。
 **list 请求体**：`team_id`、`asset_type?`、`status?`、`owner_user_id?`、`visibility?`、`owner_left?` + 分页。

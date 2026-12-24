@@ -13,6 +13,7 @@
  */
 
 import { errorLogText } from "../../utils/redact-log-text.js";
+import { SYNCED_ORIGIN } from "../../core/skill/types.js";
 import { DuplicateUserKeyError, type IMetadataStore } from "../store/interface.js";
 // UserSessionDefaultService (v3.3): 值 import, 用于 MetadataService.userSessionDefault
 // 懒初始化。循环 import 风险: 该 service 回头 import MetadataError (值) + MetadataService
@@ -187,6 +188,14 @@ type AbsentOwnerRow = (AssetEntity | MemoryName) & OldOwner;
  * the prefix of every skill id of SkillCore). The service makes these records itself.
  */
 const SERVICE_ASSET_ID_PREFIXES = [CHAT_MEMORY_ASSET_PREFIX, "skl-"];
+
+/**
+ * The server writes the asset of a synced copy when it makes the copy and when it removes it. A caller does not
+ * change, share or remove that record: it says who owns the copy and who may read it.
+ */
+function syncedCopyRefusal(): MetadataError {
+  return new MetadataError("permission_denied", "the asset of a synced copy is written by the server only");
+}
 
 // ── 默认 Agent / Team 常量 ──
 
@@ -1462,6 +1471,30 @@ export class MetadataService {
     // }
   }
 
+  /**
+   * Asset of a skill that was synced from a user's machine: owned by that user, bound to no agent,
+   * private unless the caller says otherwise. The skill row has no owner agent, so `ensureSkillAsset`
+   * cannot make it.
+   */
+  async createSyncedSkillAsset(params: {
+    skill_id: string;
+    team_id: string;
+    owner_user_id: string;
+    name: string;
+    visibility?: "team";
+  }): Promise<AssetEntity> {
+    return this.createAsset({
+      asset_id: params.skill_id,
+      team_id: params.team_id,
+      asset_type: "skill",
+      name: params.name,
+      owner_user_id: params.owner_user_id,
+      source_type: SYNCED_ORIGIN,
+      visibility: params.visibility ?? "private",
+      status: "approved",
+    });
+  }
+
   // ============================================================
   // Asset（仅主表）
   // ============================================================
@@ -1902,6 +1935,10 @@ export class MetadataService {
     }
 
     // 4. 幂等 addAgentFixedAsset
+    // A bound skill is selected for the agent, and a synced copy is left out of selection.
+    if (asset.source_type === SYNCED_ORIGIN) {
+      throw new MetadataError("asset_not_bindable", `asset ${assetId} is a synced copy, which no agent holds`);
+    }
     await this.store.addAgentFixedAsset(params.agent_id, {
       asset_id: assetId,
       asset_type: "skill",
@@ -2271,6 +2308,7 @@ export class MetadataService {
     if (!asset) throw new MetadataError("asset_not_found", `asset not found: ${assetId}`);
     if (adminKinds.has(asset.asset_type)) await this.assertOwnerOrAdminForAbsentOwner(ctx, asset.team_id, asset.owner_user_id);
     else this.assertCallerIsResourceOwner(ctx, asset.owner_user_id);
+    if (asset.source_type === SYNCED_ORIGIN) throw syncedCopyRefusal();
     return asset;
   }
 
@@ -2817,6 +2855,7 @@ export class MetadataService {
     await this.assertTeamExists(input.team_id);
     await this.requireActiveTeamMember(ctx, input.team_id);
     this.assertCallerIsResourceOwner(ctx, input.owner_user_id);
+    if (input.source_type === SYNCED_ORIGIN) throw syncedCopyRefusal();
     // The service makes the records of its own objects (`ensureChatMemoryAsset`, `ensureSkillAsset`), and a person
     // does not choose such an id.
     const prefix = SERVICE_ASSET_ID_PREFIXES.find((p) => input.asset_id?.startsWith(p));

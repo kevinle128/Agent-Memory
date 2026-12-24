@@ -138,6 +138,8 @@ import { makePersonaRegenerateRouteTable, type PersonaRegenerateDeps } from "./p
 import { makeLlmCallRouteTable } from "./llm-call-handlers.js";
 import { makeSessionHistoryRouteTable } from "./session-history-handlers.js";
 import { makeSkillLoadRouteTable } from "./skill-load-handlers.js";
+import { SYNCED_ORIGIN } from "../core/skill/types.js";
+import { makeSkillSyncRouteTable } from "./skill-sync-handlers.js";
 import { handleOffloadV2Route } from "../offload_server/router.js";
 import type { OffloadV2Deps } from "../offload_server/router.js";
 import { resolveV3StrictIsolation } from "../utils/env-config.js";
@@ -485,7 +487,12 @@ export class TdaiGateway {
         // v1 首创前置 await：抛异常 = create 失败（避免「skill 已落库但 asset
         // 缺失」的静默不一致）。standalone 模式下唯一的登记入口除了 handler 层的
         // handleCreate 兜底之外就是这里 —— 无论谁调 SkillCore.create 都能触发。
-        onSkillCreated: async ({ skill_id, team_id, agent_id, name, origin }) => {
+        onSkillCreated: async ({ skill_id, team_id, agent_id, user_id, name, origin, asset_visibility }) => {
+          if (origin === SYNCED_ORIGIN) {
+            const svc = await gatewayRef.ensureMetadataService(skillAssetInstanceId);
+            await svc.createSyncedSkillAsset({ skill_id, team_id: team_id!, owner_user_id: user_id!, name, visibility: asset_visibility });
+            return;
+          }
           if (!team_id || !agent_id) return; // 无租户上下文 → 跳过（OpenClaw local scope 等）
           const metaSvc = await gatewayRef.ensureMetadataService(skillAssetInstanceId);
           await metaSvc.ensureSkillAsset({ skill_id, team_id, agent_id, name, source_type: origin });
@@ -1504,6 +1511,7 @@ export class TdaiGateway {
         ...makeLlmCallRouteTable(),
         ...makeSessionHistoryRouteTable(),
         ...makeSkillLoadRouteTable(),
+      ...makeSkillSyncRouteTable(),
       } as Record<
         string,
         (body: unknown, auth: import("./v2-schemas.js").V2AuthContext, requestId: string, deps: unknown) => Promise<import("./v2-schemas.js").ApiResponseEnvelope>
@@ -2458,7 +2466,11 @@ export class TdaiGateway {
       onSkillVdbChanged: (delta: number) => {
         quotaMgr?.reportUsage(instanceId, delta, 0, "Skill").catch(() => {});
       },
-      onSkillCreated: async ({ skill_id, team_id, agent_id, name, origin }) => {
+      onSkillCreated: async ({ skill_id, team_id, agent_id, user_id, name, origin, asset_visibility }) => {
+        if (origin === SYNCED_ORIGIN) {
+          await (await resolveMetaSvc()).createSyncedSkillAsset({ skill_id, team_id: team_id!, owner_user_id: user_id!, name, visibility: asset_visibility });
+          return;
+        }
         if (!team_id || !agent_id) return;
         const metaSvc = await resolveMetaSvc();
         await metaSvc.ensureSkillAsset({ skill_id, team_id, agent_id, name, source_type: origin });

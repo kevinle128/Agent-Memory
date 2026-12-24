@@ -33,6 +33,8 @@ export const SKILLS_ADDED_COLUMNS: ReadonlyArray<{ name: string; ddl: string }> 
   { name: "project_hash", ddl: "project_hash TEXT NOT NULL DEFAULT ''" },
   { name: "project_name", ddl: "project_name TEXT NOT NULL DEFAULT ''" },
   { name: "origin", ddl: "origin TEXT NOT NULL DEFAULT 'extracted'" },
+  // Hash of the whole folder of a synced version; empty on every other version.
+  { name: "folder_hash", ddl: "folder_hash TEXT NOT NULL DEFAULT ''" },
   { name: "source_session_id", ddl: "source_session_id TEXT NOT NULL DEFAULT ''" },
   { name: "change_source", ddl: "change_source TEXT NOT NULL DEFAULT ''" },
   { name: "change_reason", ddl: "change_reason TEXT NOT NULL DEFAULT ''" },
@@ -77,9 +79,6 @@ ${SKILLS_COLUMN_DDL}
     UNIQUE(skill_id, version)
   );
 
-  CREATE UNIQUE INDEX IF NOT EXISTS uniq_skills_team_agent_name_head
-    ON skills(team_id, owner_agent_id, name) WHERE is_head=1 AND status='active';
-
   CREATE INDEX IF NOT EXISTS idx_skills_team_head
     ON skills(team_id, is_head, status);
 
@@ -94,6 +93,18 @@ ${SKILLS_COLUMN_DDL}
 
   CREATE INDEX IF NOT EXISTS idx_skills_task_audit
     ON skills(task_id, created_at_ms DESC);
+`;
+
+/**
+ * One active head per name and agent. Synced copies are outside the rule: one person can hold two
+ * of them with one name. The store creates it after the column migration, because it names `origin`.
+ */
+export const SKILLS_NAME_INDEX_NAME = "uniq_skills_team_agent_name_head";
+export const SKILLS_NAME_INDEX_CONDITION = "origin IS NOT 'machine_sync'";
+export const SKILLS_NAME_INDEX_DDL = `
+  CREATE UNIQUE INDEX ${SKILLS_NAME_INDEX_NAME}
+    ON skills(team_id, owner_agent_id, name)
+    WHERE is_head=1 AND status='active' AND ${SKILLS_NAME_INDEX_CONDITION};
 `;
 
 /**
@@ -345,7 +356,55 @@ export const LOCAL_SKILL_USAGE_ADDED_COLUMNS: ReadonlyArray<{ name: string; ddl:
   { name: "agent_id", ddl: "agent_id TEXT" },
   { name: "turn_id", ddl: "turn_id TEXT" },
   { name: "call_id", ddl: "call_id TEXT" },
+  // The team of the use, stored only when the caller is an active member of it.
+  { name: "team_id", ddl: "team_id TEXT" },
 ];
+
+/**
+ * One row is one skill folder on one machine of one user, for one team. It says which skill the
+ * folder feeds and which folder hashes it reached, oldest first.
+ */
+export const SKILL_SYNC_FOLDERS_DDL = `
+  CREATE TABLE IF NOT EXISTS skill_sync_folders (
+    team_id             TEXT NOT NULL,
+    user_id             TEXT NOT NULL,
+    machine_id          TEXT NOT NULL,
+    harness             TEXT NOT NULL,
+    root_kind           TEXT NOT NULL,
+    relative_path       TEXT NOT NULL,
+    git_remote          TEXT,
+    repo_path           TEXT,
+    marketplace         TEXT,
+    plugin              TEXT,
+    skill_path          TEXT,
+    skill_id            TEXT,
+    catalog_item_id     TEXT,
+    catalog_path        TEXT,
+    folder_hashes_json  TEXT NOT NULL DEFAULT '[]',
+    reason_code         TEXT,
+    reason_path         TEXT,
+    PRIMARY KEY (team_id, user_id, machine_id, harness, root_kind, relative_path)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_skill_sync_folders_skill
+    ON skill_sync_folders(skill_id);
+`;
+
+/**
+ * One row is one synced copy that an admin removed. It holds ids and the folder hashes of the copy
+ * only, never a name, a file or any skill text.
+ */
+export const SKILL_SYNC_STOPS_DDL = `
+  CREATE TABLE IF NOT EXISTS skill_sync_stops (
+    team_id             TEXT NOT NULL,
+    owner_user_id       TEXT NOT NULL,
+    skill_id            TEXT NOT NULL,
+    stopped_by          TEXT NOT NULL,
+    stopped_at_ms       INTEGER NOT NULL,
+    folder_hashes_json  TEXT NOT NULL,
+    PRIMARY KEY (team_id, owner_user_id, skill_id)
+  );
+`;
 
 // ═════════════════════════════════════════════════════════════════════
 //  skill_fts — FTS5 虚拟表（仅索引 head 行）

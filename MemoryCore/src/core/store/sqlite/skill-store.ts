@@ -21,6 +21,11 @@ import {
   SKILLS_DDL,
   SKILLS_ADDED_COLUMNS,
   SKILLS_SCOPE_INDEX_DDL,
+  SKILLS_NAME_INDEX_NAME,
+  SKILLS_NAME_INDEX_CONDITION,
+  SKILLS_NAME_INDEX_DDL,
+  SKILL_SYNC_FOLDERS_DDL,
+  SKILL_SYNC_STOPS_DDL,
   SKILL_PROPOSALS_DDL,
   PROPOSALS_ADDED_COLUMNS,
   LOCAL_SKILL_INVENTORY_DDL,
@@ -46,6 +51,8 @@ import type {
   SkillProposalStatus,
 } from "../../skill/skill-proposal-types.js";
 import { readToolCalls } from "../../skill/skill-proposal-types.js";
+import { SYNCED_ORIGIN } from "../../skill/types.js";
+import type { SkillSyncStop, SkillSyncStore, SyncFolder, SyncFolderKey } from "../../skill/skill-sync.js";
 import { buildFtsQuery, tokenizeForFts } from "../tokenize.js";
 import type { ISkillStore, ExpiredVersionMeta, SkillStoreCapabilities, SkillSearchResult } from "../../skill/skill-store.interface.js";
 import { SkillStoreError } from "../../skill/skill-store.interface.js";
@@ -230,6 +237,9 @@ function toProposal(raw: ProposalRowRaw): SkillChangeProposal {
   };
 }
 
+/** NULL-safe, so that an old row can never leave a reader. */
+const NOT_SYNCED = `origin IS NOT '${SYNCED_ORIGIN}'`;
+
 function toSkill(raw: SkillRowRaw): Skill {
   let manifest: SkillManifestEntry[];
   try {
@@ -266,7 +276,7 @@ function toSkill(raw: SkillRowRaw): Skill {
 //  Store 实现
 // ═══════════════════════════════════════════════════════════════════════
 
-export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, TeamCatalogStore, LocalSkillUsageStore, SkillCopyStore {
+export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, TeamCatalogStore, LocalSkillUsageStore, SkillCopyStore, SkillSyncStore {
   private readonly db: DatabaseSync;
   private readonly dimensions: number;
   private readonly logger?: StoreLogger;
@@ -288,6 +298,9 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
     this.db.exec(SKILLS_DDL);
     // Old databases hold a `skills` table without the scope and audit columns.
     this.migrateSkillColumns();
+    this.migrateNameIndex();
+    this.db.exec(SKILL_SYNC_FOLDERS_DDL);
+    this.db.exec(SKILL_SYNC_STOPS_DDL);
     this.db.exec(SKILLS_SCOPE_INDEX_DDL);
     this.db.exec(SKILL_PROPOSALS_DDL);
     this.migrateProposalColumns();
@@ -339,6 +352,28 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
       } catch (e) {
         if (!/duplicate column name/i.test((e as Error).message)) throw e;
       }
+    }
+  }
+
+  /**
+   * SQLite cannot change an index, so a name index without the synced-copy condition is dropped and
+   * made again in one transaction. Rows that exist keep the same unique rule.
+   */
+  private migrateNameIndex(): void {
+    const read = () => this.db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name=?")
+      .get(SKILLS_NAME_INDEX_NAME) as { sql: string } | undefined;
+    if (read()?.sql.includes(SKILLS_NAME_INDEX_CONDITION)) return;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      // Another process can finish the same change before this one holds the write lock.
+      if (!read()?.sql.includes(SKILLS_NAME_INDEX_CONDITION)) {
+        this.db.exec(`DROP INDEX IF EXISTS ${SKILLS_NAME_INDEX_NAME}`);
+        this.db.exec(SKILLS_NAME_INDEX_DDL);
+      }
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
     }
   }
 
@@ -434,7 +469,7 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
       user_id: string;
     }
     const headRows = this.db
-      .prepare("SELECT skill_id, name, description, content, team_id, owner_agent_id, task_id, user_id FROM skills WHERE is_head=1 AND status='active'")
+      .prepare(`SELECT skill_id, name, description, content, team_id, owner_agent_id, task_id, user_id FROM skills WHERE is_head=1 AND status='active' AND ${NOT_SYNCED}`)
       .all() as unknown as HeadRow[];
 
     // Step 2: DROP 旧表 → 重建新 schema（事务内原子操作）
@@ -506,13 +541,15 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
 
     const placement = placementFor(input, head);
     const audit = auditFor(input);
+    const synced = placement.origin === SYNCED_ORIGIN;
 
     // [4] 同 team 同 agent 同 name 已 active head（且不是同一 skill_id 的更新） → 重名
-    if (!head) {
+    if (!head && !synced) {
       const oid = input.owner_agent_id ?? "default";
       const dupRaw = this.db
         .prepare(
-          "SELECT * FROM skills WHERE team_id=? AND owner_agent_id=? AND name=? AND is_head=1 AND status='active' LIMIT 1",
+          `SELECT * FROM skills WHERE team_id=? AND owner_agent_id=? AND name=? AND is_head=1 AND status='active'
+             AND ${NOT_SYNCED} LIMIT 1`,
         )
         .get(tid, oid, input.name) as SkillRowRaw | undefined;
       if (dupRaw) {
@@ -527,7 +564,7 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
         }
         throw new SkillStoreError("SKILL_NAME_DUPLICATE", `name '${input.name}' already exists for agent in team`);
       }
-    } else {
+    } else if (head) {
       // 已有同 skill_id 的历史 → name 不可变
       if (head.name !== input.name) {
         throw new SkillStoreError("SKILL_NAME_DUPLICATE", "name change is not allowed across versions");
@@ -573,8 +610,9 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
             name, description, content, content_hash, manifest_json, storage_dir,
             status, metadata_json, created_at_ms, updated_at_ms,
             scope, project_key, project_hash, project_name, origin, source_session_id,
-            change_source, change_reason, change_summary, approved_by, approved_at_ms, base_version, proposal_id
-          ) VALUES (?,?,?,?, ?,?,?,?, ?,?,?,?,?,?, ?,?,?,?, ?,?,?,?,?,?, ?,?,?,?,?,?,?)`,
+            change_source, change_reason, change_summary, approved_by, approved_at_ms, base_version, proposal_id,
+            folder_hash
+          ) VALUES (?,?,?,?, ?,?,?,?, ?,?,?,?,?,?, ?,?,?,?, ?,?,?,?,?,?, ?,?,?,?,?,?,?, ?)`,
         )
         .run(
           newRowId,
@@ -608,23 +646,27 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
           audit.approved_at_ms,
           audit.base_version,
           audit.proposal_id,
+          input.folder_hash ?? "",
         );
 
       // FTS 同步：删除该 skill_id 的所有旧索引行 → 仅插入新 head
       this.db.prepare("DELETE FROM skill_fts WHERE skill_id=?").run(input.skill_id);
-      const ftsContent = input.content.length > FTS_CONTENT_MAX
-        ? input.content.slice(0, FTS_CONTENT_MAX)
-        : input.content;
-      // 使用 jieba 预分词（与 L0/L1 FTS 一致的方案），让 unicode61 tokenizer 能按空格切中文。
-      // 如果 jieba 不可用，tokenizeForFts 会直接返回原文。
-      const ftsName = tokenizeForFts(input.name);
-      const ftsDescription = tokenizeForFts(input.description);
-      const ftsContentTokenized = tokenizeForFts(ftsContent);
-      this.db
-        .prepare(
-          "INSERT INTO skill_fts (name, description, content, skill_id, team_id, owner_agent_id, task_id, user_id) VALUES (?,?,?,?,?,?,?,?)",
-        )
-        .run(ftsName, ftsDescription, ftsContentTokenized, input.skill_id, tid, ownerForRow, input.task_id ?? "default", userIdForRow);
+      // Nothing searches a synced copy, so it gets no search row.
+      if (!synced) {
+        const ftsContent = input.content.length > FTS_CONTENT_MAX
+          ? input.content.slice(0, FTS_CONTENT_MAX)
+          : input.content;
+        // 使用 jieba 预分词（与 L0/L1 FTS 一致的方案），让 unicode61 tokenizer 能按空格切中文。
+        // 如果 jieba 不可用，tokenizeForFts 会直接返回原文。
+        const ftsName = tokenizeForFts(input.name);
+        const ftsDescription = tokenizeForFts(input.description);
+        const ftsContentTokenized = tokenizeForFts(ftsContent);
+        this.db
+          .prepare(
+            "INSERT INTO skill_fts (name, description, content, skill_id, team_id, owner_agent_id, task_id, user_id) VALUES (?,?,?,?,?,?,?,?)",
+          )
+          .run(ftsName, ftsDescription, ftsContentTokenized, input.skill_id, tid, ownerForRow, input.task_id ?? "default", userIdForRow);
+      }
 
       this.db.exec("COMMIT");
     } catch (e) {
@@ -757,7 +799,7 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
     const limit = Math.min(Math.max(opts.limit ?? 50, 1), 1000);
     const offset = Math.max(opts.offset ?? 0, 0);
 
-    const where: string[] = ["is_head=1"];
+    const where: string[] = ["is_head=1", NOT_SYNCED];
     const args: unknown[] = [];
 
     // 四个 ID：传了就过滤，不传不限制
@@ -870,7 +912,7 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
     for (const r of ftsRows) {
       const row = this.db
         .prepare(
-          `SELECT * FROM skills WHERE skill_id=? AND is_head=1 AND status='active' LIMIT 1`,
+          `SELECT * FROM skills WHERE skill_id=? AND is_head=1 AND status='active' AND ${NOT_SYNCED} LIMIT 1`,
         )
         .get(r.skill_id) as SkillRowRaw | undefined;
       if (!row) continue;
@@ -1554,6 +1596,101 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
   }
 
   // ────────────────────────────────────────────────────────────────────
+  //  Copies synced from a machine
+  // ────────────────────────────────────────────────────────────────────
+
+  getSyncFolder(key: SyncFolderKey): SyncFolder | null {
+    const row = this.db.prepare(
+      `SELECT * FROM skill_sync_folders
+        WHERE team_id=? AND user_id=? AND machine_id=? AND harness=? AND root_kind=? AND relative_path=?`,
+    ).get(key.team_id, key.user_id, key.machine_id, key.harness, key.root_kind, key.relative_path) as SyncFolderRowRaw | undefined;
+    return row ? toSyncFolder(row) : null;
+  }
+
+  saveSyncFolder(folder: SyncFolder): void {
+    this.db.prepare(
+      `INSERT OR REPLACE INTO skill_sync_folders (${SYNC_FOLDER_COLUMNS.join(", ")})
+       VALUES (${SYNC_FOLDER_COLUMNS.map(() => "?").join(", ")})`,
+    ).run(...SYNC_FOLDER_COLUMNS.map((column) =>
+      column === "folder_hashes_json" ? JSON.stringify(folder.folder_hashes) : folder[column]));
+  }
+
+  findSyncFolders(filter: Parameters<SkillSyncStore["findSyncFolders"]>[0]): SyncFolder[] {
+    const where: string[] = [];
+    const args: Array<string | null> = [];
+    for (const column of ["team_id", "user_id", "skill_id", "git_remote", "repo_path", "marketplace", "plugin", "skill_path"] as const) {
+      const value = filter[column];
+      if (value === undefined) continue;
+      where.push(`${column} IS ?`);
+      args.push(value);
+    }
+    const rows = this.db.prepare(
+      `SELECT * FROM skill_sync_folders WHERE ${where.join(" AND ")} ORDER BY machine_id, harness, root_kind, relative_path, user_id`,
+    ).all(...args) as SyncFolderRowRaw[];
+    return rows.map(toSyncFolder);
+  }
+
+  findSyncedVersions(input: { team_id: string; folder_hash: string }): Array<{ skill_id: string; version: number }> {
+    return this.db.prepare(
+      `SELECT skill_id, version FROM skills
+        WHERE team_id=? AND folder_hash=? AND origin='${SYNCED_ORIGIN}' AND status='active'
+        ORDER BY created_at_ms, skill_id, version`,
+    ).all(input.team_id, input.folder_hash) as Array<{ skill_id: string; version: number }>;
+  }
+
+  syncLinkExists(folder: SyncFolder): boolean {
+    if (folder.catalog_item_id) {
+      return this.db.prepare("SELECT 1 FROM team_catalog_items WHERE item_id=? AND team_id=?")
+        .get(folder.catalog_item_id, folder.team_id) !== undefined;
+    }
+    return folder.skill_id !== null && this.db.prepare("SELECT 1 FROM skills WHERE skill_id=? AND team_id=? AND is_head=1 AND status='active'")
+      .get(folder.skill_id, folder.team_id) !== undefined;
+  }
+
+  removeSyncedSkill(input: Parameters<SkillSyncStore["removeSyncedSkill"]>[0]): void {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (input.stop) {
+        // Read before the versions go: the record is then the only place that holds their hashes.
+        const hashes = (this.db.prepare(
+          "SELECT DISTINCT folder_hash FROM skills WHERE skill_id=? AND team_id=? AND folder_hash<>'' ORDER BY folder_hash",
+        ).all(input.skill_id, input.team_id) as Array<{ folder_hash: string }>).map((r) => r.folder_hash);
+        this.db.prepare(
+          `INSERT INTO skill_sync_stops (team_id, owner_user_id, skill_id, stopped_by, stopped_at_ms, folder_hashes_json)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        ).run(input.team_id, input.stop.owner_user_id, input.skill_id, input.stop.stopped_by, input.stop.stopped_at_ms, JSON.stringify(hashes));
+      }
+      this.db.prepare("DELETE FROM skills WHERE skill_id=? AND team_id=?").run(input.skill_id, input.team_id);
+      this.db.prepare("DELETE FROM skill_fts WHERE skill_id=?").run(input.skill_id);
+      if (this.vecAvailable) this.db.prepare("DELETE FROM skill_vec WHERE skill_id=?").run(input.skill_id);
+      // A proposal holds the skill text.
+      this.db.prepare("DELETE FROM skill_change_proposals WHERE skill_id=?").run(input.skill_id);
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+  }
+
+  allowSyncedSkill(teamId: string, skillId: string): number {
+    const r = this.db.prepare("DELETE FROM skill_sync_stops WHERE team_id=? AND skill_id=?").run(teamId, skillId);
+    return Number(r.changes ?? 0) === 0 ? 0 : this.findSyncFolders({ team_id: teamId, skill_id: skillId }).length;
+  }
+
+  findSyncStops(teamId: string): SkillSyncStop[] {
+    const rows = this.db.prepare(
+      "SELECT * FROM skill_sync_stops WHERE team_id=? ORDER BY stopped_at_ms, skill_id",
+    ).all(teamId) as Array<Omit<SkillSyncStop, "folder_hashes"> & { folder_hashes_json: string }>;
+    return rows.map((row) => ({
+      skill_id: row.skill_id,
+      owner_user_id: row.owner_user_id,
+      stopped_by: row.stopped_by,
+      stopped_at_ms: Number(row.stopped_at_ms),
+      folder_hashes: JSON.parse(row.folder_hashes_json) as string[],
+    }));
+  }
+
+  // ────────────────────────────────────────────────────────────────────
   //  Usage events. INSERT OR IGNORE counts duplicates inside one transaction.
   // ────────────────────────────────────────────────────────────────────
 
@@ -1561,8 +1698,8 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
     const insert = this.db.prepare(
       `INSERT OR IGNORE INTO local_skill_usage_events (
          user_id, event_id, machine_id, harness, source, skill_name,
-         root_kind, relative_path, content_hash, used_at_ms, agent_id, turn_id, call_id
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         root_kind, relative_path, content_hash, used_at_ms, agent_id, turn_id, call_id, team_id
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     let recorded = 0;
     let duplicates = 0;
@@ -1583,6 +1720,7 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
           event.agent_id ?? null,
           event.turn_id ?? null,
           event.call_id ?? null,
+          event.team_id ?? null,
         );
         if ((result.changes ?? 0) === 0) duplicates += 1;
         else recorded += 1;
@@ -1598,6 +1736,10 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
   listLocalSkillUsage(input: ListLocalSkillUsageInput): LocalSkillUsageRow[] {
     const where = ["user_id=?"];
     const args: Array<string | number> = [input.user_id];
+    if (input.team_id) {
+      where.push("team_id=?");
+      args.push(input.team_id);
+    }
     if (input.machine_id) {
       where.push("machine_id=?");
       args.push(input.machine_id);
@@ -1667,6 +1809,19 @@ function toTeamSkillEntry(row: TeamSkillEntry): TeamSkillEntry {
 const SKILL_COPY_COLUMNS = `copy_id, name, owner_user_id, owner_machine_id, harness, root_kind, relative_path,
   requested_hash, requester_user_id, requester_machine_id, status, reason, sent_hash, manifest_json,
   created_at_ms, updated_at_ms`;
+
+const SYNC_FOLDER_COLUMNS = [
+  "team_id", "user_id", "machine_id", "harness", "root_kind", "relative_path",
+  "git_remote", "repo_path", "marketplace", "plugin", "skill_path",
+  "skill_id", "catalog_item_id", "catalog_path", "folder_hashes_json",
+  "reason_code", "reason_path",
+] as const;
+
+type SyncFolderRowRaw = Omit<SyncFolder, "folder_hashes"> & { folder_hashes_json: string };
+
+function toSyncFolder({ folder_hashes_json, ...row }: SyncFolderRowRaw): SyncFolder {
+  return { ...row, folder_hashes: JSON.parse(folder_hashes_json) as string[] };
+}
 
 type SkillCopyRowRaw = Omit<SkillCopyRecord, "files"> & { manifest_json: string };
 

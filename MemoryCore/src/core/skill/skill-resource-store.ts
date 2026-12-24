@@ -197,6 +197,11 @@ export class SkillResourceStore {
     return `${STORAGE_PREFIX}${skillId}/v${version}`;
   }
 
+  /** Directory of every version of one skill. */
+  skillDir(skillId: string): string {
+    return `${STORAGE_PREFIX}${skillId}/`;
+  }
+
   // ── helpers ──
 
   private fileKey(skillId: string, version: number, path: string): string {

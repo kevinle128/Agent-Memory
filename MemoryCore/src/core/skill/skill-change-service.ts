@@ -38,7 +38,7 @@ import type {
 } from "./skill-proposal-types.js";
 import type { ISkillStore } from "./skill-store.interface.js";
 import type { AppendVersionContext, AppendVersionMutation, SkillVersioning } from "./skill-versioning.js";
-import type { AppendVersionAudit, Skill, SkillChangeSource, SkillOrigin, SkillScope } from "./types.js";
+import { SYNCED_ORIGIN, type AppendVersionAudit, type Skill, type SkillChangeSource, type SkillOrigin, type SkillScope } from "./types.js";
 
 const TAG = "[skill-change]";
 
@@ -99,6 +99,8 @@ export interface SkillChange {
   placement?: ChangePlacement;
   /** Older version to restore (kind `rollback`). */
   restore_from?: Skill;
+  /** Folder hash of the version that a machine sent (source `machine_sync`). */
+  folder_hash?: string;
 }
 
 export type SubmitResult =
@@ -201,6 +203,11 @@ export class SkillChangeService {
     }
     if (change.kind === "create" && head) {
       throw new SkillCoreError("SKILL_CHANGE_INVALID", "create must not carry a head");
+    }
+
+    // Both give the skill another origin, and the origin is what keeps a synced copy private.
+    if ((change.kind === "promotion" || change.kind === "template") && head?.origin === SYNCED_ORIGIN) {
+      throw new SkillCoreError("SKILL_CHANGE_INVALID", "a synced copy cannot be promoted or made a template");
     }
 
     const placement = this.resolvePlacement(change);
@@ -571,6 +578,8 @@ export class SkillChangeService {
         return { reason, summary: ["Marked as a template skill"] };
       case "manual":
         return { reason, summary: given.length > 0 ? given : this.autoSummary(change) };
+      case "machine_sync":
+        return { reason, summary: ["Synced from the machine"] };
       default:
         return { reason, summary: given };
     }
@@ -594,7 +603,8 @@ export class SkillChangeService {
   }
 
   private altersNothing(change: SkillChange, head: Skill): boolean {
-    if (change.kind !== "update" && change.kind !== "files") return false;
+    // The caller saw another folder hash, which also covers what these fields do not hold (an exec bit).
+    if ((change.kind !== "update" && change.kind !== "files") || change.source === SYNCED_ORIGIN) return false;
     const noFileChange =
       (change.mutation.resourcesToWrite?.length ?? 0) === 0 && (change.mutation.resourcesToRemove?.length ?? 0) === 0;
     return noFileChange && md5(change.mutation.content) === head.content_hash;
@@ -653,6 +663,7 @@ export class SkillChangeService {
     proposal_id: string;
   }): Promise<Skill> {
     const { change, placement, text } = p;
+    if (change.source !== SYNCED_ORIGIN) assertNotSyncedCopy(change.head);
     const audit: AppendVersionAudit = {
       ...placement,
       source_session_id: change.source_session_id ?? "",
@@ -663,6 +674,7 @@ export class SkillChangeService {
       approved_at_ms: p.approved_by ? (p.approved_at_ms ?? this.now()) : 0,
       base_version: p.base_version,
       proposal_id: p.proposal_id,
+      folder_hash: change.folder_hash,
     };
     const ctx: AppendVersionContext = {
       ...change.actor,
@@ -685,6 +697,7 @@ export class SkillChangeService {
       // A restore, a promotion and a template mark are worth a version even when the text is the same.
       ...(change.kind === "rollback" ? { restoreFrom: change.restore_from } : {}),
       ...(change.kind === "rollback" || change.kind === "promotion" || change.kind === "template"
+        || change.source === SYNCED_ORIGIN
         ? { forceNewVersion: true }
         : {}),
     });
@@ -707,12 +720,20 @@ export class SkillChangeService {
 
 function originOf(source: SkillChangeSource): SkillOrigin {
   if (source === "extracted") return "extracted";
+  if (source === SYNCED_ORIGIN) return SYNCED_ORIGIN;
   if (source === "template") return "template";
   return "manual";
 }
 
 function md5(text: string): string {
   return createHash("md5").update(text, "utf-8").digest("hex");
+}
+
+/** The content of a synced copy changes only from its owner's machine, through the sync. */
+export function assertNotSyncedCopy(head: Skill | null | undefined): void {
+  if (head?.origin === SYNCED_ORIGIN) {
+    throw new SkillCoreError("SKILL_CHANGE_INVALID", "a synced copy changes only from the machine of its owner");
+  }
 }
 
 /** Mutation that keeps the content of `head` as it is. */

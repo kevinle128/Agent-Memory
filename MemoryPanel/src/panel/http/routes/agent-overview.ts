@@ -29,6 +29,7 @@ interface MetaAssetRaw {
   owner_user_id: string;
   visibility: string;
   status: string;
+  source_type?: string;
   created_at: string;
   updated_at: string;
   version?: number;
@@ -249,7 +250,8 @@ export function registerAgentOverviewRoutes(api: Hono, deps: PanelDeps): void {
 
     const skillAssets =
       skillAssetsRes.status === "fulfilled"
-        ? skillAssetsRes.value.filter((a) => isActiveStatus(a.status))
+        ? // A copy synced from a machine is not offered for an agent. Its `source_type` says so.
+          skillAssetsRes.value.filter((a) => isActiveStatus(a.status) && a.source_type !== "machine_sync")
         : [];
     const codeMeta =
       codeAssetsRes.status === "fulfilled"

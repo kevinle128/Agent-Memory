@@ -20,6 +20,7 @@ export const SKILL_LIST_ACTIONS = new Set([
   'team-skills/list',
   'skill-copy/list',
   'skill-copy/get',
+  'sync/list',
   'team-catalog/list',
   'team-catalog/get',
   'team-catalog/request/list',
@@ -62,10 +63,23 @@ export const SKILL_ACTIONS = [
   'team-catalog/request/withdraw',
   'usage/record',
   'usage/list',
+  'sync/send',
+  'sync/list',
+  'sync/stop',
+  'sync/allow',
 ] as const;
 
 /** Actions whose user_key is taken from the authenticated panel header. */
 export const SKILL_USER_KEY_ACTIONS = [
+  // Core answers a synced copy only to the key of its owner or of an admin of its team.
+  'get',
+  'versions',
+  'versions/diff',
+  'files/read',
+  'rollback',
+  'proposals/list',
+  'proposals/approve',
+  'proposals/reject',
   'local-inventory/replace',
   'local-inventory/list',
   'team-skills/list',
@@ -89,6 +103,10 @@ export const SKILL_USER_KEY_ACTIONS = [
   'team-catalog/request/withdraw',
   'usage/record',
   'usage/list',
+  'sync/send',
+  'sync/list',
+  'sync/stop',
+  'sync/allow',
 ] as const;
 
 export type SkillAction = (typeof SKILL_ACTIONS)[number];

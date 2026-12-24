@@ -151,6 +151,86 @@ describe('one stored skill', () => {
   });
 });
 
+describe('a copy synced from a machine', () => {
+  it.each(READ)('is read with %s by its owner and the team admin only, without an agent', async (action) => {
+    world.addSyncedSkill('s-sync', 'A', 'mia');
+
+    for (const user of ['mia', 'ann']) {
+      const res = await run(action, user, { skill_id: 's-sync', agent_id: 'agt-olly' });
+      expect(res.status).toBe(200);
+      expect(res.sent).toMatchObject({ skill_id: 's-sync', team_id: 'A', user_key: `key-${user}` });
+      expect(res.sent).not.toHaveProperty('agent_id');
+    }
+    for (const user of ['olly', 'gus', 'bea', 'leo', 'root']) {
+      expect((await run(action, user, { skill_id: 's-sync' })).status).toBe(404);
+    }
+  });
+
+  it.each(WRITE)('sends %s with the signed-in key for its owner and the team admin', async (action) => {
+    world.addSyncedSkill('s-sync', 'A', 'mia');
+
+    for (const user of ['mia', 'ann']) {
+      const res = await run(action, user, { skill_id: 's-sync', user_key: 'key-olly' });
+      expect(res.sent).toMatchObject({ skill_id: 's-sync', user_key: `key-${user}` });
+    }
+  });
+
+  it.each(['proposals/list', 'proposals/approve', 'proposals/reject'])(
+    'sends %s with the signed-in key, so that Core can apply the read rule of a copy',
+    async (action) => {
+      const res = await run(action, 'mia', { team_id: 'A', proposal_id: 'prp-1', user_key: 'key-ann' });
+
+      expect(res.sent).toMatchObject({ user_key: 'key-mia' });
+    },
+  );
+
+  it.each(WRITE)('refuses %s to another member, a person of another team and a person who left', async (action) => {
+    world.addSyncedSkill('s-sync', 'A', 'mia');
+
+    for (const user of ['olly', 'gus', 'bea', 'leo']) {
+      const res = await run(action, user, { skill_id: 's-sync' });
+      expect(res.status).toBe(404);
+      expect(res.calls).not.toContain(`skill:${action}`);
+    }
+  });
+
+  it('is closed to its owner after the owner leaves the team', async () => {
+    world.addSyncedSkill('s-sync', 'A', 'mia');
+    world.removeMember('A', 'mia');
+
+    for (const action of ['get', 'rollback']) {
+      expect((await run(action, 'mia', { skill_id: 's-sync' })).status).toBe(404);
+    }
+  });
+});
+
+describe('the skill picker of the agent overview', () => {
+  beforeEach(() => {
+    // A third-party copy is team-visible. A personal copy is private, unless its owner changes that.
+    world.addSyncedSkill('s-third', 'A', 'olly', 'team');
+    world.addSyncedSkill('s-shown', 'A', 'mia', 'team');
+    world.addSyncedSkill('s-own', 'A', 'mia');
+  });
+
+  async function picker(user: string) {
+    const res = await h.app.request('http://panel.test/api/v1/agent-overview/bootstrap', {
+      method: 'POST',
+      headers: mcpHeaders(`key-${user}`),
+      body: JSON.stringify({ team_id: 'A' }),
+    });
+    const body = (await res.json()) as { data: { assets: { skills: Array<{ key: string }> } } };
+    return body.data.assets.skills.map((s) => s.key);
+  }
+
+  it.each(['gus', 'mia', 'olly', 'ann'])('offers %s the team skill and no synced copy', async (user) => {
+    expect(await picker(user)).toEqual(['s-team']);
+  });
+
+  it('leaves a third-party copy readable to a member', async () => {
+    expect((await run('get', 'gus', { skill_id: 's-third' })).status).toBe(200);
+  });
+});
+
 describe('a person who left the team', () => {
   it('is refused for read, write and list', async () => {
     for (const skillId of ['s-leo', 's-leo-norow']) {

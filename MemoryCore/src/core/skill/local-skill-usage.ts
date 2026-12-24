@@ -13,6 +13,8 @@ export interface LocalSkillUsageEventWrite {
   relative_path: string | null;
   content_hash: string | null;
   used_at_ms: number;
+  /** A checked team of the use, or null. */
+  team_id?: string | null;
   /** The agent, turn and tool call of the use; a client that does not know them leaves them out. */
   agent_id?: string;
   turn_id?: string;
@@ -39,6 +41,8 @@ export interface RecordLocalSkillUsageInput {
 
 export interface ListLocalSkillUsageInput {
   user_id: string;
+  /** Only the uses stored with this team. */
+  team_id?: string;
   machine_id?: string;
   harness?: string;
   skill_name?: string;

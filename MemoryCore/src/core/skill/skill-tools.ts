@@ -141,13 +141,18 @@ export function createSkillTools(opts: CreateSkillToolsOptions) {
   const writeIds = { user_id, team_id, agent_id, task_id };
   // With a project the model sees global skills and skills of that project only.
   const projectHash = opts.project?.project_hash || undefined;
-  /** Refuse a skill of another project, for reads and for writes. */
-  const assertVisible = async (skill_id: string): Promise<void> => {
-    if (!projectHash) return;
-    const head = await core.get({ ...readIds, skill_id });
+  /**
+   * The id that a tool goes on with, for reads and for writes. A skill of another project is refused. A synced copy
+   * is not a skill of the agent: the tool goes on with an id that names nothing, so it answers as for an unknown id.
+   */
+  const visibleId = async (skill_id: string): Promise<string> => {
+    const id = await core.syncedCopyTeam(skill_id) === null ? skill_id : "";
+    if (!projectHash) return id;
+    const head = await core.get({ ...readIds, skill_id: id });
     if (!isVisibleToProject(head, projectHash)) {
       throw new SkillCoreError("SKILL_NOT_FOUND", "skill belongs to another project");
     }
+    return id;
   };
   /** The name is used in another scope or project: ask for a project-prefixed name. */
   const nameConflictJson = (e: unknown, name: string): string | undefined => {
@@ -217,7 +222,7 @@ export function createSkillTools(opts: CreateSkillToolsOptions) {
       }),
       execute: traced("skill_view", async ({ skill_id, version }) => {
         try {
-          await assertVisible(skill_id);
+          skill_id = await visibleId(skill_id);
           const r = await core.get({ ...readIds, skill_id, version });
           return JSON.stringify({
             skill_id: r.skill_id, version: r.version, name: r.name, description: r.description,
@@ -266,7 +271,7 @@ export function createSkillTools(opts: CreateSkillToolsOptions) {
       }),
       execute: traced("skill_update", async ({ skill_id, content, expected_version, ...n }) => {
         try {
-          await assertVisible(skill_id);
+          skill_id = await visibleId(skill_id);
           const r = await core.update({ ...writeIds, skill_id, content, expected_version, ...note(n) });
           auditSink.push({ action: "update", name: r.name, skill_id, version: r.version });
           return JSON.stringify({ ok: true, version: r.version });
@@ -293,7 +298,7 @@ export function createSkillTools(opts: CreateSkillToolsOptions) {
       }),
       execute: traced("skill_patch", async ({ skill_id, old_string, new_string, replace_all, expected_version, ...n }) => {
         try {
-          await assertVisible(skill_id);
+          skill_id = await visibleId(skill_id);
           const r = await core.patch({ ...writeIds, skill_id, old_string, new_string, replace_all, expected_version, ...note(n) });
           auditSink.push({ action: "patch", name: r.name, skill_id, version: r.version });
           return JSON.stringify({ ok: true, version: r.version });
@@ -323,7 +328,7 @@ export function createSkillTools(opts: CreateSkillToolsOptions) {
       }),
       execute: traced("skill_files_write", async ({ skill_id, path, content, encoding, mime_type, is_executable, expected_version, ...n }) => {
         try {
-          await assertVisible(skill_id);
+          skill_id = await visibleId(skill_id);
           const r = await core.writeFiles({
             ...writeIds, skill_id, expected_version, ...note(n),
             files: [{ path, content, encoding: encoding ?? "utf-8", mime_type, is_executable }],
