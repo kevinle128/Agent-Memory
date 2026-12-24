@@ -2815,4 +2815,15 @@ export const zhCN = {
   'history.error.INVALID_SESSION_KEY': '链接没有指明完整的会话：需要用户、Agent 和会话 ID。',
   'history.error.INVALID_FILTER': '该搜索内容或用户筛选无效。',
   'history.error.INVALID_PAGE': '该消息分页无效。',
+
+  // Assets of a person who is no active member of the team
+  'ownerLeft.title': '所有者已离开团队',
+  'ownerLeft.open': '打开',
+  'ownerLeft.share': '共享给团队',
+  'ownerLeft.share.confirm': '将“{{name}}”共享给团队？',
+  'ownerLeft.share.desc': '共享后，团队所有成员都可以查看。',
+  'ownerLeft.shared': '已共享给团队',
+  'ownerLeft.deleted': '已删除',
+  'ownerLeft.memory.confirm': '删除记忆“{{name}}”？',
+  'ownerLeft.memory.confirm.desc': '只删除记忆记录。消息仍保留在会话历史中。',
 };

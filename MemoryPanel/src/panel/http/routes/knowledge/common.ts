@@ -713,3 +713,74 @@ export async function mergeWithKsOnlyItems(
   const orphans = ksItems.filter((ks) => !knownIds.has(ks.knowledge_id));
   return [...joined, ...orphans];
 }
+
+// ── Items of owners who are no active member ──
+
+/** The active members of a team and their roles, or the answer of Core when they can not be read. */
+export async function fetchActiveMembers(
+  deps: PanelDeps,
+  ctx: MetaCallContext,
+  teamId: string,
+): Promise<{ roles: Map<string, string> } | { error: MetaEnvelope<unknown> }> {
+  let error: MetaEnvelope<unknown> | undefined;
+  const members = await fetchAllMetaListItems<{ user_id: string; status: string; role: string }>(
+    deps, ctx, 'team-member/list', { team_id: teamId }, (env) => { error = env; },
+  );
+  if (error) return { error };
+  return { roles: new Map(members.filter((m) => m.status === 'active').map((m) => [m.user_id, m.role])) };
+}
+
+/** An active admin of the team, or the System Admin. */
+export async function isTeamOrSystemAdmin(
+  deps: PanelDeps,
+  ctx: MetaCallContext,
+  roles: Map<string, string>,
+  userId: string,
+): Promise<boolean> {
+  return roles.get(userId) === 'admin' || (await isCallerSystemAdmin(deps, ctx));
+}
+
+/** The page size of the knowledge service when the caller names none. */
+const KS_DEFAULT_LIMIT = 20;
+
+/**
+ * The list of the knowledge service for one caller. An admin gets it as it is. Another caller does not get an item of
+ * an owner who is no active member, unless all members may read its record. The page is cut after that, so `total`
+ * counts what the caller gets.
+ */
+export async function listKnowledgeForCaller<T extends { owner_user_id?: string | null }>(
+  deps: PanelDeps,
+  c: Context,
+  ctx: MetaCallContext,
+  request: {
+    teamId: string;
+    userId: string;
+    assetType: typeof ASSET_TYPE_WIKI | typeof ASSET_TYPE_CODE_GRAPH;
+    opts: { status?: string; limit?: number; offset?: number };
+    list: (opts: { status?: string; limit?: number; offset?: number }) => Promise<{ items: T[]; total: number }>;
+    idOf: (item: T) => string;
+  },
+): Promise<Response> {
+  const { teamId, userId, assetType, opts, list, idOf } = request;
+  const members = await fetchActiveMembers(deps, ctx, teamId);
+  if ('error' in members) return respondEnvelope(c, members.error);
+  if (await isTeamOrSystemAdmin(deps, ctx, members.roles, userId)) return runKs(c, () => list(opts));
+
+  let error: MetaEnvelope<unknown> | undefined;
+  const shared = await fetchAllMetaListItems<{ asset_id: string }>(
+    deps,
+    ctx,
+    'asset/list-accessible',
+    { user_id: userId, team_id: teamId, asset_type: assetType, action: 'read', visibility: 'team' },
+    (env) => { error = env; },
+  );
+  if (error) return respondEnvelope(c, error);
+  const sharedIds = new Set(shared.map((a) => a.asset_id));
+  return runKs(c, async () => {
+    const all = await fetchAllKsListItems((page) => list({ status: opts.status, ...page }));
+    const kept = all.filter((i) => !i.owner_user_id || members.roles.has(i.owner_user_id) || sharedIds.has(idOf(i)));
+    const start = Math.max(0, opts.offset ?? 0);
+    const limit = opts.limit ?? KS_DEFAULT_LIMIT;
+    return { items: kept.slice(start, limit < 0 ? undefined : start + limit), total: kept.length };
+  });
+}

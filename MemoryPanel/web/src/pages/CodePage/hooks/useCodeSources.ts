@@ -10,13 +10,18 @@ import {
   type SourceProviderMeta,
 } from '@/lib/api/knowledge-api';
 import { useTeams, useAgents } from '@/services';
+import { useLatestRequest } from '@/lib/useLatestRequest';
+import { assetsApi, type Asset } from '@/lib/teamApi';
 import { readAuth } from '@/components/LoginGate';
-import { tea } from '@/lib/tea-bridge';
+import { tea, confirmThenRun } from '@/lib/tea-bridge';
 import { isValidGitUrl, isSshGitUrl, formatRepoName, SSH_SOURCE_ID, type ScopeTab, type StatusFilter, type SubView, type ViewMode } from '../constants/code-constants';
 
 export function useCodeSources() {
   const { t } = useTranslation();
   const [sources, setSources] = useState<CodeGraphDetail[]>([]);
+  // Private code graphs of people who are no active members. `sources` also holds their details, so that they can be
+  // opened.
+  const [ownerLeft, setOwnerLeft] = useState<{ teamId: string | null; rows: Asset[] }>({ teamId: null, rows: [] });
   const [loading, setLoading] = useState(false);
   // 默认展示 Agent 资产（fixed），避免用户误以为自己的资产在「团队资产」里
   const [scopeTab, setScopeTab] = useState<ScopeTab>('fixed');
@@ -115,12 +120,31 @@ export function useCodeSources() {
     const inFlightMap = new Map(inFlight.map((x) => [x.code_graph_id, x]));
     const sourceIds = new Set(sources.map((s) => s.code_graph_id));
     // 还没进 teamAssets 的（刚注册、meta 尚未登记）排在最前占位
-    const extras = inFlight.filter((x) => x.code_graph_id && !sourceIds.has(x.code_graph_id));
+    // An answer that came after a change of the team can name a graph of the earlier team.
+    const extras = inFlight.filter(
+      (x) => x.code_graph_id && !sourceIds.has(x.code_graph_id) && (!x.team_id || x.team_id === activeTeamId),
+    );
     return [...extras, ...sources.map((s) => inFlightMap.get(s.code_graph_id) ?? s)];
-  }, [sources, inFlight]);
+  }, [sources, inFlight, activeTeamId]);
+
+  const ownerLeftIds = useMemo(() => new Set(ownerLeft.rows.map((a) => a.asset_id)), [ownerLeft]);
+
+  const ownerLeftItems = useMemo(
+    () =>
+      (ownerLeft.teamId === activeTeamId ? ownerLeft.rows : []).map((a) => {
+        const detail = displaySources.find((source) => source.code_graph_id === a.asset_id);
+        return {
+          id: a.asset_id,
+          name: detail ? `${formatRepoName(detail.repo_name, detail.repo_url)} (${detail.branch})` : a.name,
+          ownerUserId: a.owner_user_id,
+          canOpen: !!detail,
+        };
+      }),
+    [ownerLeft, displaySources, activeTeamId],
+  );
 
   const scopeSources = useMemo(() => {
-    if (scopeTab === 'team') return displaySources;
+    if (scopeTab === 'team') return displaySources.filter((source) => !ownerLeftIds.has(source.code_graph_id));
     if (scopeTab === 'fixed') {
       if (!agentFilter) return [];
       return displaySources.filter(
@@ -128,7 +152,7 @@ export function useCodeSources() {
       );
     }
     return displaySources;
-  }, [displaySources, scopeTab, agentFilter, fixedBoundIds]);
+  }, [displaySources, scopeTab, agentFilter, fixedBoundIds, ownerLeftIds]);
 
   // 统计只跟随当前资产范围，避免搜索或状态筛选让概览数据失真。
   const stats = useMemo(
@@ -171,36 +195,56 @@ export function useCodeSources() {
   const [exploring, setExploring] = useState(false);
   const [exploreResult, setExploreResult] = useState('');
 
-  // 请求序号防竞态：快速切换 tab 时，先发的请求可能后返回，
-  // 旧 tab 的数据会覆盖新 tab 的数据。每次 fetch 递增序号，
-  // 响应回来时校验序号是否仍是最新，不是就丢弃。
-  const fetchSeqRef = useRef(0);
+  // 请求防竞态：只有当前展示的 team / tab 的最新一次请求可以写入结果。
+  const startSources = useLatestRequest(`${activeTeamId}|${scopeTab}`);
 
   const fetchSources = useCallback(async () => {
+    const isWanted = startSources(`${activeTeamId}|${scopeTab}`);
+    if (!isWanted) return;
     if (!activeTeamId) {
       setSources([]);
+      setOwnerLeft({ teamId: null, rows: [] });
       setLoading(false);
       return;
     }
-    const seq = ++fetchSeqRef.current;
     setLoading(true);
     // 立即清空旧数据 —— 否则切 tab 时会先看到上一个 tab 的列表，
     // 新数据到了才突然替换，视觉上就是"闪一下"。
     setSources([]);
+    setOwnerLeft({ teamId: null, rows: [] });
     try {
       // 资产统一为团队维度（visibility=team），无 private/我的资产概念。
       // fixed tab 也是拿全量 team 资产，再按 fixedBoundIds 过滤。
-      const data = await knowledgeApi.code.teamAssets(activeTeamId);
-      if (seq !== fetchSeqRef.current) return; // 已被后续请求取代
-      setSources(Array.isArray(data) ? data : []);
+      const [data, left] = await Promise.all([
+        knowledgeApi.code.teamAssets(activeTeamId),
+        assetsApi.ownerLeft(activeTeamId, 'code_graph').catch((e: unknown) => {
+          if (isWanted()) tea.notify.error(e);
+          return [];
+        }),
+      ]);
+      const listed = Array.isArray(data) ? data : [];
+      const details = await Promise.all(
+        left
+          .filter((a) => !listed.some((source) => source.code_graph_id === a.asset_id))
+          .map((a) =>
+            knowledgeApi.code
+              .get(a.asset_id)
+              .then((detail) => ({ ...detail, owner_user_id: a.owner_user_id }))
+              .catch(() => null),
+          ),
+      );
+      if (!isWanted()) return; // 已被后续请求取代
+      setOwnerLeft({ teamId: activeTeamId, rows: left });
+      setSources([...listed, ...details.filter((detail): detail is NonNullable<typeof detail> => !!detail)]);
     } catch (e: unknown) {
-      if (seq !== fetchSeqRef.current) return;
+      if (!isWanted()) return;
       tea.notify.error(e);
       setSources([]);
+      setOwnerLeft({ teamId: null, rows: [] });
     } finally {
-      if (seq === fetchSeqRef.current) setLoading(false);
+      if (isWanted()) setLoading(false);
     }
-  }, [activeTeamId, scopeTab]);
+  }, [activeTeamId, scopeTab, startSources]);
 
   // 触发 fetchSources：依赖原始参数 + fetchSources，并用 key 去重防止短时间内重复触发。
   const fetchKeyRef = useRef<string>('');
@@ -436,11 +480,13 @@ export function useCodeSources() {
 
   const handleDelete = async (cgId: string) => {
     const source = sources.find((s) => s.code_graph_id === cgId);
-    if (!source) return;
+    // A row of an absent owner whose detail can not be read has its name only.
+    const unread = ownerLeft.rows.find((a) => a.asset_id === cgId);
+    if (!source && !unread) return;
     const ok = await tea.confirm({
       message: t('code.confirm.delete', {
-        name: formatRepoName(source.repo_name, source.repo_url),
-        branch: source.branch,
+        name: source ? formatRepoName(source.repo_name, source.repo_url) : unread!.name,
+        branch: source ? source.branch : '—',
       }),
       okText: t('code.action.delete'),
     });
@@ -459,6 +505,21 @@ export function useCodeSources() {
     } catch (e: unknown) {
       tea.notify.error(e);
     }
+  };
+
+  const handleShare = async (cgId: string, name: string) => {
+    await confirmThenRun(
+      {
+        message: t('ownerLeft.share.confirm', { name }),
+        description: t('ownerLeft.share.desc'),
+        okText: t('ownerLeft.share'),
+      },
+      async () => {
+        await assetsApi.update(cgId, { visibility: 'team' });
+        tea.notify.success(t('ownerLeft.shared'));
+        await fetchSources();
+      },
+    );
   };
 
   const openDetail = (cgId: string) => {
@@ -575,11 +636,13 @@ export function useCodeSources() {
     handleRegister,
     handleSync,
     handleDelete,
+    handleShare,
     openDetail,
     handleSearch,
     handleExplore,
     // computed
     scopeSources,
+    ownerLeftItems,
     stats,
     filteredSources,
   };

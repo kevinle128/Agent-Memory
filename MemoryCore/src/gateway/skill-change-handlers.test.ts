@@ -1,3 +1,4 @@
+import type http from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -8,6 +9,9 @@ import {
   type SkillHarness,
 } from "../core/skill/__contract__/skill-core-harness.js";
 import { TcvdbSkillStore } from "../core/store/tcvdb/skill-store.js";
+import { handleV3MetaRoute } from "../metadata/router/v3-meta-router.js";
+import { MetadataService } from "../metadata/service/metadata-service.js";
+import { SqliteMetadataStore } from "../metadata/store/sqlite-adapter.js";
 import {
   handleCreate,
   handleProposalApprove,
@@ -487,5 +491,53 @@ describe("mark-template", () => {
     const res = await handleMarkTemplate({ ...IDS, skill_id: g.skill_id, reason: "Seed template" }, auth, "r", deps());
     expect(res.code).toBe(0);
     expect(res.data).toMatchObject({ version: 2, scope: "global", origin: "template", change_source: "template" });
+  });
+});
+
+describe("the record of a skill that has none", () => {
+  it("is not made by a member through asset/create, so the member does not decide on the proposals of the skill", async () => {
+    h = createSkillHarness({ mode: "code" });
+    const store = new SqliteMetadataStore(":memory:");
+    await store.init();
+    try {
+      const meta = new MetadataService(store);
+      const userOf = async (username: string) => {
+        const user = await store.createUser({ auth_provider: "local", external_id: username, username, email: `${username}@example.com` });
+        return { userId: user.user_id, key: (await store.getDefaultUserKey(user.user_id))!.key_value };
+      };
+      const owner = await userOf("owner");
+      const member = await userOf("member");
+      const team_id = (await store.createTeam({ name: "a", owner_user_id: owner.userId })).team_id;
+      await store.addTeamMember({ team_id, user_id: member.userId, role: "member" });
+      const agent_id = (await store.createAgent({ team_id, owner_user_id: owner.userId, name: "agent" })).agent_id;
+      const ids = { user_id: owner.userId, team_id, agent_id };
+
+      const created = await handleCreate({ ...ids, name: "team-rules", content: skillMd("team-rules") }, auth, "r", deps());
+      const { skill_id } = created.data as { skill_id: string };
+      const proposed = await handleUpdate(
+        { ...ids, skill_id, expected_version: 1, content: skillMd("team-rules", "Proposed."), ...EXTRACTED }, auth, "r", deps(),
+      );
+      const { proposal_id } = (proposed.data as { proposal: { proposal_id: string } }).proposal;
+      const approve = () => handleProposalApprove(
+        { proposal_id, team_id, user_id: member.userId }, auth, "r", deps({ getMetadataService: async () => meta }),
+      );
+      expect((await approve()).code).toBe(40301);
+
+      let status = 0;
+      await handleV3MetaRoute(
+        { headers: { "x-tdai-service-id": "default", "x-tdai-user-key": member.key } } as unknown as http.IncomingMessage,
+        {} as http.ServerResponse,
+        "/v3/meta/asset/create",
+        "POST",
+        async <T>() => ({ asset_id: skill_id, team_id, asset_type: "skill", name: "made", owner_user_id: member.userId, source_type: "manual" }) as T,
+        (_res, code) => { status = code; },
+        { getMetadataService: () => meta, logger: {} as never, getSupportedAgents: () => [] },
+      );
+
+      expect(status).toBe(403);
+      expect((await approve()).code).toBe(40301);
+    } finally {
+      await store.close();
+    }
   });
 });

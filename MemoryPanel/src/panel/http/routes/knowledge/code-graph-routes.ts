@@ -17,6 +17,7 @@ import {
   strArray,
   okEnvelope,
   requireTeamMember,
+  listKnowledgeForCaller,
   requireKnowledgeRead,
   runKs,
   ensureKnowledgeAsset,
@@ -41,7 +42,14 @@ export function registerKnowledgeCodeGraphRoutes(api: Hono, deps: PanelDeps): vo
       limit: typeof body.limit === 'number' ? body.limit : undefined,
       offset: typeof body.offset === 'number' ? body.offset : undefined,
     };
-    return runKs(c, () => kc.codeGraphList(teamId, opts));
+    return listKnowledgeForCaller(deps, c, ctx, {
+      teamId,
+      userId: gate.userId,
+      assetType: ASSET_TYPE_CODE_GRAPH,
+      opts,
+      list: (page) => kc.codeGraphList(teamId, page),
+      idOf: (item) => item.code_graph_id,
+    });
   });
 
   // C1 create — team 门控；KS create 后自动 build，meta 在 ready callback 登记

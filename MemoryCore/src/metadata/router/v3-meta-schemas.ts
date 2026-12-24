@@ -379,6 +379,8 @@ export const assetListSchema = z.object({
   status: assetStatus.optional(),
   owner_user_id: z.string().optional(),
   visibility: visibility.optional(),
+  /** Only the assets whose owner is no active member of the team, for a team admin and the System Admin. */
+  owner_left: z.boolean().optional(),
 }).merge(paginationInputSchema);
 export const assetTouchUsageSchema = z.object({ asset_id: nonEmpty });
 

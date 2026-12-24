@@ -10,6 +10,7 @@ import { knowledgeApi, type SourceProviderFormField } from '@/lib/api/knowledge-
 import { tea } from '@/lib/tea-bridge';
 import AllocateAssetDialog from '@/components/asset/AllocateAssetDialog';
 import { AssetPageHeader } from '@/components/asset/AssetPageHeader';
+import { OwnerLeftGroup } from '@/components/asset/OwnerLeftGroup';
 import { formatShortTime, SCOPE_LABEL_KEYS, type StatusFilter, type ViewMode, type WikiScopeTab } from '../constants/wiki-constants';
 import { WikiOwnerLabel, WikiStatusBadge } from './wiki-ui';
 import { WikiActions } from './wiki-detail-components';
@@ -32,6 +33,8 @@ export default function WikiSourcesPanel() {
     teamAgents,
     // list view
     sources,
+    scopeSources,
+    ownerLeftItems,
     loading,
     scopeTab,
     setScopeTab,
@@ -68,6 +71,7 @@ export default function WikiSourcesPanel() {
     fetchFixedBindings,
     handleIngest,
     handleDelete,
+    handleShare,
     openDetail,
     handleUnbindWiki,
     handleCreate,
@@ -178,7 +182,7 @@ export default function WikiSourcesPanel() {
                 </div>
               ))}
             </div>
-          ) : sources.length === 0 ? (
+          ) : (scopeTab === 'team' ? scopeSources : sources).length === 0 ? (
             <StatusTip
               status="empty"
               emptyText={
@@ -323,6 +327,15 @@ export default function WikiSourcesPanel() {
           )}
         </Card.Body>
       </Card>
+
+      {scopeTab === 'team' && (
+        <OwnerLeftGroup
+          items={ownerLeftItems}
+          onOpen={(item) => openDetail(item.id)}
+          onShare={(item) => handleShare(item.id, item.name)}
+          onDelete={(item) => handleDelete(item.id, item.name)}
+        />
+      )}
 
       {/* Create Modal */}
       {showCreate && (
