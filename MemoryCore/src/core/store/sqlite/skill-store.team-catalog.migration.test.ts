@@ -5,7 +5,12 @@
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { LOCAL_SKILL_INVENTORY_DDL, TEAM_CATALOG_DDL } from "../../skill/skill-store-ddl.js";
+import {
+  LOCAL_SKILL_INVENTORY_DDL,
+  TEAM_CATALOG_DDL,
+  TEAM_CATALOG_REQUESTS_DDL,
+  TEAM_CATALOG_VERSIONS_DDL,
+} from "../../skill/skill-store-ddl.js";
 import { seedTeamCatalogRow } from "../../skill/__contract__/team-catalog-seed.js";
 import { SqliteSkillStore } from "./skill-store.js";
 
@@ -129,6 +134,71 @@ describe("SqliteSkillStore.init adds team catalog and usage tables on an old dat
     expect(store.listTeamCatalogVersions("t", "plugin", "a", 10)).toMatchObject([{ version: 3, changes: null }]);
   });
 
+  const SOURCE_COLUMNS = ["upstream_url", "upstream_path", "upstream_commit", "upstream_entry"];
+  const NO_SOURCE = Object.fromEntries(SOURCE_COLUMNS.map((column) => [column, null]));
+  const TABLES = ["team_catalog_items", "team_catalog_versions", "team_catalog_requests"];
+
+  /** The three catalog tables as the release before the source columns left them, one row in each. */
+  function openCatalogWithoutSourceColumns(): DatabaseSync {
+    const old = new DatabaseSync(":memory:");
+    old.exec(OLD_SKILLS_DDL);
+    old.exec(TEAM_CATALOG_DDL);
+    old.exec("ALTER TABLE team_catalog_items ADD COLUMN approved_by TEXT");
+    old.exec("ALTER TABLE team_catalog_items ADD COLUMN note TEXT NOT NULL DEFAULT ''");
+    old.exec(TEAM_CATALOG_REQUESTS_DDL);
+    old.exec("ALTER TABLE team_catalog_requests ADD COLUMN note TEXT NOT NULL DEFAULT ''");
+    old.exec(TEAM_CATALOG_VERSIONS_DDL);
+    old.exec(
+      `INSERT INTO team_catalog_items (item_id, team_id, kind, name, version, content_hash, file_count,
+         total_bytes, manifest_json, updated_by, created_at_ms, updated_at_ms)
+       VALUES ('tcat-old', 't', 'plugin', 'p', 3, 'h', 1, 2, '[]', 'u', 1, 2);
+       INSERT INTO team_catalog_versions (item_id, team_id, kind, name, version, content_hash, file_count,
+         total_bytes, manifest_json, updated_by, created_at_ms)
+       VALUES ('tcat-old', 't', 'plugin', 'p', 3, 'h', 1, 2, '[]', 'u', 2);
+       INSERT INTO team_catalog_requests (request_id, team_id, kind, name, content_hash, file_count, total_bytes,
+         manifest_json, base_version, submitted_by, submitted_at_ms, status)
+       VALUES ('tcreq-old', 't', 'plugin', 'p', 'h', 1, 2, '[]', 3, 'u', 3, 'pending')`,
+    );
+    return old;
+  }
+
+  const rows = (table: string) => db!.prepare(`SELECT * FROM ${table}`).all() as Array<Record<string, unknown>>;
+  const schema = () => db!.prepare("SELECT name, sql FROM sqlite_master ORDER BY name").all();
+
+  it("adds the source columns as NULL, keeps every old value, and a second init changes nothing", () => {
+    db = openCatalogWithoutSourceColumns();
+    const before = TABLES.map(rows);
+    const store = new SqliteSkillStore({ db, dimensions: 0 });
+    store.init();
+    TABLES.forEach((table, index) => {
+      expect(rows(table), table).toEqual(before[index]!.map((row) => ({ ...row, ...NO_SOURCE })));
+    });
+    expect(store.getTeamCatalogItem("t", "plugin", "p")).toMatchObject({ version: 3, ...NO_SOURCE });
+    expect(store.getTeamCatalogVersion("t", "plugin", "p", 3)).toMatchObject(NO_SOURCE);
+    expect(store.getTeamCatalogRequest("tcreq-old")).toMatchObject(NO_SOURCE);
+
+    const migrated = { schema: schema(), rows: TABLES.map(rows) };
+    store.init();
+    expect({ schema: schema(), rows: TABLES.map(rows) }).toEqual(migrated);
+  });
+
+  it("still serves the statements of the release without the source columns", () => {
+    db = openCatalogWithoutSourceColumns();
+    const oldColumns = TABLES.map((table) =>
+      (db!.prepare(`PRAGMA table_info('${table}')`).all() as Array<{ name: string }>).map((c) => c.name).join(", "));
+    new SqliteSkillStore({ db, dimensions: 0 }).init();
+
+    TABLES.forEach((table, index) => {
+      expect(db!.prepare(`SELECT ${oldColumns[index]} FROM ${table}`).all(), table).toHaveLength(1);
+    });
+    db.prepare(
+      `INSERT INTO team_catalog_versions (item_id, team_id, kind, name, version, content_hash, file_count,
+         total_bytes, manifest_json, updated_by, created_at_ms)
+       VALUES ('tcat-old', 't', 'plugin', 'p', 4, 'h2', 1, 2, '[]', 'u', 4)`,
+    ).run();
+    expect(rows("team_catalog_versions")).toHaveLength(2);
+  });
+
   it("enforces version and version-floor checks when no row exists in team_catalog_items", () => {
     db = new DatabaseSync(":memory:");
     db.exec(OLD_SKILLS_DDL);
@@ -149,6 +219,7 @@ describe("SqliteSkillStore.init adds team catalog and usage tables on an old dat
       updated_by: "u",
       approved_by: null,
       note: "",
+      upstream_url: null, upstream_path: null, upstream_commit: null, upstream_entry: null,
       created_at_ms: 1,
       updated_at_ms: 2,
       files: [],
@@ -191,6 +262,7 @@ describe("SqliteSkillStore.init adds team catalog and usage tables on an old dat
       decided_at_ms: null,
       reject_reason: null,
       result_version: null,
+      upstream_url: null, upstream_path: null, upstream_commit: null, upstream_entry: null,
       files: [],
     }, 10);
     expect(inserted).toEqual({ ok: true, replaced: [] });
