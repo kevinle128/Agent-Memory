@@ -101,7 +101,7 @@ describe("team routing in the runners", () => {
   describe("Claude Code", () => {
     it("sends a team B request to its own account and never to team A", async () => {
       prime([claudePool("team-a"), claudePool("team-b")], [claudeAccount("team-a"), claudeAccount("team-b")]);
-      await registerPoolTestSession("claude-code", "sess-b", "team-b");
+      await registerPoolTestSession(SPACE, "claude-code", "sess-b", "team-b");
       const { upstreamCalls } = installFetch(() => jsonResponse(message));
       const res = await claude({ "x-claude-code-session-id": "sess-b" });
       await res.text();
@@ -113,7 +113,7 @@ describe("team routing in the runners", () => {
 
     it("sends a team A request to its own account when the user is in both teams", async () => {
       prime([claudePool("team-a"), claudePool("team-b")], [claudeAccount("team-a"), claudeAccount("team-b")]);
-      await registerPoolTestSession("claude-code", "sess-a", "team-a");
+      await registerPoolTestSession(SPACE, "claude-code", "sess-a", "team-a");
       const { upstreamCalls } = installFetch(() => jsonResponse(message));
       await (await claude({ "x-claude-code-session-id": "sess-a" })).text();
       expect(upstreamCalls[0]!.headers["authorization"]).toBe("Bearer claude-token-team-a");
@@ -123,7 +123,7 @@ describe("team routing in the runners", () => {
     it("sends a request of a team without a pool to the shared normal upstream, with no pool token", async () => {
       setPoolTestTeams(["team-a", "team-c"]);
       prime([claudePool("team-a")], [claudeAccount("team-a")]);
-      await registerPoolTestSession("claude-code", "sess-c", "team-c");
+      await registerPoolTestSession(SPACE, "claude-code", "sess-c", "team-c");
       const { upstreamCalls } = installFetch(() => jsonResponse(message));
       const res = await claude({ "x-claude-code-session-id": "sess-c", "x-api-key": "client-key" });
       await res.text();
@@ -212,9 +212,9 @@ describe("team routing in the runners", () => {
     it("a session never moves to the pool of another team after the first account is bound", async () => {
       prime([claudePool("team-a"), claudePool("team-b")], [claudeAccount("team-a"), claudeAccount("team-b")]);
       const { upstreamCalls } = installFetch(() => jsonResponse(message));
-      await registerPoolTestSession("claude-code", "sess-move", "team-a");
+      await registerPoolTestSession(SPACE, "claude-code", "sess-move", "team-a");
       await (await claude({ "x-claude-code-session-id": "sess-move" })).text();
-      await registerPoolTestSession("claude-code", "sess-move", "team-b");
+      await registerPoolTestSession(SPACE, "claude-code", "sess-move", "team-b");
       await (await claude({ "x-claude-code-session-id": "sess-move" })).text();
       expect(upstreamCalls.map((call) => call.headers["authorization"])).toEqual([
         "Bearer claude-token-team-a", "Bearer claude-token-team-b",
@@ -225,7 +225,7 @@ describe("team routing in the runners", () => {
   describe("Codex", () => {
     it("sends a team B request to its own account and never to team A", async () => {
       prime([codexPool("team-a"), codexPool("team-b")], [codexAccount("team-a"), codexAccount("team-b")]);
-      await registerPoolTestSession("codex", "cx-b", "team-b");
+      await registerPoolTestSession(SPACE, "codex", "cx-b", "team-b");
       const { upstreamCalls } = installFetch(() => sse());
       await (await codex({ "session-id": "cx-b" })).text();
       expect(upstreamCalls).toHaveLength(1);
@@ -238,7 +238,7 @@ describe("team routing in the runners", () => {
     it("sends a request of a team without a pool to the shared normal upstream", async () => {
       setPoolTestTeams(["team-a", "team-c"]);
       prime([codexPool("team-a")], [codexAccount("team-a")]);
-      await registerPoolTestSession("codex", "cx-c", "team-c");
+      await registerPoolTestSession(SPACE, "codex", "cx-c", "team-c");
       const { upstreamCalls } = installFetch(() => sse());
       await (await codex({ "session-id": "cx-c" })).text();
       expect(upstreamCalls[0]!.url).toMatch(/^http:\/\/global-upstream\.test/);
@@ -272,7 +272,7 @@ describe("team routing in the runners", () => {
 
     it("a subagent request follows the team of its parent session", async () => {
       prime([codexPool("team-a"), codexPool("team-b")], [codexAccount("team-a"), codexAccount("team-b")]);
-      await registerPoolTestSession("codex", "cx-parent", "team-b");
+      await registerPoolTestSession(SPACE, "codex", "cx-parent", "team-b");
       const { upstreamCalls } = installFetch(() => sse());
       await (await codex({ "session-id": "cx-child", "x-parent-conversation-id": "cx-parent" })).text();
       expect(upstreamCalls[0]!.headers["authorization"]).toBe("Bearer codex-token-team-b");

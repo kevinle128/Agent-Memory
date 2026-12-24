@@ -65,7 +65,7 @@ function ask(partial: Partial<RequestTeamInput> = {}) {
 
 async function seed(state: Partial<SessionInitState> & { status: SessionInitState["status"] }, sessionId = "s1", userId = POOL_TEST_USER): Promise<void> {
   const keyId = `claude-code:${sessionId}`;
-  await getSessionStore().set(keyId, { keyId, startedAt: Date.now(), attemptCount: 0, userId, ...state } as SessionInitState);
+  await getSessionStore().forUser(userId, SPACE).set(keyId, { keyId, startedAt: Date.now(), attemptCount: 0, userId, ...state } as SessionInitState);
 }
 
 const registered = (team: string): Partial<SessionInitState> & { status: "initialized" } => ({
@@ -149,16 +149,16 @@ describe("request team helper", () => {
     it("uses the L2b binding of a woken session without a rebuild", async () => {
       prime([poolOf("team-a")], [accountOf("team-a")]);
       const getBinding = vi.fn(async () => ({ outcome: "initialized" as const, userId: POOL_TEST_USER, teamId: "team-b", agentSource: "claude-code" }));
-      getSessionStore().setBindingRepo({ getBinding } as unknown as BindingRepo);
+      getSessionStore().setBindingRepo({ getBinding, getOwnBinding: async () => null } as unknown as BindingRepo);
       expect(await ask()).toEqual({ kind: "team", teamId: "team-b", source: "session" });
       expect(getBinding).toHaveBeenCalledTimes(1);
-      expect(getSessionStore().get("claude-code:s1")).toBeUndefined();
+      expect(getSessionStore().getForLastUser("claude-code:s1")?.state).toBeUndefined();
     });
 
     it("ignores an L2b binding of another user", async () => {
       prime([poolOf("team-a")], [accountOf("team-a")]);
       const getBinding = vi.fn(async () => ({ outcome: "initialized" as const, userId: "usr-other", teamId: "team-b", agentSource: "claude-code" }));
-      getSessionStore().setBindingRepo({ getBinding } as unknown as BindingRepo);
+      getSessionStore().setBindingRepo({ getBinding, getOwnBinding: async () => null } as unknown as BindingRepo);
       expect((await ask())).toMatchObject({ kind: "team", source: "fallback" });
     });
 

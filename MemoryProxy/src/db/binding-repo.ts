@@ -13,11 +13,16 @@
  *   - 拍平后:方法签名减到 `(spaceId, sessionId)`,userId/agentSource 挪到
  *     `SessionBinding` 结构体里,`userKey` 也一起存进去(memory-bridge L2b
  *     恢复后 chat_memory 检索不再降级)
+ *
+ * A session id has two kinds of record. The shared one has the key `(spaceId, sessionId)` and holds
+ * the last user of the id, for readers that have no user. The own one of each user has the key
+ * `(spaceId, userId, agentSource, sessionId)`, and session recovery reads it first.
  */
 
 import type { Redis } from "ioredis";
 
 const REDIS_KEY_PREFIX = "inj:binding:";
+const REDIS_OWN_KEY_PREFIX = "inj:own-binding:";
 const DEFAULT_BINDING_TTL_DAYS = 30;
 
 export interface SessionBinding {
@@ -40,7 +45,20 @@ export interface SessionBinding {
   userKey?: string;
 }
 
+/** The user and the client of one own binding. */
+export interface BindingOwner {
+  userId: string;
+  agentSource: string;
+}
+
 export interface BindingRepo {
+  getOwnBinding(spaceId: string, sessionId: string, owner: BindingOwner): Promise<SessionBinding | null>;
+  putOwnBinding(spaceId: string, sessionId: string, owner: BindingOwner, binding: SessionBinding): Promise<void>;
+  /** Writes only when the owner has no record yet, in one step of the store. */
+  keepOwnBinding(spaceId: string, sessionId: string, owner: BindingOwner, binding: SessionBinding): Promise<void>;
+  deleteOwnBinding(spaceId: string, sessionId: string, owner: BindingOwner): Promise<void>;
+  touchOwnBinding(spaceId: string, sessionId: string, owner: BindingOwner): Promise<void>;
+  /** The shared record. A write replaces all its fields. */
   getBinding(spaceId: string, sessionId: string): Promise<SessionBinding | null>;
   putBinding(spaceId: string, sessionId: string, binding: SessionBinding): Promise<void>;
   deleteBinding(spaceId: string, sessionId: string): Promise<void>;
@@ -56,11 +74,53 @@ function redisKey(spaceId: string, sessionId: string): string {
   return `${REDIS_KEY_PREFIX}${sp}:${sessionId}`;
 }
 
+/** JSON keeps the four parts apart, whatever characters they hold. */
+function redisOwnKey(spaceId: string, sessionId: string, owner: BindingOwner): string {
+  return REDIS_OWN_KEY_PREFIX + JSON.stringify([spaceId || "_default", owner.userId, owner.agentSource, sessionId]);
+}
+
 export class RedisBindingRepo implements BindingRepo {
   constructor(
     private redis: Redis,
     private bindingTtlDays: number = DEFAULT_BINDING_TTL_DAYS,
   ) {}
+
+  async getOwnBinding(spaceId: string, sessionId: string, owner: BindingOwner): Promise<SessionBinding | null> {
+    try {
+      const raw = await this.redis.get(redisOwnKey(spaceId, sessionId, owner));
+      return raw ? (JSON.parse(raw) as SessionBinding) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async putOwnBinding(spaceId: string, sessionId: string, owner: BindingOwner, binding: SessionBinding): Promise<void> {
+    await this.writeOwn(spaceId, sessionId, () =>
+      this.redis.set(redisOwnKey(spaceId, sessionId, owner), JSON.stringify(binding), "EX", ttlSeconds(this.bindingTtlDays)));
+  }
+
+  async keepOwnBinding(spaceId: string, sessionId: string, owner: BindingOwner, binding: SessionBinding): Promise<void> {
+    await this.writeOwn(spaceId, sessionId, () =>
+      this.redis.set(redisOwnKey(spaceId, sessionId, owner), JSON.stringify(binding), "EX", ttlSeconds(this.bindingTtlDays), "NX"));
+  }
+
+  async deleteOwnBinding(spaceId: string, sessionId: string, owner: BindingOwner): Promise<void> {
+    await this.writeOwn(spaceId, sessionId, () => this.redis.del(redisOwnKey(spaceId, sessionId, owner)));
+  }
+
+  async touchOwnBinding(spaceId: string, sessionId: string, owner: BindingOwner): Promise<void> {
+    await this.writeOwn(spaceId, sessionId, () =>
+      this.redis.expire(redisOwnKey(spaceId, sessionId, owner), ttlSeconds(this.bindingTtlDays)));
+  }
+
+  /** A failed write is logged and stops no request. The record holds the user key, so only the error text is logged. */
+  private async writeOwn(spaceId: string, sessionId: string, write: () => Promise<unknown>): Promise<void> {
+    try {
+      await write();
+    } catch (err) {
+      console.warn(`[redis-binding] write failed space=${spaceId} sid=${sessionId}: ${(err as Error).message}`);
+    }
+  }
 
   async getBinding(spaceId: string, sessionId: string): Promise<SessionBinding | null> {
     try {
@@ -96,8 +156,8 @@ export class RedisBindingRepo implements BindingRepo {
       if (binding.userKey) fields.user_key = binding.userKey;
 
       const key = redisKey(spaceId, sessionId);
-      await this.redis.hset(key, fields);
-      await this.redis.expire(key, ttlSeconds(this.bindingTtlDays));
+      // One transaction: no field of the record before stays, and no reader sees the key empty.
+      await this.redis.multi().del(key).hset(key, fields).expire(key, ttlSeconds(this.bindingTtlDays)).exec();
     } catch {
       /* ignore */
     }
@@ -124,6 +184,11 @@ export class RedisBindingRepo implements BindingRepo {
 
 /** Null repo for when Redis is disabled. */
 export class NullBindingRepo implements BindingRepo {
+  async getOwnBinding(): Promise<SessionBinding | null> { return null; }
+  async putOwnBinding(): Promise<void> {}
+  async keepOwnBinding(): Promise<void> {}
+  async deleteOwnBinding(): Promise<void> {}
+  async touchOwnBinding(): Promise<void> {}
   async getBinding(_spaceId: string, _sessionId: string): Promise<SessionBinding | null> { return null; }
   async putBinding(_spaceId: string, _sessionId: string, _binding: SessionBinding): Promise<void> {}
   async deleteBinding(_spaceId: string, _sessionId: string): Promise<void> {}

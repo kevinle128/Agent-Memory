@@ -157,7 +157,7 @@ describe("codex WebSocket through the pool", () => {
     config.injection = { ...config.injection, enabled: true, injectors: ["tdai-memory"] };
     if (options.sessionInit) {
       useRealSessionTeams();
-      await registerPoolTestSession("codex", "sess-1", "team-a");
+      await registerPoolTestSession(SPACE, "codex", "sess-1", "team-a");
     }
     const app = makeApp(config);
     proxy = serve({ fetch: app.fetch, port: 0, hostname: "127.0.0.1" });

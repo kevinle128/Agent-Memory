@@ -17,6 +17,8 @@ import type { SessionInitState } from "../session/types.js";
 // ── Types ──────────────────────────────────────────────────────────────────
 
 export interface ForceArchiveInput {
+  /** The user of the `mem:` command. Null for the HTTP route, which names a session and no user. */
+  userId: string | null;
   sessionKey: string;
   agentSource: string;
   config: ProxyConfig;
@@ -60,7 +62,9 @@ export async function forceArchiveSkill(input: ForceArchiveInput): Promise<Force
   // 从 SessionStore 取 session 状态
   const compositeKey = `${agentSource}:${sessionKey}`;
   const store = getSessionStore();
-  const state: SessionInitState | undefined = store.get(compositeKey);
+  const state: SessionInitState | undefined = input.userId === null
+    ? store.getForLastUser(compositeKey, spaceId)?.state
+    : store.forUser(input.userId, spaceId).get(compositeKey);
 
   if (!state || !state.sessionInfo) {
     return { success: false, error: `Session not found: ${sessionKey}` };
@@ -125,6 +129,7 @@ export function createSessionForceArchiveHandler(config: ProxyConfig) {
     const spaceId = typeof body.space_id === "string" ? body.space_id : "";
 
     const result = await forceArchiveSkill({
+      userId: null,
       sessionKey,
       agentSource,
       config,

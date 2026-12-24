@@ -5,7 +5,10 @@ const sessions = vi.hoisted(() => ({ states: new Map<string, unknown>() }));
 
 vi.mock("../../session/store.js", () => ({
   getSessionStore: () => ({
-    get: (key: string) => sessions.states.get(key),
+    getForLastUser: (key: string) => {
+      const state = sessions.states.get(key);
+      return state && { state };
+    },
     getBindingRepo: () => undefined,
   }),
 }));

@@ -29,7 +29,8 @@ export async function executeSessionReset(ctx: MemCommandContext): Promise<MemCo
   const compositeKey = `${ctx.agentSource}:${ctx.sessionKey}`;
 
   // 记录 old 状态用于观测(埋点在 Commit 4 追加,现在只在返回值 data 里带上)
-  const before = store.get(compositeKey);
+  const sessions = store.forUser(ctx.userId, ctx.spaceId);
+  const before = sessions.get(compositeKey);
   const oldStatus = before?.status ?? "uninitialized";
   const oldBypassed = !!before?.bypassed;
 
@@ -55,33 +56,11 @@ export async function executeSessionReset(ctx: MemCommandContext): Promise<MemCo
     resetFlow: true,
   };
 
-  // 兜底 bind identity:handler 路径正常会先调 store.getOrRecover(compositeKey, identity, ...)
-  // 完成 bind,但 pre-hook 前置拦截时 store 里未必已经 bind 过 —— 显式补一次
-  // 保证 store.set 的 L2a write-through 能命中正确 namespace。
-  store.bind(compositeKey, {
-    userId: ctx.userId,
-    agentSource: ctx.agentSource,
-    sessionId: ctx.sessionKey,
-    spaceId: ctx.spaceId,
-  });
-
-  await store.set(compositeKey, nextState);
+  await sessions.set(compositeKey, nextState);
 
   // 显式删除 L2b binding —— 否则下一次请求走 getOrRecover 时 step 3 rebuildFromBinding
   // 会用旧 initialized binding 直接灌回来,resetFlow 空跑。
-  // store.set 内部已经 `deleteBinding` 了 pending 状态(只在 initialized 才 put),
-  // 但为了防御性:这里显式 delete,不依赖 store.set 内部行为的实现细节。
-  const bindingRepo = store.getBindingRepo();
-  if (bindingRepo) {
-    try {
-      await bindingRepo.deleteBinding(ctx.spaceId, ctx.sessionKey);
-    } catch (err) {
-      console.warn(
-        `[mem-command:session-reset] deleteBinding failed for ${compositeKey}: ` +
-          (err instanceof Error ? err.message : String(err)),
-      );
-    }
-  }
+  await sessions.forgetBinding(compositeKey);
 
   // ── observability ────────────────────────────────────────────────────────
   // 结构化 audit log — 让运维在 dashboard / grep 时能精确抓到 session-reset

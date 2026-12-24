@@ -40,10 +40,9 @@ import {
   type RecallLogRow,
   type RecallOutcome,
 } from "../db/hook-recall-log.js";
-import { loadSessionIdsL1, loadSessionIdsL2, resolveMemoryCtxs, type SessionIdFields } from "../memory/memory-bridge.js";
+import { loadSessionIdsOfUser, resolveMemoryCtxs, type SessionIdFields } from "../memory/memory-bridge.js";
 import { authRejectionResponse, stageAuth } from "../pipeline/stages/auth.js";
 import { buildProjectIdentity } from "../project-scope/project-key.js";
-import { getSessionStore } from "../session/store.js";
 import { buildTdaiClientForRequest } from "../tdai/client.js";
 import { formatL1RecallBlock, formatL1RecallLine, searchL1InCtxs, type L1RecallHit } from "../tdai/l1-recall.js";
 import type { HookRecallConfig, ProxyConfig } from "../types.js";
@@ -132,14 +131,6 @@ function withTimeout<T>(work: Promise<T>, ms: number): Promise<T | typeof TIMEOU
   // A late failure of the work must not become an unhandled rejection.
   work.catch(() => undefined);
   return Promise.race([work, limit]).finally(() => clearTimeout(timer));
-}
-
-/** Session identity from the session store, then from the binding repo. */
-async function loadSession(spaceId: string, agentSource: string, sessionId: string): Promise<SessionIdFields | null> {
-  const ids = loadSessionIdsL1(`${agentSource}:${sessionId}`);
-  if (ids) return ids;
-  const repo = getSessionStore().getBindingRepo() ?? null;
-  return repo && spaceId ? loadSessionIdsL2(repo, spaceId, sessionId) : null;
 }
 
 export interface L1RecallRun {
@@ -260,7 +251,7 @@ export function createHookRecallHandler(config: ProxyConfig) {
 
     let ids: SessionIdFields | null;
     try {
-      ids = await loadSession(spaceId, agentSource, report.sessionId);
+      ids = await loadSessionIdsOfUser(userId, spaceId, agentSource, report.sessionId);
     } catch (err) {
       console.warn(`${TAG} session lookup failed session=${report.sessionId}:`, err instanceof Error ? err.message : String(err));
       ids = null;

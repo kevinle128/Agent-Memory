@@ -130,14 +130,14 @@ describe("antigravity session init", () => {
     await res.text();
     expect(res.status).toBe(200);
     expect(modelCalls()).toHaveLength(1);
-    expect(getSessionStore().get(`antigravity:${SESSION}`)).toMatchObject({ status: "initialized", sessionInfo: { agent_id: "ag-3", team_id: "tm-2", task_id: "tk-3" } });
+    expect(getSessionStore().getForLastUser(`antigravity:${SESSION}`)?.state).toMatchObject({ status: "initialized", sessionInfo: { agent_id: "ag-3", team_id: "tm-2", task_id: "tk-3" } });
   });
 
   it("auto-registers when the user has one team, one agent and one task", async () => {
     const res = await post([user("fix the bug")]);
     await res.text();
     expect(modelCalls()).toHaveLength(1);
-    expect(getSessionStore().get(`antigravity:${SESSION}`)).toMatchObject({
+    expect(getSessionStore().getForLastUser(`antigravity:${SESSION}`)?.state).toMatchObject({
       status: "initialized", sessionInfo: { agent_id: "ag-1", team_id: "tm-1", task_id: "tk-1" },
     });
   });
@@ -147,7 +147,7 @@ describe("antigravity session init", () => {
     const res = await post([user("fix the bug")], { "x-team-id": "tm-2", "x-agent-id": "ag-2", "x-task-id": "tk-3" });
     await res.text();
     expect(modelCalls()).toHaveLength(1);
-    expect(getSessionStore().get(`antigravity:${SESSION}`)).toMatchObject({ sessionInfo: { agent_id: "ag-2", task_id: "tk-3" } });
+    expect(getSessionStore().getForLastUser(`antigravity:${SESSION}`)?.state).toMatchObject({ sessionInfo: { agent_id: "ag-2", task_id: "tk-3" } });
   });
 
   it("asks which team as a Gemini SSE text turn when several teams exist, and sends nothing upstream", async () => {
@@ -160,7 +160,7 @@ describe("antigravity session init", () => {
     expect(text).toContain("Alpha");
     expect(text).toContain("Beta");
     expect(modelCalls()).toHaveLength(0);
-    expect(getSessionStore().get(`antigravity:${SESSION}`)).toMatchObject({ status: "pending_team_select" });
+    expect(getSessionStore().getForLastUser(`antigravity:${SESSION}`)?.state).toMatchObject({ status: "pending_team_select" });
   });
 
   it("registers on a numeric reply and forwards the original prompt without the question and reply turns", async () => {
@@ -173,7 +173,7 @@ describe("antigravity session init", () => {
     expect(second.status).toBe(200);
     expect(modelCalls()).toHaveLength(1);
     expect(upstreamContents()).toEqual([user("fix the bug")]);
-    expect(getSessionStore().get(`antigravity:${SESSION}`)).toMatchObject({
+    expect(getSessionStore().getForLastUser(`antigravity:${SESSION}`)?.state).toMatchObject({
       status: "initialized", sessionInfo: { team_id: "tm-2", agent_id: "ag-2", task_id: "tk-2" },
     });
 
@@ -193,7 +193,7 @@ describe("antigravity session init", () => {
     expect(text).toContain("Alpha");
     expect(text).not.toBe(question);
     expect(modelCalls()).toHaveLength(0);
-    expect(getSessionStore().get(`antigravity:${SESSION}`)).toMatchObject({ status: "pending_team_select", attemptCount: 1 });
+    expect(getSessionStore().getForLastUser(`antigravity:${SESSION}`)?.state).toMatchObject({ status: "pending_team_select", attemptCount: 1 });
   });
 
   it("asks the agent question after the team when the team has several agents, one question per turn", async () => {
@@ -211,7 +211,7 @@ describe("antigravity session init", () => {
     await done.text();
     expect(modelCalls()).toHaveLength(1);
     expect(upstreamContents()).toEqual([user("go")]);
-    expect(getSessionStore().get(`antigravity:${SESSION}`)).toMatchObject({ sessionInfo: { team_id: "tm-1", agent_id: "ag-2" } });
+    expect(getSessionStore().getForLastUser(`antigravity:${SESSION}`)?.state).toMatchObject({ sessionInfo: { team_id: "tm-1", agent_id: "ag-2" } });
   });
 
   it("does not ask a question for a side request (generateContent)", async () => {
@@ -221,7 +221,7 @@ describe("antigravity session init", () => {
     });
     await res.text();
     expect(modelCalls()).toHaveLength(1);
-    expect(getSessionStore().get(`antigravity:${SESSION}`)).toBeUndefined();
+    expect(getSessionStore().getForLastUser(`antigravity:${SESSION}`)?.state).toBeUndefined();
   });
 });
 
@@ -260,7 +260,7 @@ describe("agy wrapped user text", () => {
     await done.text();
     expect(modelCalls()).toHaveLength(1);
     expect(upstreamContents()).toEqual([prompt]);
-    expect(getSessionStore().get(`antigravity:${SESSION}`)).toMatchObject({ status: "initialized", sessionInfo: { team_id: "tm-2" } });
+    expect(getSessionStore().getForLastUser(`antigravity:${SESSION}`)?.state).toMatchObject({ status: "initialized", sessionInfo: { team_id: "tm-2" } });
   });
 
   it("recognizes yes at the asset question when the reply is wrapped", async () => {
@@ -271,7 +271,7 @@ describe("agy wrapped user text", () => {
     const next = await questionText(await post([user(wrapped("fix the bug")), model(question), user(wrapped("yes"))]));
     expect(next).not.toContain("Could not recognize");
     expect(next).toContain("Alpha");
-    expect(getSessionStore().get(`antigravity:${SESSION}`)).toMatchObject({ status: "pending_team_select" });
+    expect(getSessionStore().getForLastUser(`antigravity:${SESSION}`)?.state).toMatchObject({ status: "pending_team_select" });
   });
 });
 
@@ -327,7 +327,7 @@ describe("agy system notices between and after typed turns", () => {
     await done.text();
     expect(modelCalls()).toHaveLength(1);
     expect(upstreamContents()).toEqual([first]);
-    expect(getSessionStore().get(`antigravity:${SESSION}`)).toMatchObject({ status: "initialized", sessionInfo: { team_id: "tm-2" } });
+    expect(getSessionStore().getForLastUser(`antigravity:${SESSION}`)?.state).toMatchObject({ status: "initialized", sessionInfo: { team_id: "tm-2" } });
   });
 });
 

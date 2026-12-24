@@ -122,13 +122,13 @@ export function setPoolTestTeams(teamIds: string[]): void {
 }
 
 /** Register a session in a team in the real session store (L1), as session init does. */
-export async function registerPoolTestSession(agentSource: string, sessionId: string, teamId: string, userId = POOL_TEST_USER): Promise<void> {
+export async function registerPoolTestSession(spaceId: string, agentSource: string, sessionId: string, teamId: string, userId = POOL_TEST_USER): Promise<void> {
   const keyId = `${agentSource}:${sessionId}`;
   const state: SessionInitState = {
     status: "initialized", keyId, startedAt: Date.now(), attemptCount: 1, userId,
     sessionInfo: { session_id: sessionId, team_id: teamId, agent_id: "ag1", user_id: userId },
   };
-  await getSessionStore().set(keyId, state);
+  await getSessionStore().forUser(userId, spaceId).set(keyId, state);
 }
 
 /**

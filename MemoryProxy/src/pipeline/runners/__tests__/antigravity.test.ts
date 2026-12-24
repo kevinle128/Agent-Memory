@@ -897,7 +897,7 @@ describe("antigravity teams", () => {
 
   it("sends a team B session to its own account and never to team A", async () => {
     primeTeams([teamAcct("team-a"), teamAcct("team-b")]);
-    await registerPoolTestSession("antigravity", SESSION, "team-b", "usr-1");
+    await registerPoolTestSession(SPACE, "antigravity", SESSION, "team-b", "usr-1");
     const { upstreamCalls } = installFetch(() => sse());
     await (await post(streamPath(), agyBody())).text();
     expect(upstreamCalls).toHaveLength(1);
@@ -908,7 +908,7 @@ describe("antigravity teams", () => {
   it("answers the 400 of an unconfigured pool for a known team without an AntiGravity pool", async () => {
     setPoolTestTeams(["team-a", "team-c"]);
     primeTeams([teamAcct("team-a")], ["team-a"]);
-    await registerPoolTestSession("antigravity", SESSION, "team-c", "usr-1");
+    await registerPoolTestSession(SPACE, "antigravity", SESSION, "team-c", "usr-1");
     const { upstreamCalls } = installFetch(() => sse());
     const res = await post(streamPath(), agyBody());
     expect(res.status).toBe(400);

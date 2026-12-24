@@ -20,7 +20,7 @@ import type {
   TeamOption,
 } from "../types.js";
 import { DEFAULT_TASK_LABEL } from "../types.js";
-import { SessionStore } from "../store.js";
+import type { SessionStore, UserSessions } from "../store.js";
 import { buildSessionInfo } from "../registrar.js";
 import {
   injectSessionContextWithToggles,
@@ -223,7 +223,7 @@ async function advanceFromTeamPicked(
   userId: string | null,
   state: SessionInitState,
   config: SessionInitConfig,
-  store: SessionStore,
+  store: UserSessions,
   reqCtx: SessionRequestContext,
   strippedMsgs: MessageArr,
   metadataClient: MetadataClient | undefined,
@@ -301,7 +301,7 @@ async function advanceFromAgentPicked(
   userId: string | null,
   state: SessionInitState,
   config: SessionInitConfig,
-  store: SessionStore,
+  store: UserSessions,
   reqCtx: SessionRequestContext,
   strippedMsgs: MessageArr,
   metadataClient: MetadataClient | undefined,
@@ -446,7 +446,7 @@ async function completeRegistration(
   sessionKey: string,
   userId: string | null,
   config: SessionInitConfig,
-  store: SessionStore,
+  store: UserSessions,
   reqCtx: SessionRequestContext,
   strippedMsgs: MessageArr,
   metadataClient?: MetadataClient,
@@ -589,16 +589,18 @@ export async function handleSessionInit(
   presetIdentity?: PresetIdentity,
 ): Promise<SessionInitResult> {
   const compositeKey = `claude-code:${sessionKey}`;
-  const prevStatus = store.get(compositeKey)?.status ?? "uninitialized";
+  // Each read and write below goes to the sessions of this user.
+  const sessions = store.forUser(userId, spaceId);
+  const prevStatus = sessions.get(compositeKey)?.status ?? "uninitialized";
   try {
     return await handleSessionInitInner(
-      sessionKey, userId, messages, config, store, reqCtx,
+      sessionKey, userId, messages, config, sessions, reqCtx,
       metadataClient, userKey, spaceId, presetIdentity,
     );
   } finally {
     // 无论正常/异常返回都尝试发一次埋点；装饰器内部自吞异常。
     emitSessionInitTelemetryIfCompleted({
-      store,
+      store: sessions,
       compositeKey,
       prevStatus,
       agentSource: "claude-code",
@@ -611,7 +613,7 @@ async function handleSessionInitInner(
   userId: string | null,
   messages: MessageArr,
   config: SessionInitConfig,
-  store: SessionStore,
+  store: UserSessions,
   reqCtx: SessionRequestContext,
   metadataClient?: MetadataClient,
   userKey?: string,

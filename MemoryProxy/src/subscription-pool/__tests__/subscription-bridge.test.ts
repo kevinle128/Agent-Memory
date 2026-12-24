@@ -80,12 +80,17 @@ const sse = (): Response =>
     status: 200, headers: { "content-type": "text/event-stream" },
   });
 
+const NO_OWN_BINDINGS = {
+  getOwnBinding: async () => null, putOwnBinding: async () => {}, keepOwnBinding: async () => {},
+  deleteOwnBinding: async () => {}, touchOwnBinding: async () => {},
+};
+
 async function seedSession(agentSource: string, sessionId: string, userId = "u-admin", spaceId: string | undefined = SPACE): Promise<void> {
   const state: SessionInitState = {
     status: "initialized", keyId: `${agentSource}:${sessionId}`, startedAt: Date.now(), attemptCount: 1,
     sessionInfo: { session_id: sessionId, team_id: POOL_TEST_TEAM, agent_id: "ag1", user_id: userId, user_key: "sk-mem-admin", space_id: spaceId },
   };
-  await getSessionStore().set(`${agentSource}:${sessionId}`, state);
+  await getSessionStore().forUser(userId, spaceId).set(`${agentSource}:${sessionId}`, state);
 }
 
 function bridge(): Hono {
@@ -450,7 +455,7 @@ describe("subscription bridge", () => {
     it("refuses a session of another client", async () => {
       const repo: BindingRepo = {
         getBinding: async (): Promise<IdentityBinding> => ({ outcome: "initialized", userId: "u-admin", agentSource: "codebuddy", teamId: POOL_TEST_TEAM, userKey: "sk-mem-admin" }),
-        putBinding: async () => {}, deleteBinding: async () => {}, touchLastSeen: async () => {},
+        putBinding: async () => {}, deleteBinding: async () => {}, touchLastSeen: async () => {}, ...NO_OWN_BINDINGS,
       };
       getSessionStore().setBindingRepo(repo);
       const { status, json } = await callBridge("current");
@@ -461,7 +466,7 @@ describe("subscription bridge", () => {
     it("refuses a stored session without an agent instead of guessing one", async () => {
       const repo: BindingRepo = {
         getBinding: async (): Promise<IdentityBinding> => ({ outcome: "initialized", userId: "u-admin", teamId: POOL_TEST_TEAM, userKey: "sk-mem-admin" }),
-        putBinding: async () => {}, deleteBinding: async () => {}, touchLastSeen: async () => {},
+        putBinding: async () => {}, deleteBinding: async () => {}, touchLastSeen: async () => {}, ...NO_OWN_BINDINGS,
       };
       getSessionStore().setBindingRepo(repo);
       expect((await callBridge("current")).json.reason).toBe("not_pool_session");
@@ -469,7 +474,7 @@ describe("subscription bridge", () => {
 
     it("finds a stored Codex session by the space in the header", async () => {
       const getStored = vi.fn(async (): Promise<IdentityBinding> => ({ outcome: "initialized", userId: "u-admin", agentSource: "codex", teamId: POOL_TEST_TEAM, userKey: "sk-mem-admin" }));
-      getSessionStore().setBindingRepo({ getBinding: getStored, putBinding: async () => {}, deleteBinding: async () => {}, touchLastSeen: async () => {} });
+      getSessionStore().setBindingRepo({ getBinding: getStored, putBinding: async () => {}, deleteBinding: async () => {}, touchLastSeen: async () => {}, ...NO_OWN_BINDINGS });
       const { status, json } = await callBridge("current");
       expect(status).toBe(200);
       expect(json.data.provider).toBe("codex");
@@ -479,7 +484,7 @@ describe("subscription bridge", () => {
     it("answers 503 when the stored session identity cannot be read", async () => {
       vi.spyOn(console, "warn").mockImplementation(() => {});
       const failing = vi.fn(async (): Promise<IdentityBinding> => { throw new Error("storage down"); });
-      getSessionStore().setBindingRepo({ getBinding: failing, putBinding: async () => {}, deleteBinding: async () => {}, touchLastSeen: async () => {} });
+      getSessionStore().setBindingRepo({ getBinding: failing, putBinding: async () => {}, deleteBinding: async () => {}, touchLastSeen: async () => {}, ...NO_OWN_BINDINGS });
       const { status, json } = await callBridge("current");
       expect(status).toBe(503);
       expect(json).toMatchObject({ code: 50301, reason: "storage_unavailable" });
@@ -498,6 +503,14 @@ describe("subscription bridge", () => {
       const { status, json } = await callBridge("current", {}, { "x-conversation-id": "s1", "x-tdai-service-id": "sp-other" });
       expect(status).toBe(409);
       expect(json.reason).toBe("not_pool_session");
+    });
+
+    it("keeps the session of the header space after another space used the same id", async () => {
+      await seedSession("codex", "s1");
+      await seedSession("codex", "s1", "u-other", "sp-other");
+      const { status, json } = await callBridge("current", {}, { "x-conversation-id": "s1", "x-tdai-service-id": SPACE });
+      expect(status).toBe(200);
+      expect(json.data).toMatchObject({ provider: "codex", state: "unbound" });
     });
 
     it("refuses without a conversation id or a known session", async () => {

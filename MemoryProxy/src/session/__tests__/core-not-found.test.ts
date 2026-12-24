@@ -43,6 +43,11 @@ describe("session rebuild", () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
     const binding: SessionBinding = { outcome: "initialized", userId: "u1", teamId: "team-a", agentId: "agt-1", taskId: "task-1" };
     const bindings = {
+      getOwnBinding: vi.fn(async () => null),
+      putOwnBinding: vi.fn(async () => {}),
+      keepOwnBinding: vi.fn(async () => {}),
+      deleteOwnBinding: vi.fn(async () => {}),
+      touchOwnBinding: vi.fn(async () => {}),
       getBinding: vi.fn(async () => binding),
       putBinding: vi.fn(async () => {}),
       deleteBinding: vi.fn(async () => {}),
@@ -105,18 +110,18 @@ describe("session refresh", () => {
     setMetadataClient(clientWhere(["agent/get", "task/get"]).client);
     const agentDetail = { id: "agt-1", name: "a", prompt: "stored prompt" };
     const taskDetail = { id: "task-1", name: "t" };
-    await getSessionStore().set(KEY, {
+    await getSessionStore().forUser("u1", "sp").set(KEY, {
       status: "initialized", keyId: "s1", startedAt: Date.now(), attemptCount: 1, userId: "u1",
       sessionInfo: { session_id: "s1", team_id: "team-a", agent_id: "agt-1", task_id: "task-1", user_id: "u1", space_id: "sp", user_key: "key" },
       agentDetail, taskDetail,
     });
 
     const result = await refreshSessionCache({
-      sessionKey: "s1", agentSource: "claude-code", spaceId: "sp", callerUserKey: "key",
+      userId: "u1", sessionKey: "s1", agentSource: "claude-code", spaceId: "sp", callerUserKey: "key",
       config: { ...DEFAULT_CONFIG, coreSkill: { ...DEFAULT_CONFIG.coreSkill, ...CORE }, injection: { ...DEFAULT_CONFIG.injection, enabled: false } },
     });
 
     expect(result).toMatchObject({ success: true, agentRefreshed: false, taskRefreshed: false });
-    expect(getSessionStore().get(KEY)).toMatchObject({ agentDetail, taskDetail });
+    expect(getSessionStore().getForLastUser(KEY)?.state).toMatchObject({ agentDetail, taskDetail });
   });
 });

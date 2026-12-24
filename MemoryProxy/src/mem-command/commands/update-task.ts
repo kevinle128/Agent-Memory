@@ -59,6 +59,7 @@ export async function executeUpdateTask(ctx: MemCommandContext): Promise<MemComm
   // ── confirm ─────────────────────────────────────────────────────────────
   if (subcommand === "confirm") {
     const result = await confirmPendingTaskAction({
+      userId: ctx.userId,
       sessionKey: ctx.sessionKey,
       agentSource: ctx.agentSource,
       config: ctx.config,
@@ -99,6 +100,7 @@ export async function executeUpdateTask(ctx: MemCommandContext): Promise<MemComm
   // ── cancel ──────────────────────────────────────────────────────────────
   if (subcommand === "cancel") {
     const result = await cancelPendingTaskAction({
+      userId: ctx.userId,
       sessionKey: ctx.sessionKey,
       agentSource: ctx.agentSource,
       config: ctx.config,
@@ -131,6 +133,7 @@ export async function executeUpdateTask(ctx: MemCommandContext): Promise<MemComm
   }
 
   const result = await updateTaskFromSession({
+    userId: ctx.userId,
     sessionKey: ctx.sessionKey,
     agentSource: ctx.agentSource,
     config: ctx.config,
