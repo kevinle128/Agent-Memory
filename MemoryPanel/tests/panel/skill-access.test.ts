@@ -67,9 +67,9 @@ async function run(action: string, user: string, body: Record<string, unknown>) 
   return { ...res, calls: [...world.calls], sent };
 }
 
-const READ = ['get', 'versions', 'versions/diff', 'files/read', 'export'];
-const WRITE = ['update', 'patch', 'delete', 'rollback', 'promote', 'files/write', 'files/remove'];
-const CREATE = ['create', 'extract', 'conversation/add'];
+const READ = ['get', 'versions', 'versions/diff', 'files/read'];
+const WRITE = ['rollback'];
+const CREATE = ['create', 'conversation/add'];
 
 // skill, user, may read, may write
 const CASES: Array<[string, string, boolean, boolean]> = [
@@ -143,7 +143,7 @@ describe('one stored skill', () => {
   });
 
   it('gives a skill without an asset row to the owner of its agent and to the team admin', async () => {
-    for (const action of ['get', 'update']) {
+    for (const action of ['get', 'rollback']) {
       expect((await run(action, 'olly', { skill_id: 's-norow' })).status).toBe(200);
       expect((await run(action, 'ann', { skill_id: 's-norow' })).status).toBe(200);
       expect((await run(action, 'mia', { skill_id: 's-norow' })).status).toBe(404);
@@ -155,7 +155,7 @@ describe('a person who left the team', () => {
   it('is refused for read, write and list', async () => {
     for (const skillId of ['s-leo', 's-leo-norow']) {
       expect((await run('get', 'leo', { skill_id: skillId })).status).toBe(404);
-      expect((await run('update', 'leo', { skill_id: skillId })).status).toBe(404);
+      expect((await run('rollback', 'leo', { skill_id: skillId })).status).toBe(404);
     }
     for (const body of [{ team_id: 'A' }, { team_id: 'A', filters: { owner_agent_id: 'agt-leo' } }]) {
       const res = await run('list', 'leo', body);
@@ -164,15 +164,15 @@ describe('a person who left the team', () => {
     }
   });
 
-  it('leaves the skill open for a team admin to read, change and delete', async () => {
-    for (const action of ['get', 'update', 'delete']) {
+  it('leaves the skill open for a team admin to read and change', async () => {
+    for (const action of ['get', 'rollback']) {
       expect((await run(action, 'ann', { skill_id: 's-leo' })).status).toBe(200);
     }
   });
 
   it('gets the rights back after joining again', async () => {
     world.addMember('A', 'leo');
-    for (const action of ['get', 'update']) {
+    for (const action of ['get', 'rollback']) {
       expect((await run(action, 'leo', { skill_id: 's-leo' })).status).toBe(200);
     }
     expect((await run('list', 'leo', { team_id: 'A', filters: { owner_agent_id: 'agt-leo' } })).body.data.total).toBe(2);
@@ -331,35 +331,6 @@ describe('a new skill', () => {
   });
 });
 
-describe('listing of one agent', () => {
-  it.each([
-    ['its owner', 'olly'],
-    ['a team admin', 'ann'],
-    ['a system admin who is no member', 'root'],
-  ])('answers %s, with the team of the stored agent', async (_who, user) => {
-    const res = await run('listing', user, { agent_id: 'agt-olly', team_id: 'B' });
-    expect(res.status).toBe(200);
-    expect(res.sent).toEqual({ agent_id: 'agt-olly', team_id: 'A' });
-  });
-
-  it.each([
-    ['another member', 'mia', { agent_id: 'agt-olly' }],
-    ['an admin of another team', 'bea', { agent_id: 'agt-olly' }],
-    ['an owner who left the team', 'leo', { agent_id: 'agt-leo' }],
-    ['a request without an agent', 'ann', { team_id: 'A' }],
-    ['an unknown agent', 'ann', { agent_id: 'agt-none' }],
-  ])('refuses %s', async (_who, user, body) => {
-    const res = await run('listing', user, body);
-    expect(res.status).toBe(403);
-    expect(res.sent).toBeUndefined();
-  });
-
-  it('does not send the mode of the request to Core', async () => {
-    const res = await run('listing', 'olly', { agent_id: 'agt-olly', mode: 'activity', query: 'q' });
-    expect(res.sent).toEqual({ agent_id: 'agt-olly', team_id: 'A', query: 'q' });
-  });
-});
-
 const ids = (res: { body: { data: { items: Array<{ skill_id: string }> } } }) => res.body.data.items.map((s) => s.skill_id);
 const ALL_OF_A = ['s-private', 's-team', 's-restricted', 's-norow', 's-leo', 's-leo-norow'];
 
@@ -431,38 +402,11 @@ describe('list of a team', () => {
   });
 });
 
-describe('search', () => {
-  it('returns the hits that the user may read, up to the number asked for', async () => {
-    expect(ids(await run('search', 'mia', { team_id: 'A', query: 'q' }))).toEqual(['s-team']);
-    expect(ids(await run('search', 'olly', { team_id: 'A', query: 'q', top_k: 2 }))).toEqual(['s-private', 's-team']);
-    expect(ids(await run('search', 'ann', { team_id: 'A', query: 'q' }))).toEqual(ALL_OF_A);
-  });
-
-  it('returns nothing to a user outside the team', async () => {
-    const res = await run('search', 'bea', { team_id: 'A', query: 'q' });
-    expect(res.body.data).toEqual({ items: [] });
-    expect(res.calls).not.toContain('skill:search');
-  });
-
-  it('searches the teams of the user when the request names no team', async () => {
-    world.addMember('B', 'gus');
-    expect(ids(await run('search', 'gus', { query: 'q' })).sort()).toEqual(['s-bea', 's-restricted', 's-team']);
-  });
-});
-
-describe('actions without a stored skill', () => {
-  it('asks only for a signed-in key on settings', async () => {
-    const res = await run('settings', 'leo', {});
-    expect(res.status).toBe(200);
-    expect(res.calls).toEqual(['auth/verify', 'skill:settings']);
-  });
-});
-
 describe('a check that gives no answer', () => {
   it.each([
     ['skill:get', 'get', { skill_id: 's-team' }],
-    ['team-member/get', 'update', { skill_id: 's-team' }],
-    ['acl/check', 'update', { skill_id: 's-team' }],
+    ['team-member/get', 'rollback', { skill_id: 's-team' }],
+    ['acl/check', 'rollback', { skill_id: 's-team' }],
     ['agent/get', 'create', { team_id: 'A', agent_id: 'agt-mia' }],
     ['asset/list-accessible', 'list', { team_id: 'A' }],
   ])('answers 502 and sends nothing when %s fails', async (failing, action, body) => {
@@ -480,16 +424,13 @@ describe('calls to Core for one request', () => {
   it.each<[string, string, string, Record<string, unknown>, string[]]>([
     ['get as team admin', 'get', 'ann', { skill_id: 's-team' }, ['auth/verify', 'skill:get', 'team-member/get', 'skill:get']],
     ['get as member', 'get', 'mia', { skill_id: 's-team' }, ['auth/verify', 'skill:get', 'team-member/get', 'acl/check', 'skill:get']],
-    ['update without an asset row', 'update', 'olly', { skill_id: 's-norow' }, ['auth/verify', 'skill:get', 'team-member/get', 'acl/check', 'agent/get', 'skill:update']],
+    ['rollback without an asset row', 'rollback', 'olly', { skill_id: 's-norow' }, ['auth/verify', 'skill:get', 'team-member/get', 'acl/check', 'agent/get', 'skill:rollback']],
     ['get as system admin', 'get', 'root', { skill_id: 's-private' }, ['auth/verify', 'skill:get', 'skill:get']],
     ['get after leaving', 'get', 'leo', { skill_id: 's-leo' }, ['auth/verify', 'skill:get', 'team-member/get']],
     ['create', 'create', 'mia', { team_id: 'A', agent_id: 'agt-mia' }, ['auth/verify', 'agent/get', 'team-member/get', 'skill:create']],
-    ['listing', 'listing', 'olly', { agent_id: 'agt-olly' }, ['auth/verify', 'agent/get', 'team-member/get', 'skill:listing']],
     ['list as team admin', 'list', 'ann', { team_id: 'A' }, ['auth/verify', 'team-member/get', 'skill:list']],
     ['list of one own agent', 'list', 'olly', { team_id: 'A', filters: { owner_agent_id: 'agt-olly' } }, ['auth/verify', 'agent/get', 'team-member/get', 'skill:list']],
     ['list as member', 'list', 'mia', { team_id: 'A' }, ['auth/verify', 'team-member/get', 'agent/list', 'asset/list-accessible', 'skill:list']],
-    ['search as member', 'search', 'mia', { team_id: 'A', query: 'q' }, ['auth/verify', 'team-member/get', 'agent/list', 'asset/list-accessible', 'skill:search']],
-    ['settings', 'settings', 'mia', {}, ['auth/verify', 'skill:settings']],
   ])('%s', async (_name, action, user, body, expected) => {
     expect((await run(action, user, body)).calls).toEqual(expected);
   });

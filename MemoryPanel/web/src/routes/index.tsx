@@ -9,7 +9,6 @@ import { ConsoleLayout } from '@/layouts/ConsoleLayout';
 import { WorkbenchPage } from '@/pages/WorkbenchPage';
 import { WikiPage } from '@/pages/WikiPage';
 import { CodePage } from '@/pages/CodePage';
-import { SkillsPage } from '@/pages/SkillsPage';
 import { ChatMemoryPage } from '@/pages/ChatMemoryPage';
 import { MembersPage } from '@/pages/MembersPage';
 import { AgentsPage } from '@/pages/AgentsPage';
@@ -30,7 +29,6 @@ export const routes: RouteObject[] = [
       { index: true, element: <WorkbenchPage /> },
       { path: 'wiki', element: <WikiPage /> },
       { path: 'code', element: <CodePage /> },
-      { path: 'skills', element: <SkillsPage /> },
       { path: 'memory', element: <ChatMemoryPage /> },
       { path: 'session-history', element: <SessionHistoryPage /> },
       { path: 'processing-history', element: <ProcessingHistoryPage /> },

@@ -10,7 +10,7 @@ import {
 } from '../../web/src/pages/SessionHistoryPage/lib/results';
 import { decideProposal } from '../../web/src/lib/proposal-decision';
 import { enUS } from '../../web/src/i18n/en-US';
-import { SKILL_ERROR_KEY } from '../../web/src/pages/SkillsPage/lib/skill-scope';
+import { SKILL_ERROR_KEY } from '../../web/src/lib/skill-scope';
 import { zhCN } from '../../web/src/i18n/zh-CN';
 import type { SessionItem, SessionListQuery, SessionPage } from '../../web/src/lib/api/session-history';
 
@@ -464,6 +464,15 @@ describe('page texts', () => {
 
   it.each(bundles)('has a text for every known skill error code in %s', (_lang, bundle) => {
     expect(Object.values(SKILL_ERROR_KEY).filter((key) => !bundle[key])).toEqual([]);
+  });
+
+  it.each(bundles)('has every fixed text key that the two history pages ask for in %s', (_lang, bundle) => {
+    const pages = [...sources(join(root, 'pages/SessionHistoryPage')), ...sources(join(root, 'pages/ProcessingHistoryPage'))]
+      .map((f) => readFileSync(f, 'utf8'))
+      .join('\n');
+    const keys = [...pages.matchAll(/\bt\(\s*'([\w.]+)'/g)].map((m) => m[1]!);
+    // A counted text is stored with a plural suffix.
+    expect(keys.filter((key) => !bundle[key] && !bundle[`${key}_other`])).toEqual([]);
   });
 
   it('shows no text of an error object on the two history pages', () => {

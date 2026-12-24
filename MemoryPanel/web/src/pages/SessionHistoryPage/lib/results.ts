@@ -6,7 +6,7 @@
 import type { DocumentRun, L1Decision, RunLog, SessionMemory } from '../../../lib/api/session-history';
 import type { FeedbackTargetType, InjectionEntry } from '../../../lib/api/processing-history';
 import type { SkillProposal } from '../../../lib/api/skill-api';
-import { formatSaigon } from '../../SkillsPage/lib/skill-scope';
+import { formatSaigon } from '@/lib/skill-scope';
 
 export type Translate = (key: string, opts?: Record<string, unknown>) => string;
 export type Tone = 'ok' | 'bad' | 'wait' | '';

@@ -77,11 +77,24 @@ describe('skill proxy user of a proposal request', () => {
   });
 
   // The other actions have their own checks, which `skill-access.test.ts` covers.
-  it.each(['settings', ...SKILL_USER_KEY_ACTIONS])('keeps the user_id of the body on %s', async (action) => {
+  it.each([...SKILL_USER_KEY_ACTIONS])('keeps the user_id of the body on %s', async (action) => {
     await send(action, key('mia'), { team_id: 'A', user_id: 'ann' });
     const userKey = (SKILL_USER_KEY_ACTIONS as readonly string[]).includes(action) ? { user_key: key('mia') } : {};
     expect(sent()).toEqual({ team_id: 'A', user_id: 'ann', ...userKey });
   });
+});
+
+describe('actions that the Panel no longer serves', () => {
+  it.each(['promote', 'settings', 'export', 'extract', 'delete', 'update', 'files/write', 'files/remove', 'patch', 'search', 'listing'])(
+    'answers 404 on %s before any check or Core call',
+    async (action) => {
+      const res = await send(action, key('ann'), { team_id: 'A', skill_id: 's' });
+      expect(res.status).toBe(404);
+      expect(res.body.message).toBe('UNKNOWN_SKILL_ACTION');
+      expect(h.invoke).not.toHaveBeenCalled();
+      expect(skillCalls).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe('skill proxy sign-in check', () => {
@@ -144,7 +157,7 @@ describe('skill proxy sign-in check', () => {
     ['the answer has no data', () => ({ code: 0, message: upstream, data: null })],
   ])('answers 502 and makes no skill call when %s', async (_case, answer) => {
     answerVerify(answer);
-    const res = await send('delete', key('ann'), { team_id: 'A', skill_id: 's' });
+    const res = await send('rollback', key('ann'), { team_id: 'A', skill_id: 's' });
     expect(res.status).toBe(502);
     expect(res.body.message).toBe('AUTH_VERIFY_FAILED');
     expect(res.text).not.toContain(upstream);

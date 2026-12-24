@@ -17,9 +17,7 @@ import {
   handleProposalApprove,
   handleProposalReject,
   handleProposalsList,
-  handlePromote,
   handleMarkTemplate,
-  handleSettings,
   handleRollback,
   handleUpdate,
   handleVersions,
@@ -71,7 +69,14 @@ describe("route table", () => {
     for (const path of [
       "/v3/skill/rollback", "/v3/skill/versions/diff", "/v3/skill/proposals/list",
       "/v3/skill/proposals/approve", "/v3/skill/proposals/reject",
+      "/v3/skill/export", "/v3/skill/get-by-name", "/v3/skill/mark-template",
     ]) expect(table[path], path).toBeTypeOf("function");
+  });
+
+  it("does not serve promote or settings", () => {
+    const table = makeSkillRouteTable();
+    expect(table["/v3/skill/promote"]).toBeUndefined();
+    expect(table["/v3/skill/settings"]).toBeUndefined();
   });
 });
 
@@ -453,37 +458,6 @@ describe("proposals", () => {
   });
 });
 
-describe("promote and settings", () => {
-  it("makes a project skill global with the same content, and the extractor can then only propose", async () => {
-    h = createSkillHarness({ mode: "code" });
-    const created = await handleCreate(
-      { ...IDS, name: "proj-steps", content: skillMd("proj-steps"), scope: "project", project_hash: PROJECT_A, project_key: "git:x/y", project_name: "x/y" },
-      auth, "r", deps(),
-    );
-    expect(created.code).toBe(0);
-    const id = (created.data as { skill_id: string }).skill_id;
-    const res = await handlePromote({ ...IDS, skill_id: id, reason: "Useful everywhere" }, auth, "r", deps());
-    expect(res.code).toBe(0);
-    expect(res.data).toMatchObject({ version: 2, scope: "global", origin: "manual", change_source: "promotion", change_reason: "Useful everywhere" });
-    const proposed = await handleUpdate(
-      { ...IDS, skill_id: id, expected_version: 2, content: skillMd("proj-steps", "Changed."), ...EXTRACTED }, auth, "r", deps(),
-    );
-    expect((proposed.data as { applied: boolean }).applied).toBe(false);
-  });
-
-  it("refuses a skill that is already global", async () => {
-    h = createSkillHarness({ mode: "code" });
-    const g = await createGlobal();
-    expect((await handlePromote({ ...IDS, skill_id: g.skill_id }, auth, "r", deps())).code).not.toBe(0);
-  });
-
-  it("reports the prompt mode", async () => {
-    h = createSkillHarness({ mode: "code" });
-    const res = await handleSettings({}, auth, "r", deps({ getPromptMode: () => "code" }));
-    expect(res.data).toEqual({ prompt_mode: "code" });
-  });
-});
-
 describe("mark-template", () => {
   it("marks a skill as a global template with the same content", async () => {
     h = createSkillHarness({ mode: "code" });
@@ -491,6 +465,12 @@ describe("mark-template", () => {
     const res = await handleMarkTemplate({ ...IDS, skill_id: g.skill_id, reason: "Seed template" }, auth, "r", deps());
     expect(res.code).toBe(0);
     expect(res.data).toMatchObject({ version: 2, scope: "global", origin: "template", change_source: "template" });
+  });
+
+  it("answers 40001 for a body without a skill id or with a reason that is too long", async () => {
+    h = createSkillHarness({ mode: "code" });
+    expect((await handleMarkTemplate({ ...IDS }, auth, "r", deps())).code).toBe(40001);
+    expect((await handleMarkTemplate({ ...IDS, skill_id: "skl-x", reason: "x".repeat(1001) }, auth, "r", deps())).code).toBe(40001);
   });
 });
 

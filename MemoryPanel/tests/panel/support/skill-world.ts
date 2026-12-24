@@ -129,10 +129,6 @@ export function createSkillWorld() {
       }
       case 'list':
         return page(rows, body, 50);
-      case 'search':
-        return envelope({
-          items: rows.map((s, i) => ({ ...s, score: 1 / (i + 1) })).slice(0, (body.top_k as number) ?? 10),
-        });
       default:
         return envelope({ action });
     }
