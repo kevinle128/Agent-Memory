@@ -1,3 +1,4 @@
+import type http from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -8,14 +9,15 @@ import {
   type SkillHarness,
 } from "../core/skill/__contract__/skill-core-harness.js";
 import { TcvdbSkillStore } from "../core/store/tcvdb/skill-store.js";
+import { handleV3MetaRoute } from "../metadata/router/v3-meta-router.js";
+import { MetadataService } from "../metadata/service/metadata-service.js";
+import { SqliteMetadataStore } from "../metadata/store/sqlite-adapter.js";
 import {
   handleCreate,
   handleProposalApprove,
   handleProposalReject,
   handleProposalsList,
-  handlePromote,
   handleMarkTemplate,
-  handleSettings,
   handleRollback,
   handleUpdate,
   handleVersions,
@@ -67,7 +69,14 @@ describe("route table", () => {
     for (const path of [
       "/v3/skill/rollback", "/v3/skill/versions/diff", "/v3/skill/proposals/list",
       "/v3/skill/proposals/approve", "/v3/skill/proposals/reject",
+      "/v3/skill/export", "/v3/skill/get-by-name", "/v3/skill/mark-template",
     ]) expect(table[path], path).toBeTypeOf("function");
+  });
+
+  it("does not serve promote or settings", () => {
+    const table = makeSkillRouteTable();
+    expect(table["/v3/skill/promote"]).toBeUndefined();
+    expect(table["/v3/skill/settings"]).toBeUndefined();
   });
 });
 
@@ -449,37 +458,6 @@ describe("proposals", () => {
   });
 });
 
-describe("promote and settings", () => {
-  it("makes a project skill global with the same content, and the extractor can then only propose", async () => {
-    h = createSkillHarness({ mode: "code" });
-    const created = await handleCreate(
-      { ...IDS, name: "proj-steps", content: skillMd("proj-steps"), scope: "project", project_hash: PROJECT_A, project_key: "git:x/y", project_name: "x/y" },
-      auth, "r", deps(),
-    );
-    expect(created.code).toBe(0);
-    const id = (created.data as { skill_id: string }).skill_id;
-    const res = await handlePromote({ ...IDS, skill_id: id, reason: "Useful everywhere" }, auth, "r", deps());
-    expect(res.code).toBe(0);
-    expect(res.data).toMatchObject({ version: 2, scope: "global", origin: "manual", change_source: "promotion", change_reason: "Useful everywhere" });
-    const proposed = await handleUpdate(
-      { ...IDS, skill_id: id, expected_version: 2, content: skillMd("proj-steps", "Changed."), ...EXTRACTED }, auth, "r", deps(),
-    );
-    expect((proposed.data as { applied: boolean }).applied).toBe(false);
-  });
-
-  it("refuses a skill that is already global", async () => {
-    h = createSkillHarness({ mode: "code" });
-    const g = await createGlobal();
-    expect((await handlePromote({ ...IDS, skill_id: g.skill_id }, auth, "r", deps())).code).not.toBe(0);
-  });
-
-  it("reports the prompt mode", async () => {
-    h = createSkillHarness({ mode: "code" });
-    const res = await handleSettings({}, auth, "r", deps({ getPromptMode: () => "code" }));
-    expect(res.data).toEqual({ prompt_mode: "code" });
-  });
-});
-
 describe("mark-template", () => {
   it("marks a skill as a global template with the same content", async () => {
     h = createSkillHarness({ mode: "code" });
@@ -487,5 +465,59 @@ describe("mark-template", () => {
     const res = await handleMarkTemplate({ ...IDS, skill_id: g.skill_id, reason: "Seed template" }, auth, "r", deps());
     expect(res.code).toBe(0);
     expect(res.data).toMatchObject({ version: 2, scope: "global", origin: "template", change_source: "template" });
+  });
+
+  it("answers 40001 for a body without a skill id or with a reason that is too long", async () => {
+    h = createSkillHarness({ mode: "code" });
+    expect((await handleMarkTemplate({ ...IDS }, auth, "r", deps())).code).toBe(40001);
+    expect((await handleMarkTemplate({ ...IDS, skill_id: "skl-x", reason: "x".repeat(1001) }, auth, "r", deps())).code).toBe(40001);
+  });
+});
+
+describe("the record of a skill that has none", () => {
+  it("is not made by a member through asset/create, so the member does not decide on the proposals of the skill", async () => {
+    h = createSkillHarness({ mode: "code" });
+    const store = new SqliteMetadataStore(":memory:");
+    await store.init();
+    try {
+      const meta = new MetadataService(store);
+      const userOf = async (username: string) => {
+        const user = await store.createUser({ auth_provider: "local", external_id: username, username, email: `${username}@example.com` });
+        return { userId: user.user_id, key: (await store.getDefaultUserKey(user.user_id))!.key_value };
+      };
+      const owner = await userOf("owner");
+      const member = await userOf("member");
+      const team_id = (await store.createTeam({ name: "a", owner_user_id: owner.userId })).team_id;
+      await store.addTeamMember({ team_id, user_id: member.userId, role: "member" });
+      const agent_id = (await store.createAgent({ team_id, owner_user_id: owner.userId, name: "agent" })).agent_id;
+      const ids = { user_id: owner.userId, team_id, agent_id };
+
+      const created = await handleCreate({ ...ids, name: "team-rules", content: skillMd("team-rules") }, auth, "r", deps());
+      const { skill_id } = created.data as { skill_id: string };
+      const proposed = await handleUpdate(
+        { ...ids, skill_id, expected_version: 1, content: skillMd("team-rules", "Proposed."), ...EXTRACTED }, auth, "r", deps(),
+      );
+      const { proposal_id } = (proposed.data as { proposal: { proposal_id: string } }).proposal;
+      const approve = () => handleProposalApprove(
+        { proposal_id, team_id, user_id: member.userId }, auth, "r", deps({ getMetadataService: async () => meta }),
+      );
+      expect((await approve()).code).toBe(40301);
+
+      let status = 0;
+      await handleV3MetaRoute(
+        { headers: { "x-tdai-service-id": "default", "x-tdai-user-key": member.key } } as unknown as http.IncomingMessage,
+        {} as http.ServerResponse,
+        "/v3/meta/asset/create",
+        "POST",
+        async <T>() => ({ asset_id: skill_id, team_id, asset_type: "skill", name: "made", owner_user_id: member.userId, source_type: "manual" }) as T,
+        (_res, code) => { status = code; },
+        { getMetadataService: () => meta, logger: {} as never, getSupportedAgents: () => [] },
+      );
+
+      expect(status).toBe(403);
+      expect((await approve()).code).toBe(40301);
+    } finally {
+      await store.close();
+    }
   });
 });

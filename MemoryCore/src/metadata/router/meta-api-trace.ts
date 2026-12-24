@@ -13,28 +13,22 @@ import {
   sanitizeApiPayload,
   serializeForApiLog,
 } from "../../api-trace/index.js";
+import { isSignInSecretField } from "../../api-trace/api-sanitize.js";
+import { redactLogText } from "../../utils/redact-log-text.js";
 
 const MAX_LOG_FIELD_CHARS = 1_024;
 const MAX_LOG_JSON_CHARS = 8_192;
-/** Routes whose success response carries a full user key: never log the body, not even masked. */
-const SECRET_RESPONSE_ROUTES = new Set(["/v3/meta/user-key/reveal"]);
-/**
- * Routes whose request body carries a `secret` that must not reach any log. The general sanitizer keeps
- * the first 8 characters of a `secret` field, which is too much for a webhook signing secret.
- */
-const SECRET_REQUEST_ROUTES = new Set([
-  "/v3/meta/webhook/register",
-  "/v3/meta/instance-upstream/decision/create",
-  "/v3/meta/instance-upstream/decision/update",
+/** Routes whose success response carries a full user key or the state of a sign-in: never log the body. */
+const SECRET_RESPONSE_ROUTES = new Set([
+  "/v3/meta/user-key/reveal",
+  "/v3/meta/subscription-pool/account/oauth-start",
 ]);
 
-export function requestBodyForLog(route: string, body: unknown): unknown {
-  if (!SECRET_REQUEST_ROUTES.has(route) || typeof body !== "object" || body === null || Array.isArray(body)) return body;
-  const copy = { ...(body as Record<string, unknown>) };
-  if ("secret" in copy) copy.secret = "[redacted]";
-  // The general sanitizer keeps the first 8 characters of a key, which is too much for a provider key.
-  if ("api_key" in copy) copy.api_key = "[redacted]";
-  return copy;
+function requestBodyForLog(route: string, body: unknown): unknown {
+  if (route !== "/v3/meta/subscription-pool/account/oauth-complete" || typeof body !== "object" || body === null) return body;
+  return Object.fromEntries(
+    Object.entries(body).map(([name, value]) => [name, isSignInSecretField(name) ? "[redacted]" : value]),
+  );
 }
 
 /** @deprecated 使用 sanitizeApiPayload；保留单测与外部导入兼容。 */
@@ -131,7 +125,7 @@ export function logMetaApiResponse(ctx: MetaApiTraceContext, envelope: ApiRespon
     ...baseAttrs(ctx),
     http_status: httpStatus,
     envelope_code: envelope.code,
-    envelope_message: envelope.message ?? "",
+    envelope_message: redactLogText(envelope.message ?? ""),
     success,
   };
   if (success && SECRET_RESPONSE_ROUTES.has(ctx.route)) {
@@ -149,7 +143,7 @@ export function logMetaApiError(
   err: unknown,
   extra?: { envelopeCode?: number; httpStatus?: number },
 ): void {
-  const message = err instanceof Error ? err.message : String(err);
+  const message = redactLogText(err instanceof Error ? err.message : String(err));
   const code = extra?.envelopeCode ?? 500;
   const attrs = {
     ...baseAttrs(ctx),
@@ -158,12 +152,7 @@ export function logMetaApiError(
     error_message: message,
     success: false,
   };
-  logApiTrace(
-    "error",
-    "api.http.error",
-    attrs,
-    { requestId: ctx.requestId, err: err instanceof Error ? err : undefined },
-  );
+  logApiTrace("error", "api.http.error", attrs, { requestId: ctx.requestId });
   maybeReportOtel("api.http.error", attrs);
 }
 
@@ -176,7 +165,7 @@ export function logMetaApiRejected(
     ...baseAttrs(ctx),
     http_status: args.httpStatus,
     envelope_code: args.envelopeCode,
-    envelope_message: args.message,
+    envelope_message: redactLogText(args.message),
     success: false,
     request_body: serializeBody(requestBodyForLog(ctx.route, args.body ?? {})),
   };

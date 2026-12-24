@@ -25,6 +25,7 @@
  * See docs/2026-08-07-codex-integration-plan.md.
  */
 
+import { previewLogText } from "../../report/redact-log-text.js";
 import type { Context } from "hono";
 import type { ProxyConfig } from "../../types.js";
 import { apiKeyToKeyId, extractBearerToken, opikCreateTrace, uuidv7 } from "../../opik.js";
@@ -1584,7 +1585,7 @@ async function forwardToUpstream(
           startTime,
           endTime: new Date().toISOString(),
           input: buildLangfuseRequestInput(sentBody),
-          statusMessage: `forward error: ${err instanceof Error ? err.message : String(err)}`.slice(0, 500),
+          statusMessage: previewLogText(`forward error: ${err instanceof Error ? err.message : String(err)}`, 500),
           extraTags: ["error"],
           observationMetadata: { stage: "forward", stream: true, upstreamUrl },
         });
@@ -1636,7 +1637,7 @@ async function forwardToUpstream(
           endTime: new Date().toISOString(),
           input: buildLangfuseRequestInput(sentBody),
           status: upstreamResp.status,
-          statusMessage: errText.slice(0, 500),
+          statusMessage: previewLogText(errText, 500),
           extraTags: ["error"],
           observationMetadata: {
             stage: "upstream", stream: true, upstreamUrl,

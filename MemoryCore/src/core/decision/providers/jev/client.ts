@@ -50,6 +50,7 @@
  * 保持同一实现（仅 logger import 不同），两个服务不互相 import。
  */
 
+import { previewLogText } from "../../../../utils/redact-log-text.js";
 import { log } from "../../../report/log.js";
 import {
   DecisionProviderError,
@@ -228,7 +229,7 @@ export class JevClient implements DecisionProvider {
         status: resp.status, reason: "http_error",
       });
       const text = await resp.text().catch(() => "");
-      throw new DecisionProviderError("http_error", `${TAG} HTTP ${resp.status}: ${text.slice(0, 200)}`, resp.status);
+      throw new DecisionProviderError("http_error", `${TAG} HTTP ${resp.status}: ${previewLogText(text, 200)}`, resp.status);
     }
 
     let parsed: unknown;

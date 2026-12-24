@@ -1,6 +1,7 @@
 /**
  * Offload Task Executor — async L1/L1.5/L2 execution via PipelineWorker.
  */
+import { previewLogText } from "../utils/redact-log-text.js";
 import type { StorageAdapter } from "../core/storage/adapter.js";
 import type { IStateBackend, TaskPayload } from "../core/state/types.js";
 import type {
@@ -358,7 +359,7 @@ export class OffloadTaskExecutor {
     }
 
     if (!judgment) {
-      this.deps.logger.warn(`[offload-server] L1.5: null response (parse failed), raw=${rawResponse?.slice(0, 500) ?? "(empty)"}`);
+      this.deps.logger.warn(`[offload-server] L1.5: null response (parse failed), raw=${previewLogText(rawResponse ?? "(empty)", 500)}`);
       return;
     }
 

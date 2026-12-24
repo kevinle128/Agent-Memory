@@ -7,7 +7,7 @@ import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import { Button } from 'tea-component';
-import { skillErrorKey } from '@/pages/SkillsPage/lib/skill-scope';
+import { skillErrorKey } from '@/lib/skill-scope';
 import type { FeedbackEntry, FeedbackRating } from '@/lib/api/processing-history';
 
 /** "7f3a…c21": enough to tell ids apart in a table. */

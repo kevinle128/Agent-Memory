@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { Button, Input, Select } from 'tea-component';
 import { StatusTag } from '../../../components/StatusTag';
 import type { SessionItem, SessionKey } from '../../../lib/api/session-history';
-import { formatSaigon } from '../../SkillsPage/lib/skill-scope';
+import { formatSaigon } from '@/lib/skill-scope';
 import type { ListState } from '../lib/stores';
 
 export const sessionDate = (iso: string | undefined) => (iso ? formatSaigon(Date.parse(iso)) : '');

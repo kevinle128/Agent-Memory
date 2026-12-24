@@ -1,3 +1,4 @@
+import { previewLogText, redactLogText } from "../report/redact-log-text.js";
 import type { AssetCapabilityFlags } from "../injection/types.js";
 
 export const DEFAULT_ASSET_CAPABILITIES: AssetCapabilityFlags = {
@@ -69,13 +70,13 @@ export async function fetchAssetCapabilities(input: FetchAssetCapabilitiesInput)
     });
     if (!resp.ok) {
       const text = await resp.text().catch(() => "");
-      console.warn(`[asset-capability] HTTP ${resp.status}: ${text.slice(0, 200)}`);
+      console.warn(redactLogText(`[asset-capability] HTTP ${resp.status}: ${previewLogText(text, 200)}`));
       return { ...DEFAULT_ASSET_CAPABILITIES };
     }
 
     const env = await resp.json() as ConfigUserGetEnvelope;
     if (env.code !== 0) {
-      console.warn(`[asset-capability] envelope error ${env.code}: ${env.message ?? ""}`);
+      console.warn(redactLogText(`[asset-capability] envelope error ${env.code}: ${env.message ?? ""}`));
       return { ...DEFAULT_ASSET_CAPABILITIES };
     }
 
@@ -86,7 +87,7 @@ export async function fetchAssetCapabilities(input: FetchAssetCapabilitiesInput)
     }
     return out;
   } catch (err) {
-    console.warn(`[asset-capability] fetch failed: ${err instanceof Error ? err.message : String(err)}`);
+    console.warn(redactLogText(`[asset-capability] fetch failed: ${err instanceof Error ? err.message : String(err)}`));
     return { ...DEFAULT_ASSET_CAPABILITIES };
   } finally {
     clearTimeout(timer);

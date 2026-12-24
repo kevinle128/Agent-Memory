@@ -11,33 +11,21 @@ import { resolveTeamRole, type TeamRole } from '../../../authz/team-role.js';
 import { fetchAllMetaListItems } from '../knowledge/common.js';
 import type { SignedInUser } from '../team-admin.js';
 
-/** Largest page of the Core skill list, and of a Core search. */
+/** Largest page of the Core skill list. */
 const SKILL_PAGE = 1000;
-const SEARCH_PAGE = 50;
 
 /** `open`: the key check is all that the Panel asks for. */
-type Rule = 'read' | 'write' | 'create' | 'list' | 'search' | 'listing' | 'open';
+type Rule = 'read' | 'write' | 'create' | 'list' | 'open';
 
 const RULES: Record<SkillAction, Rule> = {
   get: 'read',
   versions: 'read',
   'versions/diff': 'read',
   'files/read': 'read',
-  export: 'read',
-  update: 'write',
-  patch: 'write',
-  delete: 'write',
   rollback: 'write',
-  promote: 'write',
-  'files/write': 'write',
-  'files/remove': 'write',
   create: 'create',
-  extract: 'create',
   'conversation/add': 'create',
   list: 'list',
-  search: 'search',
-  listing: 'listing',
-  settings: 'open',
   // The proposal actions carry the signed-in user, and Core decides with it.
   'proposals/list': 'open',
   'proposals/approve': 'open',
@@ -71,7 +59,6 @@ interface Skill {
   skill_id: string;
   team_id: string;
   owner_agent_id: string;
-  score?: number;
 }
 
 interface Agent {
@@ -184,18 +171,6 @@ export async function checkSkillAccess(
     return { send: { ...body, team_id: agent.team_id, user_id: user.userId } };
   }
 
-  if (rule === 'listing') {
-    const agent = await agentOf(text(body.agent_id));
-    if (!agent) return { refused: 'agent' };
-    if (!readsAll) {
-      const role = await roleIn(agent.team_id);
-      if (!role || (role !== 'admin' && agent.owner_user_id !== user.userId)) return { refused: 'agent' };
-    }
-    // The listing is of the skills of this agent only, so `mode`, which picks by use, is not sent.
-    const { mode: _mode, ...rest } = body;
-    return { send: { ...rest, team_id: agent.team_id } };
-  }
-
   const answer = (data: Record<string, unknown>): SkillAccess => ({
     answer: { code: 0, message: 'ok', request_id: ctx.reqId ?? '', data },
   });
@@ -230,54 +205,37 @@ export async function checkSkillAccess(
     return kept;
   }
 
-  if (rule === 'list') {
-    const oneAgentId = text(record(body.filters).owner_agent_id) || text(body.agent_id);
-    const oneAgent = await agentOf(oneAgentId);
-    // The skills of one own agent are all the user's: Core pages and counts them as asked.
-    if (oneAgent && oneAgent.owner_user_id === user.userId) {
-      if (!(await seesAny(oneAgent.team_id))) return answer({ items: [], total: 0 });
-      return { send: { ...body, team_id: oneAgent.team_id, ...(body.agent_id ? { agent_id: oneAgentId } : {}) } };
-    }
-    const teamId = oneAgent?.team_id ?? text(body.team_id);
-    if (teamId && (await seesAll(teamId))) return { send: { ...body, team_id: teamId } };
-
-    const rows: Skill[] = [];
-    let data: Record<string, unknown> = {};
-    for (const team of teamId ? [teamId] : await ownTeams()) {
-      if (!(await seesAny(team))) continue;
-      const readable = (await seesAll(team)) ? null : await readableIn(team);
-      for (let offset = 0; ; offset += SKILL_PAGE) {
-        const env = await deps.skillKernel.invoke(
-          'list',
-          { ...body, team_id: team, pagination: { limit: SKILL_PAGE, offset } },
-          ctx,
-        );
-        if (env.code !== 0) return { answer: env };
-        data = record(env.data);
-        const items = (data.items ?? []) as Skill[];
-        rows.push(...(await keep(items, readable)));
-        if (items.length < SKILL_PAGE) break;
-      }
-    }
-    const paging = record(body.pagination);
-    const limit = intIn(paging.limit, 50, 1, SKILL_PAGE);
-    const offset = intIn(paging.offset, 0, 0, Number.MAX_SAFE_INTEGER);
-    return answer({ ...data, items: rows.slice(offset, offset + limit), total: rows.length });
+  // `list`: the rows that the user may read.
+  const oneAgentId = text(record(body.filters).owner_agent_id) || text(body.agent_id);
+  const oneAgent = await agentOf(oneAgentId);
+  // The skills of one own agent are all the user's: Core pages and counts them as asked.
+  if (oneAgent && oneAgent.owner_user_id === user.userId) {
+    if (!(await seesAny(oneAgent.team_id))) return answer({ items: [], total: 0 });
+    return { send: { ...body, team_id: oneAgent.team_id, ...(body.agent_id ? { agent_id: oneAgentId } : {}) } };
   }
+  const teamId = oneAgent?.team_id ?? text(body.team_id);
+  if (teamId && (await seesAll(teamId))) return { send: { ...body, team_id: teamId } };
 
-  const teamId = text(body.team_id);
-  if (teamId && (await seesAll(teamId))) return { send: body };
-  const hits: Skill[] = [];
+  const rows: Skill[] = [];
   let data: Record<string, unknown> = {};
   for (const team of teamId ? [teamId] : await ownTeams()) {
     if (!(await seesAny(team))) continue;
     const readable = (await seesAll(team)) ? null : await readableIn(team);
-    // The largest page of Core, so that the filter leaves as many hits as it can.
-    const env = await deps.skillKernel.invoke('search', { ...body, team_id: team, top_k: SEARCH_PAGE }, ctx);
-    if (env.code !== 0) return { answer: env };
-    data = record(env.data);
-    hits.push(...(await keep((data.items ?? []) as Skill[], readable)));
+    for (let offset = 0; ; offset += SKILL_PAGE) {
+      const env = await deps.skillKernel.invoke(
+        'list',
+        { ...body, team_id: team, pagination: { limit: SKILL_PAGE, offset } },
+        ctx,
+      );
+      if (env.code !== 0) return { answer: env };
+      data = record(env.data);
+      const items = (data.items ?? []) as Skill[];
+      rows.push(...(await keep(items, readable)));
+      if (items.length < SKILL_PAGE) break;
+    }
   }
-  hits.sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
-  return answer({ ...data, items: hits.slice(0, intIn(body.top_k, 10, 1, SEARCH_PAGE)) });
+  const paging = record(body.pagination);
+  const limit = intIn(paging.limit, 50, 1, SKILL_PAGE);
+  const offset = intIn(paging.offset, 0, 0, Number.MAX_SAFE_INTEGER);
+  return answer({ ...data, items: rows.slice(offset, offset + limit), total: rows.length });
 }

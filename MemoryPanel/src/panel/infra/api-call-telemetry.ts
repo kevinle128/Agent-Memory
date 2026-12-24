@@ -22,6 +22,7 @@
  * 参照 MemoryKnowledge/src/clickhouse-telemetry.ts 的 raw fetch 模式，无外部依赖。
  */
 
+import { redactLogText } from './redact-log-text.js';
 import type { PanelClickHouseConfig } from '../config/panel-config.js';
 import type { Logger } from './logger.js';
 import type { PanelUserIdResolver, UserIdResolveCtx } from './user-id-resolver.js';
@@ -344,7 +345,6 @@ class ClickHousePanelApiCallTelemetry implements PanelApiCallTelemetry {
       if (!ctx) {
         this.logger.debug('[api-call-telemetry] backfill skip (no instance ctx)', {
           instanceId: instance_id,
-          userKey: user_key,
         });
         continue;
       }
@@ -363,8 +363,8 @@ class ClickHousePanelApiCallTelemetry implements PanelApiCallTelemetry {
       } catch (err) {
         this.logger.warn('[api-call-telemetry] backfill mutation failed', {
           instanceId: instance_id,
-          userKey: user_key,
-          error: (err as Error).message,
+          // The error text of ClickHouse can repeat the statement, so log the status only.
+          error: (err as Error).message.replace(/(ClickHouse HTTP \d+):[\s\S]*/, '$1'),
         });
       }
     }
@@ -422,7 +422,7 @@ class ClickHousePanelApiCallTelemetry implements PanelApiCallTelemetry {
 
     if (!response.ok) {
       const body = await response.text().catch(() => '');
-      throw new Error(`ClickHouse HTTP ${response.status}: ${body.slice(0, 200)}`);
+      throw new Error(`ClickHouse HTTP ${response.status}: ${redactLogText(body.slice(0, 2000)).slice(0, 200)}`);
     }
   }
 
@@ -442,7 +442,7 @@ class ClickHousePanelApiCallTelemetry implements PanelApiCallTelemetry {
     });
     if (!response.ok) {
       const body = await response.text().catch(() => '');
-      throw new Error(`ClickHouse HTTP ${response.status}: ${body.slice(0, 200)}`);
+      throw new Error(`ClickHouse HTTP ${response.status}: ${redactLogText(body.slice(0, 2000)).slice(0, 200)}`);
     }
     return await response.text();
   }

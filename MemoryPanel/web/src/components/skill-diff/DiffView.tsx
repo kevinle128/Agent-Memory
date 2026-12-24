@@ -1,8 +1,8 @@
 /** Line diff in unified or side-by-side layout. Unchanged runs far from a change are collapsed. */
 import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { collapseUnchanged, type DiffRow } from '../lib/skill-scope';
-import '../styles/skill-scope.css';
+import { collapseUnchanged, type DiffRow } from '../../lib/skill-scope';
+import './skill-scope.css';
 
 export type DiffMode = 'unified' | 'split';
 

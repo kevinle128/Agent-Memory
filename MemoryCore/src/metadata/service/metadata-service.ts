@@ -12,6 +12,7 @@
  * 不感知具体后端（SQLite / MongoDB），保证存储可切换。
  */
 
+import { errorLogText } from "../../utils/redact-log-text.js";
 import { DuplicateUserKeyError, type IMetadataStore } from "../store/interface.js";
 // UserSessionDefaultService (v3.3): 值 import, 用于 MetadataService.userSessionDefault
 // 懒初始化。循环 import 风险: 该 service 回头 import MetadataError (值) + MetadataService
@@ -176,6 +177,13 @@ const INSTANCE_SCOPE = "";
 const ADMIN_MANAGED_ASSETS: ReadonlySet<AssetType> = new Set(["llm_wiki", "code_graph"]);
 /** The same for a delete: the record of a memory can go, its content stays. */
 const ADMIN_DELETABLE_ASSETS: ReadonlySet<AssetType> = new Set([...ADMIN_MANAGED_ASSETS, "chat_memory"]);
+/** What a list of the assets of absent owners holds of a memory: enough to name it and to delete its record. */
+type MemoryName = Pick<AssetEntity, "asset_id" | "team_id" | "asset_type" | "name" | "owner_user_id">;
+/**
+ * Asset ids that stand for an object which the service keeps: a memory of a team and an agent, or a skill (`skl-` is
+ * the prefix of every skill id of SkillCore). The service makes these records itself.
+ */
+const SERVICE_ASSET_ID_PREFIXES = [CHAT_MEMORY_ASSET_PREFIX, "skl-"];
 
 // ── 默认 Agent / Team 常量 ──
 
@@ -602,13 +610,13 @@ export class MetadataService {
       } catch (err) {
         console.warn(
           `[init-admin] 默认 Agent 创建失败，已跳过 (user=${created.user_id})`,
-          err instanceof Error ? err.message : err,
+          errorLogText(err),
         );
       }
     } catch (err) {
       console.warn(
         `[init-admin] 默认 Team 创建失败，已跳过 (user=${created.user_id})`,
-        err instanceof Error ? err.message : err,
+        errorLogText(err),
       );
     }
 
@@ -1072,7 +1080,7 @@ export class MetadataService {
     }
 
     console.info(
-      `[META] revokeUserKey: user_id=${entity.user_id} key_id=${entity.key_id} key_prefix=${maskUserKey(entity.key_value)}`,
+      `[META] revokeUserKey: user_id=${entity.user_id} key_id=${entity.key_id}`,
     );
     await this.store.revokeUserKey(keyId, { promoteNextDefault: true });
   }
@@ -1254,7 +1262,7 @@ export class MetadataService {
       // 用 console.warn 与 v2-router.handleConversationAdd 里同类 catch 保持一致。
       console.warn(
         `[META] createAgent: ensureChatMemoryAsset failed (agent=${agent.agent_id} team=${agent.team_id}): ` +
-        (err instanceof Error ? err.message : String(err)),
+        errorLogText(err),
       );
     }
     return agent;
@@ -1514,13 +1522,16 @@ export class MetadataService {
    *   - 团队成员：owner 资产恒可见，其余逐条 checkAssetPermission（与 list-accessible 同源判定）；
    *   - 非团队成员 / 未解析调用者：空页（不报错，避免泄露 team 信息）。
    * 权限过滤在分页前完成，保证 total 准确。
+   *
+   * With `owner_left` the list is another one: see `listAssetsOfAbsentOwners`.
    */
   async listAssetsForCaller(
-    params: { team_id: string } & AssetFilter & PaginationParams,
+    params: { team_id: string; owner_left?: boolean } & AssetFilter & PaginationParams,
     ctx: V3AuthContext,
-  ): Promise<PaginatedResult<AssetEntity>> {
+  ): Promise<PaginatedResult<AssetEntity | MemoryName>> {
     const pagination = this.pag(params);
-    const { team_id, limit: _limit, offset: _offset, ...filter } = params;
+    const { team_id, owner_left, limit: _limit, offset: _offset, ...filter } = params;
+    if (owner_left) return this.listAssetsOfAbsentOwners(team_id, pagination, filter, ctx);
     if (ctx.isSystemAdmin) {
       return this.listAssetsByTeam(team_id, pagination, filter);
     }
@@ -1544,6 +1555,36 @@ export class MetadataService {
       }
       if (offset + page.items.length >= page.total) break;
       offset += limit;
+    }
+    return paginateArray(result, pagination);
+  }
+
+  /**
+   * The assets of a team whose owner is no active member of it, for an active admin of the team and the System Admin.
+   * Everybody else gets an empty page. A row of a memory only names it: to be in this list gives no right to read it.
+   */
+  private async listAssetsOfAbsentOwners(
+    teamId: string,
+    pagination: PaginationParams,
+    filter: AssetFilter,
+    ctx: V3AuthContext,
+  ): Promise<PaginatedResult<AssetEntity | MemoryName>> {
+    const result: Array<AssetEntity | MemoryName> = [];
+    if (!ctx.isSystemAdmin && !(ctx.userId && (await this.isActiveTeamAdmin(teamId, ctx.userId)))) {
+      return paginateArray(result, pagination);
+    }
+    const absent = new Map<string, boolean>();
+    const limit = 100;
+    for (let offset = 0; ; offset += limit) {
+      const page = await this.store.listAssetsByTeam(teamId, { limit, offset }, filter);
+      for (const asset of page.items) {
+        const { asset_id, team_id, asset_type, name, owner_user_id } = asset;
+        let gone = absent.get(owner_user_id);
+        if (gone === undefined) absent.set(owner_user_id, (gone = await this.isNoActiveMember(teamId, owner_user_id)));
+        if (!gone) continue;
+        result.push(asset_type === "chat_memory" ? { asset_id, team_id, asset_type, name, owner_user_id } : asset);
+      }
+      if (offset + page.items.length >= page.total) break;
     }
     return paginateArray(result, pagination);
   }
@@ -2140,9 +2181,16 @@ export class MetadataService {
 
   /** An active admin of the team, when the owner is no active member of it. */
   private async isAdminForAbsentOwner(teamId: string, userId: string, ownerUserId: string): Promise<boolean> {
-    const caller = await this.store.getTeamMember(teamId, userId);
-    if (caller?.status !== "active" || caller.role !== "admin") return false;
-    return (await this.store.getTeamMember(teamId, ownerUserId))?.status !== "active";
+    return (await this.isActiveTeamAdmin(teamId, userId)) && this.isNoActiveMember(teamId, ownerUserId);
+  }
+
+  private async isActiveTeamAdmin(teamId: string, userId: string): Promise<boolean> {
+    const member = await this.store.getTeamMember(teamId, userId);
+    return member?.status === "active" && member.role === "admin";
+  }
+
+  private async isNoActiveMember(teamId: string, userId: string): Promise<boolean> {
+    return (await this.store.getTeamMember(teamId, userId))?.status !== "active";
   }
 
   /**
@@ -2728,6 +2776,7 @@ export class MetadataService {
 
   async unlinkTaskAgentForCaller(taskId: string, agentId: string, ctx: V3AuthContext): Promise<void> {
     await this.assertCallerMayChangeTask(ctx, taskId);
+    await this.requireReadableAgent(ctx, agentId);
     return this.unlinkTaskAgent(taskId, agentId);
   }
 
@@ -2756,10 +2805,11 @@ export class MetadataService {
     await this.assertTeamExists(input.team_id);
     await this.requireActiveTeamMember(ctx, input.team_id);
     this.assertCallerIsResourceOwner(ctx, input.owner_user_id);
-    // The id of a memory record names the team and the agent whose memory it stands for, so the service makes it
-    // (`ensureChatMemoryAsset`) and a person does not choose it.
-    if (!ctx.isSystemAdmin && input.asset_id?.startsWith(CHAT_MEMORY_ASSET_PREFIX)) {
-      throw new MetadataError("permission_denied", `asset ids that start with ${CHAT_MEMORY_ASSET_PREFIX} are made by the service`);
+    // The service makes the records of its own objects (`ensureChatMemoryAsset`, `ensureSkillAsset`), and a person
+    // does not choose such an id.
+    const prefix = SERVICE_ASSET_ID_PREFIXES.find((p) => input.asset_id?.startsWith(p));
+    if (!ctx.isSystemAdmin && prefix) {
+      throw new MetadataError("permission_denied", `asset ids that start with ${prefix} are made by the service`);
     }
     return this.createAsset(input);
   }
@@ -2901,6 +2951,11 @@ export class MetadataService {
     const callerId = this.requireCallerId(ctx);
     if (input.granted_by !== callerId) {
       throw new MetadataError("permission_denied", "granted_by must match caller");
+    }
+    // The subject is looked up after the right on the asset, so a refused caller learns nothing about it.
+    if (input.subject_type === "agent") await this.requireReadableAgent(ctx, input.subject_id);
+    else if (input.subject_type === "user" && !(await this.getUserById(input.subject_id))) {
+      throw new MetadataError("user_not_found", `not found: ${input.subject_id}`);
     }
     return this.grantAcl(input);
   }

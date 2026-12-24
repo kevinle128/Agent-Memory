@@ -14,6 +14,7 @@
  * Designed to run as a managed sidecar alongside Hermes.
  */
 
+import { errorLogText, redactLogText } from "../utils/redact-log-text.js";
 import http from "node:http";
 import { join } from "node:path";
 import { URL } from "node:url";
@@ -96,7 +97,6 @@ import {
 } from "../metadata/store/factory.js";
 import { resolveSqliteDbPath } from "../metadata/store/db-name.js";
 import {
-  maskMemorySystemUserKeyForLog,
   resolveMemorySystemUserConfig,
   validateMemorySystemUserConfig,
 } from "../metadata/system-user.js";
@@ -182,10 +182,10 @@ function nowLocalIso(): string {
 
 function createConsoleLogger(): Logger {
   return {
-    debug: (msg: string) => console.debug(`${nowLocalIso()} DEBUG ${TAG} ${msg}`),
-    info: (msg: string) => console.info(`${nowLocalIso()} INFO  ${TAG} ${msg}`),
-    warn: (msg: string) => console.warn(`${nowLocalIso()} WARN  ${TAG} ${msg}`),
-    error: (msg: string) => console.error(`${nowLocalIso()} ERROR ${TAG} ${msg}`),
+    debug: (msg: string) => console.debug(`${nowLocalIso()} DEBUG ${TAG} ${redactLogText(msg)}`),
+    info: (msg: string) => console.info(`${nowLocalIso()} INFO  ${TAG} ${redactLogText(msg)}`),
+    warn: (msg: string) => console.warn(`${nowLocalIso()} WARN  ${TAG} ${redactLogText(msg)}`),
+    error: (msg: string) => console.error(`${nowLocalIso()} ERROR ${TAG} ${redactLogText(msg)}`),
   };
 }
 
@@ -655,10 +655,7 @@ export class TdaiGateway {
     this.memorySystemUserConfig = resolveMemorySystemUserConfig(this.config.metadata);
     validateMemorySystemUserConfig(this.config.deployMode, this.memorySystemUserConfig);
     if (this.memorySystemUserConfig) {
-      this.logger.info(
-        `[META-V3] memory system user loaded user_id=${this.memorySystemUserConfig.userId} ` +
-        `key_prefix=${maskMemorySystemUserKeyForLog(this.memorySystemUserConfig.userKey)}`,
-      );
+      this.logger.info(`[META-V3] memory system user loaded user_id=${this.memorySystemUserConfig.userId}`);
     }
 
     // llm.provider=proxy 时 fail-fast：确认 memory 系统用户完整、userKey 格式合法。
@@ -3805,7 +3802,7 @@ async function main(): Promise<void> {
 const isMain = process.argv[1]?.endsWith("server.ts") || process.argv[1]?.endsWith("server.js");
 if (isMain) {
   main().catch((err) => {
-    console.error("Gateway startup failed:", err);
+    console.error("Gateway startup failed:", errorLogText(err));
     process.exit(1);
   });
 }

@@ -6,6 +6,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { knowledgeApi, wikiProgressPercent, wikiStageLabel, type GraphData, type WikiDetail, type WikiPage, type SourceProviderMeta, type WikiCrawlOptions, type WikiSourceListResult } from '@/lib/api/knowledge-api';
 import { useTeams, useAgents } from '@/services';
+import { useLatestRequest } from '@/lib/useLatestRequest';
+import { assetsApi, type Asset } from '@/lib/teamApi';
 import { readAuth } from '@/components/LoginGate';
 import { tea, confirmThenRun } from '@/lib/tea-bridge';
 import { findExistingRawFilenames, formatOverwriteFilenames } from '../utils/wiki-upload-utils';
@@ -14,6 +16,8 @@ import { type DetailTab, type SearchResult, type StatusFilter, type SubView, typ
 export function useWikiSources() {
   const { t } = useTranslation();
   const [sources, setSources] = useState<WikiDetail[]>([]);
+  // Private wikis of people who are no active members. `sources` also holds their details, so that they can be opened.
+  const [ownerLeft, setOwnerLeft] = useState<{ teamId: string | null; rows: Asset[] }>({ teamId: null, rows: [] });
   const [loading, setLoading] = useState(false);
   // 默认展示 Agent 资产（fixed），避免用户误以为自己的资产在「团队资产」里
   const [scopeTab, setScopeTab] = useState<WikiScopeTab>('fixed');
@@ -275,15 +279,29 @@ export function useWikiSources() {
     if (scopeTab === 'fixed') void fetchFixedBindings();
   }, [scopeTab, fetchFixedBindings]);
 
+  const ownerLeftIds = useMemo(() => new Set(ownerLeft.rows.map((a) => a.asset_id)), [ownerLeft]);
+
   // 按归属 tab 过滤
   const scopeSources = useMemo(() => {
-    if (scopeTab === 'team') return sources;
+    if (scopeTab === 'team') return sources.filter((source) => !ownerLeftIds.has(source.wiki_id));
     if (scopeTab === 'fixed') {
       if (!agentFilter) return [];
       return sources.filter((source) => source.wiki_id && fixedBoundIds.has(source.wiki_id));
     }
     return sources;
-  }, [sources, scopeTab, agentFilter, fixedBoundIds]);
+  }, [sources, scopeTab, agentFilter, fixedBoundIds, ownerLeftIds]);
+
+  // On a change of the team the earlier list stays until the new one arrives, but its group does not.
+  const ownerLeftItems = useMemo(
+    () =>
+      (ownerLeft.teamId === activeTeamId ? ownerLeft.rows : []).map((a) => ({
+        id: a.asset_id,
+        name: a.name,
+        ownerUserId: a.owner_user_id,
+        canOpen: sources.some((source) => source.wiki_id === a.asset_id),
+      })),
+    [ownerLeft, sources, activeTeamId],
+  );
 
   // 统计只受资产范围影响，避免搜索或状态筛选让概览数据失真。
   const stats = useMemo(
@@ -355,18 +373,18 @@ export function useWikiSources() {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // --- Fetch ---
-  // 请求序号防竞态：快速切换 tab 时，先发的请求可能后返回，
-  // 旧 tab 的数据会覆盖新 tab 的数据。每次 fetch 递增序号，
-  // 响应回来时校验序号是否仍是最新，不是就丢弃。
-  const fetchSeqRef = useRef(0);
+  // 请求防竞态：只有当前展示的 team / tab 的最新一次请求可以写入结果。
+  const startSources = useLatestRequest(`${activeTeamId}|${scopeTab}`);
 
   const fetchSources = useCallback(async () => {
+    const isWanted = startSources(`${activeTeamId}|${scopeTab}`);
+    if (!isWanted) return;
     if (!activeTeamId) {
       setSources([]);
+      setOwnerLeft({ teamId: null, rows: [] });
       setLoading(false);
       return;
     }
-    const seq = ++fetchSeqRef.current;
     // 切 team 时静默刷新（保留旧列表直到新数据到达），不闪空不骨架屏；
     // 切 tab 仍清空 + loading（避免看到上一个 tab 的列表）。
     const teamChanged = prevTeamIdRef.current !== activeTeamId;
@@ -375,21 +393,41 @@ export function useWikiSources() {
       // 立即清空旧数据 —— 否则切 tab 时会先看到上一个 tab 的列表，
       // 新数据到了才突然替换，视觉上就是"闪一下"。
       setSources([]);
+      setOwnerLeft({ teamId: null, rows: [] });
     }
     try {
       // 资产统一为团队维度（visibility=team），无 private/我的资产概念。
       // fixed tab 也是拿全量 team 资产，再按 fixedBoundIds 过滤。
-      const d = await knowledgeApi.wiki.teamAssets(activeTeamId);
-      if (seq !== fetchSeqRef.current) return; // 已被后续请求取代
-      setSources(Array.isArray(d) ? d : []);
+      const [d, left] = await Promise.all([
+        knowledgeApi.wiki.teamAssets(activeTeamId),
+        assetsApi.ownerLeft(activeTeamId, 'llm_wiki').catch((e: unknown) => {
+          if (isWanted()) tea.notify.error(e);
+          return [];
+        }),
+      ]);
+      const listed = Array.isArray(d) ? d : [];
+      const details = await Promise.all(
+        left
+          .filter((a) => !listed.some((source) => source.wiki_id === a.asset_id))
+          .map((a) =>
+            knowledgeApi.wiki
+              .get(a.asset_id)
+              .then((detail) => ({ ...detail, owner_user_id: a.owner_user_id }))
+              .catch(() => null),
+          ),
+      );
+      if (!isWanted()) return; // 已被后续请求取代
+      setOwnerLeft({ teamId: activeTeamId, rows: left });
+      setSources([...listed, ...details.filter((detail): detail is NonNullable<typeof detail> => !!detail)]);
     } catch (e: unknown) {
-      if (seq !== fetchSeqRef.current) return;
+      if (!isWanted()) return;
       tea.notify.error(e);
       setSources([]);
+      setOwnerLeft({ teamId: null, rows: [] });
     } finally {
-      if (seq === fetchSeqRef.current) setLoading(false);
+      if (isWanted()) setLoading(false);
     }
-  }, [activeTeamId, scopeTab]);
+  }, [activeTeamId, scopeTab, startSources]);
 
   // 触发 fetchSources：依赖原始参数 + fetchSources，并用 key 去重防止短时间内重复触发。
   const fetchKeyRef = useRef<string>('');
@@ -787,6 +825,21 @@ export function useWikiSources() {
     );
   };
 
+  const handleShare = async (wikiId: string, name: string) => {
+    await confirmThenRun(
+      {
+        message: t('ownerLeft.share.confirm', { name }),
+        description: t('ownerLeft.share.desc'),
+        okText: t('ownerLeft.share'),
+      },
+      async () => {
+        await assetsApi.update(wikiId, { visibility: 'team' });
+        tea.notify.success(t('ownerLeft.shared'));
+        await fetchSources();
+      },
+    );
+  };
+
   const openDetail = (wikiId: string) => {
     setSelectedWikiId(wikiId);
     setActiveTab('overview');
@@ -1165,6 +1218,7 @@ export function useWikiSources() {
     isCurrentWikiIngesting,
     submitAddAndIngest,
     handleDelete,
+    handleShare,
     openDetail,
     handleReadPage,
     handleDeletePage,
@@ -1174,6 +1228,7 @@ export function useWikiSources() {
     handleBatchUpload,
     // computed
     scopeSources,
+    ownerLeftItems,
     stats,
     filteredSources,
     typeCounts,

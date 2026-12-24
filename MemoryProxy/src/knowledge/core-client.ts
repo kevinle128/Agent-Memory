@@ -11,6 +11,7 @@
  * Pattern mirrors src/skill/core-client.ts.
  */
 
+import { previewLogText, redactLogText } from "../report/redact-log-text.js";
 import type { CoreSkillConfig } from "../types.js";
 
 type Fetcher = typeof fetch;
@@ -190,13 +191,13 @@ export class CoreKnowledgeClient {
         signal: AbortSignal.timeout(timeout),
       });
     } catch (err) {
-      console.warn(`${TAG} listKnowledge fetch failed: ${(err as Error).message}`);
+      console.warn(redactLogText(`${TAG} listKnowledge fetch failed: ${(err as Error).message}`));
       return null;
     }
 
     if (!resp.ok) {
       const text = await resp.text().catch(() => "");
-      console.warn(`${TAG} listKnowledge HTTP ${resp.status}: ${text.slice(0, 200)}`);
+      console.warn(redactLogText(`${TAG} listKnowledge HTTP ${resp.status}: ${previewLogText(text, 200)}`));
       return null;
     }
 
@@ -209,7 +210,7 @@ export class CoreKnowledgeClient {
     }
 
     if (env.code !== 0) {
-      console.warn(`${TAG} listKnowledge envelope error ${env.code}: ${env.message ?? ""}`);
+      console.warn(redactLogText(`${TAG} listKnowledge envelope error ${env.code}: ${env.message ?? ""}`));
       return null;
     }
 
@@ -306,23 +307,23 @@ export class CoreKnowledgeClient {
         signal: AbortSignal.timeout(this.defaultTimeoutMs),
       });
     } catch (err) {
-      console.warn(`${TAG} POST ${url} fetch failed: ${(err as Error).message}`);
+      console.warn(redactLogText(`${TAG} POST ${url} fetch failed: ${(err as Error).message}`));
       return null;
     }
     if (!resp.ok) {
       const text = await resp.text().catch(() => "");
-      console.warn(`${TAG} POST ${url} HTTP ${resp.status}: ${text.slice(0, 200)}`);
+      console.warn(redactLogText(`${TAG} POST ${url} HTTP ${resp.status}: ${previewLogText(text, 200)}`));
       return null;
     }
     try {
       const env = (await resp.json()) as CoreEnvelope<T>;
       if (env.code !== 0) {
-        console.warn(`${TAG} POST ${url} envelope error ${env.code}: ${env.message ?? ""}`);
+        console.warn(redactLogText(`${TAG} POST ${url} envelope error ${env.code}: ${env.message ?? ""}`));
         return null;
       }
       return env;
     } catch (err) {
-      console.warn(`${TAG} POST ${url} non-JSON: ${(err as Error).message}`);
+      console.warn(redactLogText(`${TAG} POST ${url} non-JSON: ${(err as Error).message}`));
       return null;
     }
   }

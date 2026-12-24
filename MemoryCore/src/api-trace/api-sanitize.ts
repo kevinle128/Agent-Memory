@@ -1,14 +1,18 @@
 /**
  * API trace 日志脱敏与序列化（多模块复用）。
  */
-import { maskKeyValue } from "../metadata/utils/user-key.js";
+
+import { redactLogText } from "../utils/redact-log-text.js";
 
 export const API_TRACE_SENSITIVE_KEYS = new Set([
   "password",
   "initial_password",
   "default_user_key",
+  "default_key_value",
   "user_key",
   "key_value",
+  "key_prefix",
+  "api_key_masked",
   "granted_by_key",
   "owner_user_key",
   "creator_user_key",
@@ -19,7 +23,23 @@ export const API_TRACE_SENSITIVE_KEYS = new Set([
   "refresh_token",
   "secret",
   "bearer",
+  "credential",
 ]);
+
+/** One spelling of a field name: `api_key`, `apiKey` and `api-key` are the same field. */
+const fieldName = (name: string): string => name.toLowerCase().replace(/[_-]/g, "");
+const SENSITIVE_NAMES = new Set([...API_TRACE_SENSITIVE_KEYS].map(fieldName));
+
+/** A `*_json` field is free text that can hold any field, also a secret. */
+export function isApiSensitiveField(name: string): boolean {
+  const field = fieldName(name);
+  return SENSITIVE_NAMES.has(field) || field.endsWith("json");
+}
+
+/** One-time secrets of the request that completes a subscription sign-in. These names are no secret elsewhere. */
+export function isSignInSecretField(name: string): boolean {
+  return ["code", "redirecturl", "state"].includes(fieldName(name));
+}
 
 export function truncateApiString(value: string, maxChars: number): string {
   if (value.length <= maxChars) return value;
@@ -29,7 +49,7 @@ export function truncateApiString(value: string, maxChars: number): string {
 export function sanitizeApiPayload(value: unknown, maxFieldChars: number, depth = 0): unknown {
   if (depth > 8) return "[max_depth]";
   if (value === null || value === undefined) return value;
-  if (typeof value === "string") return truncateApiString(value, maxFieldChars);
+  if (typeof value === "string") return truncateApiString(redactLogText(value), maxFieldChars);
   if (typeof value === "number" || typeof value === "boolean") return value;
   if (Array.isArray(value)) {
     return value.map((item) => sanitizeApiPayload(item, maxFieldChars, depth + 1));
@@ -38,9 +58,8 @@ export function sanitizeApiPayload(value: unknown, maxFieldChars: number, depth 
 
   const out: Record<string, unknown> = {};
   for (const [key, raw] of Object.entries(value as Record<string, unknown>)) {
-    const lower = key.toLowerCase();
-    if (API_TRACE_SENSITIVE_KEYS.has(lower)) {
-      out[key] = typeof raw === "string" && raw.length > 0 ? maskKeyValue(raw) : "[redacted]";
+    if (isApiSensitiveField(key)) {
+      out[key] = "[redacted]";
       continue;
     }
     out[key] = sanitizeApiPayload(raw, maxFieldChars, depth + 1);

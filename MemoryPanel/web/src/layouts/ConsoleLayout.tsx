@@ -25,7 +25,6 @@ function legacyHashToPath(): string | null {
   if (!leaf) return null;
   if (leaf === 'wiki') return '/wiki';
   if (leaf === 'code') return '/code';
-  if (leaf === 'skills' || leaf === 'skill') return '/skills';
   if (leaf === 'chat_memory' || leaf === 'memory' || leaf === 'chat-memory') return '/memory';
   if (leaf === 'agents' || leaf === 'team_agents') return '/team/agents';
   if (leaf === 'team' || leaf === 'members' || leaf === 'team_members') return '/team/members';

@@ -17,10 +17,10 @@ import {
   type ProposalStatus,
   type SkillProposal,
 } from '@/lib/api/skill-api';
-import { diffLines, formatSaigon, type DiffRow } from '@/pages/SkillsPage/lib/skill-scope';
-import { DiffStats, DiffView } from '@/pages/SkillsPage/components/DiffView';
-import { ImprovementList } from '@/pages/SkillsPage/components/VersionCard';
-import '@/pages/SkillsPage/styles/skill-scope.css';
+import { diffLines, formatSaigon, type DiffRow } from '@/lib/skill-scope';
+import { DiffStats, DiffView } from '@/components/skill-diff/DiffView';
+import { ImprovementList } from '@/components/skill-diff/ImprovementList';
+import '@/components/skill-diff/skill-scope.css';
 import { useFeedback } from '../hooks/useFeedback';
 import { DetailSection, FeedbackBar, Pill, SessionLink, shortId, useErrorText, type Tone } from './shared';
 

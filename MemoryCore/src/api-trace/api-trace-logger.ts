@@ -21,7 +21,7 @@ export function logApiTrace(
   level: ApiTraceLevel,
   event: string,
   attrs: Record<string, string | number | boolean>,
-  opts?: { requestId?: string; err?: Error },
+  opts?: { requestId?: string },
 ): void {
   if (!isApiTraceActive()) return;
 

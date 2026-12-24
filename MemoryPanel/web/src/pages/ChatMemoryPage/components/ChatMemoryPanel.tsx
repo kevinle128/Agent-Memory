@@ -20,6 +20,7 @@ import {
   AssetItemTime,
 } from '@/components/asset/AssetListPanel';
 import { UserBadge } from '@/components/asset/UserBadge';
+import { OwnerLeftGroup } from '@/components/asset/OwnerLeftGroup';
 import { useChatMemory } from '../hooks/useChatMemory';
 import { useSessionDeepLink } from '../hooks/useSessionDeepLink';
 import '../styles/chat-memory-panel.css';
@@ -80,6 +81,8 @@ export default function ChatMemoryPanel(
     searchLayer,
     refreshLayer,
     handleDeleteBlock,
+    ownerLeftItems,
+    handleDeleteOwnerLeft,
     handleImport,
     handleToggleScope,
     // helpers
@@ -156,6 +159,10 @@ export default function ChatMemoryPanel(
           </>
         }
       />
+
+      {scopeTab === 'team' && (
+        <OwnerLeftGroup items={ownerLeftItems} onDelete={(item) => handleDeleteOwnerLeft(item.id, item.name)} />
+      )}
 
       <AssetSplitLayout
         storageKey="memory:assetSplitWidth"

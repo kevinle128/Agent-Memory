@@ -276,7 +276,6 @@ const routeTable: Record<string, Handler> = {
     s.linkTaskAgentForCaller(d.task_id, d.agent_id, d.role_in_task, c),
   ),
   [`${V3_PREFIX}/task-agent/unlink`]: bind(S.taskAgentUnlinkSchema, async (d, c, s) => {
-    await requireEntity(s, EntityType.Agent, d.agent_id);
     await s.unlinkTaskAgentForCaller(d.task_id, d.agent_id, c);
     return OK;
   }),
@@ -339,8 +338,6 @@ const routeTable: Record<string, Handler> = {
 
   // ACL
   [`${V3_PREFIX}/acl/grant`]: bind(S.aclGrantSchema, async (d, c, s) => {
-    if (d.subject_type === "user") await requireEntity(s, EntityType.User, d.subject_id);
-    else if (d.subject_type === "agent") await requireEntity(s, EntityType.Agent, d.subject_id);
     const granted_by = d.granted_by ?? await resolveUserId(s, { user_key: d.granted_by_key });
     const { granted_by_key: _k, ...rest } = d;
     return s.grantAclForCaller({ ...rest, granted_by }, c);

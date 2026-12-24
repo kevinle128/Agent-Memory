@@ -577,25 +577,11 @@ sessions/<source>/<team-id>/<user-id>/<session-id>/subagents/<subagent-id>/<star
 
 **错误**：`40001`(缺 reason / 目标是当前版本)、`40401`、`40901`(`expected_version` 过期)、`4291`。
 
-### POST /v3/skill/promote
-
-把项目 skill 变为全局 skill（内容不变，新建一个版本：`scope=global`、`origin=manual`、`change_source=promotion`）。之后抽取器对它的修改只会生成待审批提案。
-
-**请求体**：`skill_id`、`reason?`(≤1000)、`expected_version?` + id 字段（`user_id` 记为审批人）。
-
-**响应** `data`：`SkillSummary`（新 head）。
-
-**错误**：`40001`(已是全局)、`40401`、`40901`。
-
 ### POST /v3/skill/mark-template
 
 把 skill 标记为模板（内容不变，新建版本：`scope=global`、`origin=template`、`change_source=template`）。用于初始化或整理 agent 的模板 skill。
 
-**请求体**：同 `promote`。**响应** `data`：`SkillSummary`（新 head）。
-
-### POST /v3/skill/settings
-
-Hub 渲染 skill 所需的实例设置。**响应** `data`：`{ prompt_mode: "code" | "chat" }`（`chat` 模式没有项目概念）。
+**请求体**：`skill_id`、`reason?`(≤1000)、`expected_version?` + id 字段（`user_id` 记为审批人）。**响应** `data`：`SkillSummary`（新 head）。
 
 ### POST /v3/skill/proposals/list
 
@@ -1149,7 +1135,7 @@ The loads of one skill in one team, oldest first. The caller is an active member
 - `agent-fixed-asset/list` answers 404 `agent_not_found` for an unknown agent. It answered an empty page before. A client that reads this list and then writes the whole set with `agent-fixed-asset/set` must stop on the 404.
 - A request that names another person's user id or user key is refused with 403 `permission_denied` on the routes above.
 - The routes that change, archive or delete an agent or a task, `agent-fixed-asset/set` and the task-agent routes answer 404 to a caller who may not read the team. `task/update` answered 403 to such a caller before. A team admin may now manage what a person who is no active member made (see 3.7.5 and 3.7.6).
-- The asset and ACL routes now apply the same rule to the owner of an asset, and `asset/create` refuses `chat_memory-` ids from a person (see 3.7.9).
+- The asset and ACL routes now apply the same rule to the owner of an asset, and `asset/create` refuses `chat_memory-` and `skl-` ids from a person (see 3.7.9).
 
 ### 3.7.1 User（5）
 
@@ -1278,7 +1264,7 @@ The loads of one skill in one team, oldest first. The caller is an active member
 | `POST /task/archive` | 归档 |
 | `POST /task/upsert` | Create or refresh a Plane task by its work item id (see 3.7.6a) |
 
-**权限（Permissions）**：`task/update` is open to every active member of the task's team. `task/delete`, `task/archive`, `task-agent/link`, `task-agent/unlink` and setting `status: "completed"` through `task/update` are for the creator of the task. A team admin may also do them when the creator is no active member of the team. A caller who may not read the team gets 404 `task_not_found`; this includes a creator who left the team. Every other caller gets 403 `permission_denied`. A batch delete with one refused id deletes nothing.
+**权限（Permissions）**：`task/update` is open to every active member of the task's team. `task/delete`, `task/archive`, `task-agent/link`, `task-agent/unlink` and setting `status: "completed"` through `task/update` are for the creator of the task. A team admin may also do them when the creator is no active member of the team. A caller who may not read the team gets 404 `task_not_found`; this includes a creator who left the team. Every other caller gets 403 `permission_denied`. A batch delete with one refused id deletes nothing. `task-agent/unlink` checks the right on the task first. Then an unknown agent and an agent of a team that the caller may not read get the same 404 `agent_not_found`.
 
 **create 请求体**：`team_id`、`creator_user_id`、`title`、`description?`、`source_type?`(manual/tapd/github/other)、`source_url?`、`status?`(running/completed)、`auto_assign_floating_assets?`、`risk_level?`、`metadata_json?`、`linked_agents?`(`[{ agent_id, role_in_task? }]`)。
 
@@ -1359,7 +1345,7 @@ Deleting a task or a team deletes its sessions. Deleting a user keeps the sessio
 | `POST /asset/touch-usage` | 触碰使用（更新 last_used_at） |
 
 **create 请求体**：`asset_id`、`team_id`、`asset_type`(skill/llm_wiki/code_graph/chat_memory)、`name`、`owner_user_id`、`source_type`、`description?`、`source_ref?`、`visibility?`、`status?`、`confidence?`、`expires_at?`、`content_ref?`、`metadata_json?`。
-**list 请求体**：`team_id`、`asset_type?`、`status?`、`owner_user_id?`、`visibility?` + 分页。
+**list 请求体**：`team_id`、`asset_type?`、`status?`、`owner_user_id?`、`visibility?`、`owner_left?` + 分页。
 **list-accessible 请求体**：`user_id`/`user_key`(二选一) + `team_id?`、`action?`、`asset_type?`、`agent_id?`、`visibility?`(单值或数组) + 分页。
 
 **AssetEntity 响应**：`{ asset_id, team_id, asset_type, name, description?, owner_user_id, source_type, source_ref?, version, visibility, status, confidence?, expires_at?, last_used_at?, usage_count, content_ref?, created_at, updated_at, metadata_json }`。
@@ -1376,7 +1362,8 @@ Deleting a task or a team deletes its sessions. Deleting a user keeps the sessio
 - A caller who may not read the team gets the answer of an unknown id: 404 `asset_not_found` (`acl_not_found` for `acl/revoke`), and `{ "allowed": false, "reason": "asset_not_available" }` from `acl/check`. `asset/delete` lists such an id in `deleted_ids`, as it does an unknown id, and does not delete it. A batch with one id that gets 403 deletes nothing.
 - `acl/list` is for the owner and for any active team admin.
 - `asset/delete` of a `chat_memory` removes the record, its bindings and its grants. It does not remove content. The service makes the record again when the agent is used.
-- `asset/create`: an `asset_id` that starts with `chat_memory-` is for the service only. A caller who is not a system admin gets 403 `permission_denied`.
+- `asset/create`: an `asset_id` that starts with `chat_memory-` or `skl-` (the ids of skills) is for the service only. A caller who is not a system admin gets 403 `permission_denied`.
+- `asset/list` with `owner_left: true` lists the assets of the team whose owner is no active member of it, for an active team admin and a system admin. Every other caller gets an empty page. The other filters and the paging apply to this list. A `chat_memory` row holds only `asset_id`, `team_id`, `asset_type`, `name` and `owner_user_id`; being in this list gives no right to read the memory.
 
 ### 3.7.10 Agent-Fixed-Asset（4）
 
@@ -1404,6 +1391,7 @@ A caller who is not the owner of the agent cannot add a `private` `chat_memory` 
 | `POST /acl/check` | 权限校验 |
 
 **grant 请求体**：`asset_id`、`subject_type`(user/team_role/agent)、`subject_id`、`permission`(read/write/delete/assign/share/use)、`effect?`(allow/deny)、`granted_by`/`granted_by_key`(二选一)。
+`acl/grant` checks the right on the asset first, then the subject. For `subject_type: agent`, an unknown agent and an agent of a team that the caller may not read get the same 404 `agent_not_found`. For `subject_type: user`, only a caller who may change the asset gets 404 `user_not_found`.
 **revoke 请求体**：`id`（**注意是 ACL 条目 `id`，非 `asset_id`**，`aclRevokeSchema`）。
 **list 请求体**：`asset_id` + 分页。
 **check 请求体**：`asset_id`、`action`、`user_id`/`user_key`(二选一)、`agent_id?`。

@@ -20,6 +20,7 @@ import { log } from "./report/log.js";
 import { hostname } from "node:os";
 import { createHash } from "node:crypto";
 import { computeCreditDelta, detectUsageProtocol } from "./credit-reporter.js";
+import { redactLogText } from "./report/redact-log-text.js";
 import { getModelPricing, resolveModelName } from "./pricing.js";
 import type { CreditPricingConfig, CreditPricingEntry } from "./types.js";
 
@@ -687,7 +688,7 @@ export function buildClickHouseRow(entry: ClickHouseWriteEntry): ClickHouseRow |
     model_id: entry.modelId,
     model_name: resolveModelName(entry.pricingConfig, entry.modelId),
     user_id: entry.keyId,
-    upstream_url: entry.upstreamUrl,
+    upstream_url: redactLogText(entry.upstreamUrl),
     stream: entry.stream ? 1 : 0,
     prompt_tokens: promptTokens,
     completion_tokens: completionTokens,
@@ -778,7 +779,7 @@ export function buildRawUsageRow(
     session_key: entry.sessionKey ?? "",
     turn_seq: entry.turnSeq ?? 0,
     user_input: entry.userInput ?? "",
-    upstream_url: entry.upstreamUrl,
+    upstream_url: redactLogText(entry.upstreamUrl),
     stream: entry.stream ? 1 : 0,
     usage: JSON.stringify(entry.usage ?? {}),
     reason,
@@ -818,7 +819,7 @@ export function buildFailedReportRawRow(
     session_key: entry.sessionKey ?? "",
     turn_seq: entry.turnSeq ?? 0,
     user_input: entry.userInput ?? "",
-    upstream_url: entry.upstreamUrl,
+    upstream_url: redactLogText(entry.upstreamUrl),
     stream: entry.stream ? 1 : 0,
     usage: JSON.stringify(usageWithError),
     reason: "report_failed",

@@ -14,6 +14,7 @@
  * Response envelope: { code, message, request_id, data }.
  */
 
+import { errorLogText } from "../utils/redact-log-text.js";
 import { createHash, randomUUID } from "node:crypto";
 import { PROJECT_DIR, projectPersonaKey, projectSceneFilenamePrefix } from "../core/storage/project-paths.js";
 import { createProjectScopedStorage } from "../core/storage/project-scoped-storage.js";
@@ -773,7 +774,7 @@ async function handleConversationAdd(body: unknown, auth: V2AuthContext, request
     for (const record of acceptedRecords) {
       let emb: Float32Array | undefined;
       if (hasClientEmbedding(embedding)) {
-        try { emb = await embedding.embed(record.messageText); } catch (e) { console.warn(`[v2-router] L0 embedding failed:`, e); }
+        try { emb = await embedding.embed(record.messageText); } catch (e) { console.warn(`[v2-router] L0 embedding failed:`, errorLogText(e)); }
       }
       await store.upsertL0(record, emb);
     }
@@ -1179,7 +1180,7 @@ async function handleAtomicUpdate(body: unknown, _auth: V2AuthContext, requestId
 
   const embedding = deps.getEmbedding();
   let emb: Float32Array | undefined;
-  if (embedding) { try { emb = await embedding.embed(content); } catch (e) { console.warn(`[v2-router] L1 embedding failed:`, e); } }
+  if (embedding) { try { emb = await embedding.embed(content); } catch (e) { console.warn(`[v2-router] L1 embedding failed:`, errorLogText(e)); } }
 
   await store.upsertL1(updated, emb);
 

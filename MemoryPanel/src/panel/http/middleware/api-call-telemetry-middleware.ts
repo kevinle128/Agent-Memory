@@ -51,7 +51,8 @@ export function apiCallTelemetryMiddleware(
     telemetry.record({
       timestamp: formatClickHouseTimestamp(new Date()),
       instance_id: panelMeta.instanceId ?? '',
-      user_key: panelMeta.userKey ?? '',
+      // The column stays for existing tables; no key is stored.
+      user_key: '',
       user_id: userId,
       endpoint: c.req.path,
       http_method: c.req.method,

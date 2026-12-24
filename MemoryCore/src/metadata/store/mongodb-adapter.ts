@@ -8,6 +8,7 @@
  * 集合命名与 SQLite 表对齐（meta_*）。读操作统一投影掉 `_id`。
  */
 
+import { errorLogText, redactLogText } from "../../utils/redact-log-text.js";
 import type {
   AnyBulkWriteOperation,
   MongoClient,
@@ -515,7 +516,7 @@ export class MongoMetadataStore implements IMetadataStore {
         // Same rule as ensureIndex: the start continues, but the line tells why a second team
         // cannot use a fixed pool source name while the old index stays.
         console.error(
-          `[mongodb-adapter] dropIndex ux_source_name failed (code=${code}): ${err instanceof Error ? err.message : String(err)}`,
+          `[mongodb-adapter] dropIndex ux_source_name failed (code=${code}): ${errorLogText(err)}`,
         );
       }
     }
@@ -630,8 +631,8 @@ export class MongoMetadataStore implements IMetadataStore {
       return;
     } catch (err: unknown) {
       const code = (err as { code?: number })?.code;
-      const msg = (err as { errmsg?: string })?.errmsg
-        ?? (err instanceof Error ? err.message : String(err));
+      const msg = redactLogText((err as { errmsg?: string })?.errmsg
+        ?? (err instanceof Error ? err.message : String(err)));
       const specStr = `${colName}(${JSON.stringify(spec)})`;
       if (code === 85 || code === 86) {
         // 索引已存在但定义不同（如 options 变化），索引创建被跳过，功能不受影响
@@ -666,8 +667,8 @@ export class MongoMetadataStore implements IMetadataStore {
             return;
           } catch (retryErr: unknown) {
             const rcode = (retryErr as { code?: number })?.code;
-            const rmsg = (retryErr as { errmsg?: string })?.errmsg
-              ?? (retryErr instanceof Error ? retryErr.message : String(retryErr));
+            const rmsg = redactLogText((retryErr as { errmsg?: string })?.errmsg
+              ?? (retryErr instanceof Error ? retryErr.message : String(retryErr)));
             console.error(`[mongodb-adapter] ⚠ auto-heal for ${targetGroupType} FAILED (code=${rcode}) ${specStr}: ${rmsg} — unique invariant still NOT enforced`);
             return;
           }
@@ -834,7 +835,7 @@ export class MongoMetadataStore implements IMetadataStore {
       } catch (err) {
         // 调用方显式指定 default_key_value 命中 UNIQUE:翻译业务错(HTTP 409),不 retry。
         if (isUserKeyValueCollision(err)) {
-          throw new DuplicateUserKeyError(defaultKeyValue);
+          throw new DuplicateUserKeyError();
         }
         if (isPkCollision(err) && !input.user_id) continue;
         throw err;
@@ -2993,7 +2994,7 @@ export class MongoMetadataStore implements IMetadataStore {
       if (code !== 27 && code !== 26) {
         // 27 = IndexNotFound, 26 = NamespaceNotFound(collection 都还没建)
         console.warn(
-          `[metadata-mongo] dropIndex agent_source_1_type_1 unexpected code=${code}: ${err instanceof Error ? err.message : String(err)}`,
+          `[metadata-mongo] dropIndex agent_source_1_type_1 unexpected code=${code}: ${errorLogText(err)}`,
         );
       }
     }
@@ -3011,7 +3012,7 @@ export class MongoMetadataStore implements IMetadataStore {
       }
     } catch (err) {
       console.warn(
-        `[metadata-mongo] _sweepLegacyV1Docs deleteMany failed: ${err instanceof Error ? err.message : String(err)}`,
+        `[metadata-mongo] _sweepLegacyV1Docs deleteMany failed: ${errorLogText(err)}`,
       );
     }
 

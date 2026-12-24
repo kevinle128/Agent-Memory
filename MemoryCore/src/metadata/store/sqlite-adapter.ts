@@ -1262,7 +1262,7 @@ export class SqliteMetadataStore implements IMetadataStore {
         // 调用方显式指定 default_key_value 时命中 UNIQUE：翻译为业务错(HTTP 409)。
         // 不 retry：随机 key_value 生成场景下 192bit 熵不可能碰撞，能到这里的只有显式指定。
         if (isUserKeyValueCollision(err)) {
-          throw new DuplicateUserKeyError(defaultKeyValue);
+          throw new DuplicateUserKeyError();
         }
         if (isPkCollision(err) && !input.user_id) continue;
         throw err;

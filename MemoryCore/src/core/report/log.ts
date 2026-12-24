@@ -16,6 +16,7 @@
  * 公开 API 签名保持不变，调用方无需修改。
  */
 
+import { redactLogText } from "../../utils/redact-log-text.js";
 import { FileLogger } from "./file-logger.js";
 import { getObservabilityBackend } from "./factory.js";
 
@@ -39,25 +40,26 @@ function emit(level: "DEBUG" | "INFO" | "WARN" | "ERROR", message: string, data?
       for (const [key, value] of Object.entries(data)) {
         if (value === null || value === undefined) continue;
         if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
-          attrs[key] = value;
+          attrs[key] = redactLogText(value);
         }
       }
     }
 
     // 通过 ILogBackend 上报
     const backend = getObservabilityBackend().log;
+    const text = redactLogText(message);
     switch (level) {
       case "DEBUG":
-        backend.debug?.(message, attrs);
+        backend.debug?.(text, attrs);
         break;
       case "INFO":
-        backend.info(message, attrs);
+        backend.info(text, attrs);
         break;
       case "WARN":
-        backend.warn(message, attrs);
+        backend.warn(text, attrs);
         break;
       case "ERROR":
-        backend.error(message, attrs);
+        backend.error(text, attrs);
         break;
     }
 

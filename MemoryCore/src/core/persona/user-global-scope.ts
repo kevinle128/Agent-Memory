@@ -22,6 +22,7 @@
  *      product and tool names that no pattern can recognize.
  */
 
+import { previewLogText } from "../../utils/redact-log-text.js";
 import { createHash } from "node:crypto";
 
 import { buildTraceParams, type LLMRunner, type LlmCallHints, type Logger } from "../types.js";
@@ -262,7 +263,7 @@ export async function checkUserGlobalPersona(opts: {
     const failure = classifyLlmError(err, Date.now() - startedMs, timeoutMs);
     opts.logger?.warn(
       `[memory-tdai] [persona] scope judge call failed (kind=${failure.kind}, http=${failure.httpStatus || "-"}` +
-      `${failure.message ? `, ${failure.message.slice(0, 200)}` : ""})`,
+      `${failure.message ? `, ${previewLogText(failure.message, 200)}` : ""})`,
     );
     return {
       ok: false, leaks: [], callIds, errorKind: failure.kind,

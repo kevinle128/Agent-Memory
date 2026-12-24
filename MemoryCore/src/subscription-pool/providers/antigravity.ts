@@ -1,3 +1,4 @@
+import { redactLogText } from "../../utils/redact-log-text.js";
 import { arch, platform } from "node:os";
 import type { SubscriptionQuotaWindow } from "../../metadata/types.js";
 import { redactSecrets } from "../../core/report/llm-error-classifier.js";
@@ -352,7 +353,7 @@ export function createAntigravityAdapter(
   const onboardAttempts = options.onboardAttempts ?? 5;
   const onboardDelayMs = options.onboardDelayMs ?? 2_000;
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-  const warn = options.warn ?? ((message: string) => console.warn(message));
+  const warn = options.warn ?? ((message: string) => console.warn(redactLogText(message)));
 
   async function postToken(body: Record<string, string>): Promise<Record<string, unknown>> {
     const { clientId, clientSecret } = antigravityOAuthCredentials();

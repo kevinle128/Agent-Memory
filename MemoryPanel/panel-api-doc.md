@@ -230,25 +230,43 @@ POST /api/v1/meta/agent/create
 - 身份字段（`user_id` / `team_id` / `agent_id` / `task_id`）放 **body**，不放 Header。
 - 分页用嵌套 `pagination.{limit, offset}`，body 原样透传。
 
-**开放 action 清单（15 条）**：
+**开放 action 清单（33 条）**：
 
 | action | 说明 |
 |---|---|
 | create | 创建 skill |
-| update | 全量更新 |
-| patch | 局部更新 |
-| delete | 删除 |
 | get | 单查 |
 | list | 分页列表 |
-| search | 检索 |
 | versions | 版本列表 |
-| files/write | 写文件 |
-| files/remove | 删文件 |
+| versions/diff | 版本对比 |
+| rollback | 回滚到旧版本 |
+| proposals/list | 修改提案列表 |
+| proposals/approve | 批准提案 |
+| proposals/reject | 拒绝提案 |
 | files/read | 读文件 |
-| listing | 目录列举 |
-| extract | 抽取 |
-| export | 导出 |
 | conversation/add | 对话追加（skill 抽取主链路，2026-08 新增进白名单） |
+| local-inventory/replace | 上报本机 skill 目录清单 |
+| local-inventory/list | 查本机 skill 目录清单 |
+| team-skills/list | 团队 skill 列表 |
+| skill-copy/request | 发起 skill 副本请求 |
+| skill-copy/list | 副本请求列表 |
+| skill-copy/send | 发送副本 |
+| skill-copy/get | 查单个副本请求 |
+| skill-copy/close | 关闭副本请求 |
+| team-catalog/upsert | 旧版插件的目录写入（总是返回 `TEAM_CATALOG_ADMIN_REQUIRED`） |
+| team-catalog/delete | 管理员删除目录条目 |
+| team-catalog/list | 团队目录列表 |
+| team-catalog/get | 查目录条目 |
+| team-catalog/history/list | 目录历史列表 |
+| team-catalog/history/get | 查目录历史版本 |
+| team-catalog/request/submit | 提交目录变更请求 |
+| team-catalog/request/list | 变更请求列表 |
+| team-catalog/request/get | 查单个变更请求 |
+| team-catalog/request/approve | 批准变更请求 |
+| team-catalog/request/reject | 拒绝变更请求 |
+| team-catalog/request/withdraw | 撤回变更请求 |
+| usage/record | 记录使用次数 |
+| usage/list | 使用统计列表 |
 
 **错误**：未知 action 返回 `404 UNKNOWN_SKILL_ACTION`。
 
@@ -801,6 +819,8 @@ L0/L1 列表批量删除。**仅资产 Owner**。
 
 **请求体**：`{ team_id: string, status?: string, limit?: number, offset?: number }`
 
+**可见范围**：团队管理员和系统管理员看到知识服务的完整列表。其他成员看不到所有者已不是团队有效成员的条目（团队可见的记录除外）；过滤在分页之前，`total` 只计调用者可见的条目。非管理员最多读取知识服务的 1000 条，`total` 以此为上限。
+
 **错误**：`MISSING_TEAM_ID`、`INVALID_USER_KEY`、`NOT_TEAM_MEMBER`。
 
 ### POST /knowledge/wiki/create
@@ -958,6 +978,8 @@ L0/L1 列表批量删除。**仅资产 Owner**。
 **@deprecated**（面板 UI 已改用 `team-assets`/`my-assets`）。
 
 **请求体**：`{ team_id: string, status?: string, limit?: number, offset?: number }`
+
+**可见范围**：团队管理员和系统管理员看到知识服务的完整列表。其他成员看不到所有者已不是团队有效成员的条目（团队可见的记录除外）；过滤在分页之前，`total` 只计调用者可见的条目。非管理员最多读取知识服务的 1000 条，`total` 以此为上限。
 
 **错误**：`MISSING_TEAM_ID`、`INVALID_USER_KEY`、`NOT_TEAM_MEMBER`。
 
@@ -1190,6 +1212,12 @@ KS → Panel 的 S2S 状态回调（ingest/sync 完成或进度更新）。**鉴
 ### POST /knowledge/wiki/team-assets
 
 团队 Wiki 资产池（meta `list-accessible` + KS get 补运营状态，并合并 KS 侧未注册 meta 的"创建中/失败"资源）。
+
+**可见范围**：上述合并项的所有者如果已不是团队有效成员，只有团队管理员和系统管理员能看到；其中已出现在“所有者已离开团队”分组（`meta/asset/list` 的 `owner_left`）里的条目，不在本列表中重复返回。
+
+**Core 读取失败时**：列表仍然返回。分组读取失败时，管理员看到全部条目；成员读取失败时，只返回团队可见记录的条目，以及没有记录且属于调用者本人的条目。
+
+**上限**：知识服务侧的条目每页 100、最多读取 10 页（1000 条）。
 
 **请求体**：`{ team_id: string }`
 

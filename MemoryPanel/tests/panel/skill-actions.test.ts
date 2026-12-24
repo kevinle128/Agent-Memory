@@ -5,8 +5,6 @@ describe('skill action allowlist', () => {
   it.each([
     'versions/diff',
     'rollback',
-    'promote',
-    'settings',
     'proposals/list',
     'proposals/approve',
     'proposals/reject',
@@ -37,7 +35,7 @@ describe('skill action allowlist', () => {
   });
 
   it('keeps the existing actions', () => {
-    for (const action of ['create', 'update', 'get', 'list', 'versions', 'files/read', 'export']) {
+    for (const action of ['create', 'get', 'list', 'versions', 'files/read', 'conversation/add']) {
       expect(SKILL_ACTIONS).toContain(action);
     }
     expect(SKILL_LIST_ACTIONS.has('local-inventory/list')).toBe(true);
@@ -63,7 +61,10 @@ describe('skill action allowlist', () => {
     }
   });
 
-  it.each(['', 'team-catalog/request', 'team-catalog/request/delete', 'proposals', 'proposals/delete', 'rollback/force', 'promote/all', 'settings/set', 'VERSIONS'])(
+  it.each([
+    'promote', 'settings', 'export', 'extract', 'delete', 'update', 'files/write', 'files/remove', 'patch', 'search', 'listing',
+    '', 'team-catalog/request', 'team-catalog/request/delete', 'proposals', 'proposals/delete', 'rollback/force', 'promote/all', 'settings/set', 'VERSIONS',
+  ])(
     'rejects %j',
     (action) => {
       expect(isAllowedSkillAction(action)).toBe(false);

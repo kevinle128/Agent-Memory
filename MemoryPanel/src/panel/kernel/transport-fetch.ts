@@ -3,6 +3,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import type { Logger } from '../infra/logger.js';
+import { redactLogText } from '../infra/redact-log-text.js';
 import type { MetaEnvelope } from './envelope.js';
 import { mapHttpStatusFromEnvelopeCode } from './envelope.js';
 import { META_HEADER_REQUEST_ID, META_HEADER_SERVICE_ID, META_HEADER_USER_KEY } from './headers.js';
@@ -13,25 +14,28 @@ const SENSITIVE_KEYS = new Set([
   'password',
   'initial_password',
   'default_user_key',
+  'default_key_value',
   'user_key',
   'key_value',
+  'key_prefix',
+  'api_key_masked',
   'granted_by_key',
   'owner_user_key',
   'creator_user_key',
   'authorization',
   'api_key',
   'token',
+  'access_token',
+  'refresh_token',
   'secret',
   'bearer',
+  'credential',
 ]);
+/** One spelling of a field name: `api_key`, `apiKey` and `api-key` are the same field. */
+const fieldName = (name: string): string => name.toLowerCase().replace(/[_-]/g, '');
+const SENSITIVE_NAMES = new Set([...SENSITIVE_KEYS].map(fieldName));
 const MAX_LOG_FIELD_CHARS = 300;
 const MAX_LOG_JSON_CHARS = 1200;
-
-function maskSecret(value: string): string {
-  if (!value) return '';
-  if (value.length <= 8) return `${value}…`;
-  return `${value.slice(0, 8)}…`;
-}
 
 function truncateString(value: string): string {
   if (value.length <= MAX_LOG_FIELD_CHARS) return value;
@@ -41,13 +45,15 @@ function truncateString(value: string): string {
 function sanitizeMetaBody(value: unknown, depth = 0): unknown {
   if (depth > 8) return '[max_depth]';
   if (value === null || value === undefined) return value;
-  if (typeof value === 'string') return truncateString(value);
+  if (typeof value === 'string') return truncateString(redactLogText(value));
   if (typeof value !== 'object') return value;
   if (Array.isArray(value)) return value.map((item) => sanitizeMetaBody(item, depth + 1));
   const out: Record<string, unknown> = {};
   for (const [key, raw] of Object.entries(value as Record<string, unknown>)) {
-    if (SENSITIVE_KEYS.has(key.toLowerCase())) {
-      out[key] = typeof raw === 'string' && raw.length > 0 ? maskSecret(raw) : '[redacted]';
+    const field = fieldName(key);
+    // A `*_json` field is free text that can hold any field, also a secret.
+    if (SENSITIVE_NAMES.has(field) || field.endsWith('json')) {
+      out[key] = '[redacted]';
       continue;
     }
     out[key] = sanitizeMetaBody(raw, depth + 1);
@@ -114,7 +120,10 @@ function logRemoteMeta(
   if (!logger) return;
   const msg = `[${requestId}] api.remote.${phase}`;
   if (phase === 'error') {
-    logger.warn(msg, fields);
+    // The message of a failed call can repeat what a provider sent.
+    logger.warn(msg, Object.fromEntries(
+      Object.entries(fields).map(([name, value]) => [name, typeof value === 'string' ? redactLogText(value) : value]),
+    ));
     return;
   }
   logger.info(msg, fields);
