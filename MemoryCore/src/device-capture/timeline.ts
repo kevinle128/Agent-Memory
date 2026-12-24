@@ -77,6 +77,9 @@ const statusOf = (res: { start: string }) => Number(res.start.split(" ")[1]);
 /** True when the first byte of a recorded frame has the compression bit (RSV1) set. */
 export const isCompressedFrame = (r: CaptureRow): boolean => !!r.raw && ((Buffer.from(r.raw.slice(0, 4), "base64")[0] ?? 0) & 0x40) !== 0;
 
+/** One exchange of a large turn can take long to parse: a pause before the next one lets other work of the process run. */
+const pause = () => new Promise<void>((r) => setImmediate(r));
+
 class Collector {
   readonly items: TimelineItem[] = [];
   private readonly perSeq = new Map<number, number>();
@@ -297,6 +300,8 @@ async function codexSocket(c: Collector, group: CaptureRow[], ctx: TimelineConte
     if (!v) continue;
     if (m.dir === "c2s") {
       if (v.type !== "response.create") continue;
+      // This message begins the next exchange of the socket.
+      await pause();
       const use = v.generate !== false && !codexAuxiliary(undefined, v);
       creates.push({ live: m.seq > ctx.startSeq, use });
       if (use && m.seq > ctx.startSeq) codexInput(c, asArray(v.input), m.seq, m.t, ctx);
@@ -339,9 +344,10 @@ interface AgyRequest {
 const partsOf = (content: Record<string, unknown>) => asArray(content.parts).map(asRecord);
 
 /** The model requests of a run of exchanges, oldest first. An exchange that cannot be read is left out and given to `unreadable`. */
-function agyRequests(groups: CaptureRow[][], unreadable: (group: CaptureRow[]) => void = () => undefined): AgyRequest[] {
+async function agyRequests(groups: CaptureRow[][], unreadable: (group: CaptureRow[]) => void = () => undefined): Promise<AgyRequest[]> {
   const out: AgyRequest[] = [];
-  for (const group of groups) {
+  for (const [i, group] of groups.entries()) {
+    if (i > 0) await pause();
     let row: CaptureRow | undefined;
     let req: ReturnType<typeof readHttp>;
     let body: Record<string, unknown> | null;
@@ -384,8 +390,8 @@ function agyCall(c: Collector, seq: number, ts: number, callId: string, fc: Reco
   else c.call(seq, ts, callId, str(fc.name), fc.args ?? null);
 }
 
-function agyTurn(c: Collector, groups: CaptureRow[][], ctx: TimelineContext, unreadable: (group: CaptureRow[]) => void): void {
-  const requests = agyRequests(groups, unreadable);
+async function agyTurn(c: Collector, groups: CaptureRow[][], ctx: TimelineContext, unreadable: (group: CaptureRow[]) => void): Promise<void> {
+  const requests = await agyRequests(groups, unreadable);
   const newest = requests.at(-1);
   if (!newest) return;
   // Each request carries the whole history: the newest of the last 6 requests with the most contents is read, question, items
@@ -467,10 +473,10 @@ const parseJsonAny = (text: string): unknown => {
  * items with those results filled in, or null when nothing changed. Items are matched by call id when the wire has one,
  * else by name and arguments.
  */
-export function fillPendingFromNextTurn(previous: TimelineItem[], nextTurnRows: CaptureRow[]): TimelineItem[] | null {
+export async function fillPendingFromNextTurn(previous: TimelineItem[], nextTurnRows: CaptureRow[]): Promise<TimelineItem[] | null> {
   const pending = previous.filter((i): i is ToolCallItem => i.type === "tool_call" && i.status === "pending");
   if (pending.length === 0) return null;
-  const first = agyRequests(groupByExchange(nextTurnRows))[0];
+  const first = (await agyRequests(groupByExchange(nextTurnRows)))[0];
   if (!first) return null;
   const parts = first.contents.flatMap(partsOf);
   const copy = structuredClone(previous);
@@ -531,7 +537,8 @@ export async function buildTimeline(tool: TimelineTool, rows: CaptureRow[], ctx:
     );
   }
   else {
-    for (const group of groups) {
+    for (const [i, group] of groups.entries()) {
+      if (i > 0) await pause();
       const socket = group.some((r) => r.kind.startsWith("ws-"));
       await guard(group, () => {
         if (tool === "claude") return claudeExchange(c, group, ctx);
