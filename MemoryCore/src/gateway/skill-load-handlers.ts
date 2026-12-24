@@ -129,24 +129,13 @@ function resolver(core: SkillCore | undefined, teamId: string) {
     return found;
   }
 
-  /** The team plugin skills of this folder name that have a version with the text; every plugin of the team is compared. */
+  /** The team plugin skills of this folder that have a version with the text. Only the skill file of the folder is read. */
   async function pluginMatches(c: SkillCore, folder: string, sha: string, how: string): Promise<Resolved[]> {
-    const items = await once("plugins", () => ifSupported(() => c.listTeamCatalog([teamId], "plugin"), []));
-    const found = new Map<string, { item_id: string; path: string; versions: number[] }>();
-    for (const item of items) {
-      const history = await once(`history:${item.item_id}`, async () => c.listTeamCatalogVersions({ team_id: teamId, kind: "plugin", name: item.name, limit: VERSION_LIMIT }));
-      for (const { version } of history) {
-        const files = await once(`files:${item.item_id}:${version}`, async () => (await c.getTeamCatalogVersion({ team_id: teamId, kind: "plugin", name: item.name, version }))?.files ?? []);
-        for (const file of files.filter((f) => f.path === `${folder}/SKILL.md` || f.path.endsWith(`/${folder}/SKILL.md`))) {
-          if (hashAsLoaded(Buffer.from(file.content, "base64").toString("utf8"), how) !== sha) continue;
-          const key = `${item.item_id}\0${file.path}`;
-          const match = found.get(key) ?? { item_id: item.item_id, path: file.path, versions: [] };
-          match.versions.push(version);
-          found.set(key, match);
-        }
-      }
-    }
-    return [...found.values()].map((match) => ({ skill: { kind: "team_plugin", item_id: match.item_id, path: match.path }, version: only(match.versions) ?? "unknown" }));
+    const path = `skills/${folder}/SKILL.md`;
+    const versions = await once(`plugin:${path}`, () => ifSupported(() => c.readTeamCatalogFileVersions({ team_id: teamId, kind: "plugin", path, limit: VERSION_LIMIT }), []));
+    const found = new Map<string, number[]>();
+    for (const v of versions) if (hashAsLoaded(v.text, how) === sha) found.set(v.item_id, [...(found.get(v.item_id) ?? []), v.version]);
+    return [...found].map(([item_id, equal]) => ({ skill: { kind: "team_plugin", item_id, path }, version: only(equal) ?? "unknown" }));
   }
 
   async function localSkill(c: SkillCore, { turn, load }: StoredSkillLoad): Promise<Resolved | undefined> {
@@ -167,7 +156,8 @@ function resolver(core: SkillCore | undefined, teamId: string) {
     const { load } = stored;
     if (!core) return unknown;
     const folder = load.path ? folderOf(load.path) : shortName(load.name);
-    if (load.sha256) {
+    // The folder name bounds the candidates of both kinds; a load without one is compared with no stored skill.
+    if (load.sha256 && folder) {
       const byText = [...(await coreMatches(core, folder, load.sha256, load.how)), ...(await pluginMatches(core, folder, load.sha256, load.how))];
       // The text decides before the path. A text that two stored skills hold does not say which of them was loaded.
       if (byText.length > 0) return only(byText) ?? unknown;

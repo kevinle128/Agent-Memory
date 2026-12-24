@@ -225,6 +225,14 @@ describe("claude bash commands", () => {
     expect(bashLoads(bashCall("cat a/SKILL.md", `${FILE}\nShell cwd was reset to /work/repo`))[0]!.sha256).toBe(skillTextSha(`${FILE}\n`));
   });
 
+  it.each([
+    ["spaces at its end", `${FILE}  `, `${FILE}  \n`],
+    ["two line breaks at its end", `${FILE}\n\n`, `${FILE}\n\n`],
+    ["a line break at its end", `${FILE}\n`, `${FILE}\n`],
+  ])("changes no other white space of an output with %s", (_, output, hashed) => {
+    expect(bashLoads(bashCall("cat a/SKILL.md", output))[0]!.sha256).toBe(skillTextSha(hashed));
+  });
+
   it("removes the notice only when it is the appended last line", () => {
     const quoted = `${FILE}\nShell cwd was reset to /x is what the tool prints.\nEnd.`;
     expect(bashLoads(bashCall("cat a/SKILL.md", quoted))[0]!.sha256).toBe(skillTextSha(`${quoted}\n`));

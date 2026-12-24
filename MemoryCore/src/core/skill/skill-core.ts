@@ -1426,6 +1426,17 @@ export class SkillCore {
   }
 
   /** Version rows of one item, newest first. */
+  /** The text of one file in every stored version of the team's items that hold it. No other file is read. */
+  async readTeamCatalogFileVersions(input: { team_id: string; kind: TeamCatalogKind; path: string; limit: number }): Promise<Array<{ item_id: string; version: number; text: string }>> {
+    const found = this.requireTeamCatalogStore().listTeamCatalogVersionsWithFile(input.team_id, input.kind, input.path, input.limit);
+    const out = [];
+    for (const { item_id, version, file } of found) {
+      const [read] = await this.readCatalogFiles(item_id, version, [file]);
+      out.push({ item_id, version, text: Buffer.from(read!.content, "base64").toString("utf8") });
+    }
+    return out;
+  }
+
   listTeamCatalogVersions(input: { team_id: string; kind: TeamCatalogKind; name: string; limit: number }): TeamCatalogVersionSummary[] {
     return this.requireTeamCatalogStore().listTeamCatalogVersions(input.team_id, input.kind, input.name, input.limit);
   }

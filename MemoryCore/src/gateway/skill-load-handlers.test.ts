@@ -2,9 +2,11 @@
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createSkillHarness, skillMd, type SkillHarness } from "../core/skill/__contract__/skill-core-harness.js";
+import { SkillResourceStore } from "../core/skill/skill-resource-store.js";
+import { teamCatalogFileKey } from "../core/skill/team-catalog.js";
 import { DeviceCaptureService } from "../device-capture/service.js";
 import { skillTextSha, type SkillLoad } from "../device-capture/skill-loads.js";
 import { DeviceCaptureStore } from "../device-capture/store.js";
@@ -243,6 +245,41 @@ describe("a load that more than one stored skill can be", () => {
     await publishPlugin("kit", "Plugin only.");
     expect(await resolved(path, skillTextSha("Plugin only."))).toEqual([["team_plugin", 1]]);
     expect(await resolved(path, skillTextSha("In no stored skill."))).toEqual([["local", "unknown"]]);
+  });
+
+  it("is unknown when two Core skills with the same name hold the text, also when the path is in the inventory", async () => {
+    const skill = await coreSkill("alpha");
+    await h.core.create({ team_id: "team-1", agent_id: "agent-2", user_id: "ben", name: "alpha", content: skillMd("alpha", skill.bodies[0]) });
+    listLocally("claude_user", "claude", "alpha/SKILL.md");
+    expect(await resolved("/home/u1/.claude/skills/alpha/SKILL.md", skillTextSha(skill.bodies[0]!))).toEqual([["unknown", "unknown"]]);
+  });
+
+  it("is found by reading only the skill file of that folder, in the plugins that hold it", async () => {
+    const publish = async (name: string, folder: string, body: string, release: string) => {
+      const existing = h.core.listTeamCatalog(["team-1"], "plugin").find((i) => i.name === name);
+      const files = [
+        { path: ".claude-plugin/plugin.json", content: JSON.stringify({ name, version: release }), encoding: "utf-8" as const },
+        { path: `skills/${folder}/SKILL.md`, content: skillMd(folder, body), encoding: "utf-8" as const },
+        { path: `skills/${folder}/notes.md`, content: "notes", encoding: "utf-8" as const },
+      ];
+      const { request } = await h.core.submitTeamCatalogRequest({ team_id: "team-1", kind: "plugin", name, description: name, base_version: existing?.version ?? 0, submitted_by: "admin", files: files as never });
+      await h.core.approveTeamCatalogRequest({ request_id: request.request_id, approved_by: "admin" });
+    };
+    for (const n of [1, 2, 3, 4, 5]) await publish(`other-${n}`, `beta-${n}`, "Other.", "1");
+    await publish("kit", "alpha", "Old.", "1");
+    await publish("kit", "alpha", "New.", "2");
+    await publish("tools", "alpha", "Tools.", "1");
+    await coreSkill("gamma");
+    const items = new Map(h.core.listTeamCatalog(["team-1"], "plugin").map((i) => [i.item_id, i.name]));
+    const reads = vi.spyOn(SkillResourceStore.prototype, "readResource");
+    const versions = vi.spyOn(h.core, "listVersions");
+
+    expect(await resolved("/work/repo/.claude/skills/alpha/SKILL.md", skillTextSha("Old."))).toEqual([["team_plugin", 1]]);
+    expect(reads.mock.calls.map(([id, version]) => `${items.get(id)}@${version}`).sort()).toEqual(["kit@1", "kit@2", "tools@1"]);
+    expect(new Set(reads.mock.calls.map((c) => c[2]))).toEqual(new Set([teamCatalogFileKey("skills/alpha/SKILL.md")]));
+    // A Core skill of another folder is not read either.
+    expect(versions).not.toHaveBeenCalled();
+    vi.restoreAllMocks();
   });
 
   it("is the one plugin skill with the text, also when the path does not name the plugin", async () => {

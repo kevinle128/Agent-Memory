@@ -177,12 +177,14 @@ function codexOutputText(result: string): string {
 }
 
 /**
- * What a Claude `Bash` call printed. The tool can add a line about the working folder, has its own words for an empty
- * output, and drops the final line break of the output, which is put back: a file without one then matches nothing.
+ * What a Claude `Bash` call printed. The tool can add a line about the working folder and has its own words for an empty
+ * output. It takes the white space off both ends of an output, so only the line break that ends a file is put back:
+ * a file that ends otherwise matches nothing, or a stored text that differs from it in that white space only.
  */
 function claudeOutputText(result: string): string {
   const printed = result.replace(/(^|\n)Shell cwd was reset to [^\n]*$/, "");
-  return printed.trim() && printed !== "(Bash completed with no output)" ? `${printed}\n` : "";
+  if (printed === "" || printed === "(Bash completed with no output)") return "";
+  return printed.endsWith("\n") ? printed : `${printed}\n`;
 }
 
 /** True when the call ran nothing but one `cat` of one file, so its output is that file. */

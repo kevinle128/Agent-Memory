@@ -222,6 +222,8 @@ export interface TeamCatalogStore {
   /** Version rows of one item, newest first. */
   listTeamCatalogVersions(teamId: string, kind: TeamCatalogKind, name: string, limit: number): TeamCatalogVersionSummary[];
   getTeamCatalogVersion(teamId: string, kind: TeamCatalogKind, name: string, version: number): TeamCatalogVersionRecord | null;
+  /** The versions of the team's items that hold a file at `path`, newest first, at most `limit` of each item. */
+  listTeamCatalogVersionsWithFile(teamId: string, kind: TeamCatalogKind, path: string, limit: number): Array<{ item_id: string; version: number; file: TeamCatalogFileMeta }>;
   /** Deletes the row and its version rows, and keeps its version as the floor of the name, so a recreated item continues after it. */
   deleteTeamCatalogItem(teamId: string, kind: TeamCatalogKind, name: string): boolean;
   /** Highest version a deleted item of this name reached; 0 when none was deleted. */
@@ -266,6 +268,7 @@ export function asTeamCatalogStore(store: object): TeamCatalogStore | null {
     "listTeamCatalogItems",
     "listTeamCatalogVersions",
     "getTeamCatalogVersion",
+    "listTeamCatalogVersionsWithFile",
     "deleteTeamCatalogItem",
     "getTeamCatalogVersionFloor",
     "getTeamCatalogRequest",

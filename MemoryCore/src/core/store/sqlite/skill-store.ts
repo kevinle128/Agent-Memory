@@ -65,6 +65,7 @@ import {
   type ListTeamCatalogRequestsInput,
   type TeamCatalogApprovalCommit,
   type TeamCatalogFileChange,
+  type TeamCatalogFileMeta,
   type TeamCatalogInsertResult,
   type TeamCatalogKind,
   type TeamCatalogRecord,
@@ -1234,6 +1235,22 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
         WHERE team_id=? AND kind=? AND name=? AND version=?`,
     ).get(teamId, kind, name, version) as TeamCatalogVersionRowRaw | undefined;
     return row ? { ...toTeamCatalogVersionSummary(row), files: parseCatalogManifest(row.manifest_json) } : null;
+  }
+
+  listTeamCatalogVersionsWithFile(teamId: string, kind: TeamCatalogKind, path: string, limit: number): Array<{ item_id: string; version: number; file: TeamCatalogFileMeta }> {
+    // A deleted item keeps no version rows, so every row here belongs to a current item.
+    const rows = this.db.prepare(
+      `SELECT v.item_id, v.version, f.value AS file FROM team_catalog_versions v, json_each(v.manifest_json) f
+        WHERE v.team_id=? AND v.kind=? AND json_extract(f.value, '$.path')=?
+        ORDER BY v.item_id, v.version DESC`,
+    ).all(teamId, kind, path) as unknown as Array<{ item_id: string; version: number; file: string }>;
+    const count = new Map<string, number>();
+    return rows
+      .filter((row) => {
+        count.set(row.item_id, (count.get(row.item_id) ?? 0) + 1);
+        return count.get(row.item_id)! <= limit;
+      })
+      .map((row) => ({ item_id: row.item_id, version: Number(row.version), file: JSON.parse(row.file) as TeamCatalogFileMeta }));
   }
 
   /**
