@@ -292,7 +292,7 @@ describe("sqlite FTS5 rowid alignment", () => {
       makeL0("b2", "batch second token"),
     ]);
     expect(written).toBe(2);
-    const begins = exec.mock.calls.filter((call) => call[0] === "BEGIN");
+    const begins = exec.mock.calls.filter((call) => call[0] === "BEGIN IMMEDIATE");
     const commits = exec.mock.calls.filter((call) => call[0] === "COMMIT");
     expect(begins).toHaveLength(1);
     expect(commits).toHaveLength(1);
