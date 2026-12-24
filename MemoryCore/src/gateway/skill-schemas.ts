@@ -610,7 +610,7 @@ export const teamCatalogRequestSubmitSchema = z.object({
   /** Why the package changed; shown in the version history. */
   note: z.string().max(1000).optional(),
   /** GitHub repository of the package. The pattern leaves no room for a login, so no token is stored. */
-  upstream_url: z.string().max(512).regex(/^https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/, "upstream_url must be https://github.com/<owner>/<repo>").optional(),
+  upstream_url: z.string().max(512).regex(/^https:\/\/github\.com\/[A-Za-z0-9-]+\/(?!\.\.?$)[A-Za-z0-9._-]+$/, "upstream_url must be https://github.com/<owner>/<repo>").optional(),
   /** Folder of the plugin in that repository; empty when the plugin is the whole repository. */
   upstream_path: z.string().max(512).optional(),
   upstream_commit: z.string().max(64).optional(),

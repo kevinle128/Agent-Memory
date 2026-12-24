@@ -1300,6 +1300,8 @@ describe("team catalog member requests", () => {
       { upstream_url: "https://github.com/octo" },
       { upstream_url: "https://github.com/octo/plugins/tree/main" },
       { upstream_url: "https://github.com/octo/plugins?token=x" },
+      { upstream_url: "https://github.com/octo/." },
+      { upstream_url: "https://github.com/octo/.." },
       { upstream_url: "https://github.com/oc:to/plugins" },
       { upstream_url: "https://github.com/octo/plug:ins" },
       { upstream_url: "https://github.com/octo/plug\\ins" },
