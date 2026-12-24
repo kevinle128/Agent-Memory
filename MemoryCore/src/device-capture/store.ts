@@ -404,6 +404,22 @@ export interface StoredSkillLoad {
 const SHORT_SKILL_NAME = "substr(skill_name, instr(skill_name, ':') + 1)";
 const SKILL_LOAD_COLUMNS = "l.item_key, l.call_id, l.how, l.skill_name, l.skill_path, l.partial, l.edited, l.sha256, l.loaded_at";
 const SKILL_LOAD_TURN = "l.device_id = t.device_id AND l.stream_id = t.stream_id AND l.turn_id = t.turn_id";
+/** Made last by `createSkillLoadTables`: its presence says that the load tables of a file are whole. */
+const SKILL_LOAD_NAME_INDEX = "device_capture_skill_loads_name";
+
+/** The tables of the skill loads. Only the sessions file gets them. */
+function createSkillLoadTables(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS device_capture_skill_loads_start (id INTEGER PRIMARY KEY CHECK (id = 1), started_at INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS device_capture_skill_loads (
+      device_id TEXT NOT NULL, stream_id TEXT NOT NULL, turn_id TEXT NOT NULL, item_key TEXT NOT NULL,
+      call_id TEXT, how TEXT NOT NULL, skill_name TEXT NOT NULL, skill_path TEXT,
+      partial INTEGER NOT NULL, edited INTEGER NOT NULL, sha256 TEXT, loaded_at INTEGER NOT NULL,
+      PRIMARY KEY (device_id, stream_id, turn_id, item_key)
+    );
+    CREATE INDEX IF NOT EXISTS ${SKILL_LOAD_NAME_INDEX} ON device_capture_skill_loads (${SHORT_SKILL_NAME});
+  `);
+}
 
 /**
  * The pids under which the rows of one agent are stored, NULL included. In the index of the rows `pid` stands before `seq`,
@@ -440,8 +456,11 @@ export class DeviceCaptureStore {
    * turns and what it writes are stored together. A throw rolls back only what it wrote: the capture write still commits.
    */
   onTurnsChanged?: (turns: TurnChange[]) => void;
-  /** Set before `init` by a feature that keeps tables beside the capture tables of `sessions.db`; never run on the history file. */
-  sessionsSchema?: (db: DatabaseSync) => void;
+  /**
+   * Set before `init` by a feature that keeps tables beside the capture tables of `sessions.db`; never run on the history file.
+   * The skill loads are that feature; another one must call the function that is set here too.
+   */
+  sessionsSchema?: (db: DatabaseSync) => void = createSkillLoadTables;
   /** Runs inside the write transaction of a timeline, after its items, when `main` is `sessions.db`. */
   sessionsTimeline?: (turn: TurnRecord, items: TimelineItem[]) => void;
   /** `main` is `sessions.db`. */
@@ -561,14 +580,6 @@ export class DeviceCaptureStore {
         PRIMARY KEY (sha256, idx)
       );
       CREATE INDEX IF NOT EXISTS device_capture_git_blob_chunks_off ON device_capture_git_blob_chunks (sha256, off);
-      CREATE TABLE IF NOT EXISTS device_capture_skill_loads (
-        device_id TEXT NOT NULL, stream_id TEXT NOT NULL, turn_id TEXT NOT NULL, item_key TEXT NOT NULL,
-        call_id TEXT, how TEXT NOT NULL, skill_name TEXT NOT NULL, skill_path TEXT,
-        partial INTEGER NOT NULL, edited INTEGER NOT NULL, sha256 TEXT, loaded_at INTEGER NOT NULL,
-        PRIMARY KEY (device_id, stream_id, turn_id, item_key)
-      );
-      CREATE INDEX IF NOT EXISTS device_capture_skill_loads_name ON device_capture_skill_loads (${SHORT_SKILL_NAME});
-      CREATE TABLE IF NOT EXISTS device_capture_skill_loads_start (id INTEGER PRIMARY KEY CHECK (id = 1), started_at INTEGER NOT NULL);
     `);
     // A turn or a row stored before digests existed has none; a missing digest is "unknown" and never a conflict.
     this.addMissingColumns("device_capture_rows", { digest: "TEXT" });
@@ -619,14 +630,21 @@ export class DeviceCaptureStore {
     for (const [name, type] of Object.entries(columns)) if (!have.has(name)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
   }
 
-  /** Turns the recording of skill loads on. The first time, `now` is stored as its start; it is never written again. */
+  /**
+   * Turns skill loads on and remembers when that was first done. With the switch of the sessions file off it does nothing:
+   * no file gets a row, and no load is written.
+   */
   enableSkillLoads(now: number): void {
-    this.db.prepare("INSERT OR IGNORE INTO device_capture_skill_loads_start (id, started_at) VALUES (1, ?)").run(now);
+    if (!this.sessions) return;
+    this.db.prepare("INSERT OR IGNORE INTO main.device_capture_skill_loads_start (id, started_at) VALUES (1, ?)").run(now);
     this.skillLoadsSince = this.skillLoadsStartedAt();
   }
 
+  /** When skill loads were first turned on, or null. */
   skillLoadsStartedAt(): number | null {
-    const r = this.db.prepare("SELECT started_at FROM device_capture_skill_loads_start WHERE id = 1").get() as { started_at: number } | undefined;
+    const file = this.loadsFile();
+    if (!file) return null;
+    const r = this.db.prepare(`SELECT started_at FROM ${file}.device_capture_skill_loads_start WHERE id = 1`).get() as { started_at: number } | undefined;
     return r ? Number(r.started_at) : null;
   }
 
@@ -678,6 +696,20 @@ export class DeviceCaptureStore {
   }
 
   // ── the two capture files ────────────────────────────────────────────────────────────────────
+
+  /** With the switch off the history file takes the writes and no skill load is written. */
+  get keepsSkillLoads(): boolean {
+    return this.sessions;
+  }
+
+  /**
+   * The file that holds the load tables: the sessions file, when it is open and has them. With the switch off it is `other`,
+   * which is read only. Every statement on a load table names it: a bare name would find the table of an attached file.
+   */
+  private loadsFile(): File | null {
+    const file = this.sessions ? "main" : this.attached ? "other" : null;
+    return file && this.db.prepare(`SELECT 1 FROM ${file}.sqlite_master WHERE type = 'index' AND name = ?`).get(SKILL_LOAD_NAME_INDEX) ? file : null;
+  }
 
   private files(): File[] {
     return this.attached ? ["main", "other"] : ["main"];
@@ -1953,9 +1985,9 @@ export class DeviceCaptureStore {
   }
 
   private replaceSkillLoads(t: TurnRecord, loads: SkillLoad[]): void {
-    this.db.prepare(`DELETE FROM device_capture_skill_loads WHERE ${TURN}`).run(t.deviceId, t.streamId, t.turnId);
+    this.db.prepare(`DELETE FROM main.device_capture_skill_loads WHERE ${TURN}`).run(t.deviceId, t.streamId, t.turnId);
     const ins = this.db.prepare(
-      `INSERT INTO device_capture_skill_loads (device_id, stream_id, turn_id, item_key, call_id, how, skill_name, skill_path, partial, edited, sha256, loaded_at)
+      `INSERT INTO main.device_capture_skill_loads (device_id, stream_id, turn_id, item_key, call_id, how, skill_name, skill_path, partial, edited, sha256, loaded_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     for (const l of loads) ins.run(t.deviceId, t.streamId, t.turnId, l.itemKey, l.callId, l.how, l.name, l.path, l.partial ? 1 : 0, l.edited ? 1 : 0, l.sha256, l.ts);
@@ -1973,17 +2005,37 @@ export class DeviceCaptureStore {
 
   /** The skill loads of one session of one team, oldest first. */
   skillLoadsOfSession(userId: string, teamId: string, sessionId: string): StoredSkillLoad[] {
-    const sql = `SELECT t.*, ${SKILL_LOAD_COLUMNS} FROM device_capture_turns t INDEXED BY device_capture_turns_user_team
-      CROSS JOIN device_capture_skill_loads l ON ${SKILL_LOAD_TURN}
-      WHERE t.user_id = ? AND t.team_id = ? AND t.session_id = ? ORDER BY l.loaded_at, t.stream_id, l.item_key`;
-    return (this.db.prepare(sql).all(userId, teamId, sessionId) as Record<string, unknown>[]).map((r) => this.storedSkillLoad(r));
+    return this.selectSkillLoads(
+      (turns, loads) => `${turns} INDEXED BY device_capture_turns_user_team CROSS JOIN ${loads} ON ${SKILL_LOAD_TURN}
+        WHERE t.user_id = ? AND t.team_id = ? AND t.session_id = ?`,
+      [userId, teamId, sessionId],
+    );
   }
 
   /** The loads in one team of the skills that have this name, whatever their plugin; oldest first. */
   skillLoadsByName(teamId: string, name: string): StoredSkillLoad[] {
-    const sql = `SELECT t.*, ${SKILL_LOAD_COLUMNS} FROM device_capture_skill_loads l CROSS JOIN device_capture_turns t ON ${SKILL_LOAD_TURN}
-      WHERE ${SHORT_SKILL_NAME} = ? AND t.team_id = ? ORDER BY l.loaded_at, t.stream_id, l.item_key`;
-    return (this.db.prepare(sql).all(name, teamId) as Record<string, unknown>[]).map((r) => this.storedSkillLoad(r));
+    return this.selectSkillLoads(
+      (turns, loads) => `${loads} CROSS JOIN ${turns} ON ${SKILL_LOAD_TURN}
+        WHERE ${SHORT_SKILL_NAME} = ? AND t.team_id = ?`,
+      [name, teamId],
+    );
+  }
+
+  /**
+   * The loads with the current copy of their turn, which can lie in either capture file; the loads lie in one. `from` joins
+   * the two tables in the order that SQLite must read them, and takes one `?` for each of `args`.
+   */
+  private selectSkillLoads(from: (turns: string, loads: string) => string, args: string[]): StoredSkillLoad[] {
+    const file = this.loadsFile();
+    if (!file) return [];
+    const columns = TURN_FIELDS.map((f) => `t.${f}`).join(", ");
+    const files = this.files();
+    const sql = files
+      .map((f) => `SELECT ${columns}, ${SKILL_LOAD_COLUMNS} FROM ${from(`${f}.device_capture_turns t`, `${file}.device_capture_skill_loads l`)}${this.attached ? ` AND ${isCurrent(f)}` : ""}`)
+      .join(" UNION ALL ");
+    // Ordered from outside, so that the names are those of the result and not of the two tables.
+    const rows = this.db.prepare(`SELECT * FROM (${sql}) ORDER BY loaded_at, stream_id, item_key`).all(...files.flatMap(() => args));
+    return (rows as Record<string, unknown>[]).map((r) => this.storedSkillLoad(r));
   }
 
   // ── reads ────────────────────────────────────────────────────────────────────────────────────
@@ -2056,7 +2108,8 @@ export class DeviceCaptureStore {
       this.deleteGit(t);
       this.db.prepare("DELETE FROM device_capture_turn_l0 WHERE device_id = ? AND stream_id = ? AND turn_id = ?").run(t.deviceId, t.streamId, t.turnId);
       this.db.prepare("DELETE FROM device_capture_items WHERE device_id = ? AND stream_id = ? AND turn_id = ?").run(t.deviceId, t.streamId, t.turnId);
-      this.db.prepare(`DELETE FROM device_capture_skill_loads WHERE ${TURN}`).run(t.deviceId, t.streamId, t.turnId);
+      // Only the write file can change. With the switch off the loads stay in the read-only sessions file.
+      if (this.sessions) this.db.prepare(`DELETE FROM main.device_capture_skill_loads WHERE ${TURN}`).run(t.deviceId, t.streamId, t.turnId);
       this.db.prepare("DELETE FROM device_capture_l1_outbox WHERE device_id = ? AND stream_id = ? AND turn_id = ?").run(t.deviceId, t.streamId, t.turnId);
       this.db.prepare("DELETE FROM device_capture_blocks WHERE device_id = ? AND stream_id = ? AND turn_id = ?").run(t.deviceId, t.streamId, t.turnId);
       this.db.prepare(`DELETE FROM device_capture_turns WHERE ${TURN}`).run(t.deviceId, t.streamId, t.turnId);

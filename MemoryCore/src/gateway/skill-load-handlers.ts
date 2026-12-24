@@ -25,6 +25,8 @@ export interface SkillLoadDeps {
 
 /** A load inside a Claude native subagent is not seen, so a count can be low by those. */
 const NOT_RECORDED = ["claude_subagent_loads"];
+/** With the switch of the sessions file off no load is written, so a count can also be low by those turns. */
+const notRecorded = (store: DeviceCaptureStore) => (store.keepsSkillLoads ? NOT_RECORDED : [...NOT_RECORDED, "loads_while_capture_sessions_file_off"]);
 /** Most versions of one skill that are compared with the loaded text. */
 const VERSION_LIMIT = 1000;
 /** The folder under which each kind of inventory root keeps its skills. */
@@ -232,7 +234,7 @@ async function handleSession(body: unknown, auth: V2AuthContext, requestId: stri
       loads,
       recording_since: since === null ? null : new Date(since).toISOString(),
       ...(before ? { no_record_before: new Date(since).toISOString() } : {}),
-      not_recorded: NOT_RECORDED,
+      not_recorded: notRecorded(store),
     },
     requestId,
   );
@@ -280,7 +282,7 @@ async function handleSkill(body: unknown, auth: V2AuthContext, requestId: string
   }
   const loads = isAdmin ? all : all.filter((l) => l.user_id === userId);
   const counted = isAdmin || teamSkill ? all : loads;
-  return successEnvelope({ skill, loads, total: counted.length, flagged: counted.filter((l) => l.edited).length, not_recorded: NOT_RECORDED }, requestId);
+  return successEnvelope({ skill, loads, total: counted.length, flagged: counted.filter((l) => l.edited).length, not_recorded: notRecorded(store) }, requestId);
 }
 
 type RouteHandler = (body: unknown, auth: V2AuthContext, requestId: string, deps: unknown) => Promise<ApiResponseEnvelope>;

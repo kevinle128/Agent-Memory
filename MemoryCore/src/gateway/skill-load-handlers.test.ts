@@ -35,11 +35,16 @@ let h: SkillHarness;
 let assets: Record<string, { visibility: string; owner: string }>;
 let turnNo = 0;
 
-beforeEach(() => {
-  dir = mkdtempSync(path.join(tmpdir(), "skill-load-routes-"));
-  store = new DeviceCaptureStore(path.join(dir, "capture.db"));
+/** A start of Core over the same folder, with the sessions file switched on or off. */
+function open(sessionsFile: boolean) {
+  store = new DeviceCaptureStore(path.join(dir, "capture.db"), { sessionsFile });
   store.init();
   store.enableSkillLoads(T0);
+}
+
+beforeEach(() => {
+  dir = mkdtempSync(path.join(tmpdir(), "skill-load-routes-"));
+  open(true);
   h = createSkillHarness();
   assets = {};
 });
@@ -108,6 +113,17 @@ describe("loads of one session", () => {
     expect(data.recording_since).toBe(new Date(T0).toISOString());
     expect(data).not.toHaveProperty("no_record_before");
     expect(data.not_recorded).toEqual(["claude_subagent_loads"]);
+  });
+
+  it("are still read with the sessions file switched off, and say that new loads are not recorded", async () => {
+    const skill = await coreSkill("alpha");
+    const s = turn("ana", [load({ sha256: skillTextSha(skill.bodies[2]!) })]);
+    store.close();
+    open(false);
+    for (const { data } of [await session("admin", "ana", s), await ofSkill("admin", { kind: "core", skill_id: skill.id })]) {
+      expect(data.loads.map((l: any) => l.name)).toEqual(["alpha"]);
+      expect(data.not_recorded).toEqual(["claude_subagent_loads", "loads_while_capture_sessions_file_off"]);
+    }
   });
 
   it("say that there is no record of a session that began before the start", async () => {

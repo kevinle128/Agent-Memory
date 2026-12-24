@@ -1081,7 +1081,7 @@ The loads of one session, oldest first. For a team admin, the team owner or a sy
 
 **Body:** `user_key`, `team_id`, `user_id` (owner of the session), `session_id`.
 
-**`data`:** `{ loads, recording_since, no_record_before?, not_recorded }`. `recording_since` is when the setting was first on, or `null`. `no_record_before` is that time again, and is there only when the session began before it. `not_recorded` names what is not seen: `claude_subagent_loads`.
+**`data`:** `{ loads, recording_since, no_record_before?, not_recorded }`. `recording_since` is when the setting was first on, or `null`. `no_record_before` is that time again, and is there only when the session began before it. `not_recorded` names what is not seen: `claude_subagent_loads`, and, while `CAPTURE_SESSIONS_FILE` is off, `loads_while_capture_sessions_file_off`. Both routes return this list. The loads are stored in `sessions.db`.
 
 #### POST /v3/session-history/skill-loads/skill
 

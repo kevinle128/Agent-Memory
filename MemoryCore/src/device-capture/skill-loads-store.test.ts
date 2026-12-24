@@ -1,7 +1,8 @@
 /** Skill loads through the capture service and its real SQLite store. */
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DeviceCaptureService, type CaptureRow, type CaptureTurnMark } from "./service.js";
@@ -14,22 +15,46 @@ afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
-/** A capture service on a new store; loads are on from `T0` unless `since` is null. */
-function setup(since: number | null = T0) {
+/**
+ * A capture service on a new store; loads are on from `T0` unless `since` is null. The sessions file takes the writes
+ * unless it is switched off, here or by a restart over the same folder.
+ */
+function setup(since: number | null = T0, sessionsFile = true, { loadTables = true } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), "dc-loads-"));
   dirs.push(dir);
-  const store = new DeviceCaptureStore(captureDbPath(path.join(dir, "metadata.db")));
-  store.init();
-  if (since !== null) store.enableSkillLoads(since);
   const logs: string[] = [];
-  const service = new DeviceCaptureService({
-    store,
-    sink: { upsert: async () => undefined, deleteIds: async () => undefined },
-    resolveIdentity: async () => ({ teamId: "team-1", identity: { teamId: "team-1", agentId: "agent-1", taskId: "default" }, reason: null }),
-    afterL0: async () => undefined,
-    now: () => T0 + 10_000,
-    log: { info: (m) => logs.push(m), warn: (m) => logs.push(m) },
-  });
+  let store!: DeviceCaptureStore;
+  let service!: DeviceCaptureService;
+  const start = (on: boolean, from: number | null) => {
+    store = new DeviceCaptureStore(captureDbPath(path.join(dir, "metadata.db")), { sessionsFile: on });
+    // Without the hook the sessions file is as a Core without skill loads made it.
+    if (!loadTables) store.sessionsSchema = undefined;
+    store.init();
+    if (from !== null) store.enableSkillLoads(from);
+    service = new DeviceCaptureService({
+      store,
+      sink: { upsert: async () => undefined, deleteIds: async () => undefined },
+      resolveIdentity: async () => ({ teamId: "team-1", identity: { teamId: "team-1", agentId: "agent-1", taskId: "default" }, reason: null }),
+      afterL0: async () => undefined,
+      now: () => T0 + 10_000,
+      log: { info: (m) => logs.push(m), warn: (m) => logs.push(m) },
+    });
+  };
+  start(sessionsFile, since);
+  const restart = (on: boolean, from: number | null = since) => {
+    store.close();
+    start(on, from);
+  };
+  /** The load tables that a capture file holds. */
+  const loadTablesOf = (file: string) => {
+    const db = new DatabaseSync(path.join(dir, file), { readOnly: true });
+    try {
+      return db.prepare("SELECT name FROM sqlite_master WHERE name LIKE 'device_capture_skill%' ORDER BY name").all().map((r) => String(r.name));
+    } finally {
+      db.close();
+    }
+  };
+  const turnOf = (turnId: string) => store.turnsOf("user-a", 1, 0, { turnId })[0]!;
   let batches = 0;
   const ends = new Map<string, number>();
   /** One finished turn, sent as the next batch of its stream. */
@@ -50,7 +75,11 @@ function setup(since: number | null = T0) {
     store.connection().prepare("UPDATE device_capture_turns SET timeline_done = 0 WHERE turn_id = ?").run(turn);
     await service.buildTimelines();
   };
-  return { service, store, logs, send, loads, rebuild };
+  return {
+    get store() { return store; },
+    get service() { return service; },
+    dir, logs, send, loads, rebuild, restart, loadTablesOf, turnOf,
+  };
 }
 
 /** A Claude turn that reads the SKILL.md of `name` and answers. */
@@ -202,10 +231,98 @@ describe("stored skill loads", () => {
       vi.spyOn(db, "prepare").mockImplementation((s) => (sql.push(s), prepare(s)));
       read();
       vi.restoreAllMocks();
-      return (prepare(`EXPLAIN QUERY PLAN ${sql[0]}`).all(...Array(sql[0]!.split("?").length - 1).fill("x")) as { detail: string }[]).map((r) => r.detail).join("\n");
+      // The statement of the read itself is the last one prepared.
+      const last = sql.at(-1)!;
+      return (prepare(`EXPLAIN QUERY PLAN ${last}`).all(...Array(last.split("?").length - 1).fill("x")) as { detail: string }[]).map((r) => r.detail).join("\n");
     };
     expect(planOf(() => h.store.skillLoadsByName("team-1", "alpha"))).toContain("USING INDEX device_capture_skill_loads_name");
     expect(planOf(() => h.store.skillLoadsOfSession("user-a", "team-1", "sess-ag1"))).toMatch(/USING INDEX device_capture_turns_user_team \(user_id=\? AND team_id=\?/);
     expect(planOf(() => h.store.firstSessionTurnEnd("user-a", "sess-ag1", T0))).toContain("device_capture_turns_user_ended (user_id=? AND ended_at<?)");
+  });
+
+  it("are not written, and no load table is made, while the sessions file is off", async () => {
+    const h = setup(T0, false);
+    await h.send({ turn: "t1", agent: "ag1", rows: readTurn("alpha") });
+    expect(h.loads()).toEqual([]);
+    expect(h.store.skillLoadsByName("team-1", "alpha")).toEqual([]);
+    expect(h.store.skillLoadsStartedAt()).toBeNull();
+    expect(h.loadTablesOf("metadata.history.db")).toEqual([]);
+    expect(existsSync(path.join(h.dir, "sessions.db"))).toBe(false);
+    h.store.deleteTurn(h.turnOf("t1"));
+    expect(h.store.turnsOf("user-a", 10, 0)).toEqual([]);
+  });
+
+  it("are still read from the sessions file, and none is added, after the switch is turned off", async () => {
+    const h = setup();
+    await h.send({ turn: "t1", agent: "ag1", rows: readTurn("alpha") });
+    h.restart(false);
+    await h.send({ turn: "t2", agent: "ag1", rows: readTurn("beta") });
+    expect(names(h.loads())).toEqual(["alpha"]);
+    expect(names(h.store.skillLoadsByName("team-1", "alpha"))).toEqual(["alpha"]);
+    expect(h.store.skillLoadsByName("team-1", "beta")).toEqual([]);
+    expect(h.store.skillLoadsStartedAt()).toBe(T0);
+    expect(h.loadTablesOf("metadata.history.db")).toEqual([]);
+    // The loads are in a file that is read only now; a removal does not try to write it.
+    expect(() => h.store.deleteTurn(h.turnOf("t1"))).not.toThrow();
+  });
+
+  it("give nothing, and no error, when the sessions file has no load tables", async () => {
+    const h = setup(null, true, { loadTables: false });
+    await h.send({ turn: "t1", agent: "ag1", rows: readTurn("alpha") });
+    h.restart(false);
+    expect(h.loads()).toEqual([]);
+    expect(h.store.skillLoadsByName("team-1", "alpha")).toEqual([]);
+    expect(h.store.skillLoadsStartedAt()).toBeNull();
+  });
+
+  it("are joined with the newest copy of their turn, in whichever file it is", async () => {
+    const h = setup();
+    await h.send({ turn: "t1", agent: "ag1", rows: readTurn("alpha") });
+    h.restart(false);
+    const turn = h.turnOf("t1");
+    await h.store.prepareMoves([turn]);
+    // Moves the turn into the history file, which now takes the writes, with a higher rev and another team.
+    h.store.setTaskAndTeam(turn, null, "team-2");
+    expect(h.loads()).toEqual([]);
+    expect(h.store.skillLoadsByName("team-1", "alpha")).toEqual([]);
+    expect(names(h.store.skillLoadsOfSession("user-a", "team-2", "sess-ag1"))).toEqual(["alpha"]);
+    expect(names(h.store.skillLoadsByName("team-2", "alpha"))).toEqual(["alpha"]);
+  });
+
+  it("of a turn and the turn before it are written after both move into the sessions file", async () => {
+    const h = setup(T0, false);
+    await h.send({ turn: "t1", agent: "ag1", rows: readTurn("alpha") });
+    await h.send({ turn: "t2", agent: "ag1", rows: readTurn("beta") });
+    h.restart(true);
+    const [first, second] = ["t1", "t2"].map(h.turnOf);
+    await h.store.prepareMoves([first!, second!]);
+    const load = { itemKey: "s1.0", callId: null, how: "read", name: "alpha", path: null, partial: false, edited: false, sha256: null, ts: T0 } as const;
+    expect(h.store.setTimeline(second!, [], { turn: first!, items: [], loads: [load] }, [{ ...load, name: "beta", ts: T0 + 1 }])).toBeUndefined();
+    expect(h.loads().map((l) => [l.turn.turnId, l.load.name])).toEqual([["t1", "alpha"], ["t2", "beta"]]);
+  });
+
+  it("are not written for a session that began before the start in the other capture file", async () => {
+    const h = setup(null, false);
+    await h.send({ turn: "t1", agent: "ag1", rows: readTurn("alpha"), endedAt: T0 + 1000 });
+    h.restart(true, T0 + 2000);
+    await h.send({ turn: "t2", agent: "ag1", rows: readTurn("beta"), endedAt: T0 + 3000 });
+    await h.send({ turn: "t3", agent: "ag2", rows: readTurn("gamma"), endedAt: T0 + 3000 });
+    expect(h.loads("ag1")).toEqual([]);
+    expect(names(h.loads("ag2"))).toEqual(["gamma"]);
+  });
+
+  it("are looked up by the key of their turn in both capture files", () => {
+    const h = setup(T0, false);
+    h.restart(true);
+    const db = h.store.connection();
+    const prepare = db.prepare.bind(db);
+    const sql: string[] = [];
+    vi.spyOn(db, "prepare").mockImplementation((s) => (sql.push(s), prepare(s)));
+    h.store.skillLoadsByName("team-1", "alpha");
+    vi.restoreAllMocks();
+    const plan = (prepare(`EXPLAIN QUERY PLAN ${sql.at(-1)!}`).all(...Array(sql.at(-1)!.split("?").length - 1).fill("x")) as { detail: string }[]).map((r) => r.detail).join("\n");
+    expect(plan.match(/SEARCH t USING INDEX sqlite_autoindex_device_capture_turns_1 \(device_id=\? AND stream_id=\? AND turn_id=\?\)/g)).toHaveLength(2);
+    expect(plan).toContain("USING INDEX device_capture_skill_loads_name");
+    expect(plan).not.toContain("SCAN t");
   });
 });

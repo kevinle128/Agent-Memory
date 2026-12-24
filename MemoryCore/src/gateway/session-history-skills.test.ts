@@ -76,6 +76,8 @@ describe("skill loads of a running gateway", () => {
   });
 
   it("have their read route, which checks the key of the caller", async () => {
+    // The gateway records loads only in the second capture file.
+    vi.stubEnv("CAPTURE_SESSIONS_FILE", "on");
     const gateway = new TdaiGateway({
       deployMode: "standalone",
       instanceId: "default",
