@@ -510,6 +510,16 @@ describe('a changes request of a team plugin', () => {
   });
 });
 
+describe('one part of a team plugin upload', () => {
+  // Core checks the membership, so the Panel only sets the user key and passes the body on.
+  it('sends it to Core with the user key of the header', async () => {
+    const res = await run('team-catalog/request/upload-part', 'mia', { team_id: 'A', index: 0, data: 'UEs=', user_key: 'key-ann' });
+    expect(res.status).toBe(200);
+    expect(res.calls).toEqual(['auth/verify', 'skill:team-catalog/request/upload-part']);
+    expect(res.sent).toEqual({ team_id: 'A', index: 0, data: 'UEs=', user_key: 'key-mia' });
+  });
+});
+
 describe('calls to Core for one request', () => {
   it.each<[string, string, string, Record<string, unknown>, string[]]>([
     ['get as team admin', 'get', 'ann', { skill_id: 's-team' }, ['auth/verify', 'skill:get', 'team-member/get', 'skill:get']],

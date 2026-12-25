@@ -88,6 +88,11 @@ import {
   TEAM_CATALOG_CLOSED_REQUEST_RETENTION_MS,
   TEAM_CATALOG_REQUEST_TTL_MS,
   TeamCatalogError,
+  TEAM_CATALOG_UPLOAD_PART_MAX_CHARS,
+  TEAM_CATALOG_UPLOAD_PART_TTL_MS,
+  TEAM_CATALOG_UPLOAD_USER_MAX_BYTES,
+  type TeamCatalogUploadKey,
+  type TeamCatalogUploadRef,
   type TeamCatalogBytesFile,
   type TeamCatalogFileChange,
   type TeamCatalogItemSummary,
@@ -1092,10 +1097,80 @@ export class SkillCore {
     submitted_by: string;
     files?: TeamCatalogSourceFile[];
     zip_base64?: string;
+    /** A zip that the submitter sent in parts before this call. */
+    zip_upload?: TeamCatalogUploadRef;
   } & Partial<TeamCatalogSource>): Promise<{ request: TeamCatalogRequestSummary; replaced_request_ids: string[] }> {
     this.requireTeamCatalogStore();
-    const files = await this.loadCatalogPackage(input.kind, input);
+    const files = await this.loadCatalogPackage(input.kind, {
+      files: input.files,
+      zip_base64: input.zip_base64,
+      zip_upload: input.zip_upload && { ...input.zip_upload, user_id: input.submitted_by, team_id: input.team_id },
+    });
     return this.stageTeamCatalogRequest(input, files);
+  }
+
+  /**
+   * Store one part of a package upload; a call without `data` stores nothing. Answers the indexes that
+   * the caller holds for this upload. The content is checked when the submit joins the parts.
+   */
+  putTeamCatalogUploadPart(
+    input: TeamCatalogUploadKey & TeamCatalogUploadRef & { index: number; data?: string },
+  ): { have: number[] } {
+    const store = this.requireTeamCatalogStore();
+    const now = this.now();
+    store.deleteTeamCatalogUploadPartsBefore(now - TEAM_CATALOG_UPLOAD_PART_TTL_MS);
+    this.assertUploadTotal(input.total);
+    if (input.data !== undefined) {
+      const stored = store.putTeamCatalogUploadPart({
+        user_id: input.user_id,
+        team_id: input.team_id,
+        upload_id: input.upload_id,
+        idx: input.index,
+        total: input.total,
+        size: input.size,
+        sha256: input.sha256.toLowerCase(),
+        data: input.data,
+        received_at: now,
+      }, TEAM_CATALOG_UPLOAD_USER_MAX_BYTES);
+      if (!stored) throw new TeamCatalogError("TOO_LARGE", "unfinished uploads of this user exceed the limit");
+    }
+    return { have: store.listTeamCatalogUploadPartIndexes(input) };
+  }
+
+  /** Refuse a part count whose full parts can be longer than the package limit as base64 text. */
+  private assertUploadTotal(total: number): void {
+    const maxChars = Math.ceil(this.resources.getMaxSkillTotalBytes() / 3) * 4;
+    if (total * TEAM_CATALOG_UPLOAD_PART_MAX_CHARS > maxChars) {
+      throw new TeamCatalogError("TOO_LARGE", "upload exceeds the package size limit");
+    }
+  }
+
+  /**
+   * The base64 zip of an upload, joined and checked. A complete upload is deleted here, so no later
+   * refusal leaves its parts. Parts of an incomplete upload stay, because the others can still arrive.
+   */
+  private joinUploadedZip(upload: TeamCatalogUploadKey & TeamCatalogUploadRef): string {
+    const store = this.requireTeamCatalogStore();
+    this.assertUploadTotal(upload.total);
+    const sha256 = upload.sha256.toLowerCase();
+    // A kept row is never written again, so rows that cannot be right must go before a new send.
+    const restart = () => {
+      store.deleteTeamCatalogUpload(upload);
+      return new TeamCatalogError("UPLOAD_PARTS_MISSING", "the stored parts do not match the upload", { restart: true });
+    };
+    const stats = store.getTeamCatalogUploadStats({ ...upload, sha256 });
+    if (stats.bad > 0) throw restart();
+    if (stats.n !== upload.total) {
+      const have = new Set(store.listTeamCatalogUploadPartIndexes(upload));
+      const missing = Array.from({ length: upload.total }, (_, i) => i).filter((i) => !have.has(i));
+      throw new TeamCatalogError("UPLOAD_PARTS_MISSING", `${stats.n} of ${upload.total} parts are stored`, { missing });
+    }
+    // SQL gives the length, so a size that is too small cannot make Core read more than it states.
+    if (stats.bytes !== upload.size) throw restart();
+    const text = store.readTeamCatalogUploadParts(upload).join("");
+    if (createHash("sha256").update(Buffer.from(text, "base64")).digest("hex") !== sha256) throw restart();
+    store.deleteTeamCatalogUpload(upload);
+    return text;
   }
 
   /**
@@ -1362,8 +1437,8 @@ export class SkillCore {
   /**
    * Housekeeping that runs before list, get, submit, approve, reject and withdraw answer:
    * expires pending requests older than the TTL, deletes the staged files of every request that no
-   * longer needs them (this also finishes a cleanup that a crash cut short), and purges closed
-   * requests older than the retention period. Each step is safe to repeat.
+   * longer needs them (this also finishes a cleanup that a crash cut short), purges closed
+   * requests older than the retention period, and deletes old upload parts. Each step is safe to repeat.
    */
   private async sweepRequests(): Promise<void> {
     const store = this.requireTeamCatalogStore();
@@ -1371,6 +1446,7 @@ export class SkillCore {
     store.expireTeamCatalogRequests(now - TEAM_CATALOG_REQUEST_TTL_MS, now);
     for (const request of store.listClosedTeamCatalogRequestsWithFiles()) await this.removeRequestBytes(request);
     store.purgeClosedTeamCatalogRequests(now - TEAM_CATALOG_CLOSED_REQUEST_RETENTION_MS);
+    store.deleteTeamCatalogUploadPartsBefore(now - TEAM_CATALOG_UPLOAD_PART_TTL_MS);
   }
 
   async rejectTeamCatalogRequest(input: { request_id: string; decided_by: string; reason?: string }): Promise<TeamCatalogRequestSummary> {
@@ -1414,10 +1490,15 @@ export class SkillCore {
 
   private async loadCatalogPackage(
     kind: TeamCatalogKind,
-    input: { files?: TeamCatalogSourceFile[]; zip_base64?: string },
+    input: {
+      files?: TeamCatalogSourceFile[];
+      zip_base64?: string;
+      zip_upload?: TeamCatalogUploadKey & TeamCatalogUploadRef;
+    },
   ): Promise<TeamCatalogBytesFile[]> {
+    const zipBase64 = input.zip_upload ? this.joinUploadedZip(input.zip_upload) : input.zip_base64;
     const files = await loadTeamCatalogFiles(
-      { files: input.files, zip_base64: input.zip_base64 },
+      { files: input.files, zip_base64: zipBase64 },
       {
         maxFileBytes: this.resources.getMaxResourceSizeBytes(),
         maxTotalBytes: this.resources.getMaxSkillTotalBytes(),

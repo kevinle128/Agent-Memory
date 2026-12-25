@@ -47,6 +47,7 @@ const RULES: Record<SkillAction, Rule> = {
   'team-catalog/history/get': 'open',
   'team-catalog/request/submit': 'open',
   'team-catalog/request/submit-changes': 'open',
+  'team-catalog/request/upload-part': 'open',
   'team-catalog/request/list': 'open',
   'team-catalog/request/get': 'open',
   'team-catalog/request/approve': 'open',

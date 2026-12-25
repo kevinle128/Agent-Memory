@@ -328,6 +328,30 @@ export const TEAM_CATALOG_REQUESTS_DDL = `
 `;
 
 /**
+ * Parts of a package zip that a member uploads before the submit. A row lives until the submit
+ * joins its upload, or until it is older than the age limit.
+ */
+export const TEAM_CATALOG_UPLOAD_PARTS_DDL = `
+  CREATE TABLE IF NOT EXISTS team_catalog_upload_parts (
+    user_id     TEXT NOT NULL,
+    team_id     TEXT NOT NULL,
+    upload_id   TEXT NOT NULL,
+    idx         INTEGER NOT NULL,
+    total       INTEGER NOT NULL,
+    size        INTEGER NOT NULL,
+    sha256      TEXT NOT NULL,
+    data        TEXT NOT NULL,
+    received_at INTEGER NOT NULL
+  );
+
+  CREATE UNIQUE INDEX IF NOT EXISTS uniq_team_catalog_upload_part
+    ON team_catalog_upload_parts(user_id, team_id, upload_id, idx);
+
+  CREATE INDEX IF NOT EXISTS idx_team_catalog_upload_part_age
+    ON team_catalog_upload_parts(received_at);
+`;
+
+/**
  * One row is one usage event for the caller. UNIQUE(user_id, event_id) makes
  * INSERT OR IGNORE the duplicate count.
  */

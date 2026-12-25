@@ -34,6 +34,7 @@ import {
   TEAM_CATALOG_SOURCE_COLUMNS,
   TEAM_CATALOG_REQUESTS_DDL,
   TEAM_CATALOG_REQUEST_ADDED_COLUMNS,
+  TEAM_CATALOG_UPLOAD_PARTS_DDL,
   TEAM_CATALOG_VERSIONS_DDL,
   LOCAL_SKILL_USAGE_ADDED_COLUMNS,
   LOCAL_SKILL_USAGE_DDL,
@@ -83,6 +84,10 @@ import {
   teamCatalogSource,
   type TeamCatalogSource,
   type TeamCatalogStore,
+  type TeamCatalogUploadKey,
+  type TeamCatalogUploadPart,
+  type TeamCatalogUploadRef,
+  TEAM_CATALOG_UPLOAD_PART_TTL_MS,
   type TeamCatalogVersionRecord,
   type TeamCatalogVersionSummary,
 } from "../../skill/team-catalog.js";
@@ -309,6 +314,7 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
     this.db.exec(TEAM_CATALOG_DDL);
     this.addMissingColumns("team_catalog_items", TEAM_CATALOG_ADDED_COLUMNS);
     this.db.exec(TEAM_CATALOG_REQUESTS_DDL);
+    this.db.exec(TEAM_CATALOG_UPLOAD_PARTS_DDL);
     this.addMissingColumns("team_catalog_requests", TEAM_CATALOG_REQUEST_ADDED_COLUMNS);
     this.db.exec(TEAM_CATALOG_VERSIONS_DDL);
     this.backfillTeamCatalogVersions();
@@ -333,6 +339,8 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
         this.vecAvailable = false;
       }
     }
+    // Unfinished uploads can outlive the process that received them.
+    this.deleteTeamCatalogUploadPartsBefore(this.now() - TEAM_CATALOG_UPLOAD_PART_TTL_MS);
   }
 
   /**
@@ -1593,6 +1601,62 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
     );
     if ((result.changes ?? 0) === 0) return null;
     return this.getTeamCatalogRequest(requestId);
+  }
+
+  putTeamCatalogUploadPart(part: TeamCatalogUploadPart, maxUserBytes: number): boolean {
+    return this.immediate(() => {
+      const held = this.db.prepare(
+        "SELECT 1 FROM team_catalog_upload_parts WHERE user_id=? AND team_id=? AND upload_id=? AND idx=?",
+      ).get(part.user_id, part.team_id, part.upload_id, part.idx);
+      if (held) return true;
+      const staged = this.db.prepare(
+        "SELECT COALESCE(SUM(length(data)), 0) AS bytes FROM team_catalog_upload_parts WHERE user_id=?",
+      ).get(part.user_id) as { bytes: number };
+      if (Number(staged.bytes) + part.data.length > maxUserBytes) return false;
+      this.db.prepare(
+        `INSERT INTO team_catalog_upload_parts (user_id, team_id, upload_id, idx, total, size, sha256, data, received_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        part.user_id, part.team_id, part.upload_id, part.idx,
+        part.total, part.size, part.sha256, part.data, part.received_at,
+      );
+      return true;
+    });
+  }
+
+  getTeamCatalogUploadStats(upload: TeamCatalogUploadKey & TeamCatalogUploadRef): { n: number; bytes: number; bad: number } {
+    const row = this.db.prepare(
+      `SELECT COUNT(*) AS n, COALESCE(SUM(length(data)), 0) AS bytes,
+              COALESCE(SUM(total != ? OR size != ? OR sha256 != ?), 0) AS bad
+         FROM team_catalog_upload_parts WHERE user_id=? AND team_id=? AND upload_id=?`,
+    ).get(
+      upload.total, upload.size, upload.sha256, upload.user_id, upload.team_id, upload.upload_id,
+    ) as { n: number; bytes: number; bad: number };
+    return { n: Number(row.n), bytes: Number(row.bytes), bad: Number(row.bad) };
+  }
+
+  listTeamCatalogUploadPartIndexes(key: TeamCatalogUploadKey): number[] {
+    const rows = this.db.prepare(
+      "SELECT idx FROM team_catalog_upload_parts WHERE user_id=? AND team_id=? AND upload_id=? ORDER BY idx",
+    ).all(key.user_id, key.team_id, key.upload_id) as Array<{ idx: number }>;
+    return rows.map((row) => Number(row.idx));
+  }
+
+  readTeamCatalogUploadParts(key: TeamCatalogUploadKey): string[] {
+    const rows = this.db.prepare(
+      "SELECT data FROM team_catalog_upload_parts WHERE user_id=? AND team_id=? AND upload_id=? ORDER BY idx",
+    ).all(key.user_id, key.team_id, key.upload_id) as Array<{ data: string }>;
+    return rows.map((row) => row.data);
+  }
+
+  deleteTeamCatalogUpload(key: TeamCatalogUploadKey): void {
+    this.db.prepare(
+      "DELETE FROM team_catalog_upload_parts WHERE user_id=? AND team_id=? AND upload_id=?",
+    ).run(key.user_id, key.team_id, key.upload_id);
+  }
+
+  deleteTeamCatalogUploadPartsBefore(cutoffMs: number): void {
+    this.db.prepare("DELETE FROM team_catalog_upload_parts WHERE received_at < ?").run(cutoffMs);
   }
 
   // ────────────────────────────────────────────────────────────────────
