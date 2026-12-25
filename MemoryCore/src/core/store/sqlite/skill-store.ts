@@ -1702,6 +1702,15 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
     ).all(input.team_id, input.folder_hash) as Array<{ skill_id: string; version: number }>;
   }
 
+  findSyncedVersionsByHashes(input: Parameters<SkillSyncStore["findSyncedVersionsByHashes"]>[0]): ReturnType<SkillSyncStore["findSyncedVersionsByHashes"]> {
+    // The hashes go in as one JSON parameter: their number has no bound, and SQLite limits the parameters of a statement.
+    return this.db.prepare(
+      `SELECT skill_id, version, folder_hash, created_at_ms FROM skills
+        WHERE team_id=? AND folder_hash IN (SELECT value FROM json_each(?)) AND origin='${SYNCED_ORIGIN}' AND status='active'
+        ORDER BY created_at_ms, skill_id, version`,
+    ).all(input.team_id, JSON.stringify(input.folder_hashes)) as ReturnType<SkillSyncStore["findSyncedVersionsByHashes"]>;
+  }
+
   syncLinkExists(folder: SyncFolder): boolean {
     if (folder.catalog_item_id) {
       return this.db.prepare("SELECT 1 FROM team_catalog_items WHERE item_id=? AND team_id=?")

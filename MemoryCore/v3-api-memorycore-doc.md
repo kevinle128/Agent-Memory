@@ -740,7 +740,9 @@ The machine of the owner sends a used skill folder. **Body:** `user_key`, `team_
 
 **Body:** `user_key`, `team_id`, `owner_user_id`. For that person or an admin of the team, else 40301 `SKILL_SYNC_READ_REFUSED`.
 
-**`data`:** `{ items }`. Each item: `skill_id`, `name`, `version`, `stopped` (`{ by, at_ms }` or null) and `folders`: `machine_id`, `harness`, `root_kind`, `relative_path`, `folder_hashes` (oldest first), `synced_version`, `present` (in the last inventory of the machine), `reason` (`{ code, path }` or null).
+**`data`:** `{ items }`. Each item: `skill_id`, `name`, `version`, `stopped` (`{ by, at_ms }` or null) and `folders`: `machine_id`, `harness`, `root_kind`, `relative_path`, `folder_hashes` (oldest first), `synced_version`, `synced_at_ms` (when the version that `synced_version` names was made, in milliseconds; null when `synced_version` is null), `machine_name` (the name of the machine, or null), `present` (in the last inventory of the machine), `reason` (`{ code, path }` or null).
+
+`machine_name` is given to the owner in their own call, and to a current admin of `team_id` while the owner is a current member of that team. It is null for every other caller, and when the name is not known: device logins are off, the request is for an instance that has no device logins, or the machine has no live device with a name.
 
 There are three kinds of item:
 

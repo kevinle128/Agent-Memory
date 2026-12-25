@@ -9,6 +9,7 @@ import { SKILL_COPY_MAX_FILES } from "../core/skill/skill-copy.js";
 import type { SkillVersioning } from "../core/skill/skill-versioning.js";
 import { teamCatalogContentHash, type TeamCatalogSourceFile } from "../core/skill/team-catalog.js";
 import { StorageAdapter } from "../core/storage/adapter.js";
+import { SqliteSkillStore } from "../core/store/sqlite/skill-store.js";
 import {
   handleDelete, handleExport, handleFilesRead, handleFilesRemove, handleFilesWrite, handleGet, handleMarkTemplate, handlePatch,
   handleProposalApprove, handleProposalReject, handleProposalsList, handleRollback, handleUpdate, handleUsageList,
@@ -720,6 +721,73 @@ const allowCopy = async (skill_id: string) => {
 const stopRows = () => count("SELECT COUNT(*) AS n FROM skill_sync_stops");
 
 // The list shows synced copies. A folder can still name a copy that has no content any more.
+describe("the version time of a folder, in the list", () => {
+  const b = folder("deploy", "machine-b");
+
+  async function folders(owner = "an") {
+    const all = (await copiesOf(owner, owner)).items.flatMap((i) => i.folders as Array<Record<string, any>>);
+    return Object.fromEntries(all.map((f) => [`${f.machine_id}/${f.relative_path}`, [f.synced_version, f.synced_at_ms]]));
+  }
+
+  it("is the time of the synced version and not of the head, and null for a folder that was never synced", async () => {
+    const h0 = pack("v1");
+    const { skill_id } = await send("an", h0);
+    await send("an", pack("v2"));
+    expect(await use("an", h0, b)).toBe("have");
+    await call("send", { user_key: "an", team_id: T1, ...folder("other"), reason: "too_large" });
+    h.db.prepare("UPDATE skills SET created_at_ms = version * 1000 WHERE skill_id = ?").run(skill_id!);
+
+    expect(await folders()).toEqual({
+      "machine-a/deploy/SKILL.md": [2, 2000],
+      "machine-b/deploy/SKILL.md": [1, 1000],
+      "machine-a/other/SKILL.md": [null, null],
+    });
+
+    // Two versions with one content: the folder names the first one.
+    h.db.prepare("UPDATE skills SET folder_hash = ? WHERE skill_id = ? AND version = 2").run(hashOf(h0), skill_id!);
+    expect((await folders())["machine-b/deploy/SKILL.md"]).toEqual([1, 1000]);
+  });
+
+  it("reads the versions of all folders in one batch", async () => {
+    for (const name of ["deploy", "review"]) {
+      const files = pack("Do it.", {}, name);
+      await send("an", files, folder(name));
+      expect(await use("an", files, folder(name, "machine-b"))).toBe("have");
+    }
+    const batch = vi.spyOn(SqliteSkillStore.prototype, "findSyncedVersionsByHashes");
+    const single = vi.spyOn(SqliteSkillStore.prototype, "findSyncedVersions");
+
+    const listed = await folders();
+
+    expect(Object.values(listed).map(([version]) => version)).toEqual([1, 1, 1, 1]);
+    expect(batch).toHaveBeenCalledTimes(1);
+    expect(single).not.toHaveBeenCalled();
+    expect(await folders("binh")).toEqual({});
+    expect(batch).toHaveBeenCalledTimes(1);
+  });
+
+  it("finds the versions of more folders than SQLite takes parameters", async () => {
+    await send("an", pack());
+    const count = 33_000;
+    h.db.exec("CREATE TEMP TABLE template AS SELECT * FROM skills LIMIT 1");
+    const change = h.db.prepare("UPDATE template SET row_id = ?, skill_id = ?, folder_hash = ?, created_at_ms = ?");
+    const insert = h.db.prepare("INSERT INTO skills SELECT * FROM template");
+    h.db.exec("BEGIN");
+    for (let i = 0; i < count; i++) {
+      change.run(`row-${i}`, `bulk-${i}`, `hash-${i}`, i);
+      insert.run();
+    }
+    h.db.exec("COMMIT");
+
+    const found = (h.store as SqliteSkillStore).findSyncedVersionsByHashes({
+      team_id: T1, folder_hashes: Array.from({ length: count }, (_, i) => `hash-${i}`),
+    });
+
+    expect(found).toHaveLength(count);
+    expect(found.at(-1)).toEqual({ skill_id: `bulk-${count - 1}`, version: 1, folder_hash: `hash-${count - 1}`, created_at_ms: count - 1 });
+  }, 60_000);
+});
+
 describe("a folder of a removed copy, in the list", () => {
   const report = (machine: string) =>
     call("send", { user_key: "an", team_id: T1, ...folder("deploy", machine), reason: "secret_found", reason_path: "scripts/run.sh" });

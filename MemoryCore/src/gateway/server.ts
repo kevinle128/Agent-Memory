@@ -1405,6 +1405,9 @@ export class TdaiGateway {
         getAnalyticsChClient: () => this.ensureAnalyticsChClient(),
         // Read at call time: the device service starts after the HTTP server.
         isMachineOnline: (userId, machineId) => this.deviceLogins?.isInstallOnline(userId, machineId) ?? false,
+        // The device logins serve one instance, and user ids are per instance.
+        listMachineNames: (instanceId, userId) =>
+          (instanceId === (this.config.instanceId ?? "default") ? this.deviceLogins?.machineNamesOf(userId) : undefined) ?? new Map(),
         nudgeMachine: (userId, machineId) => this.deviceLogins?.nudgeSkillCopies(userId, machineId),
       };
 

@@ -67,6 +67,10 @@ export interface SkillSyncStore {
   findSyncFolders(filter: { team_id: string; user_id?: string; skill_id?: string } & Partial<SyncFolderOrigin>): SyncFolder[];
   /** A version of a synced copy that has the folder hash. */
   findSyncedVersions(input: { team_id: string; folder_hash: string }): Array<{ skill_id: string; version: number }>;
+  /** `findSyncedVersions` for any number of folder hashes in one read, in the same order. */
+  findSyncedVersionsByHashes(input: { team_id: string; folder_hashes: string[] }): Array<{
+    skill_id: string; version: number; folder_hash: string; created_at_ms: number;
+  }>;
   /** True while the skill or catalog item that the folder is linked to exists. */
   syncLinkExists(folder: SyncFolder): boolean;
   /**
@@ -277,6 +281,8 @@ export interface SyncedSkillFolderView {
   relative_path: string;
   folder_hashes: string[];
   synced_version: number | null;
+  /** When the version that `synced_version` names was made. */
+  synced_at_ms: number | null;
   /** False when the last inventory of the machine does not list the folder. */
   present: boolean;
   reason: { code: SkillCopySendReason; path: string | null } | null;
@@ -307,7 +313,16 @@ export async function listSyncedSkills(
   const skills = new Map<string, SyncedSkillView>();
   const heads = new Map<string, Skill | null>();
   const out: SyncedSkillView[] = [];
-  for (const folder of store.findSyncFolders(input)) {
+  const folders = store.findSyncFolders(input);
+  const lastHashes = [...new Set(folders.flatMap((folder) => folder.folder_hashes.slice(-1)))];
+  const versions = lastHashes.length ? store.findSyncedVersionsByHashes({ team_id: input.team_id, folder_hashes: lastHashes }) : [];
+  // One copy can hold one content in two versions. The first one counts.
+  const synced = new Map<string, (typeof versions)[number]>();
+  for (const row of versions) {
+    const key = JSON.stringify([row.skill_id, row.folder_hash]);
+    if (!synced.has(key)) synced.set(key, row);
+  }
+  for (const folder of folders) {
     if (folder.catalog_item_id) continue;
     const id = folder.skill_id;
     if (id && !heads.has(id)) heads.set(id, await headOrNull(core, id, input.team_id));
@@ -327,15 +342,15 @@ export async function listSyncedSkills(
       if (copyId) skills.set(copyId, view);
     }
     const last = folder.folder_hashes.at(-1);
+    const version = synced.get(JSON.stringify([folder.skill_id, last]));
     view.folders.push({
       machine_id: folder.machine_id,
       harness: folder.harness,
       root_kind: folder.root_kind,
       relative_path: folder.relative_path,
       folder_hashes: folder.folder_hashes,
-      synced_version: last
-        ? store.findSyncedVersions({ team_id: input.team_id, folder_hash: last }).find((v) => v.skill_id === folder.skill_id)?.version ?? null
-        : null,
+      synced_version: version?.version ?? null,
+      synced_at_ms: version?.created_at_ms ?? null,
       present: present.has(JSON.stringify([folder.machine_id, folder.harness, folder.root_kind, folder.relative_path])),
       reason: folder.reason_code ? { code: folder.reason_code, path: folder.reason_path } : null,
     });
