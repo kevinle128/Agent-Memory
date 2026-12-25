@@ -359,6 +359,8 @@ export interface Skill extends SkillPlacement, SkillVersionAudit {
   metadata_json: string;
   created_at_ms: number;
   updated_at_ms: number;
+  /** Hash of the synced folder. Only the sqlite store reads it, and only for a version that has one. */
+  folder_hash?: string;
 }
 
 /** `appendVersion` 的入参。store 内部基于 head 推导 version+1。 */

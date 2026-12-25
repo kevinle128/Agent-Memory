@@ -184,6 +184,7 @@ interface SkillRowRaw {
   approved_at_ms: number;
   base_version: number;
   proposal_id: string;
+  folder_hash: string;
 }
 
 interface ProposalRowRaw {
@@ -274,6 +275,7 @@ function toSkill(raw: SkillRowRaw): Skill {
     updated_at_ms: raw.updated_at_ms,
     ...readPlacement(raw),
     ...readAudit(raw),
+    ...(raw.folder_hash ? { folder_hash: raw.folder_hash } : {}),
   };
 }
 

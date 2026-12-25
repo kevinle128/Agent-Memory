@@ -59,6 +59,7 @@ const RULES: Record<SkillAction, Rule> = {
   'sync/list': 'open',
   'sync/stop': 'open',
   'sync/allow': 'open',
+  'sync/merge': 'open',
 };
 
 interface Skill {

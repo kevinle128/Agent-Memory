@@ -771,6 +771,8 @@ const relativeFolderPath = z.string().superRefine((value, ctx) => {
 });
 const sourceText = z.string().min(1).max(512).regex(/^[^\p{C}]+$/u, "must not contain control characters").optional();
 
+const folderHash = z.string().regex(/^[0-9a-fA-F]{64}$/, "folder_hash must be 64 hex characters");
+
 export const skillSyncSendSchema = z.object({
   user_key: z.string().min(1).max(512),
   team_id: z.string().min(1).max(128),
@@ -785,7 +787,7 @@ export const skillSyncSendSchema = z.object({
   marketplace: sourceText,
   plugin: sourceText,
   skill_path: sourceText,
-  folder_hash: z.string().regex(/^[0-9a-fA-F]{64}$/, "folder_hash must be 64 hex characters").optional(),
+  folder_hash: folderHash.optional(),
   files: z.array(teamCatalogFileSchema).min(1).max(SKILL_COPY_MAX_FILES).optional(),
   reason: z.enum(SKILL_COPY_SEND_REASONS).optional(),
   reason_path: relativeFolderPath.optional(),
@@ -809,4 +811,12 @@ export const skillSyncCopySchema = z.object({
   user_key: z.string().min(1).max(512),
   team_id: z.string().min(1).max(128),
   skill_id: z.string().min(1).max(64),
+}).strict();
+
+export const skillSyncMergeSchema = skillSyncCopySchema.extend({
+  expected_head_version: z.number().int().min(1),
+  merged_from: z.array(z.number().int().min(1)).length(2),
+  base_version: z.number().int().min(1).nullable(),
+  folder_hash: folderHash,
+  files: z.array(teamCatalogFileSchema).min(1).max(SKILL_COPY_MAX_FILES),
 }).strict();

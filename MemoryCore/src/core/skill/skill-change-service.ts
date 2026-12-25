@@ -579,7 +579,8 @@ export class SkillChangeService {
       case "manual":
         return { reason, summary: given.length > 0 ? given : this.autoSummary(change) };
       case "machine_sync":
-        return { reason, summary: ["Synced from the machine"] };
+        // A send has no summary of its own. A merge names the versions that it joined.
+        return { reason, summary: given.length > 0 ? given : ["Synced from the machine"] };
       default:
         return { reason, summary: given };
     }

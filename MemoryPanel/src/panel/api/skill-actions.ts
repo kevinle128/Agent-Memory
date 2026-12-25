@@ -68,6 +68,7 @@ export const SKILL_ACTIONS = [
   'sync/list',
   'sync/stop',
   'sync/allow',
+  'sync/merge',
 ] as const;
 
 /** Actions whose user_key is taken from the authenticated panel header. */
@@ -109,6 +110,7 @@ export const SKILL_USER_KEY_ACTIONS = [
   'sync/list',
   'sync/stop',
   'sync/allow',
+  'sync/merge',
 ] as const;
 
 export type SkillAction = (typeof SKILL_ACTIONS)[number];

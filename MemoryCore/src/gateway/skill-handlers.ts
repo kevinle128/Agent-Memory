@@ -842,6 +842,8 @@ export async function handleVersions(body: unknown, _auth: V2AuthContext, reques
     const items = r.items.map((s) => ({
       ...toSummary(s),
       is_expired: (s as Skill & { is_expired: boolean }).is_expired ?? false,
+      // Only this answer gives it: a client maps the folder hashes of a machine to version numbers.
+      folder_hash: s.folder_hash || null,
     }));
     obsLogger.info("skill.handleVersions.done", { req_id: requestId, code: 0, dur_ms: Date.now() - t0, skill_id: pre.data.skill_id, items: items.length, total: r.total });
     return successEnvelope({ items, total: r.total, ...viewEcho(pre.data) }, requestId);
