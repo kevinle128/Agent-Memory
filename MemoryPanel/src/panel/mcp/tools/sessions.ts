@@ -9,14 +9,19 @@ import type { RegisteredTool } from '../registry.js';
 import { pickParams, validateArgs } from './knowledge.js';
 import {
   decodeCursor,
+  decodeHandle,
   encodeCursor,
+  encodeHandle,
   fitting,
   iso,
+  itemText,
   stopsInside,
   textHash,
+  turnOverview,
   turnText,
   type ReadCursor,
   type SessionTurn,
+  type TurnHandle,
 } from './session-text.js';
 
 /** The longest answer of `session_read`. */
@@ -28,6 +33,7 @@ const TURNS_PER_CALL = 20;
 /** The longest session id that Core accepts in a search. */
 const MAX_ID_CHARS = 256;
 const BAD_CURSOR = 'Invalid argument cursor: it is not a cursor of this tool and session. Call again without it.';
+const BAD_TURN = 'Invalid argument turn: it is not a turn of this session. Read the session without turn to get one.';
 
 const WHO =
   'A team admin reads every session of the team. Others read their own sessions, and the turns of other people on a task ' +
@@ -65,6 +71,8 @@ const readSchema: RegisteredTool['inputSchema'] = {
   properties: {
     session_id: { type: 'string', description: 'The whole session id, from session_search.' },
     user: { type: 'string', description: 'Username or user id. Needed only when two people have this session id.' },
+    turn: { type: 'string', description: 'The turn "..." value of the overview. Gives that turn whole.' },
+    item: { type: 'string', description: 'An item id of that turn. Gives that item whole. Needs turn.' },
     cursor: { type: 'string', description: 'The cursor at the end of the page before.' },
   },
   required: ['session_id'],
@@ -120,13 +128,26 @@ interface ReadAnswer {
   next: { ended_at: number; stream_id: string; turn_id: string } | null;
 }
 
-async function readPage(access: RequestAccess, sessionId: string, user: string | undefined, cursor: ReadCursor | undefined) {
+const sameTurn = (a: { ended_at: number; stream_id: string; turn_id: string }, b: { ended_at: number; stream_id: string; turn_id: string }) =>
+  a.ended_at === b.ended_at && a.stream_id === b.stream_id && a.turn_id === b.turn_id;
+
+/** One page of the overview of a session, or, with `handle`, of one turn or one item of it. */
+async function readPage(
+  access: RequestAccess,
+  sessionId: string,
+  user: string | undefined,
+  handle: TurnHandle | undefined,
+  itemId: string | undefined,
+  cursor: ReadCursor | undefined,
+) {
+  const view: ReadCursor['view'] = !handle ? 'overview' : itemId === undefined ? 'turn' : 'item';
+  const start = handle ?? cursor;
   const env = await access.history('history-session', {
     session_id: sessionId,
     // The next page stays with the owner of the first one.
-    user: user ?? cursor?.user_id,
-    from: cursor && { ended_at: cursor.ended_at, stream_id: cursor.stream_id, turn_id: cursor.turn_id },
-    limit: TURNS_PER_CALL,
+    user: user ?? start?.user_id,
+    from: start && { ended_at: start.ended_at, stream_id: start.stream_id, turn_id: start.turn_id },
+    limit: handle ? 1 : TURNS_PER_CALL,
   });
   if (env.code === 409) {
     const { owners } = env.data as { owners: Array<{ user_id: string; username: string }> };
@@ -134,24 +155,38 @@ async function readPage(access: RequestAccess, sessionId: string, user: string |
     return failure(`More than one person has a session with id ${sessionId}: ${names}. Call again with user set to one of them.`);
   }
   const answer = env.data as ReadAnswer;
-  if (cursor && answer.user_id !== cursor.user_id) return failure(BAD_CURSOR);
+  const first = answer.turns[0];
+  let turns = answer.turns;
+  let textOf = (turn: SessionTurn) => turnOverview(turn, encodeHandle(sessionId, answer.user_id, turn));
+  if (handle) {
+    // Core starts at or before the position of the handle, so any other turn than the named one is not shown.
+    if (answer.user_id !== handle.user_id || !first || !sameTurn(first, handle)) {
+      return { text: '(this turn is not at this place now, because it was opened again or rebuilt. Read the session again without turn to see the overview.)\n', isError: false };
+    }
+    turns = [first];
+    textOf = turnText;
+    if (itemId !== undefined) {
+      const item = first.items.find((i) => i.id === itemId);
+      if (!item) return failure(`Invalid argument item: turn ${first.turn_id} holds no item ${itemId}.`);
+      textOf = () => itemText(item);
+    }
+  } else if (cursor && answer.user_id !== cursor.user_id) return failure(BAD_CURSOR);
 
   let notes = '';
   let body = '';
   let more: ReadCursor | null = null;
   const at = (turn: { ended_at: number; stream_id: string; turn_id: string }, position: number, hash: string): ReadCursor => ({
-    session_id: sessionId, user_id: answer.user_id, ended_at: turn.ended_at, stream_id: turn.stream_id, turn_id: turn.turn_id, position, hash,
+    view, item: itemId, session_id: sessionId, user_id: answer.user_id, ended_at: turn.ended_at, stream_id: turn.stream_id, turn_id: turn.turn_id, position, hash,
   });
 
   // The turn that the last page stopped in comes first, when it is still at its place.
-  const first = answer.turns[0];
   const same = !!cursor && !!first && first.turn_id === cursor.turn_id && first.stream_id === cursor.stream_id;
   if (cursor && !same) {
     notes += `(turn ${cursor.turn_id} is not at this place now, because it was opened again or rebuilt. Read the session again without a cursor to see it.)\n`;
   }
 
-  for (const [i, turn] of answer.turns.entries()) {
-    const text = turnText(turn);
+  for (const [i, turn] of turns.entries()) {
+    const text = textOf(turn);
     let from = 0;
     if (i === 0 && same && cursor.hash) {
       if (textHash(text) !== cursor.hash) {
@@ -166,31 +201,46 @@ async function readPage(access: RequestAccess, sessionId: string, user: string |
       break;
     }
   }
-  if (!more && answer.next) more = at(answer.next, 0, '');
+  // A turn or an item ends at its own end; only the overview goes on to the older turns.
+  if (!more && !handle && answer.next) more = at(answer.next, 0, '');
 
-  const line = more ? `\nmore: call session_read with the same session_id and cursor "${encodeCursor(more)}"` : '';
+  const again = view === 'overview' ? 'session_id' : view === 'turn' ? 'session_id, turn' : 'session_id, turn, item';
+  const line = more ? `\nmore: call session_read with the same ${again} and cursor "${encodeCursor(more)}"` : '';
   return { text: `${notes}${body}${line}`, isError: false };
 }
 
 export const sessionReadTool: RegisteredTool = {
   name: 'session_read',
   group: 'core',
-  description: `Read the messages and tool calls of one session in pages, newest turn first. ${WHO}`,
+  description:
+    'Read one session. Without turn: an overview, newest turn first, with one line for each tool call. With turn: that turn ' +
+    `whole. With turn and item: one item whole. A long answer goes on with a cursor. ${WHO}`,
   inputSchema: readSchema,
   async run(args, access) {
     if (args.team_id !== undefined && args.team_id !== null) await access.scope(args.team_id);
     const problem = validateArgs(this, args, '');
     if (problem) return failure(problem);
-    const { session_id, user, cursor } = pickParams(this, args, '') as Record<string, string | undefined>;
+    const { session_id, user, turn, item, cursor } = pickParams(this, args, '') as Record<string, string | undefined>;
+    if (item !== undefined && turn === undefined) return failure('Invalid argument item: give it together with turn.');
+    let handle: TurnHandle | undefined;
+    if (turn !== undefined) {
+      const decoded = decodeHandle(turn);
+      if (!decoded || decoded.session_id !== session_id) return failure(BAD_TURN);
+      handle = decoded;
+    }
     let position: ReadCursor | undefined;
     if (cursor !== undefined) {
-      const decoded = decodeCursor(cursor, ['ended_at', 'position'], ['session_id', 'user_id', 'stream_id', 'turn_id', 'hash']);
+      const decoded = decodeCursor(cursor, ['ended_at', 'position'], ['session_id', 'user_id', 'stream_id', 'turn_id', 'hash', 'view']);
       if (!decoded || decoded.session_id !== session_id) return failure(BAD_CURSOR);
       position = decoded as unknown as ReadCursor;
-      // The hash is that of the turn text; only a cursor that names the next whole turn has none, at position 0.
-      if (position.hash ? !/^[0-9a-f]{64}$/.test(position.hash) : position.position !== 0) return failure(BAD_CURSOR);
+      // A cursor goes on only in the view, the turn and the item that made it.
+      const view = !handle ? 'overview' : item === undefined ? 'turn' : 'item';
+      if (position.view !== view || position.item !== item) return failure(BAD_CURSOR);
+      if (handle && (position.user_id !== handle.user_id || !sameTurn(position, handle))) return failure(BAD_CURSOR);
+      // The hash is that of the paged text; only a cursor that names the next whole turn of the overview has none, at position 0.
+      if (position.hash ? !/^[0-9a-f]{64}$/.test(position.hash) : position.position !== 0 || view !== 'overview') return failure(BAD_CURSOR);
     }
-    return readPage(access, session_id!, user, position);
+    return readPage(access, session_id!, user, handle, item, position);
   },
 };
 

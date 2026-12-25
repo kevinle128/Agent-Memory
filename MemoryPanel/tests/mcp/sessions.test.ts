@@ -80,9 +80,18 @@ const coreWith = (turns: () => FakeTurn[]) => core((_route, body) => sessionAnsw
 const read = (args: Record<string, unknown> = {}) => callTool(h.app, key, 'session_read', { session_id: 's', ...args });
 const search = (args: Record<string, unknown> = {}) => callTool(h.app, key, 'session_search', args);
 
-const MORE = /\nmore: call session_read with the same session_id and cursor "([^"]+)"$/;
+const MORE = /\nmore: call session_read with the same session_id(?:, turn)?(?:, item)? and cursor "([^"]+)"$/;
 const BAD = 'Invalid argument cursor: it is not a cursor of this tool and session. Call again without it.';
-/** A cursor of the tool with some fields replaced, as a caller that edits one would send it. */
+/** The handle that the overview prints for a turn. */
+function handleIn(text: string, turnId: string): string {
+  const m = new RegExp(`=== turn ${turnId}, .*, turn "([^"]+)"`).exec(text);
+  expect(m, text.slice(0, 500)).toBeTruthy();
+  return m![1]!;
+}
+/** The handle of a turn, from the first page of the overview. */
+const handleOf = async (turnId: string) => handleIn((await read()).text, turnId);
+const decoded = (value: string) => JSON.parse(Buffer.from(value, 'base64url').toString()) as Record<string, unknown>;
+/** A cursor or handle of the tool with some fields replaced, as a caller that edits one would send it. */
 const edited = (cursor: string, fields: Record<string, unknown>) =>
   Buffer.from(JSON.stringify({ ...JSON.parse(Buffer.from(cursor, 'base64url').toString()), ...fields })).toString('base64url');
 /** One page: its session text and the cursor of the next one. */
@@ -218,7 +227,7 @@ describe('the text of a turn', () => {
     ['an item of another type', { type: 'image', ts: T, url: 'u' }, `${at} image\n{"type":"image","ts":${T},"url":"u"}`],
   ])('shows %s', async (_name, item, expected) => {
     coreWith(() => [turn('t1', [item])]);
-    expect((await read()).text).toBe(`${header}${expected}\n\n`);
+    expect((await read({ turn: await handleOf('t1') })).text).toBe(`${header}${expected}\n\n`);
   });
 
   it.each([
@@ -226,7 +235,9 @@ describe('the text of a turn', () => {
     ['a turn with no items now', {}, '(no content is stored for this turn now)'],
   ])('says so for %s', async (_name, o, line) => {
     coreWith(() => [turn('t1', [], o)]);
-    expect((await read()).text).toBe(`${header}${line}\n\n`);
+    const handle = await handleOf('t1');
+    expect((await read()).text).toBe(`=== turn t1, ${TIME}, task task-1, turn "${handle}"\n${line}\n\n`);
+    expect((await read({ turn: handle })).text).toBe(`${header}${line}\n\n`);
   });
 
   it('shows the newest turn first and the items of a turn in their order', async () => {
@@ -259,8 +270,11 @@ describe('pages of session_read', () => {
   const full = (id: string, text: string, ended = TIME) => `=== turn ${id}, ${ended}, task task-1\n[${TIME}] user_message\n${text}\n\n`;
 
   it('join to the full text of a turn of 100,000 characters, with no pair split', async () => {
-    coreWith(() => [turn('t1', [say(long)])]);
-    const all = await pages();
+    const calls = coreWith(() => [turn('t0', [say('older')], { ended_at: T - 1000 }), turn('t1', [say(long)])]);
+    const handle = await handleOf('t1');
+    const all = await pages({ turn: handle });
+    // The view of one turn ends at its end, though Core names an older turn.
+    expect(calls.at(-1)!.body).toMatchObject({ limit: 1, user: 'ben', acting_user_id: 'ann', from: { ended_at: T, stream_id: 'st', turn_id: 't1' } });
     expect(all.length).toBeGreaterThan(2);
     for (const page of all) {
       expect(page).not.toMatch(/[\uD800-\uDBFF]$/);
@@ -279,37 +293,38 @@ describe('pages of session_read', () => {
     expect(calls[1]!.body.user).toBe('ben');
   });
 
-  /** A session of an older turn and a newer long one, with the first page read. */
+  /** A session of an older turn and a newer long one, with the first page of the newer turn read. */
   async function halfRead() {
     const state = { turns: [turn('old', [say('the older turn')]), turn('new', [say(long)], { ended_at: T + 1000 })] };
     coreWith(() => state.turns);
-    const first = split((await read()).text);
+    const handle = await handleOf('new');
+    const first = split((await read({ turn: handle })).text);
     expect(first.cursor).toBeTruthy();
-    return { state, first };
+    const next = async (cursor = first.cursor!) => read({ turn: handle, cursor });
+    return { state, first, handle, next };
   }
   const newTime = '2026-12-09T04:00:01.000Z';
 
   it('go on at the position when the turn is the same, also after it moved between the files', async () => {
-    const { first } = await halfRead();
-    const rest = split((await read({ cursor: first.cursor })).text);
+    const { first, next } = await halfRead();
+    const rest = split((await next()).text);
     expect((first.body + rest.body).startsWith(full('new', long, newTime).slice(0, 60_000))).toBe(true);
     expect(rest.body).not.toContain('=== turn new');
   });
 
   it('show a rebuilt turn again from its start, and say so', async () => {
-    const { state, first } = await halfRead();
+    const { state, next } = await halfRead();
     state.turns = [state.turns[0]!, turn('new', [say(`changed ${long}`)], { ended_at: T + 1000 })];
-    const rest = split((await read({ cursor: first.cursor })).text);
+    const rest = split((await next()).text);
     expect(rest.body.startsWith(`(this turn changed since the last page and is shown again)\n=== turn new, ${newTime}, task task-1\n[${TIME}] user_message\nchanged a`)).toBe(true);
   });
 
-  it('say in one line that a turn is not there, and go on with the next older one', async () => {
-    const { state, first } = await halfRead();
+  it('say that a turn is not there, and show no other turn', async () => {
+    const { state, next } = await halfRead();
     state.turns = [state.turns[0]!];
-    const rest = (await read({ cursor: first.cursor })).text;
-    const [line, ...others] = rest.split('\n');
-    expect(line).toMatch(/^\(turn new is not at this place now.*\)$/);
-    expect(others.join('\n')).toBe(full('old', 'the older turn'));
+    const res = await next();
+    expect(res.text).toMatch(/^\(this turn is not at this place now.*\)\n$/);
+    expect(res.text).not.toContain('the older turn');
   });
 
   const newText = full('new', long, newTime);
@@ -330,16 +345,26 @@ describe('pages of session_read', () => {
     ['a negative end time', () => ({ ended_at: -1 })],
     ['a fraction as end time', () => ({ ended_at: T + 1000.5 })],
   ])('refuse a cursor with %s, with no page', async (_name, fields) => {
-    const { first } = await halfRead();
-    expect(await read({ cursor: edited(first.cursor!, fields()) })).toMatchObject({ isError: true, text: BAD });
+    const { first, next } = await halfRead();
+    expect(await next(edited(first.cursor!, fields()))).toMatchObject({ isError: true, text: BAD });
   });
 
   it('show a turn that was rebuilt shorter than the position again, not as a bad cursor', async () => {
-    const { state, first } = await halfRead();
+    const { state, next } = await halfRead();
     state.turns = [state.turns[0]!, turn('new', [say('short')], { ended_at: T + 1000 })];
-    const res = await read({ cursor: first.cursor });
+    const res = await next();
     expect(res.isError, res.text).toBe(false);
-    expect(res.text).toBe(`(this turn changed since the last page and is shown again)\n${full('new', 'short', newTime)}${full('old', 'the older turn')}`);
+    expect(res.text).toBe(`(this turn changed since the last page and is shown again)\n${full('new', 'short', newTime)}`);
+  });
+
+  it('say in one line that a turn of the overview is not there, and go on with the next older one', async () => {
+    const state = { turns: Array.from({ length: 22 }, (_, i) => turn(`t${String(i).padStart(2, '0')}`, [say(`q${i}`)], { ended_at: T + i * 1000 })) };
+    coreWith(() => state.turns);
+    const { cursor } = split((await read()).text);
+    state.turns = state.turns.filter((t) => t.turn_id !== 't01');
+    const [line, ...others] = (await read({ cursor })).text.split('\n');
+    expect(line).toMatch(/^\(turn t01 is not at this place now.*\)$/);
+    expect(others[0]).toMatch(/^=== turn t00, /);
   });
 
   it('start the next whole turn from a cursor with position 0 and no hash', async () => {
@@ -347,20 +372,25 @@ describe('pages of session_read', () => {
     const turns = Array.from({ length: 21 }, (_, i) => turn(`t${String(i).padStart(2, '0')}`, [say(`q${i}`)], { ended_at: T + i * 1000 }));
     coreWith(() => turns);
     const first = split((await read()).text);
-    expect(JSON.parse(Buffer.from(first.cursor!, 'base64url').toString())).toMatchObject({ turn_id: 't00', position: 0, hash: '' });
+    expect(decoded(first.cursor!)).toMatchObject({ view: 'overview', turn_id: 't00', position: 0, hash: '' });
     const rest = await read({ cursor: first.cursor });
     expect(rest.isError, rest.text).toBe(false);
-    expect(rest.text).toBe(full('t00', 'q0'));
+    expect(rest.text).toBe(`=== turn t00, ${TIME}, task task-1, turn "${handleIn(rest.text, 't00')}"\n[${TIME}] user_message\nq0\n\n`);
   });
 
   it('start a turn from a cursor with position 0 and a hash, when the page before was already full', async () => {
-    // The text of the newer turn is exactly the room of a page, so nothing of the older one fits after it.
-    const fits = 'a'.repeat(38_500 - full('new', '', newTime).length);
-    coreWith(() => [turn('old', [say('the older turn')]), turn('new', [say(fits)], { ended_at: T + 1000 })]);
+    // The overview of the two newer turns is exactly the room of a page: nine messages under the limit and one that fills it.
+    const times = [0, 1000, 2000].map((d) => new Date(T + d).toISOString());
+    const messages = Array.from({ length: 9 }, (_, i) => say(`${i}`.repeat(3_900)));
+    const state = { fill: 'f' };
+    coreWith(() => [turn('old', [say('the older turn')]), turn('new', [...messages, say(state.fill)], { ended_at: T + 1000 })]);
+    const before = split((await read()).text).body.indexOf('=== turn old');
+    state.fill = 'f'.repeat(1 + 38_500 - before);
     const first = split((await read()).text);
-    expect(first.body).toBe(full('new', fits, newTime));
-    expect(JSON.parse(Buffer.from(first.cursor!, 'base64url').toString())).toMatchObject({ turn_id: 'old', position: 0, hash: expect.stringMatching(/^[0-9a-f]{64}$/) });
-    expect((await read({ cursor: first.cursor })).text).toBe(full('old', 'the older turn'));
+    expect(first.body).toHaveLength(38_500);
+    expect(first.body).not.toContain('=== turn old');
+    expect(decoded(first.cursor!)).toMatchObject({ turn_id: 'old', position: 0, hash: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    expect((await read({ cursor: first.cursor })).text).toContain(`[${times[0]}] user_message\nthe older turn`);
   });
 
   it.each([
@@ -371,6 +401,197 @@ describe('pages of session_read', () => {
     const res = await read({ session_id: 'other', cursor: bad(first.cursor!) });
     expect(res.isError).toBe(true);
     expect(res.text).toMatch(/cursor/);
+  });
+});
+
+describe('the overview of a session', () => {
+  const at = `[${TIME}]`;
+  const block = (handle: string, ...lines: string[]) => `=== turn t1, ${TIME}, task task-1, turn "${handle}"\n${lines.join('\n')}\n\n`;
+  const call = (o: Record<string, unknown>) => ({ id: 's2.0', type: 'tool_call', ts: T, name: 'Bash', status: 'ok', args: { command: 'ls' }, ...o });
+  const argsText = JSON.stringify({ command: 'x'.repeat(500) });
+  const errorText = `first line\nsecond ${'e'.repeat(300)}`;
+  const image = { id: 's3.0', type: 'image', ts: T, url: 'u' };
+
+  it.each([
+    ['a user message', [say('hello')], [`${at} user_message`, 'hello']],
+    ['an assistant message of 4,000 characters, whole', [{ id: 's1.1', type: 'assistant_message', ts: T, text: 'a'.repeat(4_000) }], [`${at} assistant_message`, 'a'.repeat(4_000)]],
+    ['the start of a longer message, its size and how to open it', [say('u'.repeat(4_100))], [`${at} user_message`, 'u'.repeat(4_000), '(4,000 of 4,100 characters; open item s1.0)']],
+    ['a cut before a surrogate pair', [say(`${'u'.repeat(3_999)}😀tail`)], [`${at} user_message`, 'u'.repeat(3_999), '(3,999 of 4,005 characters; open item s1.0)']],
+    ['a tool call as one line', [call({ result: 'r'.repeat(1_234) })], [`${at} tool_call Bash (ok), item s2.0, args: {"command":"ls"}, result 1,234 characters`]],
+    ['a tool call with no result', [call({ status: 'pending' })], [`${at} tool_call Bash (pending), item s2.0, args: {"command":"ls"}`]],
+    ['the start of long arguments and of a long error, on one line', [call({ status: 'failed', args: { command: 'x'.repeat(500) }, error: errorText })],
+      [`${at} tool_call Bash (failed), item s2.0, args (first 200 of 514 characters): ${argsText.slice(0, 200)}, error (first 200 of 318 characters): ${errorText.slice(0, 200).replace('\n', ' ')}`]],
+    ['an error', [{ id: 's4.0', type: 'error', ts: T, status: 529, text: 'overloaded' }], [`${at} error 529`, 'overloaded']],
+    ['a long error, with the rule of a message', [{ id: 's4.0', type: 'error', ts: T, status: 529, text: 'o'.repeat(4_001) }], [`${at} error 529`, 'o'.repeat(4_000), '(4,000 of 4,001 characters; open item s4.0)']],
+    ['the count and size of reasoning and system text at the end', [
+      { id: 's5.0', type: 'reasoning', ts: T, text: 'r'.repeat(1_000) },
+      { id: 's5.1', type: 'system_message', ts: T, text: 'rules' },
+      say('hello'),
+      { id: 's5.2', type: 'reasoning', ts: T, text: 'rr' },
+    ], [`${at} user_message`, 'hello', '(reasoning: 2, 1,002 characters; system_message: 1, 5 characters; open the turn to read them)']],
+    ['an item of another type by its id and size', [image], [`${at} image, item s3.0, ${JSON.stringify(image).length} characters`]],
+  ])('shows %s', async (_name, items, lines) => {
+    coreWith(() => [turn('t1', items)]);
+    const { text } = await read();
+    expect(text).toBe(block(handleIn(text, 't1'), ...lines));
+  });
+
+  it('shows an item that has no id whole, so that it stays readable', async () => {
+    const long = 'w'.repeat(5_000);
+    coreWith(() => [turn('t1', [
+      { type: 'user_message', ts: T, text: long },
+      { type: 'tool_call', ts: T, name: 'Bash', status: 'ok', args: {}, result: long },
+      { type: 'reasoning', ts: T, text: 'why' },
+      { type: 'image', ts: T, url: 'u' },
+    ])]);
+    const { text } = await read();
+    expect(text).toBe(block(handleIn(text, 't1'), `${at} user_message`, long, `${at} tool_call Bash (ok)`, 'args: {}', 'result:', long, `${at} reasoning`, 'why', `${at} image`, `{"type":"image","ts":${T},"url":"u"}`));
+  });
+
+  it('of 50 long tool calls is small, and every id in it opens the whole item', async () => {
+    const calls = Array.from({ length: 50 }, (_, i) => call({ id: `s2.${i}`, args: { command: `${i}-`.padEnd(5_000, 'a') }, result: `${i}=`.padEnd(5_000, 'r') }));
+    coreWith(() => [turn('t1', calls)]);
+    const { text } = await read();
+    console.info(`overview of 50 calls of 5,000 characters: ${text.length} characters`);
+    expect(text.length).toBeLessThan(20_000);
+    expect(text).not.toContain('more: call session_read');
+    const handle = handleIn(text, 't1');
+    const ids = [...text.matchAll(/, item (s2\.\d+),/g)].map((m) => m[1]!);
+    expect(ids).toEqual(calls.map((c) => c.id));
+    for (const [i, id] of ids.entries()) {
+      const res = await read({ turn: handle, item: id });
+      // The size in the overview is that of the stored field, which the opened item holds whole.
+      expect(res.text).toBe(`${at} tool_call Bash (ok)\nargs: ${JSON.stringify(calls[i]!.args)}\nresult:\n${String((calls[i] as Record<string, unknown>).result)}`);
+    }
+    expect(text).toContain('result 5,000 characters');
+  });
+
+  it('of the measured session shape is one page', async () => {
+    /** `total` characters in `count` parts. */
+    const parts = (total: number, count: number) => Array.from({ length: count }, (_, i) => Math.floor(total / count) + (i < total % count ? 1 : 0));
+    const texts = (type: string, total: number, count: number) => parts(total, count).map((n, i) => ({ id: `${type}.${i}`, type, ts: T, text: 't'.repeat(n) }));
+    const args = parts(63_041, 50);
+    const results = parts(152_776, 50);
+    const items = [
+      ...args.map((n, i) => ({ id: `c.${i}`, type: 'tool_call', ts: T, name: 'Bash', status: 'ok', args: 'a'.repeat(n - 2), result: 'r'.repeat(results[i]!) })),
+      ...texts('system_message', 27_219, 17),
+      ...texts('reasoning', 17_517, 36),
+      ...texts('assistant_message', 7_546, 15),
+      ...texts('user_message', 539, 5),
+    ];
+    coreWith(() => Array.from({ length: 5 }, (_, t) => turn(`t${t}`, items.filter((_i, n) => n % 5 === t), { ended_at: T + t })));
+    const { text } = await read();
+    console.info(`overview of the measured session shape: ${text.length} characters`);
+    expect(text).not.toContain('more: call session_read');
+    expect([...text.matchAll(/=== turn t\d,/g)]).toHaveLength(5);
+    expect([...text.matchAll(/ tool_call Bash /g)]).toHaveLength(50);
+  });
+
+  it('pages of many turns join to the overview text of those turns', async () => {
+    const turns = Array.from({ length: 30 }, (_, i) => turn(`t${String(i).padStart(2, '0')}`, [say(`😀${i} `.repeat(600))], { ended_at: T + i * 1000 }));
+    coreWith(() => turns);
+    const all = await pages();
+    expect(all.length).toBeGreaterThan(2);
+    const joined = all.join('');
+    const expected = [...turns].reverse().map((t) =>
+      `=== turn ${t.turn_id}, ${new Date(t.ended_at).toISOString()}, task task-1, turn "${handleIn(joined, t.turn_id)}"\n[${TIME}] user_message\n${String(t.items[0]!.text)}\n\n`);
+    expect(joined).toBe(expected.join(''));
+  });
+});
+
+describe('opening a turn and an item', () => {
+  const long = `a${'😀'.repeat(50_000)}z`;
+  const items = [say('hello'), { id: 's2.0', type: 'tool_call', ts: T, name: 'Bash', status: 'ok', args: {}, result: long }];
+  const state = () => ({ turns: [turn('old', [say('the older turn')], { ended_at: T - 1000 }), turn('t1', items)] });
+  const BAD_TURN = 'Invalid argument turn: it is not a turn of this session. Read the session without turn to get one.';
+
+  it('joins the pages of one item of 100,000 characters to its stored text', async () => {
+    const s = state();
+    const calls = coreWith(() => s.turns);
+    const handle = await handleOf('t1');
+    const first = await read({ turn: handle, item: 's2.0' });
+    expect(first.text).toContain('with the same session_id, turn, item and cursor');
+    const out: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const res = await read({ turn: handle, item: 's2.0', ...(cursor ? { cursor } : {}) });
+      const m = /\nmore: call session_read with the same session_id, turn, item and cursor "([^"]+)"$/.exec(res.text);
+      out.push(m ? res.text.slice(0, m.index) : res.text);
+      cursor = m?.[1];
+    } while (cursor && out.length < 10);
+    expect(out.length).toBeGreaterThan(2);
+    expect(out.join('')).toBe(`[${TIME}] tool_call Bash (ok)\nargs: {}\nresult:\n${long}`);
+    expect(calls.at(-1)!.body).toEqual({ session_id: 's', user: 'ben', from: { ended_at: T, stream_id: 'st', turn_id: 't1' }, limit: 1, acting_user_id: 'ann' });
+  });
+
+  it('refuses an item without turn, and an item that the turn does not hold', async () => {
+    const calls = coreWith(() => state().turns);
+    expect(await read({ item: 's2.0' })).toMatchObject({ isError: true, text: 'Invalid argument item: give it together with turn.' });
+    expect(calls).toEqual([]);
+    expect(await read({ turn: await handleOf('t1'), item: 's9.9' })).toMatchObject({ isError: true, text: 'Invalid argument item: turn t1 holds no item s9.9.' });
+  });
+
+  it.each([
+    ['of another session', (h: string) => edited(h, { session_id: 'other' })],
+    ['that cannot be decoded', () => 'nonsense'],
+    ['with a negative end time', (h: string) => edited(h, { ended_at: -1 })],
+    ['with no turn id', (h: string) => edited(h, { turn_id: 7 })],
+  ])('refuses a handle %s and does not ask Core', async (_name, bad) => {
+    const calls = coreWith(() => state().turns);
+    const handle = await handleOf('t1');
+    expect(await read({ turn: bad(handle) })).toMatchObject({ isError: true, text: BAD_TURN });
+    expect(calls).toHaveLength(1);
+  });
+
+  it.each([
+    ['whose end time was changed', { ended_at: T + 1 }],
+    ['of a turn that is gone, when Core gives an older one', { turn_id: 't0z' }],
+    ['of another stream', { stream_id: 'su' }],
+    ['of another person than the one Core answers with', { user_id: 'cat' }],
+    ['of a turn older than all', { ended_at: 1 }],
+  ])('shows no turn for a handle %s', async (_name, fields) => {
+    coreWith(() => state().turns);
+    const handle = edited(await handleOf('t1'), fields);
+    for (const args of [{ turn: handle }, { turn: handle, item: 's2.0' }]) {
+      const res = await read(args);
+      expect(res.text).toMatch(/^\(this turn is not at this place now.*\)\n$/);
+    }
+  });
+
+  it.each([[404, 'No readable session with id s.'], [409, 'More than one person']])('answers a %i for a turn as for the overview', async (code, text) => {
+    coreWith(() => state().turns);
+    const handle = await handleOf('t1');
+    const calls = core(() => ({ code, message: 'no', data: { owners: [] } }));
+    for (const args of [{ turn: handle }, { turn: handle, item: 's2.0' }]) expect((await read(args)).text).toContain(text);
+    expect(calls.map((c) => c.body.acting_user_id)).toEqual(['ann', 'ann']);
+  });
+
+  it('refuses a cursor of another view, turn or item, of the old form, or edited', async () => {
+    coreWith(() => [turn('t0', [say(long)], { ended_at: T - 1000 }), turn('t1', [say(long.slice(0, 101)), ...items])]);
+    const handle = await handleOf('t1');
+    const other = await handleOf('t0');
+    const cursorOf = async (args: Record<string, unknown>) => /cursor "([^"]+)"$/.exec((await read(args)).text)![1]!;
+    const ofTurn = await cursorOf({ turn: handle });
+    const ofItem = await cursorOf({ turn: handle, item: 's2.0' });
+    const ofOther = await cursorOf({ turn: other });
+    const old = edited(ofTurn, { view: undefined });
+    const overview = edited(ofTurn, { view: 'overview' });
+    for (const args of [
+      { cursor: ofTurn },
+      { cursor: ofItem },
+      { turn: handle, cursor: overview },
+      { turn: handle, cursor: ofItem },
+      { turn: handle, item: 's2.0', cursor: ofTurn },
+      { turn: handle, item: 's1.0', cursor: ofItem },
+      { turn: handle, cursor: ofOther },
+      { turn: handle, cursor: old },
+      { cursor: edited(overview, { view: undefined }) },
+      { turn: handle, cursor: edited(ofTurn, { user_id: 'cat' }) },
+      { turn: handle, cursor: edited(ofTurn, { ended_at: T - 1 }) },
+      { turn: handle, cursor: edited(ofTurn, { hash: '', position: 0 }) },
+    ]) {
+      expect(await read(args), JSON.stringify(decoded(args.cursor))).toMatchObject({ isError: true, text: BAD });
+    }
   });
 });
 
@@ -454,6 +675,28 @@ describe.skipIf(!existsSync(join(CORE_DIR, 'node_modules/.bin/tsx')))('over HTTP
     return (res.json().sessions as Array<{ session_id: string }>).map((s) => s.session_id).sort();
   };
   const textOf = (userKey: string, session_id: string) => callTool(app, userKey, 'session_read', { session_id });
+
+  it('a person on the same task opens an item of the shared turn, and no turn of another task with a given handle', async () => {
+    const add = (turnId: string, task: number | undefined, prompt: string) =>
+      post('/_e2e/turn', { userId: identity.userId, sessionId: 'on-task-session', turnId, task, prompt, answer: 'ok' });
+    // A second shared turn with a prompt that is long enough to get an item id in the overview, then a newer turn with no task.
+    const shared = `shared words ${'s'.repeat(5_000)}`;
+    await add('w3', 0, shared);
+    await add('w4', undefined, 'words of no task');
+    const boss = (await textOf(people.boss!.userKey, 'on-task-session')).text;
+    const handles = { shared: handleIn(boss, 'w3'), private: handleIn(boss, 'w4') };
+    const mate = (args: Record<string, unknown>) => callTool(app, people.mate!.userKey, 'session_read', { session_id: 'on-task-session', ...args });
+
+    const overview = (await mate({})).text;
+    expect(overview).not.toContain('words of no task');
+    const id = /open item (\S+)\)/.exec(overview)![1]!;
+    expect((await mate({ turn: handles.shared, item: id })).text).toMatch(new RegExp(`user_message\\n${shared}$`));
+
+    for (const args of [{ turn: handles.private }, { turn: handles.private, item: id }]) {
+      const res = await mate(args);
+      expect(res.text).toMatch(/^\(this turn is not at this place now.*\)\n$/);
+    }
+  });
 
   it('a team admin with no turn reads the sessions of the whole team', async () => {
     expect(await ids(people.boss!.userKey)).toEqual(['free-session', 'mate-session', 'on-task-session', 'out-session']);

@@ -49,6 +49,7 @@ describe('help topics', () => {
     }
     expect(text('overview')).toContain('session_search');
     expect(text('overview')).toContain('session_read');
+    for (const phrase of ['overview first', 'turn', 'item', 'open']) expect(text('overview')).toContain(phrase);
   });
 
   it('the access topic states the tenancy rules', () => {
