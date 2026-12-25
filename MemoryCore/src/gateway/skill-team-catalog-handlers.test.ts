@@ -1520,6 +1520,44 @@ describe("team catalog member requests", () => {
       expect(bytesView((await versionOf(d, 1)).files)).toEqual(sourceView(large));
     }, 60_000);
 
+    it("stores the sent description on the request and on the approved item", async () => {
+      h = createSkillHarness();
+      const d = reqDeps();
+      await liveBase(d);
+      const res = await send(d, changesBody(base, { description: "new text" }));
+      expect(res.code, JSON.stringify(res)).toBe(0);
+      const request = (res.data as { request: RequestView }).request;
+      expect(request).toMatchObject({ description: "new text" });
+      const approved = await handleTeamCatalogRequestApprove({ user_key: "key-admin", request_id: request.request_id }, auth, "r", d);
+      expect(approved.code, JSON.stringify(approved)).toBe(0);
+      // The bytes did not change, so the new description alone makes the next version.
+      expect(approved.data).toMatchObject({ unchanged: false, item: { version: 2, description: "new text" } });
+    });
+
+    it("keeps the description of the item when none is sent", async () => {
+      h = createSkillHarness();
+      const d = reqDeps();
+      const first = await submit(d, { description: "item text", files: base });
+      const approved = await handleTeamCatalogRequestApprove({ user_key: "key-admin", request_id: first.request_id }, auth, "r", d);
+      expect(approved.code, JSON.stringify(approved)).toBe(0);
+      const res = await send(d, changesBody(base));
+      expect(res.code, JSON.stringify(res)).toBe(0);
+      expect((res.data as { request: RequestView }).request).toMatchObject({ description: "item text" });
+    });
+
+    it("refuses a description over 4096 characters and stores nothing", async () => {
+      h = createSkillHarness();
+      const d = reqDeps();
+      await liveBase(d);
+      const before = [stored(), storedFiles()];
+      const res = await send(d, changesBody(base, { description: "x".repeat(4097) }));
+      expect(res.code, JSON.stringify(res)).toBe(40001);
+      expect(res.message).toContain("description");
+      expect([stored(), storedFiles()]).toEqual(before);
+      const limit = await send(d, changesBody(base, { description: "x".repeat(4096) }));
+      expect(limit.code, JSON.stringify(limit)).toBe(0);
+    });
+
     it("takes a change of only the executable bit, with an upper-case hash", async () => {
       h = createSkillHarness();
       const d = reqDeps();
@@ -1619,7 +1657,7 @@ describe("team catalog member requests", () => {
       h = createSkillHarness();
       const d = reqDeps();
       await liveBase(d);
-      for (const over of [{ description: "x" }, { base_version: 0 }, { base_version: undefined }, { kind: "skill" }, { deleted: undefined }]) {
+      for (const over of [{ extra: "x" }, { base_version: 0 }, { base_version: undefined }, { kind: "skill" }, { deleted: undefined }]) {
         const res = await send(d, changesBody(base, over));
         expect(res.code, JSON.stringify(over)).toBe(40001);
       }
