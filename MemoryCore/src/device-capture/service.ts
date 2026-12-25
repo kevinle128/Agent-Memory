@@ -18,9 +18,9 @@ import { buildTimeline, fillPendingFromNextTurn, isCompressedFrame, type Timelin
 import type { LangfuseSender } from "./langfuse-export.js";
 import type { IdentityResult, TaskClaim } from "./identity.js";
 import type { Provisioner } from "./default-agent.js";
-import { readScope, type ReadAccessDeps, type ReadScope, type Viewer } from "./read-access.js";
+import { readScope, viewerScope, type ReadAccessDeps, type ReadScope, type Viewer, type ViewerDeps, type ViewerScope } from "./read-access.js";
 import { DEFAULT_TASK_SENTINEL } from "../metadata/types.js";
-import { CopyPending, DeviceCaptureStore, type TurnKey, GitBlobMissing, LANGFUSE_MAX_TRIES, mapGitBlobs, type CaptureRow, type CaptureTurnMark, type GapRecord, type GitBlob, type GitBlobChunk, type GitBlobRef, type GitMark, type LostMark, type PartsRef, type StreamRef, type TurnRecord } from "./store.js";
+import { CopyPending, DeviceCaptureStore, type TurnKey, GitBlobMissing, LANGFUSE_MAX_TRIES, mapGitBlobs, type CaptureRow, type CaptureTurnMark, type GapRecord, type GitBlob, type GitBlobChunk, type GitBlobRef, type GitMark, type LostMark, type PartsRef, type StreamRef, type TurnRecord, type SessionSummary, type TurnPosition } from "./store.js";
 
 export type { CaptureRow, CaptureTurnMark, LostMark, PartsRef } from "./store.js";
 
@@ -141,6 +141,39 @@ const HEAD_PAGE = 200;
 const HEAD_SLICE = 20;
 /** One answer of history or export stays under this many bytes (the first turn goes whole, however large). */
 const MAX_REPLY_BYTES = 8 * 1024 * 1024;
+
+/** Where the next page of a session search starts. `as_of` is the time of the first page. */
+export interface SearchCursor {
+  as_of: number;
+  last_at: number;
+  user_id: string;
+  session_id: string;
+}
+
+export interface SessionSearch {
+  sessionContains?: string;
+  /** A user id or a username. */
+  user?: string;
+  teamId?: string;
+  taskId?: string;
+  limit: number;
+  after?: SearchCursor;
+}
+
+export interface SessionRead {
+  sessionId: string;
+  /** A user id or a username, when two owners have the session id. */
+  user?: string;
+  from?: TurnPosition;
+  limit: number;
+  maxBytes?: number;
+}
+
+/** Newest first, by last turn, owner and session id. The key is whole, so two sessions never share a position. */
+function newerFirst(a: { last_at: number; user_id: string; session_id: string }, b: { last_at: number; user_id: string; session_id: string }): number {
+  const compare = (x: string, y: string) => (x < y ? -1 : x > y ? 1 : 0);
+  return b.last_at - a.last_at || compare(b.user_id, a.user_id) || compare(b.session_id, a.session_id);
+}
 
 /** The largest row or mark text Core rebuilds from parts: the decoded limit of one capture request. */
 const MAX_ROW_BYTES = resolveCaptureBodyLimits().decoded;
@@ -1432,7 +1465,7 @@ export class DeviceCaptureService {
       if (batch.length === 0) return { turns, next: null as number | null };
       for (const t of batch) {
         if (turns.length >= o.limit) return { turns, next: o.offset + taken };
-        const item = { turn_id: t.turnId, stream_id: t.streamId, session_id: t.sessionId, tool: t.tool, ended_at: t.endedAt, recorded: t.recorded, task_id: t.taskId, team_id: t.teamId, items: this.d.store.itemsOf(t), ...gitField(this.d.store.gitOf(t)), ...(o.withRows ? { rows: await this.d.store.rowsOfTurnFor(userId, t) } : {}) };
+        const item = { ...this.turnView(t), ...gitField(this.d.store.gitOf(t)), ...(o.withRows ? { rows: await this.d.store.rowsOfTurnFor(userId, t) } : {}) };
         const size = JSON.stringify(item).length;
         if (turns.length > 0 && bytes + size > o.maxBytes) return { turns, next: o.offset + taken };
         turns.push(item);
@@ -1440,6 +1473,11 @@ export class DeviceCaptureService {
         taken += 1;
       }
     }
+  }
+
+  /** What every read of a turn answers. */
+  private turnView(t: TurnRecord) {
+    return { turn_id: t.turnId, stream_id: t.streamId, session_id: t.sessionId, tool: t.tool, ended_at: t.endedAt, recorded: t.recorded, task_id: t.taskId, team_id: t.teamId, items: this.d.store.itemsOf(t) };
   }
 
   /** The turns of the owner that the scope opens, with their timeline items. */
@@ -1477,6 +1515,67 @@ export class DeviceCaptureService {
   /** What `viewer` may read of `ownerId`'s turns: the scope, or "forbidden". `roleOf` reads the live team membership. */
   readScope(viewer: Viewer, ownerId: string, taskId: string, roleOf: ReadAccessDeps["roleOf"]): Promise<ReadScope | "forbidden"> {
     return readScope(viewer, ownerId, taskId, { roleOf, teamIdsOf: (u, t) => this.d.store.teamIdsOf(u, t) });
+  }
+
+  // ── reads: over all owners ───────────────────────────────────────────────────────────────────
+
+  /**
+   * Calls `visit` for each owner that the viewer may search, with the scope of the viewer as it is now. Other work runs
+   * between two owners, so the health check is answered during a long read. It stops when `gone` says that nobody waits.
+   */
+  private async eachOwner(viewerId: string, user: string | undefined, deps: ViewerDeps, gone: () => boolean, visit: (ownerId: string, scope: ViewerScope) => void): Promise<void> {
+    const scope = await viewerScope(viewerId, { teamsOf: deps.teamsOf, roleOf: deps.roleOf, tasksOf: (u) => this.d.store.tasksOf(u) });
+    for (const ownerId of this.d.store.ownerIds()) {
+      await new Promise<void>((r) => setImmediate(r));
+      if (gone()) return;
+      // A name is compared with the owners of turns only, and an owner the scope does not reach gives no row.
+      if (user !== undefined && ownerId !== user && (await deps.usernameOf(ownerId)) !== user) continue;
+      visit(ownerId, scope);
+    }
+  }
+
+  /** The sessions that `viewerId` may read, newest first. The rights are computed for each page, never taken from the cursor. */
+  async sessionsFor(viewerId: string, deps: ViewerDeps, q: SessionSearch, gone: () => boolean = () => false) {
+    const asOf = q.after?.as_of ?? this.d.now();
+    const found: (SessionSummary & { user_id: string })[] = [];
+    await this.eachOwner(viewerId, q.user, deps, gone, (ownerId, scope) => {
+      for (const s of this.d.store.sessionsOf(ownerId, scope, { endedBy: asOf, sessionContains: q.sessionContains, teamId: q.teamId, taskId: q.taskId })) found.push({ user_id: ownerId, ...s });
+    });
+    const left = (q.after ? found.filter((s) => newerFirst(q.after!, s) < 0) : found).sort(newerFirst);
+    const page = left.slice(0, q.limit);
+    const sessions = await Promise.all(page.map(async ({ session_id, user_id, ...rest }) => ({ session_id, user_id, username: await deps.usernameOf(user_id), ...rest })));
+    const last = page.at(-1);
+    const next: SearchCursor | null = last && left.length > page.length ? { as_of: asOf, last_at: last.last_at, user_id: last.user_id, session_id: last.session_id } : null;
+    return { sessions, next };
+  }
+
+  /** The turns of one session that `viewerId` may read, newest first; the same id can belong to more than one owner. */
+  async sessionFor(viewerId: string, deps: ViewerDeps, q: SessionRead, gone: () => boolean = () => false) {
+    const owners: { ownerId: string; scope: ViewerScope }[] = [];
+    await this.eachOwner(viewerId, q.user, deps, gone, (ownerId, scope) => {
+      if (this.d.store.scopedTurns(ownerId, scope, { sessionId: q.sessionId }, 1).length > 0) owners.push({ ownerId, scope });
+    });
+    const named = async (userId: string) => ({ user_id: userId, username: await deps.usernameOf(userId) });
+    if (owners.length === 0) return { status: "not_found" as const };
+    if (owners.length > 1) return { status: "ambiguous" as const, owners: await Promise.all(owners.map((o) => named(o.ownerId))) };
+    const { ownerId, scope } = owners[0]!;
+    const owner = await named(ownerId);
+    const turns: ReturnType<DeviceCaptureService["turnView"]>[] = [];
+    let next: TurnPosition | null = null;
+    let bytes = 0;
+    for (const t of this.d.store.scopedTurns(ownerId, scope, { sessionId: q.sessionId, from: q.from }, q.limit + 1)) {
+      const full = turns.length >= q.limit;
+      const item = full ? null : this.turnView(t);
+      const size = item ? JSON.stringify(item).length : 0;
+      // As in `history`, the first turn always goes, whatever its size.
+      if (!item || (turns.length > 0 && bytes + size > (q.maxBytes ?? MAX_REPLY_BYTES))) {
+        next = { ended_at: t.endedAt, stream_id: t.streamId, turn_id: t.turnId };
+        break;
+      }
+      turns.push(item);
+      bytes += size;
+    }
+    return { status: "ok" as const, ...owner, turns, next };
   }
 
   // ── cleanup ──────────────────────────────────────────────────────────────────────────────────

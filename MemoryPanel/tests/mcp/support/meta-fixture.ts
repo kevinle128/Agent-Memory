@@ -221,6 +221,11 @@ export function createMetaWorld() {
           .filter((a) => mayRead(userId, a));
         return page(rows, body);
       }
+      // The session routes of Core, as they answer a viewer who may read nothing.
+      case '/v1/devices/history-sessions':
+        return { data: { sessions: [], next: null } };
+      case '/v1/devices/history-session':
+        throw new Refusal(404, 'not_found: no readable session with this id');
       default:
         throw new Refusal(404, `unknown action ${action}`);
     }

@@ -7,11 +7,14 @@
  * - Access is per team and is read from Core at call time: the active membership of
  *   the caller in that team. A role in one team gives nothing in another team.
  * - A system admin has no override. Their scope is their own memberships.
+ * - The session routes are the one exception to the key of the caller: Core refuses the user key of a device there,
+ *   so the Panel asks with the system key and names the caller in `acting_user_id`. Core decides what they read.
  * - A team that does not exist and a team the caller cannot read give the same error.
  * - Nothing is kept between HTTP requests. `createRequestAccess` memoizes for one request only.
  */
 import type { PanelDeps } from '../panel-deps.js';
-import type { MetaCallContext } from '../kernel/types.js';
+import { toKernelCredentials, type MetaCallContext } from '../kernel/types.js';
+import { systemContext } from '../extensions/meta-facade.js';
 import type { MetaEnvelope } from '../kernel/envelope.js';
 import {
   checkKnowledgeRead,
@@ -43,16 +46,13 @@ export interface ScopeEntry {
   scope: 'team' | 'own';
 }
 
-export type NotReadableKind = 'team' | 'asset';
+export type NotReadableKind = 'team' | 'asset' | 'session';
 
 /** The one error for "you may not read this", whatever the reason. */
 export class NotReadableError extends Error {
   constructor(readonly kind: NotReadableKind, id: unknown) {
-    super(
-      kind === 'team'
-        ? `No readable team with id ${echoId(id)}.`
-        : `No readable wiki or code graph with id ${echoId(id)}.`,
-    );
+    const what = { team: 'team', asset: 'wiki or code graph', session: 'session' }[kind];
+    super(`No readable ${what} with id ${echoId(id)}.`);
     this.name = 'NotReadableError';
   }
 }
@@ -224,6 +224,12 @@ export interface RequestAccess {
    */
   coreList<T>(action: string, body: Record<string, unknown>): Promise<T[]>;
   /**
+   * One of the two session routes of Core, for the caller of this request. Answers code 0, or 409 when more than one
+   * person has the session id. A session that the caller may not read throws `NotReadableError`; every other failure
+   * throws `UpstreamUnavailableError`.
+   */
+  history(action: 'history-sessions' | 'history-session', body: Record<string, unknown>): Promise<MetaEnvelope>;
+  /**
    * The knowledge service, read calls only. Like `core`, every call is tracked by the route and
    * refused once the request is over. It does not check who may read an asset: use `checkKnowledgeRead`.
    */
@@ -275,6 +281,21 @@ export function createRequestAccess(
   return {
     caller,
     core,
+    async history(action, body) {
+      if (lifecycle.stopped()) throw new DeadlineExceededError();
+      const env = await lifecycle.track(
+        deps.kernelHttp.postEnvelope(
+          `/v1/devices/${action}`,
+          // The caller is written last, so no argument can replace it.
+          { ...body, acting_user_id: caller.userId },
+          toKernelCredentials(systemContext(deps, ctx.instanceId), { timeoutMs: deps.config.metadataRemoteTimeoutMs }, {}),
+          { logBodies: false },
+        ),
+      );
+      if (env.code === 0 || env.code === 409) return env;
+      if (env.code === 404 && action === 'history-session') throw new NotReadableError('session', body.session_id);
+      throw new UpstreamUnavailableError(`${action} failed with code ${env.code}`);
+    },
     coreList: <T>(action: string, body: Record<string, unknown>) =>
       fetchAllMetaListItems<T>(guarded, ctx, action, body, (env: MetaEnvelope<unknown>) => {
         throw new UpstreamUnavailableError(`${action} failed with code ${env.code}`);

@@ -80,7 +80,7 @@ function checkValue(name: string, value: unknown, schema: PropertySchema): strin
 }
 
 /** Checks the arguments against the copied JSON schema. `team_id` and the id argument are handled elsewhere. */
-function validateArgs(def: McpToolDef, args: Record<string, unknown>, skip: string): string | null {
+export function validateArgs(def: McpToolDef, args: Record<string, unknown>, skip: string): string | null {
   for (const [name, schema] of Object.entries(def.inputSchema.properties)) {
     if (name === skip) continue;
     const value = args[name];
@@ -98,7 +98,7 @@ function validateArgs(def: McpToolDef, args: Record<string, unknown>, skip: stri
 }
 
 /** The arguments that the knowledge service receives: those of the tool schema only, never `team_id`. */
-function pickParams(def: McpToolDef, args: Record<string, unknown>, skip: string): Record<string, unknown> {
+export function pickParams(def: McpToolDef, args: Record<string, unknown>, skip: string): Record<string, unknown> {
   const params: Record<string, unknown> = {};
   for (const name of Object.keys(def.inputSchema.properties)) {
     const value = args[name];

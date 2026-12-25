@@ -36,3 +36,39 @@ export async function readScope(viewer: Viewer, ownerId: string, taskId: string,
   if (teams.length === 0 && taskTeams.length === 0) return "forbidden";
   return { teams, task: taskTeams.length > 0 ? { id: taskId, teams: taskTeams } : null };
 }
+
+/** What one viewer may read over all owners. A turn is open when any of the three holds. */
+export interface ViewerScope {
+  /** Their own turns, always. */
+  userId: string;
+  /** Every turn of these teams. */
+  adminTeams: string[];
+  /** The turns with this checked task in this team. */
+  tasks: { id: string; teamId: string }[];
+}
+
+export interface ViewerDeps {
+  /** The teams of the user's memberships, all of them. An admin can have no turn, so the turns do not tell. */
+  teamsOf(userId: string): Promise<string[]>;
+  roleOf: ReadAccessDeps["roleOf"];
+  usernameOf(userId: string): Promise<string>;
+}
+
+/**
+ * The scope of `userId` as a viewer. It has no input for a system admin: that right does not open these reads.
+ * Membership is read on every call, so a removed member loses a team at once.
+ */
+export async function viewerScope(
+  userId: string,
+  deps: Pick<ViewerDeps, "teamsOf" | "roleOf"> & {
+    /** The (task, team) pairs of the user's own complete turns. */
+    tasksOf(userId: string): ViewerScope["tasks"];
+  },
+): Promise<ViewerScope> {
+  const adminTeams: string[] = [];
+  for (const teamId of await deps.teamsOf(userId)) if ((await deps.roleOf(teamId, userId)) === "admin") adminTeams.push(teamId);
+  const own = deps.tasksOf(userId);
+  const member = new Set<string>();
+  for (const teamId of new Set(own.map((t) => t.teamId))) if (await deps.roleOf(teamId, userId)) member.add(teamId);
+  return { userId, adminTeams, tasks: own.filter((t) => member.has(t.teamId)) };
+}

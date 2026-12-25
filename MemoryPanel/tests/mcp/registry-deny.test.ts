@@ -46,7 +46,8 @@ function withoutAllowedEchoes(text: string): string {
   return text
     .replaceAll(`No readable team with id ${SECRET_TEAM_ID}.`, '')
     .replaceAll(`No readable wiki or code graph with id ${SECRET_ASSET_ID}.`, '')
-    .replaceAll(`No readable wiki or code graph with id ${SECRET_CODE_GRAPH_ID}.`, '');
+    .replaceAll(`No readable wiki or code graph with id ${SECRET_CODE_GRAPH_ID}.`, '')
+    .replaceAll(`No readable session with id ${SECRET_ASSET_ID}.`, '');
 }
 
 function expectNoLeak(text: string) {
@@ -64,10 +65,11 @@ function expectNoLeak(text: string) {
 }
 
 describe('every registered tool denies a caller outside the team', () => {
-  it('registers whoami, help and the 13 knowledge tools', () => {
+  it('registers whoami, help, the 13 knowledge tools and the 2 session tools', () => {
     expect(TOOL_REGISTRY.map((t) => t.name)).toEqual(expect.arrayContaining(['whoami', 'help']));
     expect(TOOL_REGISTRY.filter((t) => t.group === 'knowledge')).toHaveLength(13);
-    expect(TOOL_REGISTRY).toHaveLength(15);
+    expect(TOOL_REGISTRY.map((t) => t.name)).toEqual(expect.arrayContaining(['session_search', 'session_read']));
+    expect(TOOL_REGISTRY).toHaveLength(17);
   });
 
   const callers: Array<{ label: string; setup: (w: McpHarness['world']) => string }> = [
@@ -92,25 +94,31 @@ describe('every registered tool denies a caller outside the team', () => {
     for (const withTeamId of [false, true]) {
       it(`${caller.label}, ${withTeamId ? 'with' : 'without'} team_id of the secret team`, async () => {
         const key = caller.setup(h.world);
+        const callerId = key.replace('key-', '');
         for (const tool of TOOL_REGISTRY) {
           h.ks.clearCalls();
+          h.world.clearCalls();
           const extra = withTeamId ? { team_id: SECRET_TEAM_ID } : {};
           const builtArgs = argsFor(tool, extra);
           const res = await callTool(h.app, key, tool.name, builtArgs);
           expect(res.status, tool.name).toBe(200);
           expectNoLeak(res.text);
+          // The session tools ask Core for the caller, and for nobody else.
+          for (const c of h.world.calls.filter((c) => c.action.startsWith('/v1/devices/'))) expect(c.body.acting_user_id, tool.name).toBe(callerId);
           // The fake knowledge service answers any id, so a data call that reaches it means the gate let the caller in.
           // Only `code_status` may probe `codeGraphGet`: it lets the owner of a graph that has no asset row read the status.
           const allowed = tool.name === 'code_status' ? ['codeGraphGet'] : [];
           expect(h.ks.calls.filter((c) => !allowed.includes(c.method)), tool.name).toEqual([]);
           // A foreign team id (help aside) or a secret asset id must be refused, with the fixed not-readable message only.
           const hasSecretAssetId = Object.keys(builtArgs).some((k) => k !== 'team_id' && k.endsWith('_id'));
-          if (hasSecretAssetId || (withTeamId && tool.name !== 'help')) {
+          // A search refuses no id: it answers with the rows that the caller may read, here none.
+          if ((hasSecretAssetId && tool.name !== 'session_search') || (withTeamId && tool.name !== 'help')) {
             expect(res.isError, tool.name).toBe(true);
             expect([
               `No readable team with id ${SECRET_TEAM_ID}.`,
               `No readable wiki or code graph with id ${SECRET_ASSET_ID}.`,
               `No readable wiki or code graph with id ${SECRET_CODE_GRAPH_ID}.`,
+              `No readable session with id ${SECRET_ASSET_ID}.`,
             ], tool.name).toContain(res.text);
           }
         }

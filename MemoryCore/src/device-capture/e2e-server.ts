@@ -1,8 +1,9 @@
 /**
  * End-to-end harness: the capture side of Core on its own port, for a run on a test machine. Real pieces: the metadata store
  * with real users and a device key, the device gateway, the capture service and its plain history, and the real SQLite L0 store
- * that extraction reads. Not in it: the rest of the gateway (search, LLM calls). `/_e2e/*` routes read the L0 store and move
- * the clock of the staged-part cleanup; they exist only in this file.
+ * that extraction reads, and the metadata routes that the Panel calls. Not in it: the rest of the gateway (search, LLM calls).
+ * `/_e2e/*` routes read the L0 store, move the clock of the staged-part cleanup and add people and turns; they exist only in
+ * this file.
  *
  *   npx tsx src/device-capture/e2e-server.ts <work dir>      (writes <work dir>/core.json with the port and the keys)
  */
@@ -21,9 +22,11 @@ import { DeviceLoginStore } from "../device-logins/store.js";
 import { testConfig } from "../device-logins/test-fixtures.js";
 import { MetadataService } from "../metadata/service/metadata-service.js";
 import { createIdentityResolver } from "./identity.js";
+import { handleV3MetaRoute } from "../metadata/router/v3-meta-router.js";
 import { SqliteMetadataStore } from "../metadata/store/sqlite-adapter.js";
 import { DeviceCaptureService } from "./service.js";
 import { DeviceCaptureStore, captureDbPath } from "./store.js";
+import { claudeExchangeRows } from "./test-support.js";
 
 const work = process.argv[2];
 if (!work) throw new Error("usage: e2e-server.ts <work dir>");
@@ -117,12 +120,45 @@ const server = http.createServer((req, res) => {
         const bound = await meta.bindSessionForCaller({ session_id: String(body.session_id), task_id: task }, { token: "e2e", userId: identity.userId, isAdmin: false, isSystemAdmin: false });
         return send(res, 200, { task, session: bound.session_id });
       }
+      // A second person of the harness: `role` "admin" or "member" joins the team; "system_admin" joins nothing.
+      if (url === "/_e2e/person") {
+        const username = String(body.username);
+        const user = await metaStore.createUser({ auth_provider: "local", external_id: username, username, user_type: body.role === "system_admin" ? "system_admin" : undefined });
+        if (body.role === "admin" || body.role === "member") await metaStore.addTeamMember({ team_id: identity.team, user_id: user.user_id, role: body.role });
+        const deviceKey = await (meta as unknown as { createUserKey(u: string, i: object, admin?: boolean): ReturnType<MetadataService["createUserKey"]> }).createUserKey(user.user_id, { name: `paseo:${username}`, kind: "device" }, true);
+        return send(res, 200, { userId: user.user_id, userKey: (await metaStore.getDefaultUserKey(user.user_id))!.key_value, deviceKey: deviceKey.key_value });
+      }
+      // One complete turn of a person in the team, on one of the two seeded tasks or on none.
+      if (url === "/_e2e/turn") {
+        const userId = String(body.userId);
+        const turnId = String(body.turnId);
+        const agent = `ag-${turnId}`;
+        const ended = Date.now() - 1000;
+        await capture.ingest({ deviceId: `dev-${userId}`, userId }, {
+          batch_id: `b-${turnId}`, stream_id: `s-${turnId}`, from_seq: 1, to_seq: 3,
+          rows: claudeExchangeRows(1, agent, String(body.prompt), String(body.answer), ended),
+          turns: [{ turn_id: turnId, session_id: String(body.sessionId), tool: "claude", key: { agent }, end_seq: 3, ended_at: ended, injected: null }],
+        });
+        await capture.settle();
+        const stored = captureStore.turnsOf(userId, 1, 0, { turnId })[0]!;
+        captureStore.setTaskAndTeam(stored, identity.tasks[Number(body.task)] ?? null, identity.team);
+        return send(res, 200, { ok: true });
+      }
       if (url === "/_e2e/counts") return send(res, 200, { ...captureStore.counts(), l0: Number(await memory.countL0Exact?.()) });
       if (url === "/_e2e/clock") {
         offsetMs = Number(body.offset_days) * 86_400_000;
         return send(res, 200, { ok: true });
       }
       if (url === "/_e2e/retention") return send(res, 200, await capture.runRetention());
+      if (url.startsWith("/v3/meta/")) {
+        if (req.headers.authorization !== BEARER) return send(res, 401, { code: 401, message: "unauthorized" });
+        const handled = await handleV3MetaRoute(req, res, url, req.method ?? "", async <T>() => body as T, send, {
+          getMetadataService: () => meta,
+          logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
+          getSupportedAgents: () => [],
+        });
+        if (handled) return;
+      }
       if (url.startsWith("/v1/devices/") && req.method === "POST") return void (await gateway.handleHttp(req, res, body, send));
       res.writeHead(404).end();
     })().catch((e: Error) => send(res, 500, { error: e.message }));

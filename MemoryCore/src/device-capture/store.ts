@@ -15,7 +15,7 @@ import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { gunzip, gunzipSync, gzip, gzipSync } from "node:zlib";
 import { buildProjectIdentity } from "./project-identity.js";
-import { READ_ALL, type ReadScope } from "./read-access.js";
+import { READ_ALL, type ReadScope, type ViewerScope } from "./read-access.js";
 import { openRow, packSessionRow } from "./row-form.js";
 import { copyRows, deleteRows, Step, type Range } from "./stepped-copy.js";
 import type { SkillLoad, SkillLoadHow } from "./skill-loads.js";
@@ -389,6 +389,62 @@ function scopeCondition(scope: ReadScope): { sql: string; args: string[] } {
   if (scope.teams.length > 0) (parts.push(`team_id IN (${marks(scope.teams.length)})`), args.push(...scope.teams));
   if (scope.task && scope.task.teams.length > 0) (parts.push(`(task_id = ? AND team_id IN (${marks(scope.task.teams.length)}))`), args.push(scope.task.id, ...scope.task.teams));
   return parts.length > 0 ? { sql: `(${parts.join(" OR ")})`, args } : { sql: "1 = 0", args };
+}
+
+/**
+ * The conditions that open turns of one owner to a viewer, narrowed to a team or a task. No turn matches two of them, so
+ * nothing counts twice. Each names the index that bounds it.
+ */
+function ownerParts(ownerId: string, scope: ViewerScope, teamId?: string, taskId?: string): { where: string; args: string[]; index: string }[] {
+  type Condition = [string, string[]];
+  const part = (byTask: boolean, ...conditions: Condition[]) => ({
+    where: ["user_id = ?", ...conditions.map(([sql]) => sql)].join(" AND "),
+    args: [ownerId, ...conditions.flatMap(([, args]) => args)],
+    index: byTask ? "device_capture_turns_user_task" : "device_capture_turns_user_team",
+  });
+  const onTask: Condition[] = taskId ? [["task_id = ?", [taskId]]] : [];
+  if (ownerId === scope.userId) return [part(!!taskId, ...(teamId ? [["team_id = ?", [teamId]] as Condition] : []), ...onTask)];
+  const parts: ReturnType<typeof part>[] = [];
+  const admin = scope.adminTeams.filter((t) => !teamId || t === teamId);
+  if (admin.length > 0) parts.push(part(!!taskId, [`team_id IN (${marks(admin.length)})`, admin], ...onTask));
+  // A team that the viewer administers is open as a whole already.
+  const tasks = scope.tasks.filter((t) => !scope.adminTeams.includes(t.teamId) && (!teamId || t.teamId === teamId) && (!taskId || t.id === taskId));
+  for (const team of new Set(tasks.map((t) => t.teamId))) {
+    const ids = tasks.filter((t) => t.teamId === team).map((t) => t.id);
+    parts.push(part(true, [`task_id IN (${marks(ids.length)})`, ids], ["team_id = ?", [team]]));
+  }
+  return parts;
+}
+
+/** Which of a viewer's turns of one owner a read takes. */
+export interface ScopedFilter {
+  sessionId?: string;
+  /** A part of the session id, as plain characters. */
+  sessionContains?: string;
+  teamId?: string;
+  taskId?: string;
+  /** Only turns that ended at or before this time. */
+  endedBy?: number;
+  /** Only turns at or after this position in the newest-first order. */
+  from?: TurnPosition;
+}
+
+/** A position in the newest-first order of turns. */
+export interface TurnPosition {
+  ended_at: number;
+  stream_id: string;
+  turn_id: string;
+}
+
+/** One session of one owner, counted over the turns that the viewer may read. */
+export interface SessionSummary {
+  session_id: string;
+  tool: string;
+  team_ids: string[];
+  task_ids: string[];
+  first_at: number;
+  last_at: number;
+  turns: number;
 }
 
 /** A turn that a write made complete, or opened again. */
@@ -2058,6 +2114,54 @@ export class DeviceCaptureStore {
     const q = this.turnSelect(`user_id = ?${taskId ? " AND task_id = ?" : ""} AND team_id IS NOT NULL`, taskId ? [userId, taskId] : [userId], { columns: "team_id" });
     const rows = this.db.prepare(`SELECT DISTINCT team_id FROM (${q.sql})`).all(...q.args);
     return (rows as { team_id: string }[]).map((r) => r.team_id);
+  }
+
+  /** Every user who has a turn. It seeks the next user in each file, so its cost grows with the users and not with the turns. */
+  ownerIds(): string[] {
+    const ids = new Set<string>();
+    for (const f of this.files()) {
+      const next = (after: string) => `SELECT user_id FROM ${f}.device_capture_turns INDEXED BY device_capture_turns_user_team WHERE user_id > ${after} ORDER BY user_id LIMIT 1`;
+      const rows = this.db.prepare(`WITH RECURSIVE o(u) AS (SELECT (${next("''")}) UNION ALL SELECT (${next("o.u")}) FROM o WHERE o.u IS NOT NULL) SELECT u FROM o WHERE u IS NOT NULL`).all();
+      for (const r of rows as { u: string }[]) ids.add(r.u);
+    }
+    return [...ids];
+  }
+
+  /** The (task, team) pairs of the user's own complete turns that have both. */
+  tasksOf(userId: string): { id: string; teamId: string }[] {
+    const q = this.turnSelect("user_id = ? AND task_id IS NOT NULL AND team_id IS NOT NULL AND complete = 1", [userId], { columns: "task_id, team_id", index: "device_capture_turns_user_task" });
+    const rows = this.db.prepare(`SELECT DISTINCT task_id, team_id FROM (${q.sql})`).all(...q.args) as { task_id: string; team_id: string }[];
+    return rows.map((r) => ({ id: r.task_id, teamId: r.team_id }));
+  }
+
+  /** The complete turns of one owner that the viewer may read; null when the scope opens none of them. */
+  private scopedSelect(ownerId: string, scope: ViewerScope, f: ScopedFilter, columns: string): { sql: string; args: (string | number | null)[] } | null {
+    const where = ["complete = 1"];
+    const args: (string | number)[] = [];
+    if (f.sessionId !== undefined) (where.push("session_id = ?"), args.push(f.sessionId));
+    if (f.sessionContains !== undefined) (where.push("instr(session_id, ?) > 0"), args.push(f.sessionContains));
+    if (f.endedBy !== undefined) (where.push("ended_at <= ?"), args.push(f.endedBy));
+    if (f.from) (where.push("(ended_at, stream_id, turn_id) <= (?, ?, ?)"), args.push(f.from.ended_at, f.from.stream_id, f.from.turn_id));
+    const parts = ownerParts(ownerId, scope, f.teamId, f.taskId).map((p) => this.turnSelect(`${p.where} AND ${where.join(" AND ")}`, [...p.args, ...args], { columns, index: p.index }));
+    return parts.length > 0 ? { sql: parts.map((p) => p.sql).join(" UNION ALL "), args: parts.flatMap((p) => p.args) } : null;
+  }
+
+  /** One row for each session of the owner that has a turn the viewer may read. */
+  sessionsOf(ownerId: string, scope: ViewerScope, filter: ScopedFilter): SessionSummary[] {
+    const q = this.scopedSelect(ownerId, scope, filter, "session_id, tool, ended_at, team_id, task_id");
+    if (!q) return [];
+    const rows = this.db
+      .prepare(`SELECT session_id, MAX(tool) AS tool, MIN(ended_at) AS first_at, MAX(ended_at) AS last_at, COUNT(*) AS turns, json_group_array(DISTINCT team_id) AS teams, json_group_array(DISTINCT task_id) AS tasks FROM (${q.sql}) GROUP BY session_id`)
+      .all(...q.args) as { session_id: string; tool: string; first_at: number; last_at: number; turns: number; teams: string; tasks: string }[];
+    const ids = (json: string) => (JSON.parse(json) as (string | null)[]).filter((v): v is string => v !== null).sort();
+    return rows.map((r) => ({ session_id: r.session_id, tool: r.tool, team_ids: ids(r.teams), task_ids: ids(r.tasks), first_at: Number(r.first_at), last_at: Number(r.last_at), turns: Number(r.turns) }));
+  }
+
+  /** The turns of the owner that the viewer may read, newest first. */
+  scopedTurns(ownerId: string, scope: ViewerScope, filter: ScopedFilter, limit: number): TurnRecord[] {
+    const q = this.scopedSelect(ownerId, scope, filter, TURN_COLUMNS);
+    if (!q) return [];
+    return (this.db.prepare(`${q.sql} ORDER BY ended_at DESC, stream_id DESC, turn_id DESC LIMIT ?`).all(...q.args, limit) as Record<string, unknown>[]).map((r) => this.turnOf(r));
   }
 
   /** The rows of a turn of this owner; none for a turn of another owner or a turn that was not recorded. */

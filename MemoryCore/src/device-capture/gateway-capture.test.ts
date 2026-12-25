@@ -17,8 +17,10 @@ describe("history routes", () => {
   it("a device key cannot read history, and a user key needs the gateway token", async () => {
     const h = await setup();
     await h.capture.ingest({ deviceId: h.devices.a1, userId: h.userA }, batch("b1"));
-    expect((await h.api(h.keys.a1.key_value, "/v1/devices/history", { limit: 10 })).status).toBe(403);
-    expect((await h.api(h.keys.aDefault.key_value, "/v1/devices/history", {}, { authorization: "" })).status).toBe(401);
+    for (const route of ["history", "history-sessions", "history-session"]) {
+      expect((await h.api(h.keys.a1.key_value, `/v1/devices/${route}`, { limit: 10, session_id: "sess-1" })).status, route).toBe(403);
+      expect((await h.api(h.keys.aDefault.key_value, `/v1/devices/${route}`, { session_id: "sess-1" }, { authorization: "" })).status, route).toBe(401);
+    }
   });
 
   it("tells the oldest stored turn of the owner", async () => {

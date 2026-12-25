@@ -151,3 +151,45 @@ describe("the statements on the history file", () => {
     expect(ms).toBeLessThan(5_000);
   });
 });
+
+describe("the statements of the reads over all owners", () => {
+  it("never scan the turns or the items, in either file", async () => {
+    const h = make();
+    h.open(false);
+    await h.send(batch(exchanges(1), [mark("t1", 3)]));
+    h.open(true);
+    await h.send(batch(exchanges(4), [mark("t2", 6)]));
+    await h.drain();
+    h.now = T0 * 2;
+    // The viewer has a task in team-2; another owner has turns that the admin rule and the task rule reach.
+    for (const file of [h.old, h.sessions]) {
+      const db = new DatabaseSync(file);
+      db.exec("UPDATE device_capture_turns SET team_id = 'team-2', task_id = 'task-1'");
+      db.exec(`INSERT INTO device_capture_turns (device_id, stream_id, turn_id, user_id, session_id, tool, end_seq, ended_at, complete, team_id, task_id)
+        SELECT device_id, stream_id, 'b-' || turn_id, 'user-b', session_id, tool, end_seq, ended_at, 1, 'team-2', 'task-1' FROM device_capture_turns`);
+      db.close();
+    }
+    const seen = record(h);
+    const roles: Record<string, "admin" | "member"> = { "team-1": "admin", "team-2": "member" };
+    const deps = { teamsOf: async () => Object.keys(roles), roleOf: async (teamId: string) => roles[teamId] ?? null, usernameOf: async (id: string) => id };
+    const list = (q: object) => h.service.sessionsFor(DEV.userId, deps, { limit: 1, ...q });
+    const first = await list({});
+    expect(first.next).not.toBeNull();
+    for (const q of [{ after: first.next! }, { sessionContains: "sess" }, { user: "user-b" }, { teamId: "team-1" }, { teamId: "team-2" }, { taskId: "task-1" }, { teamId: "team-2", taskId: "task-1" }]) await list(q);
+    const page = await h.service.sessionFor(DEV.userId, deps, { sessionId: "session-1", user: "user-b", limit: 1 });
+    expect(page).toMatchObject({ status: "ok" });
+    await h.service.sessionFor(DEV.userId, deps, { sessionId: "session-1", user: "user-b", limit: 1, from: (page as { next: { ended_at: number; stream_id: string; turn_id: string } }).next });
+
+    const read = [...seen].filter((sql) => /device_capture_(turns|items)/.test(sql) && /^\s*(SELECT|WITH)/i.test(sql));
+    expect(read.some((sql) => /\bother\.device_capture_turns/.test(sql))).toBe(true);
+    expect(read.some((sql) => /\bmain\.device_capture_turns/.test(sql))).toBe(true);
+    expect(read.some((sql) => /device_capture_turns_user_team/.test(sql))).toBe(true);
+    expect(read.some((sql) => /device_capture_turns_user_task/.test(sql))).toBe(true);
+    const db = h.store.connection();
+    const plans = read.flatMap((sql) => (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...Array<number>(sql.split("?").length - 1).fill(1)) as { detail: string }[]).map((p) => `${p.detail} <- ${sql.replace(/\s+/g, " ").slice(0, 120)}`));
+    // A walk is allowed only over a result set: a subquery, or the recursive table `o` of the owners.
+    expect(plans.filter((line) => /^SCAN (?!\(subquery|o\b|CONSTANT ROW)/.test(line))).toEqual([]);
+    // Every search names the user, or the whole key of one turn.
+    expect(plans.filter((line) => /^SEARCH (t|c|device_capture)\b/.test(line) && !/\(user_id[=>]\?|device_id=\? AND stream_id=\? AND turn_id=\?/.test(line))).toEqual([]);
+  });
+});

@@ -19,7 +19,7 @@ describe('tools/list size', () => {
     const key = h.world.addUser('ann');
     const res = await rpc(h.app, key, 'tools/list');
     const body = (await res.json()) as { result: { tools: unknown[] } };
-    expect(body.result.tools).toHaveLength(15);
+    expect(body.result.tools).toHaveLength(17);
     const size = JSON.stringify(body.result).length;
     console.info(`tools/list result: ${size} characters, ${body.result.tools.length} tools`);
     expect(size).toBeLessThanOrEqual(MAX_TOOL_LIST_CHARS);

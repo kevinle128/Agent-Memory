@@ -29,7 +29,7 @@ const PERSONA_USER: Record<BankEntry['persona'], string> = {
   admin: 'adm',
 };
 
-const NOT_READABLE = /^No readable (team|wiki or code graph) with id /;
+const NOT_READABLE = /^No readable (team|wiki or code graph|session) with id /;
 
 let h: McpHarness;
 beforeEach(async () => {
