@@ -81,6 +81,7 @@ describe("stored paths that must never be written", () => {
     };
     const r = await replayTurn({ source: s, turnId: "t1", into: intoDir() });
     expect(r.match).toBeNull();
+    expect(r.treeHash).toBeUndefined();
     expect(r.warnings.join()).toContain("version 99");
   });
 

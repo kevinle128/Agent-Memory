@@ -17,7 +17,8 @@ const EMPTY_TREES = new Set(["4b825dc642cb6eb9a060e54bf8d69288fbee4904", "6ef19b
 
 export interface ReplayResult {
   into: string;
-  treeHash: string;
+  /** The hash of the rebuilt files; undefined when the recorded hash has a version this tool cannot compute. */
+  treeHash: string | undefined;
   /** The hash the plugin recorded for the turn; undefined when the turn has none. */
   expected: string | undefined;
   /** null when there is nothing to compare with. */
@@ -373,8 +374,9 @@ async function replay(o: ReplayOptions & { limit: number; free: FreeSpace }): Pr
     const version = found[0]!.changes?.tree_hash_version ?? 1;
     const comparable = version === 1 || version === 2;
     if (!comparable) warnings.push(`the recorded hash has version ${version}, which this tool cannot compute, so the rebuilt files are not checked`);
+    if (!comparable) return { into: root, treeHash: undefined, expected: undefined, match: null, warnings };
     const hash = await (version === 1 ? treeHash : treeHashV2)(root, Object.keys(last.submodules));
-    const expected = comparable ? found[0]!.treeHash : undefined;
+    const expected = found[0]!.treeHash;
     return { into: root, treeHash: hash, expected, match: expected === undefined ? null : expected === hash, warnings };
   } catch (e) {
     if (root) await emptyDir(root);
