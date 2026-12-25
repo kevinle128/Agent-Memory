@@ -32,8 +32,9 @@ and have their own memory and loadout.
 This MCP server is read-only. It answers from the data of the teams you are an active member of.
 It never changes data.
 
-It also reads recorded agent sessions: \`session_search\` finds them and \`session_read\` shows their
-messages and tool calls (see topic \`access\`).
+It also reads recorded agent sessions (see topic \`access\`): \`session_search\` finds them and
+\`session_read\` reads one, overview first: the messages, and one line for each tool call. Then open
+only what you need with \`turn\`, or one item with \`turn\` and \`item\`.
 
 Start with:
 - \`whoami\`: your user, your teams, your role in each team.

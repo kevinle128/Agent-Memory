@@ -1,5 +1,6 @@
 /**
- * A stored turn as text, and the cursor that reads it in pages. Nothing is shortened: a long turn goes on on the next page.
+ * A stored turn as text, whole or as an overview, and the cursor that reads it in pages. A long text goes on on the next
+ * page. The overview shortens only what it can name: each such part has its real size and the id that opens it whole.
  */
 import { createHash } from 'node:crypto';
 
@@ -13,22 +14,36 @@ export interface SessionTurn {
   items: Array<Record<string, unknown>>;
 }
 
-/** Where the next page starts: the key of a turn, the characters of its text already given, and the hash of that text. */
-export interface ReadCursor {
+/** A turn of one session of one person: what a handle names. */
+export interface TurnHandle {
   session_id: string;
   user_id: string;
   ended_at: number;
   stream_id: string;
   turn_id: string;
+}
+
+/**
+ * Where the next page starts: the view, the key of a turn, the characters of its text already given, and the hash of that
+ * text.
+ */
+export interface ReadCursor extends TurnHandle {
+  view: 'overview' | 'turn' | 'item';
+  item?: string;
   position: number;
   hash: string;
 }
+
+/** The longest message or error text that an overview shows whole. */
+const OVERVIEW_TEXT_CHARS = 4_000;
+/** What an overview shows of the arguments and of the error of a tool call. */
+const OVERVIEW_CALL_CHARS = 200;
 
 export function iso(time: unknown): string {
   return typeof time === 'number' && Number.isFinite(time) ? new Date(time).toISOString() : 'unknown time';
 }
 
-function itemText(item: Record<string, unknown>): string {
+export function itemText(item: Record<string, unknown>): string {
   const head = `[${iso(item.ts)}] ${String(item.type)}`;
   switch (item.type) {
     case 'user_message':
@@ -51,14 +66,70 @@ function itemText(item: Record<string, unknown>): string {
   }
 }
 
-/** One turn, its items in time order, with an empty line after it. */
-export function turnText(turn: SessionTurn): string {
-  const lines = [`=== turn ${turn.turn_id}, ${iso(turn.ended_at)}, task ${turn.task_id ?? 'none'}`];
+const count = (n: number) => n.toLocaleString('en-US');
+
+/** The start of a part of a tool call on one line, with its real size when not all of it shows. */
+function callPart(label: string, text: string): string {
+  const start = fitting(text, 0, OVERVIEW_CALL_CHARS);
+  const size = start.length < text.length ? ` (first ${count(start.length)} of ${count(text.length)} characters)` : '';
+  return `${label}${size}: ${start.replace(/[\r\n]+/g, ' ')}`;
+}
+
+/** One item of an overview. The caller can open it by its id, so an item without one is shown whole. */
+function overviewItem(item: Record<string, unknown>, id: string): string {
+  const head = `[${iso(item.ts)}] ${String(item.type)}`;
+  switch (item.type) {
+    case 'user_message':
+    case 'assistant_message':
+    case 'error': {
+      const text = String(item.text);
+      if (text.length <= OVERVIEW_TEXT_CHARS) return itemText(item);
+      const start = fitting(text, 0, OVERVIEW_TEXT_CHARS);
+      return `${itemText({ ...item, text: start })}\n(${count(start.length)} of ${count(text.length)} characters; open item ${id})`;
+    }
+    case 'tool_call': {
+      const parts = [`${head} ${String(item.name)} (${String(item.status)})`, `item ${id}`, callPart('args', JSON.stringify(item.args ?? null))];
+      if (item.result !== undefined) parts.push(`result ${count(String(item.result).length)} characters`);
+      if (item.error !== undefined) parts.push(callPart('error', String(item.error)));
+      return parts.join(', ');
+    }
+    default:
+      return `${head}, item ${id}, ${count(JSON.stringify(item).length)} characters`;
+  }
+}
+
+/** The items of an overview, then one line that counts the reasoning and system text that it leaves out. */
+function overviewItems(items: SessionTurn['items']): string[] {
+  const hidden: Record<string, { items: number; chars: number }> = {};
+  const lines: string[] = [];
+  for (const item of items) {
+    const id = typeof item.id === 'string' && item.id ? item.id : null;
+    if (!id) lines.push(itemText(item));
+    else if (item.type === 'reasoning' || item.type === 'system_message') {
+      const sum = (hidden[item.type] ??= { items: 0, chars: 0 });
+      sum.items += 1;
+      sum.chars += String(item.text).length;
+    } else lines.push(overviewItem(item, id));
+  }
+  const sums = Object.entries(hidden).map(([type, sum]) => `${type}: ${count(sum.items)}, ${count(sum.chars)} characters`);
+  if (sums.length > 0) lines.push(`(${sums.join('; ')}; open the turn to read them)`);
+  return lines;
+}
+
+/** One turn under its start line, with an empty line after it. */
+function turnBlock(turn: SessionTurn, mark: string, content: (items: SessionTurn['items']) => string[]): string {
+  const lines = [`=== turn ${turn.turn_id}, ${iso(turn.ended_at)}, task ${turn.task_id ?? 'none'}${mark}`];
   if (!turn.recorded) lines.push('(the content of this turn was not recorded)');
   else if (turn.items.length === 0) lines.push('(no content is stored for this turn now)');
-  else lines.push(...turn.items.map(itemText));
+  else lines.push(...content(turn.items));
   return `${lines.join('\n')}\n\n`;
 }
+
+/** One turn, its items whole and in time order. */
+export const turnText = (turn: SessionTurn): string => turnBlock(turn, '', (items) => items.map(itemText));
+
+/** One turn in short, with the handle that opens it. */
+export const turnOverview = (turn: SessionTurn, handle: string): string => turnBlock(turn, `, turn "${handle}"`, overviewItems);
 
 export function textHash(text: string): string {
   return createHash('sha256').update(text).digest('hex');
@@ -83,6 +154,16 @@ export function decodeCursor(cursor: string, numbers: string[], texts: string[])
   const o = value as Record<string, unknown>;
   const whole = (v: unknown) => Number.isSafeInteger(v) && (v as number) >= 0;
   return numbers.every((k) => whole(o[k])) && texts.every((k) => typeof o[k] === 'string') ? o : null;
+}
+
+/** The handle of a turn: what `session_read` needs to read that turn again. */
+export function encodeHandle(sessionId: string, userId: string, turn: SessionTurn): string {
+  const handle: TurnHandle = { session_id: sessionId, user_id: userId, ended_at: turn.ended_at, stream_id: turn.stream_id, turn_id: turn.turn_id };
+  return encodeCursor(handle);
+}
+
+export function decodeHandle(handle: string): TurnHandle | null {
+  return decodeCursor(handle, ['ended_at'], ['session_id', 'user_id', 'stream_id', 'turn_id']) as TurnHandle | null;
 }
 
 /**

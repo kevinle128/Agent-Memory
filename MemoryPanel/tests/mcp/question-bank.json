@@ -440,5 +440,22 @@
     "absent": [
       "=== turn"
     ]
+  },
+  {
+    "id": "member-long-session",
+    "persona": "member",
+    "question": "How do I read a long recorded session without reading all of it?",
+    "calls": [
+      {
+        "tool": "help",
+        "args": {
+          "topic": "overview"
+        }
+      }
+    ],
+    "facts": [
+      "overview first",
+      "`turn` and `item`"
+    ]
   }
 ]
