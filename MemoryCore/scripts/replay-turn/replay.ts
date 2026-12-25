@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { ensureDirs, patchPaths, safeRel, under } from "./guard.js";
 import { checkAbort, git, gitText, ReplayError, withSignal } from "./git.js";
 import { readValue, streamValue, type CapturedTurn, type Changes, type Checkpoint, type RepoCheckpoint, type ReplaySource, type Untracked } from "./source.js";
-import { treeHash } from "./tree-hash.js";
+import { treeHash, treeHashV2 } from "./tree-hash.js";
 import { ensureCommit, folderSize, freeSpace as realFreeSpace, GIB, human, openRepo, type FreeSpace, type Repo } from "./clone.js";
 
 /**
@@ -369,8 +369,12 @@ async function replay(o: ReplayOptions & { limit: number; free: FreeSpace }): Pr
       for (const u of r.untracked) await writeUntracked(root, r.path, u, changes.turnId, src, known);
     }
 
-    const hash = await treeHash(root, Object.keys(last.submodules));
-    const expected = found[0]!.treeHash;
+    // The hash belongs to the newest state, and so does the version it was made with. One this tool does not know cannot be compared.
+    const version = found[0]!.changes?.tree_hash_version ?? 1;
+    const comparable = version === 1 || version === 2;
+    if (!comparable) warnings.push(`the recorded hash has version ${version}, which this tool cannot compute, so the rebuilt files are not checked`);
+    const hash = await (version === 1 ? treeHash : treeHashV2)(root, Object.keys(last.submodules));
+    const expected = comparable ? found[0]!.treeHash : undefined;
     return { into: root, treeHash: hash, expected, match: expected === undefined ? null : expected === hash, warnings };
   } catch (e) {
     if (root) await emptyDir(root);

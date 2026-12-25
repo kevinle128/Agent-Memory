@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { join, relative } from "node:path";
-import { treeHash } from "./tree-hash.js";
+import { treeHash, treeHashV2 } from "./tree-hash.js";
 
 /**
  * Test double of the plugin's git snapshot: it writes the records the plugin writes (checkpoint with anchor and patches, changes with
@@ -52,7 +52,7 @@ const CHUNK = 192 * 1024;
 
 export class Pane {
   state: PaneState | undefined;
-  /** `initialized` false imitates a plugin that does not record which submodules were initialised. */
+  /** `initialized` false imitates an older plugin: it does not record which submodules were initialised, and sends the version 1 hash. */
   constructor(
     readonly cwd: string,
     readonly id: string,
@@ -141,6 +141,6 @@ export class Pane {
     const digest = sha(JSON.stringify(keys));
     if (!moved && digest === prev!.changes) return null;
     this.state = { repos: heads, subs, changes: digest, init };
-    return { content: { ...(checkpoint ? { checkpoint } : {}), changes: { repos: changed } }, blobs: this.blobs, treeHash: await treeHash(repos[0]!.dir, Object.keys(subs)) };
+    return { content: { ...(checkpoint ? { checkpoint } : {}), changes: { ...(this.initialized ? { tree_hash_version: 2 } : {}), repos: changed } }, blobs: this.blobs, treeHash: await (this.initialized ? treeHashV2 : treeHash)(repos[0]!.dir, Object.keys(subs)) };
   }
 }

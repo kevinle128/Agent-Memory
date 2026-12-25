@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { bare, coreStore, git, gitOk, sandbox, write, type Sandbox } from "./harness.js";
 import { replayTurn, resolveUrl } from "./replay.js";
 import { Pane } from "./snapshot-double.js";
-import { treeHash } from "./tree-hash.js";
+import { treeHash, treeHashV2 } from "./tree-hash.js";
 import { READ_ALL } from "../../src/device-capture/read-access.js";
 
 /**
@@ -373,8 +373,9 @@ describe("tree hash", () => {
     write(join(ws, "empty"), "");
     write(join(ws, "ignored/z"), "z");
     write(join(ws, "a.txt"), "edited\n");
-    // Computed by the plugin's own snapshot code (server/capture-git.ts of the plugin release that sends it) on this workspace.
+    // Computed by the plugin's own snapshot code (server/capture-git.ts of the plugin release that sends each version) on this workspace.
     expect(await treeHash(ws, [])).toBe("810b07f9e13f9989e5eefd2d40ecf816027780a53cb5816476c3c0b9b1cc5fb2");
+    expect(await treeHashV2(ws, [])).toBe("f6d1ab86030b4f6d5080db8869eba25b0cdaf56a7dfba5a6feab147f8d47761b");
   });
 });
 
