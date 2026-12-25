@@ -10,7 +10,7 @@
  */
 
 import { SkillResourceError } from "../core/skill/skill-resource-store.js";
-import { SkillSyncError } from "../core/skill/skill-sync.js";
+import { SkillSyncError, type SyncedSkillFolderView, type SyncedSkillView } from "../core/skill/skill-sync.js";
 import { TeamCatalogError } from "../core/skill/team-catalog.js";
 import { obsLogger } from "../core/report/obs-logger.js";
 import {
@@ -28,6 +28,10 @@ import { errorEnvelope, successEnvelope } from "./v2-router.js";
 import type { ApiResponseEnvelope, V2AuthContext } from "./v2-schemas.js";
 
 const TAG = "[skill-sync]";
+
+type ListedSkill = Omit<SyncedSkillView, "folders"> & {
+  folders: Array<SyncedSkillFolderView & { machine_name: string | null }>;
+};
 
 export async function handleSkillSyncSend(
   body: unknown,
@@ -79,11 +83,41 @@ export async function handleSkillSyncList(
   const { team_id, owner_user_id } = parsed.data;
   try {
     const own = owner_user_id === caller.userId && (await activeCatalogTeamIds(caller.meta, caller.userId)).includes(team_id);
-    if (!own && !(await isActiveTeamAdmin(caller.meta, team_id, caller.userId))) return readRefused(requestId);
+    const admin = !own && (await isActiveTeamAdmin(caller.meta, team_id, caller.userId));
+    if (!own && !admin) return readRefused(requestId);
     const items = await loaded.core.listSyncedSkills({ team_id, user_id: owner_user_id }, syncedCopyAssets(caller.meta));
-    return successEnvelope({ items }, requestId);
+    const names = await readableMachineNames({ own, admin }, caller.meta, parsed.data, auth, requestId, deps);
+    const listed: ListedSkill[] = items.map((item) => ({
+      ...item,
+      folders: item.folders.map((folder) => ({ ...folder, machine_name: names.get(folder.machine_id) ?? null })),
+    }));
+    return successEnvelope({ items: listed }, requestId);
   } catch (e) {
     return syncFailure(e, requestId, deps);
+  }
+}
+
+/**
+ * The owner's machine names by machine id. Only two callers get them: the owner, and a team admin while the owner
+ * is a current member of the team. Empty for all others, and when the names cannot be read, so that the list still
+ * answers.
+ */
+async function readableMachineNames(
+  caller: { own: boolean; admin: boolean },
+  meta: Parameters<typeof isActiveTeamAdmin>[0],
+  { team_id, owner_user_id }: { team_id: string; owner_user_id: string },
+  auth: V2AuthContext,
+  requestId: string,
+  deps: SkillRouterDeps,
+): Promise<ReadonlyMap<string, string>> {
+  const none = new Map<string, string>();
+  try {
+    const allowed = caller.own || (caller.admin && (await meta.getTeamMember(team_id, owner_user_id))?.status === "active");
+    if (!allowed) return none;
+    return deps.listMachineNames?.(auth.serviceId, owner_user_id) ?? none;
+  } catch (e) {
+    deps.logger.warn(`${TAG} machine names not read: ${(e as Error).name} req_id=${requestId}`);
+    return none;
   }
 }
 

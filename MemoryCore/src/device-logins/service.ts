@@ -489,6 +489,11 @@ export class DeviceLoginService {
     return this.registry.isOnline(deviceIdOf(userId, installId), Date.now());
   }
 
+  /** The machine name of each install among the live devices of a Member. A device with no name is left out. */
+  machineNamesOf(userId: string): Map<string, string> {
+    return new Map(this.store.listDevicesOf(userId).filter((d) => d.name).map((d) => [d.installId, d.name]));
+  }
+
   /** A nudge with no data: the plugin then reads its skill copies over HTTP. */
   nudgeSkillCopies(userId: string, installId: string): void {
     this.registry.send(deviceIdOf(userId, installId), { type: "skill-copies" });

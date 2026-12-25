@@ -203,6 +203,8 @@ export interface SkillRouterDeps {
   >;
   /** Optional. Whether the member's plugin on this machine holds the device channel. Absent means offline. */
   isMachineOnline?: (userId: string, machineId: string) => boolean;
+  /** Optional. The machine names of one user by machine id. Empty for an instance that has no device logins. */
+  listMachineNames?: (instanceId: string, userId: string) => ReadonlyMap<string, string>;
   /** Optional. Tells that machine to read its skill copies again. */
   nudgeMachine?: (userId: string, machineId: string) => void;
 }
