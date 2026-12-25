@@ -217,17 +217,31 @@ describe('the text of a turn', () => {
   const at = `[${TIME}]`;
 
   it.each([
-    ['a user message', say('hello'), `${at} user_message\nhello`],
-    ['an assistant message', { type: 'assistant_message', ts: T, text: 'sure' }, `${at} assistant_message\nsure`],
+    ['a user message', say('hello'), `${at} user_message, item s1.0\nhello`],
+    ['an assistant message without an id, with no mark', { type: 'assistant_message', ts: T, text: 'sure' }, `${at} assistant_message\nsure`],
     ['reasoning', { type: 'reasoning', ts: T, text: 'think' }, `${at} reasoning\nthink`],
     ['a system message', { type: 'system_message', ts: T, text: 'rules' }, `${at} system_message\nrules`],
     ['a tool call with result and error', { type: 'tool_call', ts: T, name: 'Bash', status: 'failed', args: { command: 'ls' }, result: 'out\nput', error: 'boom' }, `${at} tool_call Bash (failed)\nargs: {"command":"ls"}\nresult:\nout\nput\nerror:\nboom`],
     ['a tool call with no result', { type: 'tool_call', ts: T, name: 'Read', status: 'pending', args: {} }, `${at} tool_call Read (pending)\nargs: {}\nno result was recorded`],
     ['an error', { type: 'error', ts: T, status: 529, text: 'overloaded' }, `${at} error 529\noverloaded`],
     ['an item of another type', { type: 'image', ts: T, url: 'u' }, `${at} image\n{"type":"image","ts":${T},"url":"u"}`],
+    ['an item with an empty id, with no mark', { id: '', type: 'user_message', ts: T, text: 'hi' }, `${at} user_message\nhi`],
   ])('shows %s', async (_name, item, expected) => {
     coreWith(() => [turn('t1', [item])]);
     expect((await read({ turn: await handleOf('t1') })).text).toBe(`${header}${expected}\n\n`);
+  });
+
+  it.each([
+    ['a user message', { type: 'user_message', text: 'hello' }, 'user_message', 'hello'],
+    ['an assistant message', { type: 'assistant_message', text: 'sure' }, 'assistant_message', 'sure'],
+    ['reasoning', { type: 'reasoning', text: 'think' }, 'reasoning', 'think'],
+    ['a system message', { type: 'system_message', text: 'rules' }, 'system_message', 'rules'],
+    ['a failed tool call', { type: 'tool_call', name: 'Bash', status: 'failed', args: {}, result: 'out', error: 'boom' }, 'tool_call Bash (failed)', 'args: {}\nresult:\nout\nerror:\nboom'],
+    ['an error', { type: 'error', status: 529, text: 'overloaded' }, 'error 529', 'overloaded'],
+    ['an item of another type', { type: 'image' }, 'image', `{"id":"s3.1","type":"image","ts":${T}}`],
+  ])('ends the head line of %s with its id', async (_name, fields, head, body) => {
+    coreWith(() => [turn('t1', [{ id: 's3.1', ...fields, ts: T }])]);
+    expect((await read({ turn: await handleOf('t1') })).text).toBe(`${header}${at} ${head}, item s3.1\n${body}\n\n`);
   });
 
   it.each([
@@ -267,7 +281,7 @@ async function pages(args: Record<string, unknown> = {}): Promise<string[]> {
 describe('pages of session_read', () => {
   // An emoji is two code units; the odd number of letters before them puts every second cut inside a pair.
   const long = `a${'😀'.repeat(50_000)}z`;
-  const full = (id: string, text: string, ended = TIME) => `=== turn ${id}, ${ended}, task task-1\n[${TIME}] user_message\n${text}\n\n`;
+  const full = (id: string, text: string, ended = TIME) => `=== turn ${id}, ${ended}, task task-1\n[${TIME}] user_message, item s1.0\n${text}\n\n`;
 
   it('join to the full text of a turn of 100,000 characters, with no pair split', async () => {
     const calls = coreWith(() => [turn('t0', [say('older')], { ended_at: T - 1000 }), turn('t1', [say(long)])]);
@@ -316,7 +330,7 @@ describe('pages of session_read', () => {
     const { state, next } = await halfRead();
     state.turns = [state.turns[0]!, turn('new', [say(`changed ${long}`)], { ended_at: T + 1000 })];
     const rest = split((await next()).text);
-    expect(rest.body.startsWith(`(this turn changed since the last page and is shown again)\n=== turn new, ${newTime}, task task-1\n[${TIME}] user_message\nchanged a`)).toBe(true);
+    expect(rest.body.startsWith(`(this turn changed since the last page and is shown again)\n=== turn new, ${newTime}, task task-1\n[${TIME}] user_message, item s1.0\nchanged a`)).toBe(true);
   });
 
   it('say that a turn is not there, and show no other turn', async () => {
@@ -522,6 +536,28 @@ describe('opening a turn and an item', () => {
     expect(out.length).toBeGreaterThan(2);
     expect(out.join('')).toBe(`[${TIME}] tool_call Bash (ok)\nargs: {}\nresult:\n${long}`);
     expect(calls.at(-1)!.body).toEqual({ session_id: 's', user: 'ben', from: { ended_at: T, stream_id: 'st', turn_id: 't1' }, limit: 1, acting_user_id: 'ann' });
+  });
+
+  it('opens each id that the whole turn prints', async () => {
+    const at = `[${TIME}]`;
+    const mixed = [
+      { id: 's1.0', type: 'user_message', ts: T, text: 'hello' },
+      { id: 's1.1', type: 'reasoning', ts: T, text: 'think' },
+      { id: 's1.2', type: 'tool_call', ts: T, name: 'Bash', status: 'ok', args: {}, result: 'out' },
+      { id: 's1.3', type: 'error', ts: T, status: 529, text: 'overloaded' },
+    ];
+    coreWith(() => [turn('t1', mixed)]);
+    const handle = await handleOf('t1');
+    const ids = [...(await read({ turn: handle })).text.matchAll(/, item (\S+)$/gm)].map((m) => m[1]);
+    expect(ids).toEqual(mixed.map((item) => item.id));
+    const opened: string[] = [];
+    for (const item of ids) opened.push((await read({ turn: handle, item })).text);
+    expect(opened).toEqual([
+      `${at} user_message\nhello`,
+      `${at} reasoning\nthink`,
+      `${at} tool_call Bash (ok)\nargs: {}\nresult:\nout`,
+      `${at} error 529\noverloaded`,
+    ]);
   });
 
   it('refuses an item without turn, and an item that the turn does not hold', async () => {
