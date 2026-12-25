@@ -14,7 +14,7 @@
 import { z } from "zod";
 import { LOCAL_SKILL_HARNESSES, LOCAL_SKILL_SOURCES, localSkillNameError, relativeSkillPathError } from "../core/skill/local-skill-inventory.js";
 import { usageEventIdError, usageSkillNameError } from "../core/skill/local-skill-usage.js";
-import { teamCatalogNameError } from "../core/skill/team-catalog.js";
+import { TEAM_CATALOG_UPLOAD_PART_MAX_CHARS, teamCatalogNameError } from "../core/skill/team-catalog.js";
 import {
   SKILL_COPY_CLOSE_RESULTS,
   SKILL_COPY_MAX_FILES,
@@ -596,6 +596,28 @@ export const teamCatalogGetSchema = teamCatalogDeleteSchema;
 
 const teamCatalogRequestIdSchema = z.string().regex(/^tcreq-[0-9A-Za-z]{12}$/, "request_id is not valid");
 
+const sha256HexSchema = z.string().regex(/^[0-9a-fA-F]{64}$/, "must be 64 hex characters");
+
+/** Names one package zip that arrives in parts: `size` is the length of its base64 text, `sha256` the hash of its bytes. */
+const teamCatalogUploadRefShape = {
+  upload_id: sha256HexSchema,
+  total: z.number().int().min(1),
+  size: z.number().int().min(1),
+  sha256: sha256HexSchema,
+};
+
+export const teamCatalogRequestUploadPartSchema = teamCatalogDeleteSchema
+  .omit({ kind: true })
+  .extend({
+    ...teamCatalogUploadRefShape,
+    index: z.number().int().min(0),
+    /** One slice of the base64 text of the zip. A call without it only asks which parts the server holds. */
+    data: z.string().min(1).max(TEAM_CATALOG_UPLOAD_PART_MAX_CHARS)
+      .regex(/^[A-Za-z0-9+/=]+$/, "data must be base64 text").optional(),
+  })
+  .strict()
+  .refine((value) => value.index < value.total, { message: "index must be below total" });
+
 export const teamCatalogRequestSubmitSchema = z.object({
   user_key: z.string().min(1).max(512),
   team_id: z.string().min(1).max(128),
@@ -618,11 +640,13 @@ export const teamCatalogRequestSubmitSchema = z.object({
   upstream_entry: z.string().max(1024).optional(),
   files: z.array(teamCatalogFileSchema).optional(),
   zip_base64: z.string().optional(),
+  zip_upload: z.object(teamCatalogUploadRefShape).strict().optional(),
 }).strict().superRefine((value, ctx) => {
   const hasFiles = Array.isArray(value.files) && value.files.length > 0;
   const hasZip = typeof value.zip_base64 === "string" && value.zip_base64.length > 0;
-  if (hasFiles === hasZip) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "provide exactly one of files or zip_base64" });
+  const sources = [hasFiles, hasZip, value.zip_upload !== undefined].filter(Boolean).length;
+  if (sources !== 1) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "provide exactly one of files, zip_base64 or zip_upload" });
   }
 });
 

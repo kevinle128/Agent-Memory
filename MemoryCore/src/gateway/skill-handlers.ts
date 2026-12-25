@@ -28,7 +28,7 @@
  *   TEAM_CATALOG_ADMIN_REQUIRED        → 40301 (upsert for every caller, because direct writes are closed;
  *                                               delete, request approve/reject/review by a non-admin;
  *                                               a member can use team-catalog/request/submit instead)
- *   TEAM_CATALOG_MEMBER_REQUIRED       → 40301 (request submit/submit-changes/list by a non-member)
+ *   TEAM_CATALOG_MEMBER_REQUIRED       → 40301 (request submit/submit-changes/upload-part/list by a non-member)
  *   TEAM_CATALOG_REQUEST_FORBIDDEN     → 40301 (request get/withdraw by someone who is not the submitter or an admin,
  *                                               or whose active membership of the request's team ended)
  *   (history/list and history/get answer a non-member with the same 40301 as get; an unknown version is 40401)
@@ -37,6 +37,8 @@
  *   TEAM_CATALOG_REQUEST_NOT_PENDING   → 40902 (data.request = current state)
  *   TEAM_CATALOG_REQUEST_STALE         → 40901 (request base_version is not the stored version; data.current_version;
  *                                               on approve also data.request, now stale)
+ *   TEAM_CATALOG_UPLOAD_PARTS_MISSING  → 40901 (submit with zip_upload; data.missing = indexes to send,
+ *                                               or data.restart = send the whole upload again)
  */
 
 import { randomUUID } from "node:crypto";
@@ -77,6 +79,7 @@ import {
   teamCatalogHistoryGetSchema,
   teamCatalogRequestSubmitSchema,
   teamCatalogRequestSubmitChangesSchema,
+  teamCatalogRequestUploadPartSchema,
   teamCatalogRequestListSchema,
   teamCatalogRequestIdBodySchema,
   teamCatalogRequestRejectSchema,
@@ -2215,6 +2218,9 @@ export function catalogFailure(e: unknown, requestId: string, deps: SkillRouterD
     if (e.code === "REQUEST_NOT_PENDING") {
       return errorEnvelope(40902, e.message, requestId, { error_code: "TEAM_CATALOG_REQUEST_NOT_PENDING", ...e.details });
     }
+    if (e.code === "UPLOAD_PARTS_MISSING") {
+      return errorEnvelope(40901, e.message, requestId, { error_code: "TEAM_CATALOG_UPLOAD_PARTS_MISSING", ...e.details });
+    }
     return errorEnvelope(50001, e.message, requestId);
   }
   if (e instanceof SkillResourceError) {
@@ -2475,6 +2481,43 @@ export async function handleTeamCatalogRequestSubmit(
       submitted_by: caller.userId,
       files: parsed.data.files,
       zip_base64: parsed.data.zip_base64,
+      zip_upload: parsed.data.zip_upload,
+    });
+    return successEnvelope(result, requestId);
+  } catch (e) {
+    return catalogFailure(e, requestId, deps);
+  }
+}
+
+/**
+ * `POST /v3/skill/team-catalog/request/upload-part` — one part of a package zip that a later
+ * `request/submit` names with `zip_upload`. The same callers as `request/submit`.
+ */
+export async function handleTeamCatalogRequestUploadPart(
+  body: unknown,
+  auth: V2AuthContext,
+  requestId: string,
+  deps: SkillRouterDeps,
+): Promise<ApiResponseEnvelope> {
+  const parsed = teamCatalogRequestUploadPartSchema.safeParse(body);
+  if (!parsed.success) return errorEnvelope(40001, formatZodErr(parsed.error), requestId);
+  const caller = await resolveCatalogUser(parsed.data.user_key, auth, deps, requestId);
+  if (!caller.ok) return caller.envelope;
+  if (!(await catalogReadAllowed(caller.meta, caller.userId, caller.isSystemAdmin, parsed.data.team_id))) {
+    return memberRequired(requestId);
+  }
+  const loaded = await resolveInventoryCore(auth, deps, requestId);
+  if (!loaded.ok) return loaded.envelope;
+  try {
+    const result = loaded.core.putTeamCatalogUploadPart({
+      user_id: caller.userId,
+      team_id: parsed.data.team_id,
+      upload_id: parsed.data.upload_id,
+      index: parsed.data.index,
+      total: parsed.data.total,
+      size: parsed.data.size,
+      sha256: parsed.data.sha256,
+      data: parsed.data.data,
     });
     return successEnvelope(result, requestId);
   } catch (e) {
@@ -3083,6 +3126,7 @@ export function makeSkillRouteTable(): Record<string, SkillHandler> {
     "/v3/skill/team-catalog/history/get": handleTeamCatalogHistoryGet,
     "/v3/skill/team-catalog/request/submit": handleTeamCatalogRequestSubmit,
     "/v3/skill/team-catalog/request/submit-changes": handleTeamCatalogRequestSubmitChanges,
+    "/v3/skill/team-catalog/request/upload-part": handleTeamCatalogRequestUploadPart,
     "/v3/skill/team-catalog/request/list": handleTeamCatalogRequestList,
     "/v3/skill/team-catalog/request/get": handleTeamCatalogRequestGet,
     "/v3/skill/team-catalog/request/approve": handleTeamCatalogRequestApprove,

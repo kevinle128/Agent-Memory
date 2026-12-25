@@ -230,7 +230,7 @@ POST /api/v1/meta/agent/create
 - 身份字段（`user_id` / `team_id` / `agent_id` / `task_id`）放 **body**，不放 Header。
 - 分页用嵌套 `pagination.{limit, offset}`，body 原样透传。
 
-**开放 action 清单（33 条）**：
+**开放 action 清单（39 条）**：
 
 | action | 说明 |
 |---|---|
@@ -259,8 +259,9 @@ POST /api/v1/meta/agent/create
 | team-catalog/get | 查目录条目 |
 | team-catalog/history/list | 目录历史列表 |
 | team-catalog/history/get | 查目录历史版本 |
-| team-catalog/request/submit | 提交目录变更请求 |
+| team-catalog/request/submit | 提交目录变更请求（包来源三选一：`files`、`zip_base64`、`zip_upload`） |
 | team-catalog/request/submit-changes | 只用相对当前版本的改动提交目录变更请求 |
+| team-catalog/request/upload-part | 分片上传插件 zip 的一个分片；不带 `data` 时只查询已收到的分片 |
 | team-catalog/request/list | 变更请求列表 |
 | team-catalog/request/get | 查单个变更请求 |
 | team-catalog/request/approve | 批准变更请求 |
@@ -274,6 +275,13 @@ POST /api/v1/meta/agent/create
 | sync/allow | 团队管理员允许该副本重新同步 |
 
 **错误**：未知 action 返回 `404 UNKNOWN_SKILL_ACTION`。
+
+**插件 zip 分片上传**（慢速上行链路用，代替在一次请求里带整个包）：
+
+- `team-catalog/request/upload-part`：body 为 `{ team_id, name, upload_id, index, total, size, sha256, data? }`。`data` 可选，是 zip 的 base64 文本的一段（最多 262144 个字符）；不带 `data` 的调用不存储任何内容，只返回 `have`；`size` 是整段 base64 文本的长度；`sha256` 是 zip 字节的十六进制哈希；`upload_id` 是 64 个十六进制字符。成功时返回 `{ have }`，即服务端已持有的分片序号。同一序号重复发送不改变内容。
+- `team-catalog/request/submit` 用 `zip_upload: { upload_id, total, size, sha256 }` 引用已上传的分片，只会拼接当前用户在该团队下的分片。
+- 错误 `TEAM_CATALOG_UPLOAD_PARTS_MISSING`（code `40901`，`data.error_code`）：`data.missing` 列出需要补发的分片序号；`data.restart: true` 表示已上传内容与引用不一致，已删除，需从第 0 片重新上传。
+- 未完成的分片超过 24 小时后，在下一次变更请求操作（`request/submit`、`request/submit-changes`、`request/list`、`request/get`、`request/approve`、`request/reject`、`request/withdraw`）、下一次分片调用或服务启动时删除；`team-catalog/list` 和 `team-catalog/get` 不会删除。每个用户未完成的分片合计上限 27 MiB，超出返回 `41301`。
 
 **示例**（`list`）：
 

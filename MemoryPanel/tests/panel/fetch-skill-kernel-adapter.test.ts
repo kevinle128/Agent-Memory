@@ -47,6 +47,13 @@ describe('FetchSkillKernelAdapter', () => {
     expect(postEnvelope.mock.calls[0]![0]).toBe('/v3/skill/team-catalog/request/submit');
   });
 
+  it('gives one part of a package upload the longer timeout', async () => {
+    const { skill, postEnvelope } = adapter(15_000);
+    await skill.invoke('team-catalog/request/upload-part', {}, ctx);
+    expect(postEnvelope.mock.calls.map(timeoutOf)).toEqual([CATALOG_TRANSFER_TIMEOUT_MS]);
+    expect(postEnvelope.mock.calls[0]![0]).toBe('/v3/skill/team-catalog/request/upload-part');
+  });
+
   it('gives a version download the longer timeout and a version list the metadata timeout', async () => {
     const { skill, postEnvelope } = adapter(15_000);
     await skill.invoke('team-catalog/history/get', {}, ctx);

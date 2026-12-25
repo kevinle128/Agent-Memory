@@ -140,6 +140,34 @@ export const TEAM_CATALOG_REQUEST_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 /** Closed requests (approved, rejected, withdrawn, stale, expired) are deleted this long after they were decided. */
 export const TEAM_CATALOG_CLOSED_REQUEST_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 
+/** Characters of base64 text in one upload part, at most. */
+export const TEAM_CATALOG_UPLOAD_PART_MAX_CHARS = 256 * 1024;
+/** Staged part data of one user over all uploads, at most: room for two uploads of the largest plugin. */
+export const TEAM_CATALOG_UPLOAD_USER_MAX_BYTES = 27 * 1024 * 1024;
+/** An upload part older than this is deleted. */
+export const TEAM_CATALOG_UPLOAD_PART_TTL_MS = 24 * 60 * 60 * 1000;
+
+/** The parts of one upload belong to one user in one team. */
+export interface TeamCatalogUploadKey {
+  user_id: string;
+  team_id: string;
+  upload_id: string;
+}
+
+/** What the member says about the zip: the part count, the length of its base64 text, and the sha256 of its bytes. */
+export interface TeamCatalogUploadRef {
+  upload_id: string;
+  total: number;
+  size: number;
+  sha256: string;
+}
+
+export interface TeamCatalogUploadPart extends TeamCatalogUploadKey, TeamCatalogUploadRef {
+  idx: number;
+  data: string;
+  received_at: number;
+}
+
 /**
  * Storage key of a package file: a hash of its path, so no package path can clash with backend
  * metadata (`name.meta.json` sidecars) or with another path that is a directory prefix of it.
@@ -205,7 +233,8 @@ export type TeamCatalogErrorCode =
   | "VERSION_CONFLICT"
   | "REQUEST_NOT_FOUND"
   | "REQUEST_NOT_PENDING"
-  | "REQUEST_LIMIT";
+  | "REQUEST_LIMIT"
+  | "UPLOAD_PARTS_MISSING";
 
 export class TeamCatalogError extends Error {
   constructor(
@@ -277,6 +306,19 @@ export interface TeamCatalogStore {
     from: TeamCatalogRequestStatus[],
     patch: TeamCatalogRequestTransition,
   ): TeamCatalogRequestRecord | null;
+  /**
+   * One transaction: keep an already stored index as it is, refuse (false) a new part that takes the
+   * user over `maxUserBytes`, otherwise insert it.
+   */
+  putTeamCatalogUploadPart(part: TeamCatalogUploadPart, maxUserBytes: number): boolean;
+  /** Rows of one upload, their data length, and how many name another total, size or sha256. */
+  getTeamCatalogUploadStats(upload: TeamCatalogUploadKey & TeamCatalogUploadRef): { n: number; bytes: number; bad: number };
+  listTeamCatalogUploadPartIndexes(key: TeamCatalogUploadKey): number[];
+  /** The data of the parts, in index order. */
+  readTeamCatalogUploadParts(key: TeamCatalogUploadKey): string[];
+  deleteTeamCatalogUpload(key: TeamCatalogUploadKey): void;
+  /** Deletes the parts of every upload that arrived before `cutoffMs`. */
+  deleteTeamCatalogUploadPartsBefore(cutoffMs: number): void;
 }
 
 export function asTeamCatalogStore(store: object): TeamCatalogStore | null {
@@ -298,6 +340,12 @@ export function asTeamCatalogStore(store: object): TeamCatalogStore | null {
     "clearTeamCatalogRequestFiles",
     "purgeClosedTeamCatalogRequests",
     "transitionTeamCatalogRequest",
+    "putTeamCatalogUploadPart",
+    "getTeamCatalogUploadStats",
+    "listTeamCatalogUploadPartIndexes",
+    "readTeamCatalogUploadParts",
+    "deleteTeamCatalogUpload",
+    "deleteTeamCatalogUploadPartsBefore",
   ];
   if (methods.some((method) => typeof candidate[method] !== "function")) return null;
   return candidate as TeamCatalogStore;

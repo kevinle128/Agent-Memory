@@ -2,6 +2,9 @@
  * Opening a database that already has skills and local inventory must add
  * team_catalog_items and local_skill_usage_events without rewriting old rows.
  */
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -276,5 +279,45 @@ describe("SqliteSkillStore.init adds team catalog and usage tables on an old dat
       decided_at_ms: 20,
     })).toBe("stale");
     expect(store.getTeamCatalogItem("t", "plugin", "p")).toBeNull();
+  });
+});
+
+describe("SqliteSkillStore.init adds the upload parts table to an old database file", () => {
+  it("creates the table and its two indexes, and leaves every other object and row as it was", () => {
+    const dir = mkdtempSync(join(tmpdir(), "skill-store-upload-parts-"));
+    const file = join(dir, "skills.db");
+    try {
+      // An old store is today's store without the new table: its DDL only gained that table.
+      db = new DatabaseSync(file);
+      new SqliteSkillStore({ db, dimensions: 0 }).init();
+      db.exec("DROP TABLE IF EXISTS team_catalog_upload_parts");
+      db.prepare(
+        `INSERT INTO team_catalog_requests (
+           request_id, team_id, kind, name, content_hash, file_count, total_bytes, manifest_json,
+           base_version, submitted_by, submitted_at_ms, status, note
+         ) VALUES ('tcreq-old', 't', 'plugin', 'tool', 'h', 1, 2, '[]', 0, 'u', 3, 'pending', 'kept')`,
+      ).run();
+      const objects = () => db!.prepare("SELECT type, name, sql FROM sqlite_master ORDER BY type, name")
+        .all() as Array<{ type: string; name: string; sql: string | null }>;
+      const before = objects();
+      const row = db.prepare("SELECT * FROM team_catalog_requests").get();
+      db.close();
+
+      db = new DatabaseSync(file);
+      new SqliteSkillStore({ db, dimensions: 0 }).init();
+
+      const isNew = (object: { name: string }) => object.name.includes("team_catalog_upload_part");
+      expect(objects().filter(isNew).map((object) => [object.type, object.name])).toEqual([
+        ["index", "idx_team_catalog_upload_part_age"],
+        ["index", "uniq_team_catalog_upload_part"],
+        ["table", "team_catalog_upload_parts"],
+      ]);
+      expect(objects().filter((object) => !isNew(object))).toEqual(before);
+      expect(db.prepare("SELECT * FROM team_catalog_requests").get()).toEqual(row);
+    } finally {
+      db?.close();
+      db = undefined;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

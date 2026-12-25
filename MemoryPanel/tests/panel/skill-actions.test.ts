@@ -24,6 +24,7 @@ describe('skill action allowlist', () => {
     'team-catalog/history/get',
     'team-catalog/request/submit',
     'team-catalog/request/submit-changes',
+    'team-catalog/request/upload-part',
     'team-catalog/request/list',
     'team-catalog/request/get',
     'team-catalog/request/approve',
