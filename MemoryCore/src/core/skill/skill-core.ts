@@ -1106,6 +1106,7 @@ export class SkillCore {
     team_id: string;
     kind: TeamCatalogKind;
     name: string;
+    description?: string;
     base_version: number;
     note?: string;
     submitted_by: string;

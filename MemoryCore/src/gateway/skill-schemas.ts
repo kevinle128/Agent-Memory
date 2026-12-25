@@ -629,6 +629,7 @@ export const teamCatalogRequestSubmitSchema = z.object({
 export const teamCatalogRequestSubmitChangesSchema = teamCatalogDeleteSchema
   .extend({
     kind: z.literal("plugin"),
+    description: z.string().max(4096).optional(),
     note: z.string().max(1000).optional(),
     /** The changes apply to a version that the server has, so 0 is not possible. */
     base_version: z.number().int().min(1),
