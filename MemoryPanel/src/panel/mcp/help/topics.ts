@@ -34,7 +34,9 @@ It never changes data.
 
 It also reads recorded agent sessions (see topic \`access\`): \`session_search\` finds them and
 \`session_read\` reads one, overview first: the messages, and one line for each tool call. Then open
-only what you need with \`turn\`, or one item with \`turn\` and \`item\`.
+only what you need with \`turn\`, or one item with \`turn\` and \`item\`. The overview gives the id of
+each item that it shortens to one line or cuts; the whole turn gives the id of each item that has
+one.
 
 Start with:
 - \`whoami\`: your user, your teams, your role in each team.

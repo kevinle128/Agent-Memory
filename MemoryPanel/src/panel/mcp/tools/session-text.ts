@@ -75,6 +75,15 @@ function callPart(label: string, text: string): string {
   return `${label}${size}: ${start.replace(/[\r\n]+/g, ' ')}`;
 }
 
+/** The id that opens an item on its own, or null. */
+const idOf = (item: Record<string, unknown>): string | null => (typeof item.id === 'string' && item.id ? item.id : null);
+
+/** An item of a whole turn: its text, with its id at the end of the head line. */
+function itemInTurn(item: Record<string, unknown>): string {
+  const id = idOf(item);
+  return id ? itemText(item).replace('\n', () => `, item ${id}\n`) : itemText(item);
+}
+
 /** One item of an overview. The caller can open it by its id, so an item without one is shown whole. */
 function overviewItem(item: Record<string, unknown>, id: string): string {
   const head = `[${iso(item.ts)}] ${String(item.type)}`;
@@ -103,7 +112,7 @@ function overviewItems(items: SessionTurn['items']): string[] {
   const hidden: Record<string, { items: number; chars: number }> = {};
   const lines: string[] = [];
   for (const item of items) {
-    const id = typeof item.id === 'string' && item.id ? item.id : null;
+    const id = idOf(item);
     if (!id) lines.push(itemText(item));
     else if (item.type === 'reasoning' || item.type === 'system_message') {
       const sum = (hidden[item.type] ??= { items: 0, chars: 0 });
@@ -125,8 +134,8 @@ function turnBlock(turn: SessionTurn, mark: string, content: (items: SessionTurn
   return `${lines.join('\n')}\n\n`;
 }
 
-/** One turn, its items whole and in time order. */
-export const turnText = (turn: SessionTurn): string => turnBlock(turn, '', (items) => items.map(itemText));
+/** One turn, its items whole and in time order, each with its id when it has one. */
+export const turnText = (turn: SessionTurn): string => turnBlock(turn, '', (items) => items.map(itemInTurn));
 
 /** One turn in short, with the handle that opens it. */
 export const turnOverview = (turn: SessionTurn, handle: string): string => turnBlock(turn, `, turn "${handle}"`, overviewItems);
