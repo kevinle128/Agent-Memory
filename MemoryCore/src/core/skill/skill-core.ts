@@ -54,8 +54,11 @@ import {
   answerSyncedFolder,
   findServedForStoppedUse,
   asSkillSyncStore,
+  assertCopyOwner,
   assertRemovableCopy,
   listSyncedSkills,
+  mergeSyncedCopy,
+  type MergeSyncedSkillInput,
   ownedBy,
   receiveSyncedFolder,
   type SkillOwnerLookup,
@@ -1724,6 +1727,25 @@ export class SkillCore {
       await this.sweepRemovedCopyFiles(store, input.team_id, owned.map((c) => c.skill_id));
       try {
         return await receiveSyncedFolder(this, store, { ...input, files }, copies.ownerOf);
+      } catch (e) {
+        if (e instanceof SkillSyncError) throw e;
+        toCoreError(e);
+      }
+    });
+  }
+
+  /** The owner's merge of two machine lines into one new version. The caller checked the team membership. */
+  async mergeSyncedSkill(
+    input: Omit<MergeSyncedSkillInput, "files"> & { files: TeamCatalogSourceFile[] },
+    copies: SyncedCopyAssets,
+  ): Promise<{ skill_id: string; version: number }> {
+    const store = this.requireSkillSyncStore();
+    // Before the files are read, so that another caller learns nothing from a refusal of the package.
+    await assertCopyOwner(store, input, copies.ownerOf);
+    const files = await this.loadCatalogPackage("skill", { files: input.files });
+    return this.serializeCatalogWrite(async () => {
+      try {
+        return await mergeSyncedCopy(this, store, { ...input, files }, copies);
       } catch (e) {
         if (e instanceof SkillSyncError) throw e;
         toCoreError(e);

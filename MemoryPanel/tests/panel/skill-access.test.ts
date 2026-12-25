@@ -194,6 +194,15 @@ describe('a copy synced from a machine', () => {
     }
   });
 
+  it.each(['mia', 'ann', 'olly', 'bea'])('sends sync/merge of %s to Core with the signed-in key and no check of its own', async (user) => {
+    world.addSyncedSkill('s-sync', 'A', 'mia');
+
+    const res = await run('sync/merge', user, { team_id: 'A', skill_id: 's-sync', user_key: 'key-ann' });
+
+    expect(res.sent).toEqual({ team_id: 'A', skill_id: 's-sync', user_key: `key-${user}` });
+    expect(res.calls.filter((call) => call.startsWith('skill:'))).toEqual(['skill:sync/merge']);
+  });
+
   it('is closed to its owner after the owner leaves the team', async () => {
     world.addSyncedSkill('s-sync', 'A', 'mia');
     world.removeMember('A', 'mia');

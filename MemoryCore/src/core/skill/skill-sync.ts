@@ -91,7 +91,12 @@ export function asSkillSyncStore(store: object): SkillSyncStore | null {
 }
 
 export class SkillSyncError extends Error {
-  constructor(public readonly code: "NOT_FOUND" | "NOT_A_COPY" | "SHARED_COPY" | "HASH_MISMATCH" | "SECRET_FILE" | "UNSUPPORTED", message: string) {
+  constructor(
+    public readonly code:
+      | "NOT_FOUND" | "NOT_A_COPY" | "SHARED_COPY" | "HASH_MISMATCH" | "SECRET_FILE" | "UNSUPPORTED"
+      | "OWNER_REQUIRED" | "STOPPED" | "HEAD_MOVED",
+    message: string,
+  ) {
     super(message);
     this.name = "SkillSyncError";
   }
@@ -187,8 +192,7 @@ export async function receiveSyncedFolder(
   ownerOf: SkillOwnerLookup,
 ): Promise<ReceiveSyncedSkillResult> {
   const { files, folder_hash: hash, team_id: teamId, user_id: userId } = input;
-  if (files.some((file) => isSecretSkillFile(file.path))) throw new SkillSyncError("SECRET_FILE", "package holds a secret file");
-  if (teamCatalogContentHash(files) !== hash) throw new SkillSyncError("HASH_MISMATCH", "folder_hash does not match the files");
+  assertSentFiles(files, hash);
 
   const before = store.getSyncFolder(input);
   if (before && isStoppedCopy(store, teamId, before.skill_id)) return { answer: "stopped", skill_id: before.skill_id };
@@ -256,6 +260,72 @@ export async function receiveSyncedFolder(
   return link(await createCopy(core, input, name, skillMd));
 }
 
+export interface MergeSyncedSkillInput {
+  team_id: string;
+  user_id: string;
+  skill_id: string;
+  /** The head that the caller merged against. Any later version makes the merge stale. */
+  expected_head_version: number;
+  /** The two versions that were merged, and their common base: written into the change summary only. */
+  merged_from: number[];
+  base_version: number | null;
+  folder_hash: string;
+  /** Checked package: SKILL.md at the root, limits applied. */
+  files: TeamCatalogBytesFile[];
+}
+
+/** One refusal for every caller who is not the owner, so that it tells nothing about the copy. */
+export function ownerRequired(): SkillSyncError {
+  return new SkillSyncError("OWNER_REQUIRED", "only the owner of a synced copy merges it");
+}
+
+/** A removed copy has no asset. Its stop record then names the owner, who is told that it is stopped. */
+export async function assertCopyOwner(
+  store: SkillSyncStore,
+  input: { team_id: string; user_id: string; skill_id: string },
+  ownerOf: SkillOwnerLookup,
+): Promise<void> {
+  const owner = (await ownerOf(input.skill_id))
+    ?? store.findSyncStops(input.team_id).find((stop) => stop.skill_id === input.skill_id)?.owner_user_id;
+  if (owner !== input.user_id) throw ownerRequired();
+}
+
+/**
+ * Writes the merged files of two machines as one new version, only on the head that the caller saw.
+ * No folder binding changes: each machine stays at the content that it has.
+ */
+export async function mergeSyncedCopy(
+  core: SkillCore,
+  store: SkillSyncStore,
+  input: MergeSyncedSkillInput,
+  copies: SyncedCopyAssets,
+): Promise<{ skill_id: string; version: number }> {
+  const { team_id: teamId, user_id: userId, skill_id: skillId, files, folder_hash: hash } = input;
+  const headMoved = () => new SkillSyncError("HEAD_MOVED", "the copy has a newer version than the merge expects");
+  // A removal deletes every version, so its record is read before the head.
+  if (isStoppedCopy(store, teamId, skillId)) throw new SkillSyncError("STOPPED", "a team admin removed this synced copy");
+  const head = await headOrNull(core, skillId, teamId);
+  if (!head) throw new SkillSyncError("NOT_FOUND", "no synced copy with this id in the team");
+  const asset = (await copies.listOf(teamId, userId)).find((c) => c.skill_id === skillId);
+  assertPersonalCopy(store, head, teamId, asset, "a shared third-party copy is not merged");
+  if (head.version !== input.expected_head_version) throw headMoved();
+  assertSentFiles(files, hash);
+  // One content gets one version.
+  if (head.folder_hash === hash) return { skill_id: skillId, version: head.version };
+
+  const [first, second] = input.merged_from;
+  const base = input.base_version === null ? "" : ` (base v${input.base_version})`;
+  const skillMd = files.find((file) => file.path === "SKILL.md")!.bytes.toString("utf8");
+  try {
+    const { version } = await appendCopy(core, input, head, skillMd, [`Merged v${first} and v${second}${base}`]);
+    return { skill_id: skillId, version };
+  } catch (e) {
+    // Another writer added a version after the head was read.
+    if ((e as { code?: string }).code === "SKILL_VERSION_STALE") throw headMoved();
+    throw e;
+  }
+}
+
 /** Keeps why the plugin could not send a folder. The next good send clears it. */
 export function reportUnsyncedFolder(
   store: SkillSyncStore,
@@ -316,11 +386,12 @@ export async function listSyncedSkills(
   const folders = store.findSyncFolders(input);
   const lastHashes = [...new Set(folders.flatMap((folder) => folder.folder_hashes.slice(-1)))];
   const versions = lastHashes.length ? store.findSyncedVersionsByHashes({ team_id: input.team_id, folder_hashes: lastHashes }) : [];
-  // One copy can hold one content in two versions. The first one counts.
+  // One copy can hold one content in two versions, when a merge takes one side as it is. The highest one counts,
+  // so that the machine of that side is shown at the head.
   const synced = new Map<string, (typeof versions)[number]>();
   for (const row of versions) {
     const key = JSON.stringify([row.skill_id, row.folder_hash]);
-    if (!synced.has(key)) synced.set(key, row);
+    if (row.version > (synced.get(key)?.version ?? 0)) synced.set(key, row);
   }
   for (const folder of folders) {
     if (folder.catalog_item_id) continue;
@@ -382,14 +453,30 @@ export async function assertRemovableCopy(
     if (asset || isStoppedCopy(store, teamId, skillId)) return false;
     throw new SkillSyncError("NOT_FOUND", "no synced copy with this id in the team");
   }
+  assertPersonalCopy(store, head, teamId, asset, "a shared third-party copy is not removed");
+  return true;
+}
+
+/** Throws unless the head is a copy of one person. A removal and a merge hold to the same rule. */
+function assertPersonalCopy(
+  store: SkillSyncStore,
+  head: Skill,
+  teamId: string,
+  asset: SyncedCopyAsset | undefined,
+  sharedRefusal: string,
+): void {
   if (head.origin !== SYNCED_ORIGIN) throw new SkillSyncError("NOT_A_COPY", "the skill is not a synced copy");
   // A new upstream content takes the folders to a new copy. Then only the team visibility of the asset,
   // which a third-party copy gets when it is made, says that the old copy is shared.
-  const unfed = store.findSyncFolders({ team_id: teamId, skill_id: skillId }).length === 0;
-  if (isShared(store, teamId, skillId) || (unfed && asset?.visibility === "team")) {
-    throw new SkillSyncError("SHARED_COPY", "a shared third-party copy is not removed");
+  const unfed = store.findSyncFolders({ team_id: teamId, skill_id: head.skill_id }).length === 0;
+  if (isShared(store, teamId, head.skill_id) || (unfed && asset?.visibility === "team")) {
+    throw new SkillSyncError("SHARED_COPY", sharedRefusal);
   }
-  return true;
+}
+
+function assertSentFiles(files: TeamCatalogBytesFile[], folderHash: string): void {
+  if (files.some((file) => isSecretSkillFile(file.path))) throw new SkillSyncError("SECRET_FILE", "package holds a secret file");
+  if (teamCatalogContentHash(files) !== folderHash) throw new SkillSyncError("HASH_MISMATCH", "folder_hash does not match the files");
 }
 
 function isShared(store: SkillSyncStore, teamId: string, skillId: string): boolean {
@@ -565,9 +652,15 @@ async function createCopy(core: SkillCore, input: ReceiveSyncedSkillInput, name:
   return skillId;
 }
 
-async function appendCopy(core: SkillCore, input: ReceiveSyncedSkillInput, head: Skill, skillMd: string): Promise<void> {
+async function appendCopy(
+  core: SkillCore,
+  input: Pick<ReceiveSyncedSkillInput, "team_id" | "user_id" | "files" | "folder_hash">,
+  head: Skill,
+  skillMd: string,
+  summary?: string[],
+): Promise<Skill> {
   const sent = new Set(input.files.map((f) => f.path));
-  await core.changes.submit({
+  const { skill } = await core.changes.submit({
     kind: "update",
     skill_id: head.skill_id,
     actor: { user_id: input.user_id, team_id: input.team_id, agent_id: "" },
@@ -580,6 +673,8 @@ async function appendCopy(core: SkillCore, input: ReceiveSyncedSkillInput, head:
       resourcesToRemove: head.manifest.filter((m) => !sent.has(m.path)).map((m) => m.path),
     },
     source: SYNCED_ORIGIN,
+    summary,
     folder_hash: input.folder_hash,
   });
+  return skill;
 }

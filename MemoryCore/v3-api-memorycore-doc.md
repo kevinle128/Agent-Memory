@@ -555,7 +555,7 @@ The shared copy of a third-party plugin skill (see `/v3/skill/sync/stop`) is not
 
 **请求体**：`skill_id`、`pagination?` + id 字段。
 
-**响应** `data`：`{ items: (SkillSummary & { is_expired })[], total }`。
+**响应** `data`：`{ items: (SkillSummary & { is_expired, folder_hash })[], total }`。`folder_hash`：由 `sync/send` 或 `sync/merge` 写入的版本为 64 位小写十六进制的目录哈希，其他版本为 `null`。其他接口的应答不含此字段。
 
 `SkillSummary` 新增（只增不改）：`scope`、`project_key`、`project_hash`、`project_name`、`origin`(`extracted`\|`manual`\|`template`)、`source_session_id`、`change_source`(`extracted`\|`manual`\|`rollback`\|`promotion`\|`template`，历史行为 `null`)、`change_reason`、`change_summary`(string[])、`approved_by`(无审批人为 `""`)、`approved_at_ms`(无为 0)、`base_version`、`proposal_id`。历史行读出为 `scope=global`、`origin=extracted`、审计字段为空。
 
@@ -744,6 +744,8 @@ The machine of the owner sends a used skill folder. **Body:** `user_key`, `team_
 
 `machine_name` is given to the owner in their own call, and to a current admin of `team_id` while the owner is a current member of that team. It is null for every other caller, and when the name is not known: device logins are off, the request is for an instance that has no device logins, or the machine has no live device with a name.
 
+When one copy has the last hash of a folder in two or more versions, `synced_version` and `synced_at_ms` come from the highest of them.
+
 There are three kinds of item:
 
 - A copy: `skill_id`, `name` and `version` are set, `stopped` is null. The list holds the copies that a folder of this person feeds, and then every other copy that this person owns in the team, with `folders: []`. A folder that gets a new skill name starts a new copy, so the old copy has no folder of this person.
@@ -762,7 +764,31 @@ Both work by `skill_id`, also for a copy with no folder. A second `stop` succeed
 
 **Errors:** 40401 `SKILL_SYNC_NOT_FOUND`; 40001 `SKILL_SYNC_NOT_A_COPY`, `SKILL_SYNC_SHARED_COPY`.
 
-The content of a synced copy changes only from the machine of its owner, through `/v3/skill/sync/send`. For every caller that the read rule below lets see the copy, `update`, `patch`, `rollback`, `files/write` and `files/remove` on a synced copy answer `40001`. `update`, `patch`, `files/write` and `files/remove` do so for every `change_source`, also `extracted`, and make no proposal. `proposals/approve` answers `40001` to a caller that the read rule lets see the proposals of the copy. A proposal on a synced copy can still be made inside Core; a refused approve leaves it `pending`.
+### POST /v3/skill/sync/merge
+
+The owner of a synced copy writes the merged files of two machines as one new version of the copy.
+
+**Body** (no other key): `user_key`, `team_id`, `skill_id`, `expected_head_version` (integer, at least 1), `merged_from` (exactly two integers, at least 1), `base_version` (integer of at least 1, or null), `folder_hash` (64 hex characters of either case) and `files`, as for `sync/send`: 1 to 1000 entries with `SKILL.md` at the root, one file at most 5 MB and the folder at most 50 MB.
+
+**Who:** the owner of the copy, while an active member of `team_id`. A team admin or a system admin gets no pass. Every other caller gets 40301 `SKILL_SYNC_OWNER_REQUIRED` with one message, also when the copy does not exist.
+
+**Checks, in this order:**
+
+1. The body (40001) and the key (401).
+2. The caller (40301 `SKILL_SYNC_OWNER_REQUIRED`).
+3. The files, as for `sync/send`: a bad path or package 40001, too large 41301.
+4. A team admin removed the copy (40301 `SKILL_SYNC_STOPPED`, told to its owner only).
+5. A copy with this id in the team (40401 `SKILL_SYNC_NOT_FOUND`), which is a synced copy (40001 `SKILL_SYNC_NOT_A_COPY`) and no shared third-party copy (40001 `SKILL_SYNC_SHARED_COPY`).
+6. The head version equals `expected_head_version` (40901 `SKILL_SYNC_HEAD_MOVED`).
+7. No secret file name (40001 `SKILL_SYNC_SECRET_FILE`), and `folder_hash` matches the files (40001 `SKILL_SYNC_HASH_MISMATCH`).
+
+**`data`:** `{ skill_id, version }`. When `folder_hash` equals the folder hash of the head, nothing is written and `version` is the head version.
+
+The new version has `change_source` `machine_sync` and the summary `Merged v<a> and v<b> (base v<c>)`, with no base part when `base_version` is null. `merged_from` and `base_version` are recorded as sent; they are not compared with the stored versions. The merge changes no folder binding, so each machine stays at the content that it has. Earlier versions stay, subject to the version retention of the instance as for every version. A later `sync/send` makes a new head on top of the merged version.
+
+**A lost answer:** the same push again answers 40901 `SKILL_SYNC_HEAD_MOVED`. The client then reads `/v3/skill/versions`: the push arrived when a version with a number above `expected_head_version` has the pushed `folder_hash`.
+
+The content of a synced copy changes only through its owner: from a machine through `/v3/skill/sync/send`, or with a merge through `/v3/skill/sync/merge`. For every caller that the read rule below lets see the copy, `update`, `patch`, `rollback`, `files/write` and `files/remove` on a synced copy answer `40001`. `update`, `patch`, `files/write` and `files/remove` do so for every `change_source`, also `extracted`, and make no proposal. `proposals/approve` answers `40001` to a caller that the read rule lets see the proposals of the copy. A proposal on a synced copy can still be made inside Core; a refused approve leaves it `pending`.
 
 **Read rule of a synced copy.** Every skill route that takes a `skill_id` or a `proposal_id` answers a synced copy only when the body has a `user_key` of its owner or of a current admin of its team; every current member of the team is also answered for a third-party copy. The routes are `get`, `versions`, `versions/diff`, `files/read`, `export`, `update`, `patch`, `delete`, `rollback`, `mark-template`, `files/write`, `files/remove`, `proposals/approve` and `proposals/reject`. Any other request, also with no `user_key` or with a system admin who is not an admin of the team, gets the answer of an unknown id. `user_id` in the body gives no access. The proposals of a third-party copy (`proposals/list`, `approve`, `reject`) are for the current admins of the team only; the member who sent the copy first gets the answer of an unknown id too. `proposals/list` leaves out the proposals of a copy that is closed to the key, with or without `skill_id` and `user_id`; `total` does not count them. The extraction skill tools answer `SKILL_NOT_FOUND` for every synced copy. A skill that is no synced copy is answered as before; its request needs no `user_key`.
 

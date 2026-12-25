@@ -2,6 +2,7 @@
  * Routes for the private copies that are synced from a machine.
  *
  *   sync/send   the owner's machine sends a used folder, or why it cannot
+ *   sync/merge  the owner writes the merged files of two machines as one new version of a copy
  *   sync/list   the copies of one person in one team, for that person or a team admin
  *   sync/stop   a team admin removes the content of a copy
  *   sync/allow  a team admin lets the folder be synced again
@@ -10,7 +11,7 @@
  */
 
 import { SkillResourceError } from "../core/skill/skill-resource-store.js";
-import { SkillSyncError, type SyncedSkillFolderView, type SyncedSkillView } from "../core/skill/skill-sync.js";
+import { ownerRequired, SkillSyncError, type SyncedSkillFolderView, type SyncedSkillView } from "../core/skill/skill-sync.js";
 import { TeamCatalogError } from "../core/skill/team-catalog.js";
 import { obsLogger } from "../core/report/obs-logger.js";
 import {
@@ -23,7 +24,7 @@ import {
   resolveInventoryCore,
   type SkillRouterDeps,
 } from "./skill-handlers.js";
-import { skillSyncCopySchema, skillSyncListSchema, skillSyncSendSchema } from "./skill-schemas.js";
+import { skillSyncCopySchema, skillSyncListSchema, skillSyncMergeSchema, skillSyncSendSchema } from "./skill-schemas.js";
 import { errorEnvelope, successEnvelope } from "./v2-router.js";
 import type { ApiResponseEnvelope, V2AuthContext } from "./v2-schemas.js";
 
@@ -63,6 +64,35 @@ export async function handleSkillSyncSend(
       req_id: requestId, code: 0, user_id: caller.userId, team_id: folder.team_id, skill_id: sent.skill_id ?? "", answer: sent.answer,
     });
     return successEnvelope({ answer: sent.answer, skill_id: sent.skill_id }, requestId);
+  } catch (e) {
+    return syncFailure(e, requestId, deps);
+  }
+}
+
+export async function handleSkillSyncMerge(
+  body: unknown,
+  auth: V2AuthContext,
+  requestId: string,
+  deps: SkillRouterDeps,
+): Promise<ApiResponseEnvelope> {
+  const parsed = skillSyncMergeSchema.safeParse(body);
+  if (!parsed.success) return errorEnvelope(40001, formatZodErr(parsed.error), requestId);
+  const caller = await resolveCatalogUser(parsed.data.user_key, auth, deps, requestId);
+  if (!caller.ok) return caller.envelope;
+  const loaded = await resolveInventoryCore(auth, deps, requestId);
+  if (!loaded.ok) return loaded.envelope;
+  const { user_key: _userKey, folder_hash, ...merge } = parsed.data;
+  try {
+    // A person who left the team can still be the owner of the asset, so the membership is checked too.
+    if (!(await activeCatalogTeamIds(caller.meta, caller.userId)).includes(merge.team_id)) throw ownerRequired();
+    const merged = await loaded.core.mergeSyncedSkill(
+      { ...merge, user_id: caller.userId, folder_hash: folder_hash.toLowerCase() },
+      syncedCopyAssets(caller.meta),
+    );
+    obsLogger.info("skill.handleSkillSyncMerge.done", {
+      req_id: requestId, code: 0, user_id: caller.userId, team_id: merge.team_id, skill_id: merged.skill_id, version: merged.version,
+    });
+    return successEnvelope(merged, requestId);
   } catch (e) {
     return syncFailure(e, requestId, deps);
   }
@@ -167,11 +197,18 @@ function readRefused(requestId: string): ApiResponseEnvelope {
   return errorEnvelope(40301, "only the owner or a team admin reads this", requestId, { error_code: "SKILL_SYNC_READ_REFUSED" });
 }
 
+/** Every other refusal of a sync route is a bad request. */
+const SYNC_ERROR_STATUS: Partial<Record<SkillSyncError["code"], number>> = {
+  NOT_FOUND: 40401,
+  OWNER_REQUIRED: 40301,
+  STOPPED: 40301,
+  HEAD_MOVED: 40901,
+};
+
 function syncFailure(e: unknown, requestId: string, deps: SkillRouterDeps): ApiResponseEnvelope {
   if (e instanceof SkillSyncError) {
     if (e.code === "UNSUPPORTED") return errorEnvelope(50301, e.message, requestId);
-    const status = e.code === "NOT_FOUND" ? 40401 : 40001;
-    return errorEnvelope(status, e.message, requestId, { error_code: `SKILL_SYNC_${e.code}` });
+    return errorEnvelope(SYNC_ERROR_STATUS[e.code] ?? 40001, e.message, requestId, { error_code: `SKILL_SYNC_${e.code}` });
   }
   if (e instanceof TeamCatalogError || e instanceof SkillResourceError) return catalogFailure(e, requestId, deps);
   deps.logger.warn(`${TAG} failed: ${(e as Error).name} req_id=${requestId}`);
@@ -184,6 +221,7 @@ export function makeSkillSyncRouteTable(): Record<
 > {
   return {
     "/v3/skill/sync/send": handleSkillSyncSend,
+    "/v3/skill/sync/merge": handleSkillSyncMerge,
     "/v3/skill/sync/list": handleSkillSyncList,
     "/v3/skill/sync/stop": handleSkillSyncStop,
     "/v3/skill/sync/allow": handleSkillSyncAllow,

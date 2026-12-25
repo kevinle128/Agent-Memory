@@ -36,6 +36,7 @@ describe('skill action allowlist', () => {
     'sync/list',
     'sync/stop',
     'sync/allow',
+    'sync/merge',
   ])('allows %s', (action) => {
     expect(isAllowedSkillAction(action)).toBe(true);
   });

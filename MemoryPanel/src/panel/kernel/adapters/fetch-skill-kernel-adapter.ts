@@ -26,6 +26,7 @@ const CATALOG_TRANSFER_ACTIONS = new Set([
   'skill-copy/send',
   'skill-copy/get',
   'sync/send',
+  'sync/merge',
 ]);
 
 export class FetchSkillKernelAdapter implements SkillKernelPort {

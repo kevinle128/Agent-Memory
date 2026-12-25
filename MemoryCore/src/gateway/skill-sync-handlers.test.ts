@@ -743,9 +743,9 @@ describe("the version time of a folder, in the list", () => {
       "machine-a/other/SKILL.md": [null, null],
     });
 
-    // Two versions with one content: the folder names the first one.
+    // Two versions with one content: the folder names the highest one.
     h.db.prepare("UPDATE skills SET folder_hash = ? WHERE skill_id = ? AND version = 2").run(hashOf(h0), skill_id!);
-    expect((await folders())["machine-b/deploy/SKILL.md"]).toEqual([1, 1000]);
+    expect((await folders())["machine-b/deploy/SKILL.md"]).toEqual([2, 2000]);
   });
 
   it("reads the versions of all folders in one batch", async () => {
