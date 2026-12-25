@@ -44,7 +44,7 @@ async function main(): Promise<number> {
     const r = await replayTurn({ source, turnId: values.turn, into: values.into, signal: stop.signal, referenceRoot: values["reference-root"], minFreeGb: minFree, stepTimeoutMs: stepMin * 60_000, log: values.quiet ? undefined : (m) => console.error(m) });
     for (const w of r.warnings) console.error(`warning: ${w}`);
     console.log(`${r.match === false ? "mismatch" : r.match ? "match" : "no recorded hash"}  turn=${values.turn}  into=${r.into}`);
-    console.log(`  rebuilt  ${r.treeHash}`);
+    console.log(`  rebuilt  ${r.treeHash ?? "-"}`);
     console.log(`  recorded ${r.expected ?? "-"}`);
     return r.match === false ? 1 : 0;
   } catch (e) {

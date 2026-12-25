@@ -25,6 +25,8 @@ export interface Untracked {
   data?: GitValue;
 }
 export interface Changes {
+  /** How the turn's `tree_hash` was computed; absent from an older plugin (version 1). */
+  tree_hash_version?: number;
   repos: { path: string; diff: GitValue; untracked: Untracked[] }[];
 }
 

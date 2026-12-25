@@ -71,6 +71,20 @@ const refused = async (changes: Parameters<typeof source>[0], match: RegExp, o: 
 };
 
 describe("stored paths that must never be written", () => {
+  it("a recorded hash of a version this tool does not know is not compared, and the result says so", async () => {
+    const s = source({ untracked: [] });
+    const turn = s.turn;
+    s.turn = async (id) => {
+      const t = await turn(id);
+      if (t?.git?.changes) t.git.changes.tree_hash_version = 99;
+      return t;
+    };
+    const r = await replayTurn({ source: s, turnId: "t1", into: intoDir() });
+    expect(r.match).toBeNull();
+    expect(r.treeHash).toBeUndefined();
+    expect(r.warnings.join()).toContain("version 99");
+  });
+
   it("a good record replays (control)", async () => {
     const into = intoDir();
     const r = await replayTurn({ source: source({ untracked: [{ path: "new/a.txt", mode: 0o644, data: b64("hi") }] }), turnId: "t1", into });
