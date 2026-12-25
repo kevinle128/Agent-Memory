@@ -42,27 +42,28 @@ function errorCode(envelope: MetaEnvelope): string {
   return /^[a-z0-9_]+$/.test(code) ? code : 'kernel_error';
 }
 
+/** The context of a call that acts as the system user of the instance. */
+export function systemContext(deps: PanelDeps, instanceId: string): MetaCallContext {
+  let entry;
+  try {
+    entry = deps.instanceRegistry.resolve(instanceId);
+  } catch {
+    throw new MetaError('invalid_instance', 'invalid metadata instance');
+  }
+  return {
+    instanceId: entry.instance_id,
+    gatewayEndpoint: entry.gateway_endpoint,
+    gatewayApiKey: entry.api_key,
+    userKey: deps.config.extensions.systemUserKey?.trim() || entry.api_key,
+  };
+}
+
 /**
  * The only door from an extension to Core. Every call reaches the gateway with the instance api_key and
  * acts as a system admin user key: PANEL_EXTENSIONS_SYSTEM_USER_KEY when set, otherwise the instance
  * api_key itself (a system admin key by deployment precondition). Returns narrow, mapped shapes.
  */
 export function createMetaFacade(deps: PanelDeps): MetaFacade {
-  function context(instanceId: string): MetaCallContext {
-    let entry;
-    try {
-      entry = deps.instanceRegistry.resolve(instanceId);
-    } catch {
-      throw new MetaError('invalid_instance', 'invalid metadata instance');
-    }
-    return {
-      instanceId: entry.instance_id,
-      gatewayEndpoint: entry.gateway_endpoint,
-      gatewayApiKey: entry.api_key,
-      userKey: deps.config.extensions.systemUserKey?.trim() || entry.api_key,
-    };
-  }
-
   /**
    * Runs a meta action with its bodies kept out of the logs. The metaKernel port has no such option,
    * so this posts the same path with the same credentials through the HTTP port. Actions that
@@ -77,7 +78,7 @@ export function createMetaFacade(deps: PanelDeps): MetaFacade {
     return deps.kernelHttp.postEnvelope(
       `/v3/meta/${action}`,
       body,
-      toKernelCredentials(context(instanceId), { timeoutMs: deps.config.metadataRemoteTimeoutMs }, { omitUserKey }),
+      toKernelCredentials(systemContext(deps, instanceId), { timeoutMs: deps.config.metadataRemoteTimeoutMs }, { omitUserKey }),
       { logBodies: false },
     );
   }
@@ -90,7 +91,7 @@ export function createMetaFacade(deps: PanelDeps): MetaFacade {
   ): Promise<unknown> {
     const envelope = quiet
       ? await invokeQuiet(instanceId, action, body)
-      : await deps.metaKernel.invoke(action, body, context(instanceId));
+      : await deps.metaKernel.invoke(action, body, systemContext(deps, instanceId));
     if (envelope.code !== 0) throw new MetaError(errorCode(envelope), envelope.message);
     return envelope.data;
   }
@@ -129,7 +130,7 @@ export function createMetaFacade(deps: PanelDeps): MetaFacade {
     const envelope = await deps.kernelHttp.postEnvelope(
       `/v1/devices/${action}`,
       { ...(userId ? { acting_user_id: userId } : {}), ...body },
-      toKernelCredentials(context(instanceId), { timeoutMs: deps.config.metadataRemoteTimeoutMs }, {}),
+      toKernelCredentials(systemContext(deps, instanceId), { timeoutMs: deps.config.metadataRemoteTimeoutMs }, {}),
       { logBodies: false },
     );
     if (envelope.code !== 0) throw new MetaError(errorCode(envelope), envelope.message);
@@ -220,7 +221,7 @@ export function createMetaFacade(deps: PanelDeps): MetaFacade {
         return items(data).map(summary);
       },
       async listAllDetailed(instanceId) {
-        const ctx = context(instanceId);
+        const ctx = systemContext(deps, instanceId);
         const out: MetaUserDetail[] = [];
         for (let offset = 0; out.length < MAX_USER_ROWS; offset += PAGE_SIZE) {
           // Rows carry emails and the password hash, so the transport must not log the bodies.
@@ -295,7 +296,7 @@ export function createMetaFacade(deps: PanelDeps): MetaFacade {
         const envelope = await deps.kernelHttp.postEnvelope(
           '/v3/internal/meta/user/has-session',
           { user_id: input.userId, since: input.since.toISOString(), until: input.until.toISOString() },
-          toKernelCredentials(context(instanceId), { timeoutMs: deps.config.metadataRemoteTimeoutMs }, { omitUserKey: true }),
+          toKernelCredentials(systemContext(deps, instanceId), { timeoutMs: deps.config.metadataRemoteTimeoutMs }, { omitUserKey: true }),
           { logBodies: false },
         );
         if (envelope.code !== 0) throw new MetaError(errorCode(envelope), envelope.message);
@@ -345,7 +346,7 @@ export function createMetaFacade(deps: PanelDeps): MetaFacade {
       },
       async provisionDefaults(instanceId, teamId, userId) {
         try {
-          await cloneDefaultAgentForNewMember({ team_id: teamId, user_id: userId }, context(instanceId), deps);
+          await cloneDefaultAgentForNewMember({ team_id: teamId, user_id: userId }, systemContext(deps, instanceId), deps);
         } catch (err) {
           // The function has no top-level catch; a template read or a Core call can throw.
           deps.logger.warn('default agent provisioning failed', {
@@ -385,7 +386,7 @@ export function createMetaFacade(deps: PanelDeps): MetaFacade {
     system: {
       async verify(instanceId) {
         try {
-          const userKey = context(instanceId).userKey;
+          const userKey = systemContext(deps, instanceId).userKey;
           const envelope = await invokeQuiet(instanceId, 'auth/verify', { user_key: userKey }, true);
           const data = envelope.data as { valid?: boolean; user?: { user_type?: string } } | null;
           return envelope.code === 0 && data?.valid === true && data.user?.user_type === 'system_admin';

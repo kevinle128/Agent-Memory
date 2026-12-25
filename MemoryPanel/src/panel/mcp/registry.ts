@@ -9,6 +9,7 @@ import type { RequestAccess } from './access.js';
 import { whoamiTool } from './tools/whoami.js';
 import { helpTool } from './tools/help.js';
 import { knowledgeTools } from './tools/knowledge.js';
+import { sessionTools } from './tools/sessions.js';
 
 /**
  * Shape of a tool definition: `name`, `description`, `inputSchema` and `endpoint`.
@@ -40,7 +41,7 @@ export const TEAM_ID_PROPERTY = {
   description: 'Optional team id. Omit for all your teams.',
 } as const;
 
-export const TOOL_REGISTRY: RegisteredTool[] = [whoamiTool, helpTool, ...knowledgeTools];
+export const TOOL_REGISTRY: RegisteredTool[] = [whoamiTool, helpTool, ...knowledgeTools, ...sessionTools];
 
 /** The `tools/list` answer. Every tool takes `team_id`; it is added here, in one place. */
 export function buildToolList(tools: RegisteredTool[] = TOOL_REGISTRY) {

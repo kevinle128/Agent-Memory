@@ -32,6 +32,9 @@ and have their own memory and loadout.
 This MCP server is read-only. It answers from the data of the teams you are an active member of.
 It never changes data.
 
+It also reads recorded agent sessions: \`session_search\` finds them and \`session_read\` shows their
+messages and tool calls (see topic \`access\`).
+
 Start with:
 - \`whoami\`: your user, your teams, your role in each team.
 - \`help\` with a topic: \`memory-pipeline\`, \`access\`, \`knowledge\`, \`glossary\`.
@@ -97,15 +100,22 @@ Rules:
   - \`restricted\`: team admins, and members that an access rule names (by user, by team role or by agent).
 - Members have read access only. This server has no write tool.
 
+Sessions (\`session_search\`, \`session_read\`) have their own rule:
+- You always read your own sessions.
+- A team admin reads every session of the team.
+- Others also read the turns of a person on the same task: a task that they worked on too.
+- A session you cannot read and one that does not exist give "No readable session with id ...".
+
 Errors do not reveal what exists. A team you cannot read and a team that does not exist give
 the same answer: "No readable team with id ...". A wiki or code graph that is missing,
 restricted, private to another person, or in another team gives: "No readable wiki or code
 graph with id ...".
 
-If \`whoami\` shows no teams, you are not an active member of any team and every tool returns
-nothing. Ask a team admin to add you in the Agent-Memory Panel.
+If \`whoami\` shows no teams, the team tools return nothing, and the session tools show your own
+sessions only. Ask a team admin to add you in the Agent-Memory Panel.
 
-Sources: MemoryCore/src/metadata/service/permission-checker.ts, MemoryPanel/src/panel/mcp/access.ts.`,
+Sources: MemoryCore/src/metadata/service/permission-checker.ts,
+MemoryCore/src/device-capture/read-access.ts, MemoryPanel/src/panel/mcp/access.ts.`,
   },
   {
     id: 'knowledge',

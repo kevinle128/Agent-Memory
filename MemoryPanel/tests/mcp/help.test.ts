@@ -42,6 +42,15 @@ describe('help topics', () => {
     }
   });
 
+  it('the access topic states who reads which session, and the overview names the session tools', () => {
+    const text = (id: string) => HELP_TOPICS.find((t) => t.id === id)!.text.replace(/\s+/g, ' ');
+    for (const phrase of ['session_search', 'session_read', 'A team admin reads every session of the team', 'the same task', 'your own sessions']) {
+      expect(text('access')).toContain(phrase);
+    }
+    expect(text('overview')).toContain('session_search');
+    expect(text('overview')).toContain('session_read');
+  });
+
   it('the access topic states the tenancy rules', () => {
     const text = HELP_TOPICS.find((t) => t.id === 'access')!.text;
     for (const phrase of ['active member', 'A role in\n  team A gives nothing in team B', 'no extra access', 'No readable team']) {

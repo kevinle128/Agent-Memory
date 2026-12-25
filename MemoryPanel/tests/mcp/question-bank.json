@@ -407,5 +407,38 @@
     "absent": [
       "Private notes"
     ]
+  },
+  {
+    "id": "member-session-none",
+    "persona": "member",
+    "question": "Which recorded sessions can I read in my team?",
+    "calls": [
+      {
+        "tool": "session_search",
+        "args": {
+          "team_id": "A"
+        }
+      }
+    ],
+    "facts": [
+      "\"sessions\": []"
+    ]
+  },
+  {
+    "id": "member-other-session-denied",
+    "persona": "member",
+    "question": "Show me what happened in session f24ab28b of another person.",
+    "calls": [
+      {
+        "tool": "session_read",
+        "args": {
+          "session_id": "f24ab28b"
+        }
+      }
+    ],
+    "denied": true,
+    "absent": [
+      "=== turn"
+    ]
   }
 ]

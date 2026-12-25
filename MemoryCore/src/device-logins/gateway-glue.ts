@@ -13,8 +13,8 @@
 
 import type http from "node:http";
 import type { Duplex } from "node:stream";
-import type { ReadScope, Viewer } from "../device-capture/read-access.js";
-import type { DeviceCaptureService } from "../device-capture/service.js";
+import type { ReadScope, Viewer, ViewerDeps } from "../device-capture/read-access.js";
+import type { DeviceCaptureService, SessionRead, SessionSearch } from "../device-capture/service.js";
 import { authenticateV3, extractUserKeyHeader } from "../metadata/router/auth.js";
 import type { MetadataService } from "../metadata/service/metadata-service.js";
 import { DEVICE_CHANNEL_PATH, DEVICE_HTTP_PREFIX, DEVICE_REVOKE_PATH } from "./constants.js";
@@ -66,6 +66,41 @@ const header = (req: http.IncomingMessage, name: string): string => {
   const v = req.headers[name];
   return (Array.isArray(v) ? v[0] : v ?? "").trim();
 };
+
+const isText = (v: unknown, max = Number.MAX_SAFE_INTEGER): v is string => typeof v === "string" && v.length >= 1 && v.length <= max;
+const isCount = (v: unknown, max: number): v is number => Number.isInteger(v) && (v as number) >= 1 && (v as number) <= max;
+
+/** The named fields of an object, when each has its type; null otherwise. */
+function fields(v: unknown, numbers: string[], texts: string[]): Record<string, unknown> | null {
+  if (!v || typeof v !== "object") return null;
+  const o = v as Record<string, unknown>;
+  if (!numbers.every((k) => Number.isFinite(o[k])) || !texts.every((k) => typeof o[k] === "string")) return null;
+  return Object.fromEntries([...numbers, ...texts].map((k) => [k, o[k]]));
+}
+
+/** The body of `history-sessions`, or the name of its first bad field. */
+function sessionSearchOf(input: Record<string, unknown>): SessionSearch | string {
+  const { session_id_contains: sessionContains, user, team_id: teamId, task_id: taskId, limit = 20, after } = input;
+  if (sessionContains !== undefined && !isText(sessionContains, 256)) return "session_id_contains";
+  if (user !== undefined && !isText(user)) return "user";
+  if (teamId !== undefined && !isText(teamId)) return "team_id";
+  if (taskId !== undefined && !isText(taskId)) return "task_id";
+  if (!isCount(limit, 50)) return "limit";
+  const cursor = after === undefined ? undefined : fields(after, ["as_of", "last_at"], ["user_id", "session_id"]);
+  if (cursor === null) return "after";
+  return { sessionContains, user, teamId, taskId, limit, after: cursor as SessionSearch["after"] };
+}
+
+/** The body of `history-session`, or the name of its first bad field. */
+function sessionReadOf(input: Record<string, unknown>): SessionRead | string {
+  const { session_id: sessionId, user, from, limit = 5 } = input;
+  if (!isText(sessionId)) return "session_id";
+  if (user !== undefined && !isText(user)) return "user";
+  if (!isCount(limit, 20)) return "limit";
+  const position = from === undefined ? undefined : fields(from, ["ended_at"], ["stream_id", "turn_id"]);
+  if (position === null) return "from";
+  return { sessionId, user, limit, from: position as SessionRead["from"] };
+}
 
 function reject(socket: Duplex, status: number, text: string): void {
   socket.write(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\n\r\n`);
@@ -215,23 +250,41 @@ export class DeviceGateway {
       };
       // History is read by a user key with the gateway token, never a device key. The viewer is the key's user, or the user a
       // system admin (the Panel) acts for; the admin's own right does not count then. Null: the 403 is already sent.
+      // This finds the viewer and decides no right: each route applies its own rule.
       const callerId = auth.ctx.userId;
+      const viewerOf = async (): Promise<Viewer | null> => {
+        if (!acting) return { userId: callerId, isSystemAdmin: auth.ctx!.isSystemAdmin };
+        const user = await meta.getUserById(acting);
+        if (!user || user.status !== "active") return (reply(403, "forbidden", "acting_user_id names no active user"), null);
+        return { userId: user.user_id, isSystemAdmin: user.user_type === "system_admin" };
+      };
+      const roleOf = async (teamId: string, userId: string) => {
+        const member = await meta.getTeamMember(teamId, userId);
+        return member?.status === "active" ? member.role : null;
+      };
+      // `history`, `export`, `history-info` and `history-git-blob`: one named owner, and a system admin reads everything.
       const historyRead = async (): Promise<{ owner: string; scope: ReadScope } | null> => {
-        let viewer: Viewer = { userId: callerId, isSystemAdmin: auth.ctx!.isSystemAdmin };
-        if (acting) {
-          const user = await meta.getUserById(acting);
-          if (!user || user.status !== "active") return (reply(403, "forbidden", "acting_user_id names no active user"), null);
-          viewer = { userId: user.user_id, isSystemAdmin: user.user_type === "system_admin" };
-        }
+        const viewer = await viewerOf();
+        if (!viewer) return null;
         const owner = str("user_id") || viewer.userId;
-        const roleOf = async (teamId: string, userId: string) => {
-          const member = await meta.getTeamMember(teamId, userId);
-          return member?.status === "active" ? member.role : null;
-        };
         const scope = await this.deps.capture!.readScope(viewer, owner, str("task_id"), roleOf);
         if (scope === "forbidden") return (reply(403, "forbidden", "no permission to read this history"), null);
         return { owner, scope };
       };
+      // `history-sessions` and `history-session`: every owner, and no right of a system admin.
+      const viewerDeps: ViewerDeps = {
+        teamsOf: async (userId) => {
+          const ids: string[] = [];
+          for (;;) {
+            const page = await meta.listTeamsByUser(userId, { limit: 100, offset: ids.length });
+            ids.push(...page.items.map((t) => t.team_id));
+            if (page.items.length === 0 || ids.length >= page.total) return ids;
+          }
+        },
+        roleOf,
+        usernameOf: async (userId) => (await meta.getUserById(userId))?.username ?? "",
+      };
+      const gone = () => res.destroyed;
       const toolOf = (): "claude" | "codex" | "agy" | null => {
         const t = str("tool");
         return t === "claude" || t === "codex" || t === "agy" ? t : null;
@@ -296,6 +349,28 @@ export class DeviceGateway {
           const read = await historyRead();
           if (!read) return;
           return ok({ oldest_turn_at: this.deps.capture.oldestTurnAt(read.owner, read.scope) });
+        }
+        case "history-sessions": {
+          if (!this.deps.capture) return reply(404, "not_found", "capture is not enabled");
+          const viewer = await viewerOf();
+          if (!viewer) return;
+          const q = sessionSearchOf(input);
+          if (typeof q === "string") return reply(400, "invalid_param", `${q} is not valid`);
+          const found = await this.deps.capture.sessionsFor(viewer.userId, viewerDeps, q, gone);
+          return gone() ? undefined : ok(found);
+        }
+        case "history-session": {
+          if (!this.deps.capture) return reply(404, "not_found", "capture is not enabled");
+          const viewer = await viewerOf();
+          if (!viewer) return;
+          const q = sessionReadOf(input);
+          if (typeof q === "string") return reply(400, "invalid_param", `${q} is not valid`);
+          const read = await this.deps.capture.sessionFor(viewer.userId, viewerDeps, q, gone);
+          if (gone()) return;
+          if (read.status === "not_found") return reply(404, "not_found", "no readable session with this id");
+          if (read.status === "ambiguous") return reply(409, "ambiguous_session", "more than one person has this session id; name one in user", { owners: read.owners });
+          const { status: _, ...page } = read;
+          return ok(page);
         }
         case "status":
           return ok({ enabled: true });

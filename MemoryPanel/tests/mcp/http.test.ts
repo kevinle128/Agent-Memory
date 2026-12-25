@@ -33,8 +33,8 @@ describe('agent-memory MCP over HTTP', () => {
       const tools = await client.listTools();
       expect(tools.tools.map((t) => t.name).sort()).toEqual([
         'code_callees', 'code_callers', 'code_explore', 'code_files', 'code_impact', 'code_node',
-        'code_search', 'code_status', 'help', 'knowledge_list', 'whoami', 'wiki_graph', 'wiki_list',
-        'wiki_read', 'wiki_search',
+        'code_search', 'code_status', 'help', 'knowledge_list', 'session_read', 'session_search', 'whoami', 'wiki_graph',
+        'wiki_list', 'wiki_read', 'wiki_search',
       ]);
       for (const tool of tools.tools) {
         expect(tool.inputSchema.properties).toHaveProperty('team_id');
