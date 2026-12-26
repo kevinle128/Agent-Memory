@@ -308,6 +308,8 @@ function validateRow(r: CaptureRow, b: { from_seq: number; to_seq: number }, bad
 function validatePack(r: CaptureRow, b: { from_seq: number; to_seq: number }, bad: (why: string) => never): void {
   if (copiedBytes(r.pack!) === null || r.pack!.row.seq !== r.seq || r.d === undefined) bad("packed row");
   if (r.pack!.base !== undefined && r.pack!.base >= r.seq) bad("packed row");
+  // The digest covers the row without `d`, and a stored row is never packed or in parts: the inner row carries none of them.
+  if (["d", "pack", "parts"].some((k) => Object.hasOwn(r.pack!.row, k))) bad("packed row");
   validateRow({ ...r.pack!.row, d: r.d }, b, bad);
 }
 

@@ -103,6 +103,13 @@ describe("packed rows", () => {
       packed(two, one, { row: { ...two, seq: 9 } }),
       { ...packed(two, one), d: undefined },
       { ...packed(two, one), d: one.d },
+      // Transport fields inside the row: the digest is then taken over a row that holds them, which a whole row never does.
+      ...[{ d: "x" }, { pack: {} }, { parts: {} }].map((extra) => {
+        const { d: _, ...row } = two;
+        const p = packed(two, one);
+        const inner = { ...p.pack!.row, ...extra };
+        return { ...p, d: sha(JSON.stringify({ ...inner, raw: row.raw })), pack: { ...p.pack!, row: inner } } as CaptureRow;
+      }),
     ];
     for (const [i, r] of bad.entries()) expect(await send(h, batch(`bad-${i}`, [r]))).toMatchObject({ status: 400, code: "invalid_param" });
     h.store.connection().exec("DELETE FROM device_capture_rows WHERE seq = 1");
