@@ -26,6 +26,8 @@ let proposalsRefusal: { code: number; message: string } | null;
 let memoryFails: boolean;
 /** What Core adds to a session while skill suggestions are on. */
 let skillPart: Record<string, unknown>;
+/** Core refuses a raw read with this; null when it answers. */
+let rawRefusal: { code: number; message: string } | null;
 let calls: Array<{ path: string; body: Record<string, unknown> }>;
 
 const ok = (data: unknown) => ({ code: 0, message: 'ok', request_id: 'req', data });
@@ -71,6 +73,12 @@ function coreRead(path: string, body: Record<string, unknown>) {
     const { limit, offset } = body.pagination as { limit: number; offset: number };
     return ok({ items: proposals.slice(offset, offset + limit), total: proposals.length });
   }
+  if (path === '/v3/session-history/raw-calls' || path === '/v3/session-history/raw-call') {
+    if (rawRefusal) return { ...rawRefusal, request_id: 'req', data: null };
+    return path.endsWith('raw-calls')
+      ? ok({ calls: [{ id: 'c1', trace_id: 't1' }], next_cursor: 'next' })
+      : ok({ request: '{}', response: 'text', cut: false });
+  }
   throw new Error(`unexpected Core path ${path}`);
 }
 
@@ -84,6 +92,7 @@ beforeEach(async () => {
   proposalsRefusal = null;
   memoryFails = false;
   skillPart = {};
+  rawRefusal = null;
   calls = [];
   const meta = h.fixture.deps.kernelHttp;
   const postEnvelope = async (path: string, body: Record<string, unknown>, cred: never) => {
@@ -510,5 +519,110 @@ describe('the text of a failed call', () => {
     expect(res.status).toBe(500);
     expect(res.body.message).toBe('FEEDBACK_STORE_ERROR');
     expectLoggedOnly(res.body);
+  });
+});
+
+describe('raw model calls', () => {
+  const list = { ...sessionA };
+  const one = { ...sessionA, trace_id: 't1', id: 'c1' };
+  const routes = [
+    ['raw-calls', list],
+    ['raw-call', one],
+  ] as const;
+  const rawReads = () => calls.filter((c) => c.path.includes('/raw-call'));
+
+  it.each(routes)('refuses a member and an admin of another team on %s', async (route, body) => {
+    for (const user of ['mia', 'olly', 'bea']) {
+      const res = await call(route, user, body);
+      expect(res.status).toBe(403);
+      expect(res.body.message).toBe('NOT_TEAM_ADMIN');
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it.each(routes)('answers 404 on %s for a session that the team has no message of', async (route, body) => {
+    const res = await call(route, 'ann', { ...body, session_id: 'other' });
+    expect(res.status).toBe(404);
+    expect(res.body.message).toBe('SESSION_NOT_FOUND');
+    expect(rawReads()).toEqual([]);
+  });
+
+  it.each(routes)('answers 400 on %s when an id of the session is missing', async (route, body) => {
+    const { agent_id: _agent, ...noAgent } = body;
+    const res = await call(route, 'ann', noAgent);
+    expect(res.status).toBe(400);
+    expect(res.body.message).toBe('INVALID_SESSION_KEY');
+  });
+
+  it('sends Core the three ids of the checked key, and the cursor', async () => {
+    const res = await call('raw-calls', 'ann', { ...list, cursor: 'abc', instance_id: 'other', limit: 1000 });
+    expect(res.status).toBe(200);
+    expect(res.body.data).toEqual({ calls: [{ id: 'c1', trace_id: 't1' }], next_cursor: 'next' });
+    expect(rawReads()).toEqual([
+      { path: '/v3/session-history/raw-calls', body: { team_id: 'A', user_id: 'mia', session_id: 'S', cursor: 'abc' } },
+    ]);
+    calls = [];
+    await call('raw-calls', 'ann', list);
+    expect(rawReads()[0]!.body).toEqual({ team_id: 'A', user_id: 'mia', session_id: 'S' });
+  });
+
+  it('sends Core the trace and call id of one raw call', async () => {
+    const res = await call('raw-call', 'ann', { ...one, cursor: 'no', extra: true });
+    expect(res.body.data).toEqual({ request: '{}', response: 'text', cut: false });
+    expect(rawReads()).toEqual([
+      {
+        path: '/v3/session-history/raw-call',
+        body: { team_id: 'A', user_id: 'mia', session_id: 'S', trace_id: 't1', id: 'c1' },
+      },
+    ]);
+  });
+
+  it.each([
+    ['raw-calls', { cursor: 7 }],
+    ['raw-calls', { cursor: 'x'.repeat(2001) }],
+    ['raw-call', { trace_id: undefined }],
+    ['raw-call', { id: '' }],
+    ['raw-call', { id: 'x'.repeat(2001) }],
+  ])('refuses %s with %j', async (route, part) => {
+    const res = await call(route, 'ann', { ...(route === 'raw-call' ? one : list), ...part });
+    expect(res.status).toBe(400);
+    expect(res.body.message).toBe('INVALID_FILTER');
+    expect(calls).toEqual([]);
+  });
+
+  it.each([
+    [409, 'LANGFUSE_NOT_ENABLED'],
+    [422, 'LANGFUSE_KEYS_REFUSED'],
+    [503, 'LANGFUSE_UNREACHABLE'],
+    [404, 'RAW_CALL_NOT_FOUND'],
+  ])('passes status %i and %s of Core to the page', async (code, message) => {
+    rawRefusal = { code, message };
+    for (const [route, body] of routes) {
+      const res = await call(route, 'ann', body);
+      expect(res.status).toBe(code);
+      expect(res.body.message).toBe(message);
+    }
+  });
+
+  it('gives a fixed code for any other refusal', async () => {
+    rawRefusal = { code: 500, message: 'boom upstream-detail' };
+    for (const [route, body] of routes) {
+      const res = await call(route, 'ann', body);
+      expect(res.status).toBe(500);
+      expect(res.body.message).toBe('SESSION_HISTORY_FETCH_ERROR');
+    }
+  });
+
+  it('waits 60 seconds for a raw read', async () => {
+    const real = h.fixture.deps.kernelHttp;
+    const waits: Array<number | undefined> = [];
+    h.fixture.deps.kernelHttp = {
+      postEnvelope: async (path: string, body: Record<string, unknown>, cred: { timeoutMs?: number }) => {
+        if (path.includes('/raw-call')) waits.push(cred.timeoutMs);
+        return real.postEnvelope(path, body, cred as never);
+      },
+    } as unknown as PanelDeps['kernelHttp'];
+    for (const [route, body] of routes) await call(route, 'ann', body);
+    expect(waits).toEqual([60_000, 60_000]);
   });
 });

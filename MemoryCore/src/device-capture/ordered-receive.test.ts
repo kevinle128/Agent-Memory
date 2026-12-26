@@ -14,7 +14,7 @@ import { MemoryCaptureBuffer, RedisCaptureBuffer, pieceKey, type CaptureBuffer }
 import { DeviceCaptureService, type CaptureBatch, type CapturePart, type CaptureResult, type CaptureRow, type CaptureTurnMark } from "./service.js";
 import { DeviceCaptureStore } from "./store.js";
 import { READ_ALL } from "./read-access.js";
-import { FakeRedis, captureFrame, claudeExchangeRows } from "./test-support.js";
+import { FakeRedis, captureFrame, claudeExchangeRows, oneTeam } from "./test-support.js";
 
 const T0 = Date.parse("2026-12-09T04:00:00Z");
 const DEV = { deviceId: "dev-a", userId: "user-a" };
@@ -61,7 +61,7 @@ function open(file: string, buffer: CaptureBuffer, texts: string[], logs: string
     now: () => T0 + 3_600_000,
     log: { info: (m) => logs.push(m), warn: (m) => logs.push(m) },
     buffer,
-    langfuse: { send: async (json) => (sent.push(json), { outcome: "sent" as const }) },
+    langfuseTeams: oneTeam({ send: async (json) => (sent.push(json), { outcome: "sent" as const }) }),
   });
   return { store, service };
 }

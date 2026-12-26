@@ -1,5 +1,5 @@
 /**
- * `/v3/session-history/*`: what one session gave to memory. For the Panel.
+ * `/v3/session-history/*`: what one session gave to memory, and its raw model calls. For the Panel.
  */
 import type { ZodError } from "zod";
 
@@ -21,6 +21,7 @@ import {
   type SessionHistoryL2Run,
   type SessionHistoryListData,
 } from "./session-history-schemas.js";
+import { handleRawCall, handleRawCalls } from "./session-history-raw-handlers.js";
 import { errorEnvelope, successEnvelope } from "./v2-router.js";
 import type { ApiResponseEnvelope, V2AuthContext } from "./v2-schemas.js";
 
@@ -218,5 +219,7 @@ export function makeSessionHistoryRouteTable(): Record<string, RouteHandler> {
   return {
     "/v3/session-history/list": handleList,
     "/v3/session-history/get": handleGet,
+    "/v3/session-history/raw-calls": handleRawCalls,
+    "/v3/session-history/raw-call": handleRawCall,
   };
 }

@@ -998,6 +998,51 @@ export function runMetadataStoreContract(
       });
     });
 
+    // ── Langfuse connection of a team ──
+
+    describe("team Langfuse connection", () => {
+      const connection = (teamId: string, over: Record<string, unknown> = {}) => ({
+        team_id: teamId, enabled: true, host: "http://langfuse.local:3000", public_key: "pk-1", secret_key: "secret-1", project_name: "Project A", ...over,
+      });
+
+      it("stores one row for each team and reads it back", async () => {
+        expect(await store.getTeamLangfuse("t1")).toBeNull();
+        const saved = await store.upsertTeamLangfuse(connection("t1"));
+        expect(saved).toMatchObject({ ...connection("t1"), version: 1 });
+        expect(saved.updated_at).toBeTruthy();
+        expect(await store.getTeamLangfuse("t1")).toEqual(saved);
+        const second = await store.upsertTeamLangfuse(connection("t1", { host: "https://other.example", expected_version: 1 }));
+        expect(second).toMatchObject({ host: "https://other.example", version: 2 });
+        expect(await store.getTeamLangfuse("t1")).toEqual(second);
+      });
+
+      it("refuses a write on another version and keeps the row", async () => {
+        await expect(async () => store.upsertTeamLangfuse(connection("t1", { expected_version: 1 }))).rejects.toMatchObject({ reason: "version_mismatch" });
+        expect(await store.getTeamLangfuse("t1")).toBeNull();
+        const saved = await store.upsertTeamLangfuse(connection("t1"));
+        await expect(async () => store.upsertTeamLangfuse(connection("t1", { host: "https://late.example", expected_version: 7 }))).rejects.toMatchObject({ reason: "version_mismatch" });
+        expect(await store.getTeamLangfuse("t1")).toEqual(saved);
+      });
+
+      it("lists only the connections that are on", async () => {
+        await store.upsertTeamLangfuse(connection("t2"));
+        await store.upsertTeamLangfuse(connection("t1", { enabled: false }));
+        await store.upsertTeamLangfuse(connection("t3"));
+        expect((await store.listEnabledTeamLangfuse()).map((r) => r.team_id)).toEqual(["t2", "t3"]);
+      });
+
+      it("removes the row when the team is deleted", async () => {
+        const owner = await store.createUser(uniqueUserInput());
+        const gone = await store.createTeam(teamInput(owner.user_id, { name: "gone" }));
+        const kept = await store.createTeam(teamInput(owner.user_id, { name: "kept" }));
+        await store.upsertTeamLangfuse(connection(gone.team_id));
+        await store.upsertTeamLangfuse(connection(kept.team_id));
+        await store.deleteTeams([gone.team_id]);
+        expect(await store.getTeamLangfuse(gone.team_id)).toBeNull();
+        expect(await store.getTeamLangfuse(kept.team_id)).not.toBeNull();
+      });
+    });
+
     // ── InstanceUpstreamConfig (v2 模型组) ─────────────────────────────────
 
     describe("InstanceUpstreamConfig v2 (model groups)", () => {

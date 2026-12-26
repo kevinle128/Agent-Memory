@@ -36,6 +36,8 @@ import type {
   UpsertTaskInput,
   UpsertTaskResult,
   WebhookRecord,
+  TeamLangfuseEntity,
+  UpsertTeamLangfuseInput,
   TaskSessionEntity,
   WebhookOutboxRow,
   ClaimedOutboxRow,
@@ -194,6 +196,13 @@ export interface IMetadataStore {
   deleteTasks(taskIds: string[]): MaybePromise<BatchDeleteResult>;
   listTasksByTeam(teamId: string, pagination?: PaginationParams | null, filter?: TaskFilter): MaybePromise<ListPage<TaskEntity>>;
   listTasks(filter: TaskFilter, pagination?: PaginationParams | null): MaybePromise<ListPage<TaskEntity>>;
+
+  // ── Langfuse connection of a team ──
+  getTeamLangfuse(teamId: string): MaybePromise<TeamLangfuseEntity | null>;
+  /** Throws InstanceUpstreamWriteConflictError("version_mismatch") when `expected_version` differs from the stored one. */
+  upsertTeamLangfuse(input: UpsertTeamLangfuseInput): MaybePromise<TeamLangfuseEntity>;
+  /** The connections that are on, by team id. */
+  listEnabledTeamLangfuse(): MaybePromise<TeamLangfuseEntity[]>;
 
   // ── Webhook（Plane workspace ↔ team 映射 + 会话推送目标）──
   /**

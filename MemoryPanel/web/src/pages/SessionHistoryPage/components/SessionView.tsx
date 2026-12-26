@@ -2,7 +2,7 @@
  * The right side of the page: head of the selected session and its tabs. Each
  * tab reads its own part, so an error in one does not empty the others.
  */
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button } from 'tea-component';
 import type { SessionItem } from '../../../lib/api/session-history';
@@ -23,7 +23,7 @@ import { KIND_KEY, ResultList, type RowContext } from './ResultRow';
 import { MemoryTab, type MessagesView } from './MemoryTab';
 import { useErrorText } from '../../ProcessingHistoryPage/components/shared';
 
-export const TABS = ['overview', 'memory', 'skills', 'used'] as const;
+export const TABS = ['overview', 'memory', 'skills', 'used', 'raw'] as const;
 export type TabId = (typeof TABS)[number];
 
 const TAB_KEY: Record<TabId, string> = {
@@ -31,6 +31,7 @@ const TAB_KEY: Record<TabId, string> = {
   memory: 'sessionHistory.tab.memory',
   skills: 'sessionHistory.tab.skills',
   used: 'sessionHistory.tab.used',
+  raw: 'sessionHistory.tab.raw',
 };
 
 const KIND_DESC: Record<ResultKind, string> = {
@@ -103,6 +104,8 @@ export function SessionTabs(props: {
   userName: string;
   messages: Omit<MessagesView, 'part' | 'userName'>;
   rows: RowContext;
+  /** Content of the Raw model calls tab. The tab is there only with it: the team has Langfuse on. */
+  raw?: ReactNode;
 }) {
   const { t } = useTranslation();
   const { state, tab, rows } = props;
@@ -170,7 +173,8 @@ export function SessionTabs(props: {
     if (!kind || unknown[kind]) return undefined;
     return kind === 'skill' && tasks ? tasks.length : items[kind]?.length;
   };
-  const tabWidths = TABS.map(tabCount).join();
+  const tabs = TABS.filter((id) => id !== 'raw' || !!props.raw);
+  const tabWidths = tabs.map(tabCount).join();
   useEffect(() => {
     const row = tabRow.current;
     const selected = row?.querySelector('[aria-selected="true"]');
@@ -180,7 +184,7 @@ export function SessionTabs(props: {
   return (
     <div className="_sh-card">
       <div ref={tabRow} className="_sh-tabs" role="tablist">
-        {TABS.map((id) => {
+        {tabs.map((id) => {
           const count = tabCount(id);
           return (
             <button
@@ -201,6 +205,7 @@ export function SessionTabs(props: {
         })}
       </div>
       <div className="_sh-pad">
+        {tab === 'raw' && props.raw}
         {tab === 'overview' && (
           <>
             <div className="_sh-over">

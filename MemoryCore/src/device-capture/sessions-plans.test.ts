@@ -53,7 +53,7 @@ describe("a step over two capture files", () => {
       db.close();
     }
     expect(h.store.headTurns("l0", 10).map((t) => t.turnId)).toEqual(["t1"]);
-    expect(h.store.headTurns("langfuse", 10, { now: T0 }).map((t) => t.turnId)).toEqual(["t1"]);
+    expect(h.store.headTurns("langfuse", 10, { teamId: "team-1", now: T0 }).map((t) => t.turnId)).toEqual(["t1"]);
   });
 });
 
@@ -75,6 +75,8 @@ function badLines(h: Rig, sql: string): string[] {
     .filter((d) => {
       if (/^SCAN /.test(d)) return !/^SCAN (\(subquery|pids\b|requests\b|CONSTANT ROW|[\w.]+ USING (COVERING )?INDEX (device_capture_turns_waiting_\w+|device_capture_l1_outbox_unsent)\b)/.test(d);
       // A search must name the stream, the user or the hash; a walk over streams is a page of its own.
+      // The waiting turns of one team are a part of the index of all waiting turns, which the export may walk.
+      if (/USING INDEX device_capture_turns_waiting_langfuse_team \(team_id=\?\)/.test(d)) return false;
       return /^SEARCH (?!\(subquery)/.test(d) && !/device_id=\? AND stream_id=\?|\(device_id,stream_id\)>|user_id=\?|sha256=\?|device_id=\? AND batch_id=\?|type=|state=\?|step=\?/.test(d) && !/device_id=\?\)/.test(d);
     });
 }
@@ -104,7 +106,7 @@ describe("the statements on the history file", () => {
     h.store.teamIdsOf(DEV.userId);
     h.store.oldestTurnAt(DEV.userId, READ_ALL);
     h.store.gitBlobSlice("0".repeat(64), 0, 10);
-    for (const step of STEPS) h.store.headTurns(step, 10, { now: T0 });
+    for (const step of STEPS) h.store.headTurns(step as "langfuse", 10, { teamId: "team-1", now: T0 });
 
     const onHistory = [...seen].filter((sql) => /\bother\./.test(sql) && /^\s*(SELECT|WITH|INSERT|UPDATE|DELETE)/i.test(sql));
     expect(onHistory.length).toBeGreaterThan(20);

@@ -292,6 +292,11 @@ const WAITING_INDEXES = {
   langfuse: "complete = 1 AND langfuse_done = 0 AND langfuse_failed = 0",
 };
 export type TurnStep = keyof typeof WAITING_INDEXES;
+/**
+ * The Langfuse step reads one team at a time, so that the turns of a team without a connection, which wait, are not read.
+ * The attached read-only file can lack this index.
+ */
+const TEAM_WAITING_INDEX = "device_capture_turns_waiting_langfuse_team";
 /** What a turn needs to be taken up by a step (`t`), and what makes an earlier turn (`p`) hold it back: the earlier turn has not finished the same step. */
 const STEP_SQL: Record<TurnStep, { ready: string; waits: string }> = {
   timeline: { ready: "t.recorded = 1 AND t.timeline_done = 0", waits: "p.recorded = 1 AND p.timeline_done = 0" },
@@ -337,6 +342,14 @@ const HANDOVER = "handover:";
 /** A statement after the last step of a move changes one turn; no row means the write would report what it did not do. */
 function changedOne(changes: number | bigint): void {
   if (Number(changes) !== 1) throw new Error("a turn that moved was not marked");
+}
+
+/** Which heads `headTurns` lists; see there. */
+export interface HeadOptions {
+  now?: number;
+  after?: StreamRef | null;
+  stream?: StreamRef;
+  tried?: boolean;
 }
 
 /** Where a stream's processing stands, for paging over streams. */
@@ -523,6 +536,8 @@ export class DeviceCaptureStore {
   private sessions = false;
   /** The file that takes no writes is attached as `other`. */
   private attached = false;
+  /** The files that have the index of the waiting turns of a team, as found at start. */
+  private teamIndexed = new Set<File>();
   /** The generation of the switch, when there is a sessions file. */
   private gen = 0;
 
@@ -661,6 +676,7 @@ export class DeviceCaptureStore {
     for (const [name, where] of Object.entries(WAITING_INDEXES)) {
       this.db.exec(`CREATE INDEX IF NOT EXISTS device_capture_turns_waiting_${name} ON device_capture_turns (device_id, stream_id, end_seq, ended_at, turn_id) WHERE ${where}`);
     }
+    this.db.exec(`CREATE INDEX IF NOT EXISTS ${TEAM_WAITING_INDEX} ON device_capture_turns (team_id, device_id, stream_id, end_seq, ended_at, turn_id) WHERE ${WAITING_INDEXES.langfuse}`);
     this.db.exec("CREATE INDEX IF NOT EXISTS device_capture_turns_user_task ON device_capture_turns (user_id, task_id)");
     this.db.exec("CREATE INDEX IF NOT EXISTS device_capture_turns_user_team ON device_capture_turns (user_id, team_id, ended_at)");
     this.db.exec("CREATE INDEX IF NOT EXISTS device_capture_turns_unresolved ON device_capture_turns (ended_at) WHERE complete = 1 AND resolved = 0");
@@ -674,6 +690,7 @@ export class DeviceCaptureStore {
     }
     this.attached = other !== null;
     if (other !== null) this.db.prepare("ATTACH DATABASE ? AS other").run(`${pathToFileURL(other).href}?mode=ro`);
+    this.teamIndexed = new Set(this.files().filter((f) => this.db.prepare(`SELECT 1 FROM ${f}.sqlite_master WHERE type = 'index' AND name = ?`).get(TEAM_WAITING_INDEX) !== undefined));
   }
 
   /** The stored body of a new row, in the form of the file that takes the writes. */
@@ -1682,26 +1699,35 @@ export class DeviceCaptureStore {
    * the step, if it is ready for it. A turn behind one that waits is never listed, so a step never runs out of order in a stream.
    * `after` pages over streams (a stream is listed once, whatever the state of the others); `stream` asks for one stream only.
    * For the Langfuse step, `tried` keeps the heads with a counted try (true, the longest due first) or without one (false).
+   * That step is of one team: only its turns are listed, and only its earlier turns hold one back.
    */
-  headTurns(step: TurnStep, limit: number, o: { now?: number; after?: StreamRef | null; stream?: StreamRef; tried?: boolean } = {}): TurnRecord[] {
+  headTurns(step: "langfuse", limit: number, o: HeadOptions & { teamId: string }): TurnRecord[];
+  headTurns(step: Exclude<TurnStep, "langfuse">, limit: number, o?: HeadOptions): TurnRecord[];
+  headTurns(step: TurnStep, limit: number, o: HeadOptions & { teamId?: string } = {}): TurnRecord[] {
     const { ready, waits } = STEP_SQL[step];
-    const args: (string | number)[] = step === "langfuse" ? [o.now ?? 0] : [];
+    const team = step === "langfuse" ? [o.teamId!] : [];
+    const ofTeam = (a: string) => (team.length ? ` AND ${a}.resolved = 1 AND ${a}.team_id = ?` : "");
+    const args: (string | number)[] = step === "langfuse" ? [o.now ?? 0, ...team] : [];
     let scope = o.tried === undefined ? "" : ` AND t.langfuse_tries ${o.tried ? ">" : "="} 0`;
     if (o.after) (scope += " AND (t.device_id, t.stream_id) > (?, ?)", args.push(o.after.deviceId, o.after.streamId));
     if (o.stream) (scope += " AND t.device_id = ? AND t.stream_id = ?", args.push(o.stream.deviceId, o.stream.streamId));
-    // Sorted by the wait, SQLite would otherwise read an index that also holds the turns that are left out.
-    const index = o.tried ? "INDEXED BY device_capture_turns_waiting_langfuse " : "";
+    // SQLite would otherwise read an index that also holds the turns that are left out: of other teams, or, sorted by the wait, finished ones.
+    const index = (f: File) => {
+      if (team.length && this.teamIndexed.has(f)) return `INDEXED BY ${TEAM_WAITING_INDEX} `;
+      return o.tried ? "INDEXED BY device_capture_turns_waiting_langfuse " : "";
+    };
     const current = (f: File, a: string) => (this.attached ? ` AND ${isCurrent(f, a)}` : "");
     // An earlier turn of the stream that waits holds a turn back, whichever file holds it.
     const earlier = this.files()
-      .map((f) => ` AND NOT EXISTS (SELECT 1 FROM ${f}.device_capture_turns p WHERE p.device_id = t.device_id AND p.stream_id = t.stream_id AND p.complete = 1 AND ${waits}
+      .map((f) => ` AND NOT EXISTS (SELECT 1 FROM ${f}.device_capture_turns p ${team.length && this.teamIndexed.has(f) ? `INDEXED BY ${TEAM_WAITING_INDEX} ` : ""}WHERE p.device_id = t.device_id AND p.stream_id = t.stream_id AND p.complete = 1 AND ${waits}${ofTeam("p")}
           AND (p.end_seq, p.ended_at, p.turn_id) < (t.end_seq, t.ended_at, t.turn_id)${current(f, "p")})`)
       .join("");
     const sql = `${this.files()
-      .map((f) => `SELECT ${TURN_COLUMNS} FROM ${f}.device_capture_turns t ${index}WHERE t.complete = 1 AND ${ready}${scope}${current(f, "t")}${earlier}`)
+      .map((f) => `SELECT ${TURN_COLUMNS} FROM ${f}.device_capture_turns t ${index(f)}WHERE t.complete = 1 AND ${ready}${ofTeam("t")}${scope}${current(f, "t")}${earlier}`)
       .join(" UNION ALL ")} ORDER BY ${o.tried ? "langfuse_next_at, " : ""}device_id, stream_id, end_seq, ended_at, turn_id LIMIT ?`;
     // One stream has one head, and the order of the stream's index finds it first.
-    return (this.db.prepare(sql).all(...this.files().flatMap(() => args), o.stream ? 1 : limit) as Record<string, unknown>[]).map((r) => this.turnOf(r));
+    // Each file binds what `t` takes, then the team of each `p` that can hold it back.
+    return (this.db.prepare(sql).all(...this.files().flatMap(() => [...args, ...this.files().flatMap(() => team)]), o.stream ? 1 : limit) as Record<string, unknown>[]).map((r) => this.turnOf(r));
   }
 
   turnsWithoutL0(limit: number): TurnRecord[] {
@@ -1823,8 +1849,8 @@ export class DeviceCaptureStore {
     if (moved !== null) changedOne(res.changes);
   }
 
-  turnsWithoutLangfuse(limit: number, now: number): TurnRecord[] {
-    return this.headTurns("langfuse", limit, { now });
+  turnsWithoutLangfuse(teamId: string, limit: number, now: number): TurnRecord[] {
+    return this.headTurns("langfuse", limit, { teamId, now });
   }
 
   /** Marks the turn sent unless a late reply reopened it since `t` was read. */

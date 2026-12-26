@@ -116,8 +116,11 @@ export interface DeviceCaptureDeps {
   afterL0?(info: { sessionId: string; teamId: string; agentId: string; userId: string; rounds: number; key: string }): Promise<void>;
   now(): number;
   log: { info(msg: string): void; warn(msg: string): void };
-  /** Sends each completed turn to Langfuse as it was received. Without it nothing is sent. */
-  langfuse?: LangfuseSender;
+  /**
+   * The teams that have a Langfuse connection now, each with its sender. Each completed turn of such a team goes to its
+   * Langfuse as it was received; a turn of another team, or of none, is not sent. Without this nothing is sent.
+   */
+  langfuseTeams?(): Promise<{ teamId: string; sender: LangfuseSender }[]>;
   /** Holds the pieces that arrive ahead of a hole. Without it they wait in this process only. */
   buffer?: CaptureBuffer;
 }
@@ -374,9 +377,11 @@ export class DeviceCaptureService {
   private readonly blockLogged = new Map<string, number>();
   /** The pass that runs now: a second ask joins it instead of starting another. */
   private langfuseRun: Promise<void> | undefined;
-  private langfuseBlockedUntil = 0;
-  /** True when the next pass begins with a turn that already has a counted try, so new turns cannot keep it waiting. */
-  private langfuseRetryNext = false;
+  /**
+   * For each team: until when its Langfuse is not asked, and whether its next pass begins with a turn that already has a
+   * counted try, so new turns cannot keep that one waiting.
+   */
+  private readonly langfuseState = new Map<string, { blockedUntil: number; retryNext: boolean }>();
   /** The drain that runs now, and whether it is asked for again while it runs. */
   private drainRun: Promise<void> | undefined;
   private drainAgain = false;
@@ -1341,25 +1346,37 @@ export class DeviceCaptureService {
   // ── Langfuse export ──────────────────────────────────────────────────────────────────────────
 
   /**
-   * Sends complete turns that Langfuse does not have yet, one at a time and each in one or more bodies. It does not depend on the
-   * L0 or on the owner's session default. A pass that is asked while one runs joins the running one. Resolves when the pass is over.
+   * Sends complete turns that the Langfuse of their team does not have yet, one team after another, one turn at a time and each
+   * in one or more bodies. A turn waits until it has its team; it does not depend on the L0. A pass that is asked while one runs
+   * joins the running one. Resolves when the pass is over.
    */
   exportPass(): Promise<void> {
-    if (!this.d.langfuse) return Promise.resolve();
-    this.langfuseRun ??= this.runLangfuse(this.d.langfuse).finally(() => {
+    if (!this.d.langfuseTeams) return Promise.resolve();
+    this.langfuseRun ??= this.runLangfuse(this.d.langfuseTeams.bind(this.d)).finally(() => {
       this.langfuseRun = undefined;
     });
     return this.langfuseRun;
   }
 
-  /**
-   * A pass takes the turns without a counted try, the first of each stream. A retry pass first takes one turn with a counted try,
-   * the one that is due the longest; it is every other pass while such a turn is due, and any pass with no other turn to take.
-   */
-  private async runLangfuse(sender: LangfuseSender): Promise<void> {
-    const { store, log } = this.d;
+  private async runLangfuse(teams: NonNullable<DeviceCaptureDeps["langfuseTeams"]>): Promise<void> {
     try {
-      if (this.d.now() < this.langfuseBlockedUntil) return;
+      for (const { teamId } of await teams()) await this.exportTeam(teamId, teams);
+    } catch (e) {
+      this.d.log.warn(`device-capture: Langfuse export failed: ${(e as Error).name}`);
+    }
+  }
+
+  /**
+   * A pass of one team takes its turns without a counted try, the first of each stream. A retry pass first takes one turn with a
+   * counted try, the one that is due the longest; it is every other pass while such a turn is due, and any pass with no other turn
+   * to take.
+   */
+  private async exportTeam(teamId: string, teams: NonNullable<DeviceCaptureDeps["langfuseTeams"]>): Promise<void> {
+    const { store, log } = this.d;
+    const state = this.langfuseState.get(teamId) ?? { blockedUntil: 0, retryNext: false };
+    this.langfuseState.set(teamId, state);
+    try {
+      if (this.d.now() < state.blockedUntil) return;
       let turns = 0;
       let bytes = 0;
       let halted = false;
@@ -1367,6 +1384,12 @@ export class DeviceCaptureService {
 
       const send = async (turn: TurnRecord): Promise<boolean | string> => {
         if (turns >= LANGFUSE_PASS_TURNS || (turns > 0 && bytes >= LANGFUSE_PASS_BYTES)) {
+          halted = true;
+          return false;
+        }
+        // Asked again for each turn: a team that was turned off stops here, and a changed connection counts at once.
+        const sender = (await teams()).find((t) => t.teamId === teamId)?.sender;
+        if (!sender) {
           halted = true;
           return false;
         }
@@ -1394,7 +1417,7 @@ export class DeviceCaptureService {
             if (r.outcome === "permanent") return this.countTry(turn, "refused", why, size, part - 1);
             if (r.outcome !== "sent") {
               const next = this.d.now() + LANGFUSE_BACKOFF_MS;
-              this.langfuseBlockedUntil = next;
+              state.blockedUntil = next;
               halted = true;
               // Health was good and the connection broke: this turn may be the cause.
               if (r.outcome === "broken") return this.countTry(turn, "broke", why, size, part - 1);
@@ -1418,9 +1441,9 @@ export class DeviceCaptureService {
 
       const skip = new Set<string>();
       const run = (heads: (o: { after: StreamRef | null; stream?: StreamRef }) => TurnRecord[]) => this.eachHead("langfuse", heads, send, { skip, halt: () => halted });
-      const good = (limit: number, o: { after?: StreamRef | null; stream?: StreamRef } = {}) => store.headTurns("langfuse", limit, { ...o, now: this.d.now(), tried: false });
-      let retry: TurnRecord | undefined = store.headTurns("langfuse", 1, { now: this.d.now(), tried: true })[0];
-      const retryPass = retry !== undefined && (this.langfuseRetryNext || good(1).length === 0);
+      const good = (limit: number, o: { after?: StreamRef | null; stream?: StreamRef } = {}) => store.headTurns("langfuse", limit, { ...o, teamId, now: this.d.now(), tried: false });
+      let retry: TurnRecord | undefined = store.headTurns("langfuse", 1, { teamId, now: this.d.now(), tried: true })[0];
+      const retryPass = retry !== undefined && (state.retryNext || good(1).length === 0);
       if (retryPass) {
         await run(() => {
           const one = retry ? [retry] : [];
@@ -1430,7 +1453,7 @@ export class DeviceCaptureService {
       }
       await run((o) => good(HEAD_PAGE, o));
       // Only a pass with a POST changes the kind of the next one, so an outage uses up no turn.
-      if (posted) this.langfuseRetryNext = !retryPass;
+      if (posted) state.retryNext = !retryPass;
     } catch (e) {
       log.warn(`device-capture: Langfuse export failed: ${(e as Error).name}`);
     }
