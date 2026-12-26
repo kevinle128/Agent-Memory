@@ -8,6 +8,7 @@ import { brotliCompressSync, gunzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 import type { RowPack } from "./row-pack.js";
 import { DeviceCaptureService, type CaptureBatch, type CaptureRow, type L0Sink } from "./service.js";
+import { rig } from "./sessions-test-support.js";
 import { DeviceCaptureStore } from "./store.js";
 import { captureFrame } from "./test-support.js";
 
@@ -117,5 +118,21 @@ describe("packed rows", () => {
     expect(h.rows()).toEqual([]);
     expect(await send(h, batch("b2", [two]))).toMatchObject({ status: 200, data: { stored_through: 2 } });
     expect(h.rows()).toEqual([two]);
+  });
+
+  it("finds the base in the sessions file and in the history file", async () => {
+    const h = rig();
+    try {
+      const store = (id: string, rows: CaptureRow[]) => h.service.receiveFrame(A, frame(1, batch(id, rows)), CALLER);
+      h.open(false);
+      expect(await store("b1", [one])).toMatchObject({ status: 200 });
+      h.open(true);
+      expect(await store("b2", [packed(two, one)])).toMatchObject({ status: 200, data: { stored_through: 2 } });
+      expect(await store("b3", [packed(three, two)])).toMatchObject({ status: 200, data: { stored_through: 3 } });
+      for (const r of [one, two, three]) expect((await h.store.rawOf(A.deviceId, "s1", r.seq))?.toString("base64")).toBe(r.raw);
+    } finally {
+      h.close();
+      rmSync(h.dir, { recursive: true, force: true });
+    }
   });
 });
