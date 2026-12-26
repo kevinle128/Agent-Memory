@@ -13,6 +13,7 @@ import { gunzip, gzip } from "node:zlib";
 import { MemoryCaptureBuffer, pieceKey, type CaptureBuffer } from "./capture-buffer.js";
 import { resolveCaptureBodyLimits } from "../utils/env-config.js";
 import { buildTurnPayload, groupByExchange } from "./langfuse-trace.js";
+import { copiedBytes, unpackRow } from "./row-pack.js";
 import { findSkillLoads } from "./skill-loads.js";
 import { buildTimeline, fillPendingFromNextTurn, isCompressedFrame, type TimelineItem } from "./timeline.js";
 import type { LangfuseSender } from "./langfuse-export.js";
@@ -303,6 +304,13 @@ function validateRow(r: CaptureRow, b: { from_seq: number; to_seq: number }, bad
   if (r.kind === "gap" && (!isInt(r.gap_to) || r.gap_to < r.seq || r.gap_to > b.to_seq || !GAP_REASONS.has(r.reason ?? ""))) bad("gap marker");
 }
 
+/** Like a reference, a packed row has no `t` and `kind` of its own, so an older Core refuses it. */
+function validatePack(r: CaptureRow, b: { from_seq: number; to_seq: number }, bad: (why: string) => never): void {
+  if (copiedBytes(r.pack!) === null || r.pack!.row.seq !== r.seq || r.d === undefined) bad("packed row");
+  if (r.pack!.base !== undefined && r.pack!.base >= r.seq) bad("packed row");
+  validateRow({ ...r.pack!.row, d: r.d }, b, bad);
+}
+
 /** A `POST /api/event_logging...` request; 32 base64 characters hold its request line that far. */
 const isTelemetry = (r: CaptureRow) => r.kind === "req" && typeof r.raw === "string" && Buffer.from(r.raw.slice(0, 32), "base64").toString("latin1").startsWith("POST /api/event_logging");
 
@@ -334,7 +342,8 @@ function validate(b: CaptureBatch): { ref: PartsRef; seq: number; row: boolean }
       if (!isInt(r.seq) || r.seq < 1 || r.seq < b.from_seq || r.seq > b.to_seq) bad("row outside the range");
       checkDigest(r.d, bad);
       refs.push({ ref: checkRef(r.parts, MAX_ROW_BYTES, bad), seq: r.seq, row: true });
-    } else validateRow(r, b, bad);
+    } else if (r && r.pack !== undefined) validatePack(r, b, bad);
+    else validateRow(r, b, bad);
   }
   for (const m of b.turns) {
     if (!m || typeof m.turn_id !== "string" || m.turn_id.length > 100 || typeof m.session_id !== "string" || m.session_id.length > 200) bad("mark");
@@ -539,6 +548,8 @@ export class DeviceCaptureService {
       gaps: store.pendingGaps(dev, st),
       buffered: pieces.count,
       resend: pieces.resend,
+      // The plugin packs rows only for a Core that says so.
+      packs: true,
       ...(hole && hole.pieces >= NOTICE_AT_PIECES ? { missing: [{ from: hole.from, to: hole.to }] } : {}),
     };
   }
@@ -663,7 +674,7 @@ export class DeviceCaptureService {
       // One value is rebuilt per batch, so memory holds at most that value plus a small request.
       const text = this.rebuild(id, batch.stream_id, ref, named);
       if (ref.row) {
-        const row = this.parseRebuilt(text, ref.seq, batch, named);
+        const [row] = await this.unpack(id, batch.stream_id, [this.parseRebuilt(text, ref.seq, batch, named)], named) as [CaptureRow];
         const at = rows.findIndex((r) => r.parts);
         const full = { ...row, d: rows[at]!.d ?? row.d };
         cut = { full, row };
@@ -672,7 +683,7 @@ export class DeviceCaptureService {
         marks = marks.map((m) => (m.injected && typeof m.injected === "object" ? { ...m, injected: text } : m));
       }
     }
-    rows = this.dropTelemetry(id, batch.stream_id, rows);
+    rows = this.dropTelemetry(id, batch.stream_id, await this.unpack(id, batch.stream_id, rows, named));
     // A few rows at a time: each compression holds its own memory until it ends, and thousands at once stall the process.
     const PACK_GROUP = 64;
     const bodies: Buffer[] = [];
@@ -716,6 +727,36 @@ export class DeviceCaptureService {
     // Every accepted upload also retries the turns that waited (no identity yet, a busy store).
     this.requestDrain();
     return { duplicate: false, stored: result.stored, turnsCompleted: result.completedCount, through: result.through };
+  }
+
+  /**
+   * The rows with every packed one rebuilt. A pack whose base is gone (its turn was deleted), or that does not give the row of its
+   * digest, refuses the batch: the plugin then sends it with whole rows.
+   */
+  private async unpack(id: string, stream: string, rows: CaptureRow[], named: string): Promise<CaptureRow[]> {
+    const wanted = new Set(rows.flatMap((r) => r.pack?.base ?? []));
+    const bases = new Map<number, Buffer>();
+    const out: CaptureRow[] = [];
+    // A small message can name many copies of a large row: together they stay below the largest row Core takes.
+    let room = MAX_ROW_BYTES;
+    for (const r of rows) {
+      if (!r.pack) {
+        if (wanted.has(r.seq) && r.raw !== undefined) bases.set(r.seq, Buffer.from(r.raw, "base64"));
+        out.push(r);
+        continue;
+      }
+      const from = r.pack.base;
+      if (from !== undefined && !bases.has(from)) {
+        const stored = await this.d.store.rawOf(id, stream, from);
+        if (stored) bases.set(from, stored);
+      }
+      const whole = await unpackRow(r.pack, r.d!, from === undefined ? undefined : bases.get(from), room);
+      if (!whole) return this.refuse("bad_request", named, `packed row ${r.seq} cannot be rebuilt from row ${from ?? "none"}`);
+      room -= whole.raw.length;
+      if (wanted.has(r.seq)) bases.set(r.seq, whole.raw);
+      out.push(whole.row);
+    }
+    return out;
   }
 
   /**
@@ -958,7 +999,7 @@ export class DeviceCaptureService {
     }
     if (!row || typeof row !== "object" || row.seq !== seq || row.parts !== undefined) this.refuse("bad_request", named, "rebuilt row");
     try {
-      validateRow(row, batch, (why) => {
+      (row.pack === undefined ? validateRow : validatePack)(row, batch, (why) => {
         throw new CaptureError("bad_request", why);
       });
     } catch (e) {
