@@ -14,6 +14,8 @@
  *   /session-history/list      sessions of the team, each with its number of change proposals
  *   /session-history/get       memory runs and change proposals of one session
  *   /session-history/messages  one page of the messages of one session
+ *   /session-history/raw-calls one page of the model calls of one session, read from Langfuse
+ *   /session-history/raw-call  request and response of one of these calls
  */
 import type { Context, Hono } from 'hono';
 import type { PanelDeps } from '../../panel-deps.js';
@@ -26,6 +28,10 @@ import { requireTeamAdmin } from './team-admin.js';
 import { fetchSessionMessages } from './chat-memory.js';
 
 const CORE_TIMEOUT_MS = 30_000;
+/** Core reads Langfuse for a raw call, and can read more than one page of it. */
+const RAW_TIMEOUT_MS = 60_000;
+/** Longest cursor, trace id and call id of a raw read. */
+const MAX_RAW_ID = 2000;
 /** Largest list page of Core. */
 const MAX_LIST_LIMIT = 100;
 const MAX_MESSAGE_LIMIT = 200;
@@ -74,9 +80,18 @@ function sessionKey(body: Record<string, unknown>): SessionKey | null {
   return team_id && user_id && agent_id && session_id ? { team_id, user_id, agent_id, session_id } : null;
 }
 
+/** Messages of Core that go to the page as they are. */
+const CORE_CODES = new Set([
+  'GENERATION_LOG_STORE_UNAVAILABLE',
+  'LANGFUSE_NOT_ENABLED',
+  'LANGFUSE_KEYS_REFUSED',
+  'LANGFUSE_UNREACHABLE',
+  'RAW_CALL_NOT_FOUND',
+]);
+
 /** Fixed code of a read that Core refused. The page has a text for each. */
 function readCode(code: number, message: string): string {
-  if (message === 'GENERATION_LOG_STORE_UNAVAILABLE') return message;
+  if (CORE_CODES.has(message)) return message;
   return code === 501 ? 'STORE_UNSUPPORTED' : 'SESSION_HISTORY_FETCH_ERROR';
 }
 
@@ -264,4 +279,43 @@ export function registerSessionHistoryRoutes(api: Hono, deps: PanelDeps): void {
       return coreError(c, ctx, err);
     }
   });
+
+  /**
+   * One raw read of a session. Core gets the three ids of the checked key that it knows, and the
+   * named strings of the body; a `required` one must be there.
+   */
+  async function rawRead(c: Context, path: string, names: string[], required: boolean) {
+    const ctx = buildCtx(c);
+    const body = await readJson(c);
+    const extra: Record<string, string> = {};
+    for (const name of names) {
+      const v = optionalId(body, name, MAX_RAW_ID);
+      if (v === null || (required && v === undefined)) return respondControlError(c, 400, 'INVALID_FILTER');
+      if (v !== undefined) extra[name] = v;
+    }
+    try {
+      const open = await openSession(c, ctx, body, 1, 0);
+      if ('response' in open) return open.response;
+      const { team_id, user_id, session_id } = open.key;
+      const env = await deps.kernelHttp.postEnvelope(
+        path,
+        { team_id, user_id, session_id, ...extra },
+        toKernelCredentials(ctx, { timeoutMs: RAW_TIMEOUT_MS }),
+      );
+      if (env.code !== 0) return respondControlError(c, env.code, refused(ctx, 'raw read', env));
+      return respondEnvelope(c, env);
+    } catch (err) {
+      return coreError(c, ctx, err);
+    }
+  }
+
+  // body: { team_id, user_id, agent_id, session_id, cursor? }
+  api.post('/session-history/raw-calls', validatePanelMetaHeaders(deps), (c) =>
+    rawRead(c, '/v3/session-history/raw-calls', ['cursor'], false),
+  );
+
+  // body: { team_id, user_id, agent_id, session_id, trace_id, id }
+  api.post('/session-history/raw-call', validatePanelMetaHeaders(deps), (c) =>
+    rawRead(c, '/v3/session-history/raw-call', ['trace_id', 'id'], true),
+  );
 }

@@ -15,6 +15,7 @@ import { sessionHistoryApi, type SessionItem, type SessionKey } from '@/lib/api/
 import { processingHistoryApi, type FeedbackRating, type InjectionEntry } from '@/lib/api/processing-history';
 import { approveSkillProposal, rejectSkillProposal, type SkillProposal } from '@/lib/api/skill-api';
 import { decideProposal } from '@/lib/proposal-decision';
+import { teamLangfuseApi } from '@/lib/api/team-langfuse';
 import '@/components/skill-diff/skill-scope.css';
 import { useFeedback } from '@/pages/ProcessingHistoryPage/hooks/useFeedback';
 import { ProposalDiff } from '@/pages/ProcessingHistoryPage/components/SkillSuggestionsTab';
@@ -26,6 +27,7 @@ import type { ResultItem } from './lib/results';
 import { SessionList, sessionDate } from './components/SessionList';
 import { SessionHead, SessionTabs, TABS, type TabId } from './components/SessionView';
 import { ProposalBody } from './components/ProposalBody';
+import { RawCallsTab } from './components/RawCallsTab';
 import type { RowContext } from './components/ResultRow';
 import './styles/session-history.css';
 
@@ -85,8 +87,23 @@ export function SessionHistoryPage() {
   const sessionId = params.get('session') ?? '';
   const sessionUser = params.get('user') ?? '';
   const agentId = params.get('agent') ?? '';
+  // The team that has Langfuse on; a failed read gives no tab.
+  const [langfuseTeam, setLangfuseTeam] = useState('');
+  const rawEnabled = !!activeTeamId && langfuseTeam === activeTeamId;
+  useEffect(() => {
+    if (!activeTeamId || !allowed) return;
+    let current = true;
+    teamLangfuseApi.get(activeTeamId).then(
+      (row) => current && setLangfuseTeam(row.enabled ? activeTeamId : ''),
+      () => current && setLangfuseTeam(''),
+    );
+    return () => {
+      current = false;
+    };
+  }, [activeTeamId, allowed]);
+
   const tabParam = params.get('tab') as TabId | null;
-  const tab: TabId = tabParam && TABS.includes(tabParam) ? tabParam : 'overview';
+  const tab: TabId = tabParam && TABS.includes(tabParam) && (tabParam !== 'raw' || rawEnabled) ? tabParam : 'overview';
 
   const [listStore] = useState(() => createListStore(sessionHistoryApi.list, errorText));
   const [store] = useState(() =>
@@ -309,6 +326,7 @@ export function SessionHistoryPage() {
                   openChat: ownAgent ? () => openChat() : null,
                 }}
                 rows={rows}
+                raw={rawEnabled ? <RawCallsTab teamId={activeTeamId} sessionKey={key} /> : undefined}
               />
             </>
           )}

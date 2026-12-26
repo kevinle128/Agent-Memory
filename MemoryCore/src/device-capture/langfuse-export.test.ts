@@ -12,7 +12,7 @@ import { buildTurnPayload, groupByExchange, turnTraceId } from "./langfuse-trace
 import { rawExchange } from "./parse.js";
 import { DeviceCaptureService, type CaptureBatch, type CaptureRow, type CaptureTurnMark, type L0Sink } from "./service.js";
 import { DeviceCaptureStore, type TurnRecord } from "./store.js";
-import { RECALL, claudeSse, httpRequest, httpResponse, wsFramesShared } from "./test-support.js";
+import { RECALL, claudeSse, httpRequest, httpResponse, wsFramesShared, oneTeam } from "./test-support.js";
 
 const T0 = Date.parse("2026-12-09T04:00:00Z");
 const MIN = 60_000;
@@ -58,7 +58,7 @@ function fakeSender(answer: () => SendOutcome | Promise<SendOutcome> = () => ({ 
   return { sender, sent };
 }
 
-function setup(over: { identity?: () => Promise<{ teamId: string; agentId: string; taskId: string } | null>; sender?: LangfuseSender | null } = {}) {
+function setup(over: { identity?: () => Promise<{ teamId: string; agentId: string; taskId: string } | null>; teamWithoutIdentity?: string; sender?: LangfuseSender | null } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), "dc-lf-"));
   dirs.push(dir);
   const file = path.join(dir, "metadata.db");
@@ -72,11 +72,11 @@ function setup(over: { identity?: () => Promise<{ teamId: string; agentId: strin
     sink,
     resolveIdentity: async () => {
       const i = await (over.identity ?? (async () => ({ teamId: "team-1", agentId: "agent-1", taskId: "default" })))();
-      return i ? { teamId: i.teamId, identity: i, reason: null } : { teamId: null, identity: null, reason: "no_team" };
+      return i ? { teamId: i.teamId, identity: i, reason: null } : { teamId: over.teamWithoutIdentity ?? null, identity: null, reason: "no_team" };
     },
     now: () => clock.now,
     log: { info: (m) => logs.push(m), warn: (m) => logs.push(m) },
-    ...(over.sender ? { langfuse: over.sender } : {}),
+    ...(over.sender ? { langfuseTeams: oneTeam(over.sender) } : {}),
   });
   // The L0 and Langfuse work runs after the reply; most tests read it right after an upload, so their ingest waits for it.
   const replyOnly = service.ingest.bind(service);
@@ -165,7 +165,7 @@ describe("a completed turn goes to Langfuse as it was received", () => {
 
   it("exports a turn whose owner has no session default; the L0 of that turn stays pending", async () => {
     const { sender, sent } = fakeSender();
-    const h = setup({ sender, identity: async () => null });
+    const h = setup({ sender, identity: async () => null, teamWithoutIdentity: "team-1" });
     await h.service.ingest(A, batch("b1", 1, 3, claudeExchange(1, "q", "a"), [mark("t1", 3)]));
     await h.service.exportPass();
     expect(sent).toHaveLength(1);
@@ -496,7 +496,7 @@ describe("when Langfuse fails", () => {
     for (let i = 0; i < 7; i++) await h.service.exportPass();
     expect(sent).toHaveLength(5);
     expect(h.lf("t1")).toMatchObject({ done: 0, tries: 5 });
-    expect(h.store.turnsWithoutLangfuse(10, h.clock.now)).toHaveLength(0);
+    expect(h.store.turnsWithoutLangfuse("team-1", 10, h.clock.now)).toHaveLength(0);
     const warns = h.logs.filter((l) => l.includes("refused turn t1"));
     expect(warns).toHaveLength(1);
     expect(warns[0]).toMatch(/HTTP 413, \d+ bytes/);
@@ -645,10 +645,11 @@ function passHarness() {
     const to = from + 3 * questions.length - 1;
     seqs.set(stream, to + 1);
     names.set(turnTraceId({ deviceId: "dev-a", streamId: stream, sessionId: "sess-1", turnId }), turnId);
-    const deps = (h.service as unknown as { d: { langfuse?: LangfuseSender } }).d;
-    deps.langfuse = undefined;
+    const deps = (h.service as unknown as { d: { langfuseTeams?: ReturnType<typeof oneTeam> } }).d;
+    const teams = deps.langfuseTeams;
+    deps.langfuseTeams = undefined;
     await h.service.ingest(A, { ...batch(`${stream}-${from}`, from, to, questions.flatMap((q, i) => claudeExchange(from + 3 * i, q, "a")), [mark(turnId, to, { ended_at: T0 + to })]), stream_id: stream });
-    deps.langfuse = sender;
+    deps.langfuseTeams = teams;
   };
   /** Runs one pass after `minutes` and gives the turns of its POSTs, in order. */
   const pass = async (minutes = 3) => {
@@ -834,9 +835,9 @@ describe("the order of the turns when Langfuse breaks", () => {
     const prepare = db.prepare.bind(db);
     const seen: string[] = [];
     db.prepare = (sql: string) => (seen.push(sql), prepare(sql));
-    t.h.store.headTurns("langfuse", 1, { now: T0, tried: false });
-    t.h.store.headTurns("langfuse", 1, { now: T0, tried: true });
-    t.h.store.headTurns("langfuse", 1, { now: T0, tried: false, stream: { deviceId: "dev-a", streamId: "s1" } });
+    t.h.store.headTurns("langfuse", 1, { teamId: "team-1", now: T0, tried: false });
+    t.h.store.headTurns("langfuse", 1, { teamId: "team-1", now: T0, tried: true });
+    t.h.store.headTurns("langfuse", 1, { teamId: "team-1", now: T0, tried: false, stream: { deviceId: "dev-a", streamId: "s1" } });
     db.prepare = prepare;
     expect(seen).toHaveLength(3);
     for (const sql of seen) {
@@ -889,20 +890,20 @@ describe("a turn that goes up in parts", () => {
     const t = passHarness();
     const late = claudeExchange(7, "q".repeat(3 * MB), "the late answer");
     const from = [...claudeExchange(1, "p".repeat(3 * MB), "a"), ...claudeExchange(4, "r".repeat(3 * MB), "a")];
-    const deps = (t.h.service as unknown as { d: { langfuse?: LangfuseSender } }).d;
-    const sender = deps.langfuse;
-    deps.langfuse = undefined;
+    const deps = (t.h.service as unknown as { d: { langfuseTeams?: ReturnType<typeof oneTeam> } }).d;
+    const teams = deps.langfuseTeams;
+    deps.langfuseTeams = undefined;
     await t.h.service.ingest(A, batch("b1", 1, 8, [...from, late[0]!, late[1]!], [mark("big", 8)]));
-    deps.langfuse = sender;
+    deps.langfuseTeams = teams;
     const trace = turnTraceId({ deviceId: "dev-a", streamId: "s1", sessionId: "sess-1", turnId: "big" });
     const sent: Span[][] = [];
-    deps.langfuse = {
+    deps.langfuseTeams = oneTeam({
       send: async (json) => {
         sent.push(spansOf({ json: JSON.parse(json) }));
         if (sent.length === 2) await t.h.ingestOnly(A, batch("b2", 9, 9, [{ ...late[2]!, seq: 9 }]));
         return { outcome: "sent" };
       },
-    };
+    });
     await t.h.service.exportPass();
     await t.h.service.settle();
     await t.h.service.exportPass();
@@ -934,7 +935,7 @@ describe("a turn that goes up in parts", () => {
       store, sink: { upsert: async () => undefined, deleteIds: async () => undefined },
       resolveIdentity: async () => ({ teamId: null, identity: null, reason: "no_team" }),
       now: () => t.h.clock.now, log: { info: () => undefined, warn: () => undefined },
-      langfuse: { send: async (json) => (again.push(spansOf({ json: JSON.parse(json) })), { outcome: "sent" }) },
+      langfuseTeams: oneTeam({ send: async (json) => (again.push(spansOf({ json: JSON.parse(json) })), { outcome: "sent" }) }),
     });
     await restarted.exportPass();
     expect(again).toHaveLength(5);

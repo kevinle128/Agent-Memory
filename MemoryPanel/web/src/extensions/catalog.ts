@@ -24,6 +24,7 @@ export function coreVisible(id: string, ctx: MenuVisibilityContext): boolean {
       return ctx.userRole !== 'reviewer';
     case 'session_history':
     case 'processing_history':
+    case 'langfuse':
       return ctx.historyVisible;
     case 'analytics':
       return ctx.userRole === 'admin' && ctx.analyticsVisible;

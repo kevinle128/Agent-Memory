@@ -12,6 +12,7 @@
  * 不感知具体后端（SQLite / MongoDB），保证存储可切换。
  */
 
+import { langfuseAddress, langfuseProject, LangfuseError } from "../../device-capture/langfuse-client.js";
 import { errorLogText } from "../../utils/redact-log-text.js";
 import { SYNCED_ORIGIN } from "../../core/skill/types.js";
 import { DuplicateUserKeyError, type IMetadataStore } from "../store/interface.js";
@@ -108,6 +109,8 @@ import type {
   InstanceUserListFilter,
   UserListFilter,
   InstanceUpstreamConfigEntity,
+  TeamLangfuseEntity,
+  UpsertTeamLangfuseInput,
   InstanceUpstreamConfigFilter,
   CreateInstanceUpstreamGroupInput,
   UpdateInstanceUpstreamGroupInput,
@@ -231,6 +234,8 @@ function userKeyKind(metadataJson: string | null | undefined): "device" | null {
     return null;
   }
 }
+
+type TeamLangfuseInput = { team_id: string; host: string; public_key: string; secret_key?: string };
 
 /** 业务校验错误，带可映射到 HTTP 状态的 code。 */
 export class MetadataError extends Error {
@@ -4479,6 +4484,82 @@ export class MetadataService {
     if (!ext) return { deleted: true }; // 幂等:不存在也返 true
     const ok = await this.store.deleteInstanceUpstreamGroup({ group_id: ext.group_id });
     return { deleted: ok };
+  }
+
+  // ── Langfuse connection of a team ──────────────────────────────────
+
+  private async assertTeamLangfuseAdmin(ctx: V3AuthContext, teamId: string): Promise<void> {
+    if ((await this.teamPoolRole(ctx, teamId)) !== "manage") {
+      throw new MetadataError("permission_denied", "only an admin of the team can manage its Langfuse connection");
+    }
+    await this.assertTeamExists(teamId);
+  }
+
+  async getTeamLangfuse(ctx: V3AuthContext, teamId: string): Promise<Record<string, unknown>> {
+    await this.assertTeamLangfuseAdmin(ctx, teamId);
+    return this.toPublicTeamLangfuse(await this.store.getTeamLangfuse(teamId));
+  }
+
+  async testTeamLangfuse(ctx: V3AuthContext, input: TeamLangfuseInput): Promise<{ project_name: string }> {
+    await this.assertTeamLangfuseAdmin(ctx, input.team_id);
+    return { project_name: (await this.probeTeamLangfuse(input)).project_name };
+  }
+
+  /** A save that turns the connection on runs the test itself. One that turns it off changes the switch alone and asks Langfuse nothing. */
+  async saveTeamLangfuse(
+    ctx: V3AuthContext,
+    input: (TeamLangfuseInput & { enabled: true; expected_version?: number }) | { team_id: string; enabled: false; expected_version?: number },
+  ): Promise<Record<string, unknown>> {
+    await this.assertTeamLangfuseAdmin(ctx, input.team_id);
+    let row: UpsertTeamLangfuseInput;
+    if (input.enabled) {
+      row = { team_id: input.team_id, enabled: true, ...(await this.probeTeamLangfuse(input)) };
+    } else {
+      const current = await this.store.getTeamLangfuse(input.team_id);
+      if (!current) throw new MetadataError("LANGFUSE_NOT_ENABLED", "the team has no Langfuse connection");
+      const { version, updated_at: _updatedAt, ...stored } = current;
+      row = { ...stored, enabled: false, expected_version: version };
+    }
+    try {
+      return this.toPublicTeamLangfuse(await this.store.upsertTeamLangfuse({ ...row, ...(input.expected_version !== undefined ? { expected_version: input.expected_version } : {}) }));
+    } catch (e) {
+      throw this.translateUpstreamConflict(e);
+    }
+  }
+
+  /** The stored connection, secret key included: for the export and the raw reads, never for an answer. */
+  async teamLangfuseConnection(teamId: string): Promise<TeamLangfuseEntity | null> {
+    return this.store.getTeamLangfuse(teamId);
+  }
+
+  async listEnabledTeamLangfuse(): Promise<TeamLangfuseEntity[]> {
+    return this.store.listEnabledTeamLangfuse();
+  }
+
+  /**
+   * The connection to store, after Langfuse accepted it. The stored secret key is used only for the address and public key
+   * it was saved with, so that it never goes to another server.
+   */
+  private async probeTeamLangfuse(input: TeamLangfuseInput) {
+    try {
+      const host = langfuseAddress(input.host);
+      let secretKey = input.secret_key;
+      if (!secretKey) {
+        const stored = await this.store.getTeamLangfuse(input.team_id);
+        if (stored && stored.host === host && stored.public_key === input.public_key) secretKey = stored.secret_key;
+      }
+      if (!secretKey) throw new MetadataError("LANGFUSE_SECRET_REQUIRED", "enter the secret key");
+      const { name } = await langfuseProject({ host, publicKey: input.public_key, secretKey });
+      return { host, public_key: input.public_key, secret_key: secretKey, project_name: name };
+    } catch (e) {
+      if (e instanceof LangfuseError) throw new MetadataError(e.code, e.message);
+      throw e;
+    }
+  }
+
+  private toPublicTeamLangfuse(row: TeamLangfuseEntity | null): Record<string, unknown> {
+    if (!row) return { configured: false, enabled: false, host: "", public_key: "", project_name: "", version: null, updated_at: null };
+    return { configured: true, enabled: row.enabled, host: row.host, public_key: row.public_key, project_name: row.project_name, version: row.version, updated_at: row.updated_at };
   }
 
   // ── Embedding provider ───────────────────────────────────────────────

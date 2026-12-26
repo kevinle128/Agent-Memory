@@ -22,6 +22,7 @@ export const API_TRACE_SENSITIVE_KEYS = new Set([
   "access_token",
   "refresh_token",
   "secret",
+  "secret_key",
   "bearer",
   "credential",
 ]);

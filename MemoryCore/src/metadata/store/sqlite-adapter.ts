@@ -55,6 +55,8 @@ import type {
   UpsertTaskInput,
   UpsertTaskResult,
   WebhookRecord,
+  TeamLangfuseEntity,
+  UpsertTeamLangfuseInput,
   TaskSessionEntity,
   WebhookOutboxRow,
   ClaimedOutboxRow,
@@ -402,6 +404,16 @@ export class SqliteMetadataStore implements IMetadataStore {
         metadata_json TEXT NOT NULL DEFAULT '{}'
       );
       CREATE INDEX IF NOT EXISTS idx_meta_tasks_team_status ON meta_tasks(team_id, status, created_at DESC);
+      CREATE TABLE IF NOT EXISTS meta_team_langfuse (
+        team_id TEXT PRIMARY KEY,
+        enabled INTEGER NOT NULL,
+        host TEXT NOT NULL,
+        public_key TEXT NOT NULL,
+        secret_key TEXT NOT NULL,
+        project_name TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        updated_at TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS meta_webhooks (
         webhook_id TEXT PRIMARY KEY,
         team_id TEXT NOT NULL,
@@ -1593,6 +1605,7 @@ export class SqliteMetadataStore implements IMetadataStore {
           ...result.deleted_ids,
         );
         this.run(`DELETE FROM meta_webhooks WHERE team_id IN (${ph})`, ...result.deleted_ids);
+        this.run(`DELETE FROM meta_team_langfuse WHERE team_id IN (${ph})`, ...result.deleted_ids);
         this.run(`DELETE FROM meta_task_session_binds WHERE team_id IN (${ph})`, ...result.deleted_ids);
         this.run(`DELETE FROM meta_task_sessions WHERE team_id IN (${ph})`, ...result.deleted_ids);
         this.run(`DELETE FROM meta_assets WHERE team_id IN (${ph})`, ...result.deleted_ids);
@@ -2079,6 +2092,37 @@ export class SqliteMetadataStore implements IMetadataStore {
       created_at: String(r.created_at),
       updated_at: String(r.updated_at),
     };
+  }
+
+  // ============================================================
+  // Langfuse connection of a team
+  // ============================================================
+  getTeamLangfuse(teamId: string): TeamLangfuseEntity | null {
+    const row = this.get<Record<string, unknown>>("SELECT * FROM meta_team_langfuse WHERE team_id = ?", teamId);
+    return row ? this.mapTeamLangfuse(row) : null;
+  }
+
+  upsertTeamLangfuse(input: UpsertTeamLangfuseInput): TeamLangfuseEntity {
+    return this.withImmediateTx(() => {
+      const version = this.getTeamLangfuse(input.team_id)?.version;
+      if (input.expected_version !== undefined && input.expected_version !== version) {
+        throw new InstanceUpstreamWriteConflictError("version_mismatch", "the Langfuse connection was changed by someone else");
+      }
+      this.run(
+        `INSERT OR REPLACE INTO meta_team_langfuse (team_id, enabled, host, public_key, secret_key, project_name, version, updated_at)
+         VALUES (?,?,?,?,?,?,?,?)`,
+        input.team_id, input.enabled ? 1 : 0, input.host, input.public_key, input.secret_key, input.project_name, (version ?? 0) + 1, nowIso(),
+      );
+      return this.getTeamLangfuse(input.team_id)!;
+    });
+  }
+
+  listEnabledTeamLangfuse(): TeamLangfuseEntity[] {
+    return this.all<Record<string, unknown>>("SELECT * FROM meta_team_langfuse WHERE enabled = 1 ORDER BY team_id").map((r) => this.mapTeamLangfuse(r));
+  }
+
+  private mapTeamLangfuse(row: Record<string, unknown>): TeamLangfuseEntity {
+    return { ...(row as unknown as TeamLangfuseEntity), enabled: !!row.enabled, version: Number(row.version) };
   }
 
   // ============================================================

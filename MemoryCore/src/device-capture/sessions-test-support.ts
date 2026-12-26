@@ -15,7 +15,7 @@ import { READ_ALL } from "./read-access.js";
 import { openRow } from "./row-form.js";
 import { DeviceCaptureService, type CaptureBatch, type CaptureResult, type CaptureTurnMark } from "./service.js";
 import { DeviceCaptureStore, sessionsDbPath, type CaptureRow } from "./store.js";
-import { captureFrame, claudeExchangeRows, FakeRedis, httpRequest, httpResponse, sse, wsFrameRow, wsFrames, wsMsgRow, wsOpenRow } from "./test-support.js";
+import { captureFrame, claudeExchangeRows, FakeRedis, httpRequest, httpResponse, sse, wsFrameRow, wsFrames, wsMsgRow, wsOpenRow, oneTeam } from "./test-support.js";
 
 export const DEV = { deviceId: "dev-a", userId: "user-a" };
 export const STREAM = "stream-1";
@@ -104,7 +104,7 @@ export function rig(folder?: string) {
           if (h.noticesDown) throw new Error("the pipeline is down");
           h.notices.push(n.key);
         },
-        ...(h.sender ? { langfuse: h.sender } : {}),
+        ...(h.sender ? { langfuseTeams: oneTeam(h.sender) } : {}),
         now: () => h.now,
         log: { info: (m) => h.logs.push(m), warn: (m) => h.logs.push(m) },
         buffer: new RedisCaptureBuffer(redis, { warn: () => {} }),
