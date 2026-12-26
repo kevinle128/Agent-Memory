@@ -1,0 +1,138 @@
+/** Packed rows: of a large value the plugin sends only the bytes that an earlier row does not hold, and Core stores the whole row. */
+
+import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { brotliCompressSync, gunzipSync } from "node:zlib";
+import { afterEach, describe, expect, it } from "vitest";
+import type { RowPack } from "./row-pack.js";
+import { DeviceCaptureService, type CaptureBatch, type CaptureRow, type L0Sink } from "./service.js";
+import { rig } from "./sessions-test-support.js";
+import { DeviceCaptureStore } from "./store.js";
+import { captureFrame } from "./test-support.js";
+
+const A = { deviceId: "dev-a", userId: "user-a" };
+const CALLER = { userKey: "k", serviceId: "default" };
+const dirs: string[] = [];
+afterEach(() => {
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+function setup() {
+  const dir = mkdtempSync(path.join(tmpdir(), "dcp-"));
+  dirs.push(dir);
+  const store = new DeviceCaptureStore(path.join(dir, "metadata.db"));
+  store.init();
+  const sink: L0Sink = { upsert: async () => undefined, deleteIds: async () => undefined };
+  const service = new DeviceCaptureService({
+    store,
+    sink,
+    resolveIdentity: async () => ({ teamId: "team-1", identity: { teamId: "team-1", agentId: "agent-1", taskId: "default" }, reason: null }),
+    now: () => 1000,
+    log: { info: () => undefined, warn: () => undefined },
+  });
+  const rows = () =>
+    (store.connection().prepare("SELECT body FROM device_capture_rows ORDER BY seq").all() as { body: Uint8Array }[]).map((r) => JSON.parse(gunzipSync(r.body).toString("utf8")) as CaptureRow);
+  return { service, store, rows };
+}
+
+const sha = (s: string) => createHash("sha256").update(s).digest("hex");
+const OLD = "POST /v1/messages HTTP/1.1\r\n\r\n" + "the conversation so far ".repeat(400);
+const whole = (seq: number, text: string): CaptureRow => {
+  const row = { seq, t: 900, kind: "req", ex: `e${seq}`, tool: "claude" as const, raw: Buffer.from(text).toString("base64"), agent: "ag1", pid: null };
+  return { ...row, d: sha(JSON.stringify(row)) };
+};
+/** `r` as it goes up packed: everything of `base` except its last byte is copied. */
+function packed(r: CaptureRow, base?: CaptureRow, change: Partial<RowPack> = {}): CaptureRow {
+  const { d, ...row } = r;
+  const text = Buffer.from(r.raw!, "base64");
+  const len = base ? Buffer.from(base.raw!, "base64").length - 1 : 0;
+  const pack: RowPack = { row: { ...row, raw: "" }, ...(base ? { base: base.seq, ops: [[0, 0, len]] } : { ops: [] }), data: brotliCompressSync(text.subarray(len)).toString("base64"), ...change };
+  return { seq: r.seq, d, pack } as unknown as CaptureRow;
+}
+const one = whole(1, OLD);
+const two = whole(2, `${OLD.slice(0, -1)}and a new question`);
+const three = whole(3, `${OLD.slice(0, -1)}and a new question, then an answer`);
+
+const batch = (id: string, rows: CaptureRow[]): CaptureBatch => ({ batch_id: id, stream_id: "s1", from_seq: rows[0]!.seq, to_seq: rows.at(-1)!.seq, rows, turns: [] });
+let requests = 0;
+const frame = (kind: 1 | 2, body: unknown) => captureFrame(kind, String(++requests).padStart(32, "0"), body);
+const send = (h: ReturnType<typeof setup>, b: CaptureBatch) => h.service.receiveFrame(A, frame(1, b), CALLER);
+
+describe("packed rows", () => {
+  it("says that it takes them, and stores each exactly as if it came whole", async () => {
+    const h = setup();
+    expect(await send(h, batch("b1", [packed(one)]))).toMatchObject({ status: 200, data: { packs: true, stored_through: 1 } });
+    // The base of row 2 is stored, the base of row 3 is in the same batch.
+    expect(await send(h, batch("b2", [packed(two, one), packed(three, two)]))).toMatchObject({ status: 200, data: { stored_through: 3 } });
+    expect(h.rows()).toEqual([one, two, three]);
+    expect(h.rows().map((r) => JSON.stringify(r))).toEqual([one, two, three].map((r) => JSON.stringify(r)));
+  });
+
+  it("takes one that went up as parts", async () => {
+    const h = setup();
+    await send(h, batch("b1", [one]));
+    const text = JSON.stringify(packed(two, one));
+    const parts = { upload_id: "up-1", sha256: sha(text), size: Buffer.byteLength(text), total: 1 };
+    await h.service.receiveFrame(A, frame(2, { stream_id: "s1", seq: 2, upload_id: "up-1", sha256: parts.sha256, total: 1, index: 0, data: text }), CALLER);
+    expect(await send(h, batch("b2", [{ seq: 2, d: two.d, parts } as unknown as CaptureRow]))).toMatchObject({ status: 200, data: { stored_through: 2 } });
+    expect(h.rows()).toEqual([one, two]);
+  });
+
+  it("keeps one that waits behind a hole, and stores it when the hole is filled", async () => {
+    const h = setup();
+    await send(h, batch("b1", [one]));
+    expect(await send(h, batch("b3", [packed(three, one, { ops: [[0, 0, OLD.length - 1]] })]))).toMatchObject({ status: 202 });
+    expect(await send(h, batch("b2", [two]))).toMatchObject({ status: 200, data: { stored_through: 3 } });
+    expect(h.rows()).toEqual([one, two, three]);
+  });
+
+  it("refuses one that does not give its row, stores nothing of the batch, and takes the whole row after it", async () => {
+    const h = setup();
+    await send(h, batch("b1", [one]));
+    const bad: CaptureRow[] = [
+      packed(two, whole(1, `${OLD}x`)),
+      packed(two, one, { ops: [[0, 1, OLD.length - 1]] }),
+      packed(two, one, { ops: [[0, 0, OLD.length + 1]] }),
+      packed(two, one, { ops: [[1e6, 0, 5]] }),
+      packed(two, one, { ops: [[0, 0, -1]] }),
+      packed(two, one, { ops: Array.from({ length: 50_000 }, () => [0, 0, OLD.length - 1] as [number, number, number]) }),
+      packed(two, one, { base: 2 }),
+      packed(two, one, { base: undefined }),
+      packed(two, one, { data: "AAAA" }),
+      packed(two, one, { row: { ...two, seq: 9 } }),
+      { ...packed(two, one), d: undefined },
+      { ...packed(two, one), d: one.d },
+      // Transport fields inside the row: the digest is then taken over a row that holds them, which a whole row never does.
+      ...[{ d: "x" }, { pack: {} }, { parts: {} }].map((extra) => {
+        const { d: _, ...row } = two;
+        const p = packed(two, one);
+        const inner = { ...p.pack!.row, ...extra };
+        return { ...p, d: sha(JSON.stringify({ ...inner, raw: row.raw })), pack: { ...p.pack!, row: inner } } as CaptureRow;
+      }),
+    ];
+    for (const [i, r] of bad.entries()) expect(await send(h, batch(`bad-${i}`, [r]))).toMatchObject({ status: 400, code: "invalid_param" });
+    h.store.connection().exec("DELETE FROM device_capture_rows WHERE seq = 1");
+    expect(await send(h, batch("gone", [packed(two, one)]))).toMatchObject({ status: 400, code: "invalid_param" });
+    expect(h.rows()).toEqual([]);
+    expect(await send(h, batch("b2", [two]))).toMatchObject({ status: 200, data: { stored_through: 2 } });
+    expect(h.rows()).toEqual([two]);
+  });
+
+  it("finds the base in the sessions file and in the history file", async () => {
+    const h = rig();
+    try {
+      const store = (id: string, rows: CaptureRow[]) => h.service.receiveFrame(A, frame(1, batch(id, rows)), CALLER);
+      h.open(false);
+      expect(await store("b1", [one])).toMatchObject({ status: 200 });
+      h.open(true);
+      expect(await store("b2", [packed(two, one)])).toMatchObject({ status: 200, data: { stored_through: 2 } });
+      expect(await store("b3", [packed(three, two)])).toMatchObject({ status: 200, data: { stored_through: 3 } });
+      for (const r of [one, two, three]) expect((await h.store.rawOf(A.deviceId, "s1", r.seq))?.toString("base64")).toBe(r.raw);
+    } finally {
+      h.close();
+      rmSync(h.dir, { recursive: true, force: true });
+    }
+  });
+});

@@ -17,6 +17,7 @@ import { gunzip, gunzipSync, gzip, gzipSync } from "node:zlib";
 import { buildProjectIdentity } from "./project-identity.js";
 import { READ_ALL, type ReadScope, type ViewerScope } from "./read-access.js";
 import { openRow, packSessionRow } from "./row-form.js";
+import type { RowPack } from "./row-pack.js";
 import { copyRows, deleteRows, Step, type Range } from "./stepped-copy.js";
 import type { SkillLoad, SkillLoadHow } from "./skill-loads.js";
 import type { TimelineItem } from "./timeline.js";
@@ -90,6 +91,8 @@ export interface GitMark {
 export interface CaptureRow {
   /** Set instead of every other field but `seq`: the row went up as parts. */
   parts?: PartsRef;
+  /** Set instead of every other field but `seq` and `d`: the row went up packed. */
+  pack?: RowPack;
   seq: number;
   t: number;
   kind: string;
@@ -1610,6 +1613,17 @@ export class DeviceCaptureStore {
   deletePartsBeforeStep(cutoffMs: number, limit: number): number {
     const r = this.db.prepare("DELETE FROM device_capture_parts WHERE rowid IN (SELECT rowid FROM device_capture_parts WHERE received_at < ? LIMIT ?)").run(cutoffMs, limit) as { changes: number | bigint };
     return Number(r.changes);
+  }
+
+  /** The decoded `raw` of a stored row, or null when no row with one is stored under this number. */
+  async rawOf(deviceId: string, streamId: string, seq: number): Promise<Buffer | null> {
+    for (const f of this.files()) {
+      const row = this.db.prepare(`SELECT body FROM ${f}.device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq = ? AND length(body) > 0`).get(deviceId, streamId, seq) as { body: Buffer } | undefined;
+      if (!row) continue;
+      const { raw } = await openRow((f === "main") === this.sessions, row.body);
+      return typeof raw === "string" ? Buffer.from(raw, "base64") : null;
+    }
+    return null;
   }
 
   /** True when the stored request of this exchange was dropped on receipt. */
