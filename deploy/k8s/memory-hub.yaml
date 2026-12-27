@@ -19,8 +19,13 @@ metadata:
     app: memory-hub
 spec:
   replicas: 1
+  # A new pod must be Ready before the old one stops. Both pods open the same RWO volume on the
+  # same node for a short time, which is why the Service, not a hostPort, owns the ports.
   strategy:
-    type: Recreate
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
   selector:
     matchLabels:
       app: memory-hub
@@ -30,18 +35,17 @@ spec:
         app: memory-hub
     spec:
       enableServiceLinks: false
+      # preStop 5 s + up to 10 s for the requests in flight + margin. It also ends the old pod
+      # before the first auto-sync scan of the new one, 30 s after its start.
+      terminationGracePeriodSeconds: 30
       containers:
         - name: memory-hub
           image: ghcr.io/kevinle128/agent-memory-hub
           ports:
             - name: panel
               containerPort: 8125
-              hostPort: 8125
-              hostIP: 100.88.18.71
             - name: knowledge
               containerPort: 8424
-              hostPort: 8424
-              hostIP: 100.88.18.71
           env:
             - { name: PANEL_PORT, value: "8125" }
             # The Panel refuses a skill route body over Core's limit; keep it equal to memory-core.
@@ -96,8 +100,15 @@ spec:
           readinessProbe:
             exec:
               command: [sh, -c, "curl -fsS http://127.0.0.1:8125/health && curl -fsS http://127.0.0.1:8424/health"]
-            periodSeconds: 15
+            periodSeconds: 5
             timeoutSeconds: 8
+            failureThreshold: 3
+          # The endpoint leaves the Service when termination starts; the sleep gives kube-proxy
+          # time to drop it on every path before the servers get SIGTERM and stop listening.
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
           livenessProbe:
             exec:
               command: [sh, -c, "curl -fsS http://127.0.0.1:8125/health && curl -fsS http://127.0.0.1:8424/health"]
@@ -121,10 +132,11 @@ kind: Service
 metadata:
   name: memory-hub
 spec:
-  # The reverse proxy on the Rancher host (10.66.10.19) reaches the Panel over the private network.
-  # A Service externalIP is used because a second hostPort entry with the same containerPort is
-  # merged away by the patch (ports merge on containerPort). The node firewall allows only that host.
-  externalIPs: [10.66.10.49]
+  # kube-proxy answers only for traffic addressed to these two IPs of the node (not the public IP),
+  # and only forwards it to Ready pods. 100.88.18.71 is the Tailscale IP, which `tailscale serve`
+  # uses. 10.66.10.49 serves the reverse proxy on the Rancher host (10.66.10.19) over the private
+  # network; the node firewall allows only that host.
+  externalIPs: [100.88.18.71, 10.66.10.49]
   selector:
     app: memory-hub
   ports:

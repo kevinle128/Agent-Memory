@@ -8,10 +8,12 @@
 
 import { join } from "node:path";
 import { mkdirSync, existsSync, rmSync } from "node:fs";
+import { and, inArray } from "drizzle-orm";
 import pLimit from "p-limit";
 import simpleGit from "simple-git";
 
 import type { Db } from "./db/client.js";
+import { knowledgeCodeGraph, knowledgeWiki } from "./db/schema.js";
 import { SqliteKnowledgeStore, type IKnowledgeStore } from "./store/index.js";
 import { WikiService, type WikiWorker } from "./store/index.js";
 import { CodeGraphService, type CodeGraphWorker } from "./store/index.js";
@@ -121,6 +123,33 @@ export interface KnowledgeModule {
   codeSourceRegistry: CodeSourceRegistry;
   /** SSH 密钥存储（未配置 sshKeyStore 时为 undefined）。 */
   sshKeyStore?: ISshKeyStore;
+  /**
+   * Call just before the process exits. A build that the exit cuts would stay `pending` or
+   * `processing` for ever when the next process has already started. Returns the number of rows.
+   */
+  markUnfinishedAsFailed(): number;
+}
+
+/** A build queue that knows which assets still have a task that did not end. */
+class TrackedBuildQueue extends BuildQueue {
+  private readonly unfinished = new Map<string, number>();
+
+  override enqueue(key: string, job: () => Promise<void>): void {
+    this.unfinished.set(key, (this.unfinished.get(key) ?? 0) + 1);
+    super.enqueue(key, async () => {
+      try {
+        await job();
+      } finally {
+        const left = this.unfinished.get(key)! - 1;
+        if (left > 0) this.unfinished.set(key, left);
+        else this.unfinished.delete(key);
+      }
+    });
+  }
+
+  unfinishedKeys(): string[] {
+    return [...this.unfinished.keys()];
+  }
 }
 
 /**
@@ -431,7 +460,7 @@ export function createKnowledgeModule(config: KnowledgeModuleConfig): KnowledgeM
     ? { tmcCallbackUrl: config.tmcCallbackUrl, resolveLlm }
     : undefined;
 
-  const sharedQueue = new BuildQueue();
+  const sharedQueue = new TrackedBuildQueue();
   const wikiService = new WikiService({
     store,
     dataRoot: dataDir,
@@ -535,9 +564,30 @@ export function createKnowledgeModule(config: KnowledgeModuleConfig): KnowledgeM
   });
   autoSyncScheduler.start();
 
+  // Only the assets of this process's own queue: the other pod of a rollout owns the other rows.
+  // Known limit: when the new pod starts a build of an asset that this queue still holds, that row
+  // is marked too, until the new build ends and writes its result.
+  const markUnfinishedAsFailed = (): number => {
+    const ids = sharedQueue.unfinishedKeys();
+    if (ids.length === 0) return 0;
+    const failed = { status: "failed", syncError: "interrupted by restart", updatedAt: new Date().toISOString() } as const;
+    const unfinished = ["pending", "processing"] as const;
+    const codeGraphs = db
+      .update(knowledgeCodeGraph)
+      .set(failed)
+      .where(and(inArray(knowledgeCodeGraph.codeGraphId, ids), inArray(knowledgeCodeGraph.status, [...unfinished])))
+      .run();
+    const wikis = db
+      .update(knowledgeWiki)
+      .set(failed)
+      .where(and(inArray(knowledgeWiki.wikiId, ids), inArray(knowledgeWiki.status, [...unfinished])))
+      .run();
+    return codeGraphs.changes + wikis.changes;
+  };
+
   return {
     wikiService, cgService, wikiMgr, store, instancePool,
     llmBindingStore, autoSyncScheduler, autoSyncConfig, credentialStore,
-    codeSourceRegistry, wikiSourceRegistry, sshKeyStore,
+    codeSourceRegistry, wikiSourceRegistry, sshKeyStore, markUnfinishedAsFailed,
   };
 }

@@ -6,13 +6,16 @@
  * memory (one decision of an L1 run). The ratings are the
  * seed of a fixed evaluation set, so they are kept until a person removes them.
  *
- * Storage: one JSON file, the same pattern as the auth identity store. The
- * file is read on first use and written with a temp file and rename, so a
- * crash during a write keeps the previous file. One Panel process owns the
- * file; the Hub runs one Panel process.
+ * Storage: one JSON file. The file is written with a temp file and rename, so a
+ * crash during a write keeps the previous file. During a rollout two Panel
+ * processes use the file, so it is read again when it changed. Known limit: two
+ * processes that write in the same millisecond can lose one rating. The Service
+ * sends requests to one pod only after the switch, so this is accepted.
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { fileStamp } from '../extensions/json-store.js';
 
 export const FEEDBACK_TARGET_TYPES = ['injection', 'extraction', 'skill', 'memory'] as const;
 export type FeedbackTargetType = (typeof FEEDBACK_TARGET_TYPES)[number];
@@ -55,7 +58,8 @@ function isEntry(v: unknown): v is FeedbackEntry {
 }
 
 export class FileFeedbackStore {
-  private entries: Map<string, FeedbackEntry> | null = null;
+  private entries: Map<string, FeedbackEntry> = new Map();
+  private stamp: string | undefined;
 
   constructor(private readonly filePath: string) {}
 
@@ -100,33 +104,33 @@ export class FileFeedbackStore {
     return [e.instance_id, e.team_id, e.target_type, e.target_id, e.user_id].join('\u0000');
   }
 
-  /** Read the file once. A damaged file is an error: writing over it would lose the ratings. */
+  /** Read the file when it changed. A damaged file is an error: writing over it would lose the ratings. */
   private load(): Map<string, FeedbackEntry> {
-    if (this.entries) return this.entries;
-    const entries = new Map<string, FeedbackEntry>();
-    if (existsSync(this.filePath)) {
-      let parsed: Partial<FeedbackFile>;
-      try {
-        parsed = JSON.parse(readFileSync(this.filePath, 'utf8')) as Partial<FeedbackFile>;
-      } catch (err) {
-        throw new Error(`invalid feedback store ${this.filePath}: ${(err as Error).message}`);
-      }
-      if (parsed.version !== 1 || !Array.isArray(parsed.entries)) {
-        throw new Error(`invalid feedback store ${this.filePath}: unknown format`);
-      }
-      for (const e of parsed.entries) if (isEntry(e)) entries.set(this.key(e), e);
+    const found = fileStamp(this.filePath);
+    if (found === undefined || found === this.stamp) return this.entries;
+    let parsed: Partial<FeedbackFile>;
+    try {
+      parsed = JSON.parse(readFileSync(this.filePath, 'utf8')) as Partial<FeedbackFile>;
+    } catch (err) {
+      throw new Error(`invalid feedback store ${this.filePath}: ${(err as Error).message}`);
     }
+    if (parsed.version !== 1 || !Array.isArray(parsed.entries)) {
+      throw new Error(`invalid feedback store ${this.filePath}: unknown format`);
+    }
+    const entries = new Map<string, FeedbackEntry>();
+    for (const e of parsed.entries) if (isEntry(e)) entries.set(this.key(e), e);
     this.entries = entries;
+    this.stamp = found;
     return entries;
   }
 
   private flush(): void {
-    const entries = this.entries;
-    if (!entries) return;
     mkdirSync(dirname(this.filePath), { recursive: true });
-    const tempPath = `${this.filePath}.${process.pid}.tmp`;
-    const file: FeedbackFile = { version: 1, entries: [...entries.values()] };
+    const tempPath = `${this.filePath}.${randomUUID()}.tmp`;
+    const file: FeedbackFile = { version: 1, entries: [...this.entries.values()] };
     writeFileSync(tempPath, JSON.stringify(file, null, 2), { encoding: 'utf8', mode: 0o600 });
+    const written = fileStamp(tempPath);
     renameSync(tempPath, this.filePath);
+    this.stamp = written;
   }
 }

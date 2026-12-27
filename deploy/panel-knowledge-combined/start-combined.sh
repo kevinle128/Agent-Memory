@@ -59,10 +59,21 @@ ${PROXY_ENDPOINT_LINE}
 PY
 fi
 
-cleanup() {
-  jobs -p | xargs -r kill 2>/dev/null || true
+# This script is the first process of the container: when it exits, all other processes are killed.
+# So it forwards TERM once and waits until both servers have finished their requests. When one
+# server ends by itself, the EXIT trap ends the other in the same way and keeps the exit code.
+stop_servers() {
+  trap '' INT TERM
+  # Not `jobs -p | xargs kill`: in a pipeline the list of jobs can be empty.
+  local pids
+  pids="$(jobs -p)"
+  # One argument per process id.
+  # shellcheck disable=SC2086
+  kill $pids 2>/dev/null || true
+  wait
 }
-trap cleanup INT TERM EXIT
+trap 'trap - EXIT; stop_servers; exit 0' INT TERM
+trap stop_servers EXIT
 
 export API_PREFIX="${API_PREFIX:-/v3}"
 export KNOWLEDGE_DATA_DIR="${KNOWLEDGE_DATA_DIR:-/data/knowledge}"
