@@ -281,6 +281,8 @@ function rollBackJournal(Db: Sqlite, file: string): void {
 const nodeRequire = createRequire(import.meta.url);
 /** The stored bytes of a turn that one step of a read takes. */
 const READ_STEP_BYTES = 4 * 1024 * 1024;
+/** Small rows unpacked at once by a read that keeps none: each one takes memory of its own, and more are not faster. */
+const UNPACK_ROWS = 64;
 /** The size of a gzip body unpacked, from its last four bytes. */
 const unpackedSize = (gz: Uint8Array) => new DataView(gz.buffer, gz.byteOffset, gz.byteLength).getUint32(gz.byteLength - 4, true);
 
@@ -1820,7 +1822,7 @@ export class DeviceCaptureStore {
         let end = at + 1;
         for (let size = unpackedSize(bodies[at]!.body); end < bodies.length; end++) {
           size += unpackedSize(bodies[end]!.body);
-          if (size > READ_STEP_BYTES) break;
+          if (size > READ_STEP_BYTES || end - at >= UNPACK_ROWS) break;
         }
         yield* await Promise.all(bodies.slice(at, end).map((b) => this.open(b)));
         at = end;
@@ -1883,7 +1885,21 @@ export class DeviceCaptureStore {
         WHERE q.device_id = ? AND q.stream_id = ? AND q.kind = 'req' AND q.seq > ? AND q.seq <= ? AND ${where("q")}) ${late})`);
       args.push(...pidArgs, t.deviceId, t.streamId, startSeq, t.endSeq, key, ...this.files().flatMap(() => [t.deviceId, t.streamId, t.endSeq]));
     }
-    return this.db.prepare(this.oneRowEach(parts)).all(...args) as unknown as ListedRow[];
+    return this.listed(this.oneRowEach(parts), args);
+  }
+
+  /**
+   * The rows of a list statement, kept small: a turn can hold some hundred thousand of them. The object that SQLite returns is
+   * several times the size of a plain one, and it holds its own copy of each text, so a plain object with shared texts is kept.
+   */
+  private listed(sql: string, args: (string | number | null)[]): ListedRow[] {
+    const texts = new Map<string, string>();
+    const shared = (s: string) => texts.get(s) ?? (texts.set(s, s), s);
+    const rows: ListedRow[] = [];
+    for (const r of this.db.prepare(sql).iterate(...args) as Iterable<ListedRow>) {
+      rows.push({ src: shared(r.src), seq: r.seq, bytes: r.bytes, ex: r.ex === null ? null : shared(r.ex), kind: shared(r.kind) });
+    }
+    return rows;
   }
 
   /** A list of rows over the files: one row for each number, the copy of the write file when both hold it. */
@@ -1908,7 +1924,7 @@ export class DeviceCaptureStore {
     const keyed = t.agentKey ? "agent_key = ?" : "agent_key IS NULL AND pid IS ?";
     // Without the hint SQLite walks the key's whole stream up to `upToSeq` to skip the ORDER BY sort.
     const parts = this.files().map((f) => `SELECT '${f}' AS src, seq, length(body) AS bytes, ex, kind FROM ${f}.device_capture_rows INDEXED BY device_capture_rows_ex WHERE device_id = ? AND stream_id = ? AND seq <= ? AND ex IN (${marks}) AND ${keyed}`);
-    return this.db.prepare(this.oneRowEach(parts)).all(...this.files().flatMap(() => [t.deviceId, t.streamId, upToSeq, ...exchanges, t.agentKey ? t.agentKey : t.pid])) as unknown as ListedRow[];
+    return this.listed(this.oneRowEach(parts), this.files().flatMap(() => [t.deviceId, t.streamId, upToSeq, ...exchanges, t.agentKey ? t.agentKey : t.pid]));
   }
 
   /** Returns the `rev` of the completed turn. */
