@@ -30,9 +30,10 @@ const tmp = () => {
   return dir;
 };
 
-const turnOfBody = (json: string): string => {
-  const root = JSON.parse(json).resourceSpans[0].scopeSpans[0].spans[0] as { attributes: { key: string; value: { stringValue: string } }[] };
-  return root.attributes.find((a) => a.key === "langfuse.trace.metadata.turnId")!.value.stringValue;
+/** The turns whose last span a body holds, in order: a body can hold the turns of a batch. */
+const turnsOfBody = (json: string): string[] => {
+  const spans = JSON.parse(json).resourceSpans[0].scopeSpans[0].spans as { attributes: { key: string; value: { stringValue: string } }[] }[];
+  return spans.flatMap((s) => s.attributes.filter((a) => a.key === "langfuse.trace.metadata.turnId").map((a) => a.value.stringValue));
 };
 
 function harness() {
@@ -57,9 +58,9 @@ function harness() {
       h.connected.set(team, answer);
     },
     /** One turn of one exchange. `team` is claimed by the task of the mark. */
-    async add(stream: string, turn: string, seq: number, team?: string) {
+    async add(stream: string, turn: string, seq: number, team?: string, session = "sess-1") {
       const rows = claudeExchangeRows(seq, "ag1", `question ${turn}`, "answer", T0 + seq * 1000) as CaptureRow[];
-      const mark: CaptureTurnMark = { turn_id: turn, session_id: "sess-1", tool: "claude", key: { agent: "ag1", pid: null }, end_seq: seq + 2, ended_at: T0 + seq * 1000, injected: null, ...(team ? { task_id: team } : {}) };
+      const mark: CaptureTurnMark = { turn_id: turn, session_id: session, tool: "claude", key: { agent: "ag1", pid: null }, end_seq: seq + 2, ended_at: T0 + seq * 1000, injected: null, ...(team ? { task_id: team } : {}) };
       await h.service.ingest(DEV, { batch_id: `${stream}-${turn}`, stream_id: stream, from_seq: seq, to_seq: seq + 2, rows, turns: [mark] }, CALLER);
       await h.service.settle();
     },
@@ -75,10 +76,10 @@ function harness() {
   };
   const senderOf = (team: string): LangfuseSender => ({
     send: async (json) => {
-      const turn = turnOfBody(json);
-      h.tried.push(`${team}:${turn}`);
-      const out = await h.connected.get(team)!(turn);
-      if (out.outcome === "sent") h.sent.push(`${team}:${turn}`);
+      const turns = turnsOfBody(json);
+      h.tried.push(...turns.map((turn) => `${team}:${turn}`));
+      const out = await h.connected.get(team)!(turns[0]!);
+      if (out.outcome === "sent") h.sent.push(...turns.map((turn) => `${team}:${turn}`));
       return out;
     },
   });
@@ -144,8 +145,9 @@ describe("the export by team", () => {
     const h = harness();
     await h.add("s1", "a1", 1, "team-a");
     await h.add("s1", "c1", 4, "team-c");
-    await h.add("s1", "a2", 7, "team-a");
-    await h.add("s1", "c2", 10, "team-c");
+    // Sessions of their own, so that no two of these turns share a body.
+    await h.add("s1", "a2", 7, "team-a", "sess-2");
+    await h.add("s1", "c2", 10, "team-c", "sess-2");
     h.connect("team-a", () => answer);
     h.connect("team-c");
     await h.service.exportPass();
@@ -153,7 +155,7 @@ describe("the export by team", () => {
     expect(h.tried.filter((t) => t.startsWith("team-a:"))).toEqual(["team-a:a1"]);
     expect(h.state("a1")).toEqual({ team: "team-a", done: 0, tries });
     // The wait is that team's: the next pass asks it nothing and still serves the other one.
-    await h.add("s1", "c3", 13, "team-c");
+    await h.add("s1", "c3", 13, "team-c", "sess-3");
     await h.service.exportPass();
     expect(h.tried.filter((t) => t.startsWith("team-a:"))).toEqual(["team-a:a1"]);
     expect(h.sent).toEqual(["team-c:c1", "team-c:c2", "team-c:c3"]);
@@ -168,7 +170,7 @@ describe("the export by team", () => {
   it("stops before the next turn of a team that is turned off during a pass", async () => {
     const h = harness();
     await h.add("s1", "a1", 1, "team-a");
-    await h.add("s1", "a2", 4, "team-a");
+    await h.add("s1", "a2", 4, "team-a", "sess-2");
     h.connect("team-a", () => (h.connected.delete("team-a"), { outcome: "sent" }));
     await h.service.exportPass();
     expect(h.sent).toEqual(["team-a:a1"]);
@@ -177,7 +179,8 @@ describe("the export by team", () => {
 
   it("gives each team the limit of a pass for itself", async () => {
     const h = harness();
-    for (let i = 0; i < 52; i++) await h.add("s-a", `a${i}`, 1 + 3 * i, "team-a");
+    // Each in a session of its own: one batch for each turn.
+    for (let i = 0; i < 52; i++) await h.add("s-a", `a${i}`, 1 + 3 * i, "team-a", `sess-${i}`);
     await h.add("s-c", "c1", 1, "team-c");
     h.connect("team-a");
     h.connect("team-c");

@@ -29,10 +29,15 @@ afterEach(() => {
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 const withDigest = <T extends object>(o: T): T & { d: string } => ({ ...o, d: sha(JSON.stringify(o)) });
 
-/** The turn id of a Langfuse body: the first span is the root of the turn. */
-const turnOfBody = (json: string): string => {
-  const root = JSON.parse(json).resourceSpans[0].scopeSpans[0].spans[0] as { attributes: { key: string; value: { stringValue: string } }[] };
-  return root.attributes.find((a) => a.key === "langfuse.trace.metadata.turnId")!.value.stringValue;
+/** A body as one body for each of its turns: a body can hold the turns of a batch. The first span of each is its root. */
+const turnsOfBody = (json: string): { turn: string; json: string }[] => {
+  const body = JSON.parse(json);
+  const spans = body.resourceSpans[0].scopeSpans[0].spans as { traceId: string; attributes: { key: string; value: { stringValue: string } }[] }[];
+  return [...new Set(spans.map((s) => s.traceId))].map((trace) => {
+    const own = spans.filter((s) => s.traceId === trace);
+    body.resourceSpans[0].scopeSpans[0].spans = own;
+    return { turn: own[0]!.attributes.find((a) => a.key === "langfuse.trace.metadata.turnId")!.value.stringValue, json: JSON.stringify(body) };
+  });
 };
 const spansOf = (json: string) => JSON.parse(json).resourceSpans[0].scopeSpans[0].spans.slice(1) as { spanId: string }[];
 
@@ -85,9 +90,9 @@ function setup(over: Opts = {}) {
         log: { info: (m) => h.logs.push(m), warn: (m) => h.logs.push(m) },
         langfuseTeams: oneTeam({
           send: async (json) => {
-            const turn = turnOfBody(json);
-            const out = h.opts.langfuse?.(turn) ?? { outcome: "sent" as const };
-            if (out.outcome === "sent") h.sent.push({ turn, json });
+            const turns = turnsOfBody(json);
+            const out = h.opts.langfuse?.(turns[0]!.turn) ?? { outcome: "sent" as const };
+            if (out.outcome === "sent") h.sent.push(...turns);
             return out;
           },
         }),

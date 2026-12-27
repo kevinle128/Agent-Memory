@@ -1761,6 +1761,21 @@ export class DeviceCaptureStore {
     return (this.db.prepare(sql).all(...this.files().flatMap(() => [...args, ...this.files().flatMap(() => team)]), o.stream ? 1 : limit) as Record<string, unknown>[]).map((r) => this.turnOf(r));
   }
 
+  /**
+   * The turn that follows `t` among the turns of its stream that wait for the Langfuse of the team, in turn order, when it can
+   * go up now with others: it has no counted try and does not wait for a time. Null otherwise. `headTurns` cannot give it,
+   * because a turn that is not marked yet holds the later ones back.
+   */
+  nextWaiting(t: TurnRecord, teamId: string, now: number): TurnRecord | null {
+    const sql = `${this.files()
+      .map((f) => `SELECT ${TURN_COLUMNS} FROM ${f}.device_capture_turns t ${this.teamIndexed.has(f) ? `INDEXED BY ${TEAM_WAITING_INDEX} ` : ""}WHERE t.complete = 1 AND t.langfuse_done = 0 AND t.langfuse_failed = 0 AND t.resolved = 1 AND t.team_id = ?
+        AND t.device_id = ? AND t.stream_id = ? AND (t.end_seq, t.ended_at, t.turn_id) > (?, ?, ?)${this.attached ? ` AND ${isCurrent(f)}` : ""}`)
+      .join(" UNION ALL ")} ORDER BY end_seq, ended_at, turn_id LIMIT 1`;
+    const row = this.db.prepare(sql).get(...this.files().flatMap(() => [teamId, t.deviceId, t.streamId, t.endSeq, t.endedAt, t.turnId])) as Record<string, unknown> | undefined;
+    if (!row || Number(row.langfuse_tries) > 0 || Number(row.langfuse_next_at) > now) return null;
+    return this.turnOf(row);
+  }
+
   turnsWithoutL0(limit: number): TurnRecord[] {
     return this.headTurns("l0", limit);
   }
