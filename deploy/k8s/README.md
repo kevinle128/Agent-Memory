@@ -82,6 +82,14 @@ Core keeps the captured sessions in SQLite files in the metadata folder of the i
 - `metadata.history.db` while the switch is `off`: stop Core before the copy. The copy holds a lock that blocks the writes of Core. While a write waits, Core answers no request, and after 5 seconds the write fails.
 - Do not copy `sessions.db` or `metadata.history.db` with `cp` while Core runs. `sessions.db` is in WAL mode, so a part of its data is in the `-wal` file beside it. `metadata.history.db` keeps its rollback journal, so a copy that is made during a write can be torn.
 
+## Large requests are stored in pieces
+
+`CAPTURE_ROW_PIECES` of Core: `on` stores each new large request as a list of pieces, and each piece once for the whole file. A coding tool sends its whole conversation with every request, so this takes much less space. `off` (the default) stores each request whole. Core reads both forms in both cases.
+
+- Turn it on only after a Core that knows the switch runs. An older Core cannot read the rows in pieces.
+- After it was on, do not go back to an older image. Turn the switch `off` instead: new rows are whole again, and the rows in pieces stay readable.
+- Rows that were stored before stay as they are.
+
 ## Deploy path
 
 A push to `master` runs `.github/workflows/deploy.yml`. It builds and pushes
