@@ -26,6 +26,7 @@ describe("StorageAdapter.refuseWrites", () => {
     const scoped = createScopedStorageAdapter(base, "profiles/team/");
     const project = createProjectScopedStorage(base, "0123456789abcdef");
     const retained = base.getBackend();
+    const put = retained.putObject;
     await scoped.writeFile("a.md", "before");
 
     base.refuseWrites();
@@ -37,6 +38,7 @@ describe("StorageAdapter.refuseWrites", () => {
     await expect(retained.appendObject("b.md", "x")).rejects.toThrow("the store is stopped");
     await expect(retained.deleteObject("profiles/team/a.md")).rejects.toThrow("the store is stopped");
     await expect(retained.deleteByPrefix("profiles/")).rejects.toThrow("the store is stopped");
+    await expect(put("c.md", "x")).rejects.toThrow("the store is stopped");
     // Reads still work.
     expect(await scoped.readFile("a.md")).toBe("before");
   });

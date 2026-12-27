@@ -126,9 +126,14 @@ const WRITE_METHODS = new Set<PropertyKey>(["putObject", "appendObject", "delete
 function guardWrites(backend: IStorageBackend, stop: { refused: boolean }): IStorageBackend {
   return new Proxy(backend, {
     get(target, prop) {
-      if (stop.refused && WRITE_METHODS.has(prop)) return () => Promise.reject(new Error("the store is stopped"));
       const value = Reflect.get(target, prop, target);
-      return typeof value === "function" ? value.bind(target) : value;
+      if (typeof value !== "function") return value;
+      // Checked at call time, so a write method read before the stop is refused after it too.
+      if (WRITE_METHODS.has(prop)) {
+        return (...args: unknown[]) =>
+          stop.refused ? Promise.reject(new Error("the store is stopped")) : value.apply(target, args);
+      }
+      return value.bind(target);
     },
   });
 }
