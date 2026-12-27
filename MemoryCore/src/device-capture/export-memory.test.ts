@@ -13,8 +13,11 @@ import { httpRequest, httpResponse, wsFrameRow, wsMsgRow, wsOpenRow } from "./te
 
 const CHILD = fileURLToPath(new URL("./export-memory-child.ts", import.meta.url));
 const PACKAGE = fileURLToPath(new URL("../..", import.meta.url));
-/** The heap of the child. */
-const HEAP_MB = 128;
+/**
+ * The heap of the child. A passing export needs about 130 MB at most: some 70 MB of text that the limit of a body bounds, the
+ * list of the rows, and the process itself. An export that holds a turn needs about 190 MB or more in each of these cases.
+ */
+const HEAP_MB = 160;
 const T = 1_700_000_000_000;
 
 const rigs: Rig[] = [];
@@ -165,7 +168,7 @@ describe("the export of a turn takes a bounded memory", () => {
     await check("http", httpRows(240, 400_000), 16, [31, "c90b4cea11c69c40cab309357ec4bbce2b4b5bbcf5ac29e4bde372788e2c023e"]);
   });
 
-  it("100,000 small messages in one exchange", async () => {
-    await check("small messages", socketRows(100_000, 120), 5000, [2, "385200e9ccf063cdcedcab1bfe8bd445227c46409159ded823ab4c8e1d97a0ab"]);
+  it("200,000 small messages in one exchange", async () => {
+    await check("small messages", socketRows(200_000, 60), 5000, [2, "6b70bdaf0202ada2d23e789f50050a9b805a931c003458f20dac580ac08b413e"]);
   });
 });
