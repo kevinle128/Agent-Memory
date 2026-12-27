@@ -1621,7 +1621,7 @@ export class DeviceCaptureService {
           // The spans of the turn that did not go up leave the body.
           packer.drop(entry);
           if (e instanceof RowsGone) {
-            // Deleted: no mark. Moved or an earlier turn's rows deleted: listed again. A second send replaces the same spans.
+            // Deleted: no mark. Moved or an earlier turn's rows deleted: listed again. A second send names the same spans.
             if (!store.turnOfKey(turn)) break;
             continue;
           }

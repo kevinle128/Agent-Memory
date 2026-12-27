@@ -2,7 +2,8 @@
  * One captured turn as one Langfuse trace, in OTLP/HTTP JSON: a root span `device-turn` and one generation per exchange.
  * Request and response bodies go up as they were received (the injected recall included). A large turn goes up in several
  * bodies of one trace, small turns can share a body, and a span that alone is over the limit of a body has its input and output cut. Ids come from the turn alone,
- * so a second send of the same turn writes the same trace and observations and Langfuse upserts them.
+ * so a second send of the same turn names the same trace and observations. Langfuse keeps both copies of an observation until
+ * it merges its tables in the background, so a reader takes each id once.
  * Attribute names: https://langfuse.com/integrations/native/opentelemetry
  */
 

@@ -47,6 +47,7 @@ import { gunzipSync } from "node:zlib";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { langfuseProject, listCalls, readCall } from "./langfuse-client.js";
 import { createLangfuseSender } from "./langfuse-export.js";
+import { turnTraceId } from "./langfuse-trace.js";
 import { DeviceCaptureService, type CaptureRow, type CaptureTurnMark } from "./service.js";
 import { DeviceCaptureStore } from "./store.js";
 import { httpRequest, httpResponse, sse, wsFramesShared } from "./test-support.js";
@@ -149,8 +150,7 @@ const open: (() => void)[] = [];
 function core(name: string) {
   const dir = mkdtempSync(path.join(tmpdir(), "lf-real-"));
   const file = path.join(dir, "metadata.db");
-  const store = new DeviceCaptureStore(file);
-  store.init();
+  let store: DeviceCaptureStore;
   const device = { deviceId: `d-${name}-${RUN}`, userId: `u-${name}-${RUN}` };
   const sessionId = `s-${name}-${RUN}`;
   const h = {
@@ -158,11 +158,14 @@ function core(name: string) {
     sessionId,
     now: Date.now(),
     posts: 0,
+    /** For each POST the traces of which its body holds a span, with the ids of those spans. */
+    sent: [] as Map<string, string[]>[],
     /** The bodies that Langfuse took, as they were posted. */
     accepted: [] as Buffer[],
-    /** Runs before each POST; a throw is the connection that breaks. */
-    beforePost: undefined as ((n: number) => void) | undefined,
+    /** Runs before each POST; a throw is the connection that breaks, a promise that stays open is a POST that never ends. */
+    beforePost: undefined as ((n: number) => unknown) | undefined,
     service: undefined as unknown as DeviceCaptureService,
+    restart: undefined as unknown as () => void,
     async ingest(rows: CaptureRow[], turns: CaptureTurnMark[] = []): Promise<void> {
       const from = rows[0]!.seq;
       const to = rows.at(-1)!.seq;
@@ -190,24 +193,39 @@ function core(name: string) {
     const post = init?.method === "POST";
     if (post) {
       h.posts += 1;
-      h.beforePost?.(h.posts);
+      const spans = (JSON.parse(gunzipSync(init.body as Buffer).toString()) as { resourceSpans: { scopeSpans: { spans: { traceId: string; spanId: string }[] }[] }[] }).resourceSpans[0]!.scopeSpans[0]!.spans;
+      const traces = new Map<string, string[]>();
+      for (const span of spans) traces.set(span.traceId, [...(traces.get(span.traceId) ?? []), span.spanId]);
+      h.sent.push(traces);
+      await h.beforePost?.(h.posts);
     }
     const res = await fetch(url, init);
     if (post && res.ok) h.accepted.push(init.body as Buffer);
     return res;
   })!;
-  h.service = new DeviceCaptureService({
-    store,
-    sink: { upsert: async () => undefined, deleteIds: async () => undefined },
-    checkTask: async ({ claim }) => ({ taskId: claim ?? null, teamId: claim ?? null, refused: false }),
-    resolveIdentity: async (_userId, taskTeamId) => {
-      const teamId = taskTeamId ?? "team-a";
-      return { teamId, identity: { teamId, agentId: "agent-1", taskId: "default" }, reason: null };
-    },
-    langfuseTeams: async () => [{ teamId: "team-a", sender }],
-    now: () => h.now,
-    log: { info: () => {}, warn: () => {} },
-  });
+  const start = () => {
+    store = new DeviceCaptureStore(file);
+    store.init();
+    h.service = new DeviceCaptureService({
+      store,
+      sink: { upsert: async () => undefined, deleteIds: async () => undefined },
+      checkTask: async ({ claim }) => ({ taskId: claim ?? null, teamId: claim ?? null, refused: false }),
+      resolveIdentity: async (_userId, taskTeamId) => {
+        const teamId = taskTeamId ?? "team-a";
+        return { teamId, identity: { teamId, agentId: "agent-1", taskId: "default" }, reason: null };
+      },
+      langfuseTeams: async () => [{ teamId: "team-a", sender }],
+      now: () => h.now,
+      log: { info: () => {}, warn: () => {} },
+    });
+  };
+  start();
+  /** A Core that starts again on the same files; what the one before had in hand is gone. */
+  h.restart = () => {
+    h.service.stop();
+    store.close();
+    start();
+  };
   open.push(() => {
     h.service.stop();
     store.close();
@@ -512,6 +530,119 @@ describe.skipIf(!HOST || !PUBLIC_KEY || !SECRET_KEY)("the export against a real 
     });
     expect(JSON.stringify(all)).not.toMatch(/of b[12]/);
     for (const turn of ["b1", "b2"]) expect(h.turn(turn)).toEqual({ team: "team-b", done: 0, tries: 0 });
+  }, CASE_MS);
+
+  /** A turn of `calls` calls of about one MiB each, from row `seq` on, uploaded with its mark. */
+  async function uploadTurn(h: ReturnType<typeof core>, turn: string, seq: number, count: number) {
+    const calls = Array.from({ length: count }, (_, i) => ({
+      t: T + (seq + 2 * i) * 1000,
+      request: body(`${turn} call ${i} ${`đường ${i} Việt, `.repeat(50_000)}`),
+      response: `data: {"turn":"${turn}","answer":${i}}\n\n`,
+    }));
+    const rows = calls.flatMap((c, i) => exchange(seq + 2 * i, c.t, c.request, c.response));
+    for (let i = 0; i < rows.length; i += 8) {
+      const part = rows.slice(i, i + 8);
+      await h.ingest(part, part.at(-1)!.seq === rows.at(-1)!.seq ? [h.mark(turn, rows.at(-1)!.seq)] : []);
+    }
+    return { calls, end: rows.at(-1)!.seq };
+  }
+
+  const traceOf = (h: ReturnType<typeof core>, turn: string) => turnTraceId({ deviceId: h.device.deviceId, streamId: "stream-1", sessionId: h.sessionId, turnId: turn });
+
+  /** Uploads with the export off, so that the turns wait and go up together. */
+  async function waiting(h: ReturnType<typeof core>, upload: () => Promise<void>): Promise<void> {
+    const service = h.service as unknown as { exportPass(): Promise<void> };
+    const pass = service.exportPass;
+    service.exportPass = async () => {};
+    await upload();
+    service.exportPass = pass;
+  }
+
+  /** The turn as Langfuse holds it: its own trace with one root, and every call once with its texts. */
+  function expectTurn(h: ReturnType<typeof core>, all: Observation[], turn: string, calls: { request: string; response: string }[]): void {
+    const own = all.filter((o) => o.traceId === traceOf(h, turn));
+    expect(roots(own).map((r) => r.metadata.turnId), `root of ${turn}`).toEqual([turn]);
+    const gens = generations(own);
+    expect(gens).toHaveLength(calls.length);
+    calls.forEach((c, i) => {
+      expect(gens[i]!.parentObservationId).toBe(roots(own)[0]!.id);
+      same(gens[i]!.input, c.request, `input of call ${i} of ${turn}`);
+      same(gens[i]!.output, c.response, `output of call ${i} of ${turn}`);
+      tally.calls += 1;
+    });
+  }
+
+  it("several turns of a session go up in one body, each with its own trace", async () => {
+    const h = core("batch");
+    const turns = ["t1", "t2", "t3"];
+    await waiting(h, async () => {
+      for (const [i, turn] of turns.entries()) await h.ingest(exchange(1 + 2 * i, T + i * 1000, body(`question of ${turn}`), `data: answer of ${turn}\n\n`), [h.mark(turn, 2 + 2 * i)]);
+    });
+    await h.export();
+    expect(h.posts).toBe(1);
+    const all = await stored(h.sessionId, (a) => a.length >= 6);
+    expect(all).toHaveLength(6);
+    expect(new Set(all.map((o) => o.traceId)).size).toBe(3);
+    for (const turn of turns) {
+      expectTurn(h, all, turn, [{ request: body(`question of ${turn}`), response: `data: answer of ${turn}\n\n` }]);
+      expect(h.turn(turn)).toEqual({ team: "team-a", done: 1, tries: 0 });
+    }
+  }, CASE_MS);
+
+  it("a turn of 120 MB, divided over batches, has every call once in one trace and is marked after its last body", async () => {
+    const h = core("huge");
+    let calls: Awaited<ReturnType<typeof uploadTurn>>["calls"] = [];
+    await waiting(h, async () => void ({ calls } = await uploadTurn(h, "t1", 1, 120)));
+    expect(calls.reduce((n, c) => n + bytes(c.request), 0)).toBeGreaterThan(100 * MB);
+    const done: number[] = [];
+    h.beforePost = () => void done.push(h.turn("t1").done);
+    await h.export();
+    expect(h.posts).toBeGreaterThanOrEqual(30);
+    expect(done.every((d) => d === 0)).toBe(true);
+    expect(h.turn("t1")).toEqual({ team: "team-a", done: 1, tries: 0 });
+
+    const all = await stored(h.sessionId, (a) => a.length >= 121);
+    expect(all).toHaveLength(121);
+    expect(ids(all)).toHaveLength(121);
+    expect(new Set(all.map((o) => o.traceId)).size).toBe(1);
+    expectTurn(h, all, "t1", calls);
+  }, 3 * CASE_MS);
+
+  it("after a stop between two bodies of a batch, the turns that are not marked go up again under the same ids", async () => {
+    const h = core("stop");
+    const turns: { turn: string; calls: Awaited<ReturnType<typeof uploadTurn>>["calls"] }[] = [];
+    await waiting(h, async () => {
+      let seq = 1;
+      // A is small enough to share the first body with the start of B.
+      for (const [turn, count] of [["A", 1], ["B", 3], ["C", 3]] as const) {
+        const { calls, end } = await uploadTurn(h, turn, seq, count);
+        turns.push({ turn, calls });
+        seq = end + 1;
+      }
+    });
+    let reached!: () => void;
+    const atSecond = new Promise<void>((r) => (reached = r));
+    // The first Core never gets past its second POST.
+    h.beforePost = (n) => (n === 2 ? (reached(), new Promise<void>(() => {})) : undefined);
+    void h.service.exportPass();
+    await atSecond;
+    expect(["A", "B", "C"].map((t) => h.turn(t).done)).toEqual([1, 0, 0]);
+    const first = h.sent.slice(0, 1);
+    h.beforePost = undefined;
+    h.restart();
+    await h.export();
+
+    const again = h.sent.slice(2);
+    expect(again.some((post) => post.has(traceOf(h, "A")))).toBe(false);
+    const spansOf = (posts: typeof again, turn: string) => posts.flatMap((post) => post.get(traceOf(h, turn)) ?? []);
+    expect(spansOf(first, "B").length).toBeGreaterThan(0);
+    expect(spansOf(again, "B")).toEqual(expect.arrayContaining(spansOf(first, "B")));
+    expect(["A", "B", "C"].map((t) => h.turn(t))).toEqual(Array(3).fill({ team: "team-a", done: 1, tries: 0 }));
+
+    // Seven calls and the roots of three turns.
+    const all = byId(await stored(h.sessionId, (a) => ids(a).length >= 10));
+    expect(all).toHaveLength(10);
+    for (const { turn, calls } of turns) expectTurn(h, all, turn, calls);
   }, CASE_MS);
 
   it("the reader of the Panel gives the same calls and texts", async () => {
