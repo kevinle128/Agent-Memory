@@ -13,6 +13,7 @@ import { RedisCaptureBuffer } from "./capture-buffer.js";
 import type { LangfuseSender } from "./langfuse-export.js";
 import { READ_ALL } from "./read-access.js";
 import { openRow } from "./row-form.js";
+import { isPieced, openPieces, readPieces } from "./row-pieces.js";
 import { DeviceCaptureService, type CaptureBatch, type CaptureResult, type CaptureTurnMark } from "./service.js";
 import { DeviceCaptureStore, sessionsDbPath, type CaptureRow } from "./store.js";
 import { captureFrame, claudeExchangeRows, FakeRedis, httpRequest, httpResponse, sse, wsFrameRow, wsFrames, wsMsgRow, wsOpenRow, oneTeam } from "./test-support.js";
@@ -158,7 +159,9 @@ export function rig(folder?: string) {
       const out: { file: string; stream: string; seq: number; hash: string }[] = [];
       for (const [file, sessionsForm] of [[old, false], [sessions, true]] as const) {
         for (const r of h.query<{ stream_id: string; seq: number; body: Uint8Array }>(file, "SELECT stream_id, seq, body FROM device_capture_rows")) {
-          out.push({ file: path.basename(file), stream: r.stream_id, seq: Number(r.seq), hash: sha(JSON.stringify(await openRow(sessionsForm, Buffer.from(r.body)))) });
+          const pieceOf = (s: Buffer) => h.query<{ data: Uint8Array }>(file, "SELECT data FROM device_capture_row_pieces WHERE hex(sha) = ?", s.toString("hex").toUpperCase())[0]?.data;
+          const row = isPieced(r.body) ? await openPieces(readPieces(r.body, () => pieceOf)) : await openRow(sessionsForm, Buffer.from(r.body));
+          out.push({ file: path.basename(file), stream: r.stream_id, seq: Number(r.seq), hash: sha(JSON.stringify(row)) });
         }
       }
       return out.sort((a, b) => a.stream.localeCompare(b.stream) || a.seq - b.seq);

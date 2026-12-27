@@ -17,6 +17,7 @@ import { gunzip, gunzipSync, gzip, gzipSync } from "node:zlib";
 import { buildProjectIdentity } from "./project-identity.js";
 import { READ_ALL, type ReadScope, type ViewerScope } from "./read-access.js";
 import { openRow, packSessionRow } from "./row-form.js";
+import { gzipPiece, isPieced, openPieces, packPieces, piecesOf, readPieces, type PiecedBody, type ReadBody } from "./row-pieces.js";
 import type { RowPack } from "./row-pack.js";
 import { copyRows, deleteRows, Step, type Range } from "./stepped-copy.js";
 import type { SkillLoad, SkillLoadHow } from "./skill-loads.js";
@@ -240,6 +241,8 @@ export const sessionsDbPath = (historyDbPath: string): string => path.join(path.
 export interface CaptureStoreOptions {
   /** Writes go to `sessions.db`. Off (the default), they go to the history file as before. */
   sessionsFile?: boolean;
+  /** New large rows are stored in pieces, each piece once (see row-pieces.ts). Off (the default), each row is stored whole. Rows in pieces are read in both cases. */
+  rowPieces?: boolean;
 }
 
 type Sqlite = typeof import("node:sqlite").DatabaseSync;
@@ -599,6 +602,9 @@ export class DeviceCaptureStore {
         body BLOB NOT NULL,
         PRIMARY KEY (device_id, stream_id, seq)
       );
+      CREATE TABLE IF NOT EXISTS device_capture_row_pieces (
+        sha BLOB PRIMARY KEY, refs INTEGER NOT NULL, data BLOB NOT NULL
+      );
       CREATE INDEX IF NOT EXISTS device_capture_rows_t ON device_capture_rows (t);
       CREATE INDEX IF NOT EXISTS device_capture_rows_ex ON device_capture_rows (device_id, stream_id, ex, seq) WHERE ex IS NOT NULL;
       CREATE INDEX IF NOT EXISTS device_capture_rows_key ON device_capture_rows (device_id, stream_id, agent_key, pid, seq);
@@ -714,8 +720,29 @@ export class DeviceCaptureStore {
   }
 
   /** The stored body of a new row, in the form of the file that takes the writes. */
-  pack(row: CaptureRow): Promise<Buffer> {
-    return this.sessions ? packSessionRow(row) : packRow(row);
+  async pack(row: CaptureRow): Promise<Buffer | PiecedBody> {
+    const pieced = this.options.rowPieces ? await packPieces(row, (sha) => !!this.db.prepare("SELECT 1 FROM main.device_capture_row_pieces WHERE sha = ?").get(sha)) : null;
+    return pieced ?? (this.sessions ? packSessionRow(row) : packRow(row));
+  }
+
+  /** Counts one more row for each piece of a body, and stores the pieces that are new. Part of the transaction that stores the row. */
+  private keepPieces(pieces: PiecedBody["pieces"]): void {
+    const more = this.db.prepare("UPDATE device_capture_row_pieces SET refs = refs + 1 WHERE sha = ?");
+    const insert = this.db.prepare("INSERT INTO device_capture_row_pieces (sha, refs, data) VALUES (?, 1, ?)");
+    // A piece that was stored when the row was packed can be gone by now: `gzipPiece` packs it then.
+    for (const p of pieces) if (Number(more.run(p.sha).changes) === 0) insert.run(p.sha, gzipPiece(p));
+  }
+
+  /** The other way round, before rows are deleted: a piece that no row names any more goes too. */
+  private dropPieces(bodies: { body: Uint8Array }[]): void {
+    const less = this.db.prepare("UPDATE device_capture_row_pieces SET refs = refs - 1 WHERE sha = ?");
+    const remove = this.db.prepare("DELETE FROM device_capture_row_pieces WHERE sha = ? AND refs <= 0");
+    for (const { body } of bodies) {
+      for (const sha of piecesOf(body)) {
+        less.run(sha);
+        remove.run(sha);
+      }
+    }
   }
 
   private addMissingColumns(table: string, columns: Record<string, string>): void {
@@ -1073,7 +1100,7 @@ export class DeviceCaptureStore {
 
   /**
    * One transaction: the batch, its rows (a number already held is kept as it is), the new through number, the marks, and the
-   * turns that this batch makes ready. `bodies[i]` is `packRow(rows[i])`, made before the transaction opens.
+   * turns that this batch makes ready. `bodies[i]` is `pack(rows[i])`, made before the transaction opens.
    * Returns the ready turns that hold rows (the caller writes their L0), the count of all turns completed, and how many numbers
    * of the batch range the batch does not hold.
    *
@@ -1082,7 +1109,7 @@ export class DeviceCaptureStore {
    * one stores nothing and answers `conflict`. The legacy path (`ordered` off) takes an unknown stream from its first batch,
    * keeps what it holds on a digest clash, and records the numbers a batch lacks as `missing` gaps.
    */
-  insertBatch(o: { deviceId: string; userId: string; streamId: string; batchId: string; fromSeq: number; toSeq: number; rows: CaptureRow[]; bodies: Buffer[]; marks: CaptureTurnMark[]; lostMarks?: LostMark[]; now: number; usedUploads?: { seq: number; uploadId: string }[]; gitBlobs?: GitBlobRef[]; manifestBlobs?: Map<string, string[]>; ordered?: boolean }): {
+  insertBatch(o: { deviceId: string; userId: string; streamId: string; batchId: string; fromSeq: number; toSeq: number; rows: CaptureRow[]; bodies: (Buffer | PiecedBody)[]; marks: CaptureTurnMark[]; lostMarks?: LostMark[]; now: number; usedUploads?: { seq: number; uploadId: string }[]; gitBlobs?: GitBlobRef[]; manifestBlobs?: Map<string, string[]>; ordered?: boolean }): {
     stored: number; through: number; missing: number; completed: TurnRecord[]; completedCount: number; conflict?: { seq: number; turnId?: string }; clash: boolean; lateMarks: number;
   } {
     return this.tx(() => {
@@ -1112,9 +1139,12 @@ export class DeviceCaptureStore {
       const late: CaptureRow[] = [];
       o.rows.forEach((r, i) => {
         if (r.kind === "gap" || inOther?.get(dev, st, r.seq)) return;
-        const res = insertRow.run(dev, st, r.seq, o.userId, r.kind, r.tool ?? null, r.ex ?? null, r.agent || null, r.pid ?? null, r.t, o.bodies[i]!, r.d ?? null) as { changes: number | bigint };
+        const packed = o.bodies[i]!;
+        const pieced = "pieces" in packed ? packed : null;
+        const res = insertRow.run(dev, st, r.seq, o.userId, r.kind, r.tool ?? null, r.ex ?? null, r.agent || null, r.pid ?? null, r.t, pieced ? pieced.body : (packed as Buffer), r.d ?? null) as { changes: number | bigint };
         stored += Number(res.changes);
         if (Number(res.changes) > 0) {
+          if (pieced) this.keepPieces(pieced.pieces);
           if (r.kind === "res" && r.ex) replies.push(r);
           if (r.seq <= through0) late.push(r);
         }
@@ -1654,7 +1684,7 @@ export class DeviceCaptureStore {
     for (const f of this.files()) {
       const row = this.db.prepare(`SELECT body FROM ${f}.device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq = ? AND length(body) > 0`).get(deviceId, streamId, seq) as { body: Buffer } | undefined;
       if (!row) continue;
-      const { raw } = await openRow((f === "main") === this.sessions, row.body);
+      const { raw } = await this.open(this.read(f, row.body));
       return typeof raw === "string" ? Buffer.from(raw, "base64") : null;
     }
     return null;
@@ -1803,22 +1833,34 @@ export class DeviceCaptureStore {
    * The next listed rows that fit a step, each with its stored body; a row over the size of a step is a step of its own.
    * Null when one of them is gone.
    */
-  private stepOf(t: TurnRecord, listed: ListedRow[], next: number, bodyOf: Map<string, StatementSync>): { src: string; body: Buffer }[] | null {
-    const bodies: { src: string; body: Buffer }[] = [];
+  private stepOf(t: TurnRecord, listed: ListedRow[], next: number, bodyOf: Map<string, StatementSync>): (ReadBody & { src: string })[] | null {
+    const bodies: (ReadBody & { src: string })[] = [];
     for (let size = 0; next < listed.length && (bodies.length === 0 || size + listed[next]!.bytes <= READ_STEP_BYTES); next++) {
       const { src, seq, bytes } = listed[next]!;
       let get = bodyOf.get(src);
       if (!get) bodyOf.set(src, (get = this.db.prepare(`SELECT body FROM ${src}.device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq = ?`)));
       const row = get.get(t.deviceId, t.streamId, seq) as { body: Buffer } | undefined;
       if (!row) return null;
-      bodies.push({ src, body: row.body });
-      size += bytes;
+      bodies.push(this.read(src, row.body));
+      // A row in pieces is more than its body: it counts with its unpacked size.
+      size += isPieced(row.body) ? unpackedSize(row.body) : bytes;
     }
     return bodies;
   }
 
-  private open(b: { src: string; body: Buffer }): Promise<CaptureRow> {
-    return openRow((b.src === "main") === this.sessions, b.body);
+  /** A stored body of the file `src` with the pieces it names. */
+  private read(src: string, body: Uint8Array): ReadBody & { src: string } {
+    return {
+      src,
+      ...readPieces(body, () => {
+        const get = this.db.prepare(`SELECT data FROM ${src}.device_capture_row_pieces WHERE sha = ?`);
+        return (sha) => (get.get(sha) as { data: Uint8Array } | undefined)?.data;
+      }),
+    };
+  }
+
+  private open(b: ReadBody & { src: string }): Promise<CaptureRow> {
+    return b.pieces ? openPieces(b) : openRow((b.src === "main") === this.sessions, b.body as Buffer);
   }
 
   /**
@@ -2333,6 +2375,7 @@ export class DeviceCaptureStore {
       // A reply that came after the turn's end belongs to it (see rowsOfTurn) and goes with it: left behind, a later turn would
       // take it once its request is gone.
       const keyedQ = t.agentKey ? "q.agent_key = ?" : "q.agent_key IS NULL AND q.pid IS ?";
+      // Replies are never in pieces, so only the rows of the second delete can name some.
       const late = this.db
         .prepare(
           `DELETE FROM device_capture_rows WHERE device_id = ? AND stream_id = ? AND kind = 'res' AND seq > ? AND ex IN (
@@ -2343,7 +2386,9 @@ export class DeviceCaptureStore {
       const keyed = t.agentKey ? "r.agent_key = ?" : "r.agent_key IS NULL AND r.pid IS ?";
       const sql = `DELETE FROM device_capture_rows AS r WHERE r.device_id = ? AND r.stream_id = ? AND r.seq > ? AND r.seq <= ? AND ${keyed}
           AND NOT (r.kind = 'res' AND EXISTS (SELECT 1 FROM device_capture_rows q INDEXED BY device_capture_rows_ex WHERE q.device_id = r.device_id AND q.stream_id = r.stream_id AND q.ex = r.ex AND q.kind = 'req' AND q.seq <= ?))`;
-      const removed = Number(late.changes) + Number((this.db.prepare(sql).run(t.deviceId, t.streamId, t.startSeq, t.endSeq, t.agentKey ? t.agentKey : t.pid, t.startSeq) as { changes: number | bigint }).changes);
+      const args = [t.deviceId, t.streamId, t.startSeq, t.endSeq, t.agentKey ? t.agentKey : t.pid, t.startSeq] as const;
+      this.dropPieces(this.db.prepare(sql.replace("DELETE FROM device_capture_rows AS r WHERE", "SELECT r.body FROM device_capture_rows AS r WHERE substr(r.body, 1, 1) = x'02' AND")).all(...args) as { body: Uint8Array }[]);
+      const removed = Number(late.changes) + Number((this.db.prepare(sql).run(...args) as { changes: number | bigint }).changes);
       this.deleteGit(t);
       this.db.prepare("DELETE FROM device_capture_turn_l0 WHERE device_id = ? AND stream_id = ? AND turn_id = ?").run(t.deviceId, t.streamId, t.turnId);
       this.db.prepare("DELETE FROM device_capture_items WHERE device_id = ? AND stream_id = ? AND turn_id = ?").run(t.deviceId, t.streamId, t.turnId);

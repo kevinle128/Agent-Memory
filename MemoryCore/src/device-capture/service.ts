@@ -719,7 +719,7 @@ export class DeviceCaptureService {
     rows = this.dropTelemetry(id, batch.stream_id, await this.unpack(id, batch.stream_id, rows, named));
     // A few rows at a time: each compression holds its own memory until it ends, and thousands at once stall the process.
     const PACK_GROUP = 64;
-    const bodies: Buffer[] = [];
+    const bodies: Awaited<ReturnType<typeof store.pack>>[] = [];
     for (let i = 0; i < rows.length; i += PACK_GROUP) {
       const group = rows.slice(i, i + PACK_GROUP);
       bodies.push(...(await Promise.all(group.map((r) => (r.kind === "gap" ? Buffer.alloc(0) : store.pack(r === cut?.full ? cut.row : r))))));

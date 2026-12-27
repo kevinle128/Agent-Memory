@@ -1,0 +1,142 @@
+import { randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { afterEach, describe, expect, it } from "vitest";
+import { cutPieces, isPieced, openPieces, packPieces, readPieces } from "./row-pieces.js";
+import { DeviceCaptureStore, type CaptureRow, type TurnRecord } from "./store.js";
+
+const DEV = "dev-1";
+const ST = "stream-1";
+const AGENT = "agent-1";
+const row = (seq: number, raw: Buffer, more: Partial<CaptureRow> = {}): CaptureRow => ({ seq, t: 1000 + seq, kind: "req", tool: "claude", ex: `ex-${seq}`, agent: AGENT, pid: null, raw: raw.toString("base64"), d: `d${seq}`, ...more }) as CaptureRow;
+
+const open: (() => void)[] = [];
+afterEach(() => open.splice(0).forEach((f) => f()));
+
+function setup(rowPieces = true) {
+  const dir = mkdtempSync(path.join(tmpdir(), "pieces-"));
+  const file = path.join(dir, "metadata.history.db");
+  const h = {
+    file,
+    store: new DeviceCaptureStore(file, { rowPieces }),
+    reopen(on: boolean) {
+      h.store.close();
+      h.store = new DeviceCaptureStore(file, { rowPieces: on });
+      h.store.init();
+    },
+    async put(rows: CaptureRow[], turn: string) {
+      const bodies = await Promise.all(rows.map((r) => h.store.pack(r)));
+      const end = rows.at(-1)!.seq;
+      const mark = { turn_id: turn, session_id: "s", tool: "claude", key: { agent: AGENT }, end_seq: end, ended_at: end };
+      return () => h.store.insertBatch({ deviceId: DEV, userId: "u", streamId: ST, batchId: `b-${turn}`, fromSeq: rows[0]!.seq, toSeq: end, rows, bodies, marks: [mark as never], now: 1, ordered: true });
+    },
+    all: <T>(sql: string): T[] => {
+      const db = new DatabaseSync(file, { readOnly: true });
+      try {
+        return db.prepare(sql).all() as T[];
+      } finally {
+        db.close();
+      }
+    },
+    pieces: () => h.all<{ refs: number; size: number }>("SELECT refs, length(data) AS size FROM device_capture_row_pieces"),
+    raw: (seq: number) => h.store.rawOf(DEV, ST, seq),
+  };
+  h.store.init();
+  open.push(() => (h.store.close(), rmSync(dir, { recursive: true, force: true })));
+  return h;
+}
+const turnOf = (turnId: string, startSeq: number, endSeq: number) => ({ deviceId: DEV, streamId: ST, turnId, agentKey: AGENT, pid: null, startSeq, endSeq }) as unknown as TurnRecord;
+
+describe("rows in pieces", () => {
+  it("a conversation that grows is stored once: each request adds only its new part", async () => {
+    const h = setup();
+    const parts = Array.from({ length: 12 }, () => randomBytes(100_000));
+    const requests = parts.map((_, i) => Buffer.concat([Buffer.from(`{"n":${i}}`), ...parts.slice(0, i + 1)]));
+    for (const [i, raw] of requests.entries()) (await h.put([row(i + 1, raw)], `t${i + 1}`))();
+    const stored = h.pieces().reduce((n, p) => n + p.size, 0);
+    // 1.2 MB of content went up as 7.8 MB of requests. Each request may store one or two pieces again around its changes.
+    expect(requests.reduce((n, r) => n + r.length, 0)).toBeGreaterThan(7_500_000);
+    expect(stored).toBeLessThan(2_500_000);
+    for (const [i, raw] of requests.entries()) expect((await h.raw(i + 1))!.equals(raw)).toBe(true);
+  });
+
+  it("gives back the exact row, with its fields in their order, and leaves small rows and replies whole", async () => {
+    const store = new Map<string, Buffer>();
+    for (const raw of [randomBytes(16_384), Buffer.alloc(700_000, "a"), Buffer.from("đường ".repeat(9_000)), randomBytes(3_000_001)]) {
+      const r = row(1, raw, { truncated: true } as never);
+      const packed = (await packPieces(r, () => false))!;
+      expect(isPieced(packed.body)).toBe(true);
+      for (const p of packed.pieces) store.set(p.sha.toString("hex"), p.packed!);
+      expect(JSON.stringify(await openPieces(readPieces(packed.body, () => (sha) => store.get(sha.toString("hex")))))).toBe(JSON.stringify(r));
+    }
+    expect(await packPieces(row(1, randomBytes(9_000)), () => false)).toBeNull();
+    expect(await packPieces(row(1, randomBytes(90_000), { kind: "res" }), () => false)).toBeNull();
+    expect(await packPieces({ ...row(1, randomBytes(90_000)), raw: `${randomBytes(90_000).toString("base64")}\n` }, () => false)).toBeNull();
+  });
+
+  it("an insert near the start changes only the pieces around it", async () => {
+    const raw = randomBytes(2_000_000);
+    const before = new Set((await cutPieces(raw)).map((p) => p.toString("base64")));
+    const after = await cutPieces(Buffer.concat([raw.subarray(0, 5_000), Buffer.from("new"), raw.subarray(5_000)]));
+    expect(after.filter((p) => !before.has(p.toString("base64"))).length).toBeLessThanOrEqual(3);
+  });
+
+  it("deleting a turn keeps the pieces that another turn names, and the last turn takes them all", async () => {
+    const h = setup();
+    const first = randomBytes(300_000);
+    const second = Buffer.concat([first, randomBytes(200_000)]);
+    (await h.put([row(1, first), row(2, first)], "t1"))();
+    (await h.put([row(3, second)], "t2"))();
+    h.store.deleteTurn(turnOf("t1", 0, 2));
+    expect(await h.raw(1)).toBeNull();
+    expect((await h.raw(3))!.equals(second)).toBe(true);
+    expect(h.pieces().every((p) => p.refs === 1)).toBe(true);
+    h.store.deleteTurn(turnOf("t2", 2, 3));
+    expect(h.pieces()).toEqual([]);
+  });
+
+  it("a piece that is deleted between the packing and the write is stored again, and a batch sent twice counts once", async () => {
+    const h = setup();
+    const raw = randomBytes(300_000);
+    (await h.put([row(1, raw)], "t1"))();
+    const write = await h.put([row(2, raw)], "t2");
+    h.store.deleteTurn(turnOf("t1", 0, 1));
+    expect(h.pieces()).toEqual([]);
+    write();
+    write();
+    expect((await h.raw(2))!.equals(raw)).toBe(true);
+    expect(h.pieces().every((p) => p.refs === 1)).toBe(true);
+  });
+
+  it("rows of both forms are read with the switch on or off", async () => {
+    const h = setup(false);
+    const raw = randomBytes(200_000);
+    (await h.put([row(1, raw)], "t1"))();
+    expect(h.pieces()).toEqual([]);
+    h.reopen(true);
+    (await h.put([row(2, raw)], "t2"))();
+    expect(h.pieces().length).toBeGreaterThan(1);
+    h.reopen(false);
+    for (const seq of [1, 2]) expect((await h.raw(seq))!.equals(raw)).toBe(true);
+    h.store.deleteTurn(turnOf("t2", 1, 2));
+    expect(h.pieces()).toEqual([]);
+  });
+
+  it("a turn that is deleted while its rows are read still gives the rows that were read", async () => {
+    const h = setup();
+    const raw = randomBytes(300_000);
+    (await h.put([row(1, raw)], "t1"))();
+    const reading = h.raw(1);
+    h.store.deleteTurn(turnOf("t1", 0, 1));
+    expect((await reading)!.equals(raw)).toBe(true);
+    expect(await h.raw(1)).toBeNull();
+  });
+
+  it("a damaged or missing piece is an error, never a wrong row", async () => {
+    const packed = (await packPieces(row(1, randomBytes(200_000)), () => false))!;
+    await expect(openPieces(readPieces(packed.body, () => () => undefined))).rejects.toThrow("missing");
+    await expect(openPieces(readPieces(packed.body, () => () => packed.pieces[0]!.packed))).rejects.toThrow("damaged");
+  });
+});

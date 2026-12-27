@@ -102,6 +102,14 @@ export function resolveCaptureSessionsFile(): boolean {
   return (ENV.CAPTURE_SESSIONS_FILE ?? "").trim().toLowerCase() === "on";
 }
 
+/**
+ * Whether new large rows of the capture history are stored in pieces, each piece once (`on`), or each row whole (`off`, the
+ * default). Rows in pieces are read in both cases, but not by a Core older than this switch. Source: `CAPTURE_ROW_PIECES`.
+ */
+export function resolveCaptureRowPieces(): boolean {
+  return (ENV.CAPTURE_ROW_PIECES ?? "").trim().toLowerCase() === "on";
+}
+
 /** Address of the Panel service that makes a user's default agent. Empty when not set. Source: `PANEL_BASE_URL`. */
 export function resolvePanelBaseUrl(): string {
   return (ENV.PANEL_BASE_URL ?? "").trim();
