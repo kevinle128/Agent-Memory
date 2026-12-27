@@ -43,6 +43,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
+import { gunzipSync } from "node:zlib";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { langfuseProject, listCalls, readCall } from "./langfuse-client.js";
 import { createLangfuseSender } from "./langfuse-export.js";
@@ -94,6 +95,8 @@ interface Observation {
   tags: string[];
 }
 
+type SentSpan = { spanId: string; attributes: { key: string; value: { stringValue?: string } }[] };
+
 async function observations(sessionId: string): Promise<Observation[]> {
   const out: Observation[] = [];
   let cursor = "";
@@ -132,7 +135,7 @@ async function stored(sessionId: string, there: (all: Observation[]) => boolean)
 
 /**
  * One copy of each id, the one that ended later. A span that is sent again is stored two times until Langfuse merges its
- * tables in the background, so after a second send only the ids and their texts can be checked, not the number of rows.
+ * tables in the background, so after a second send the number of rows cannot be checked.
  */
 const byId = (all: Observation[]) => [...new Map(all.toSorted((a, b) => a.endTime.localeCompare(b.endTime)).map((o) => [o.id, o])).values()];
 const ids = (all: Observation[]) => byId(all).map((o) => o.id).sort();
@@ -155,6 +158,8 @@ function core(name: string) {
     sessionId,
     now: Date.now(),
     posts: 0,
+    /** The bodies that Langfuse took, as they were posted. */
+    accepted: [] as Buffer[],
     /** Runs before each POST; a throw is the connection that breaks. */
     beforePost: undefined as ((n: number) => void) | undefined,
     service: undefined as unknown as DeviceCaptureService,
@@ -182,11 +187,14 @@ function core(name: string) {
     },
   };
   const sender = createLangfuseSender({ enabled: true, ...CONNECTION }, async (url, init) => {
-    if (init?.method === "POST") {
+    const post = init?.method === "POST";
+    if (post) {
       h.posts += 1;
       h.beforePost?.(h.posts);
     }
-    return fetch(url, init);
+    const res = await fetch(url, init);
+    if (post && res.ok) h.accepted.push(init.body as Buffer);
+    return res;
   })!;
   h.service = new DeviceCaptureService({
     store,
@@ -442,7 +450,7 @@ describe.skipIf(!HOST || !PUBLIC_KEY || !SECRET_KEY)("the export against a real 
     expectAllCalls(byId(await stored(h.sessionId, (a) => ids(a).length >= CALLS + 1)), calls);
   }, CASE_MS);
 
-  it("a turn that is sent again for a late reply stays one trace and gets the reply", async () => {
+  it("a turn that is sent again for a late reply stays one trace and gets the new version", async () => {
     const h = core("late");
     const request = [body("first question"), body("second question")];
     const response = ["data: first answer\n\n", "data: the late answer\n\n"];
@@ -453,25 +461,33 @@ describe.skipIf(!HOST || !PUBLIC_KEY || !SECRET_KEY)("the export against a real 
     const before = await stored(h.sessionId, (a) => a.length >= 3);
     expect(before).toHaveLength(3);
     expect(generations(before)[1]!.output).toBeNull();
-    const posts = h.posts;
+    const taken = h.accepted.length;
 
     await h.ingest([res2]);
     await h.export();
-    expect(h.posts).toBeGreaterThan(posts);
-    const all = byId(await stored(h.sessionId, (a) => generations(a).some((g) => g.output === response[1])));
+    // While Langfuse holds both copies it gives the text of one of them, not always the new one, for both rows, in a list
+    // and by id. The end time is that of each copy: it shows that the new version is there.
+    const [end1, end2] = [iso(T + 5), iso(T + 1005)];
+    const all = await stored(h.sessionId, (a) => generations(a).some((g) => g.endTime === end2));
     expect(ids(all)).toEqual(ids(before));
     expect(new Set(all.map((o) => o.traceId)).size).toBe(1);
-    generations(all).forEach((gen, i) => {
+    const late = generations(before)[1]!.id;
+    expect(byId(all).find((o) => o.id === late)!.endTime).toBe(end2);
+    for (const gen of generations(all)) {
+      const i = gen.id === late ? 1 : 0;
       same(gen.input, request[i]!, `input of call ${i + 1}`);
-      same(gen.output, response[i]!, `output of call ${i + 1}`);
-      tally.calls += 1;
-    });
-    // The reader of the Panel gives each call once and the new reply, also while Langfuse holds both copies.
-    const { calls } = await listCalls(CONNECTION, { sessionId: h.sessionId, userId: h.device.userId, fromStartTime: FROM });
-    expect(calls.map((c) => c.id).sort()).toEqual(generations(all).map((g) => g.id).sort());
-    for (const [i, gen] of generations(all).entries()) {
-      same((await readCall(CONNECTION, { traceId: gen.traceId, id: gen.id }))?.response, response[i]!, `response of call ${i + 1} from the reader`);
+      if (i === 0 || gen.output !== null) same(gen.output, response[i]!, `output of call ${i + 1}`);
     }
+    // The read may show the old text, so the reply is also checked in what the second send gave to Langfuse.
+    const spans = h.accepted.slice(taken).flatMap((b) => JSON.parse(gunzipSync(b).toString("utf8")).resourceSpans[0].scopeSpans[0].spans as SentSpan[]);
+    const outputs = spans.filter((s) => s.spanId === late).map((s) => s.attributes.find((a) => a.key === "langfuse.observation.output")?.value.stringValue);
+    expect(outputs, "output of the late call in the second send").toHaveLength(1);
+    same(outputs[0], response[1]!, "output of the late call in the second send");
+    tally.calls += 2;
+    // The reader of the Panel gives each call once, with the later end time.
+    const { calls } = await listCalls(CONNECTION, { sessionId: h.sessionId, userId: h.device.userId, fromStartTime: FROM });
+    expect(calls.map((c) => c.id).sort()).toEqual(ids(before).filter((id) => generations(before).some((g) => g.id === id)));
+    expect(calls.map((c) => c.ended_at)).toEqual([end2, end1]);
   }, CASE_MS);
 
   it("all turns of a session arrive, and nothing of a team without a connection", async () => {

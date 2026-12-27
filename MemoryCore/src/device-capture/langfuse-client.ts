@@ -142,13 +142,12 @@ export async function listCalls(cfg: LangfuseConnection, q: { sessionId: string;
 
 /** The request and response of one call; null when Langfuse does not have it. */
 export async function readCall(cfg: LangfuseConnection, q: { traceId: string; id: string }): Promise<{ id: string; traceId: string; request: string; response: string; cut: boolean } | null> {
-  // Two, for the two copies of a call that was sent again.
-  const o = latestCopies(rows(await observations(cfg, {
+  const o = rows(await observations(cfg, {
     fields: "core,io,metadata",
     traceId: q.traceId,
     filter: JSON.stringify([{ type: "string", column: "id", operator: "=", value: q.id }]),
-    limit: "2",
-  })))[0];
+    limit: "1",
+  }))[0];
   if (!o) return null;
   const text = (v: unknown) => (typeof v === "string" ? v : v === null || v === undefined ? "" : JSON.stringify(v));
   // The export writes the mark as the text "true".
