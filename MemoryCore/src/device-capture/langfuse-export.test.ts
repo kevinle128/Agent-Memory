@@ -640,15 +640,15 @@ function passHarness() {
   h.store.connection().exec("PRAGMA journal_mode = MEMORY; PRAGMA synchronous = OFF");
   const seqs = new Map<string, number>();
   /** A complete turn of one exchange per question, stored without a pass of its own. */
-  const add = async (stream: string, turnId: string, questions: string[] = ["q"]) => {
+  const add = async (stream: string, turnId: string, questions: string[] = ["q"], session = "sess-1") => {
     const from = seqs.get(stream) ?? 1;
     const to = from + 3 * questions.length - 1;
     seqs.set(stream, to + 1);
-    names.set(turnTraceId({ deviceId: "dev-a", streamId: stream, sessionId: "sess-1", turnId }), turnId);
+    names.set(turnTraceId({ deviceId: "dev-a", streamId: stream, sessionId: session, turnId }), turnId);
     const deps = (h.service as unknown as { d: { langfuseTeams?: ReturnType<typeof oneTeam> } }).d;
     const teams = deps.langfuseTeams;
     deps.langfuseTeams = undefined;
-    await h.service.ingest(A, { ...batch(`${stream}-${from}`, from, to, questions.flatMap((q, i) => claudeExchange(from + 3 * i, q, "a")), [mark(turnId, to, { ended_at: T0 + to })]), stream_id: stream });
+    await h.service.ingest(A, { ...batch(`${stream}-${from}`, from, to, questions.flatMap((q, i) => claudeExchange(from + 3 * i, q, "a")), [mark(turnId, to, { ended_at: T0 + to, session_id: session })]), stream_id: stream });
     deps.langfuseTeams = teams;
   };
   /** Runs one pass after `minutes` and gives the turns of its POSTs, in order. */
@@ -807,7 +807,8 @@ describe("the order of the turns when Langfuse breaks", () => {
     const bad = ["bad1", "bad2", "bad3"];
     for (const [i, turn] of bad.entries()) {
       await t.add(`s${i + 1}`, turn);
-      await t.add(`s${i + 1}`, `behind${i + 1}`);
+      // A session of its own, so that it does not share a body with the turn before it.
+      await t.add(`s${i + 1}`, `behind${i + 1}`, ["q"], "sess-2");
     }
     t.answers((turn) => (bad.includes(turn) ? "broken" : "sent"));
     const beganWithRetry: boolean[] = [];

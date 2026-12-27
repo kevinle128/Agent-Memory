@@ -229,7 +229,8 @@ describe("a step that was waiting at the switch", () => {
         async (h) => {
           up.add(h);
           h.now = T0 + 3_600_000;
-          return h.send(batch(exchanges(4), [mark("t2", 6)]));
+          // A session of its own, so that the two turns do not share a body.
+          return h.send(batch(exchanges(4), [{ ...mark("t2", 6), session_id: "session-2" }]));
         },
       ],
       [false, true],

@@ -142,13 +142,42 @@ function exportIn(dir: string, heapMB: number): Promise<Result> {
 /** The count of the bodies and one hash over their hashes. */
 const digest = (r: Result) => [r.bodies.length, sha(r.bodies.map((b) => b.sha).join())];
 
+/** A capture folder with many small turns of one session that wait for their export. */
+async function folderOfTurns(turns: number, chars: number): Promise<string> {
+  const h = rig();
+  rigs.push(h);
+  h.open(false);
+  (h.service as unknown as { requestDrain(): void }).requestDrain = () => undefined;
+  const text = textSource(4);
+  for (let from = 0; from < turns; from += 100) {
+    const rows: CaptureRow[] = [];
+    const marks = [];
+    for (let i = from; i < Math.min(turns, from + 100); i++) {
+      const seq = 1 + 2 * i;
+      const head = { ex: `e${i}`, tool: "claude" };
+      rows.push(...keyed([
+        { ...head, seq, t: T + i, kind: "req", raw: httpRequest("/v1/messages", { model: "claude-x", text: text(chars) }).toString("base64") },
+        { ...head, seq: seq + 1, t: T + i, kind: "res", status: 200, raw: httpResponse(200, "ok").toString("base64") },
+      ]));
+      marks.push(mark(`t${i}`, seq + 1));
+    }
+    await h.service.ingest(DEV, batch(rows, marks, { id: `b${from}` }), { userKey: "k", serviceId: "default" });
+  }
+  for (const t of h.store.turnsOf(DEV.userId, turns, 0)) h.store.setTaskAndTeam(t, null, "team-1");
+  h.close();
+  return h.dir;
+}
+
 async function check(name: string, rows: AsyncIterable<CaptureRow> | Iterable<CaptureRow>, perBatch: number, expected: (string | number)[]) {
   const dir = await folderWith(rows, perBatch);
   const r = await exportIn(dir, HEAP_MB);
   console.log(`${name}: code=${r.code} signal=${r.signal} peakHeapMB=${r.peakHeapMB} maxRssMB=${r.maxRssMB} exportMs=${r.ms} bodies=${r.bodies.length}`);
   expect({ code: r.code, signal: r.signal }, r.stderr).toEqual({ code: 0, signal: null });
   expect(digest(r)).toEqual(expected);
+  return r;
 }
+
+const total = (r: Result) => r.bodies.reduce((n, b) => n + b.bytes, 0);
 
 describe("the export of a turn takes a bounded memory", () => {
   // The control of the harness: the same process passes with a turn that is small.
@@ -164,11 +193,24 @@ describe("the export of a turn takes a bounded memory", () => {
     await check("deflate", sharedDeflateRows(240, 400_000), 8, [2, "79eedc6c14bc05beaa73fa3c4dae6841bfd53562c2d3e3d763ebe385a6313c27"]);
   });
 
-  it("many HTTP exchanges", async () => {
-    await check("http", httpRows(240, 400_000), 16, [31, "c90b4cea11c69c40cab309357ec4bbce2b4b5bbcf5ac29e4bde372788e2c023e"]);
+  // The turn is larger than the most that one batch holds.
+  it("many HTTP exchanges of a turn that is divided over batches", async () => {
+    const r = await check("http", httpRows(240, 400_000), 16, [31, "c90b4cea11c69c40cab309357ec4bbce2b4b5bbcf5ac29e4bde372788e2c023e"]);
+    expect(total(r)).toBeGreaterThan(50 * 1024 * 1024);
   });
 
   it("200,000 small messages in one exchange", async () => {
     await check("small messages", socketRows(200_000, 60), 5000, [2, "6b70bdaf0202ada2d23e789f50050a9b805a931c003458f20dac580ac08b413e"]);
+  });
+
+  it("a batch of many small turns of one session", async () => {
+    const dir = await folderOfTurns(2500, 2000);
+    const r = await exportIn(dir, HEAP_MB);
+    console.log(`turns: code=${r.code} signal=${r.signal} peakHeapMB=${r.peakHeapMB} maxRssMB=${r.maxRssMB} exportMs=${r.ms} bodies=${r.bodies.length}`);
+    expect({ code: r.code, signal: r.signal }, r.stderr).toEqual({ code: 0, signal: null });
+    // One batch: it ends after the turn that reaches 10 MB, in few bodies.
+    expect(total(r)).toBeGreaterThanOrEqual(10 * 1024 * 1024);
+    expect(total(r)).toBeLessThan(11 * 1024 * 1024);
+    expect(r.bodies.length).toBeLessThanOrEqual(3);
   });
 });

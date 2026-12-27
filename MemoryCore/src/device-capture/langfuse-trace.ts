@@ -1,8 +1,9 @@
 /**
  * One captured turn as one Langfuse trace, in OTLP/HTTP JSON: a root span `device-turn` and one generation per exchange.
  * Request and response bodies go up as they were received (the injected recall included). A large turn goes up in several
- * bodies of one trace, and a span that alone is over the limit of a body has its input and output cut. Ids come from the turn alone,
- * so a second send of the same turn writes the same trace and observations and Langfuse upserts them.
+ * bodies of one trace, small turns can share a body, and a span that alone is over the limit of a body has its input and output cut. Ids come from the turn alone,
+ * so a second send of the same turn names the same trace and observations. Langfuse keeps both copies of an observation until
+ * it merges its tables in the background, so a reader takes each id once.
  * Attribute names: https://langfuse.com/integrations/native/opentelemetry
  */
 
@@ -30,6 +31,8 @@ const SHELL = JSON.stringify({
 });
 const SPANS_AT = SHELL.indexOf("[]") + 1;
 const bodyOf = (spans: string[]) => SHELL.slice(0, SPANS_AT) + spans.join(",") + SHELL.slice(SPANS_AT);
+/** Between two bodies other work of the process runs. */
+export const pause = () => new Promise<void>((r) => setImmediate(r));
 /** The bytes of a body that its spans and the commas between them can take. */
 const ROOM = MAX_BODY_BYTES - Buffer.byteLength(SHELL);
 
@@ -250,24 +253,59 @@ export function groupByExchange<T extends { ex?: string | null; kind: string }>(
   return [...groups.values()];
 }
 
+/** The JSON of one span, at most `ROOM` bytes. The root is the last span of its turn. */
+export interface TurnSpan {
+  json: string;
+  root: boolean;
+}
+
 /**
- * Builds the trace of one turn from its exchanges (`groupByExchange` of the rows of the turn and its earlier sockets) as the
- * bodies to POST, one at a time and each at most `MAX_BODY_BYTES`. The root span comes in the last body, or alone after it.
- * A group can be read from the store while the trace is built, so that no row of it is held; it then comes in the order of
- * `framesLast`.
+ * Fills bodies with the spans of one or more turns. A body holds one segment for each `owner` (a turn), in the order they
+ * came; the root of a turn goes to the front of its segment.
  */
-export async function* buildTurnPayload(turn: TurnRecord, groups: (CaptureRow[] | AsyncIterable<CaptureRow>)[]): AsyncGenerator<string, void, void> {
+export function bodyPacker<T>() {
+  let segments: { owner: T; spans: string[]; bytes: number; root: boolean }[] = [];
+  /** The bytes of the spans in the body and of the commas between them. */
+  const size = () => segments.reduce((n, s) => n + s.bytes + s.spans.length, segments.length > 0 ? -1 : 0);
+  return {
+    /** Whether the body has room for this span; an empty body has room for any. */
+    fits: (span: TurnSpan) => segments.length === 0 || size() + 1 + Buffer.byteLength(span.json) <= ROOM,
+    add(owner: T, span: TurnSpan): void {
+      let last = segments.at(-1);
+      if (last?.owner !== owner) segments.push((last = { owner, spans: [], bytes: 0, root: false }));
+      if (span.root) (last.spans.unshift(span.json), (last.root = true));
+      else last.spans.push(span.json);
+      last.bytes += Buffer.byteLength(span.json);
+    },
+    /** Takes the spans of an owner out of the body. */
+    drop(owner: T): void {
+      segments = segments.filter((s) => s.owner !== owner);
+    },
+    owners: () => segments.map((s) => s.owner),
+    /** The bytes of the body as it is now, or 0 when it holds no span. */
+    bytes: () => (segments.length > 0 ? SHELL.length + size() : 0),
+    /** The body, and the owners in it with whether their root is in it. The packer is empty afterwards. */
+    take(): { body: string; owners: { owner: T; root: boolean }[] } {
+      const out = { body: bodyOf(segments.flatMap((s) => s.spans)), owners: segments.map((s) => ({ owner: s.owner, root: s.root })) };
+      segments = [];
+      return out;
+    },
+  };
+}
+
+/**
+ * The trace of one turn from its exchanges (`groupByExchange` of the rows of the turn and its earlier sockets), one span at a
+ * time: a generation for each exchange, then the root. A group can be read from the store while the trace is built, so that
+ * no row of it is held; it then comes in the order of `framesLast`.
+ */
+export async function* turnSpans(turn: TurnRecord, groups: (CaptureRow[] | AsyncIterable<CaptureRow>)[]): AsyncGenerator<TurnSpan, void, void> {
   const traceId = turnTraceId(turn);
   const tool = clip(turn.tool);
   const trace = [str("user.id", clip(turn.userId)), str("session.id", clip(turn.sessionId))];
-  let spans: string[] = [];
-  let size = 0;
   let first: LongText | undefined;
   let last: LongText | undefined;
   let startMs = Infinity;
   let endMs = turn.endedAt;
-  /** Between two bodies other work of the process runs. */
-  const pause = () => new Promise<void>((r) => setImmediate(r));
   for (const group of groups) {
     const reader = exchangeReader(turn.startSeq);
     const inputs = valueBuilder();
@@ -334,16 +372,7 @@ export async function* buildTurnPayload(turn: TurnRecord, groups: (CaptureRow[] 
       "observation",
       { input, output },
     );
-    const bytes = Buffer.byteLength(json);
-    if (spans.length > 0 && size + 1 + bytes > ROOM) {
-      const full = spans;
-      spans = [];
-      size = 0;
-      yield bodyOf(full);
-      await pause();
-    }
-    size += (spans.length > 0 ? 1 : 0) + bytes;
-    spans.push(json);
+    yield { json, root: false };
   }
   const rootAttrs: Attr[] = [
     str("langfuse.trace.name", "device-turn"),
@@ -370,11 +399,18 @@ export async function* buildTurnPayload(turn: TurnRecord, groups: (CaptureRow[] 
     "trace",
     { input: first, output: last },
   );
-  if (spans.length > 0 && size + 1 + Buffer.byteLength(root) > ROOM) {
-    const full = spans;
-    spans = [];
-    yield bodyOf(full);
-    await pause();
+  yield { json: root, root: true };
+}
+
+/** The bodies of one turn alone, one at a time and each at most `MAX_BODY_BYTES`. The root comes in the last body, or alone after it. */
+export async function* buildTurnPayload(turn: TurnRecord, groups: (CaptureRow[] | AsyncIterable<CaptureRow>)[]): AsyncGenerator<string, void, void> {
+  const packer = bodyPacker<TurnRecord>();
+  for await (const span of turnSpans(turn, groups)) {
+    if (!packer.fits(span)) {
+      yield packer.take().body;
+      await pause();
+    }
+    packer.add(turn, span);
   }
-  yield bodyOf([root, ...spans]);
+  yield packer.take().body;
 }
