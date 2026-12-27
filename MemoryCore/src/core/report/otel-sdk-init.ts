@@ -58,12 +58,6 @@ export interface OTelSDKInitOptions {
     password?: string;
     database?: string;
   };
-  /** Langfuse LLM trace 上报配置（只转发 ai 和 gen_ai 前缀的 span） */
-  langfuse?: boolean | {
-    host: string;
-    publicKey: string;
-    secretKey: string;
-  };
 }
 
 let _sdkInstance: { shutdown: () => Promise<void> } | undefined;
@@ -77,13 +71,10 @@ let _initialized = false;
 export async function initOTelSDK(options: OTelSDKInitOptions = {}): Promise<boolean> {
   if (_initialized) return true;
 
-  // 当配置了 endpoint 或 Langfuse 时启用 SDK
-  const hasLangfuse = typeof options.langfuse === "object" && options.langfuse && options.langfuse.host;
+  // 当配置了 endpoint 时启用 SDK
   const enabled = options.endpoint
     ? true
-    : hasLangfuse
-      ? true
-      : process.env.TDAI_OTEL_ENABLED === "true";
+    : process.env.TDAI_OTEL_ENABLED === "true";
   if (!enabled) return false;
 
   // @opentelemetry/api 不可用时直接返回
@@ -138,7 +129,7 @@ export async function initOTelSDK(options: OTelSDKInitOptions = {}): Promise<boo
       ?? process.env.OTEL_EXPORTER_OTLP_ENDPOINT
       ?? "";
 
-    // 是否有主 OTel collector（区别于仅 Langfuse 场景）
+    // 是否有主 OTel collector
     const hasMainOtel = Boolean(endpoint);
 
     const protocol = options.protocol
@@ -271,60 +262,6 @@ export async function initOTelSDK(options: OTelSDKInitOptions = {}): Promise<boo
       delete (globalThis as Record<string, unknown>).__chSpanExporter;
     }
 
-    // Langfuse 过滤型 SpanProcessor（只转发 LLM 相关 span）
-    let langfuseShutdown: (() => Promise<void>) | undefined;
-    try {
-      const { LangfuseFilteringProcessor } =
-        await import("./langfuse-span-processor.js");
-
-      // 从 options 读取 Langfuse 配置（已经由 gateway/config.ts 从 YAML 解析好）
-      let langfuseEnabled = false;
-      let langfuseHost = "";
-      let langfusePublicKey = "";
-      let langfuseSecretKey = "";
-
-      if (typeof options.langfuse === "object" && options.langfuse) {
-        langfuseEnabled = true;
-        langfuseHost = options.langfuse.host;
-        langfusePublicKey = options.langfuse.publicKey;
-        langfuseSecretKey = options.langfuse.secretKey;
-      } else if (options.langfuse === true || process.env.LANGFUSE_ENABLED === "true") {
-        // 兼容环境变量兜底
-        langfuseEnabled = true;
-        langfuseHost = process.env.LANGFUSE_HOST ?? "";
-        langfusePublicKey = process.env.LANGFUSE_PUBLIC_KEY ?? "";
-        langfuseSecretKey = process.env.LANGFUSE_SECRET_KEY ?? "";
-      }
-
-      if (langfuseEnabled && (!langfuseHost || !langfusePublicKey || !langfuseSecretKey)) {
-        console.warn(
-          `[core][otel] Langfuse enabled but config incomplete (host=${langfuseHost ? "✓" : "✗"}, publicKey=${langfusePublicKey ? "✓" : "✗"}, secretKey=${langfuseSecretKey ? "✓" : "✗"}). Skipping Langfuse.`,
-        );
-      }
-
-      if (langfuseEnabled && langfuseHost && langfusePublicKey && langfuseSecretKey) {
-        // 构造 OTLP HTTP exporter 指向 Langfuse 的 OTel 端点
-        const langfuseExporter = new HttpTraceExporter({
-          url: `${langfuseHost}/api/public/otel/v1/traces`,
-          headers: {
-            Authorization: `Basic ${Buffer.from(
-              `${langfusePublicKey}:${langfuseSecretKey}`
-            ).toString("base64")}`,
-          },
-        });
-
-        const langfuseProcessor = new LangfuseFilteringProcessor(langfuseExporter);
-        spanProcessors.push(langfuseProcessor);
-        langfuseShutdown = () => langfuseProcessor.shutdown();
-        console.info(
-          `[core][otel] Langfuse exporter enabled ✓ | host=${langfuseHost}`,
-        );
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.warn(`[core][otel] Langfuse exporter init failed: ${msg}. Continuing without Langfuse.`);
-    }
-
     // 初始化 NodeSDK（不含 Metric，Metric 通过 Kafka 上报）
     // 注意：@opentelemetry/sdk-trace-base@2.x 不再支持动态 addSpanProcessor，
     // 所有 processor 必须在此处通过 spanProcessors 一次性传入。
@@ -342,14 +279,13 @@ export async function initOTelSDK(options: OTelSDKInitOptions = {}): Promise<boo
           sdk.shutdown(),
           loggerProvider.shutdown(),
           clickhouseShutdown?.(),
-          langfuseShutdown?.(),
         ]);
       },
     };
     _initialized = true;
 
     console.info(
-      `[core][otel] SDK initialized ✓ | endpoint=${endpoint || "(langfuse-only)"} | protocol=${protocol} | service=${serviceName} | tenantId=${tenantId ? tenantId.slice(0, 20) + "..." : "(none)"} | metrics=kafka`,
+      `[core][otel] SDK initialized ✓ | endpoint=${endpoint || "(none)"} | protocol=${protocol} | service=${serviceName} | tenantId=${tenantId ? tenantId.slice(0, 20) + "..." : "(none)"} | metrics=kafka`,
     );
 
     return true;

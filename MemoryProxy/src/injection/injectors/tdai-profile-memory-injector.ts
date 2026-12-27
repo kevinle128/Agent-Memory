@@ -324,7 +324,7 @@ function scopedCacheVariant(projectHash: string | undefined): string {
   return `scoped:v1:${projectHash ?? "none"}`;
 }
 
-/** Scope facts written into block metadata; the Langfuse observer copies them to the span. */
+/** Scope facts written into block metadata. */
 interface ProfileScopeMeta {
   mode: ProfileScopeMode;
   scopesInjected: string[];

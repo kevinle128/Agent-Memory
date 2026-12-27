@@ -2,7 +2,7 @@
  * ClickHouse async batch writer for usage logs (official @clickhouse/client SDK).
  *
  * 定位：**自建/云 ClickHouse 的用量上报**，用于给每个用户展示 token 消耗（按 turn）。
- * 与 Langfuse / Opik 上报互相独立 —— Langfuse 做 trace 可视化，这里做用量/计费数据源。
+ * 与 Opik 上报互相独立 —— 这里做用量/计费数据源。
  *
  * Features:
  * - 官方 SDK（createClient + insert(JSONEachRow) + command(DDL)）

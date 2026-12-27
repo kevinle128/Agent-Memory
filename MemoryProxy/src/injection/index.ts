@@ -135,7 +135,7 @@ import { FsStorage } from "../storage/fs-storage.js";
 import { getSessionStore } from "../session/store.js";
 import type { HookRegistry, PrewarmInput } from "./types.js";
 import { prewarmAll, type PrewarmOptions, type PrewarmResult } from "./prewarm.js";
-import { LoggingInjectionObserver, NoopInjectionObserver, LangfuseInjectionObserver } from "./observer.js";
+import { LoggingInjectionObserver, NoopInjectionObserver } from "./observer.js";
 
 // ... (rest)
 
@@ -473,13 +473,10 @@ function buildPipelineBundle(config: ProxyConfig): PipelineBundle {
 
   const hookCacheRepo = tryLoadHookCacheRepo();
 
-  // Observer: prefer Langfuse (injection spans under LLM trace) when enabled;
-  // fall back to structured logging when log level ≤ info; else noop.
-  const observer = config.langfuse?.enabled
-    ? new LangfuseInjectionObserver()
-    : (config.log?.level === "debug" || config.log?.level === "info")
-      ? new LoggingInjectionObserver()
-      : new NoopInjectionObserver();
+  // Observer: structured logging when log level ≤ info; else noop.
+  const observer = (config.log?.level === "debug" || config.log?.level === "info")
+    ? new LoggingInjectionObserver()
+    : new NoopInjectionObserver();
 
   const pipeline = new InjectionPipeline(registry, adapters, {
     hookCacheRepo,

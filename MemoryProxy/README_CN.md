@@ -33,7 +33,7 @@ MemoryProxy 是一个**透明的 LLM 请求代理**：把编码 Agent（Claude C
 - **Skill Bridge / Memory Bridge**：反向代理 MemoryCore 的 skill / memory HTTP 工具，转发时注入 `serviceToken`，避免凭据出现在 LLM 可见的 prompt 中。
 - **统一存储抽象（ProxyStorage）**：会话初始化状态、注入缓存与 Skill 状态（`inj:*` / `sk:*` / `vpin:*`）支持 Redis、COS（kernel-sts）、SQLite、FS、Memory 五种后端，多节点部署首选 COS。
 - **Input TPM / QPM 限流**：按 `spaceId × 最终模型` 在 Redis 上做 60 秒滑动窗口限流，可通过 `/v3/admin/rate-limits` 动态调整。
-- **可观测与用量上报**：Opik trace、Langfuse（一个 trace = 一个 turn）、ClickHouse（按 turn 记录 token 明细）三路互相独立，任一失败不影响业务。
+- **可观测与用量上报**：Opik trace、ClickHouse（按 turn 记录 token 明细）两路互相独立，任一失败不影响业务。
 - **Credit 计费上报**：每次上游响应完成后按定价表计算 CreditDelta 上报到计费服务；仅识别路径带 `/proxy/<spaceId>/` 的请求。
 - **多节点部署**：结合外部 gateway 与 COS 后端支持多实例水平扩展；`/skill-bridge` 与 `/memory-bridge` 前缀由 gateway 原样透传到 proxy 实例。
 
@@ -51,7 +51,7 @@ POST /proxy/<spaceId>/v1/chat/completions | /v1/messages
    ├─ 5. rateLimit ── spaceId × 最终模型 TPM/QPM 限流
    ├─ 6. forward ──── 转发到上游 LLM
    ├─ 7. extract ──── 一轮结束后异步回流 conversation + L0
-   └─ 8. report ───── ClickHouse / Langfuse / Opik / Credit 上报
+   └─ 8. report ───── ClickHouse / Opik / Credit 上报
 ```
 
 ## 记忆层与注入策略
@@ -350,7 +350,7 @@ MemoryProxy/
     db/                               会话 / 注入 / Skill 状态持久化 Repo
     rate-limit/                       Input TPM / QPM 限流
     routes/                           管理端点（admin-auth / instance-destroy / rate-limits）
-    clickhouse.ts / langfuse.ts / opik.ts  三路可观测上报
+    clickhouse.ts / opik.ts            两路可观测上报
     credit-reporter.ts / pricing.ts   Credit 计费上报与定价
     report/ / logger.ts               结构化日志系统与 JSONL 用量日志
   gateway/                            可选负载均衡网关（keyId 一致性 hash）

@@ -1,7 +1,7 @@
 /**
  * CodeBuddy 客户端适配器。
  *
- * 抓包实证（2026-07-30, langfuse trace `d814929a67a1ca893c7b2b40c65ccd75`
+ * 抓包实证（2026-07-30,
  * session `f817ea40163c4dd89ee4f5a18bba9717`）：
  *
  *   - 协议：**OpenAI** (`/codebuddy/{spaceId}/v1/chat/completions`)，永远 stream

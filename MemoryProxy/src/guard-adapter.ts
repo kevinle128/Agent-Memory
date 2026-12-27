@@ -22,27 +22,22 @@ import { log } from "./report/log.js";
 import { RedisSessionStore } from "./redis-session-store.js";
 import { matchWhitelistEndpoint, type CostGuardMode } from "./routes/whitelist.js";
 import { opikCreateTrace, opikCreateLlmSpan, uuidv7 } from "./opik.js";
-import { langfuseReportGeneration } from "./langfuse.js";
 import { judgeAgentTurn, judgeUserTurn, readJudgeTransport } from "./judge-client.js";
 import { extractTraceUserQuery } from "./common/trace-user-query.js";
 
-// Optional Opik/Langfuse hooks — invoked only when the private extension is loaded
+// Optional Opik hooks — invoked only when the private extension is loaded
 // and produces telemetry. Kept out of the primary bridge flow to avoid coupling
 // the passthrough path with observability wiring.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type ExtensionTelemetry = { duration: number; input: string; output: string; model: string; usage: Record<string, unknown>; tags: string[] };
 type ExtensionTelemetryCtx = {
   traceId: string;
-  langfuseTraceId?: string;
-  traceName?: string;
-  traceTags?: string[];
   /** Project / user the turn trace was created under; defaults to the bare keyId. */
   projectName?: string;
   keyId: string;
   sessionKey: string;
   turnSeq: number;
   startTime: string;
-  spaceId?: string;
   triggeredBy?: string;
 };
 
@@ -120,7 +115,7 @@ export interface ForwardTargetRequest {
   requestedModel?: string;
   /** The client named the pool service; only these requests use the model pool. */
   modelPool?: boolean;
-  /** Parent trace ID for observability reporting (Opik/Langfuse). */
+  /** Parent trace ID for observability reporting (Opik). */
   traceId?: string;
   /** ISO 8601 timestamp when the request started. */
   startTime?: string;
@@ -659,7 +654,7 @@ export function reportAnalyzerTrace(
 
 /**
  * Forward an opaque telemetry payload from the private extension to the
- * configured observability sinks (Opik + Langfuse). The payload shape is
+ * configured observability sink (Opik). The payload shape is
  * owned by the extension; the host merely passes it through without
  * interpretation.
  *
@@ -693,24 +688,4 @@ function forwardExtensionTelemetry(
     tags,
   });
 
-  if (trace.duration > 0) {
-    const end = new Date(Date.parse(ctx.startTime) + trace.duration).toISOString();
-    langfuseReportGeneration({
-      traceId: ctx.langfuseTraceId ?? ctx.traceId,
-      name: `[internal] ${trace.model}`,
-      model: trace.model,
-      startTime: ctx.startTime,
-      endTime: end,
-      input: trace.input ? [{ role: "user", content: trace.input }] : undefined,
-      output: trace.output ? { role: "assistant", content: trace.output } : undefined,
-      usage: trace.usage && Object.keys(trace.usage).length > 0 ? trace.usage : undefined,
-      traceName: ctx.traceName ?? `${trace.model} / ${projectName}`,
-      userId: projectName,
-      sessionId,
-
-      instanceId: ctx.spaceId,
-      tags: ctx.traceTags ?? [`session:${sessionId}`],
-      observationMetadata: { kind: "internal", tags: trace.tags },
-    });
-  }
 }

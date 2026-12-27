@@ -22,7 +22,6 @@ export type {
   LogAttrs,
   MetricMessage,
   MetricBackendConfig,
-  LLMTraceConfig,
   OTelConfig,
   ClickHouseConfig,
   ObservabilityConfig,
@@ -82,14 +81,6 @@ export { metricProducer, calculatePartition } from "./kafka-metric-producer.js";
 export { wrapWithTrace, startChildSpan, withSpan } from "./trace-middleware.js";
 export { serializeTraceContext, deserializeTraceContext } from "./trace-propagation.js";
 export { TracedTaskExecutor } from "./traced-task-executor.js";
-export {
-  LangfuseFilteringProcessor,
-  parseLangfuseConfig,
-  isLLMRelatedSpan,
-  createLangfuseSpanProcessor,
-} from "./langfuse-span-processor.js";
-export type { LangfuseConfig, LangfuseConfigEnabled, LangfuseConfigDisabled } from "./langfuse-span-processor.js";
-
 // ============================
 // Metric Tracking (unchanged)
 // ============================

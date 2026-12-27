@@ -20,13 +20,6 @@ import {
   opikCreateTrace,
   uuidv7,
 } from "../../opik.js";
-import {
-  langfuseReportGeneration,
-  langfuseReportFailure,
-  langfuseTurnTraceId,
-  type LangfuseTurnContext,
-} from "../../langfuse.js";
-import { countHumanTurns, resolveMonotonicTurnSeq, turnTraceScope } from "../../turnSeq.js";
 import type { ProxyConfig } from "../../types.js";
 import {
   resolveForwardTarget,
@@ -82,7 +75,7 @@ import { stageSessionBypass } from "../stages/session-bypass.js";
 import { stageSessionInitOrchestrate } from "../stages/session-init-orchestrate.js";
 import { stageCredit } from "../stages/credit.js";
 import { stageSystemUser } from "../stages/system-user.js";
-import { stageBuildLangfuseTurnContext, stageReportAnalyzerTrace } from "../stages/observability.js";
+import { stageResolveTurnContext, stageReportAnalyzerTrace } from "../stages/observability.js";
 import { requireWecomIdentity } from "../../wecom-identity-form.js";
 import { stageSessionResetPreHook } from "../stages/session-reset-pre-hook.js";
 import { stageResponseTailFix } from "../stages/response-tail-fix.js";
@@ -107,7 +100,6 @@ import {
   buildSessionTurnContext,
   createSessionTurnSeed,
   submitSessionTurn,
-  type ModelReply,
   type SessionTurnContext,
 } from "../../session-trace/index.js";
 import type { TdaiIdentity, TdaiMessage } from "../../tdai/types.js";
@@ -116,8 +108,6 @@ import { emitModelIntentTelemetry } from "../../session/model-intent-telemetry.j
 import { isExtractionAllowed, logExtractionSkipped } from "../../extraction-gate.js";
 import type { CcRequestKind } from "../../common/cc-request-classifier.js";
 import { MEMORY_MODE_HEADER, resolveMemoryGates } from "../../common/memory-mode.js";
-import { buildRequestDebugMetadata } from "../../common/langfuse-debug.js";
-import { buildLangfuseRequestInput, langfuseOutputFromRawReply, langfuseOutputFromReply, langfuseReplyStatus } from "../../common/langfuse-payload.js";
 import { resolveAgentAdapter } from "../../agent-adapters/index.js";
 import { resolveAgentStrategy } from "../strategies/agent/index.js";
 import {
@@ -161,8 +151,7 @@ function stringifyAnthropicSystem(system: unknown): string {
 }
 
 /**
- * Flatten Anthropic messages for Opik display. Opik keeps this compact form;
- * Langfuse gets the full native request instead (`buildLangfuseRequestInput`).
+ * Flatten Anthropic messages for Opik display.
  *
  * Anthropic puts the system prompt on `body.system` (not inside `messages`),
  * so callers should pass it explicitly — otherwise the reported input omits
@@ -443,7 +432,6 @@ async function forwardWithRetry(
   forwardTimeoutMs: number,
   sessionKeyForDebug?: string,
   rateLimitContext?: { config: ProxyConfig; instanceId?: string },
-  onAttempt?: (attempt: { body: Record<string, unknown>; model: string }) => void,
   send?: (url: string, init: RequestInit) => Promise<Response>,
 ): Promise<{ resp: Response; retried: boolean }> {
   // ── anthropic 独有 md5 debug (cache_control anchor + sys 双 md5) ──
@@ -485,7 +473,6 @@ async function forwardWithRetry(
     protocol: "anthropic",
     timeoutBehavior: "always",
     buildRetryBody: (orig, _retryModel) => orig, // anthropic 不覆写 model
-    onAttempt,
     send,
   });
 }
@@ -591,9 +578,7 @@ export async function runAnthropicPipeline(
     format: "anthropic-messages", model: body.model, servesPool: true, teamId: teamIdOf(requestTeam),
   });
   if (modelSource.kind === "error") return modelSourceErrorResponse(c, "anthropic", modelSource);
-  const modelSourceMetadata = modelSource.kind === "matched"
-    ? applyModelSource(c, body, modelSource, sourceAgent ?? "")
-    : {};
+  if (modelSource.kind === "matched") applyModelSource(c, body, modelSource, sourceAgent ?? "");
   const poolService = modelSource.kind === "matched"
     ? { routed: false, clientFacingModel: null }
     : applyPoolService(config, body);
@@ -1000,31 +985,14 @@ export async function runAnthropicPipeline(
     return stageResponseTailFix(_resetConfirmResp, agentSource, isStream);
   }
 
-  // ── Langfuse trace 对齐: 本 turn 的权威 turnSeq ─────────────────────────
-  // 在 mem-command / injection 之前算一次, 下面三处 observation 入口
-  // (mem-command intercept / injection pipeline / stageBuildLangfuseTurnContext)
-  // 都用同一个值, 保证一个 turn 内所有 observation 挂到同一条 Langfuse trace。
-  // 治理前: injection 用 stateless countHumanTurns, lf 构造走
-  // resolveMonotonicTurnSeq, 开 Redis + compaction 场景下两者分家 →
-  // 本轮 injection span 挂到幽灵 trace。lane=requestKind 保留 CC 独有的
-  // main/fork/sidequery 分车道语义。
+  // ── 本 turn 的权威 turnSeq ──────────────────────────────────────────
+  // 先算一次(含 Redis Lua), 下面的 turn context 复用它。
   //
-  // Redis gate: 只在 Redis 开启时走新路径, 否则 undefined 透传给三 stage,
-  // 老行为完全不变 (向后兼容红线)。
-  //   - Redis 开启 + 无 compaction : Redis Lua 与现网 target.turnSeq 都是
-  //     proxy monotonic counter, 值等同, trace ID 空间几乎不变
-  //   - Redis 开启 + compaction    : 治 injection/mem-command 分家
-  //   - Redis 未开启               : 维持治理前 (countHumanTurns + target.turnSeq
-  //     优先), trace ID 空间字节级一致
   const resolvedTurnSeq = config.redis?.enabled
     ? await stageResolveTurnSeq({
         config, sessionKey, messages, protocol: "anthropic", lane: requestKind,
       })
     : undefined;
-  // Trace id scope of this request (compaction epoch + lane). Computed here
-  // from the client messages, before injection edits them, and passed to the
-  // three observation entries so that they derive the same trace id.
-  const traceScope = turnTraceScope(messages as unknown[], requestKind);
 
   // ── mem: command intercept ────────────────────────────────────────────────
   // 在 session init 完成后、injection pipeline 之前检测。
@@ -1060,14 +1028,9 @@ export async function runAnthropicPipeline(
       createTdaiClientFn: createTdaiClient,
       bodyMessages: extractSimpleMessages(body?.messages),
       assistantContentFormat: "anthropic-blocks",
-      startTime, keyId, assetCapabilities,
+      assetCapabilities,
       upstreamProtocol: "anthropic",
       thinking: !!body?.thinking,
-      // 权威 turnSeq (与 injection / lf 构造共用) — mem-command span 挂同一
-      // Langfuse trace, 治理前走 inline countHumanTurns fallback 在 compaction
-      // 场景会漂移。
-      preResolvedTurnSeq: resolvedTurnSeq,
-      turnTraceScope: traceScope,
     });
     if (memResp) return stageResponseTailFix(memResp, agentSource, isStream);
   }
@@ -1112,14 +1075,6 @@ export async function runAnthropicPipeline(
       projectHash: tdaiIdentity?.projectHash,
       projectName: tdaiIdentity?.projectName,
       readOnly: requestKind === "fork",
-      // 权威 turnSeq (与 mem-command / lf 构造共用) — 让
-      // LangfuseInjectionObserver 创建的 injection span 挂在
-      // LLM generation 同一条 Langfuse trace 下, UI 上点开主对话 trace
-      // 才能看到 skill / memory 注入段。治理前这里走 stateless
-      // countHumanTurns, 和 lf 的 resolveMonotonicTurnSeq 在 compaction
-      // 场景会分家。
-      turnSeqOverride: resolvedTurnSeq,
-      turnTraceScope: traceScope,
     });
     body = injected.body;
     messages = injected.messages;
@@ -1293,7 +1248,7 @@ export async function runAnthropicPipeline(
 
   // ── Trace-level tags ──
   // agent_source 标明客户端族群（codebuddy / claude-code / codex / …），供
-  // Langfuse 上按客户端筛选 trace；protocol 只区分 wire 协议，同一 wire
+  // Opik 上按客户端筛选 trace；protocol 只区分 wire 协议，同一 wire
   // 可对应多个客户端。
   const traceTags: string[] = [
     `agent_source:${agentSource}`,
@@ -1302,8 +1257,6 @@ export async function runAnthropicPipeline(
     `session:${sessionKey}`,
   ];
 
-  // ── Langfuse turn context: one trace = one turn (deterministic traceId) ──
-  // Same (sessionKey, turnSeq) across a turn's tool-loop requests → same trace.
   // Prefer the extension's monotonic per-session turnSeq (survives context
   // compaction); fall back to the stateless count when it's not tracked
   // (extension disabled/unavailable, or no-tools auxiliary request).
@@ -1312,39 +1265,12 @@ export async function runAnthropicPipeline(
   // — Redis, when enabled, turns them into a per-session sequence that only
   // ever moves forward. sidequery/fork share the sessionKey but carry a much
   // shorter history, so each kind counts on its own lane.
-  // ── Turn context 装配 via shared stageBuildLangfuseTurnContext ──
-  // lane=requestKind: main/fork/sidequery 各自独立 turnSeq 车道。
-  // preResolvedTurnSeq=resolvedTurnSeq: 复用入口已算的权威 turnSeq, 跳过
-  // 本 stage 内重复的 countHumanTurns + Redis Lua, 保证 LLM generation 挂
-  // 到跟上面 injection / mem-command 同一条 Langfuse trace。
-  const { turnSeq, lf } = await stageBuildLangfuseTurnContext({
-    config, sessionKey, keyId, target, messages, protocol: "anthropic",
-    traceTags, path: c.req.path, headers: lcHeaders, body, lane: requestKind,
-    wecomName,
-    spaceId,
+  const { turnSeq, userQuery } = await stageResolveTurnContext({
+    config, sessionKey, target, messages, protocol: "anthropic",
+    path: c.req.path, headers: lcHeaders, body, lane: requestKind,
     preResolvedTurnSeq: resolvedTurnSeq,
-    turnTraceScope: traceScope,
   });
-  stageReportAnalyzerTrace({ config, target, traceId, lf, keyId, sessionKey, turnSeq, startTime, spaceId });
-
-  // ── Langfuse debug metadata (only when config.langfuse.debug=true) ────────
-  // 抓 CB / CC 客户端指纹用；关闭时恒返回 {}，不污染线上 metadata。
-  // 详见 common/langfuse-debug.ts。
-  const langfuseDebug = config.langfuse.debug === true;
-  const debugMetadata = {
-    ...buildRequestDebugMetadata({
-      debug: langfuseDebug,
-      body: body as Record<string, unknown>,
-      headers: reqHeaders,
-      agentSource,
-      requestKind,
-      spaceId,
-      turnSeq,
-      requestPath: c.req.path,
-      protocol: "anthropic",
-    }),
-    ...modelSourceMetadata,
-  };
+  stageReportAnalyzerTrace({ config, target, traceId, projectName: wecomName || keyId, keyId, sessionKey, turnSeq, startTime });
 
   // ── Opik: create trace ───────────────────────────────────────────────────
   const forkTraceId = _gates.opik ? opikCreateTrace(config, {
@@ -1394,22 +1320,14 @@ export async function runAnthropicPipeline(
       system: body.system,
       bodyOverrides: target.bodyOverrides ?? undefined,
     },
-    userQuery: lf.userQuery,
+    userQuery,
     spaceId,
-    lf,
     opikTraceId: traceId,
     opikKeyId: wecomName || keyId,
     skipPrepare: costGuardMode === "cheap" || target.skipPrepare === true,
   });
 
   const { body: upstreamBody, sanitizedCount } = buildUpstreamBody(body, target);
-  // Full native request for Langfuse, built from the body that goes upstream
-  // (after injection, preparation, body overrides and thinking-block stripping).
-  // `sentBody` follows the body of the attempt that is actually sent: a retry
-  // and the cache TTL upgrade of a subscription account change it below.
-  let sentBody: Record<string, unknown> = upstreamBody;
-  let sentModel = target.model;
-  let langfuseInput = buildLangfuseRequestInput(upstreamBody);
   if (sanitizedCount > 0) {
     pipe.info(
       "FORWARD",
@@ -1479,7 +1397,7 @@ export async function runAnthropicPipeline(
       // failover to another account gets it too and a fallback to the client's login does not.
       const cacheTtl = config.subscriptionPool?.promptCacheTtl ?? "default";
       upstreamResp = await poolRequest.send((auth, signal) => {
-        sentBody = auth.kind === "account" ? applyPromptCacheTtl(upstreamBody, cacheTtl) : upstreamBody;
+        const sentBody = auth.kind === "account" ? applyPromptCacheTtl(upstreamBody, cacheTtl) : upstreamBody;
         return sendClaudeRaw(target.url, applyPoolAuth(upstreamHeaders, c.req.raw.headers, auth, "claude"), JSON.stringify(sentBody),
           signal ? AbortSignal.any([signal, AbortSignal.timeout(forwardTimeoutMs)]) : AbortSignal.timeout(forwardTimeoutMs));
       });
@@ -1491,37 +1409,15 @@ export async function runAnthropicPipeline(
         pipe, forwardTimeoutMs,
         sessionKey,
         rateLimitContext,
-        (attempt) => {
-          sentBody = attempt.body;
-          sentModel = attempt.model;
-        },
         (url, init) => sendClaudeRaw(url, init.headers as Record<string, string>, init.body as string, init.signal ?? undefined),
       );
       upstreamResp = result.resp;
       retried = result.retried;
     }
-    // The reported input is the body of the attempt that went out.
-    if (sentBody !== upstreamBody) langfuseInput = buildLangfuseRequestInput(sentBody);
   } catch (err: unknown) {
     if (isRateLimitExceededError(err)) {
       pipe.info("RATE_LIMIT", "TPM/QPM exceeded");
       return err.response;
-    }
-    // A pool attempt that threw may have sent the cache-TTL-upgraded body.
-    if (sentBody !== upstreamBody) langfuseInput = buildLangfuseRequestInput(sentBody);
-    try {
-      langfuseReportFailure({
-        lf,
-        model: sentModel,
-        startTime,
-        endTime: new Date().toISOString(),
-        input: langfuseInput,
-        statusMessage: err instanceof Error ? err.message : "Upstream request failed",
-        extraTags: ["error"],
-        observationMetadata: { stage: "forward", ...debugMetadata },
-      });
-    } catch (langfuseErr: unknown) {
-      pipe.error("LANGFUSE_SPAN", langfuseErr);
     }
     return c.json({ error: "Upstream request failed" }, 502);
   }
@@ -1541,8 +1437,6 @@ export async function runAnthropicPipeline(
   // Upstream request id from response header (tokenhub / Anthropic set
   // `x-request-id`). Used for cross-system tracing/audit.
   const upstreamRequestId = upstreamResp.headers.get("x-request-id") ?? "";
-  // Anthropic names its request id header `request-id`. Only Langfuse reads this value.
-  const providerRequestId = upstreamResp.headers.get("request-id") || upstreamRequestId;
 
   const effectiveModel = retried && target.retryTarget
     ? target.retryTarget.model
@@ -1584,21 +1478,6 @@ export async function runAnthropicPipeline(
         spaceId,
         upstreamRequestId,
       });
-      try {
-        langfuseReportFailure({
-          lf,
-          model: effectiveModel,
-          startTime,
-          endTime: new Date().toISOString(),
-          input: langfuseInput,
-          status: upstreamResp.status,
-          statusMessage: previewLogText(errText, 500),
-          extraTags: ["error"],
-          observationMetadata: { stage: "upstream", stream: true, ...debugMetadata, ...(providerRequestId ? { upstream_request_id: providerRequestId } : {}) },
-        });
-      } catch (langfuseErr: unknown) {
-        pipe.error("LANGFUSE_SPAN", langfuseErr);
-      }
       pipe.streamDone(null);
       return new Response(clientStream, { status: upstreamResp.status, headers: respHeaders });
     }
@@ -1632,21 +1511,17 @@ export async function runAnthropicPipeline(
       tdaiUserMessage,
       l0Capture,
       assetCapabilities,
-      lf,
+      turnSeq,
+      userQuery,
       spaceId,
       upstreamRequestId,
-      providerRequestId,
       requestKind,
       memoryTurn,
-      langfuseInput,
-      langfuseDebug,
-      debugMetadata,
       preparedStats,
       skipCreditReport,
       isCustomUpstream: _isCustomUpstream,
       gates: _gates,
       sessionTurnCtx: upstreamResp.ok ? sessionTurnCtx : null,
-      upstreamStatus: upstreamResp.status,
     });
 
     // CFQ 剥离排在最后：tap 走的是另一条 tee 分支，读到的仍是模型原始输出。
@@ -1668,12 +1543,8 @@ export async function runAnthropicPipeline(
   let usage: Record<string, unknown> | null = null;
   let outputContent: string | null = null;
   let assistantMessage: Record<string, unknown> | null = null;
-  // The reply JSON as the provider sent it, for Langfuse.
-  let langfuseRawReply: Record<string, unknown> | undefined;
   try {
     const respJson = JSON.parse(respText) as Record<string, unknown>;
-    // Kept as the provider sent it; the thinking fix below works on copies.
-    langfuseRawReply = langfuseOutputFromRawReply(respJson);
     if (upstreamResp.ok) {
       submitSessionTurn(sessionTurnCtx, anthropicReplyFromJson(respJson), effectiveModel || requestedModel);
     }
@@ -1684,8 +1555,7 @@ export async function runAnthropicPipeline(
     if (Array.isArray(rawContent)) {
       const textParts: string[] = [];
       let thinkingPatched = false;
-      // The patch below is for the client only. It works on copies of the blocks it changes,
-      // so the JSON kept for Langfuse (which shares these blocks) stays as the provider sent it.
+      // The patch below is for the client only. It works on copies of the blocks it changes.
       const content = (rawContent as Record<string, unknown>[]).map((block) => {
         if (block.type === "text") textParts.push(block.text as string);
         // Fix thinking blocks with missing/null `thinking` field.
@@ -1715,7 +1585,7 @@ export async function runAnthropicPipeline(
           sessionKey,
           model: effectiveModel,
           stream: false,
-          turnSeq: lf.turnSeq,
+          turnSeq,
           text: outputContent,
           toolCalls: (content as Record<string, unknown>[])
             .filter((b) => b?.type === "tool_use")
@@ -1745,7 +1615,7 @@ export async function runAnthropicPipeline(
           emitModelIntentTelemetry({
             // 与 session_init_logs 对齐 compositeKey 形态
             sessionKey: `${agentSource}:${sessionKey}`,
-            turnSeq: lf.turnSeq,
+            turnSeq,
             spaceId,
             userId: keyId,
             agentSource,
@@ -1781,8 +1651,8 @@ export async function runAnthropicPipeline(
         modelId: effectiveModel,
         keyId,
         sessionKey,
-        turnSeq: lf.turnSeq,
-        userInput: lf.userQuery || undefined,
+        turnSeq,
+        userInput: userQuery || undefined,
         upstreamUrl: target.url,
         stream: false,
         usage,
@@ -1819,51 +1689,8 @@ export async function runAnthropicPipeline(
     }
   }
 
-  if (usage || upstreamResp.ok) {
-    // Langfuse: report this LLM call as a generation under the turn trace,
-    // also when a 2xx reply carries no usage.
-    // Output is the reply JSON as the provider sent it.
-    const langfuseOutput = langfuseRawReply;
-    try {
-      langfuseReportGeneration({
-        traceId: lf.traceId,
-        name: effectiveModel,
-        model: effectiveModel,
-        startTime,
-        endTime,
-        input: langfuseInput,
-        output: langfuseOutput,
-        usage: usage ?? undefined,
-        traceName: lf.traceName,
-        userId: lf.userId,
-        sessionId: lf.sessionId,
-        instanceId: lf.instanceId,
-        tags: lf.tags,
-        traceInput: lf.userQuery || undefined,
-        traceOutput: langfuseOutput,
-        traceMetadata: { stream: false, retried, upstreamUrl: target.url, ...logMeta, ...debugMetadata },
-        observationMetadata: { retried, ...logMeta, ...debugMetadata, ...(providerRequestId ? { upstream_request_id: providerRequestId } : {}) },
-      });
-    } catch (langfuseErr: unknown) {
-      pipe.error("LANGFUSE_SPAN", langfuseErr);
-    }
-  } else if (upstreamResp.status >= 400) {
+  if (!usage && upstreamResp.status >= 400) {
     pipe.error("UPSTREAM_4xx", `status=${upstreamResp.status} body=${previewLogText(respText, 1000)}`);
-    try {
-      langfuseReportFailure({
-        lf,
-        model: effectiveModel,
-        startTime,
-        endTime,
-        input: langfuseInput,
-        status: upstreamResp.status,
-        statusMessage: previewLogText(respText, 500),
-        extraTags: ["error"],
-        observationMetadata: { stage: "upstream", stream: false, ...debugMetadata, ...(providerRequestId ? { upstream_request_id: providerRequestId } : {}) },
-      });
-    } catch (langfuseErr: unknown) {
-      pipe.error("LANGFUSE_SPAN", langfuseErr);
-    }
   }
 
   pipe.responseDone(usage);
@@ -2083,24 +1910,17 @@ interface AnthropicTapContext {
   /** What the L0 write holds for this request (subagent skip, assistant-only steps). */
   l0Capture: L0Capture;
   assetCapabilities?: import("../../injection/types.js").AssetCapabilityFlags;
-  /** Langfuse turn-trace context (trace = one turn). */
-  lf: LangfuseTurnContext;
+  turnSeq: number;
+  /** Latest human input of the turn; "" on a tool-loop continuation. */
+  userQuery: string;
   /** Space/tenant ID from request path. */
   spaceId?: string;
   /** Upstream response header `x-request-id` (empty when not returned). */
   upstreamRequestId?: string;
-  /** `request-id` (or `x-request-id`) of the provider reply, for the Langfuse metadata only. */
-  providerRequestId?: string;
   /** CC 请求分流类别，决定 stream 完成后是否触发 skill/L0 副作用。 */
   requestKind: CcRequestKind;
   /** The turn may touch memory (main kind, not legacy route, no `x-memory-mode: off`); gates L0 and skill. */
   memoryTurn: boolean;
-  /** Full native request for Langfuse (`buildLangfuseRequestInput`), built once per request. */
-  langfuseInput: unknown;
-  /** `config.langfuse.debug === true` 的求值结果，透传避免流内重复读 config。 */
-  langfuseDebug: boolean;
-  /** buildRequestDebugMetadata 求值结果；debug=false 时为 {}。 */
-  debugMetadata: Record<string, unknown>;
   /** Opaque counters from the request-preparation stage; null when it didn't run. */
   preparedStats: Record<string, unknown> | null;
   /** Instance upstream config: skip credit reporting for custom model. */
@@ -2111,15 +1931,13 @@ interface AnthropicTapContext {
   gates?: import("../strategies/agent/types.js").StageGates;
   /** Online session trace for this call; null when it is not recorded. */
   sessionTurnCtx: SessionTurnContext | null;
-  /** Upstream HTTP status; a non-2xx stream is reported to Langfuse as a failure. */
-  upstreamStatus: number;
 }
 
 /**
  * Consume Anthropic SSE stream in background, extract usage, log + Opik.
  */
 function consumeAnthropicStream(stream: ReadableStream<Uint8Array>, ctx: AnthropicTapContext): void {
-  const { config, modelId, keyId, sessionKey, upstreamUrl, traceId, forkTraceId, startTime, inputMessages, system, retried, logMeta, pipe, lf, spaceId, upstreamRequestId } = ctx;
+  const { config, modelId, keyId, sessionKey, upstreamUrl, traceId, forkTraceId, startTime, inputMessages, system, retried, logMeta, pipe, turnSeq, userQuery, spaceId, upstreamRequestId } = ctx;
 
   (async () => {
     const decoder = new TextDecoder();
@@ -2128,10 +1946,6 @@ function consumeAnthropicStream(stream: ReadableStream<Uint8Array>, ctx: Anthrop
     let outputText = "";
     let toolUseCount = 0;
     let streamCompleted = false;
-    // Set when reading the stream failed or timed out: Langfuse gets level ERROR.
-    let readError: string | undefined;
-    // Head of the raw body, kept for the Langfuse failure report of a non-2xx stream.
-    let errorBodyHead = "";
     // 内部使用埋点用：按 index 累积每个 tool_use 块。
     // Anthropic SSE 协议：
     //   1. content_block_start(type=tool_use)  → 拿到 index + name（此时 input 是空 {}）
@@ -2139,13 +1953,12 @@ function consumeAnthropicStream(stream: ReadableStream<Uint8Array>, ctx: Anthrop
     //   3. content_block_stop → 该块结束
     // 之前的实现只读了 (1) 里的 input（永远空）—— 现在按 index 累加 (2) 里的 partial_json。
     const toolUseAcc = new Map<number, { id: string; name: string; inputJson: string }>();
-    // Always built: Langfuse needs the full reply; the session trace only takes it when recorded.
+    // Rebuilds the full reply for the session trace.
     const replyAssembler = new AnthropicMessageAssembler();
 
     const timeoutHandle = setTimeout(() => {
       if (!streamCompleted) {
         pipe.error("STREAM_TIMEOUT", "Anthropic stream reading exceeded 5 minutes");
-        readError = "stream read timed out after 5 minutes";
         // completeStream 是 async；这里 fire-and-forget（timeout 里已经无法 await）
         void completeStream().catch((err) => pipe.error("STREAM_TIMEOUT_COMPLETE", err));
       }
@@ -2170,7 +1983,7 @@ function consumeAnthropicStream(stream: ReadableStream<Uint8Array>, ctx: Anthrop
         stageWriteUsageLog({
           config, gates: ctx.gates, pipe,
           timestamp: endTime, modelId, keyId, sessionKey,
-          turnSeq: lf.turnSeq, userInput: lf.userQuery || undefined,
+          turnSeq, userInput: userQuery || undefined,
           upstreamUrl, usage, requestReceivedAt: startTime,
           extensionStats: ctx.preparedStats ?? undefined,
           logMeta, routedFrom: ctx.routedFrom, spaceId, upstreamRequestId,
@@ -2183,76 +1996,6 @@ function consumeAnthropicStream(stream: ReadableStream<Uint8Array>, ctx: Anthrop
           usage, retried, upstreamUrl,
           // anthropic 老行为: 只 create span, 不 updateTrace, 无 "stream" tag
         });
-      }
-
-      // Langfuse: report this LLM call as a generation under the turn trace,
-      // also when no usage arrived (a stream cut or failed before message_start).
-      // Output is the message the assembler rebuilt from the SSE events (all
-      // blocks incl. thinking, signature and parsed tool_use input, plus stop_reason).
-      try {
-        if (ctx.upstreamStatus >= 400) {
-          // A non-2xx reply (e.g. 529 Overloaded, or a retried 4xx) is a failed
-          // call, not a cut assistant message.
-          langfuseReportFailure({
-            lf,
-            model: modelId,
-            startTime,
-            endTime,
-            input: ctx.langfuseInput,
-            status: ctx.upstreamStatus,
-            statusMessage: previewLogText(errorBodyHead, 500),
-            extraTags: ["error"],
-            observationMetadata: {
-              stage: "upstream", stream: true, retried, ...ctx.debugMetadata,
-              ...(ctx.providerRequestId ? { upstream_request_id: ctx.providerRequestId } : {}),
-            },
-          });
-        } else {
-          const langfuseOutput = langfuseOutputFromReply(reply, "anthropic");
-          const streamDebugExtra = ctx.langfuseDebug
-            ? {
-                stream_tool_use_count: toolUseCount,
-                stream_output_text_len: outputText.length,
-              }
-            : {};
-          const replyStatus = readError === undefined
-            ? langfuseReplyStatus(reply)
-            : {
-                level: "ERROR" as const,
-                statusMessage: previewLogText(`stream incomplete: stream read failed ${readError}`, 500),
-                metadata: { stream_incomplete: true, stream_incomplete_reason: "stream read failed" },
-              };
-          langfuseReportGeneration({
-            traceId: lf.traceId,
-            name: modelId,
-            model: modelId,
-            startTime,
-            endTime,
-            input: ctx.langfuseInput,
-            output: langfuseOutput,
-            level: replyStatus.level,
-            statusMessage: replyStatus.statusMessage,
-            usage: Object.keys(usage).length > 0 ? usage : undefined,
-            traceName: lf.traceName,
-            userId: lf.userId,
-            sessionId: lf.sessionId,
-            instanceId: lf.instanceId,
-            tags: lf.tags,
-            traceInput: lf.userQuery || undefined,
-            traceOutput: langfuseOutput,
-            traceMetadata: {
-              stream: true, retried, upstreamUrl, ...logMeta,
-              ...ctx.debugMetadata, ...streamDebugExtra,
-            },
-            observationMetadata: {
-              retried, ...logMeta,
-              ...ctx.debugMetadata, ...streamDebugExtra, ...replyStatus.metadata,
-              ...(ctx.providerRequestId ? { upstream_request_id: ctx.providerRequestId } : {}),
-            },
-          });
-        }
-      } catch (langfuseErr: unknown) {
-        pipe.error("LANGFUSE_SPAN", langfuseErr);
       }
 
       // CC 分流：FORK/SIDEQUERY 不是真实对话轮，跳过 L0/skill。Credit 仍上报。
@@ -2290,7 +2033,7 @@ function consumeAnthropicStream(stream: ReadableStream<Uint8Array>, ctx: Anthrop
           sessionKey: ctx.sessionKey ?? "",
           model: modelId,
           stream: true,
-          turnSeq: lf.turnSeq,
+          turnSeq,
           text: outputText,
           toolCalls: Array.from(toolUseAcc.values())
             .filter((v) => v.id && v.inputJson)
@@ -2308,7 +2051,7 @@ function consumeAnthropicStream(stream: ReadableStream<Uint8Array>, ctx: Anthrop
       stageEmitModelIntent({
         gates: ctx.gates,
         sessionKey: `${ctx.agentSource}:${ctx.sessionKey}`,
-        turnSeq: ctx.lf.turnSeq,
+        turnSeq,
         spaceId: ctx.spaceId,
         userId: ctx.keyId,
         agentSource: ctx.agentSource,
@@ -2370,9 +2113,6 @@ function consumeAnthropicStream(stream: ReadableStream<Uint8Array>, ctx: Anthrop
         if (done) break;
 
         const chunk = decoder.decode(value, { stream: true });
-        if (ctx.upstreamStatus >= 400 && errorBodyHead.length < 5000) {
-          errorBodyHead += chunk.slice(0, 5000 - errorBodyHead.length);
-        }
         sseBuf += chunk;
 
         const parts = sseBuf.split("\n\n");
@@ -2465,7 +2205,6 @@ function consumeAnthropicStream(stream: ReadableStream<Uint8Array>, ctx: Anthrop
       }
     } catch (err: unknown) {
       pipe.error("STREAM", err);
-      readError = err instanceof Error ? err.message : String(err);
     }
 
     await completeStream();

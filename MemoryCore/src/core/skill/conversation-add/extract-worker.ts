@@ -587,7 +587,7 @@ export class SkillConversationExtractWorker {
         });
 
         // trace.report 后端 span：跟 skill.extract / skill.conversation_add 对齐，
-        // 按 task_id 就能在 clickhouse / langfuse 里拉到 handler + worker 双段。
+        // 按 task_id 就能在 clickhouse 里拉到 handler + worker 双段。
         try {
           trace.report("skill.worker.task_done", {
             task_id: head.task_id,

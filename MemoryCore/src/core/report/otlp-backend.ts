@@ -404,7 +404,7 @@ export class OtlpMetricBackend implements IMetricBackend {
 
 /**
  * OTLP LLM Trace 后端 — 在 OTLP 模式下，LLM span 直接通过标准 trace 上报。
- * 不需要额外的 Langfuse，所有 span（包括 ai.* / gen_ai.*）都走 OTLP。
+ * 所有 span（包括 ai.* / gen_ai.*）都走 OTLP。
  */
 export class OtlpLLMTraceBackend implements ILLMTraceBackend {
   readonly type = "otlp";

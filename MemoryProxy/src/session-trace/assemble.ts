@@ -14,35 +14,6 @@ export interface ModelReply {
   stopReason: string | null;
   /** Client-executed tool calls the reply asks for. */
   toolCallCount: number;
-  /**
-   * Set by the stream assemblers only: the provider's own top-level fields that are not
-   * part of `output` (`id`, `model`, `usage`, `stop_sequence`, `created`, ...), merged from
-   * the events. Only the Langfuse payload reads it; `output` stays the turn record.
-   */
-  envelope?: Record<string, unknown>;
-  /**
-   * Set only when a stream was cut or failed: an `error` event, a failed or
-   * incomplete Responses status, a stream that ended before its stop event, or
-   * a tool call whose arguments were cut. Plain JSON replies never set it.
-   */
-  incomplete?: StreamIncomplete;
-}
-
-export interface StreamIncomplete {
-  /** ERROR: the upstream reported a failure. WARNING: the stream just stopped short. */
-  level: "WARNING" | "ERROR";
-  reason: string;
-  /** The error object the upstream sent, as is. */
-  error?: unknown;
-}
-
-function isJsonText(text: string): boolean {
-  try {
-    JSON.parse(text);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 type Json = Record<string, unknown>;
@@ -101,14 +72,8 @@ export class OpenAIChatAssembler {
   private readonly toolCalls = new Map<number, OpenAIToolCall>();
   private role = "assistant";
   private finishReason: string | null = null;
-  private error: unknown;
-  private readonly envelope: Json = {};
 
   push(event: Json): void {
-    if (event.error !== undefined && event.error !== null) this.error = event.error;
-    for (const [key, value] of Object.entries(event)) {
-      if (key !== "choices" && key !== "error" && value !== undefined && value !== null) this.envelope[key] = value;
-    }
     if (!Array.isArray(event.choices)) return;
     for (const c of event.choices) {
       if (!isRecord(c) || (typeof c.index === "number" && c.index !== 0)) continue;
@@ -155,26 +120,11 @@ export class OpenAIChatAssembler {
     if (this.toolCalls.size > 0) {
       output.tool_calls = [...this.toolCalls.entries()].sort(([a], [b]) => a - b).map(([, tc]) => tc);
     }
-    const reply: ModelReply = {
+    return {
       output,
-      envelope: { ...this.envelope },
       stopReason: this.finishReason,
       toolCallCount: this.toolCalls.size,
     };
-    const incomplete = this.incomplete();
-    if (incomplete) reply.incomplete = incomplete;
-    return reply;
-  }
-
-  private incomplete(): StreamIncomplete | undefined {
-    if (this.error !== undefined) return { level: "ERROR", reason: "error chunk in the stream", error: this.error };
-    if (this.finishReason === null) return { level: "WARNING", reason: "stream ended before finish_reason" };
-    for (const tc of this.toolCalls.values()) {
-      if (tc.function.arguments !== "" && !isJsonText(tc.function.arguments)) {
-        return { level: "WARNING", reason: `tool call ${tc.function.name || tc.id} was cut` };
-      }
-    }
-    return undefined;
   }
 }
 
@@ -203,19 +153,12 @@ export class AnthropicMessageAssembler {
   private readonly partialJson = new Map<number, string>();
   private role = "assistant";
   private stopReason: string | null = null;
-  private error: unknown;
-  private envelope: Json = {};
 
   push(event: Json): void {
     switch (event.type) {
-      case "error":
-        this.error = event.error ?? event;
-        break;
       case "message_start":
         if (isRecord(event.message)) {
           if (typeof event.message.role === "string") this.role = event.message.role;
-          const { content: _content, ...start } = event.message;
-          this.envelope = { ...this.envelope, ...start };
         }
         break;
       case "content_block_start":
@@ -229,11 +172,6 @@ export class AnthropicMessageAssembler {
       case "message_delta":
         if (isRecord(event.delta) && typeof event.delta.stop_reason === "string") {
           this.stopReason = event.delta.stop_reason;
-        }
-        if (isRecord(event.delta) && "stop_sequence" in event.delta) this.envelope.stop_sequence = event.delta.stop_sequence;
-        // `message_delta.usage` carries the final counts and overrides the ones of `message_start`.
-        if (isRecord(event.usage)) {
-          this.envelope.usage = { ...(isRecord(this.envelope.usage) ? this.envelope.usage : {}), ...event.usage };
         }
         break;
     }
@@ -279,27 +217,11 @@ export class AnthropicMessageAssembler {
         return { ...block, input: raw };
       }
     });
-    const reply: ModelReply = {
+    return {
       output: { role: this.role, content },
-      envelope: { ...this.envelope },
       stopReason: this.stopReason,
       toolCallCount: countToolUse(content),
     };
-    const incomplete = this.incomplete();
-    if (incomplete) reply.incomplete = incomplete;
-    return reply;
-  }
-
-  private incomplete(): StreamIncomplete | undefined {
-    if (this.error !== undefined) return { level: "ERROR", reason: "error event in the stream", error: this.error };
-    if (this.stopReason === null) return { level: "WARNING", reason: "stream ended before stop_reason" };
-    for (const [index, raw] of this.partialJson) {
-      if (raw !== "" && !isJsonText(raw)) {
-        const name = this.blocks.get(index)?.name;
-        return { level: "WARNING", reason: `tool call ${typeof name === "string" ? name : index} was cut` };
-      }
-    }
-    return undefined;
   }
 }
 
@@ -335,17 +257,9 @@ export class ResponsesAssembler {
   private readonly items = new Map<number, unknown>();
   private finalOutput: unknown[] | null = null;
   private status: string | null = null;
-  private error: unknown;
-  private incompleteReason: string | undefined;
-  private envelope: Json = {};
 
   push(event: Json): void {
     const type = typeof event.type === "string" ? event.type : "";
-    if (type === "error") {
-      const { type: _type, ...rest } = event;
-      this.error = isRecord(event.error) ? event.error : rest;
-      return;
-    }
     if (type === "response.output_item.done") {
       const index = typeof event.output_index === "number" ? event.output_index : this.items.size;
       if (event.item !== undefined) this.items.set(index, event.item);
@@ -356,37 +270,16 @@ export class ResponsesAssembler {
     const resp = isRecord(event.response) ? event.response : {};
     this.status = typeof resp.status === "string" ? resp.status : finalStatus;
     if (Array.isArray(resp.output)) this.finalOutput = resp.output;
-    const { output: _output, ...envelope } = resp;
-    this.envelope = envelope;
-    if (resp.error !== undefined && resp.error !== null) this.error = resp.error;
-    if (isRecord(resp.incomplete_details) && typeof resp.incomplete_details.reason === "string") {
-      this.incompleteReason = resp.incomplete_details.reason;
-    }
   }
 
   result(): ModelReply {
     const output = this.finalOutput && this.finalOutput.length > 0
       ? this.finalOutput
       : [...this.items.entries()].sort(([a], [b]) => a - b).map(([, item]) => item);
-    const reply: ModelReply = {
+    return {
       output: { output },
-      envelope: { ...this.envelope },
       stopReason: this.status,
       toolCallCount: countResponsesToolCalls(output),
     };
-    const incomplete = this.incomplete();
-    if (incomplete) reply.incomplete = incomplete;
-    return reply;
-  }
-
-  private incomplete(): StreamIncomplete | undefined {
-    if (this.error !== undefined || this.status === "failed") {
-      return { level: "ERROR", reason: this.status === "failed" ? "response failed" : "error event in the stream", error: this.error };
-    }
-    if (this.status === null) return { level: "WARNING", reason: "stream ended before the final response event" };
-    if (this.status === "incomplete") {
-      return { level: "WARNING", reason: `response incomplete${this.incompleteReason ? `: ${this.incompleteReason}` : ""}` };
-    }
-    return undefined;
   }
 }

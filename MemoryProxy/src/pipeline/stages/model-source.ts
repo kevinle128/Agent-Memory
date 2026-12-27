@@ -169,26 +169,19 @@ export async function stageModelSource(input: ModelSourceInput): Promise<ModelSo
 
 /**
  * Apply a `matched` result to the request: real model id into the body, the prefixed name for
- * the response mask. Returns the Langfuse metadata for the request.
+ * the response mask.
  */
 export function applyModelSource(
   c: Context,
   body: Record<string, unknown>,
   matched: Extract<ModelSourceResult, { kind: "matched" }>,
   agent: string,
-): Record<string, unknown> {
+): void {
   body.model = matched.upstreamModel;
   c.set("clientFacingModel", matched.clientModel);
   console.log(
     `[model-source] agent=${agent} source=${matched.sourceName} group=${matched.groupId} format=${matched.format} kind=${matched.resolution.kind} model=${matched.upstreamModel}`,
   );
-  return {
-    model_source: matched.sourceName,
-    model_source_group_id: matched.groupId,
-    source_type: matched.sourceType,
-    upstream_model: matched.upstreamModel,
-    client_model: matched.clientModel,
-  };
 }
 
 /** Error response in the envelope of the calling runner. */

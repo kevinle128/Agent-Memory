@@ -158,49 +158,6 @@ export interface RateLimitConfig {
   qpm: number;
 }
 
-/**
- * Langfuse LLM observability configuration.
- *
- * 通过 Langfuse 官方 SDK 上报。一个 trace = 一个 turn（一次用户输入），
- * 同一 turn 内的工具循环请求归并到同一个 trace 下的多个 generation。
- */
-export interface LangfuseConfig {
-  enabled: boolean;
-  /** Langfuse 实例 base URL，例如 http://localhost:3000。 */
-  host: string;
-  /** Langfuse public key（pk-lf-...）。 */
-  publicKey: string;
-  /** Langfuse secret key（sk-lf-...）。 */
-  secretKey: string;
-  /**
-   * Debug 模式：只额外写入"请求指纹"类 metadata（body 顶层字段、tools 摘要、
-   * cache_control 位置、白名单 header、流式 tool_use 计数），用于排查请求分类
-   * （Fork vs SideQuery vs Main）、客户端逆向。
-   *
-   * 不影响 generation 的 input / output：无论 debug 与否，所有 runner 都上报完整
-   * 原生请求与完整原生回复（见 common/langfuse-payload.ts）。默认关闭。
-   */
-  debug?: boolean;
-
-  // ── 批量上报调优（防高并发丢 span）──
-
-  /**
-   * 内存队列最大深度（超出即丢弃）。
-   * 映射 OTel BatchSpanProcessor 的 maxQueueSize。默认 8192。
-   */
-  maxQueueSize: number;
-  /**
-   * 每批导出的最大 span 数。
-   * 映射 LangfuseSpanProcessor 的 flushAt / OTel maxExportBatchSize。默认 256。
-   */
-  flushAt: number;
-  /**
-   * 定时 flush 间隔（秒）。
-   * 映射 LangfuseSpanProcessor 的 flushInterval / OTel scheduledDelayMillis。默认 2。
-   */
-  flushInterval: number;
-}
-
 /** Session initialization configuration. */
 export interface SessionInitConfig {
   enabled: boolean;
@@ -644,7 +601,6 @@ export interface ProxyConfig {
     /** When true, forked request_log traces/spans do not store message content. */
     stripRequestLogContent: boolean;
   };
-  langfuse: LangfuseConfig;
   clickhouse: {
     enabled: boolean;
     url: string;         // ClickHouse HTTP endpoint
@@ -764,7 +720,7 @@ export interface ProxyConfig {
    * 启用后，每个 trace + span 以 JSONL 行写入本地文件（按日期分文件），
    * 可配合 crontab 定时压缩上传到 COS/S3 归档存储。
    *
-   * 默认关闭。启用后不影响 Opik / Langfuse 等远程上报链路。
+   * 默认关闭。启用后不影响 Opik 等远程上报链路。
    */
   traceArchive: TraceArchiveConfig;
 }
@@ -1131,16 +1087,6 @@ export interface RawYamlConfig {
     table?: string;
     cacheTtlMs?: number;
     maxNameLength?: number;
-  };
-  langfuse?: {
-    enabled?: boolean;
-    host?: string;
-    publicKey?: string;
-    secretKey?: string;
-    debug?: boolean;
-    maxQueueSize?: number;
-    flushAt?: number;
-    flushInterval?: number;
   };
   creditReport?: { url?: string; timeoutMs?: number };
   creditPricing?: {

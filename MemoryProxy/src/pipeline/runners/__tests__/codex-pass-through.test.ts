@@ -362,7 +362,7 @@ describe("codex request through the pool", () => {
     it("keeps nothing for a request without a real session id", async () => {
       const args = (freezeSessionId: string | null): CodexInjectionTextArgs => ({
         config: makeConfig(), sessionInfo: { team_id: "t", agent_id: "a" }, agentDetail: null, taskDetail: null, traceId: "t", keyId: "k",
-        modelId: "m", isStream: true, agentSource: "codex", userId: "u", spaceId: "s", sessionKey: "k:trace", turnSeq: 0,
+        modelId: "m", isStream: true, agentSource: "codex", userId: "u", spaceId: "s", sessionKey: "k:trace",
         requestPath: "/codex/s/responses", callerUserKey: null, freezeSessionId,
       });
       injection.text = "FIRST";

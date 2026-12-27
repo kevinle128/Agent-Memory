@@ -434,23 +434,6 @@ opik:
   # stripRequestLogContent: false  # true = fork 出的 request_log trace 不记录消息内容（节省存储）
 
 
-# ── Langfuse LLM 可观测（官方 SDK 上报） ──────────────────────────────────────
-# 一个 trace = 一个 turn（一次用户输入），同一 turn 内的工具循环请求归到同一个
-# trace 下的多个 generation。上报内容含：模型/延时/token 用量/缓存命中/成本。
-langfuse:
-  enabled: false           # 是否启用 Langfuse 上报
-  host: ""                 # Langfuse 实例 base URL，例如 http://localhost:3000
-                           #   OTLP 模式：填 OTLP endpoint
-  publicKey: ""            # Langfuse public key（pk-lf-...）；OTLP 模式：填 token
-  secretKey: ""            # Langfuse secret key（sk-lf-...）；OTLP 模式：留空
-  # 对话 generation（Anthropic / OpenAI chat / Codex / WorkBuddy / 系统用户直通）上报
-  # 实际发往上游的完整原生请求（system / messages 原生 content block / tools / 请求参数）
-  # 与完整原生回复（text / thinking / tool_use / stop_reason）。凭据类字段（body 顶层 key、
-  # MCP token、tool headers）以 "[redacted]" 替换；HTTP 请求头不进入 input / output。
-  # debug 只控制额外的"请求指纹"metadata（含白名单请求头，凭据类请求头值为 "[redacted]"）。
-  debug: false             # true = 额外写入请求指纹 metadata（排障用）
-
-
 # ── ClickHouse 用量上报 ──────────────────────────────────────────────────────
 # 按 turn 记录每个用户的 token 消耗，支持按 model / user / session 维度查询。
 # 表结构含：timestamp / model_id / key_id(用户) / session_key + turn_seq(turn) /
@@ -988,7 +971,7 @@ hookGate:
 # 文件名格式：<hostname>-<YYYY-MM-DD>.jsonl
 # 可配合 crontab 脚本定时压缩上传到 COS/S3 归档存储。
 #
-# 此归档链路独立于 Opik / Langfuse 远程上报：即使远程上报关闭，本地归档仍可独立工作。
+# 此归档链路独立于 Opik 远程上报：即使远程上报关闭，本地归档仍可独立工作。
 # 默认关闭，对性能无影响。
 traceArchive:
   enabled: false                   # true = 启用本地 JSONL trace 归档；false = 关闭（默认）

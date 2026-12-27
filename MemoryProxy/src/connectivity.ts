@@ -33,11 +33,6 @@ export async function checkConnectivity(config: ProxyConfig): Promise<void> {
     probes["opik"] = probe(`${config.opik.url.replace(/\/+$/, "")}/is-alive/ping`);
   }
 
-  // Langfuse
-  if (config.langfuse.enabled && config.langfuse.host) {
-    probes["langfuse"] = probe(`${config.langfuse.host.replace(/\/+$/, "")}/api/public/health`);
-  }
-
   // Auth
   if (config.auth.enabled && config.auth.url) {
     probes["auth"] = probe(config.auth.url);

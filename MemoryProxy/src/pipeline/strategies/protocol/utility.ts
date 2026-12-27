@@ -6,7 +6,7 @@
  * blueprint-review §7.1 从 "auxiliary" 消歧改名 "utility"。
  *
  * 有 auth + systemUser + credit report; 无 session-init / injection / model gate /
- * opik / langfuse trace。原样透传 body。
+ * opik trace。原样透传 body。
  */
 
 import type {

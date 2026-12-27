@@ -1719,7 +1719,7 @@ export async function handleExtract(body: unknown, auth: V2AuthContext, requestI
     } catch { /* noop */ }
 
     // trace.report 后端 span：跟 create/update/patch/delete 对齐；task_id 是 anchor，
-    // clickhouse / langfuse 里按 task_id 就能拉到 worker 侧 skill.worker.task_done。
+    // clickhouse 里按 task_id 就能拉到 worker 侧 skill.worker.task_done。
     try {
       trace.report("skill.extract", {
         task_id: res.taskId,

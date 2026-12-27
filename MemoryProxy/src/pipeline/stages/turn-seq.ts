@@ -2,25 +2,9 @@
  * stages/turn-seq.ts — 会话级权威 turnSeq 的唯一来源。
  *
  * 背景:
- *   一个 turn = 一次用户输入, 一个 turn = 一条 Langfuse trace。要让该 turn
- *   内的 injection span / mem-command span / LLM generation 挂到同一 trace,
- *   它们必须用同一个权威 turnSeq (`LangfuseInjectionObserver` 和
- *   `langfuseReportGeneration` 都用 `(sessionKey, turnSeq)` 派生 traceId)。
- *
- *   现状问题 (治理前):
- *     - codex/workbuddy: lf 在 runner 入口构造, injection 直接复用 — OK
- *     - CC/openai-chat:  injection stage 用 stateless `countHumanTurns`, lf
- *                        构造走 `resolveMonotonicTurnSeq` (Redis Lua), 开 Redis
- *                        + 客户端历史截断场景下 (turnSeq.ts:19-20 注释提到的
- *                        "97 → 1" compaction) 两值分家 → 本轮 injection span
- *                        挂到幽灵 trace。
- *     - mem-command intercept: CC/openai-chat 没传 langfuseCtx, 走 inline
- *                        countHumanTurns, 同款漂移。
- *
- *   治理方向:
- *     在 runner 入口把权威 turnSeq 一次算清楚(含 Redis Lua), 之后
- *     mem-command / injection / lf 构造 全部复用, 保证一个 turn 的所有
- *     observation 挂到同一条 Langfuse trace。
+ *   一个 turn = 一次用户输入。runner 入口把权威 turnSeq 一次算清楚(含 Redis
+ *   Lua), 之后的 stage 复用它。开 Redis + 客户端历史截断场景下, stateless
+ *   `countHumanTurns` 会回退, 与单调值分家。
  *
  * 行为:
  *   = `resolveMonotonicTurnSeq(countHumanTurns(messages, protocol))`
@@ -32,10 +16,8 @@
  *   各自独立车道)。openai-chat 默认走 "main"。
  *
  * 为什么单起一个 stage 文件:
- *   `stageBuildLangfuseTurnContext` 内部已有同款逻辑, 但它绑定了 `target`
- *   (traceName 要 target.model)。runner 入口 target 还没解析, 不能在那里
- *   构造完整 lf, 但 **turnSeq 本身**可以提前算 — 这里就是把 turnSeq 的
- *   resolve 环节单独暴露, 不改 stageBuildLangfuseTurnContext 的签名也能复用。
+ *   `stageResolveTurnContext` 内部有同款逻辑, 但它需要已解析的 `target`。
+ *   runner 入口还没有 target, **turnSeq 本身**可以提前算。
  */
 
 import type { ProxyConfig } from "../../types.js";

@@ -154,7 +154,7 @@ export interface Pipeline {
 export interface PipelineIds {
   /** Short `[xxxxxxxx]` tag used by the console pipeline lines. */
   requestId: string;
-  /** Full internal trace id — the same value Opik / Langfuse traces use. */
+  /** Full internal trace id — the same value Opik traces use. */
   traceId: string;
   /** Upstream `x-request-id`; empty until the upstream responds. */
   upstreamRequestId: string;

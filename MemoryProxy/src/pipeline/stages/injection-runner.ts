@@ -9,7 +9,6 @@
  */
 
 import type { ProxyConfig } from "../../types.js";
-import { countHumanTurns } from "../../turnSeq.js";
 import type { AssetCapabilityFlags } from "../../injection/types.js";
 
 export interface InjectionRunnerInput {
@@ -18,7 +17,6 @@ export interface InjectionRunnerInput {
   config: ProxyConfig;
   body: Record<string, unknown>;
   protocol: "openai" | "anthropic";
-  /** 主 pipeline turnSeq (未 monotonic 化, injection 只用 stateless 数) */
   messages: unknown[];
   traceId: string;
   keyId: string;
@@ -41,21 +39,6 @@ export interface InjectionRunnerInput {
   projectName?: string;
   /** anthropic 独有: fork 请求 readOnly=true 不触发 self-heal */
   readOnly?: boolean;
-  /**
-   * 权威 turnSeq 覆写。传入时跳过内部 countHumanTurns, 直接用该值作为注入
-   * span 的 metadata.turnSeq → LangfuseInjectionObserver 以此派生 traceId。
-   *
-   * 治理背景 (见 stages/turn-seq.ts):
-   *   未传时走 stateless countHumanTurns, 跟 lf 构造里的 resolveMonotonicTurnSeq
-   *   在 compaction 场景会分家 (本轮 injection span 挂到幽灵 trace)。
-   *   runner 若已在入口调 stageResolveTurnSeq 算出权威值, 把它传进来保证
-   *   injection 与 LLM generation 共享同一 Langfuse trace。
-   *
-   * 未传时行为与现状完全一致, 老 caller 不需要改动。
-   */
-  turnSeqOverride?: number;
-  /** Turn trace scope (`turnTraceScope()`) for the injection spans' trace id. */
-  turnTraceScope?: string;
 }
 
 export interface InjectionRunnerResult {
@@ -77,11 +60,6 @@ export async function stageInjectionRunner(
   }
 
   try {
-    // 优先用 caller 传入的权威 turnSeq (stageResolveTurnSeq 预算的 Redis
-    // 单调值), 否则 fallback 到 stateless countHumanTurns — 与现状等价。
-    const injectionTurnSeq = input.turnSeqOverride !== undefined
-      ? input.turnSeqOverride
-      : countHumanTurns(messages, protocol);
     const { getInjectionPipeline } = await import("../../injection/index.js");
     const pipeline = getInjectionPipeline(config);
     const injectedBody = await pipeline.process(body, {
@@ -94,8 +72,6 @@ export async function stageInjectionRunner(
       userId: input.userId || "anonymous",
       spaceId: input.spaceId,
       sessionKey: input.sessionKey,
-      turnSeq: injectionTurnSeq,
-      turnTraceScope: input.turnTraceScope,
       requestPath: input.requestPath,
       custom: input.sessionInfo
         ? {

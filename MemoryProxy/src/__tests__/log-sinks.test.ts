@@ -5,8 +5,6 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { buildClickHouseRow, buildFailedReportRawRow, buildRawUsageRow } from "../clickhouse.js";
-import { DEFAULT_CONFIG } from "../config.js";
-import { initLangfuse, langfuseReportFailure } from "../langfuse.js";
 import { createPipeline, writeLog } from "../logger.js";
 import { CoreKnowledgeClient } from "../knowledge/core-client.js";
 import { MetadataClient } from "../meta/client.js";
@@ -23,16 +21,6 @@ import { redactLogError, redactLogText } from "../report/redact-log-text.js";
 import { initLogger, log } from "../report/log.js";
 import { installFetch, makeApp, makeConfig, resetPoolState } from "../subscription-pool/__tests__/test-harness.js";
 
-const observations: unknown[] = [];
-vi.mock("@langfuse/tracing", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@langfuse/tracing")>()),
-  startObservation: (...args: unknown[]) => {
-    observations.push(args);
-    return { otelSpan: { setAttribute: () => {} }, end: () => {} };
-  },
-}));
-vi.mock("@langfuse/otel", () => ({ LangfuseSpanProcessor: class {} }));
-vi.mock("@opentelemetry/sdk-node", () => ({ NodeSDK: class { start() {} async shutdown() {} } }));
 vi.mock("../auth.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../auth.js")>()),
   verifyUserKey: async () => ({ userId: "usr-1", rejected: false }),
@@ -84,12 +72,10 @@ const clean = (text: string): boolean => !text.includes(S.slice(0, 6)) && !text.
 
 const dir = mkdtempSync(path.join(tmpdir(), "proxy-log-sink-"));
 initLogger({ level: "debug", backend: "console", filePath: path.join(dir, "file"), rotate: { maxSizeBytes: 0, backupLimit: 1 } } as never);
-await initLangfuse({ ...DEFAULT_CONFIG, langfuse: { ...DEFAULT_CONFIG.langfuse, enabled: true, publicKey: "p", secretKey: "s", host: "http://lf.test" } });
 
 let out: string[];
 beforeEach(() => {
   out = [];
-  observations.length = 0;
   resetPoolState();
   for (const method of ["log", "info", "warn", "error", "debug"] as const) {
     vi.spyOn(console, method).mockImplementation((...args: unknown[]) => { out.push(args.map(String).join(" ")); });
@@ -116,14 +102,10 @@ const SINKS: Array<[string, (text: string) => void]> = [
     timestamp: new Date().toISOString(), event: "usage", modelId: "m", keyId: "k", sessionKey: "s",
     upstreamUrl: "http://up.test/v1", stream: false, usage: { error: true, status: 401, body: text },
   } as never)],
-  ["trace report", (text) => langfuseReportFailure({
-    lf: { traceId: "0".repeat(32), turnSeq: 0, traceName: "t", userId: "u", sessionId: "s", tags: [], routeTags: [], userQuery: "" } as never,
-    model: "m", startTime: new Date().toISOString(), endTime: new Date().toISOString(), input: [], status: 401, statusMessage: text,
-  })],
 ];
 
 describe.each(SINKS)("%s", (name, write) => {
-  const written = async () => out.join("") + JSON.stringify(observations) + (name === "usage record" || name === "log facade" ? await files() : "");
+  const written = async () => out.join("") + (name === "usage record" || name === "log facade" ? await files() : "");
   it.each(FORMS)("removes a secret: %s", async (_form, text) => {
     write(text);
     const line = await written();
@@ -136,7 +118,6 @@ describe("a line with no secret", () => {
   it("stays complete", () => {
     for (const [, write] of SINKS) write(KEPT);
     expect(out.join("")).toContain(KEPT);
-    expect(JSON.stringify(observations)).toContain(KEPT);
   });
 });
 
@@ -146,7 +127,7 @@ describe("an error answer of a model provider", () => {
   it.each([
     ["/claude-code/default/v1/messages", true], ["/claude-code/default/v1/messages", false],
     ["/codebuddy/default/v1/chat/completions", true], ["/codebuddy/default/v1/chat/completions", false],
-  ])("is clean in the log and the trace, and unchanged for the client: %s, stream %s", async (route, stream) => {
+  ])("is clean in the log, and unchanged for the client: %s, stream %s", async (route, stream) => {
     installFetch(() => new Response(answer, { status: 401, headers: { "content-type": "application/json" } }));
     const res = await makeApp(config()).request(route, {
       method: "POST",
@@ -155,9 +136,8 @@ describe("an error answer of a model provider", () => {
     });
     expect(res.status).toBe(401);
     expect(await res.text()).toBe(answer);
-    await vi.waitFor(() => expect(observations.length).toBeGreaterThan(0));
-    expect(out.join("")).toContain("UPSTREAM_4xx");
-    expect(clean(out.join("") + JSON.stringify(observations) + await files())).toBe(true);
+    await vi.waitFor(() => expect(out.join("")).toContain("UPSTREAM_4xx"));
+    expect(clean(out.join("") + await files())).toBe(true);
   });
 });
 
@@ -196,8 +176,8 @@ const across = (cut: number): string => `${"x".repeat(cut - 9)} sk-${S} tail`;
 const noStart = (text: string): boolean => !text.includes(S.slice(0, 4));
 
 describe("a text that is cut for a log", () => {
-  const written = async () => out.join("") + JSON.stringify(observations) + await files();
-  const seen = async (part: string) => { await vi.waitFor(() => expect(out.join("") + JSON.stringify(observations)).toContain(part)); return written(); };
+  const written = async () => out.join("") + await files();
+  const seen = async (part: string) => { await vi.waitFor(() => expect(out.join("")).toContain(part)); return written(); };
 
   it.each([
     ["/claude-code/default/v1/messages", true], ["/claude-code/default/v1/messages", false],
@@ -205,7 +185,7 @@ describe("a text that is cut for a log", () => {
     ["/codex/default/v1/responses", true],
   ])("leaves no start of a key in an error answer: %s, stream %s", async (route, stream) => {
     for (const cut of [500, 1000]) {
-      observations.length = 0;
+      out.length = 0;
       installFetch(() => new Response(across(cut), { status: 401 }));
       const res = await makeApp(config()).request(route, {
         method: "POST",
@@ -213,7 +193,7 @@ describe("a text that is cut for a log", () => {
         body: JSON.stringify({ model: "m", stream, max_tokens: 1, messages: [{ role: "user", content: "hi" }], input: "hi" }),
       });
       expect(await res.text()).toBe(across(cut));
-      await vi.waitFor(() => expect(observations.length).toBeGreaterThan(0));
+      await vi.waitFor(() => expect(out.join("")).toContain("status=401"));
       expect(noStart(await written())).toBe(true);
     }
   });
