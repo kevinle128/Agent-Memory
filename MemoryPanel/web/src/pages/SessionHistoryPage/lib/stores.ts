@@ -40,7 +40,7 @@ export interface SessionApi {
   used(teamId: string, key: SessionKey): Promise<InjectionPage>;
 }
 
-function observable<S>(initial: S) {
+export function observable<S>(initial: S) {
   let state = initial;
   const listeners = new Set<() => void>();
   return {

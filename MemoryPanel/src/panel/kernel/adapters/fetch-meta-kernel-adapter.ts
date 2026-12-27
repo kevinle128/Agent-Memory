@@ -6,8 +6,8 @@ import { toKernelCredentials, type MetaCallContext } from '../types.js';
 // 只有 auth/verify 走"无 user-key"路径：它的 user_key 放 body，不放 Header。
 // user/create(-with-key) 已改回要求 system_admin，建号时传实例 admin user_key。
 const OMIT_USER_KEY_ACTIONS = new Set(['auth/verify']);
-// Actions whose request or response body carries a user key, an upstream API key, a webhook signing secret
-// or a one-time sign-in code. The transport must not log their bodies, not even a masked prefix.
+// Actions whose request or response body carries a user key, an upstream API key, a webhook signing secret,
+// a Langfuse secret key or a one-time sign-in code. The transport must not log their bodies, not even a masked prefix.
 const SECRET_BODY_ACTIONS = new Set([
   'auth/verify',
   'user/create',
@@ -21,6 +21,8 @@ const SECRET_BODY_ACTIONS = new Set([
   'instance-upstream/decision/create',
   'instance-upstream/decision/update',
   'webhook/register',
+  'team-langfuse/test',
+  'team-langfuse/save',
   'subscription-pool/account/oauth-start',
   'subscription-pool/account/oauth-complete',
 ]);

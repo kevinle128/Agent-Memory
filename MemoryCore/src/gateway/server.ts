@@ -137,6 +137,7 @@ import { makeMemoryGenerationLogRouteTable } from "./memory-generation-log-handl
 import { makePersonaRegenerateRouteTable, type PersonaRegenerateDeps } from "./persona-regenerate-handlers.js";
 import { makeLlmCallRouteTable } from "./llm-call-handlers.js";
 import { makeSessionHistoryRouteTable } from "./session-history-handlers.js";
+import type { SessionRawCallDeps } from "./session-history-raw-handlers.js";
 import { makeSkillLoadRouteTable } from "./skill-load-handlers.js";
 import { SYNCED_ORIGIN } from "../core/skill/types.js";
 import { makeSkillSyncRouteTable } from "./skill-sync-handlers.js";
@@ -984,8 +985,11 @@ export class TdaiGateway {
       now: Date.now,
       log: this.logger,
       buffer,
-      // The history goes to Langfuse as it was received; it needs no L0 and no session default. Off without host and keys.
-      langfuse: createLangfuseSender(this.config.observability.langfuse) ?? undefined,
+      // The history of a team goes to the Langfuse that the team connected, as it was received. No other turn is sent.
+      langfuseTeams: async () => (await (await this.ensureMetadataService(instanceId)).listEnabledTeamLangfuse()).flatMap((row) => {
+        const sender = createLangfuseSender({ enabled: true, host: row.host, publicKey: row.public_key, secretKey: row.secret_key });
+        return sender ? [{ teamId: row.team_id, sender }] : [];
+      }),
     });
     capture.startRetention();
     this.deviceCapture = capture;
@@ -1501,7 +1505,11 @@ export class TdaiGateway {
           }
         },
       };
-      const mergedDeps = Object.assign({}, v2Deps, skillDeps, personaDeps, { getSkillReader: () => this.skillReader, getSkillLoadStore: () => this.deviceCaptureStore });
+      const rawCallDeps: SessionRawCallDeps = {
+        getTeamLangfuse: async (instanceId, teamId) => (await this.ensureMetadataService(instanceId)).teamLangfuseConnection(teamId),
+        getCaptureStore: () => this.deviceCaptureStore,
+      };
+      const mergedDeps = Object.assign({}, v2Deps, skillDeps, personaDeps, rawCallDeps, { getSkillReader: () => this.skillReader, getSkillLoadStore: () => this.deviceCaptureStore });
 
       // Merge management-plane extra route tables.
       const extraRoutes = {

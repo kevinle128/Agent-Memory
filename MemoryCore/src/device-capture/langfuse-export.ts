@@ -46,7 +46,7 @@ export function createLangfuseSender(cfg: LangfuseSettings, fetchImpl: typeof fe
   /** The outcome when Langfuse is down, or nothing when it is up. */
   const down = async (): Promise<SendOutcome | undefined> => {
     try {
-      const res = await fetchImpl(`${host}/api/public/health`, { signal: AbortSignal.timeout(healthTimeoutMs) });
+      const res = await fetchImpl(`${host}/api/public/health`, { redirect: "manual", signal: AbortSignal.timeout(healthTimeoutMs) });
       await res.body?.cancel().catch(() => undefined);
       return res.status === 200 ? undefined : { outcome: "down", status: res.status };
     } catch (e) {
@@ -61,6 +61,8 @@ export function createLangfuseSender(cfg: LangfuseSettings, fetchImpl: typeof fe
       try {
         const res = await fetchImpl(url, {
           method: "POST",
+          // A team admin chooses the address, so a turn and its keys go there and nowhere else.
+          redirect: "manual",
           headers: {
             "content-type": "application/json",
             "content-encoding": "gzip",

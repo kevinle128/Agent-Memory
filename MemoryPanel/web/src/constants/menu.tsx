@@ -35,7 +35,8 @@ export type CorePageId =
   | 'api_keys'
   | 'subscription_pool'
   | 'model_provider'
-  | 'analytics';
+  | 'analytics'
+  | 'langfuse';
 
 /** Core pages and the pages that extensions add. */
 export type PageId = CorePageId | ExtPageId;
@@ -68,6 +69,7 @@ function corePageMeta(t: TFunction): Record<CorePageId, PageMeta> {
   return {
     workbench_board: entry('workbench_board', 'workbench', 0, true),
     analytics: entry('analytics', 'observability', 0),
+    langfuse: entry('langfuse', 'observability', 1),
     wiki: entry('wiki', 'assets', 2),
     code: entry('code', 'assets', 3),
     chat_memory: entry('chat_memory', 'assets', 5),
@@ -96,6 +98,7 @@ export const CORE_PAGE_PATHS: Record<CorePageId, string> = {
   session_history: '/session-history',
   processing_history: '/processing-history',
   analytics: '/analytics',
+  langfuse: '/langfuse',
   team_members: '/team/members',
   team_agents: '/team/agents',
   api_keys: '/team/api-keys',
@@ -115,6 +118,11 @@ export const ITEM_ICON: Record<CorePageId, JSX.Element> = {
       <rect x="6" y="10" width="3" height="6" rx="0.8" />
       <rect x="10.5" y="6" width="3" height="10" rx="0.8" />
       <rect x="15" y="13" width="3" height="3" rx="0.8" />
+    </svg>
+  ),
+  langfuse: (
+    <svg width={16} height={16} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M9 7H7a5 5 0 0 0 0 10h2M15 7h2a5 5 0 0 1 0 10h-2M8 12h8" />
     </svg>
   ),
   team_members: <UserIcon size={16} />,

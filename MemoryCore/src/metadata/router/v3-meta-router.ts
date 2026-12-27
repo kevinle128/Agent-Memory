@@ -475,6 +475,11 @@ const routeTable: Record<string, Handler> = {
     return s.refreshSourceModels(d);
   }),
 
+  // Langfuse connection of a team (team admin or system admin)
+  [`${V3_PREFIX}/team-langfuse/get`]: bind(S.teamLangfuseGetSchema, async (d, c, s) => s.getTeamLangfuse(c, d.team_id)),
+  [`${V3_PREFIX}/team-langfuse/test`]: bind(S.teamLangfuseTestSchema, async (d, c, s) => s.testTeamLangfuse(c, d)),
+  [`${V3_PREFIX}/team-langfuse/save`]: bind(S.teamLangfuseSaveSchema, async (d, c, s) => s.saveTeamLangfuse(c, d)),
+
   // §6.D embedding provider/*
   [`${V3_PREFIX}/instance-upstream/embedding/get`]: bind(S.upstreamEmbeddingGetSchema, async (_d, c, s) => {
     s.assertCanManageUsers(c);
@@ -668,7 +673,15 @@ function mapErrorCode(code: string): number {
     case "SOURCE_NAME_TAKEN":
       return 409;
     case "SOURCE_DISABLED":
+    case "LANGFUSE_NOT_ENABLED":
       return 409;
+    case "LANGFUSE_ADDRESS_INVALID":
+    case "LANGFUSE_SECRET_REQUIRED":
+      return 400;
+    case "LANGFUSE_KEYS_REFUSED":
+      return 422;
+    case "LANGFUSE_UNREACHABLE":
+      return 503;
     case "PERMISSION_DENIED":
       return 403;
     case "AGENTS_OVERLAP":

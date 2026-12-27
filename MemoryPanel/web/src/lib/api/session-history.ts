@@ -197,6 +197,30 @@ export interface SessionMessagePage {
   total: number;
 }
 
+/** One model call of a session, as Langfuse keeps it. */
+export interface RawCall {
+  id: string;
+  trace_id: string;
+  started_at: string;
+  ended_at: string | null;
+  model: string | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+}
+
+export interface RawCallPage {
+  calls: RawCall[];
+  /** A page can be empty and still have a next one. */
+  next_cursor: string | null;
+}
+
+export interface RawCallDetail {
+  request: string;
+  response: string;
+  /** The export cut the call, so its middle is missing. */
+  cut: boolean;
+}
+
 const sessionBody = (teamId: string, key: SessionKey) => ({
   team_id: teamId,
   user_id: key.userId,
@@ -216,4 +240,8 @@ export const sessionHistoryApi = {
   get: (teamId: string, key: SessionKey) => call<SessionDetail>('get', sessionBody(teamId, key)),
   messages: (teamId: string, key: SessionKey, limit: number, offset: number) =>
     call<SessionMessagePage>('messages', { ...sessionBody(teamId, key), limit, offset }),
+  rawCalls: (teamId: string, key: SessionKey, cursor?: string) =>
+    call<RawCallPage>('raw-calls', { ...sessionBody(teamId, key), cursor }),
+  rawCall: (teamId: string, key: SessionKey, raw: RawCall) =>
+    call<RawCallDetail>('raw-call', { ...sessionBody(teamId, key), trace_id: raw.trace_id, id: raw.id }),
 };

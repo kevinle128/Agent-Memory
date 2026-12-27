@@ -11,9 +11,9 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LocalStateBackend } from "../core/state/local-backend.js";
 import { DeviceCaptureService, type CaptureBatch, type CaptureRow, type CaptureTurnMark } from "./service.js";
-import type { LangfuseSender, SendOutcome } from "./langfuse-export.js";
+import type { SendOutcome } from "./langfuse-export.js";
 import { DeviceCaptureStore } from "./store.js";
-import { captureFrame, claudeExchangeRows } from "./test-support.js";
+import { captureFrame, claudeExchangeRows, oneTeam } from "./test-support.js";
 
 const T0 = Date.parse("2026-12-09T04:00:00Z");
 const HOUR = 3_600_000;
@@ -83,14 +83,14 @@ function setup(over: Opts = {}) {
         },
         now: () => h.clock.now,
         log: { info: (m) => h.logs.push(m), warn: (m) => h.logs.push(m) },
-        langfuse: {
+        langfuseTeams: oneTeam({
           send: async (json) => {
             const turn = turnOfBody(json);
             const out = h.opts.langfuse?.(turn) ?? { outcome: "sent" as const };
             if (out.outcome === "sent") h.sent.push({ turn, json });
             return out;
           },
-        } satisfies LangfuseSender,
+        }),
       });
     },
     close(): void {

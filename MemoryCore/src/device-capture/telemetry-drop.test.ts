@@ -10,7 +10,7 @@ import { groupByExchange } from "./langfuse-trace.js";
 import { READ_ALL } from "./read-access.js";
 import { DeviceCaptureService, type CaptureBatch, type CaptureRow, type CaptureTurnMark, type L0Sink } from "./service.js";
 import { DeviceCaptureStore } from "./store.js";
-import { captureFrame, claudeExchangeRows, httpRequest, httpResponse } from "./test-support.js";
+import { captureFrame, claudeExchangeRows, httpRequest, httpResponse, oneTeam } from "./test-support.js";
 
 const T0 = Date.parse("2026-12-09T04:00:00Z");
 const A = { deviceId: "dev-a", userId: "user-a" };
@@ -34,7 +34,7 @@ function setup() {
     resolveIdentity: async () => ({ teamId: "team-1", identity: { teamId: "team-1", agentId: "agent-1", taskId: "default" }, reason: null }),
     now: () => T0,
     log: { info: () => undefined, warn: () => undefined },
-    langfuse: { send: async (json) => (sent.push(JSON.parse(json)), { outcome: "sent" }) },
+    langfuseTeams: oneTeam({ send: async (json) => (sent.push(JSON.parse(json)), { outcome: "sent" }) }),
   });
   const rows = () =>
     (store.connection().prepare("SELECT body FROM device_capture_rows ORDER BY seq").all() as { body: Uint8Array }[]).map((r) => JSON.parse(gunzipSync(r.body).toString("utf8")) as CaptureRow);

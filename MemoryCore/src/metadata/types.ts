@@ -1013,6 +1013,23 @@ export interface SupportedAgent {
  * 写入冲突:并发写入时 agents 重叠、group_id 缺失、version 不匹配等。
  * Store 层直接抛此错(不依赖 service 层的 MetadataError,避免反向依赖)。
  */
+// ── Langfuse connection of a team ──
+
+/** `secret_key` is stored as the other upstream keys are and is never returned by a public API. */
+export interface TeamLangfuseEntity {
+  team_id: string;
+  enabled: boolean;
+  host: string;
+  public_key: string;
+  secret_key: string;
+  project_name: string;
+  version: number;
+  updated_at: string;
+}
+
+/** With `expected_version`, the write happens only on that version of an existing row. */
+export type UpsertTeamLangfuseInput = Omit<TeamLangfuseEntity, "version" | "updated_at"> & { expected_version?: number };
+
 export class InstanceUpstreamWriteConflictError extends Error {
   constructor(
     public readonly reason: "agents_overlap" | "name_duplicate" | "group_not_found" | "group_type_mismatch" | "version_mismatch" | "default_already_exists" | "extraction_already_exists" | "embedding_already_exists" | "decision_already_exists" | "source_name_duplicate" | "team_required",

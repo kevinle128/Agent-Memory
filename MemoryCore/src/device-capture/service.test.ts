@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { DeviceCaptureService, type CaptureBatch, type CaptureRow, type CaptureTurnMark, type L0Sink } from "./service.js";
 import { DeviceCaptureStore, captureDbPath, type TurnRecord } from "./store.js";
 import type { LangfuseSender } from "./langfuse-export.js";
-import { RECALL, claudeSse, httpRequest, httpResponse, sse, wsFramesShared } from "./test-support.js";
+import { RECALL, claudeSse, httpRequest, httpResponse, sse, wsFramesShared, oneTeam } from "./test-support.js";
 import { resolveCaptureBodyLimits } from "../utils/env-config.js";
 import { buildProjectIdentity } from "./project-identity.js";
 import { READ_ALL } from "./read-access.js";
@@ -48,7 +48,7 @@ function setup(over: { identity?: (userId: string) => Promise<{ teamId: string; 
       return i ? { teamId: i.teamId, identity: i, reason: null } : { teamId: null, identity: null, reason: "no_team" };
     },
     afterL0: async (n) => void notified.push(n),
-    ...(over.langfuse ? { langfuse: over.langfuse } : {}),
+    ...(over.langfuse ? { langfuseTeams: oneTeam(over.langfuse) } : {}),
     now: () => clock.now,
     log: { info: (m) => logs.push(m), warn: (m) => logs.push(m) },
   });

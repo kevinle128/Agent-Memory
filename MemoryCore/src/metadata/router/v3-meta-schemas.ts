@@ -783,7 +783,21 @@ export const upstreamDecisionToggleSchema = z.object({
 });
 export const upstreamDecisionDeleteSchema = z.object({}).catchall(z.unknown());
 
+// ── Langfuse connection of a team ──
+
+const teamLangfuseFields = { team_id: z.string().min(1), host: z.string(), public_key: z.string().min(1), secret_key: z.string().optional() };
+
+export const teamLangfuseGetSchema = z.object({ team_id: z.string().min(1) });
+export const teamLangfuseTestSchema = z.object(teamLangfuseFields);
+export const teamLangfuseSaveSchema = z.discriminatedUnion("enabled", [
+  z.object({ ...teamLangfuseFields, enabled: z.literal(true), expected_version: z.number().int().nonnegative().optional() }),
+  z.object({ team_id: z.string().min(1), enabled: z.literal(false), expected_version: z.number().int().nonnegative().optional() }),
+]);
+
 export const V3_SCHEMAS = {
+  "/v3/meta/team-langfuse/get": teamLangfuseGetSchema,
+  "/v3/meta/team-langfuse/test": teamLangfuseTestSchema,
+  "/v3/meta/team-langfuse/save": teamLangfuseSaveSchema,
   "/v3/meta/user/create": userCreateSchema,
   "/v3/meta/user/create-with-key": userCreateWithKeySchema,
   "/v3/meta/user/get": userGetSchema,

@@ -54,6 +54,11 @@ export interface SessionHistoryListData {
   sessions: SessionHistoryItem[];
 }
 
+const rawSessionFields = { team_id: z.string().min(1), user_id: z.string().min(1), session_id: z.string().min(1) };
+
+export const sessionHistoryRawCallsRequestSchema = z.object({ ...rawSessionFields, cursor: z.string().optional() });
+export const sessionHistoryRawCallRequestSchema = z.object({ ...rawSessionFields, trace_id: z.string().min(1), id: z.string().min(1) });
+
 export const sessionHistoryGetRequestSchema = z.strictObject({
   team_id: scopeId,
   user_id: scopeId,

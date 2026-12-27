@@ -1,5 +1,8 @@
 /** Builders for the capture tests: what the recorder keeps of an exchange, byte for byte. */
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
 import type { RedisBinary } from "./capture-buffer.js";
+import type { LangfuseSender } from "./langfuse-export.js";
 import { brotliCompressSync, constants, createDeflateRaw, deflateRawSync, gzipSync } from "node:zlib";
 
 // ── builders: what the recorder keeps, byte for byte ─────────────────────────────────────────────
@@ -149,3 +152,37 @@ export class FakeRedis implements RedisBinary {
   }
   disconnect(): void {}
 }
+
+// ── a Langfuse server on this machine ────────────────────────────────────────────────────────────
+
+export interface FakeRequest {
+  method: string;
+  path: string;
+  query: URLSearchParams;
+  authorization: string;
+}
+
+/** `answer` writes the reply; a request that it does not end stays open. `requests` holds every request in order. */
+export async function fakeLangfuse(answer: (req: FakeRequest, res: ServerResponse) => void) {
+  const requests: FakeRequest[] = [];
+  const server = createServer((req: IncomingMessage, res) => {
+    const url = new URL(req.url ?? "/", "http://fake");
+    const seen = { method: req.method ?? "", path: url.pathname, query: url.searchParams, authorization: req.headers.authorization ?? "" };
+    requests.push(seen);
+    req.resume();
+    req.on("end", () => answer(seen, res));
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  return {
+    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    requests,
+    close: () => new Promise<void>((r) => (server.closeAllConnections(), server.close(() => r()))),
+  };
+}
+
+export function sendJson(res: ServerResponse, body: unknown, status = 200): void {
+  res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
+}
+
+/** The export of a harness with one team, `team-1`, on one sender. */
+export const oneTeam = (sender: LangfuseSender) => async () => [{ teamId: "team-1", sender }];

@@ -53,6 +53,8 @@ import type {
   UpsertTaskInput,
   UpsertTaskResult,
   WebhookRecord,
+  TeamLangfuseEntity,
+  UpsertTeamLangfuseInput,
   TaskSessionEntity,
   WebhookOutboxRow,
   ClaimedOutboxRow,
@@ -326,6 +328,9 @@ export class MongoMetadataStore implements IMetadataStore {
       this.ensureIndex("meta_task_sessions", { task_id: 1, started_at: -1 }),
       this.ensureIndex("meta_task_sessions", { team_id: 1, updated_at: -1 }),
       this.ensureIndex("meta_task_session_binds", { session_id: 1, user_id: 1, bound_from: 1 }),
+
+      // ── meta_team_langfuse ──
+      this.ensureIndex("meta_team_langfuse", { team_id: 1 }, { unique: true }),
 
       // ── meta_webhook_outbox ──
       this.ensureIndex("meta_webhook_outbox", { id: 1 }, { unique: true }),
@@ -1144,6 +1149,7 @@ export class MongoMetadataStore implements IMetadataStore {
           await this.col("meta_webhook_outbox").deleteMany({ webhook_id: { $in: hookIds } } as Document, { session });
         }
         await this.col("meta_webhooks").deleteMany({ team_id: { $in: ids } } as Document, { session });
+        await this.col("meta_team_langfuse").deleteMany({ team_id: { $in: ids } } as Document, { session });
         await this.col("meta_task_session_binds").deleteMany({ team_id: { $in: ids } } as Document, { session });
         await this.col("meta_task_sessions").deleteMany({ team_id: { $in: ids } } as Document, { session });
         await this.col("meta_assets").deleteMany({ team_id: { $in: ids } } as Document, { session });
@@ -1648,6 +1654,35 @@ export class MongoMetadataStore implements IMetadataStore {
       { session_id: sessionId } as Document,
       { ...PROJECT_NO_ID, session },
     ) as Promise<TaskSessionEntity | null>;
+  }
+
+  // ============================================================
+  // Langfuse connection of a team
+  // ============================================================
+  async getTeamLangfuse(teamId: string): Promise<TeamLangfuseEntity | null> {
+    return await this.col("meta_team_langfuse").findOne({ team_id: teamId } as Document, PROJECT_NO_ID) as TeamLangfuseEntity | null;
+  }
+
+  async upsertTeamLangfuse(input: UpsertTeamLangfuseInput): Promise<TeamLangfuseEntity> {
+    const conflict = () => new InstanceUpstreamWriteConflictError("version_mismatch", "the Langfuse connection was changed by someone else");
+    const { expected_version, ...fields } = input;
+    const current = await this.getTeamLangfuse(input.team_id);
+    if (expected_version !== undefined && expected_version !== current?.version) throw conflict();
+    const row: TeamLangfuseEntity = { ...fields, version: (current?.version ?? 0) + 1, updated_at: nowIso() };
+    const table = this.col("meta_team_langfuse");
+    try {
+      // The version in the filter refuses a write that another one passed; the unique index refuses a second first row.
+      if (!current) await table.insertOne({ ...row } as Document);
+      else if ((await table.replaceOne({ team_id: input.team_id, version: current.version } as Document, { ...row } as Document)).matchedCount === 0) throw conflict();
+    } catch (err) {
+      if (isDuplicateOnFields(err, ["team_id"])) throw conflict();
+      throw err;
+    }
+    return row;
+  }
+
+  async listEnabledTeamLangfuse(): Promise<TeamLangfuseEntity[]> {
+    return await this.col("meta_team_langfuse").find({ enabled: true } as Document, PROJECT_NO_ID).sort({ team_id: 1 }).toArray() as unknown as TeamLangfuseEntity[];
   }
 
   // ============================================================

@@ -132,6 +132,10 @@ export const META_ACTIONS = [
   // Plane workspace link and the webhook that carries session changes to it. System Admin only.
   'webhook/register',
   'webhook/delete',
+  // Langfuse connection of one team: a team admin or System Admin. Core enforces the role.
+  'team-langfuse/get',
+  'team-langfuse/test',
+  'team-langfuse/save',
 ] as const;
 
 export type MetaAction = (typeof META_ACTIONS)[number];

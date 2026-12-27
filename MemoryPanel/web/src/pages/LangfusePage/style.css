@@ -1,0 +1,24 @@
+._lf-page { padding: 4px 0 24px; }
+._lf-page h2, ._lf-page p { margin: 0; }
+._lf-title { margin-bottom: 16px; }
+._lf-title h2 { font-size: 20px; }
+._lf-mut { color: rgba(0, 0, 0, 0.6); }
+._lf-small { font-size: 12px; }
+._lf-block { display: block; }
+._lf-card { max-width: 680px; border: 1px solid #dce4eb; border-radius: 10px; background: #fff; }
+._lf-row { display: flex; align-items: center; gap: 14px; padding: 18px 20px; }
+._lf-row > div:first-child { flex: 1; min-width: 0; }
+._lf-status { display: inline-flex; flex: none; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 99px; background: #f3f5f7; color: #586775; font-size: 12px; font-weight: 600; }
+._lf-status::before { width: 7px; height: 7px; border-radius: 50%; background: currentColor; content: ''; }
+._lf-status._is-on { background: #e8f7ef; color: #087443; }
+._lf-fields { padding: 18px 20px; border-top: 1px solid #dce4eb; }
+._lf-fields .tea-form { width: 100%; margin-bottom: 18px; }
+._lf-result { margin: 0 20px 16px; padding: 10px 12px; border-radius: 6px; overflow-wrap: anywhere; }
+._lf-result._is-ok { background: #e8f7ef; color: #087443; }
+._lf-result._is-bad { background: #fef2f2; color: #991b1b; }
+._lf-foot { display: flex; align-items: center; justify-content: flex-end; gap: 12px; padding: 14px 20px; border-top: 1px solid #dce4eb; }
+@media (max-width: 600px) {
+  ._lf-row { flex-wrap: wrap; }
+  ._lf-row > div:first-child { flex-basis: 100%; }
+  ._lf-page .tea-btn, ._lf-page .tea-input { min-height: 44px; }
+}

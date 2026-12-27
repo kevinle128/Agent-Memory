@@ -459,3 +459,44 @@
     top: calc(50% - 8px);
   }
 }
+
+/* Raw model calls: one row for each call, request and response below it. */
+._sh-raw {
+  border-top: 1px solid #dfe4ea;
+}
+._sh-raw summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  padding: 11px 0;
+  cursor: pointer;
+}
+._sh-raw summary::before {
+  content: '›';
+}
+._sh-raw[open] > summary::before {
+  transform: rotate(90deg);
+}
+._sh-raw summary b {
+  flex: 1 1 12em;
+}
+._sh-raw-io {
+  padding: 0 0 16px 22px;
+}
+._sh-raw-io h4 {
+  margin: 10px 0 4px;
+  font-size: 12px;
+  text-transform: uppercase;
+  color: rgba(0, 0, 0, 0.6);
+}
+._sh-raw-io pre {
+  max-height: 320px;
+  overflow: auto;
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #f6f8fa;
+  font: 12px/1.5 ui-monospace, Menlo, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
