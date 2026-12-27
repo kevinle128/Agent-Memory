@@ -281,6 +281,21 @@ function rollBackJournal(Db: Sqlite, file: string): void {
 const nodeRequire = createRequire(import.meta.url);
 /** The stored bytes of a turn that one step of a read takes. */
 const READ_STEP_BYTES = 4 * 1024 * 1024;
+/** The size of a gzip body unpacked, from its last four bytes. */
+const unpackedSize = (gz: Uint8Array) => new DataView(gz.buffer, gz.byteOffset, gz.byteLength).getUint32(gz.byteLength - 4, true);
+
+/** A stored row without its body: the file that holds it, its number and stored size, and what groups it. */
+export interface ListedRow {
+  src: string;
+  seq: number;
+  bytes: number;
+  ex: string | null;
+  kind: string;
+}
+
+/** A listed row is not there any more: its turn was deleted, or it moved to the other file. */
+export class RowsGone extends Error {}
+
 const TURN = "device_id = ? AND stream_id = ? AND turn_id = ?";
 /** What a turn gets when its rows changed after it was built: every step runs again, and a build that read the older rows does not mark it done. */
 const REOPEN = "timeline_done = 0, l0_done = 0, langfuse_done = 0, langfuse_failed = 0, langfuse_tries = 0, langfuse_next_at = 0, rev = rev + 1, recorded = 1";
@@ -1768,30 +1783,68 @@ export class DeviceCaptureStore {
   }
 
   /**
+   * The next listed rows that fit a step, each with its stored body; a row over the size of a step is a step of its own.
+   * Null when one of them is gone.
+   */
+  private stepOf(t: TurnRecord, listed: ListedRow[], next: number, bodyOf: Map<string, StatementSync>): { src: string; body: Buffer }[] | null {
+    const bodies: { src: string; body: Buffer }[] = [];
+    for (let size = 0; next < listed.length && (bodies.length === 0 || size + listed[next]!.bytes <= READ_STEP_BYTES); next++) {
+      const { src, seq, bytes } = listed[next]!;
+      let get = bodyOf.get(src);
+      if (!get) bodyOf.set(src, (get = this.db.prepare(`SELECT body FROM ${src}.device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq = ?`)));
+      const row = get.get(t.deviceId, t.streamId, seq) as { body: Buffer } | undefined;
+      if (!row) return null;
+      bodies.push({ src, body: row.body });
+      size += bytes;
+    }
+    return bodies;
+  }
+
+  private open(b: { src: string; body: Buffer }): Promise<CaptureRow> {
+    return openRow((b.src === "main") === this.sessions, b.body);
+  }
+
+  /**
+   * The listed rows, one at a time, for a caller that keeps none of them. The stored bodies are read in steps, and no more of
+   * them are unpacked at once than a step holds unpacked (see `unpackedSize`). Throws
+   * `RowsGone` at a listed row that is gone.
+   */
+  async *readRows(t: TurnRecord, listed: ListedRow[]): AsyncGenerator<CaptureRow, void, void> {
+    const bodyOf = new Map<string, StatementSync>();
+    for (let next = 0; next < listed.length; ) {
+      if (next > 0) await new Promise<void>((r) => setImmediate(r));
+      const bodies = this.stepOf(t, listed, next, bodyOf);
+      if (!bodies) throw new RowsGone();
+      next += bodies.length;
+      for (let at = 0; at < bodies.length; ) {
+        let end = at + 1;
+        for (let size = unpackedSize(bodies[at]!.body); end < bodies.length; end++) {
+          size += unpackedSize(bodies[end]!.body);
+          if (size > READ_STEP_BYTES) break;
+        }
+        yield* await Promise.all(bodies.slice(at, end).map((b) => this.open(b)));
+        at = end;
+      }
+    }
+  }
+
+  /**
    * The rows that `list` names, in its order. `list` gives for each row `src`, the database that holds it (a fixed text of the
    * statement, never a value from outside), `seq` and the stored size. The bodies are then read by primary key in steps, and other
    * work of the process runs between two steps. A listed row that is gone means a turn was deleted meanwhile: the read begins
    * again, so a part of a turn is never returned.
    */
-  private async readInSteps(t: TurnRecord, list: string, args: (string | number | null)[]): Promise<CaptureRow[]> {
+  private async readInSteps(t: TurnRecord, list: () => ListedRow[]): Promise<CaptureRow[]> {
     read: for (;;) {
-      const listed = this.db.prepare(list).all(...args) as { src: string; seq: number; bytes: number }[];
+      const listed = list();
       const bodyOf = new Map<string, StatementSync>();
       const rows: CaptureRow[] = [];
       for (let next = 0; next < listed.length; ) {
         if (next > 0) await new Promise<void>((r) => setImmediate(r));
-        const bodies: { src: string; body: Buffer }[] = [];
-        // A row over the size of a step is a step of its own.
-        for (let size = 0; next < listed.length && (bodies.length === 0 || size + listed[next]!.bytes <= READ_STEP_BYTES); next++) {
-          const { src, seq, bytes } = listed[next]!;
-          let get = bodyOf.get(src);
-          if (!get) bodyOf.set(src, (get = this.db.prepare(`SELECT body FROM ${src}.device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq = ?`)));
-          const row = get.get(t.deviceId, t.streamId, seq) as { body: Buffer } | undefined;
-          if (!row) continue read;
-          bodies.push({ src, body: row.body });
-          size += bytes;
-        }
-        for (const row of await Promise.all(bodies.map((b) => openRow((b.src === "main") === this.sessions, b.body)))) rows.push(row);
+        const bodies = this.stepOf(t, listed, next, bodyOf);
+        if (!bodies) continue read;
+        next += bodies.length;
+        for (const row of await Promise.all(bodies.map((b) => this.open(b)))) rows.push(row);
       }
       return rows;
     }
@@ -1802,6 +1855,11 @@ export class DeviceCaptureStore {
    * the exchange, so a reply that ends after the next turn began stays with its request, and the next turn does not take it.
    */
   async rowsOfTurn(t: TurnRecord, startSeq: number): Promise<CaptureRow[]> {
+    return this.readInSteps(t, () => this.listRowsOfTurn(t, startSeq));
+  }
+
+  /** The rows of `rowsOfTurn` without their bodies. */
+  listRowsOfTurn(t: TurnRecord, startSeq: number): ListedRow[] {
     const parts: string[] = [];
     const args: (string | number | null)[] = [];
     // The rows of a turn can lie in both files, and a request in one with its reply in the other.
@@ -1810,14 +1868,14 @@ export class DeviceCaptureStore {
       const asked = this.files()
         .map((g) => `EXISTS (SELECT 1 FROM ${g}.device_capture_rows q INDEXED BY device_capture_rows_ex WHERE q.device_id = r.device_id AND q.stream_id = r.stream_id AND q.ex = r.ex AND q.kind = 'req' AND q.seq <= ?)`)
         .join(" OR ");
-      parts.push(`SELECT * FROM (${pids}SELECT '${f}' AS src, r.seq AS seq, length(r.body) AS bytes FROM ${from("r")}
+      parts.push(`SELECT * FROM (${pids}SELECT '${f}' AS src, r.seq AS seq, length(r.body) AS bytes, r.ex AS ex, r.kind AS kind FROM ${from("r")}
         WHERE r.device_id = ? AND r.stream_id = ? AND r.seq > ? AND r.seq <= ? AND ${where("r")}
           AND NOT (r.kind = 'res' AND (${asked})))`);
       args.push(...pidArgs, t.deviceId, t.streamId, startSeq, t.endSeq, key, ...this.files().map(() => startSeq));
       // The replies after the turn can lie in either file. One walk of this file's requests feeds the lookup of both, so a
       // large turn is not walked once more for each file.
       const late = this.files()
-        .map((g) => `SELECT '${g}' AS src, late.seq AS seq, length(late.body) AS bytes FROM requests
+        .map((g) => `SELECT '${g}' AS src, late.seq AS seq, length(late.body) AS bytes, late.ex AS ex, late.kind AS kind FROM requests
           CROSS JOIN ${g}.device_capture_rows late INDEXED BY device_capture_rows_ex ON late.device_id = ? AND late.stream_id = ? AND late.ex = requests.ex
           WHERE late.kind = 'res' AND late.seq > ?`)
         .join(" UNION ALL ");
@@ -1825,13 +1883,14 @@ export class DeviceCaptureStore {
         WHERE q.device_id = ? AND q.stream_id = ? AND q.kind = 'req' AND q.seq > ? AND q.seq <= ? AND ${where("q")}) ${late})`);
       args.push(...pidArgs, t.deviceId, t.streamId, startSeq, t.endSeq, key, ...this.files().flatMap(() => [t.deviceId, t.streamId, t.endSeq]));
     }
-    return this.readInSteps(t, this.oneRowEach(parts), args);
+    return this.db.prepare(this.oneRowEach(parts)).all(...args) as unknown as ListedRow[];
   }
 
-  /** The list of `readInSteps` over the files: one row for each number, the copy of the write file when both hold it. */
+  /** A list of rows over the files: one row for each number, the copy of the write file when both hold it. */
   private oneRowEach(parts: string[]): string {
     const all = parts.join(" UNION ALL ");
-    return this.attached ? `SELECT MIN(src) AS src, seq, bytes FROM (${all}) GROUP BY seq ORDER BY seq` : `SELECT src, seq, bytes FROM (${all}) ORDER BY seq`;
+    // With MIN(), SQLite takes the other columns from the row of that minimum.
+    return this.attached ? `SELECT MIN(src) AS src, seq, bytes, ex, kind FROM (${all}) GROUP BY seq ORDER BY seq` : `SELECT src, seq, bytes, ex, kind FROM (${all}) ORDER BY seq`;
   }
 
   /**
@@ -1839,12 +1898,17 @@ export class DeviceCaptureStore {
    * several turns needs its upgrade and its first frames to be read again: the deflate context runs from the first frame.
    */
   async rowsOfExchanges(t: TurnRecord, exchanges: string[], upToSeq: number): Promise<CaptureRow[]> {
+    return this.readInSteps(t, () => this.listRowsOfExchanges(t, exchanges, upToSeq));
+  }
+
+  /** The rows of `rowsOfExchanges` without their bodies. */
+  listRowsOfExchanges(t: TurnRecord, exchanges: string[], upToSeq: number): ListedRow[] {
     if (exchanges.length === 0 || upToSeq <= 0) return [];
     const marks = exchanges.map(() => "?").join(", ");
     const keyed = t.agentKey ? "agent_key = ?" : "agent_key IS NULL AND pid IS ?";
     // Without the hint SQLite walks the key's whole stream up to `upToSeq` to skip the ORDER BY sort.
-    const parts = this.files().map((f) => `SELECT '${f}' AS src, seq, length(body) AS bytes FROM ${f}.device_capture_rows INDEXED BY device_capture_rows_ex WHERE device_id = ? AND stream_id = ? AND seq <= ? AND ex IN (${marks}) AND ${keyed}`);
-    return this.readInSteps(t, this.oneRowEach(parts), this.files().flatMap(() => [t.deviceId, t.streamId, upToSeq, ...exchanges, t.agentKey ? t.agentKey : t.pid]));
+    const parts = this.files().map((f) => `SELECT '${f}' AS src, seq, length(body) AS bytes, ex, kind FROM ${f}.device_capture_rows INDEXED BY device_capture_rows_ex WHERE device_id = ? AND stream_id = ? AND seq <= ? AND ex IN (${marks}) AND ${keyed}`);
+    return this.db.prepare(this.oneRowEach(parts)).all(...this.files().flatMap(() => [t.deviceId, t.streamId, upToSeq, ...exchanges, t.agentKey ? t.agentKey : t.pid])) as unknown as ListedRow[];
   }
 
   /** Returns the `rev` of the completed turn. */

@@ -48,6 +48,8 @@ spec:
             - { name: TDAI_DATA_DIR, value: /data/tdai-memory }
             - { name: TDAI_GATEWAY_HOST, value: 0.0.0.0 }
             - { name: TDAI_GATEWAY_PORT, value: "8420" }
+            # Replaces the 1536 MB of the image: captured turns can be hundreds of MB, and all agents need this process.
+            - { name: NODE_OPTIONS, value: "--max-old-space-size=3072" }
             - name: TDAI_GATEWAY_API_KEY
               valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: MEMORY_CORE_GATEWAY_API_KEY } }
             - name: TDAI_LLM_BASE_URL
