@@ -25,6 +25,19 @@ export interface RawCallsState {
 
 export const callKey = (call: RawCall) => `${call.trace_id} ${call.id}`;
 
+/**
+ * Langfuse can give a call that was sent again two times, also on two pages: one row for each call, the copy that ended
+ * later, at the place of the first.
+ */
+function joinPages(rows: RawCall[], page: RawCall[]): RawCall[] {
+  const byKey = new Map<string, RawCall>();
+  for (const call of [...rows, ...page]) {
+    const kept = byKey.get(callKey(call));
+    if (!kept || (call.ended_at ?? '') > (kept.ended_at ?? '')) byKey.set(callKey(call), call);
+  }
+  return [...byKey.values()];
+}
+
 export function createRawCallsStore(api: RawCallsApi, errorText: (e: unknown) => string) {
   const store = observable<RawCallsState>({
     rows: [],
@@ -51,7 +64,7 @@ export function createRawCallsStore(api: RawCallsApi, errorText: (e: unknown) =>
         put({
           loading: false,
           loaded: true,
-          rows: [...store.getState().rows, ...page.calls],
+          rows: joinPages(store.getState().rows, page.calls),
           cursor: page.next_cursor || null,
         });
       } catch (e) {

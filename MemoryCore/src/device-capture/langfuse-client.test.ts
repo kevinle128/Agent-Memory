@@ -98,6 +98,26 @@ describe("the calls of a session", () => {
     });
   });
 
+  // Langfuse keeps both copies of an observation that was sent again until it merges its tables.
+  it("gives a call that was sent again once, at its first place, as the copy that ended later", async () => {
+    const early = { ...observation, endTime: "2026-12-26T01:00:01.000Z", usageDetails: {} };
+    const other = { id: "obs2", traceId: "trace1", startTime: "2026-12-26T00:00:00.000Z" };
+    for (const copies of [[early, other, observation], [observation, other, early]]) {
+      const s = await server((_req, res) => sendJson(res, { data: copies, meta: {} }));
+      const { calls } = await listCalls(s.cfg, { sessionId: "s", userId: "u", fromStartTime: "2026-12-20T00:00:00.000Z" });
+      expect(calls.map((c) => [c.id, c.ended_at, c.output_tokens])).toEqual([["obs1", observation.endTime, 7], ["obs2", other.startTime, 0]]);
+    }
+  });
+
+  it("reads the copy that ended later of a call that was sent again", async () => {
+    const early = { ...observation, endTime: "2026-12-26T01:00:01.000Z", input: "q", output: null };
+    const late = { ...observation, input: "q", output: "the late answer" };
+    for (const copies of [[early, late], [late, early]]) {
+      const s = await server((_req, res) => sendJson(res, { data: copies, meta: {} }));
+      expect(await readCall(s.cfg, { traceId: "trace1", id: "obs1" })).toMatchObject({ response: "the late answer" });
+    }
+  });
+
   it("has no next cursor on the last page", async () => {
     const s = await server((_req, res) => sendJson(res, { data: [], meta: {} }));
     expect(await listCalls(s.cfg, { sessionId: "s", userId: "u", fromStartTime: "2026-12-20T00:00:00.000Z" })).toEqual({ calls: [], cursor: null });
@@ -109,7 +129,7 @@ describe("the calls of a session", () => {
     const s = await server((_req, res) => sendJson(res, { data: [{ id: "obs1", traceId: "trace1", input: '{"a":1}', output: "data: x", metadata }], meta: {} }));
     expect(await readCall(s.cfg, { traceId: "trace1", id: "obs1" })).toEqual({ id: "obs1", traceId: "trace1", request: '{"a":1}', response: "data: x", cut: true });
     expect(Object.fromEntries(s.requests[0]!.query)).toEqual({
-      type: "GENERATION", fields: "core,io,metadata", traceId: "trace1", limit: "1",
+      type: "GENERATION", fields: "core,io,metadata", traceId: "trace1", limit: "2",
       filter: JSON.stringify([{ type: "string", column: "id", operator: "=", value: "obs1" }]),
     });
     metadata = {};
