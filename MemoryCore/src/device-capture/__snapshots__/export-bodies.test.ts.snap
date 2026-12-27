@@ -1,0 +1,313 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`the bodies of an export are the same bytes > a socket from an earlier turn with a shared deflate context, and a turn in which it says nothing 1`] = `
+[
+  {
+    "bytes": 1730,
+    "sha": "b82fe691c239853b3c46fa1492404d53eef4e37f875a5ad4ba23549e88accf76",
+  },
+  {
+    "bytes": 2466,
+    "sha": "a6bd68e85ddfc37560605ce8a9ab9487c04cf2cef54d82e3dedc8fcdeb36ab17",
+  },
+  {
+    "bytes": 1714,
+    "sha": "bbf59a469fbf1fe0465653f3606b1775327d51e6a1aa570f227184b2a104c69b",
+  },
+  {
+    "bytes": 1750,
+    "sha": "7880f3f5918458cea083aa38c21cc9d859fc412cdbee2c65f8934c9f07ddc44c",
+  },
+]
+`;
+
+exports[`the bodies of an export are the same bytes > a span of exactly the limit, and one of one byte more 1`] = `
+[
+  {
+    "bytes": 4194299,
+    "sha": "22a5aad37d92ce18951706bd40e8c1b61229aa7004adeb9e96017b5abd25d8fb",
+  },
+  {
+    "bytes": 4194299,
+    "sha": "dc64eb468f567ceba97de5791d326e9196d776bd9af6d2502a53b98bea4c287f",
+  },
+]
+`;
+
+exports[`the bodies of an export are the same bytes > a span of exactly the limit, and one of one byte more 2`] = `
+[
+  {
+    "bytes": 4194299,
+    "sha": "488f8f1afdc26bc98faf49606241a3170d3ea59d41d9e7d965fc4676c6944859",
+  },
+  {
+    "bytes": 4194299,
+    "sha": "98a77b5f92e34081c2bae6c4b9b6b4edf8ab6c96bbfe3e47583fece30c130a96",
+  },
+]
+`;
+
+exports[`the bodies of an export are the same bytes > a text whose start and end alone are over the limit, among many messages 1`] = `
+[
+  {
+    "bytes": 4194301,
+    "sha": "00c9caa149c9559ed115c9a7209f107a4b34ebc45e872a3b68f253fbdb108ced",
+  },
+  {
+    "bytes": 4194299,
+    "sha": "b74ba0decebbf12f3973211a526a71660ae5d231c091d38452905af4811dfb77",
+  },
+]
+`;
+
+exports[`the bodies of an export are the same bytes > an empty request body and a reply that is empty 1`] = `
+[
+  {
+    "bytes": 1579,
+    "sha": "3456a40ad187a581930298574f8257200f55a3e152a96e8353987923bad07f3c",
+  },
+]
+`;
+
+exports[`the bodies of an export are the same bytes > an input of 4192119 characters 1`] = `
+[
+  {
+    "bytes": 4192810,
+    "sha": "a7aaaf0717dede315c26bc1278cf290dab577dbd21891b4209ed7b783de68d20",
+  },
+  {
+    "bytes": 4193078,
+    "sha": "0a82d7ed52fa8dc91ed93ca14a8c2c24b2ef542408084bcbe8a06c6d2c3cd617",
+  },
+]
+`;
+
+exports[`the bodies of an export are the same bytes > an input of 4193419 characters 1`] = `
+[
+  {
+    "bytes": 4194110,
+    "sha": "84934a38788bbc8ec68e6cde4ee05dd262c5e6ec8316ec1b516d096e31c7b24f",
+  },
+  {
+    "bytes": 4194299,
+    "sha": "b0076e5b4c4585e40999982ee7a7aae87f5cb393507334a1558e85cc49fd4662",
+  },
+]
+`;
+
+exports[`the bodies of an export are the same bytes > an input of 4194119 characters 1`] = `
+[
+  {
+    "bytes": 4194299,
+    "sha": "605367123d152a81a7caa8e568c157a5aa33755b7269f42d30ecd2d98ba238ef",
+  },
+  {
+    "bytes": 4194299,
+    "sha": "9b2d31012e65304e62bb41ac1cf095e1919a49f55e7b159951324714be026ce5",
+  },
+]
+`;
+
+exports[`the bodies of an export are the same bytes > an input of 4194120 characters 1`] = `
+[
+  {
+    "bytes": 4194299,
+    "sha": "935658e9b037b6825e92d104dffd306bacfb65526d17de8deb8e4bfb436a333c",
+  },
+  {
+    "bytes": 4194299,
+    "sha": "2bd60264e614d8fd945acd72c1b278e07e537ecf7bb137d37c2fc8b30c3cb012",
+  },
+]
+`;
+
+exports[`the bodies of an export are the same bytes > an input of 4194121 characters 1`] = `
+[
+  {
+    "bytes": 4194299,
+    "sha": "cc253b355333453931b7a2ac8289a75abb9b6b2959be99540a7cf75495025325",
+  },
+  {
+    "bytes": 4194299,
+    "sha": "e646c607ba97be8c82b1ecdc1fad9e509a3d5d9fd66cbff1d4ab167222a653fe",
+  },
+]
+`;
+
+exports[`the bodies of an export are the same bytes > an input of 4194122 characters 1`] = `
+[
+  {
+    "bytes": 4194299,
+    "sha": "8bef3db08509d01e69c43ccb49c0fef2f2b16d57e9f431a3d7395845ebdf07c7",
+  },
+  {
+    "bytes": 4194299,
+    "sha": "b6eeee625b50ecb769703e61be13c6519aaeac1c132726734c0261046895c88b",
+  },
+]
+`;
+
+exports[`the bodies of an export are the same bytes > an input of 4199119 characters 1`] = `
+[
+  {
+    "bytes": 4194300,
+    "sha": "c7c1cee4313bb0b9471274d4e3de133a5b2c1db21900b530ca3690107fb11caa",
+  },
+  {
+    "bytes": 4194300,
+    "sha": "28f7740b91bccf963263926833efe477dd9bd0015f6b82f406354ece6bbd1ac9",
+  },
+]
+`;
+
+exports[`the bodies of an export are the same bytes > escapes at the cut, in one part and in an array of parts 1`] = `
+[
+  {
+    "bytes": 4194301,
+    "sha": "01fec2f69f52529e742aeb4629e2852c27cd477f986c4c210bb2ea3b49807b6c",
+  },
+  {
+    "bytes": 4194301,
+    "sha": "1b5a79cc27e0203f523489bf740d8fe6d34e67c13f7386625d34770d182c211d",
+  },
+  {
+    "bytes": 4194302,
+    "sha": "b4b371d55c9c7b45cbbdfccbaf67c6befedb3a1eaa7f4713a9566577eda946bf",
+  },
+  {
+    "bytes": 4194303,
+    "sha": "d4611478afb71eadca96f314b2e7be043b8a92b89cd7c433cef4319748e10bc2",
+  },
+]
+`;
+
+exports[`the bodies of an export are the same bytes > frame rows before message rows of one direction in one socket 1`] = `
+[
+  {
+    "bytes": 1819,
+    "sha": "1c344e53ec535e59790dfea804c29c57f2282d01726122ae2e194f5e1657dff1",
+  },
+]
+`;
+
+exports[`the bodies of an export are the same bytes > hidden, retry and truncated rows, a body that cannot be unpacked, and a reply after the end of the turn 1`] = `
+[
+  {
+    "bytes": 2882,
+    "sha": "5250bcda95fb4bd72abad09edbef26242331ecea2c10f65db8ab1a6b447088a2",
+  },
+]
+`;
+
+exports[`the bodies of an export are the same bytes > input and output over the limit, with characters of two halves at the cuts (shift 0) 1`] = `
+[
+  {
+    "bytes": 4194298,
+    "sha": "9913e03796d85d7a3d7ef136aa0b99728679ae8faff855470f4dfd5aa82d1d71",
+  },
+  {
+    "bytes": 4194302,
+    "sha": "ba338d023009441aee3cbee74f063c9c0ba35a92db3468a62cc4797b706dd4bf",
+  },
+]
+`;
+
+exports[`the bodies of an export are the same bytes > input and output over the limit, with characters of two halves at the cuts (shift 1) 1`] = `
+[
+  {
+    "bytes": 4194300,
+    "sha": "76fb2f44a399fd06b367adc53708980a5dcb629ef8935b7ffe8ee4979c18c3a4",
+  },
+  {
+    "bytes": 4194300,
+    "sha": "9afe5e9f98587678f21d28cdd3416da067dbbec16a919bc1bc4fd8200448a5d1",
+  },
+]
+`;
+
+exports[`the bodies of an export are the same bytes > input and output over the limit, with characters of two halves at the cuts (shift 2) 1`] = `
+[
+  {
+    "bytes": 4194302,
+    "sha": "15a03b721c847b85563538e021f8f502f4395fcc1b0a1c94c7f17a405c0e3c4e",
+  },
+  {
+    "bytes": 4194302,
+    "sha": "4b623fc68f033261dbf05aad8f5df6ee1c4c4a90a3a170bb97177d1bbf3aa7ba",
+  },
+]
+`;
+
+exports[`the bodies of an export are the same bytes > input and output over the limit, with characters of two halves at the cuts (shift 3) 1`] = `
+[
+  {
+    "bytes": 4194300,
+    "sha": "2383da1cedc1e4d9404856cc3b972d04d45f0b84d37ff5c58837f0b39357412a",
+  },
+  {
+    "bytes": 4194300,
+    "sha": "a519d8a205a97f8bc28c6bc9fdc25a587bc46e10b3fcab54fa8a448a8fde99ba",
+  },
+]
+`;
+
+exports[`the bodies of an export are the same bytes > many exchanges over several bodies, in the order the exchanges began 1`] = `
+[
+  {
+    "bytes": 4040880,
+    "sha": "c5690d1be23a8c3d43bfc62ba5da1e8ebbe6ac30c01f03fa4e0999e6cfae03e5",
+  },
+  {
+    "bytes": 4040880,
+    "sha": "fe1611c45bd550afb62564c2afc335ed0f6c59cea0deb5e29a49b30cbab4ec7f",
+  },
+  {
+    "bytes": 4040880,
+    "sha": "30eed326a019e621ace62b53cb769bc2bdb1b4b42e9e81fe2d4bbf73ce60ed4b",
+  },
+  {
+    "bytes": 1347273,
+    "sha": "56ee2f856799da84d7cd95a377a4f04473a1927355387c7d94a0ae6dbff6995c",
+  },
+]
+`;
+
+exports[`the bodies of an export are the same bytes > messages in several frames, a message that cannot be inflated, control frames and a stray continuation 1`] = `
+[
+  {
+    "bytes": 4713,
+    "sha": "d01381ae69ccdebe9ed7dd1c066ce71a3e2884b96c9ec688abe442a9af12dd88",
+  },
+]
+`;
+
+exports[`the bodies of an export are the same bytes > one part each way, with usage of an Anthropic stream 1`] = `
+[
+  {
+    "bytes": 4018,
+    "sha": "80f3f660933083cf7ddb8fca7f2a04bccdeef8add88be49f4a3d73a6e6bd4075",
+  },
+]
+`;
+
+exports[`the bodies of an export are the same bytes > rows of one turn in both capture files 1`] = `
+[
+  {
+    "bytes": 1493,
+    "sha": "91efd384954077f6a8d3f4cd6bc70287b51e9f2d3c28d3dc95524e2301edd0de",
+  },
+  {
+    "bytes": 2581,
+    "sha": "87bf901e7c087ed89c0fbac17400a3398230152c9336bb5d22ed040054206610",
+  },
+]
+`;
+
+exports[`the bodies of an export are the same bytes > several messages of JSON, not JSON and base64, an empty one, and usage of both forms 1`] = `
+[
+  {
+    "bytes": 2836,
+    "sha": "edb064fe0bef7fd4abe64067856106c112cd207225ef87b05c3a1a046c974a72",
+  },
+]
+`;

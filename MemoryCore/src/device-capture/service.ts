@@ -13,6 +13,7 @@ import { gunzip, gzip } from "node:zlib";
 import { MemoryCaptureBuffer, pieceKey, type CaptureBuffer } from "./capture-buffer.js";
 import { resolveCaptureBodyLimits } from "../utils/env-config.js";
 import { buildTurnPayload, groupByExchange } from "./langfuse-trace.js";
+import { framesLast } from "./parse.js";
 import { copiedBytes, unpackRow } from "./row-pack.js";
 import { findSkillLoads } from "./skill-loads.js";
 import { buildTimeline, fillPendingFromNextTurn, isCompressedFrame, type TimelineItem } from "./timeline.js";
@@ -21,7 +22,7 @@ import type { IdentityResult, TaskClaim } from "./identity.js";
 import type { Provisioner } from "./default-agent.js";
 import { readScope, viewerScope, type ReadAccessDeps, type ReadScope, type Viewer, type ViewerDeps, type ViewerScope } from "./read-access.js";
 import { DEFAULT_TASK_SENTINEL } from "../metadata/types.js";
-import { CopyPending, DeviceCaptureStore, type TurnKey, GitBlobMissing, LANGFUSE_MAX_TRIES, mapGitBlobs, type CaptureRow, type CaptureTurnMark, type GapRecord, type GitBlob, type GitBlobChunk, type GitBlobRef, type GitMark, type LostMark, type PartsRef, type StreamRef, type TurnRecord, type SessionSummary, type TurnPosition } from "./store.js";
+import { CopyPending, DeviceCaptureStore, type TurnKey, GitBlobMissing, RowsGone, LANGFUSE_MAX_TRIES, mapGitBlobs, type CaptureRow, type CaptureTurnMark, type GapRecord, type GitBlob, type GitBlobChunk, type GitBlobRef, type GitMark, type LostMark, type PartsRef, type StreamRef, type TurnRecord, type SessionSummary, type TurnPosition } from "./store.js";
 
 export type { CaptureRow, CaptureTurnMark, LostMark, PartsRef } from "./store.js";
 
@@ -1338,6 +1339,25 @@ export class DeviceCaptureService {
     return earlier.length > 0 ? [...earlier, ...turnRows] : turnRows;
   }
 
+  /**
+   * The exchanges of `rowsForTurn` for the export, each read from the store while it is used. The list made here fixes which
+   * rows belong to the export; a row that goes meanwhile makes the read of its exchange throw `RowsGone`.
+   */
+  private async exchangesForTurn(turn: TurnRecord): Promise<AsyncIterable<CaptureRow>[]> {
+    const { store } = this.d;
+    const turnRows = store.listRowsOfTurn(turn, turn.startSeq);
+    const sockets: string[] = [];
+    for (const frames of groupByExchange(turnRows.filter((r) => r.kind === "ws-frame"))) {
+      for await (const r of store.readRows(turn, frames)) {
+        if (r.undecoded || !isCompressedFrame(r)) continue;
+        sockets.push(r.ex!);
+        break;
+      }
+    }
+    const earlier = store.listRowsOfExchanges(turn, sockets, turn.startSeq);
+    return groupByExchange([...earlier, ...turnRows]).map((group) => store.readRows(turn, framesLast(group)));
+  }
+
   /** True when the turn's L0 is written; the reason when it cannot be now; false when it is left for the next pass (reopened meanwhile). */
   private async writeL0Once(turn: TurnRecord, without: Map<string, { userId: string; reason: string; turns: number }>): Promise<boolean | string> {
     const { store, sink } = this.d;
@@ -1436,46 +1456,55 @@ export class DeviceCaptureService {
           halted = true;
           return false;
         }
-        let part = 0;
-        let size = 0;
-        // True while the next body is read from the rows and built.
-        let building = true;
-        try {
-          const rows = await this.rowsForTurn(turn);
-          // Deleted while its rows were read: not even its root span goes out, and there is no turn left to mark.
-          if (!store.turnOfKey(turn)) return true;
-          for await (const json of buildTurnPayload(turn, groupByExchange(rows))) {
-            building = false;
-            part += 1;
-            size = Buffer.byteLength(json);
-            if (part === 1) turns += 1;
-            bytes += size;
-            const at = performance.now();
-            const r = await sender.send(json);
-            const why = r.outcome === "sent" ? "" : "status" in r && r.status ? `HTTP ${r.status}` : (("error" in r && r.error) || "error");
-            if (r.outcome !== "down") {
-              posted = true;
-              log.info(`device-capture: Langfuse POST turn=${turn.turnId} part=${part} bytes=${size} ms=${Math.round(performance.now() - at)} outcome=${r.outcome}${why ? ` ${why}` : ""}`);
+        let counted = false;
+        // The export of the turn starts again from its first exchange when one of its listed rows is gone while the turn is not.
+        for (;;) {
+          let part = 0;
+          let size = 0;
+          // True while the next body is read from the rows and built.
+          let building = true;
+          try {
+            for await (const json of buildTurnPayload(turn, await this.exchangesForTurn(turn))) {
+              building = false;
+              // Deleted while its rows were read: not even its root span goes out, and there is no turn left to mark.
+              if (part === 0 && !store.turnOfKey(turn)) return true;
+              part += 1;
+              size = Buffer.byteLength(json);
+              if (!counted) (turns += 1, counted = true);
+              bytes += size;
+              const at = performance.now();
+              const r = await sender.send(json);
+              const why = r.outcome === "sent" ? "" : "status" in r && r.status ? `HTTP ${r.status}` : (("error" in r && r.error) || "error");
+              if (r.outcome !== "down") {
+                posted = true;
+                log.info(`device-capture: Langfuse POST turn=${turn.turnId} part=${part} bytes=${size} ms=${Math.round(performance.now() - at)} outcome=${r.outcome}${why ? ` ${why}` : ""}`);
+              }
+              if (r.outcome === "permanent") return this.countTry(turn, "refused", why, size, part - 1);
+              if (r.outcome !== "sent") {
+                const next = this.d.now() + LANGFUSE_BACKOFF_MS;
+                state.blockedUntil = next;
+                halted = true;
+                // Health was good and the connection broke: this turn may be the cause.
+                if (r.outcome === "broken") return this.countTry(turn, "broke", why, size, part - 1);
+                // Langfuse is down or the keys are wrong: nothing is lost, the turn waits, no try is counted, and the stream waits with it.
+                await this.moveTurn(turn);
+                store.deferLangfuse(turn, next);
+                log.warn(`device-capture: Langfuse export waits (${why})`);
+                return `Langfuse unavailable: ${why}`;
+              }
+              building = true;
             }
-            if (r.outcome === "permanent") return this.countTry(turn, "refused", why, size, part - 1);
-            if (r.outcome !== "sent") {
-              const next = this.d.now() + LANGFUSE_BACKOFF_MS;
-              state.blockedUntil = next;
-              halted = true;
-              // Health was good and the connection broke: this turn may be the cause.
-              if (r.outcome === "broken") return this.countTry(turn, "broke", why, size, part - 1);
-              // Langfuse is down or the keys are wrong: nothing is lost, the turn waits, no try is counted, and the stream waits with it.
-              await this.moveTurn(turn);
-              store.deferLangfuse(turn, next);
-              log.warn(`device-capture: Langfuse export waits (${why})`);
-              return `Langfuse unavailable: ${why}`;
+          } catch (e) {
+            if (!building) throw e;
+            if (e instanceof RowsGone) {
+              // Deleted: no mark. Moved or an earlier turn's rows deleted: listed again. A second send replaces the same spans.
+              if (!store.turnOfKey(turn)) return true;
+              continue;
             }
-            building = true;
+            // Rows that cannot be opened stay unreadable: it counts like a refusal.
+            return this.countTry(turn, "refused", `unreadable: ${(e as Error).name}`, size, part);
           }
-        } catch (e) {
-          if (!building) throw e;
-          // Rows that cannot be opened stay unreadable: it counts like a refusal.
-          return this.countTry(turn, "refused", `unreadable: ${(e as Error).name}`, size, part);
+          break;
         }
         await this.moveTurn(turn);
         store.setLangfuseDone(turn);

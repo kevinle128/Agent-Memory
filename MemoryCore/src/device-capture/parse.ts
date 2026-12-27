@@ -104,11 +104,12 @@ export interface WsMessage {
 }
 
 /**
- * The messages of a run of whole frames in order (unmasks, joins fragments, inflates with one context per direction).
+ * Reads the whole frames of one direction, one at a time and in order: unmasks, joins fragments, inflates with one context.
+ * A call gives the message that its frame completes; `frame` is the `tag` of the first frame of that message.
  * By default only text messages that can be read come back (the L0 rule). With `keepAll` a binary message is kept too, and a
  * message that cannot be inflated comes back as its payload as sent, marked `failed`.
  */
-export async function wsMessagesRaw(frames: Buffer[], deflated: boolean, keepAll: boolean): Promise<WsMessage[]> {
+function wsReader(deflated: boolean, keepAll: boolean): (f: Buffer, tag: number) => Promise<WsMessage | undefined> {
   const inflater = deflated ? createInflateRaw({ maxOutputLength: MAX_DECOMPRESSED_BYTES }) : null;
   inflater?.on("error", () => undefined);
   const inflate = async (payload: Buffer): Promise<Buffer> => {
@@ -141,22 +142,23 @@ export async function wsMessagesRaw(frames: Buffer[], deflated: boolean, keepAll
     }
     return Buffer.concat(out);
   };
-  const messages: WsMessage[] = [];
   let parts: Buffer[] = [];
   let compressed = false;
   let opcode = 0;
-  let first = 0;
-  for (const [index, f] of frames.entries()) {
-    if (f.length < 2) continue;
+  // A message without a start frame counts from the first frame that was read.
+  let first: number | undefined;
+  return async (f, tag) => {
+    first ??= tag;
+    if (f.length < 2) return undefined;
     const fin = !!(f[0]! & 0x80);
     const rsv1 = !!(f[0]! & 0x40);
     const op = f[0]! & 0xf;
-    if (op >= 8) continue;
+    if (op >= 8) return undefined;
     const masked = !!(f[1]! & 0x80);
     let len = f[1]! & 0x7f;
     let off = 2;
     // A frame too short for its own extended length is left out.
-    if ((len === 126 && f.length < 4) || (len === 127 && f.length < 10)) continue;
+    if ((len === 126 && f.length < 4) || (len === 127 && f.length < 10)) return undefined;
     if (len === 126) (len = f.readUInt16BE(2), (off = 4));
     else if (len === 127) (len = Number(f.readBigUInt64BE(2)), (off = 10));
     let payload = f.subarray(off + (masked ? 4 : 0), off + (masked ? 4 : 0) + len);
@@ -168,19 +170,29 @@ export async function wsMessagesRaw(frames: Buffer[], deflated: boolean, keepAll
       parts = [];
       compressed = rsv1;
       opcode = op;
-      first = index;
+      first = tag;
     }
     parts.push(payload);
-    if (!fin) continue;
+    if (!fin) return undefined;
     const whole = Buffer.concat(parts);
     parts = [];
-    if (opcode !== 1 && !keepAll) continue;
+    if (opcode !== 1 && !keepAll) return undefined;
     try {
-      messages.push({ bytes: compressed && inflater ? await inflate(whole) : whole, frame: first });
+      return { bytes: compressed && inflater ? await inflate(whole) : whole, frame: first };
     } catch {
       // a message that cannot be read is left out of the L0; the export keeps it as it was sent
-      if (keepAll) messages.push({ bytes: whole, frame: first, failed: true });
+      return keepAll ? { bytes: whole, frame: first, failed: true } : undefined;
     }
+  };
+}
+
+/** The messages of a run of whole frames in order; `frame` is the index of the first frame of each. See `wsReader`. */
+export async function wsMessagesRaw(frames: Buffer[], deflated: boolean, keepAll: boolean): Promise<WsMessage[]> {
+  const read = wsReader(deflated, keepAll);
+  const messages: WsMessage[] = [];
+  for (const [index, f] of frames.entries()) {
+    const m = await read(f, index);
+    if (m) messages.push(m);
   }
   return messages;
 }
@@ -239,18 +251,18 @@ function partOf(b: Buffer): RawPart {
   }
 }
 
+/** The rows in the order `exchangeReader` takes them: the frames after every other row, the upgrade of the socket among those. */
+export const framesLast = <T extends { kind: string }>(rows: T[]): T[] => [...rows.filter((r) => r.kind !== "ws-frame"), ...rows.filter((r) => r.kind === "ws-frame")];
+
 /**
- * The bodies of one exchange for the history export: given as received, nothing cut and nothing dropped. The request line,
- * the headers and the upgrade of a socket are not given (they carry the user's credentials). Rows flagged hidden, retry or
- * truncated are kept and named in `flags`. WebSocket messages with a frame number up to `fromSeq` belong to an earlier turn:
- * they feed the inflate context and are not given back.
+ * Reads the rows of one exchange for the history export, one at a time, in the order of `framesLast`. A row gives at most one
+ * part: given as received, nothing cut and nothing dropped. The request line, the headers and the upgrade of a socket are not
+ * given (they carry the user's credentials). Rows flagged hidden, retry or truncated are kept and named in `flags`. WebSocket
+ * messages with a frame number up to `fromSeq` belong to an earlier turn: they feed the inflate context and give nothing.
  */
-export async function rawExchange(rows: CaptureRow[], fromSeq: number): Promise<RawExchange> {
+export function exchangeReader(fromSeq: number) {
   const flags = new Set<string>();
-  const input: RawPart[] = [];
-  const output: RawPart[] = [];
-  const frames = { c2s: [] as Buffer[], s2c: [] as Buffer[] };
-  const seqs = { c2s: [] as number[], s2c: [] as number[] };
+  const sockets: Partial<Record<"c2s" | "s2c", ReturnType<typeof wsReader>>> = {};
   let deflated = false;
   const body = (raw: string): Buffer | null => {
     const buf = Buffer.from(raw, "base64");
@@ -261,32 +273,36 @@ export async function rawExchange(rows: CaptureRow[], fromSeq: number): Promise<
     const end = buf.indexOf("\r\n\r\n");
     return end < 0 ? null : buf.subarray(end + 4);
   };
-  for (const r of rows) {
+  const read = async (r: CaptureRow): Promise<{ to: "input" | "output"; part: RawPart } | undefined> => {
     if (r.hidden) flags.add("hidden");
     if (r.retry) flags.add("retry");
     if (r.truncated) flags.add("truncated");
-    if (r.kind === "req" && r.raw) {
+    if ((r.kind === "req" || r.kind === "res") && r.raw) {
       const b = body(r.raw);
-      if (b) input.push(partOf(b));
-    } else if (r.kind === "res" && r.raw) {
-      const b = body(r.raw);
-      if (b) output.push(partOf(b));
+      if (b) return { to: r.kind === "req" ? "input" : "output", part: partOf(b) };
     } else if (r.kind === "ws-open") {
       deflated = /permessage-deflate/i.test(r.res ? Buffer.from(r.res, "base64").toString("latin1") : "");
     } else if (r.kind === "ws-frame" && r.raw) {
       const dir = r.dir === "c2s" ? "c2s" : "s2c";
-      frames[dir].push(Buffer.from(r.raw, "base64"));
-      seqs[dir].push(r.seq);
-    } else if (r.kind === "ws-msg" && r.raw && r.op !== 8 && r.seq > fromSeq) {
-      (r.dir === "c2s" ? input : output).push(partOf(Buffer.from(r.raw, "base64")));
-    }
-  }
-  for (const dir of ["c2s", "s2c"] as const) {
-    for (const m of await wsMessagesRaw(frames[dir], deflated, true)) {
-      if ((seqs[dir][m.frame] ?? Infinity) <= fromSeq) continue;
+      const m = await (sockets[dir] ??= wsReader(deflated, true))(Buffer.from(r.raw, "base64"), r.seq);
+      if (!m || m.frame <= fromSeq) return undefined;
       if (m.failed) flags.add("inflate_failed");
-      (dir === "c2s" ? input : output).push(partOf(m.bytes));
+      return { to: dir === "c2s" ? "input" : "output", part: partOf(m.bytes) };
+    } else if (r.kind === "ws-msg" && r.raw && r.op !== 8 && r.seq > fromSeq) {
+      return { to: r.dir === "c2s" ? "input" : "output", part: partOf(Buffer.from(r.raw, "base64")) };
     }
+    return undefined;
+  };
+  return { read, flags: () => [...flags].sort() };
+}
+
+/** The bodies of one exchange as a whole. See `exchangeReader`. */
+export async function rawExchange(rows: CaptureRow[], fromSeq: number): Promise<RawExchange> {
+  const reader = exchangeReader(fromSeq);
+  const out: Pick<RawExchange, "input" | "output"> = { input: [], output: [] };
+  for (const r of framesLast(rows)) {
+    const found = await reader.read(r);
+    if (found) out[found.to].push(found.part);
   }
-  return { input, output, flags: [...flags].sort() };
+  return { ...out, flags: reader.flags() };
 }

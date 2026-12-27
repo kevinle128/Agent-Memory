@@ -7,7 +7,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { rawExchange, type RawPart } from "./parse.js";
+import { exchangeReader, framesLast, type RawPart } from "./parse.js";
 import type { CaptureRow, TurnRecord } from "./store.js";
 
 type Attr = { key: string; value: { stringValue: string } | { arrayValue: { values: { stringValue: string }[] } } };
@@ -54,53 +54,86 @@ function escapedBytes(s: string, i: number): number {
   return isLow(c) ? 6 : 3;
 }
 
+/** The characters kept at each end of a long text: what fits in a body, and two more to see a character of two halves at a cut. */
+const KEPT = ROOM + 2;
+/** A string of its own: a slice of a long string keeps the whole of it in memory. */
+const copy = (s: string) => Buffer.from(s, "utf16le").toString("utf16le");
+
 /**
- * `s` when its JSON takes at most `budget` bytes. If not: its start and its end with a note between them, no character cut in two.
- * The long text itself is never turned into JSON.
+ * A text that is given piece by piece and may be too long to hold: its length, its bytes, its start and its end. A text of
+ * at most `ROOM` characters is whole in `head`. A piece holds no half of a character that the next one completes.
  */
-function cutText(s: string, budget: number): string {
+class LongText {
+  chars = 0;
+  bytes = 0;
+  head = "";
+  private end = "";
+
+  add(piece: string): void {
+    this.chars += piece.length;
+    this.bytes += Buffer.byteLength(piece);
+    const room = KEPT - this.head.length;
+    if (room > 0) this.head += piece.length <= room ? piece : copy(piece.slice(0, room));
+    if (piece.length >= KEPT) this.end = copy(piece.slice(-KEPT));
+    // Cut back only now and then, so that many small pieces do not copy megabytes each.
+    else if ((this.end += piece).length > KEPT * 1.5) this.end = copy(this.end.slice(-KEPT));
+  }
+
+  get tail(): string {
+    return this.end.slice(-KEPT);
+  }
+}
+
+/**
+ * The text when its JSON takes at most `budget` bytes. If not: its start and its end with a note between them, no character
+ * cut in two. The long text itself is never turned into JSON.
+ */
+function cutText(text: LongText, budget: number): string {
   // A character takes at least one byte, so only a text of at most `budget` characters can fit.
-  if (s.length <= budget && Buffer.byteLength(JSON.stringify(s)) - 2 <= budget) return s;
-  const total = Buffer.byteLength(s);
+  if (text.chars <= budget && Buffer.byteLength(JSON.stringify(text.head)) - 2 <= budget) return text.head;
+  const total = text.bytes;
   const note = (left: number) => `\n[... ${left} bytes left out of ${total} ...]\n`;
   const side = Math.floor((budget - (JSON.stringify(note(total)).length - 2)) / 2);
+  const { head: first, tail: last } = text;
   let end = 0;
-  for (let used = 0; end < s.length; ) {
-    const bytes = escapedBytes(s, end);
+  for (let used = 0; end < first.length; ) {
+    const bytes = escapedBytes(first, end);
     if ((used += bytes) > side) break;
     end += bytes === 4 ? 2 : 1;
   }
-  let start = s.length;
+  let start = last.length;
   for (let used = 0; start > 0; ) {
-    const at = isLow(s.charCodeAt(start - 1)) && isHigh(s.charCodeAt(start - 2)) ? start - 2 : start - 1;
-    if ((used += escapedBytes(s, at)) > side) break;
+    const at = isLow(last.charCodeAt(start - 1)) && isHigh(last.charCodeAt(start - 2)) ? start - 2 : start - 1;
+    if ((used += escapedBytes(last, at)) > side) break;
     start = at;
   }
-  const head = s.slice(0, end);
-  const tail = s.slice(start);
+  const head = first.slice(0, end);
+  const tail = last.slice(start);
   return head + note(total - Buffer.byteLength(head) - Buffer.byteLength(tail)) + tail;
 }
 
 /**
- * The JSON of one span, at most `ROOM` bytes. When the span is over it, its input and output are cut: the output takes what it
- * needs up to half of the space, the input takes the rest.
+ * The JSON of one span, at most `ROOM` bytes. Its input and output attributes come in empty and get `texts` here. When the
+ * span is over the limit they are cut: the output takes what it needs up to half of the space, the input takes the rest.
  */
-function spanJson(span: Record<string, unknown> & { attributes: Attr[] }, level: "observation" | "trace"): string {
+function spanJson(span: Record<string, unknown> & { attributes: Attr[] }, level: "observation" | "trace", texts: { input?: LongText; output?: LongText }): string {
   const valueAt = (which: "input" | "output") => span.attributes.find((a) => a.key === `langfuse.${level}.${which}`)?.value as { stringValue: string } | undefined;
   const input = valueAt("input");
   const output = valueAt("output");
-  const inText = input?.stringValue ?? "";
-  const outText = output?.stringValue ?? "";
-  if (inText.length + outText.length <= ROOM) {
+  const inText = texts.input;
+  const outText = texts.output;
+  if ((inText?.chars ?? 0) + (outText?.chars ?? 0) <= ROOM) {
+    if (input) input.stringValue = inText!.head;
+    if (output) output.stringValue = outText!.head;
     const json = JSON.stringify(span);
     if (Buffer.byteLength(json) <= ROOM) return json;
   }
   span.attributes.push(str(`langfuse.${level}.metadata.cut`, "true"));
-  if (input) (span.attributes.push(str(`langfuse.${level}.metadata.input_bytes`, String(Buffer.byteLength(inText)))), (input.stringValue = ""));
-  if (output) (span.attributes.push(str(`langfuse.${level}.metadata.output_bytes`, String(Buffer.byteLength(outText)))), (output.stringValue = ""));
+  if (input) (span.attributes.push(str(`langfuse.${level}.metadata.input_bytes`, String(inText!.bytes))), (input.stringValue = ""));
+  if (output) (span.attributes.push(str(`langfuse.${level}.metadata.output_bytes`, String(outText!.bytes))), (output.stringValue = ""));
   const space = ROOM - Buffer.byteLength(JSON.stringify(span));
-  if (output) output.stringValue = cutText(outText, Math.floor(space / 2));
-  if (input) input.stringValue = cutText(inText, space - (output ? Buffer.byteLength(JSON.stringify(output.stringValue)) - 2 : 0));
+  if (output) output.stringValue = cutText(outText!, Math.floor(space / 2));
+  if (input) input.stringValue = cutText(inText!, space - (output ? Buffer.byteLength(JSON.stringify(output.stringValue)) - 2 : 0));
   return JSON.stringify(span);
 }
 
@@ -113,18 +146,41 @@ function tryJson(text: string): unknown {
 }
 
 /**
- * The value of an input or output attribute. One part goes up as it is (Langfuse shows it as JSON when it is JSON). Several
- * parts go up as a JSON array that holds each message as it was received; a message that is not JSON is a string.
+ * The value of an input or output attribute, from the parts one at a time. One part goes up as it is (Langfuse shows it as
+ * JSON when it is JSON). Several parts go up as a JSON array that holds each message as it was received; a message that is
+ * not JSON is a string.
  */
-function valueOf(parts: RawPart[]): string | undefined {
-  if (parts.length === 0) return undefined;
-  if (parts.length === 1) return parts[0]!.text;
-  return `[${parts.map((p) => (!p.base64 && tryJson(p.text) !== undefined ? p.text : JSON.stringify(p.text))).join(",")}]`;
+function valueBuilder() {
+  /** The first part, until a second one shows that the value is an array. */
+  let first: RawPart | undefined;
+  let many: LongText | undefined;
+  const element = (p: RawPart) => (!p.base64 && tryJson(p.text) !== undefined ? p.text : JSON.stringify(p.text));
+  return {
+    add(p: RawPart): void {
+      if (!first && !many) {
+        first = p;
+        return;
+      }
+      if (!many) {
+        many = new LongText();
+        many.add("[");
+        many.add(element(first!));
+        first = undefined;
+      }
+      many.add(",");
+      many.add(element(p));
+    },
+    /** Called once, after the last part. Undefined when there was none. */
+    value(): LongText | undefined {
+      if (many) many.add("]");
+      else if (first) (many = new LongText()).add(first.text);
+      return many;
+    },
+  };
 }
 
 /**
- * Raw LLM usage to Langfuse usage details. A copy of `normalizeUsageDetails` of MemoryProxy/src/langfuse.ts (the two packages
- * share no module); `usage-parity.test.ts` holds both to the same answers.
+ * Raw LLM usage to Langfuse usage details. `usage-parity.test.ts` holds the expected answers.
  */
 export function normalizeUsageDetails(usage: Record<string, unknown>): Record<string, number> {
   const promptDetails = usage.prompt_tokens_details as Record<string, unknown> | undefined;
@@ -144,48 +200,52 @@ export function normalizeUsageDetails(usage: Record<string, unknown>): Record<st
 
 const num = (v: unknown): number => (typeof v === "number" ? v : 0);
 
-/** Best effort: Anthropic (message_start merged with message_delta, or a plain reply) and OpenAI Responses (`response.completed`). */
-function usageOf(output: RawPart[]): Record<string, number> | undefined {
-  const units: Record<string, unknown>[] = [];
+/**
+ * Best effort: Anthropic (message_start merged with message_delta, or a plain reply) and OpenAI Responses
+ * (`response.completed`). It takes the parts of the output one at a time.
+ */
+function usageReader() {
+  const total: Record<string, number> = {};
   let anthropic: Record<string, unknown> | null = null;
+  const unit = (u: Record<string, unknown>) => {
+    if (Object.keys(u).length === 0) return;
+    for (const [k, v] of Object.entries(normalizeUsageDetails(u))) total[k] = (total[k] ?? 0) + v;
+  };
   const see = (event: unknown) => {
     const ev = rec(event);
     const type = typeof ev.type === "string" ? ev.type : "";
     if (type === "message_start") {
-      if (anthropic) units.push(anthropic);
+      if (anthropic) unit(anthropic);
       anthropic = { ...rec(rec(ev.message).usage) };
     } else if (type === "message_delta" && anthropic) anthropic = { ...anthropic, ...rec(ev.usage) };
-    else if (type === "response.completed" || type === "response.incomplete") units.push(rec(rec(ev.response).usage));
-    else if ((type === "" || type === "message") && ev.usage) units.push(rec(ev.usage));
+    else if (type === "response.completed" || type === "response.incomplete") unit(rec(rec(ev.response).usage));
+    else if ((type === "" || type === "message") && ev.usage) unit(rec(ev.usage));
   };
-  for (const p of output) {
-    if (p.base64) continue;
-    const whole = tryJson(p.text);
-    if (whole !== undefined) see(whole);
-    else for (const line of p.text.split("\n")) if (line.startsWith("data:")) see(tryJson(line.slice(5).trim()));
-  }
-  if (anthropic) units.push(anthropic);
-  const total: Record<string, number> = {};
-  for (const u of units) {
-    if (Object.keys(u).length === 0) continue;
-    for (const [k, v] of Object.entries(normalizeUsageDetails(u))) total[k] = (total[k] ?? 0) + v;
-  }
-  return Object.keys(total).length > 0 ? total : undefined;
+  return {
+    add(p: RawPart): void {
+      if (p.base64) return;
+      const whole = tryJson(p.text);
+      if (whole !== undefined) see(whole);
+      else for (const line of p.text.split("\n")) if (line.startsWith("data:")) see(tryJson(line.slice(5).trim()));
+    },
+    /** Called once, after the last part. */
+    usage(): Record<string, number> | undefined {
+      if (anthropic) unit(anthropic);
+      return Object.keys(total).length > 0 ? total : undefined;
+    },
+  };
 }
 
-/** The `model` of the first request (or first WebSocket message) that names one. */
-function modelOf(input: RawPart[]): string | undefined {
-  for (const p of input) {
-    if (p.base64) continue;
-    const model = rec(tryJson(p.text)).model;
-    if (typeof model === "string" && model) return model;
-  }
-  return undefined;
+/** The `model` that a request (or WebSocket message) names, if it names one. */
+function modelOf(p: RawPart): string | undefined {
+  if (p.base64) return undefined;
+  const model = rec(tryJson(p.text)).model;
+  return typeof model === "string" && model ? model : undefined;
 }
 
 /** The rows of a turn per exchange, in the order the exchanges began. Rows without an exchange belong to none. */
-export function groupByExchange(rows: CaptureRow[]): CaptureRow[][] {
-  const groups = new Map<string, CaptureRow[]>();
+export function groupByExchange<T extends { ex?: string | null; kind: string }>(rows: T[]): T[][] {
+  const groups = new Map<string, T[]>();
   for (const r of rows) if (r.ex && r.kind !== "dropped") (groups.get(r.ex) ?? groups.set(r.ex, []).get(r.ex)!).push(r);
   return [...groups.values()];
 }
@@ -193,51 +253,73 @@ export function groupByExchange(rows: CaptureRow[]): CaptureRow[][] {
 /**
  * Builds the trace of one turn from its exchanges (`groupByExchange` of the rows of the turn and its earlier sockets) as the
  * bodies to POST, one at a time and each at most `MAX_BODY_BYTES`. The root span comes in the last body, or alone after it.
+ * A group can be read from the store while the trace is built, so that no row of it is held; it then comes in the order of
+ * `framesLast`.
  */
-export async function* buildTurnPayload(turn: TurnRecord, groups: CaptureRow[][]): AsyncGenerator<string, void, void> {
+export async function* buildTurnPayload(turn: TurnRecord, groups: (CaptureRow[] | AsyncIterable<CaptureRow>)[]): AsyncGenerator<string, void, void> {
   const traceId = turnTraceId(turn);
   const tool = clip(turn.tool);
   const trace = [str("user.id", clip(turn.userId)), str("session.id", clip(turn.sessionId))];
   let spans: string[] = [];
   let size = 0;
-  let first: string | undefined;
-  let last: string | undefined;
+  let first: LongText | undefined;
+  let last: LongText | undefined;
   let startMs = Infinity;
   let endMs = turn.endedAt;
   /** Between two bodies other work of the process runs. */
   const pause = () => new Promise<void>((r) => setImmediate(r));
   for (const group of groups) {
-    const x = await rawExchange(group, turn.startSeq);
+    const reader = exchangeReader(turn.startSeq);
+    const inputs = valueBuilder();
+    const outputs = valueBuilder();
+    const usages = usageReader();
+    let parts = 0;
+    let named: string | undefined;
+    let base64 = false;
+    let ex: string | undefined;
+    let from = Infinity;
+    let to = 0;
+    for await (const row of Array.isArray(group) ? framesLast(group) : group) {
+      ex ??= row.ex;
+      from = Math.min(from, row.t);
+      to = Math.max(to, row.t);
+      const found = await reader.read(row);
+      if (!found) continue;
+      parts += 1;
+      base64 ||= found.part.base64 === true;
+      if (found.to === "input") {
+        inputs.add(found.part);
+        named ??= modelOf(found.part);
+      } else {
+        outputs.add(found.part);
+        usages.add(found.part);
+      }
+    }
     // A socket from an earlier turn that said nothing in this one has nothing to show.
-    if (x.input.length === 0 && x.output.length === 0) continue;
-    const input = valueOf(x.input);
-    const output = valueOf(x.output);
+    if (parts === 0) continue;
+    const input = inputs.value();
+    const output = outputs.value();
     if (first === undefined) first = input;
     if (output !== undefined) last = output;
-    // A reduce, not Math.min(...rows): a socket can hold more rows than a call takes arguments.
-    const from = group.reduce((m, r) => Math.min(m, r.t), Infinity);
-    const to = group.reduce((m, r) => Math.max(m, r.t), 0);
     startMs = Math.min(startMs, from);
     endMs = Math.max(endMs, to);
-    const named = modelOf(x.input);
     const model = named === undefined ? undefined : clip(named);
-    const usage = usageOf(x.output);
-    const base64 = [...x.input, ...x.output].some((p) => p.base64);
+    const usage = usages.usage();
     const attrs: Attr[] = [
       ...trace,
       str("langfuse.observation.type", "generation"),
-      ...(input !== undefined ? [str("langfuse.observation.input", input)] : []),
-      ...(output !== undefined ? [str("langfuse.observation.output", output)] : []),
+      ...(input ? [str("langfuse.observation.input", "")] : []),
+      ...(output ? [str("langfuse.observation.output", "")] : []),
       ...(model ? [str("langfuse.observation.model.name", model)] : []),
       ...(usage ? [str("langfuse.observation.usage_details", JSON.stringify(usage))] : []),
-      ...x.flags.map((f) => str(`langfuse.observation.metadata.${f}`, "true")),
+      ...reader.flags().map((f) => str(`langfuse.observation.metadata.${f}`, "true")),
       ...(base64 ? [str("langfuse.observation.metadata.encoding", "base64")] : []),
     ];
     const json = spanJson(
       {
         traceId,
         // From the exchange, not from the position: rows only ever join a turn, so a resend names the spans it sent before and leaves none behind.
-        spanId: spanIdOf(traceId, `ex:${group[0]!.ex}`),
+        spanId: spanIdOf(traceId, `ex:${ex}`),
         parentSpanId: spanIdOf(traceId, "root"),
         name: model ?? tool,
         kind: 1,
@@ -247,6 +329,7 @@ export async function* buildTurnPayload(turn: TurnRecord, groups: CaptureRow[][]
         status: { code: 1 },
       },
       "observation",
+      { input, output },
     );
     const bytes = Buffer.byteLength(json);
     if (spans.length > 0 && size + 1 + bytes > ROOM) {
@@ -267,8 +350,8 @@ export async function* buildTurnPayload(turn: TurnRecord, groups: CaptureRow[][]
     str("langfuse.trace.metadata.turnId", clip(turn.turnId)),
     str("langfuse.trace.metadata.tool", tool),
     ...(turn.project ? [str("langfuse.trace.metadata.project", clip(turn.project.name ?? turn.project.key))] : []),
-    ...(first !== undefined ? [str("langfuse.trace.input", first)] : []),
-    ...(last !== undefined ? [str("langfuse.trace.output", last)] : []),
+    ...(first ? [str("langfuse.trace.input", "")] : []),
+    ...(last ? [str("langfuse.trace.output", "")] : []),
   ];
   const root = spanJson(
     {
@@ -282,6 +365,7 @@ export async function* buildTurnPayload(turn: TurnRecord, groups: CaptureRow[][]
       status: { code: 1 },
     },
     "trace",
+    { input: first, output: last },
   );
   if (spans.length > 0 && size + 1 + Buffer.byteLength(root) > ROOM) {
     const full = spans;
