@@ -96,22 +96,8 @@ export interface AgentContextMetadata {
    * (`extractSpaceIdFromPath`) 后传进来。缺省时 Repo 层用 `_default` 兜底。
    */
   spaceId?: string;
-  /**
-   * Session key (conversation isolation). Used by LangfuseInjectionObserver
-   * to derive the deterministic Langfuse turn-trace ID.
-   */
+  /** Session key (conversation isolation). */
   sessionKey?: string;
-  /**
-   * Turn sequence number within the session. Combined with sessionKey to
-   * derive the deterministic Langfuse turn-trace ID.
-   */
-  turnSeq?: number;
-  /**
-   * Turn trace scope (`turnTraceScope()`). Combined with sessionKey and turnSeq
-   * to derive the Langfuse turn-trace ID; must equal the scope of the LLM
-   * generation of the same request.
-   */
-  turnTraceScope?: string;
   /**
    * Raw request URL path (e.g. `/codebuddy/default/analyse/v1/messages`).
    * Optional —— 用于需要按 URL marker 决定行为的 injector（如

@@ -68,11 +68,6 @@ injection:
   injectors:
     - skill
     - tdai-memory
-langfuse:
-  enabled: true
-  host: ${LANGFUSE_HOST}
-  publicKey: ${LANGFUSE_PUBLIC_KEY}
-  secretKey: ${LANGFUSE_SECRET_KEY}
 traceArchive:
   enabled: false
   dir: /data/tdai-memory-proxy/traces

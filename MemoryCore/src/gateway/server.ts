@@ -713,10 +713,9 @@ export class TdaiGateway {
     initApiTraceConfig(metadataPool.backend, { enabled: readApiTraceEnabled() });
 
     // ── 初始化可观测性门面层全局后端 ──
-    // 必须在 initOTelSDK 之前调用，因为 LangfuseFilteringProcessor 构造时
-    // 会通过 getObservabilityBackend().llmTrace.createSpanProcessor() 获取处理器。
+    // 必须在 initOTelSDK 之前调用。
     // 如果不先初始化，门面层所有 API（trace.report / metricProducer.send / obsLogger）
-    // 都会走 NoopBackend，导致 Metric、Langfuse、业务 Trace 全部丢失。
+    // 都会走 NoopBackend，导致 Metric、业务 Trace 全部丢失。
     const obsCfg = this.config.observability;
     try {
       const clickhouseConfig = Object.fromEntries([
@@ -726,12 +725,6 @@ export class TdaiGateway {
         ["password", obsCfg.clickhouse.password],
         ["database", obsCfg.clickhouse.database],
       ]) as CoreObservabilityConfig["clickhouse"];
-      const langfuseConfig = Object.fromEntries([
-        ["enabled", obsCfg.langfuse.enabled],
-        ["host", obsCfg.langfuse.host],
-        ["publicKey", obsCfg.langfuse.publicKey],
-        ["secretKey", obsCfg.langfuse.secretKey],
-      ]) as CoreObservabilityConfig["langfuse"];
       const coreObsCfg: CoreObservabilityConfig = {
         type: "internal",
         otel: {
@@ -747,7 +740,6 @@ export class TdaiGateway {
           topic: obsCfg.kafka.topic,
           enabled: obsCfg.kafka.enabled,
         },
-        langfuse: langfuseConfig,
       };
       await initObservabilityBackend(coreObsCfg);
       this.logger.info("Observability backend initialized (type=internal)");
@@ -756,18 +748,15 @@ export class TdaiGateway {
       this.logger.warn(`Observability backend init failed (non-fatal): ${msg}`);
     }
 
-    // ── 初始化 OTel SDK（Trace + Log + ClickHouse 双写 + Langfuse）──
+    // ── 初始化 OTel SDK（Trace + Log + ClickHouse 双写）──
     // 必须在 HTTP server 创建之前初始化，否则 wrapWithTrace 中的 Tracer 是 NoopTracer
-    // 注意：即使 otel.enabled=false，只要 langfuse.enabled=true 也需要初始化 SDK
-    // （Langfuse 通过 OTel SDK 的 spanProcessor 上报 LLM span）
-    const needOTelSDK = obsCfg.otel.enabled || obsCfg.langfuse.enabled;
+    const needOTelSDK = obsCfg.otel.enabled;
     if (needOTelSDK) {
       try {
         const otelOk = await initOTelSDK({
           serviceName: obsCfg.otel.serviceName,
           serviceVersion: obsCfg.otel.serviceVersion,
-          // 仅当 otel 启用时才传 endpoint，避免 langfuse-only 模式下创建无效的 gRPC exporter
-          endpoint: obsCfg.otel.enabled ? obsCfg.otel.endpoint : undefined,
+          endpoint: obsCfg.otel.endpoint,
           protocol: obsCfg.otel.protocol,
           tenantId: obsCfg.otel.tenantId,
           logExportIntervalMs: obsCfg.otel.logExportInterval * 1000,
@@ -777,13 +766,6 @@ export class TdaiGateway {
                 ["username", obsCfg.clickhouse.username],
                 ["password", obsCfg.clickhouse.password],
                 ["database", obsCfg.clickhouse.database],
-              ])
-            : false,
-          langfuse: obsCfg.langfuse.enabled
-            ? Object.fromEntries([
-                ["host", obsCfg.langfuse.host],
-                ["publicKey", obsCfg.langfuse.publicKey],
-                ["secretKey", obsCfg.langfuse.secretKey],
               ])
             : false,
         });

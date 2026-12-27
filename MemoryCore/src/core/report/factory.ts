@@ -5,7 +5,7 @@
  * - "noop"     → NoopObservabilityBackend（默认，零开销）
  * - "console"  → ConsoleObservabilityBackend（开发调试，输出到 stdout）
  * - "otlp"     → OtlpObservabilityBackend（开源用户推荐，标准 OTLP 协议）
- * - "internal" → 动态加载私有模块（内部环境：智研 + Kafka + Langfuse）
+ * - "internal" → 动态加载私有模块（内部环境：智研 + Kafka）
  *
  * 开源用户推荐使用 "otlp" 类型，只需配置一个 endpoint 即可将
  * Trace/Log/Metric 全部上报到任何支持 OTLP 协议的后端。

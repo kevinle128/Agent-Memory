@@ -13,7 +13,7 @@
  *   3. executeMemCommand 执行
  *   4. 返回 Response 或 null (未命中命令)
  *
- * TDAI L0 + skill extract + langfuse report 在 caller (runPipeline) 处理,
+ * TDAI L0 + skill extract 在 caller (runPipeline) 处理,
  * 复用 stages/archive.ts + stages/observability.ts (避免与 archive stage 重复实现)。
  */
 

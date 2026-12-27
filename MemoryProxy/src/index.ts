@@ -27,7 +27,6 @@ import {
 } from "./request-prepare-adapter.js";
 import { initLogger, shutdownLogger, log } from "./report/log.js";
 import { initClickHouse, shutdownClickHouse } from "./clickhouse.js";
-import { initLangfuse, shutdownLangfuse } from "./langfuse.js";
 import { initTraceArchive, shutdownTraceArchive } from "./trace-archive.js";
 import { initAuth } from "./auth.js";
 import { initSystemUsers } from "./systemUser.js";
@@ -63,11 +62,6 @@ initClickHouse(config.clickhouse);
   const projectRoot = new URL("../", import.meta.url).pathname;
   initTraceArchive(projectRoot, config.traceArchive);
 }
-
-// ── Initialize Langfuse tracing (official SDK) ───────────────────────────────
-initLangfuse(config).catch((err: unknown) => {
-  log.warn("langfuse.init_error", { error: String(err) });
-});
 
 // ── Initialize auth client (user_key verification + user_id resolution) ──────
 initAuth(config.auth);
@@ -129,7 +123,6 @@ log.info("server.starting", {
   logFile: config.log.file || "(disabled)",
   logLevel: config.log.level,
   opik: config.opik.enabled ? config.opik.url : "disabled",
-  langfuse: config.langfuse.enabled ? config.langfuse.host : "disabled",
   clickhouse: config.clickhouse.enabled ? config.clickhouse.url : "disabled",
   costGuard: config.costGuard.enabled ? "enabled" : "disabled",
   rateLimit: config.rateLimit.tpm > 0 || config.rateLimit.qpm > 0
@@ -173,7 +166,7 @@ attachCodexWebSocket(httpServer as import("node:http").Server, config);
 //    switched to failing because the closed listener already refuses new connections.
 //    The L0 flush below runs after the deadline too, whether the drain finished or was forced.
 // 2. L0 flush: streaming 场景 recordTdaiTurn 是 fire-and-forget，drain 结束后（包括刚结束的
-//    stream 产生的写入）再等 in-flight POST 落到 tdai kernel（10s 兜底），然后关闭 langfuse/clickhouse/log。
+//    stream 产生的写入）再等 in-flight POST 落到 tdai kernel（10s 兜底），然后关闭 clickhouse/log。
 // terminationGracePeriodSeconds in deploy/k8s/proxy.yaml must cover preStop + drain + flush.
 let shuttingDown = false;
 async function gracefulShutdown(signal: "SIGTERM" | "SIGINT"): Promise<void> {
@@ -196,7 +189,6 @@ async function gracefulShutdown(signal: "SIGTERM" | "SIGINT"): Promise<void> {
   await shutdownPrivateControlPlane();
   await shutdownRequestPrepare();
   await shutdownTraceArchive();
-  await shutdownLangfuse();
   await shutdownClickHouse();
   await shutdownLogger();
   process.exit(0);

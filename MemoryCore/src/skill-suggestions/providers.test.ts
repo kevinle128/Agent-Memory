@@ -294,7 +294,7 @@ describe("on the gateway", () => {
       recordDecision: async () => {},
       disableDecisionProviderAfterAuthFailure: async () => {},
     };
-    const gateway = { config: { memory: config, observability: { langfuse: { enabled: false } } }, logger, core, ensureMetadataService: async () => metadata } as unknown as {
+    const gateway = { config: { memory: config, observability: {} }, logger, core, ensureMetadataService: async () => metadata } as unknown as {
       deviceCaptureStore: DeviceCaptureStore;
       skillSuggestions: SkillSuggestionWorker;
     };

@@ -6,7 +6,7 @@
  *
  * Design principles:
  * 1. **Backend-agnostic**: Upper layers (trace.ts, obs-logger.ts, etc.) depend
- *    only on these interfaces — never on OTel SDK, Kafka, or Langfuse directly.
+ *    only on these interfaces — never on OTel SDK or Kafka directly.
  * 2. **Async-first**: All lifecycle methods return Promises; hot-path methods
  *    (report, send) are synchronous for zero-overhead.
  * 3. **Extensible**: Interface is minimal for v1; implementations can add
@@ -16,7 +16,7 @@
  *
  * Relationship to IStorageBackend (src/core/storage/types.ts):
  *   - IStorageBackend = file storage abstraction (L2/L3 files → COS/local-fs)
- *   - IObservabilityBackend = observability abstraction (Trace/Log/Metric → OTel/Kafka/Langfuse)
+ *   - IObservabilityBackend = observability abstraction (Trace/Log/Metric → OTel/Kafka)
  *   Both follow the same pattern: interface + factory + dynamic import for private impl.
  */
 
@@ -187,25 +187,12 @@ export interface IMetricBackend {
 // ILLMTraceBackend — AI/LLM Trace 抽象
 // ============================
 
-/** Langfuse 配置 */
-export interface LLMTraceConfig {
-  /** 是否启用 */
-  enabled: boolean;
-  /** Langfuse 实例地址 */
-  host?: string;
-  /** Langfuse 公钥 */
-  publicKey?: string;
-  /** Langfuse 私钥 */
-  secretKey?: string;
-}
-
 /**
  * LLM Trace 后端接口。
  *
  * 实现：
  * - NoopLLMTraceBackend     — 空操作（开源默认）
  * - ConsoleLLMTraceBackend  — stdout 输出（开发调试）
- * - LangfuseLLMTraceBackend — Langfuse（内部：过滤 AI Span 上报到 Langfuse）
  */
 export interface ILLMTraceBackend {
   /** 后端标识 */
@@ -375,7 +362,7 @@ export interface ClickHouseConfig {
  * - "otlp"     — 标准 OTLP 协议后端（开源用户推荐）
  *                配置 otel.endpoint 即可将 Trace/Log/Metric 上报到任何支持 OTLP 的后端
  *                （如 ClickHouse、Jaeger、Grafana Tempo/Loki/Mimir、SigNoz、OTel Collector 等）
- * - "internal" — 内部私有模块（通过 git submodule 引入，智研 + Kafka + Langfuse）
+ * - "internal" — 内部私有模块（通过 git submodule 引入，智研 + Kafka）
  */
 export interface ObservabilityConfig {
   /** 后端类型：noop | console | otlp | internal */
@@ -398,9 +385,6 @@ export interface ObservabilityConfig {
 
   /** Kafka Metric 配置（internal 模式使用） */
   kafka?: MetricBackendConfig;
-
-  /** Langfuse LLM Trace 配置（internal 模式使用） */
-  langfuse?: LLMTraceConfig;
 }
 
 // ============================

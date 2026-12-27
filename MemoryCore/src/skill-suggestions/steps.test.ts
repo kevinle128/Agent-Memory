@@ -264,7 +264,7 @@ describe("on the gateway", () => {
     const core = new TdaiCore({ hostAdapter: new StandaloneHostAdapter({ dataDir: h.dir, llmConfig: llm, logger, platform: "gateway" }), config, instanceId: "instance-1" });
     const calls: { stage: string; trace_name: string; outcome: string }[] = [];
     (core as unknown as { vectorStore: unknown }).vectorStore = { insertLlmCall: async (r: (typeof calls)[number]) => void calls.push(r) };
-    const gateway = { config: { memory: config, observability: { langfuse: { enabled: false } } }, logger, core } as unknown as {
+    const gateway = { config: { memory: config, observability: {} }, logger, core } as unknown as {
       deviceCaptureStore: DeviceCaptureStore;
       skillSuggestions: SkillSuggestionWorker;
     };

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# p2-observability.sh —— P2 观测性 16 项核对（Langfuse / Opik / ClickHouse / TDAI）
+# p2-observability.sh —— P2 观测性核对（Opik / ClickHouse / TDAI）
 #
 # 对照 docs/design/2026-09-22-refactor-verification-prioritized.md §P2
 # 全部为"查面板/查库"式验证，无破坏性操作。
@@ -11,11 +11,8 @@
 #   MODEL     价目表内的模型
 #   CH_URL    ClickHouse 查询端点, 形如 "http://<host>:8123/?user=<u>&password=<p>"
 #   CORE_URL  Core 服务根地址, 形如 "http://<host>:8420"
-#   LF_URL    Langfuse 根地址
-#   LF_PK     Langfuse Public Key   (pk-lf-...)
-#   LF_SK     Langfuse Secret Key   (sk-lf-...)
 #   OPIK_URL  Opik 根地址
-#   PROBE_USER_ID  Langfuse/Opik 过滤 trace 用的 userId (形如 usr-xxxxxxxx)
+#   PROBE_USER_ID  Opik 过滤 trace 用的 userId (形如 usr-xxxxxxxx)
 #   PROBE_TEAM_ID  TDAI L0 查询 team_id
 #   PROBE_AGENT_ID TDAI L0 查询 agent_id
 # 可选:
@@ -32,10 +29,6 @@ PROXY_STDOUT="${PROXY_STDOUT:-/tmp/proxy-refactor.log}"
 PROXY_REPO="${PROXY_REPO:-$(git -C "$(dirname "$0")" rev-parse --show-toplevel 2>/dev/null)/MemoryProxy}"
 
 CH="${CH_URL:?CH_URL required, e.g. http://<host>:8123/?user=default&password=<pwd>}"
-LF="${LF_URL:?LF_URL required (Langfuse base URL)}"
-LF_PK="${LF_PK:?LF_PK required (Langfuse Public Key pk-lf-...)}"
-LF_SK="${LF_SK:?LF_SK required (Langfuse Secret Key sk-lf-...)}"
-LF_AUTH=$(printf '%s:%s' "$LF_PK" "$LF_SK" | base64 -w0)
 OPIK="${OPIK_URL:?OPIK_URL required}"
 CORE="${CORE_URL:?CORE_URL required}"
 PROBE_USER_ID="${PROBE_USER_ID:?PROBE_USER_ID required (usr-xxxxxxxx)}"
@@ -57,62 +50,6 @@ mkreq() {
     -H "x-claude-code-session-id: obs-probe-$RANDOM" \
     -d "{\"model\":\"$MODEL\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"obs probe\"}]}"
 }
-
-##############################################################################
-head_ "P2-P Langfuse (6)"
-##############################################################################
-mkreq; sleep 4
-
-LF_T=$(curl -s -m 15 "$LF/api/public/traces?limit=50&userId=$PROBE_USER_ID" -H "Authorization: Basic $LF_AUTH" 2>/dev/null)
-n=$(printf '%s' "$LF_T" | jq -r '.data | length' 2>/dev/null || echo 0)
-
-# P2-P1 trace 生成（name = model / keyId）
-if printf '%s' "$LF_T" | jq -e --arg exp "$MODEL / $PROBE_USER_ID" '.data[] | select(.name == $exp)' >/dev/null 2>&1; then
-  ok "P2-P1" "trace 存在, name='model / keyId' 格式 ($n 条)"
-else
-  bad "P2-P1" "未见 name='<model> / <keyId>' 的 trace"
-fi
-
-# P2-P2 agent_source tag
-if printf '%s' "$LF_T" | jq -e '.data[].tags // [] | .[] | select(startswith("agent_source:"))' >/dev/null 2>&1; then
-  ok "P2-P2" "trace tags 含 agent_source:* ($(printf '%s' "$LF_T" | jq -r '[.data[].tags[]? | select(startswith("agent_source:"))] | unique | join(",")' 2>/dev/null))"
-else
-  bad "P2-P2" "缺 agent_source tag"
-fi
-
-# P2-P3 protocol tag
-if printf '%s' "$LF_T" | jq -e '.data[].tags // [] | .[] | select(startswith("protocol:"))' >/dev/null 2>&1; then
-  ok "P2-P3" "trace tags 含 protocol:* ($(printf '%s' "$LF_T" | jq -r '[.data[].tags[]? | select(startswith("protocol:"))] | unique | join(",")' 2>/dev/null))"
-else
-  bad "P2-P3" "缺 protocol tag"
-fi
-
-# P2-P4 generation report（成功）：trace 有 output + usage
-if printf '%s' "$LF_T" | jq -e '.data[] | select(.output != null)' >/dev/null 2>&1; then
-  ok "P2-P4" "generation 有 output（成功上报）"
-else
-  bad "P2-P4" "trace 无 output"
-fi
-
-# P2-P5 failure report：发一个上游 400 的请求，看 Langfuse 是否有 error 标记
-curl -s -m 25 -o /dev/null -X POST "$PROXY/claude-code/$SPACE/v1/messages" \
-  -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
-  -H "x-claude-code-session-id: obs-fail-$RANDOM" \
-  -d '{"model":"no-such-model-fail","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}'
-sleep 4
-LF_F=$(curl -s -m 15 "$LF/api/public/traces?limit=30&userId=$PROBE_USER_ID" -H "Authorization: Basic $LF_AUTH" 2>/dev/null)
-if printf '%s' "$LF_F" | jq -e '.data[].tags // [] | .[] | select(. == "error")' >/dev/null 2>&1; then
-  ok "P2-P5" "上游失败 → Langfuse trace 带 error tag"
-else
-  skip "P2-P5" "未捕获 error tag（失败 trace 可能 unset 自动删除）"
-fi
-
-# P2-P6 debugMetadata: 需 langfuse.debug=true
-if grep -q "langfuse.debug" "$PROXY_STDOUT" 2>/dev/null || grep -q '"debug":true' "$PROXY_STDOUT" 2>/dev/null; then
-  ok "P2-P6" "langfuse.debug 已开启"
-else
-  skip "P2-P6" "langfuse.debug=false（config 决定，需显式打开才产出 observationMetadata）"
-fi
 
 ##############################################################################
 head_ "P2-Q Opik (4)"
@@ -222,7 +159,7 @@ fi
 skip "P2-T5" "identity 记录只进进程内 recentInspections（源码实现, 无 CH 表; 清单该表述与实现不符）"
 
 ##############################################################################
-head_ "P2-U TDAI L0 + Skill (5)"
+head_ "P2-U TDAI L0 + Skill (4)"
 ##############################################################################
 
 l0() {
@@ -266,14 +203,6 @@ if (( sc > 0 )); then
   ok "P2-U3" "skill 归档链路活跃 (skill-conversation-add $sc 次)"
 else
   bad "P2-U3" "未见 skill 归档"
-fi
-
-# P2-U4 archiveProtocol 正确 —— skill extract 的 langfuse trace 带 protocol tag
-LF_SK=$(curl -s -m 15 "$LF/api/public/traces?limit=30&tags=skill-extract" -H "Authorization: Basic $LF_AUTH" 2>/dev/null)
-if printf '%s' "$LF_SK" | jq -e '.data | length > 0' >/dev/null 2>&1; then
-  ok "P2-U4" "skill.extract trace 存在 ($(printf '%s' "$LF_SK" | jq -r '.data|length') 条)"
-else
-  skip "P2-U4" "skill.extract trace 未查到"
 fi
 
 # P2-U5 mem 命令也触发 L0

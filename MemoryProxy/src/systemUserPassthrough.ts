@@ -14,7 +14,6 @@
  * Observability, however, IS preserved — internal service traffic must still
  * be visible in dashboards:
  *  - Opik trace + LLM span (raw request / response, no flattening)
- *  - Langfuse generation under a deterministic turn trace
  *  - ClickHouse / JSONL usage row (attributed to systemUser.userId)
  *  - MemoryPlus credit report (spaceId = memory instance from path)
  *
@@ -41,7 +40,6 @@
  * "meddling".
  */
 
-import { previewLogText } from "./report/redact-log-text.js";
 import type { Context } from "hono";
 import { writeLog } from "./logger.js";
 import { log } from "./report/log.js";
@@ -54,19 +52,8 @@ import {
   opikUpdateTrace,
   uuidv7,
 } from "./opik.js";
-import {
-  langfuseReportGeneration,
-  langfuseReportFailure,
-  langfuseTurnTraceId,
-} from "./langfuse.js";
 import type { ProxyConfig } from "./types.js";
-import { langfuseOutputFromReply, langfuseReplyStatus, redactRequestPayload, type LangfuseReplyStatus, type ReplyKind } from "./common/langfuse-payload.js";
-import {
-  AnthropicMessageAssembler,
-  OpenAIChatAssembler,
-  ResponsesAssembler,
-  parseSseData,
-} from "./session-trace/assemble.js";
+import { redactRequestPayload } from "./common/redact-request.js";
 import type { SystemUserMatch } from "./systemUser.js";
 import {
   getInstanceUpstreamConfigs,
@@ -181,7 +168,7 @@ function extractNonStreamUsage(
  *   - sessionKey  = spaceId (internal users multiplex one instance;
  *                   no per-conversation isolation is needed)
  *
- * `traceInput` / `traceOutput` are handed to opik/langfuse raw — parsed JSON
+ * `traceInput` / `traceOutput` are handed to opik raw — parsed JSON
  * when possible, otherwise the string body. No message flattening.
  */
 async function recordTracesAndUsage(params: {
@@ -196,16 +183,8 @@ async function recordTracesAndUsage(params: {
   traceId: string;
   requestPayload: unknown; // parsed body OR raw string
   responsePayload: unknown; // parsed body OR raw string
-  /**
-   * Langfuse output when it differs from `responsePayload`: the assistant
-   * message rebuilt from a stream. Opik keeps the raw SSE text.
-   */
-  langfuseOutput?: unknown;
-  /** Level and metadata of a stream that was cut or failed. */
-  langfuseStatus?: LangfuseReplyStatus;
   usage: Record<string, unknown> | null;
   upstreamRequestId?: string;
-  status: number;
   /**
    * true = 该请求走的是 custom extraction upstream(用户自定义 base_url + api_key)。
    * proxy 官方 tpm 桶不记这类 token —— 用户的 quota 用户自己管。
@@ -215,12 +194,10 @@ async function recordTracesAndUsage(params: {
 }): Promise<void> {
   const {
     config, match, path, upstreamUrl, modelId, startTime, endTime, stream,
-    traceId, requestPayload, responsePayload, usage, upstreamRequestId, status,
+    traceId, requestPayload, responsePayload, usage, upstreamRequestId,
     isCustomExtraction,
   } = params;
-  const langfuseResponse = params.langfuseOutput ?? responsePayload;
-  const langfuseStatus = params.langfuseStatus ?? { metadata: {} };
-  // Both sinks get the request with credentials redacted: top-level credential keys dropped,
+  // The sink gets the request with credentials redacted: top-level credential keys dropped,
   // known nested ones (MCP tokens, tool headers) replaced, and an unparsable body replaced by a
   // placeholder. The upstream request is not touched.
   const safeRequest = redactRequestPayload(requestPayload);
@@ -367,75 +344,6 @@ async function recordTracesAndUsage(params: {
     });
   }
 
-  // ── Langfuse: generation under a deterministic turn trace ────────────────
-  //
-  // We use turnSeq=0 because internal users don't have a session-init or
-  // per-turn counter — one request = one trace = one generation. `sessionId`
-  // is the memory instance id, so Langfuse groups all requests for the same
-  // memory under one session view.
-  const lfTraceId = langfuseTurnTraceId(sessionKey, 0);
-  try {
-    if (status >= 200 && status < 400) {
-      langfuseReportGeneration({
-        traceId: lfTraceId,
-        name: modelId,
-        model: modelId,
-        startTime,
-        endTime,
-        input: safeRequest,
-        output: langfuseResponse ?? null,
-        level: langfuseStatus.level,
-        statusMessage: langfuseStatus.statusMessage,
-        usage: usage ?? undefined,
-        traceName: `${modelId} / ${match.name}`,
-        userId: attributionKey,
-        sessionId: sessionKey,
-        // 统一走 instanceId（mergeInstanceId 负责落进 trace/observation metadata）。
-        // 内部变量仍叫 spaceId（与 CH/credit 命名一致），只有 Langfuse 这层改名。
-        instanceId: spaceId || undefined,
-        tags: traceTags,
-        traceInput: safeRequest,
-        traceOutput: langfuseResponse ?? undefined,
-        traceMetadata: {
-          stream,
-          upstreamUrl,
-          systemUser: match.name,
-        },
-        observationMetadata: {
-          stream,
-          upstream_request_id: upstreamRequestId,
-          status,
-          ...langfuseStatus.metadata,
-        },
-      });
-    } else {
-      langfuseReportFailure({
-        lf: {
-          traceId: lfTraceId,
-          turnSeq: 0,
-          traceName: `${modelId} / ${match.name}`,
-          userId: attributionKey,
-          sessionId: sessionKey,
-          instanceId: spaceId || undefined,
-          tags: traceTags,
-          routeTags: [],
-          userQuery: "",
-        },
-        model: modelId,
-        startTime,
-        endTime,
-        input: safeRequest,
-        status,
-        statusMessage: `upstream returned ${status}`,
-        observationMetadata: { stream, upstream_request_id: upstreamRequestId, systemUser: match.name },
-      });
-    }
-  } catch (err: unknown) {
-    log.warn("systemUser.langfuse_report_failed", {
-      systemUser: match.name,
-      error: err instanceof Error ? err.message : String(err),
-    });
-  }
 }
 
 /**
@@ -626,7 +534,6 @@ export async function handleSystemUserPassthrough(
       requestPayload,
       responsePayload: { error: message },
       usage: null,
-      status: 502,
       isCustomExtraction,
     }).catch(() => { /* best-effort */ });
 
@@ -658,21 +565,16 @@ export async function handleSystemUserPassthrough(
 
     if (tapStream) {
       consumeStream(tapStream, path)
-        .then(({ usage, rawText, reply, langfuseStatus }) => {
+        .then(({ usage, rawText }) => {
           const endTime = new Date().toISOString();
           return recordTracesAndUsage({
             config, match, path, upstreamUrl, modelId,
             startTime, endTime, stream: true, traceId,
             requestPayload,
-            // Opik gets the raw SSE text (capped). Langfuse gets the assistant
-            // message rebuilt from the events; the raw text is its fallback
-            // when no event could be assembled.
+            // Opik gets the raw SSE text (capped).
             responsePayload: rawText,
-            langfuseOutput: reply ?? rawText,
-            langfuseStatus,
             usage,
             upstreamRequestId,
-            status,
             isCustomExtraction,
           });
         })
@@ -702,7 +604,7 @@ export async function handleSystemUserPassthrough(
     config, match, path, upstreamUrl, modelId,
     startTime, endTime, stream: false, traceId,
     requestPayload, responsePayload, usage,
-    upstreamRequestId, status,
+    upstreamRequestId,
     isCustomExtraction,
   });
 
@@ -713,13 +615,12 @@ export async function handleSystemUserPassthrough(
 }
 
 /**
- * Consume a stream and return the raw text (for the Opik payload), the
- * extracted usage (Anthropic message_start/delta OR OpenAI final usage) and
- * the full assistant message rebuilt from every SSE event (for Langfuse).
+ * Consume a stream and return the raw text (for the Opik payload) and the
+ * extracted usage (Anthropic message_start/delta OR OpenAI final usage).
  *
  * Raw text is capped at 512 KiB — enough to see the shape of a response
- * without unbounded memory growth. Usage extraction and the rebuilt message
- * always use the full stream regardless of the cap.
+ * without unbounded memory growth. Usage extraction always uses the full
+ * stream regardless of the cap.
  */
 async function consumeStream(
   stream: ReadableStream<Uint8Array>,
@@ -727,25 +628,14 @@ async function consumeStream(
 ): Promise<{
   usage: Record<string, unknown> | null;
   rawText: string;
-  reply: Record<string, unknown> | undefined;
-  langfuseStatus: LangfuseReplyStatus;
 }> {
   const RAW_CAP = 512 * 1024;
   const isAnthropic = /\/v1\/messages(?:$|[/?])/.test(path);
-  const kind: ReplyKind = isAnthropic ? "anthropic" : /\/responses(?:$|[/?])/.test(path) ? "responses" : "openai";
-  const assembler = kind === "anthropic"
-    ? new AnthropicMessageAssembler()
-    : kind === "responses" ? new ResponsesAssembler() : new OpenAIChatAssembler();
-  let sseBuf = "";
-  const pushEvents = (block: string): void => {
-    for (const evt of parseSseData(block)) assembler.push(evt);
-  };
   const decoder = new TextDecoder();
   const reader = stream.getReader();
   let buf = "";
   let rawText = "";
   const anthropicUsage: Record<string, unknown> = {};
-  let readError: string | undefined;
 
   try {
     while (true) {
@@ -755,10 +645,6 @@ async function consumeStream(
       if (rawText.length < RAW_CAP) {
         rawText += chunk.slice(0, RAW_CAP - rawText.length);
       }
-      sseBuf += chunk;
-      const blocks = sseBuf.split("\n\n");
-      sseBuf = blocks.pop() ?? "";
-      for (const block of blocks) pushEvents(block);
 
       if (isAnthropic) {
         buf += chunk;
@@ -773,34 +659,20 @@ async function consumeStream(
     }
   } catch (err: unknown) {
     // An upstream reset, abort or timeout mid-stream: keep what arrived so the
-    // cut stream is still reported, with the read error as its status.
-    readError = err instanceof Error ? err.message : String(err);
-    log.warn("systemUser.stream_read_failed", { path, error: readError });
+    // cut stream is still reported.
+    log.warn("systemUser.stream_read_failed", { path, error: err instanceof Error ? err.message : String(err) });
   } finally {
     try { reader.releaseLock(); } catch { /* ignore */ }
   }
   if (isAnthropic && buf.trim()) {
     mergeAnthropicUsageFromEvent(buf, anthropicUsage);
   }
-  if (sseBuf.trim()) pushEvents(sseBuf);
 
   const usage = isAnthropic
     ? (Object.keys(anthropicUsage).length > 0 ? anthropicUsage : null)
     : extractSseUsage(buf);
 
-  const assembled = assembler.result();
-  return {
-    usage,
-    rawText,
-    reply: langfuseOutputFromReply(assembled, kind),
-    langfuseStatus: readError === undefined
-      ? langfuseReplyStatus(assembled)
-      : {
-          level: "ERROR",
-          statusMessage: previewLogText(`stream incomplete: stream read failed ${readError}`, 500),
-          metadata: { stream_incomplete: true, stream_incomplete_reason: "stream read failed" },
-        },
-  };
+  return { usage, rawText };
 }
 
 /** Merge Anthropic SSE `message_start` / `message_delta` usage into `sink`. */

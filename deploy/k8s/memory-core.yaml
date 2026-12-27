@@ -64,14 +64,6 @@ spec:
               valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: TDAI_METADATA_DEFAULT_TEAM_NAME, optional: true } }
             # A team catalog upload carries a whole plugin (10 MB of files, a third more as base64); Core refuses a larger body with 413.
             - { name: MEMORY_MAX_BODY_BYTES, value: "16777216" }
-            # Only for the traces of the model calls of Core itself. Captured turns go to the Langfuse that each team connects in the Panel.
-            - { name: LANGFUSE_ENABLED, value: "false" }
-            - name: LANGFUSE_HOST
-              valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: LANGFUSE_HOST } }
-            - name: LANGFUSE_PUBLIC_KEY
-              valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: LANGFUSE_PUBLIC_KEY } }
-            - name: LANGFUSE_SECRET_KEY
-              valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: LANGFUSE_SECRET_KEY } }
             - name: ANTIGRAVITY_OAUTH_CLIENT_ID
               valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: ANTIGRAVITY_OAUTH_CLIENT_ID } }
             - name: ANTIGRAVITY_OAUTH_CLIENT_SECRET

@@ -335,7 +335,7 @@ export async function requireWecomIdentity(
     known = await resolveWecomName(config, apiKey);
   } catch (error) {
     // CK is an attribution dependency, not a traffic dependency. Preserve the
-    // pre-feature behaviour when it is unavailable; Opik/Langfuse fall back
+    // pre-feature behaviour when it is unavailable; Opik falls back
     // to the existing keyId dimension for this request.
     log.warn("wecom_identity.lookup_failed_open", {
       error: error instanceof Error ? error.message : String(error),

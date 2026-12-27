@@ -17,7 +17,7 @@ export interface ApiTracePolicy {
   serviceLayerOnSuccess: boolean;
   /** 成功路径是否记录 store enter/exit */
   storeLayerOnSuccess: boolean;
-  /** 是否调用 trace.report（OTel/Langfuse） */
+  /** 是否调用 trace.report（OTel） */
   httpOtelReport: boolean;
 }
 

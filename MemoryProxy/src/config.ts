@@ -71,7 +71,6 @@ export const DEFAULT_CONFIG: ProxyConfig = {
     rotate: { maxSizeBytes: 100 * 1024 * 1024, backupLimit: 10 },
   },
   opik: { enabled: false, url: "", apiKey: "", stripRequestLogContent: false },
-  langfuse: { enabled: false, host: "", publicKey: "", secretKey: "", debug: false, maxQueueSize: 8192, flushAt: 256, flushInterval: 2 },
   clickhouse: {
     enabled: false,
     url: "",
@@ -482,16 +481,6 @@ export function buildConfig(overrides: CliOverrides = {}): ProxyConfig {
         overrides.opikApiKey ?? yaml.opik?.apiKey ?? DEFAULT_CONFIG.opik.apiKey,
       stripRequestLogContent:
         yaml.opik?.stripRequestLogContent ?? DEFAULT_CONFIG.opik.stripRequestLogContent,
-    },
-    langfuse: {
-      enabled: yaml.langfuse?.enabled ?? DEFAULT_CONFIG.langfuse.enabled,
-      host: yaml.langfuse?.host ?? DEFAULT_CONFIG.langfuse.host,
-      publicKey: yaml.langfuse?.publicKey ?? DEFAULT_CONFIG.langfuse.publicKey,
-      secretKey: yaml.langfuse?.secretKey ?? DEFAULT_CONFIG.langfuse.secretKey,
-      debug: yaml.langfuse?.debug ?? DEFAULT_CONFIG.langfuse.debug,
-      maxQueueSize: yaml.langfuse?.maxQueueSize ?? DEFAULT_CONFIG.langfuse.maxQueueSize,
-      flushAt: yaml.langfuse?.flushAt ?? DEFAULT_CONFIG.langfuse.flushAt,
-      flushInterval: yaml.langfuse?.flushInterval ?? DEFAULT_CONFIG.langfuse.flushInterval,
     },
     clickhouse: {
       enabled: yaml.clickhouse?.enabled ?? DEFAULT_CONFIG.clickhouse.enabled,

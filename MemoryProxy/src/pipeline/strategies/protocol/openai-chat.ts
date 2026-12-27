@@ -12,7 +12,7 @@
  * 尚未填的方法 (Phase 4 组装时补):
  *   - buildUpstreamBody: 需要 target 已 resolve + prepareUpstreamRequest 逻辑
  *   - buildUpstreamHeaders: 需要 effectiveApiKey + SKIP_REQUEST_HEADERS
- *   - createStreamTap: 需要完整 ctx (lf/tdai/opik/cfq) — Phase 4 定型
+ *   - createStreamTap: 需要完整 ctx (turn/tdai/opik/cfq) — Phase 4 定型
  *   - buildMemResponse: 大量入参, Phase 4 时按需
  *
  * 所以本策略当前不完整, 尚不能被 runPipeline 直接使用; 属于 "types.ts 契约 +

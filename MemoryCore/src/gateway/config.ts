@@ -182,17 +182,6 @@ export interface ClickHouseConfig {
   maxQueueSize?: number;
 }
 
-export interface LangfuseConfig {
-  /** 是否启用 Langfuse LLM trace 上报 (默认: false) */
-  enabled: boolean;
-  /** Langfuse 实例地址 (如 http://langfuse.example.local:3000) */
-  host: string;
-  /** Langfuse 公钥 */
-  publicKey: string;
-  /** Langfuse 私钥 */
-  secretKey: string;
-}
-
 /**
  * 可观测性配置（统一格式，四组件共用）。
  * 各组件按需启用对应子配置，未使用的子配置保持 enabled=false 即可。
@@ -225,11 +214,6 @@ export interface LangfuseConfig {
  *     brokers: "kafka.example.local:9092"
  *     topic: "memory_monitor"
  *     totalPartitions: 32
- *   langfuse:
- *     enabled: true
- *     host: "http://langfuse.example.local:3000"
- *     publicKey: "pk-lf-xxx"
- *     secretKey: "sk-lf-yyy"
  * ```
  */
 export interface ObservabilityConfig {
@@ -243,8 +227,6 @@ export interface ObservabilityConfig {
   barad?: BaradConfig;
   /** 智研监控宝 Metric 上报配置。 */
   zhiyan?: ZhiYanConfig;
-  /** Langfuse LLM trace 上报配置。 */
-  langfuse: LangfuseConfig;
 }
 
 /** Barad 云监控上报配置。 */
@@ -892,18 +874,7 @@ export function loadGatewayConfig(overrides?: GatewayConfigOverrides): GatewayCo
       : (env("KAFKA_METRIC_ENABLED") === "true" || Boolean(str(kafkaConfig, "brokers") ?? env("KAFKA_METRIC_BROKERS"))),
   };
 
-  // Langfuse config
-  const langfuseConfig = obj(observabilityConfig, "langfuse");
-  const langfuse: LangfuseConfig = {
-    enabled: langfuseConfig.enabled !== undefined
-      ? Boolean(langfuseConfig.enabled)
-      : env("LANGFUSE_ENABLED") === "true",
-    host: str(langfuseConfig, "host") ?? env("LANGFUSE_HOST") ?? "",
-    publicKey: str(langfuseConfig, "publicKey") ?? env("LANGFUSE_PUBLIC_KEY") ?? "",
-    secretKey: str(langfuseConfig, "secretKey") ?? env("LANGFUSE_SECRET_KEY") ?? "",
-  };
-
-  const observability: ObservabilityConfig = { otel, clickhouse, kafka, langfuse };
+  const observability: ObservabilityConfig = { otel, clickhouse, kafka };
 
   // Offload executor config (yaml: offload)
   const metadataConfig = obj(fileConfig, "metadata");

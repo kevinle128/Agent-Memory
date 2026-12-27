@@ -71,7 +71,7 @@ const args = (): CodexInjectionTextArgs => ({
   config: makeConfig(), sessionInfo: { session_id: "s", team_id: "t", agent_id: "a" },
   agentDetail: { id: "a", name: "Agent" } as never, taskDetail: null,
   traceId: "t", keyId: "k", modelId: "m", isStream: true, agentSource: "codex", userId: "u", spaceId: "sp", sessionKey: "sess",
-  turnSeq: 0, requestPath: "/codex/sp/responses", callerUserKey: null, freezeSessionId: "sess",
+  requestPath: "/codex/sp/responses", callerUserKey: null, freezeSessionId: "sess",
 });
 
 beforeEach(() => {

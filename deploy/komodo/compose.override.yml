@@ -4,18 +4,14 @@
 # MEMORY_BUILD_REVISION (the short commit), so the stack never builds on the server.
 #
 # Komodo cannot read server-only files, so the values that compose.yaml reads from
-# the optional env files next to core.yaml come from the stack environment here:
-# Langfuse tracing for Core LLM calls, and the Google OAuth app of AntiGravity
-# (without it AntiGravity pool accounts cannot sign in).
+# the optional env file next to core.yaml come from the stack environment here:
+# the Google OAuth app of AntiGravity (without it AntiGravity pool accounts cannot
+# sign in).
 services:
   memory-core:
     image: ghcr.io/kevinle128/agent-memory-core:${MEMORY_BUILD_REVISION:?set MEMORY_BUILD_REVISION}
     pull_policy: missing
     environment:
-      LANGFUSE_ENABLED: ${CORE_LANGFUSE_ENABLED:-false}
-      LANGFUSE_HOST: ${LANGFUSE_HOST:-}
-      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
-      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
       ANTIGRAVITY_OAUTH_CLIENT_ID: ${ANTIGRAVITY_OAUTH_CLIENT_ID:-}
       ANTIGRAVITY_OAUTH_CLIENT_SECRET: ${ANTIGRAVITY_OAUTH_CLIENT_SECRET:-}
       # Reasoning models on VTC need > 4096 output tokens so L1/L3 JSON is not cut off.

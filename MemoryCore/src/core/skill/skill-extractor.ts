@@ -158,8 +158,8 @@ export class SkillExtractor {
     if (!Array.isArray(messages) || messages.length === 0) {
       throw new Error("ExtractV2: messages must be a non-empty array of ExtractMessage");
     }
-    // [obs] 一次抽取一条汇总事件；LLM 内部 iteration 走 langfuse trace（trace.report
-    // → OTel Span → Langfuse SpanProcessor 过滤上报），这里只做「入口→出口」
+    // [obs] 一次抽取一条汇总事件；LLM 内部 iteration 走 trace.report
+    // → OTel Span，这里只做「入口→出口」
     // 的耗时 / 候选数量汇总，用 task_id 做 anchor 跟 worker 段对齐。obsLogger
     // 内部 try/catch + FileLogger + 后端降级，logger 挂了也不影响抽取本身。
     const t0 = Date.now();

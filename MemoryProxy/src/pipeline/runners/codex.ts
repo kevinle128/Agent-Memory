@@ -25,7 +25,6 @@
  * See docs/2026-08-07-codex-integration-plan.md.
  */
 
-import { previewLogText } from "../../report/redact-log-text.js";
 import type { Context } from "hono";
 import type { ProxyConfig } from "../../types.js";
 import { apiKeyToKeyId, extractBearerToken, opikCreateTrace, uuidv7 } from "../../opik.js";
@@ -90,17 +89,11 @@ import { buildPassThroughHeaders, sendRawUpstream, type RawHeaders } from "../..
 import type { IncomingMessage } from "node:http";
 import type { PoolRequest } from "../../subscription-pool/pool-request.js";
 import { log } from "../../report/log.js";
-import {
-  langfuseReportGeneration,
-  langfuseReportFailure,
-  langfuseTurnTraceId,
-  type LangfuseTurnContext,
-} from "../../langfuse.js";
-import { buildLangfuseRequestInput, langfuseOutputFromReply, langfuseReplyStatus } from "../../common/langfuse-payload.js";
 import { TdaiClient, buildTdaiClientForRequest } from "../../tdai/client.js";
 import { deriveTdaiIdentity } from "../../tdai/identity.js";
 import { stripAgentMessages } from "../../tdai/recorder.js";
 import { withSessionProject } from "../../project-scope/session-workspace.js";
+import type { ResponsesTurnContext } from "../stages/observability.js";
 import {
   ResponsesAssembler,
   buildSessionTurnContext,
@@ -148,7 +141,7 @@ const createCodexTdaiClient = buildTdaiClientForRequest;
  * 从 codex `input[]` 抽最后一条 role=user 的真实用户文本, 组装 TdaiMessage。
  * 相当于 tdai/recorder.ts::extractLatestUserMessage 的 codex 变体 —— 差别在
  * 遍历判据 (type==="message" && role==="user") 与文本取值 (content[].input_text)。
- * 复用 codexAdapter.extractUserText, 保证跟 codexHandler 里 langfuse traceInput
+ * 复用 codexAdapter.extractUserText, 保证跟 codexHandler 里的 userQuery
  * 使用同一份用户提问文本 (docs/2026-08-07-codex-integration-plan.md §9)。
  */
 function extractLatestCodexUserMessage(input: unknown): TdaiMessage | null {
@@ -325,7 +318,6 @@ export interface CodexInjectionTextArgs {
   userId: string;
   spaceId: string;
   sessionKey: string;
-  turnSeq: number;
   requestPath: string;
   callerUserKey: string | null;
   assetCapabilities?: import("../../injection/types.js").AssetCapabilityFlags;
@@ -384,8 +376,6 @@ export async function resolveCodexInjectionText(args: CodexInjectionTextArgs): P
     userId: args.userId,
     spaceId: args.spaceId,
     sessionKey: args.sessionKey,
-    // Same turn number as the Langfuse trace of the request, so the injection span joins that trace.
-    turnSeq: args.turnSeq,
     requestPath: args.requestPath,
     // Only system text is taken from the synthetic body; message-level injection has nowhere to land.
     custom: {
@@ -456,7 +446,7 @@ export interface CodexWsForward {
   /** Pool of the turn; null when the settled upstream is not a pool. */
   poolRequest: PoolRequest | null;
   upstreamUrl: string;
-  /** Start the observation of one upstream reply (usage, billing, archive, Langfuse). */
+  /** Start the observation of one upstream reply (usage, billing, archive). */
   /** `accountId` is the pool account of the socket, which may differ from this turn's own pool request. */
   openTap(accountId?: string): CodexWsTap;
 }
@@ -616,8 +606,8 @@ export async function runCodexPipeline(
 
   // 调用签名是 resolveModelId(creditPricingConfig, requestedModel) —— 之前
   // 错把 body 当第一参数（漏传 config）导致返回值是整个 body 对象。这个 bug
-  // 从 codex P1 接入首帧就存在，之前 codex 未接 langfuse 没被发现——接入后
-  // Langfuse trace name / observation name 都成了 " / usr-xxx" 空串前缀。
+  // 从 codex P1 接入首帧就存在，之前没被发现——接入后
+  // trace name / observation name 都成了 " / usr-xxx" 空串前缀。
   // 对齐 handler.ts:482 / anthropicHandler.ts 的调用姿势。
   let requestedModel = typeof body.model === "string" ? body.model : "";
 
@@ -673,7 +663,7 @@ export async function runCodexPipeline(
   // ── 5. Aux / WS warmup passthrough ─────────────────────────────────────────
   if (isAuxiliary || isWsWarmup) {
     pipe.info("CODEX_AUX", `${isWsWarmup ? "ws warmup" : "auxiliary"} request → passthrough (path=${path})`);
-    // aux / warmup 不上报 langfuse（跟 CC/CB 对齐——sidequery/fork/warmup 类不算真对话轮）
+    // aux / warmup 不记 turn（跟 CC/CB 对齐——sidequery/fork/warmup 类不算真对话轮）
     // A compaction request carries the whole history, so it must not carry the hook gate items.
     const auxBody = agent === "omp" ? stripOmpGateTurns(body, "openai-responses") : stripCodexGateTurns(body);
     wire.remove = removedInputIndexes(body.input, auxBody.input);
@@ -738,22 +728,15 @@ export async function runCodexPipeline(
 
   const callerUserKey = apiKey || null;
 
-  // ── 6b. Langfuse turn context (one trace = one turn) ────────────────────────
+  // ── 6b. Turn context ────────────────────────────────────────────────────────
   // codex 的 turn 序号从 body.input[] 里"人类输入"数量推导（同 CC/CB 惯例；
-  // 同 turn 内的工具循环请求会算出相同的 turnSeq → 同一 trace）。用户问题
+  // 同 turn 内的工具循环请求会算出相同的 turnSeq）。用户问题
   // 走 codex adapter 的 extractUserText——codex 用 input[] 而非 messages[]，
   // 通用 resolveLatestUserQuery 靠 costGuard profile 走 messages[]，这里不合用。
-  const turnSeq = countHumanTurnsResponses(body.input);
-  const userQuery = codexAdapter.extractUserText(body.input) ?? "";
-  const lf: LangfuseTurnContext = {
-    traceId: langfuseTurnTraceId(sessionKey, turnSeq),
-    turnSeq,
-    traceName: `${modelId} / ${wecomName || keyId}`,
-    userId: wecomName || keyId,
-    sessionId: sessionKey,
-    // 记忆实例 ID（kernel tenant）—— 供 Langfuse 按实例筛选/归集。
-    // 内部仍叫 spaceId（CH/credit 命名）；只有 Langfuse 对外叫 instanceId。
-    instanceId: spaceId || undefined,
+  const turn: ResponsesTurnContext = {
+    turnSeq: countHumanTurnsResponses(body.input),
+    userQuery: codexAdapter.extractUserText(body.input) ?? "",
+    sessionKey,
     // agent_source tag 标明客户端族群；protocol:responses 区分 codex 的 wire。
     tags: [
       `agent_source:${agentSource}`,
@@ -761,18 +744,16 @@ export async function runCodexPipeline(
       isStream ? "stream" : "non-stream",
       `session:${sessionKey}`,
     ],
-    routeTags: [],
-    userQuery,
   };
 
   // ── 6c. Legacy /proxy/<spaceId> —— 只做路由 + 压缩 + 计费 ───────────────────
   // 该前缀不带 agent 段，走到这里的客户端身份无从判断。记忆类功能全部跳过：
   // 按错误的 agent 画像弹表单、拦 mem 命令、往上下文注入资产，比不做更糟。
-  // archiveCtx=null 同时关掉 skill 提取与 TDAI L0 写入；lf 仍然构造，压缩、
+  // archiveCtx=null 同时关掉 skill 提取与 TDAI L0 写入；turn 仍然构造，压缩、
   // 计费与 usage 落表照常。
   if (isLegacyProxyPath(path)) {
     pipe.info("CODEX_LEGACY_PROXY", `legacy /proxy prefix → route+compress only (path=${path})`);
-    return forwardToUpstream(c, config, body, wire, traceId, startTime, keyId, wecomName || keyId, modelId, pipe, lf, null, {
+    return forwardToUpstream(c, config, body, wire, traceId, startTime, keyId, wecomName || keyId, modelId, pipe, turn, null, {
       seed: sessionTurnSeed,
       authUserId: userId,
     }, presetResolution, null);
@@ -1025,16 +1006,9 @@ export async function runCodexPipeline(
         createTdaiClientFn: createCodexTdaiClient,
         bodyMessages: extractSimpleMessages(input),
         assistantContentFormat: "responses-message",
-        startTime, keyId, assetCapabilities,
+        assetCapabilities,
         upstreamProtocol: "responses",
         userText,
-        langfuseCtx: {
-          traceId: lf.traceId,
-          userId: lf.userId,
-          sessionId: lf.sessionId,
-          tags: lf.tags,
-          instanceId: lf.instanceId,
-        },
       });
       if (memResp) return memResp;
     }
@@ -1054,7 +1028,7 @@ export async function runCodexPipeline(
       const injectedText = await resolveCodexInjectionText({
         config, sessionInfo, agentDetail: cachedAgentDetail, taskDetail: cachedTaskDetail,
         traceId, keyId, modelId: modelId as string, isStream, agentSource, userId: userId || "anonymous",
-        spaceId, sessionKey, turnSeq: lf.turnSeq, requestPath: c.req.path, callerUserKey,
+        spaceId, sessionKey, requestPath: c.req.path, callerUserKey,
         assetCapabilities, projectHash: sessionProject.projectHash, projectName: sessionProject.projectName,
         // Only a Codex request has the stable position and a real session id to keep the text for.
         freezeSessionId: agent === "codex" ? sessionId : null,
@@ -1151,7 +1125,7 @@ export async function runCodexPipeline(
   }
 
   // ── 11. Forward to upstream ────────────────────────────────────────────────
-  return forwardToUpstream(c, config, body, wire, traceId, startTime, keyId, wecomName || keyId, modelId, pipe, lf, archiveCtx, {
+  return forwardToUpstream(c, config, body, wire, traceId, startTime, keyId, wecomName || keyId, modelId, pipe, turn, archiveCtx, {
     seed: sessionTurnSeed,
     sessionInfo,
     authUserId: userId,
@@ -1312,7 +1286,7 @@ async function forwardToUpstream(
   obsProjectName: string,
   modelId: string,
   pipe: ReturnType<typeof createPipeline>,
-  lf: LangfuseTurnContext | null,
+  turn: ResponsesTurnContext | null,
   archiveCtx: CodexArchiveCtx | null = null,
   sessionTurn: PendingSessionTurn | null = null,
   presetResolution: ModelSourceResolution | undefined,
@@ -1373,7 +1347,7 @@ async function forwardToUpstream(
         signal: c.req.raw.signal,
         body,
         userKey: extractApiKeyFromContext(c, "bearer-first"),
-        bindSession: lf !== null || Boolean(wsTurn),
+        bindSession: turn !== null || Boolean(wsTurn),
         // The agents that are not codex name the conversation in `prompt_cache_key`.
         sessionId: agent !== "codex" && typeof body.prompt_cache_key === "string" && body.prompt_cache_key
           ? body.prompt_cache_key
@@ -1407,18 +1381,18 @@ async function forwardToUpstream(
   // items in place, so it has to land after every host-side mutation (model
   // resolution, instance override) and before the body is serialized below.
   //
-  // Auxiliary turns are excluded for the same reason they skip langfuse and
+  // Auxiliary turns are excluded for the same reason they skip
   // archive: they are client-driven background calls, not dialogue turns.
   let preparedStats: Record<string, unknown> | null = null;
   // A Codex request through the pool is forwarded as the client wrote it, so no stage may rewrite it.
   const passThrough = agent === "codex" && poolRequest !== null;
-  if (lf && Array.isArray(body.input) && !passThrough) {
+  if (turn && Array.isArray(body.input) && !passThrough) {
     preparedStats = await prepareUpstreamRequest({
       config,
       protocol: "responses",
       body,
       messages: body.input,
-      sessionKey: lf.sessionId,
+      sessionKey: turn.sessionKey,
       spaceId,
       pipe,
       upstreamCall: {
@@ -1427,8 +1401,7 @@ async function forwardToUpstream(
         model: modelId,
         tools: body.tools,
       },
-      userQuery: lf.userQuery,
-      lf,
+      userQuery: turn.userQuery,
       opikTraceId: traceId,
       opikKeyId: obsProjectName,
     });
@@ -1477,7 +1450,7 @@ async function forwardToUpstream(
         name: `${modelId} / ${obsProjectName}`,
         startTime,
         input: { messages: inputMessages },
-        tags: lf?.tags ?? [],
+        tags: turn?.tags ?? [],
         forkProjectName: "request_log",
         forkMetadata: {
           keyId,
@@ -1528,8 +1501,8 @@ async function forwardToUpstream(
         let controller!: ReadableStreamDefaultController<Uint8Array>;
         let ended = false;
         consumeCodexStream(new ReadableStream<Uint8Array>({ start: (ctl) => { controller = ctl; } }), {
-          lf, modelId, startTime, upstreamUrl, inputBody: sentBody, pipe, config, requestPath: c.req.path,
-          agentSource: agent, keyId, obsProjectName, sessionKey: lf?.sessionId ?? keyId, spaceId, traceId,
+          turn, modelId, startTime, upstreamUrl, inputBody: sentBody, pipe, config, requestPath: c.req.path,
+          agentSource: agent, keyId, obsProjectName, sessionKey: turn?.sessionKey ?? keyId, spaceId, traceId,
           forkTraceId, upstreamRequestId: "", skipCreditReport, preparedStats, archiveCtx, sessionTurnCtx,
           subscriptionAccountId: accountId ?? poolRequest?.accountId ?? undefined,
         });
@@ -1576,23 +1549,6 @@ async function forwardToUpstream(
     } else {
       pipe.error("CODEX_FORWARD", err instanceof Error ? err : new Error(String(err)));
     }
-    // 上报 langfuse 失败（转发异常 —— 上游未回响应体，只有本地 fetch 抛错）
-    if (lf) {
-      try {
-        langfuseReportFailure({
-          lf,
-          model: modelId,
-          startTime,
-          endTime: new Date().toISOString(),
-          input: buildLangfuseRequestInput(sentBody),
-          statusMessage: previewLogText(`forward error: ${err instanceof Error ? err.message : String(err)}`, 500),
-          extraTags: ["error"],
-          observationMetadata: { stage: "forward", stream: true, upstreamUrl },
-        });
-      } catch (lfErr: unknown) {
-        pipe.error("LANGFUSE_SPAN", lfErr);
-      }
-    }
     return c.json(
       { error: "Upstream request failed", detail: err instanceof Error ? err.message : String(err) },
       502,
@@ -1622,32 +1578,10 @@ async function forwardToUpstream(
     return new Response(upstreamResp.body, { status: upstreamResp.status, headers });
   }
 
-  // ── 上游 4xx/5xx：拷贝一份 body 文本用于 langfuse 错误上报；成功则 tap ──
+  // ── 上游 4xx/5xx：原样返回 body；成功则 tap ──
   // codex Responses API 只有 SSE 流式响应，不区分 stream / non-stream 处理。
   if (upstreamResp.status >= 400) {
-    const failedRequestId = upstreamResp.headers.get("x-request-id") || "";
-    // 4xx/5xx 通常返 JSON error（很小），完整读出来带进 langfuse 便于排查
     const errText = await upstreamResp.text();
-    if (lf) {
-      try {
-        langfuseReportFailure({
-          lf,
-          model: modelId,
-          startTime,
-          endTime: new Date().toISOString(),
-          input: buildLangfuseRequestInput(sentBody),
-          status: upstreamResp.status,
-          statusMessage: previewLogText(errText, 500),
-          extraTags: ["error"],
-          observationMetadata: {
-            stage: "upstream", stream: true, upstreamUrl,
-            ...(failedRequestId ? { upstream_request_id: failedRequestId } : {}),
-          },
-        });
-      } catch (lfErr: unknown) {
-        pipe.error("LANGFUSE_SPAN", lfErr);
-      }
-    }
     return new Response(errText, {
       status: upstreamResp.status,
       headers: filterResponseHeaders(upstreamResp.headers),
@@ -1674,13 +1608,13 @@ async function forwardToUpstream(
     } catch {
       // Preserve an unexpected non-JSON response without billing it.
     }
-    if (lf) {
+    if (turn) {
       void notifyUpstreamResponse(config, {
         protocol: "responses",
-        sessionKey: lf.sessionId,
+        sessionKey: turn.sessionKey,
         model: modelId,
         stream: false,
-        turnSeq: lf.turnSeq,
+        turnSeq: turn.turnSeq,
         text: outputText,
         toolCalls,
         usage: usage ?? {},
@@ -1692,9 +1626,9 @@ async function forwardToUpstream(
         event: "usage",
         modelId,
         keyId,
-        sessionKey: lf?.sessionId ?? keyId,
-        turnSeq: lf?.turnSeq,
-        userInput: lf?.userQuery || undefined,
+        sessionKey: turn?.sessionKey ?? keyId,
+        turnSeq: turn?.turnSeq,
+        userInput: turn?.userQuery || undefined,
         upstreamUrl,
         stream: false,
         usage,
@@ -1722,7 +1656,7 @@ async function forwardToUpstream(
         startTime: new Date(startTime),
         reqIds: pipe.ids(),
         upstreamRequestId,
-        sessionKey: lf?.sessionId ?? keyId,
+        sessionKey: turn?.sessionKey ?? keyId,
         stream: false,
         keyId,
         routedFrom: "",
@@ -1744,12 +1678,12 @@ async function forwardToUpstream(
     });
   }
 
-  // 2xx: aux 场景 (lf=null && archiveCtx=null) 直接透传不 tap; 主对话场景 tap
-  // 一份用于 langfuse 上报 + skill/L0 归档 hook (P1-P2 gap 修复)。
-  // 只要有 lf 或 archiveCtx 任一非空就必须 tee 一份 tap 流。
+  // 2xx: aux 场景 (turn=null && archiveCtx=null) 直接透传不 tap; 主对话场景 tap
+  // 一份用于 skill/L0 归档 hook。
+  // 只要有 turn 或 archiveCtx 任一非空就必须 tee 一份 tap 流。
   // Main turns are tapped for observability/archive; auxiliary Responses calls
   // are tapped for credit only.
-  const needTap = Boolean(lf) || Boolean(archiveCtx) || !skipCreditReport;
+  const needTap = Boolean(turn) || Boolean(archiveCtx) || !skipCreditReport;
   if (!needTap || !upstreamResp.body) {
     // 不 tap 也要剥离：注入与否跟观测无关，客户端校验一样会拒。
     return new Response(
@@ -1769,7 +1703,7 @@ async function forwardToUpstream(
 
   const [rawClientStream, tapStream] = upstreamResp.body.tee();
   consumeCodexStream(tapStream, {
-    lf,
+    turn,
     modelId,
     startTime,
     upstreamUrl,
@@ -1780,7 +1714,7 @@ async function forwardToUpstream(
     agentSource: agent,
     keyId,
     obsProjectName,
-    sessionKey: lf?.sessionId ?? keyId,
+    sessionKey: turn?.sessionKey ?? keyId,
     spaceId,
     // Opik trace id —— 必须是 opikCreateTrace 生成的那个 (pipeline 内部
     // traceId 与它同值, 但显式传递避免以后两者分叉时静默错位)。
@@ -1808,18 +1742,15 @@ async function forwardToUpstream(
   );
 }
 
-// ── Langfuse helpers ─────────────────────────────────────────────────────────
+// ── Stream helpers ───────────────────────────────────────────────────────────
 
 // countHumanTurnsCodex 合并到 turnSeq.ts::countHumanTurnsResponses (Round 7)。
 // 保留别名 export 供 backward-compat (老测试还 import 这个名字)。
 export { countHumanTurnsResponses as countHumanTurnsCodex } from "../../turnSeq.js";
 
 export interface CodexTapContext {
-  /**
-   * langfuse trace context; null 表示 aux 场景不上报 langfuse 但可能仍需
-   * 归档 (理论上 aux 不会带 archiveCtx, 两者同时 null 时上游 tap 干脆不启动)。
-   */
-  lf: LangfuseTurnContext | null;
+  /** null for an auxiliary request, which has no turn. */
+  turn: ResponsesTurnContext | null;
   modelId: string;
   startTime: string;
   upstreamUrl: string;
@@ -1835,8 +1766,7 @@ export interface CodexTapContext {
   sessionKey?: string;
   /**
    * Opik trace id —— 由 forwardToUpstream 里的 opikCreateTrace 生成。
-   * ⚠️ 与 lf.traceId (Langfuse, sha256 hex) 是两套独立 id，不能混用:
-   *   Opik 要求 v7 UUID，传 Langfuse 的 32 位 hex 会被 400 拒。
+   * ⚠️ Opik 要求 v7 UUID。
    * 缺省 (undefined) 时 span 上报会带空 trace_id 被 Opik 422 拒。
    */
   traceId?: string;
@@ -1861,7 +1791,7 @@ export interface CodexTapContext {
 }
 
 /**
- * 消费 codex Responses API SSE 流，提取 usage + assistant output，上报 langfuse。
+ * 消费 codex Responses API SSE 流，提取 usage + assistant output。
  *
  * codex SSE 关键帧（见 docs/2026-08-05-codex-onboarding.md §7.5.2/3）：
  *   - response.output_text.delta:  {delta: "..."}                → 累积 assistant 文本
@@ -1871,7 +1801,7 @@ export interface CodexTapContext {
  * 失败静默——埋点绝不影响业务链路。
  */
 export function consumeCodexStream(stream: ReadableStream<Uint8Array>, ctx: CodexTapContext): void {
-  const { lf, modelId, startTime, upstreamUrl, inputBody, pipe, archiveCtx } = ctx;
+  const { turn, modelId, startTime, upstreamUrl, inputBody, pipe, archiveCtx } = ctx;
 
   (async () => {
     const decoder = new TextDecoder();
@@ -1880,9 +1810,8 @@ export function consumeCodexStream(stream: ReadableStream<Uint8Array>, ctx: Code
     let outputText = "";
     let toolUseCount = 0;
     let toolCalls: UpstreamToolCall[] = [];
-    let stopReason: string | undefined;
     let streamCompleted = false;
-    // Always built: Langfuse needs the full reply; the session trace only takes it when recorded.
+    // Rebuilds the full reply for the session trace.
     const replyAssembler = new ResponsesAssembler();
     // 5 分钟兜底：客户端断开可能让上游流卡住，这里超时也强制收尾一次。
     const timeoutHandle = setTimeout(() => {
@@ -1902,13 +1831,13 @@ export function consumeCodexStream(stream: ReadableStream<Uint8Array>, ctx: Code
       if (ctx.sessionTurnCtx) submitSessionTurn(ctx.sessionTurnCtx, reply, modelId);
 
       const endTime = new Date().toISOString();
-      if (ctx.config && lf) {
+      if (ctx.config && turn) {
         void notifyUpstreamResponse(ctx.config, {
           protocol: "responses",
-          sessionKey: lf.sessionId,
+          sessionKey: turn.sessionKey,
           model: modelId,
           stream: true,
-          turnSeq: lf.turnSeq,
+          turnSeq: turn.turnSeq,
           text: outputText,
           toolCalls,
           usage,
@@ -1922,8 +1851,8 @@ export function consumeCodexStream(stream: ReadableStream<Uint8Array>, ctx: Code
           timestamp: endTime, modelId,
           keyId: ctx.keyId ?? "unknown",
           sessionKey: ctx.sessionKey ?? "",
-          turnSeq: lf?.turnSeq,
-          userInput: lf?.userQuery || undefined,
+          turnSeq: turn?.turnSeq,
+          userInput: turn?.userQuery || undefined,
           upstreamUrl, usage,
           requestReceivedAt: startTime,
           extensionStats: ctx.preparedStats ?? undefined,
@@ -1952,49 +1881,6 @@ export function consumeCodexStream(stream: ReadableStream<Uint8Array>, ctx: Code
           routedFrom: "",
         }, pipe).catch((err: unknown) => pipe.error("CREDIT_REPORT", err));
       }
-      if (lf) {
-        try {
-          // Full Responses output (message, reasoning and function_call items)
-          // plus status, instead of a text-only summary.
-          const output = langfuseOutputFromReply(reply, "responses");
-          const replyStatus = langfuseReplyStatus(reply);
-          langfuseReportGeneration({
-            traceId: lf.traceId,
-            name: modelId,
-            model: modelId,
-            startTime,
-            endTime,
-            input: buildLangfuseRequestInput(inputBody),
-            output,
-            level: replyStatus.level,
-            statusMessage: replyStatus.statusMessage,
-            usage: Object.keys(usage).length > 0 ? usage : undefined,
-            traceName: lf.traceName,
-            userId: lf.userId,
-            sessionId: lf.sessionId,
-            instanceId: lf.instanceId,
-            tags: lf.tags,
-            traceInput: lf.userQuery || undefined,
-            traceOutput: output,
-            traceMetadata: {
-              stream: true,
-              upstreamUrl,
-              stop_reason: stopReason,
-              tool_use_count: toolUseCount,
-            },
-            observationMetadata: {
-              stream: true,
-              stop_reason: stopReason,
-              tool_use_count: toolUseCount,
-              ...replyStatus.metadata,
-              ...(ctx.upstreamRequestId ? { upstream_request_id: ctx.upstreamRequestId } : {}),
-            },
-          });
-        } catch (lfErr: unknown) {
-          pipe.error("LANGFUSE_SPAN", lfErr);
-        }
-      }
-
       // ── Opik LLM span (bug B7 fix, gated by stageGates.opik) ──
       const tapAgentSource = ctx.agentSource ?? "codex";
       const codexAgent = resolveAgentStrategy(tapAgentSource);
@@ -2031,7 +1917,7 @@ export function consumeCodexStream(stream: ReadableStream<Uint8Array>, ctx: Code
       stageEmitModelIntent({
         gates: codexAgent.stageGates,
         sessionKey: `${tapAgentSource}:${ctx.sessionKey}`,
-        turnSeq: lf?.turnSeq ?? 0,
+        turnSeq: turn?.turnSeq ?? 0,
         spaceId: ctx.spaceId,
         userId: ctx.keyId ?? "unknown",
         agentSource: tapAgentSource,
@@ -2049,7 +1935,7 @@ export function consumeCodexStream(stream: ReadableStream<Uint8Array>, ctx: Code
       }
 
       // ── Skill/conversation/add + TDAI L0 归档 hook ──
-      // 对齐 anthropicHandler.ts 的 stream 分支 (line 1867-1948): langfuse 上报后
+      // 对齐 anthropicHandler.ts 的 stream 分支 (line 1867-1948):
       // 触发 skill 归档 + L0 write。失败静默 (内部已 warn), 不阻塞客户端 SSE。
       // archiveCtx=null (aux / 未初始化 session / bypass) 直接跳过。
       if (archiveCtx) {
@@ -2099,12 +1985,9 @@ export function consumeCodexStream(stream: ReadableStream<Uint8Array>, ctx: Code
               // 终态 `output[]` 带完整的 call_id 与逐字 arguments，比累积
               // response.function_call_arguments.delta 更可靠。
               if (resp?.output) toolCalls = collectResponsesToolCalls(resp.output);
-              stopReason = (resp?.status as string) ?? "completed";
             } else if (evtType === "response.incomplete") {
               // max_output_tokens / 其它中断（Responses API 标准）
               const resp = evt.response as Record<string, unknown> | undefined;
-              const details = resp?.incomplete_details as Record<string, unknown> | undefined;
-              stopReason = `incomplete:${details?.reason ?? "unknown"}`;
               if (resp?.usage) Object.assign(usage, resp.usage as Record<string, unknown>);
               if (resp?.output) toolCalls = collectResponsesToolCalls(resp.output);
             }

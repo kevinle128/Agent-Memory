@@ -15,15 +15,6 @@ import {
   opikUpdateTrace,
   uuidv7,
 } from "../../opik.js";
-import {
-  langfuseReportGeneration,
-  langfuseReportFailure,
-  langfuseTurnTraceId,
-  type LangfuseTurnContext,
-} from "../../langfuse.js";
-import { buildRequestDebugMetadata } from "../../common/langfuse-debug.js";
-import { buildLangfuseRequestInput, langfuseOutputFromRawReply, langfuseOutputFromReply, langfuseReplyStatus } from "../../common/langfuse-payload.js";
-import { countHumanTurns, resolveMonotonicTurnSeq, turnTraceScope } from "../../turnSeq.js";
 import type { ProxyConfig } from "../../types.js";
 import {
   resolveForwardTarget,
@@ -58,7 +49,7 @@ import { stageModelSource, applyModelSource, modelSourceErrorResponse } from "..
 import { stageModelGate, buildUnregisteredModelErrorBody } from "../stages/model-gate.js";
 import { stageCredit } from "../stages/credit.js";
 import { stageSystemUser } from "../stages/system-user.js";
-import { stageBuildLangfuseTurnContext, stageReportAnalyzerTrace } from "../stages/observability.js";
+import { stageResolveTurnContext, stageReportAnalyzerTrace } from "../stages/observability.js";
 import { stageResolveTurnSeq } from "../stages/turn-seq.js";
 import { stageSessionResetPreHook } from "../stages/session-reset-pre-hook.js";
 import { stageSessionResetConfirmation } from "../stages/session-reset-confirmation.js";
@@ -96,7 +87,6 @@ import {
   openaiReplyFromJson,
   parseSseData,
   submitSessionTurn,
-  type ModelReply,
   type SessionTurnContext,
 } from "../../session-trace/index.js";
 import { triggerSkillExtractIfReady } from "../../skill/handler-glue.js";
@@ -334,7 +324,6 @@ async function forwardWithRetry(
   forwardTimeoutMs: number,
   sessionKeyForDebug?: string,
   rateLimitContext?: { config: ProxyConfig; instanceId?: string },
-  onAttempt?: (attempt: { body: Record<string, unknown>; model: string }) => void,
 ): Promise<{ resp: Response; retried: boolean }> {
   // ── Optional full-body dump (dev only) ── PROXY_DEBUG_DUMP_BODY=/tmp/xxx
   if (process.env.PROXY_DEBUG_DUMP_BODY) {
@@ -376,7 +365,6 @@ async function forwardWithRetry(
     protocol: "openai",
     timeoutBehavior: "gated",
     buildRetryBody: (orig, retryModel) => ({ ...orig, model: retryModel }),
-    onAttempt,
   });
 }
 
@@ -421,9 +409,7 @@ export async function runOpenaiChatPipeline(
     format: "openai-chat", model: body.model, servesPool: false, teamId: null,
   });
   if (modelSource.kind === "error") return modelSourceErrorResponse(c, "openai", modelSource);
-  const modelSourceMetadata = modelSource.kind === "matched"
-    ? applyModelSource(c, body, modelSource, sourceAgent ?? "")
-    : {};
+  if (modelSource.kind === "matched") applyModelSource(c, body, modelSource, sourceAgent ?? "");
   const poolService = modelSource.kind === "matched"
     ? { routed: false, clientFacingModel: null }
     : applyPoolService(config, body);
@@ -571,7 +557,7 @@ export async function runOpenaiChatPipeline(
     const modelAliasApplied = gateResult.aliasApplied && typeof body.model === "string";
     if (modelAliasApplied) body.model = modelId;
   } else {
-    // gate 关闭时: modelId 仍需 resolve 保证下游 langfuse/logging 有值
+    // gate 关闭时: modelId 仍需 resolve 保证下游 logging 有值
     modelId = _isCustomUpstream ? requestedModel : resolveModelId(config.creditPricing, requestedModel);
   }
 
@@ -874,7 +860,7 @@ export async function runOpenaiChatPipeline(
       // hook-cache，若照常 prewarm 会白白多花 2-3s + 3 次网络请求（knowledge
       // 33% timeout 会被放大）。这里先做纯字符串解析（<1ms、无副作用），
       // 命中就置 memCommandPending 让 prewarm 分支短路；实际 mem-command 执行
-      // 仍在下方原位置进行，L0 write / skill extract / langfuse 全部保留。
+      // 仍在下方原位置进行，L0 write / skill extract 全部保留。
       //
       // fallback 语义：sessionJustRegistered 在此已定型（见上文 L786），
       // checkFirst 场景可安全复用。
@@ -972,12 +958,10 @@ export async function runOpenaiChatPipeline(
   // 解决的坑：CodeBuddy 走 OpenAI 协议命中本 handler，之前 mem-command intercept
   // 只挂在 anthropicHandler，CB 用户发 `mem:help` 会直接透传到上游 LLM，返回
   // LLM 幻觉出来的"帮助文本"（含 mem:atoms/mem:profile/mem:conversations 等
-  // 根本不存在的命令）。本次抓包 (langfuse trace d814929a...) 实证后补齐。
+  // 根本不存在的命令）。抓包实证后补齐。
   //
-  // ── Langfuse trace 对齐: 本 turn 的权威 turnSeq ─────────────────────────
-  // 跟 anthropic runner 做法一致, 先算一次, 下面三处 observation 入口
-  // (mem-command intercept / injection pipeline / stageBuildLangfuseTurnContext)
-  // 都用同一个值, 保证一个 turn 的所有 observation 挂到同一条 Langfuse trace。
+  // ── 本 turn 的权威 turnSeq ──────────────────────────────────────────
+  // 跟 anthropic runner 做法一致, 先算一次, 下面的 turn context 复用它。
   // openai-chat 没有 CC 的 fork/sidequery 分流概念, lane 走默认 "main"。
   //
   // Redis gate: 只在 Redis 开启时走新路径, 未开启时 undefined 透传 →
@@ -987,11 +971,6 @@ export async function runOpenaiChatPipeline(
         config, sessionKey, messages, protocol: "openai",
       })
     : undefined;
-  // Trace id scope of this request (compaction epoch). Computed here from the
-  // client messages, before injection edits them, and passed to the three
-  // observation entries so that they derive the same trace id.
-  const traceScope = turnTraceScope(messages as unknown[]);
-
   // 请求分类：OpenAI 协议不做 CC 的 fork/sidequery 分流（handler.ts 没接 CC
   // routing），所有请求都视为 main —— 与 codebuddy adapter classifyRequest 一致。
   // ── mem: command intercept (via shared stage) ────────────────────────
@@ -1013,13 +992,8 @@ export async function runOpenaiChatPipeline(
       createTdaiClientFn: createTdaiClient,
       bodyMessages: extractSimpleMessages(body.messages),
       assistantContentFormat: "openai-string",
-      startTime, keyId, assetCapabilities,
+      assetCapabilities,
       upstreamProtocol: "openai",
-      // 权威 turnSeq (与 injection / lf 构造共用) — mem-command span 挂同一
-      // Langfuse trace, 治理前走 inline countHumanTurns fallback 在 compaction
-      // 场景会漂移。
-      preResolvedTurnSeq: resolvedTurnSeq,
-      turnTraceScope: traceScope,
     });
     if (memResp) return memResp;
   }
@@ -1071,12 +1045,6 @@ export async function runOpenaiChatPipeline(
       callerUserKey: apiKey,
       projectHash: tdaiIdentity?.projectHash,
       projectName: tdaiIdentity?.projectName,
-      // 权威 turnSeq (与 mem-command / lf 构造共用) — 让
-      // LangfuseInjectionObserver 创建的 injection span 挂在 LLM generation
-      // 同一条 Langfuse trace 下。治理前走 stateless countHumanTurns, 和 lf
-      // 的 resolveMonotonicTurnSeq 在 compaction 场景会分家。
-      turnSeqOverride: resolvedTurnSeq,
-      turnTraceScope: traceScope,
     });
     body = injected.body;
     messages = injected.messages;
@@ -1150,7 +1118,7 @@ export async function runOpenaiChatPipeline(
 
   // ── Trace-level tags ──
   // agent_source 标明客户端族群（codebuddy / claude-code / codex / …），供
-  // Langfuse 上按客户端筛选 trace；protocol 只区分 wire 协议，同一 wire
+  // Opik 上按客户端筛选 trace；protocol 只区分 wire 协议，同一 wire
   // 可对应多个客户端。
   const traceTags: string[] = [
     `agent_source:${agentSource}`,
@@ -1159,49 +1127,21 @@ export async function runOpenaiChatPipeline(
     `session:${sessionKey}`,
   ];
 
-  // ── Langfuse turn context: one trace = one turn (deterministic traceId) ──
-  // Same (sessionKey, turnSeq) across a turn's tool-loop requests → same trace.
   // Prefer the extension's monotonic per-session turnSeq (survives context
   // compaction); fall back to the stateless count when it's not tracked.
   // Both sources drop back to 1 when their state is lost (truncated history /
   // expired counter), colliding with the usage rows this session already wrote
   // — Redis, when enabled, turns them into a per-session sequence that only
   // ever moves forward. See resolveMonotonicTurnSeq.
-  // ── Turn context 装配 via shared stageBuildLangfuseTurnContext ──
   // 58e4c55b opencode fix: opencode 的 userQuery 由 caller 算好后覆写, 不走
   // stage 内默认 resolveLatestUserQuery (见上方 opencodeUserQuery 计算与注释)。
-  // preResolvedTurnSeq=resolvedTurnSeq: 复用入口已算的权威 turnSeq, 跳过
-  // 本 stage 内重复的 countHumanTurns + Redis Lua, 保证 LLM generation 挂
-  // 到跟上面 injection / mem-command 同一条 Langfuse trace。
-  const { turnSeq, lf } = await stageBuildLangfuseTurnContext({
-    config, sessionKey, keyId, target, messages, protocol: "openai",
-    traceTags, path: c.req.path, headers: lcHeaders, body, spaceId,
+  const { turnSeq, userQuery } = await stageResolveTurnContext({
+    config, sessionKey, target, messages, protocol: "openai",
+    path: c.req.path, headers: lcHeaders, body,
     userQueryOverride: opencodeUserQuery,
-    wecomName,
     preResolvedTurnSeq: resolvedTurnSeq,
-    turnTraceScope: traceScope,
   });
-  stageReportAnalyzerTrace({ config, target, traceId, lf, keyId, sessionKey, turnSeq, startTime, spaceId });
-
-  // ── Langfuse debug metadata (only when config.langfuse.debug=true) ────────
-  // CB / cursor / windsurf 走 OpenAI 协议命中本 handler；开 debug 时把请求
-  // 结构 + 客户端指纹塞进 Langfuse observationMetadata，供抓包分析用。
-  // 默认关（{}），不污染线上 trace。详见 common/langfuse-debug.ts。
-  const langfuseDebug = config.langfuse.debug === true;
-  const debugMetadata = {
-    ...buildRequestDebugMetadata({
-      debug: langfuseDebug,
-      body: body as Record<string, unknown>,
-      headers: reqHeaders,
-      agentSource,
-      // 本 handler 不做 CC 客户端的 fork/sidequery 分流（只 anthropicHandler 走那套）
-      spaceId,
-      turnSeq,
-      requestPath: c.req.path,
-      protocol: "openai",
-    }),
-    ...modelSourceMetadata,
-  };
+  stageReportAnalyzerTrace({ config, target, traceId, projectName: wecomName || keyId, keyId, sessionKey, turnSeq, startTime });
 
   // ── Opik: create trace (gated by stageGates.opik) ─────────────────────
   const forkTraceId = _gates.opik ? opikCreateTrace(config, {
@@ -1244,9 +1184,8 @@ export async function runOpenaiChatPipeline(
       tools: body.tools,
       bodyOverrides: target.bodyOverrides ?? undefined,
     },
-    userQuery: lf.userQuery,
+    userQuery,
     spaceId,
-    lf,
     opikTraceId: traceId,
     opikKeyId: wecomName || keyId,
     skipPrepare: costGuardMode === "cheap" || target.skipPrepare === true,
@@ -1287,12 +1226,6 @@ export async function runOpenaiChatPipeline(
     };
   }
 
-  // Full native request for Langfuse, built from the body that goes upstream
-  // (after injection, preparation, body overrides and stream_options). A retry
-  // sends the client body instead, so the input is rebuilt from it below.
-  let langfuseInput = buildLangfuseRequestInput(upstreamBody);
-  let sentModel = target.model;
-
   // ── Forward to upstream (with automatic retry if configured) ──────────────
   // forwardTimeout gate 关闭 → 传 0 使 stageForwardWithRetry 的 timeoutBehavior='gated' 分支不设 AbortSignal
   const forwardTimeoutMs = _gates.forwardTimeout ? (config.server.forwardTimeoutMs ?? 600_000) : 0;
@@ -1314,11 +1247,6 @@ export async function runOpenaiChatPipeline(
       pipe, forwardTimeoutMs,
       sessionKey,
       rateLimitContext,
-      (attempt) => {
-        // The retry sends the client body with the retry target's model (buildRetryBody).
-        if (attempt.body !== upstreamBody) langfuseInput = buildLangfuseRequestInput(attempt.body);
-        sentModel = attempt.model;
-      },
     );
     upstreamResp = result.resp;
     retried = result.retried;
@@ -1326,20 +1254,6 @@ export async function runOpenaiChatPipeline(
     if (isRateLimitExceededError(err)) {
       pipe.info("RATE_LIMIT", "TPM/QPM exceeded");
       return err.response;
-    }
-    try {
-      langfuseReportFailure({
-        lf,
-        model: sentModel,
-        startTime,
-        endTime: new Date().toISOString(),
-        input: langfuseInput,
-        statusMessage: err instanceof Error ? err.message : "Upstream request failed",
-        extraTags: ["error"],
-        observationMetadata: { stage: "forward", ...debugMetadata },
-      });
-    } catch (langfuseErr: unknown) {
-      pipe.error("LANGFUSE_SPAN", langfuseErr);
     }
     return c.json({ error: "Upstream request failed" }, 502);
   }
@@ -1393,21 +1307,6 @@ export async function runOpenaiChatPipeline(
         spaceId,
         upstreamRequestId,
       });
-      try {
-        langfuseReportFailure({
-          lf,
-          model: effectiveModel,
-          startTime,
-          endTime: new Date().toISOString(),
-          input: langfuseInput,
-          status: upstreamResp.status,
-          statusMessage: previewLogText(errText, 500),
-          extraTags: ["error"],
-          observationMetadata: { stage: "upstream", stream: true, ...debugMetadata, ...(upstreamRequestId ? { upstream_request_id: upstreamRequestId } : {}) },
-        });
-      } catch (langfuseErr: unknown) {
-        pipe.error("LANGFUSE_SPAN", langfuseErr);
-      }
       pipe.streamDone(null);
       return new Response(clientPassStream, { status: upstreamResp.status, headers: respHeaders });
     }
@@ -1440,12 +1339,10 @@ export async function runOpenaiChatPipeline(
       isAuxiliary,
       isDshHeadless: _dshHeadless,
       sessionInfo,
-      lf,
+      turnSeq,
+      userQuery,
       spaceId,
       upstreamRequestId,
-      langfuseInput,
-      langfuseDebug,
-      debugMetadata,
       preparedStats,
       skipCreditReport,
       isCustomUpstream: _isCustomUpstream,
@@ -1471,11 +1368,8 @@ export async function runOpenaiChatPipeline(
 
   let usage: Record<string, unknown> | null = null;
   let assistantMessage: Record<string, unknown> | null = null;
-  // The reply JSON as the provider sent it, for Langfuse.
-  let langfuseRawReply: Record<string, unknown> | undefined;
   try {
     const respJson = JSON.parse(respText) as Record<string, unknown>;
-    langfuseRawReply = langfuseOutputFromRawReply(respJson);
     if (respJson.usage && typeof respJson.usage === "object") {
       usage = respJson.usage as Record<string, unknown>;
     }
@@ -1504,7 +1398,7 @@ export async function runOpenaiChatPipeline(
       sessionKey,
       model: effectiveModel,
       stream: false,
-      turnSeq: lf.turnSeq,
+      turnSeq,
       text: typeof assistantMessage?.content === "string" ? assistantMessage.content : "",
       toolCalls: (Array.isArray(assistantMessage?.tool_calls) ? assistantMessage.tool_calls : [])
         .map((tc) => {
@@ -1541,7 +1435,7 @@ export async function runOpenaiChatPipeline(
         emitModelIntentTelemetry({
           // 与 session_init_logs 对齐 compositeKey 形态
           sessionKey: `${agentSource}:${sessionKey}`,
-          turnSeq: lf.turnSeq,
+          turnSeq,
           spaceId,
           userId: keyId,
           agentSource,
@@ -1572,8 +1466,8 @@ export async function runOpenaiChatPipeline(
         modelId: effectiveModel,
         keyId,
         sessionKey,
-        turnSeq: lf.turnSeq,
-        userInput: lf.userQuery || undefined,
+        turnSeq,
+        userInput: userQuery || undefined,
         upstreamUrl: target.url,
         stream: false,
         usage,
@@ -1607,8 +1501,8 @@ export async function runOpenaiChatPipeline(
     }
 
     // 58e4c55b: opik LLM span 保留在 usage 块内 (span 需要 usage 数据);
-    // recordTdaiTurn + langfuseReportGeneration 外移到下面的 upstreamResp.ok 块,
-    // 让"上游 200 但没 usage"的成功响应也照常写 L0 + langfuse generation。
+    // recordTdaiTurn 外移到下面的 upstreamResp.ok 块,
+    // 让"上游 200 但没 usage"的成功响应也照常写 L0。
     if (_gates.opik) {
       opikCreateLlmSpan(config, {
         traceId,
@@ -1636,7 +1530,7 @@ export async function runOpenaiChatPipeline(
     }
   }
 
-  // A successful completion still has a conversation and a trace when the
+  // A successful completion still has a conversation when the
   // upstream omits usage. Only token accounting requires usage data.
   if (upstreamResp.ok) {
     if (!usage) pipe.info("USAGE_MISSING", "non-stream response had no usage object");
@@ -1648,49 +1542,8 @@ export async function runOpenaiChatPipeline(
       logExtractionSkipped(config, "tdai-memory", sessionKey);
     }
 
-    // Langfuse: report this LLM call as a generation under the turn trace.
-    // Output is the reply JSON as the provider sent it.
-    const langfuseOutput = langfuseRawReply;
-    try {
-      langfuseReportGeneration({
-        traceId: lf.traceId,
-        name: effectiveModel,
-        model: effectiveModel,
-        startTime,
-        endTime,
-        input: langfuseInput,
-        output: langfuseOutput,
-        usage: usage ?? undefined,
-        traceName: lf.traceName,
-        userId: lf.userId,
-        sessionId: lf.sessionId,
-        instanceId: lf.instanceId,
-        tags: lf.tags,
-        traceInput: lf.userQuery || undefined,
-        traceOutput: langfuseOutput,
-        traceMetadata: { stream: false, retried, upstreamUrl: target.url, ...logMeta, ...debugMetadata },
-        observationMetadata: { retried, ...logMeta, ...debugMetadata, ...(upstreamRequestId ? { upstream_request_id: upstreamRequestId } : {}) },
-      });
-    } catch (langfuseErr: unknown) {
-      pipe.error("LANGFUSE_SPAN", langfuseErr);
-    }
   } else if (upstreamResp.status >= 400) {
     pipe.error("UPSTREAM_4xx", `status=${upstreamResp.status} body=${previewLogText(respText, 1000)}`);
-    try {
-      langfuseReportFailure({
-        lf,
-        model: effectiveModel,
-        startTime,
-        endTime,
-        input: langfuseInput,
-        status: upstreamResp.status,
-        statusMessage: previewLogText(respText, 500),
-        extraTags: ["error"],
-        observationMetadata: { stage: "upstream", stream: false, ...debugMetadata, ...(upstreamRequestId ? { upstream_request_id: upstreamRequestId } : {}) },
-      });
-    } catch (langfuseErr: unknown) {
-      pipe.error("LANGFUSE_SPAN", langfuseErr);
-    }
   }
 
   pipe.responseDone(usage);
@@ -1810,18 +1663,13 @@ interface TapContext {
    * in tools) — behaves like aux for downstream side-effects. */
   isDshHeadless: boolean;
   sessionInfo: Record<string, unknown> | null | undefined;
-  /** Langfuse turn-trace context (trace = one turn). */
-  lf: LangfuseTurnContext;
+  turnSeq: number;
+  /** Latest human input of the turn; "" on a tool-loop continuation. */
+  userQuery: string;
   /** Space/tenant ID from request path. */
   spaceId?: string;
   /** Upstream response header `x-request-id` (empty when not returned). */
   upstreamRequestId?: string;
-  /** Full native request for Langfuse (`buildLangfuseRequestInput`), built once per request. */
-  langfuseInput: unknown;
-  /** `config.langfuse.debug === true` 的求值结果。 */
-  langfuseDebug: boolean;
-  /** buildRequestDebugMetadata 结果；debug=false 时为 {}。 */
-  debugMetadata: Record<string, unknown>;
   /** Opaque counters from the request-preparation stage; null when it didn't run. */
   preparedStats: Record<string, unknown> | null;
   /** Instance upstream config: skip credit reporting for custom model. */
@@ -1911,14 +1759,14 @@ function mergeToolCallDeltas(
  *  while extracting usage/content/tool_calls from SSE events in-band.
  */
 function createUsageTapTransform(ctx: TapContext): TransformStream<Uint8Array, Uint8Array> {
-  const { config, modelId, keyId, sessionKey, upstreamUrl, traceId, forkTraceId, startTime, inputMessages, retried, logMeta, pipe, lf, spaceId, upstreamRequestId } = ctx;
+  const { config, modelId, keyId, sessionKey, upstreamUrl, traceId, forkTraceId, startTime, inputMessages, retried, pipe, turnSeq, userQuery, spaceId, upstreamRequestId } = ctx;
 
   const decoder = new TextDecoder();
   let sseBuf = "";
   let lastUsage: Record<string, unknown> | null = null;
   let assistantContent = "";
   const toolCallAccumulators = new Map<number, ToolCallAccumulator>();
-  // Always built: Langfuse needs the full reply; the session trace only takes it when recorded.
+  // Rebuilds the full reply for the session trace.
   const replyAssembler = new OpenAIChatAssembler();
 
   function processSseChunk(chunk: string): void {
@@ -1932,58 +1780,6 @@ function createUsageTapTransform(ctx: TapContext): TransformStream<Uint8Array, U
       assistantContent += content;
       mergeToolCallDeltas(toolCallAccumulators, toolCallDeltas);
       parseSseData(part).forEach((evt) => replyAssembler.push(evt));
-    }
-  }
-
-  /**
-   * Langfuse: report the generation once, for a finished or a cut stream. The
-   * output is the message the assembler rebuilt from the SSE chunks (content,
-   * reasoning fields, complete tool_calls, finish_reason), not the text-only
-   * summary that feeds Opik and L0.
-   */
-  let langfuseReported = false;
-  function reportLangfuse(reply: ModelReply, endTime: string): void {
-    if (langfuseReported) return;
-    langfuseReported = true;
-    try {
-      const langfuseOutput = langfuseOutputFromReply(reply, "openai");
-      const streamDebugExtra = ctx.langfuseDebug
-        ? {
-            stream_tool_call_count: toolCallAccumulators.size,
-            stream_assistant_content_len: assistantContent.length,
-          }
-        : {};
-      const replyStatus = langfuseReplyStatus(reply);
-      langfuseReportGeneration({
-        traceId: lf.traceId,
-        name: modelId,
-        model: modelId,
-        startTime,
-        endTime,
-        input: ctx.langfuseInput,
-        output: langfuseOutput,
-        level: replyStatus.level,
-        statusMessage: replyStatus.statusMessage,
-        usage: lastUsage ?? undefined,
-        traceName: lf.traceName,
-        userId: lf.userId,
-        sessionId: lf.sessionId,
-        instanceId: lf.instanceId,
-        tags: lf.tags,
-        traceInput: lf.userQuery || undefined,
-        traceOutput: langfuseOutput,
-        traceMetadata: {
-          stream: true, retried, upstreamUrl, ...logMeta,
-          ...ctx.debugMetadata, ...streamDebugExtra,
-        },
-        observationMetadata: {
-          retried, ...logMeta,
-          ...ctx.debugMetadata, ...streamDebugExtra, ...replyStatus.metadata,
-          ...(upstreamRequestId ? { upstream_request_id: upstreamRequestId } : {}),
-        },
-      });
-    } catch (langfuseErr: unknown) {
-      pipe.error("LANGFUSE_SPAN", langfuseErr);
     }
   }
 
@@ -2027,7 +1823,7 @@ function createUsageTapTransform(ctx: TapContext): TransformStream<Uint8Array, U
         sessionKey,
         model: modelId,
         stream: true,
-        turnSeq: lf.turnSeq,
+        turnSeq,
         text: assistantContent,
         toolCalls: Array.from(toolCallAccumulators.values())
           .filter((acc) => acc.id && acc.functionArguments)
@@ -2046,7 +1842,7 @@ function createUsageTapTransform(ctx: TapContext): TransformStream<Uint8Array, U
       gates: ctx.gates,
       // 与 session_init_logs 对齐 compositeKey 形态
       sessionKey: `${ctx.agentSource}:${sessionKey}`,
-      turnSeq: lf.turnSeq,
+      turnSeq,
       spaceId: spaceId,
       userId: keyId,
       agentSource: ctx.agentSource,
@@ -2057,8 +1853,7 @@ function createUsageTapTransform(ctx: TapContext): TransformStream<Uint8Array, U
 
     if (lastUsage) {
       // 58e4c55b: token 记账 + usage log + opik span 保留在 usage 块内
-      // (三者都需要 usage 数据); 下面的 langfuseReportGeneration 外移,
-      // 让"上游 200 但没 usage chunk"的流也照常上报 generation。
+      // (三者都需要 usage 数据)。
       await stageRecordTokenUsage({
         config, gates: ctx.gates,
         isCustomUpstream: !!ctx.isCustomUpstream,
@@ -2067,7 +1862,7 @@ function createUsageTapTransform(ctx: TapContext): TransformStream<Uint8Array, U
       stageWriteUsageLog({
         config, gates: ctx.gates, pipe,
         timestamp: endTime, modelId, keyId, sessionKey,
-        turnSeq: lf.turnSeq, userInput: lf.userQuery || undefined,
+        turnSeq, userInput: userQuery || undefined,
         upstreamUrl, usage: lastUsage, requestReceivedAt: startTime,
         extensionStats: ctx.preparedStats ?? undefined,
         logMeta: ctx.logMeta, routedFrom: ctx.routedFrom, spaceId, upstreamRequestId,
@@ -2082,12 +1877,6 @@ function createUsageTapTransform(ctx: TapContext): TransformStream<Uint8Array, U
     }
 
     if (!lastUsage) pipe.info("USAGE_MISSING", "stream completed without usage chunk");
-    // Langfuse: report the completed turn even if the upstream omitted usage.
-    // Output is the message the assembler rebuilt from the SSE chunks (content,
-    // reasoning fields, complete tool_calls, finish_reason), not the text-only
-    // summary that feeds Opik and L0.
-    reportLangfuse(reply, endTime);
-
     if (ctx.l0Capture.skip) {
       console.log(`[tdai-l0] skip L0 write (subagent) session=${ctx.sessionKeyForSkill}`);
     } else if (ctx.tdaiClient && isExtractionAllowed(ctx.config, "tdai-memory")) {
@@ -2149,8 +1938,7 @@ function createUsageTapTransform(ctx: TapContext): TransformStream<Uint8Array, U
     }
   }
 
-  // `cancel` is in the Streams standard (Node 22+) but not yet in this TypeScript lib.
-  const transformer: Transformer<Uint8Array, Uint8Array> & { cancel?: () => void } = {
+  const transformer: Transformer<Uint8Array, Uint8Array> = {
     transform(chunk, controller) {
       controller.enqueue(chunk);
       try {
@@ -2162,15 +1950,6 @@ function createUsageTapTransform(ctx: TapContext): TransformStream<Uint8Array, U
     async flush() {
       try {
         await finalize();
-      } catch (err: unknown) {
-        pipe.error("STREAM_FINALIZE", err);
-      }
-    },
-    // The client disconnected: `flush` never runs. Report what was received, as an
-    // incomplete stream. Usage, credit and archive work are not done for a cut stream.
-    cancel() {
-      try {
-        reportLangfuse(replyAssembler.result(), new Date().toISOString());
       } catch (err: unknown) {
         pipe.error("STREAM_FINALIZE", err);
       }

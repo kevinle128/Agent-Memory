@@ -1,8 +1,8 @@
 /**
  * Turn 序号计数 —— 宿主侧无状态推导。
  *
- * 一个 trace = 一个 turn（一次用户输入）。一个 turn 内的工具循环会产生多次 upstream
- * 请求，它们必须算出**相同**的 turn 序号，才能在 Langfuse 中归并到同一个 trace。
+ * 一个 turn = 一次用户输入。一个 turn 内的工具循环会产生多次 upstream 请求，
+ * 它们必须算出**相同**的 turn 序号。
  *
  * 由于宿主侧没有逐请求的持久状态（turn 计数器在私有模块内部，不对外
  * 暴露逐 turn 序号），这里直接从 `messages` 历史推导：统计消息序列里"人类输入轮次"的
@@ -20,7 +20,6 @@
  * 开了 Redis 时由 `resolveMonotonicTurnSeq()` 把本地推导值换成会话级单调序号。
  */
 
-import { createHash } from "node:crypto";
 import type { ProxyConfig } from "./types.js";
 import { getRedisClient } from "./db/redis-client.js";
 import { log } from "./report/log.js";
@@ -61,63 +60,12 @@ export function countHumanTurns(messages: unknown[], protocol: "openai" | "anthr
   return count;
 }
 
-/** First text of a human user message that is not a `<system-reminder>`. */
-function firstHumanText(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  for (const block of content) {
-    const b = block as Record<string, unknown>;
-    if (b && typeof b === "object" && b.type === "text") {
-      const text = typeof b.text === "string" ? b.text : "";
-      if (!text.startsWith("<system-reminder>")) return text;
-    }
-  }
-  return "";
-}
-
-/**
- * Conversation epoch marker for the turn trace id.
- *
- * `countHumanTurns` starts again near 1 after a client compaction (the history
- * becomes summary + new prompt), so `sessionKey:turnSeq` alone repeats the ids
- * of turns written before the compaction. The epoch is a short hash of the
- * first human text of the first human user message: the first prompt before a
- * compaction, the summary after it. Clients that resend full history do not
- * change that text between the requests of one turn, so a turn keeps one id.
- *
- * Only the text is hashed: `cache_control` markers, images and
- * `<system-reminder>` blocks do not change the epoch. Returns "" when the
- * history has no human user message.
- */
-export function conversationEpoch(messages: unknown[]): string {
-  for (const msg of messages) {
-    const m = msg as Record<string, unknown> | null;
-    if (m?.role !== "user" || !isHumanUserContent(m.content)) continue;
-    const text = firstHumanText(m.content);
-    return createHash("sha256").update(text).digest("hex").slice(0, 12);
-  }
-  return "";
-}
-
-/**
- * Scope that goes into the turn trace id seed (see `langfuseTurnTraceId`).
- *
- * Requests on a lane other than "main" (Claude Code fork / sidequery) get the
- * lane in the scope. A fork carries the full history plus one extra prompt, so
- * its turn count is the count that the next main turn uses; without the lane
- * it writes its prompt over that turn's trace input.
- */
-export function turnTraceScope(messages: unknown[], lane = "main"): string {
-  const epoch = conversationEpoch(messages);
-  return lane === "main" ? epoch : `${epoch}:${lane}`;
-}
-
 /**
  * OpenAI Responses API (codex / workbuddy) 版本 —— 数 body.input[] 里
  * type="message" && role="user" 的项。
  *
  * 与 openai/anthropic 版本对齐: 同 turn 内的工具循环 (function_call +
- * function_call_output) 不新增 user message → 相同 turnSeq → 同一 langfuse trace。
+ * function_call_output) 不新增 user message → 相同 turnSeq → 同一 turn。
  *
  * 迁移前 codex/wb runner 各自复制了一份实现 (blueprint §2.4 复制粘贴)。
  */

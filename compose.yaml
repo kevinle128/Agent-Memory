@@ -39,15 +39,10 @@ services:
       TDAI_METADATA_DEFAULT_TEAM_NAME: ${TDAI_METADATA_DEFAULT_TEAM_NAME:-}
       # A team catalog upload holds a whole plugin; Core refuses a larger body with 413.
       MEMORY_MAX_BODY_BYTES: ${MEMORY_MAX_BODY_BYTES:-1048576}
-    # Optional server-only file with LANGFUSE_ENABLED, LANGFUSE_HOST,
-    # LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY, so Core LLM calls are traced.
-    # It is not in git; without it Langfuse stays off.
-    # The second optional server-only file holds ANTIGRAVITY_OAUTH_CLIENT_ID and
+    # The optional server-only file holds ANTIGRAVITY_OAUTH_CLIENT_ID and
     # ANTIGRAVITY_OAUTH_CLIENT_SECRET (the Google OAuth app of AntiGravity).
     # It is not in git either; without it AntiGravity accounts cannot sign in.
     env_file:
-      - path: ./deploy/compose/core-langfuse.env
-        required: false
       - path: ./deploy/compose/core-antigravity.env
         required: false
     volumes:
@@ -218,11 +213,6 @@ configs:
         injectors:
           - skill
           - tdai-memory
-      langfuse:
-        enabled: ${PROXY_LANGFUSE_ENABLED:-false}
-        host: "${LANGFUSE_HOST:-}"
-        publicKey: "${LANGFUSE_PUBLIC_KEY:-}"
-        secretKey: "${LANGFUSE_SECRET_KEY:-}"
       traceArchive:
         enabled: ${PROXY_TRACE_ARCHIVE_ENABLED:-false}
         dir: /data/tdai-memory-proxy/traces

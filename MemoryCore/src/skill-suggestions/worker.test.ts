@@ -59,7 +59,7 @@ describe("the switch", () => {
   /** Calls the gateway's own start of the capture history with only what it reads. */
   function startGatewayCapture(file: string, config: Record<string, unknown>) {
     const gateway = {
-      config: { memory: parseConfig(config), observability: { langfuse: { enabled: false } } },
+      config: { memory: parseConfig(config), observability: {} },
       logger: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} },
       core: { getVectorStore: () => undefined },
     } as unknown as { deviceCaptureStore: DeviceCaptureStore; skillSuggestions: SkillSuggestionWorker | null };

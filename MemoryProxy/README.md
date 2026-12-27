@@ -33,7 +33,7 @@ Coding agent (Claude Code / CodeBuddy / ...)
 - **Skill Bridge / Memory Bridge**: reverse-proxies MemoryCore's skill / memory HTTP tools, injecting `serviceToken` on forward so credentials never appear in an LLM-visible prompt.
 - **Unified storage abstraction (ProxyStorage)**: session init state, injection cache and Skill state (`inj:*` / `sk:*` / `vpin:*`) support five backends — Redis, COS (kernel-sts), SQLite, FS, Memory. COS is preferred for multi-node deployments.
 - **Input TPM / QPM rate limiting**: 60-second sliding-window limiting on Redis, keyed by `spaceId × final model`, adjustable at runtime via `/v3/admin/rate-limits`.
-- **Observability & usage reporting**: three independent channels — Opik trace, Langfuse (one trace = one turn), ClickHouse (per-turn token detail). Any one failing does not affect the business path.
+- **Observability & usage reporting**: two independent channels — Opik trace and ClickHouse (per-turn token detail). Any one failing does not affect the business path.
 - **Credit billing report**: after each upstream response completes, computes CreditDelta from the pricing table and reports it to the billing service; only requests whose path carries `/proxy/<spaceId>/` are counted.
 - **Multi-node deployment**: scales horizontally with an external gateway plus the COS backend; the `/skill-bridge` and `/memory-bridge` prefixes are passed through verbatim from the gateway to proxy instances.
 
@@ -51,7 +51,7 @@ POST /proxy/<spaceId>/v1/chat/completions | /v1/messages
    ├─ 5. rateLimit ── spaceId × final-model TPM/QPM limiting
    ├─ 6. forward ──── forward to the upstream LLM
    ├─ 7. extract ──── async write-back of conversation + L0 after the turn
-   └─ 8. report ───── ClickHouse / Langfuse / Opik / Credit reporting
+   └─ 8. report ───── ClickHouse / Opik / Credit reporting
 ```
 
 ## Memory layers & injection strategy
@@ -453,7 +453,7 @@ MemoryProxy/
     db/                               session / injection / Skill state persistence repos
     rate-limit/                       Input TPM / QPM limiting
     routes/                           admin endpoints (admin-auth / instance-destroy / rate-limits)
-    clickhouse.ts / langfuse.ts / opik.ts  three observability channels
+    clickhouse.ts / opik.ts            two observability channels
     credit-reporter.ts / pricing.ts   Credit billing report and pricing
     report/ / logger.ts               structured logging system and JSONL usage log
   gateway/                            optional load-balancing gateway (keyId consistent hashing)

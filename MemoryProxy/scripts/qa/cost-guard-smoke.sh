@@ -126,7 +126,7 @@ else
 fi
 
 # ── K6: analyzer trace report ────────────────────────────────────────────────
-# K1 请求已经应该产 analyzer trace 到 opik/langfuse, 这里从 log 里确认
+# K1 请求已经应该产 analyzer trace 到 opik, 这里从 log 里确认
 # analyzer 产生 cost_guard.analyzed 日志 (已在 K1 验证), 以及可选的
 # analyzer_usage 事件写 ClickHouse。
 if grep -q "cost_guard\.analyzed" "$CGLOG"; then

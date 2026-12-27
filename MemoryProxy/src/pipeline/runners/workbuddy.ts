@@ -13,11 +13,10 @@
  *   - injectWorkbuddyAssets：向 body.input[0].content[] 追加 `<tdai_injections>` wrapper
  *
  * 完整的 `handleWorkbuddyEndpoint(c, config)` 主 handler（含 auth / session-init /
- * mem-command / forward+langfuse tap）留到下一轮 server 路由接入时再补——
+ * mem-command / forward tap）留到下一轮 server 路由接入时再补——
  * 那部分需要引入大量 config/session 依赖，先隔离出来降低回归面。
  */
 
-import { previewLogText } from "../../report/redact-log-text.js";
 import type { Context } from "hono";
 import type { ProxyConfig } from "../../types.js";
 import { apiKeyToKeyId, extractBearerToken, opikCreateTrace, uuidv7 } from "../../opik.js";
@@ -83,13 +82,7 @@ import {
   buildFormResponse as buildCodexFormResponse,
   codexFormAnswersAsMessages,
 } from "../../session/codex/form.js";
-import {
-  langfuseReportGeneration,
-  langfuseReportFailure,
-  langfuseTurnTraceId,
-  type LangfuseTurnContext,
-} from "../../langfuse.js";
-import { buildLangfuseRequestInput, langfuseOutputFromReply, langfuseReplyStatus } from "../../common/langfuse-payload.js";
+import type { ResponsesTurnContext } from "../stages/observability.js";
 
 // ── TDAI L0 + Skill extraction imports ────────────────────────────────────────
 import { TdaiClient, buildTdaiClientForRequest } from "../../tdai/client.js";
@@ -300,15 +293,14 @@ export function injectWorkbuddyAssets(
   return { ...body, input: newInput };
 }
 
-// ── Human turn counting (langfuse 埋点辅助) ──────────────────────────────────
+// ── Human turn counting (埋点辅助) ──────────────────────────────────
 
 /**
  * 统计 WorkBuddy input[] 里的 "human turn" 数量。
  *
- * 用于 langfuse trace 的 turnSeq——只要客户端主动发出的用户消息（role=user
+ * 用于 turnSeq——只要客户端主动发出的用户消息（role=user
  * 且 type=message）参与计数；tool 调用产生的 function_call / function_call_output
- * / assistant 反馈不计入。这样同一轮内的多次 function_call 会merge 到同一个
- * trace，方便观测。
+ * / assistant 反馈不计入。这样同一轮内的多次 function_call 算作同一个 turn。
  *
  * 与 codex 的 countHumanTurnsCodex 同逻辑，为了保持"handler 之间零依赖"独立
  * 复制一份。
@@ -453,8 +445,8 @@ function buildUpstreamHeaders(c: Context, config: ProxyConfig): Record<string, s
 // filterResponseHeaders 合并到 common/constants.ts
 
 /**
- * Forward the request to upstream. On SSE responses with `lf != null`, tees
- * the stream and reports usage/text to langfuse (best-effort).
+ * Forward the request to upstream. On SSE responses, tees the stream and
+ * reports usage/text (best-effort).
  */
 async function forwardToUpstream(
   c: Context,
@@ -466,7 +458,7 @@ async function forwardToUpstream(
   obsProjectName: string,
   modelId: string,
   pipe: ReturnType<typeof createPipeline>,
-  lf: LangfuseTurnContext | null,
+  turn: ResponsesTurnContext | null,
   archiveCtx: WorkbuddyArchiveCtx | null = null,
   sessionTurn: PendingSessionTurn | null = null,
   presetResolution: ModelSourceResolution | undefined,
@@ -522,7 +514,7 @@ async function forwardToUpstream(
         signal: c.req.raw.signal,
         body,
         userKey: extractApiKeyFromContext(c, "bearer-first"),
-        bindSession: lf !== null,
+        bindSession: turn !== null,
       })
     : null;
   if (poolRequest) {
@@ -550,16 +542,16 @@ async function forwardToUpstream(
   // items in place, so it has to land after every host-side mutation (model
   // resolution, instance override) and before `bodyStr` freezes them below.
   //
-  // Auxiliary turns are excluded for the same reason they skip langfuse and
+  // Auxiliary turns are excluded for the same reason they skip
   // archive: they are client-driven background calls, not dialogue turns.
   let preparedStats: Record<string, unknown> | null = null;
-  if (lf && Array.isArray(body.input)) {
+  if (turn && Array.isArray(body.input)) {
     preparedStats = await prepareUpstreamRequest({
       config,
       protocol: "responses",
       body,
       messages: body.input,
-      sessionKey: lf.sessionId,
+      sessionKey: turn.sessionKey,
       spaceId,
       pipe,
       upstreamCall: {
@@ -568,8 +560,7 @@ async function forwardToUpstream(
         model: modelId,
         tools: body.tools,
       },
-      userQuery: lf.userQuery,
-      lf,
+      userQuery: turn.userQuery,
       opikTraceId: traceId,
       opikKeyId: obsProjectName,
     });
@@ -590,8 +581,7 @@ async function forwardToUpstream(
 
   // ── Opik: create trace (bug B7 fix 迁移时丢失, 本次补回) ──────────────────
   // 与 codex.ts / anthropic.ts 对齐。⚠️ 必须用**独立的 v7 UUID** 作 Opik
-  // trace id —— 不能复用 lf.traceId (那是 Langfuse 的 sha256 hex, Opik 会
-  // 以 "must be a version 7 UUID" 400 拒掉)。
+  // trace id (Opik 会以 "must be a version 7 UUID" 400 拒掉其它格式)。
   let forkTraceId: string | undefined;
   try {
     const { extractSimpleMessages: extractForOpik } = await import("../../mem-command/index.js");
@@ -602,7 +592,7 @@ async function forwardToUpstream(
       name: `${modelId} / ${obsProjectName}`,
       startTime,
       input: { messages: inputMessages },
-      tags: lf?.tags ?? [],
+      tags: turn?.tags ?? [],
       forkProjectName: "request_log",
       forkMetadata: {
         keyId,
@@ -678,28 +668,6 @@ async function forwardToUpstream(
     }
     const msg = err instanceof Error ? err.message : String(err);
     pipe.info("WORKBUDDY_FORWARD_ERR", msg);
-    // 网络层失败 → langfuse failure 上报，让线上可视化能看到
-    if (lf) {
-      try {
-        langfuseReportFailure({
-          lf,
-          model: modelId,
-          startTime,
-          endTime: new Date().toISOString(),
-          input: buildLangfuseRequestInput(body),
-          statusMessage: previewLogText(`fetch_failed: ${msg}`, 500),
-          extraTags: ["error"],
-          observationMetadata: {
-            stage: "forward",
-            stream: true,
-            upstreamUrl,
-            keyId,
-          },
-        });
-      } catch (lfErr: unknown) {
-        pipe.error("LANGFUSE_SPAN", lfErr);
-      }
-    }
     return c.json({ error: `Upstream fetch failed: ${msg}` }, 502);
   }
 
@@ -710,32 +678,6 @@ async function forwardToUpstream(
   const isSSE = contentType.includes("text/event-stream");
 
   pipe.forwardDone(upstreamResp.status, upstreamResp.headers.get("x-request-id") ?? undefined);
-
-  // 上游 4xx/5xx → langfuse failure 上报（body 已被上游消费，不重读，避免破坏流）
-  if (lf && upstreamResp.status >= 400) {
-    try {
-      langfuseReportFailure({
-        lf,
-        model: modelId,
-        startTime,
-        endTime: new Date().toISOString(),
-        input: buildLangfuseRequestInput(body),
-        status: upstreamResp.status,
-        statusMessage: `upstream_${upstreamResp.status}`,
-        extraTags: ["error"],
-        observationMetadata: {
-          stage: "upstream",
-          stream: true,
-          upstreamUrl,
-          keyId,
-          content_type: contentType,
-          ...(upstreamRequestId ? { upstream_request_id: upstreamRequestId } : {}),
-        },
-      });
-    } catch (lfErr: unknown) {
-      pipe.error("LANGFUSE_SPAN", lfErr);
-    }
-  }
 
   if (!isSSE) {
     const responseText = await upstreamResp.text();
@@ -753,13 +695,13 @@ async function forwardToUpstream(
     } catch {
       // Preserve an unexpected non-JSON response without billing it.
     }
-    if (lf) {
+    if (turn) {
       void notifyUpstreamResponse(config, {
         protocol: "responses",
-        sessionKey: lf.sessionId,
+        sessionKey: turn.sessionKey,
         model: modelId,
         stream: false,
-        turnSeq: lf.turnSeq,
+        turnSeq: turn.turnSeq,
         text: outputText,
         toolCalls: [...toolCalls.values()],
         usage: usage ?? {},
@@ -771,9 +713,9 @@ async function forwardToUpstream(
         event: "usage",
         modelId,
         keyId,
-        sessionKey: lf?.sessionId ?? keyId,
-        turnSeq: lf?.turnSeq,
-        userInput: lf?.userQuery || undefined,
+        sessionKey: turn?.sessionKey ?? keyId,
+        turnSeq: turn?.turnSeq,
+        userInput: turn?.userQuery || undefined,
         upstreamUrl,
         stream: false,
         usage,
@@ -793,7 +735,7 @@ async function forwardToUpstream(
         skipCreditReport, config, path: c.req.path, usage, effectiveModel: modelId,
         upstreamUrl, event: "usage", startTime: new Date(startTime),
         reqIds: pipe.ids(), upstreamRequestId,
-        sessionKey: lf?.sessionId ?? keyId, stream: false,
+        sessionKey: turn?.sessionKey ?? keyId, stream: false,
         keyId, routedFrom: "",
       }, pipe);
       if (creditResult.responseErrorHeader) {
@@ -815,7 +757,7 @@ async function forwardToUpstream(
 
   // Main turns are tapped for observability/archive; auxiliary Responses calls
   // are tapped for credit only.
-  if (!upstreamResp.body || (!lf && skipCreditReport)) {
+  if (!upstreamResp.body || (!turn && skipCreditReport)) {
     // 不 tap 也要剥离：注入与否跟观测无关，客户端校验一样会拒。
     return new Response(
       upstreamResp.body
@@ -832,7 +774,7 @@ async function forwardToUpstream(
     );
   }
 
-  // SSE + langfuse: tee & tap
+  // SSE: tee & tap
   const [passStream, tapStream] = upstreamResp.body.tee();
   void consumeWorkbuddyStream(tapStream, {
     startTime,
@@ -841,7 +783,7 @@ async function forwardToUpstream(
     obsProjectName,
     traceId,
     forkTraceId,
-    lf,
+    turn,
     config,
     requestPath: c.req.path,
     spaceId,
@@ -882,13 +824,14 @@ interface WorkbuddyTapContext {
   traceId: string;
   /** Opik fork trace id (request_log 项目)；opik 关闭时 undefined。 */
   forkTraceId?: string;
-  lf: LangfuseTurnContext | null;
+  /** null for an auxiliary request, which has no turn. */
+  turn: ResponsesTurnContext | null;
   config: ProxyConfig;
   requestPath: string;
   /**
    * Session composite key (`${agentSource}:${sessionId}`), 用于 modelIntent
    * telemetry 和 skill extract 的 sessionKey 字段。runner 在构造 tap ctx 时
-   * 以 `${lf.sessionId}` 传入 (老代码一直这么写)。
+   * 以 turn 的 sessionKey 传入 (老代码一直这么写)。
    */
   sessionKey?: string;
   /** Tenant the usage is billed to; ClickHouse filters on it. */
@@ -901,12 +844,10 @@ interface WorkbuddyTapContext {
   pipe: ReturnType<typeof createPipeline>;
   archiveCtx: WorkbuddyArchiveCtx | null;
   /**
-   * 转发到上游的最终 body（含注入后的 input[]）。用于两个地方：
-   *   1) langfuse observation.input（buildLangfuseRequestInput）
-   *   2) 兜底 —— 目前未用，但对齐 codex 便于后续扩展
+   * 转发到上游的最终 body（含注入后的 input[]）。Opik span 的 input 取自这里。
    */
   inputBody: Record<string, unknown>;
-  /** 上游 URL，写进 observationMetadata 便于排障 */
+  /** 上游 URL，写进 usage 记录便于排障 */
   upstreamUrl: string;
   /** Online session trace for this call; null when it is not recorded. */
   sessionTurnCtx: SessionTurnContext | null;
@@ -915,8 +856,7 @@ interface WorkbuddyTapContext {
 }
 
 /**
- * Consume an SSE stream from upstream, extract text + usage, report to
- * langfuse, then trigger L0 write + skill extraction hooks.
+ * Consume an SSE stream from upstream, extract text + usage, then trigger L0 write + skill extraction hooks.
  * Runs asynchronously without blocking the downstream response.
  *
  * 关键机制（对齐 codex 但保留 workbuddy 现有 try/finally 风格）：
@@ -924,9 +864,6 @@ interface WorkbuddyTapContext {
  *   - toolUseCount 累积：Responses API 里 `response.output_item.done` +
  *     `item.type==="function_call"` 计一次工具调用；透传给 skill 归档做
  *     round 边界判据
- *   - buildLangfuseRequestInput(inputBody)：把完整原生请求体（input、
- *     instructions、tools 与请求参数）写入 langfuse observation.input；
- *     output 用 ResponsesAssembler 重建的完整 output[] + status
  */
 async function consumeWorkbuddyStream(
   stream: ReadableStream<Uint8Array>,
@@ -937,13 +874,12 @@ async function consumeWorkbuddyStream(
   let buf = "";
   let assistantText = "";
   let usage: Record<string, unknown> | undefined;
-  let responseId: string | undefined;
   // Q: 累积当前 turn 内的 function_call 次数（round 边界判据）
   let toolUseCount = 0;
   // 按 call_id 累积工具调用，供增量会话的 CFQ 侧信道使用。output_item.done
   // 与 completed 会重复给出同一条，Map 去重后以终态为准。
   const toolCalls = new Map<string, UpstreamToolCall>();
-  // Always built: Langfuse needs the full reply; the session trace only takes it when recorded.
+  // Rebuilds the full reply for the session trace.
   const replyAssembler = new ResponsesAssembler();
 
   // P: 5 分钟超时兜底。上游或客户端断链可能让 reader.read() 一直挂起，
@@ -997,14 +933,12 @@ async function consumeWorkbuddyStream(
             // 有些上游会在这里把 usage/response.id 一起吐出（stream 内多次
             // done），下面 completed 分支才是权威 usage 来源。
             const resp = (evt.response ?? evt) as Record<string, unknown>;
-            if (typeof resp?.id === "string") responseId = resp.id as string;
             if (resp?.usage && typeof resp.usage === "object") {
               usage = resp.usage as Record<string, unknown>;
             }
           }
           if (evtType === "response.completed") {
             const resp = (evt.response ?? evt) as Record<string, unknown>;
-            if (typeof resp?.id === "string") responseId = resp.id as string;
             if (resp?.usage && typeof resp.usage === "object") {
               usage = resp.usage as Record<string, unknown>;
             }
@@ -1032,13 +966,13 @@ async function consumeWorkbuddyStream(
   if (ctx.sessionTurnCtx) submitSessionTurn(ctx.sessionTurnCtx, reply, ctx.modelId);
 
   const endTime = new Date().toISOString();
-  if (ctx.lf) {
+  if (ctx.turn) {
     void notifyUpstreamResponse(ctx.config, {
       protocol: "responses",
-      sessionKey: ctx.lf.sessionId,
+      sessionKey: ctx.turn.sessionKey,
       model: ctx.modelId,
       stream: true,
-      turnSeq: ctx.lf.turnSeq,
+      turnSeq: ctx.turn.turnSeq,
       text: assistantText,
       toolCalls: [...toolCalls.values()],
       usage: usage ?? {},
@@ -1050,9 +984,9 @@ async function consumeWorkbuddyStream(
       config: ctx.config, pipe: ctx.pipe,
       timestamp: endTime, modelId: ctx.modelId,
       keyId: ctx.keyId,
-      sessionKey: ctx.lf?.sessionId ?? ctx.keyId,
-      turnSeq: ctx.lf?.turnSeq,
-      userInput: ctx.lf?.userQuery || undefined,
+      sessionKey: ctx.turn?.sessionKey ?? ctx.keyId,
+      turnSeq: ctx.turn?.turnSeq,
+      userInput: ctx.turn?.userQuery || undefined,
       upstreamUrl: ctx.upstreamUrl, usage,
       requestReceivedAt: ctx.startTime,
       extensionStats: ctx.preparedStats ?? undefined,
@@ -1081,55 +1015,12 @@ async function consumeWorkbuddyStream(
   } catch (err: unknown) {
     ctx.pipe.error("CREDIT_REPORT", err instanceof Error ? err : new Error(String(err)));
   }
-  if (ctx.lf) {
-    try {
-      // Full native request and the full Responses output (items + status).
-      const langfuseOutput = langfuseOutputFromReply(reply, "responses");
-      const replyStatus = langfuseReplyStatus(reply);
-    langfuseReportGeneration({
-      traceId: ctx.lf.traceId,
-      name: `workbuddy:${ctx.modelId}`,
-      model: ctx.modelId,
-      startTime: ctx.startTime,
-      endTime,
-      input: buildLangfuseRequestInput(ctx.inputBody),
-      output: langfuseOutput,
-      level: replyStatus.level,
-      statusMessage: replyStatus.statusMessage,
-      usage: usage && Object.keys(usage).length > 0 ? usage : undefined,
-      traceName: ctx.lf.traceName,
-      userId: ctx.lf.userId,
-      sessionId: ctx.lf.sessionId,
-      instanceId: ctx.lf.instanceId,
-      tags: ctx.lf.tags,
-      traceInput: ctx.lf.userQuery || undefined,
-      traceOutput: langfuseOutput,
-      observationMetadata: {
-        stream: true,
-        response_id: responseId,
-        keyId: ctx.keyId,
-        upstreamUrl: ctx.upstreamUrl,
-        tool_use_count: toolUseCount,
-        ...replyStatus.metadata,
-        ...(ctx.upstreamRequestId ? { upstream_request_id: ctx.upstreamRequestId } : {}),
-      },
-    });
-    } catch (err) {
-      ctx.pipe.info(
-        "WORKBUDDY_LANGFUSE_ERR",
-        err instanceof Error ? err.message : String(err),
-      );
-    }
-  }
-
   // ── Opik LLM span (bug B7, gated by stageGates.opik) ──
   const wbAgentStrategy = resolveAgentStrategy("workbuddy");
   if (ctx.config && usage && Object.keys(usage).length > 0) {
     stageOpikStreamSpan({
       config: ctx.config, gates: wbAgentStrategy.stageGates, pipe: ctx.pipe,
       // ⚠️ 必须用 Opik 自己的 trace id (ctx.traceId, v7 UUID)。
-      // 曾经这里错用 ctx.lf.traceId —— 那是 Langfuse 的 sha256 hex,
-      // Opik 以 "must be a version 7 UUID" 400 拒掉整个 span。
       traceId: ctx.traceId,
       forkTraceId: ctx.forkTraceId,
       keyId: ctx.keyId, projectName: ctx.obsProjectName, modelId: ctx.modelId,
@@ -1147,7 +1038,7 @@ async function consumeWorkbuddyStream(
     stageEmitModelIntent({
       gates: wbAgentStrategy.stageGates,
       sessionKey: `workbuddy:${ctx.sessionKey}`,
-      turnSeq: ctx.lf?.turnSeq ?? 0,
+      turnSeq: ctx.turn?.turnSeq ?? 0,
       spaceId: ctx.spaceId,
       userId: ctx.keyId,
       agentSource: "workbuddy",
@@ -1166,7 +1057,7 @@ async function consumeWorkbuddyStream(
   }
 
   // ── TDAI L0 write + Skill extraction ──
-  // 对齐 codexHandler triggerCodexArchiveHooks: langfuse 上报后触发归档。
+  // 对齐 codexHandler triggerCodexArchiveHooks: 流结束后触发归档。
   // archiveCtx=null (aux/未初始化 session/bypass) 直接跳过。
   // Q: toolUseCount 透传给 skill 归档，作为 round 边界判据。
   if (ctx.archiveCtx && assistantText) {
@@ -1191,13 +1082,13 @@ async function consumeWorkbuddyStream(
  *   2. Body- 解析 JSON body
  *   3. Headers     - 提取小写化的请求头 map
  *   4. Classify    - main vs auxiliary
- *   5. Aux         - 短路透传（不注入、不上报 langfuse）
- *   6. Session ID  - header/body 提取 session id，构造 langfuse turn ctx
+ *   5. Aux         - 短路透传（不注入、不记 turn）
+ *   6. Session ID  - header/body 提取 session id，构造 turn ctx
  *   7. Session init- 复用 CB 状态机 (handleSessionInit, agentSource="codex")
  *                   + codex form builder 渲染 Responses API SSE 弹窗
  *   8. Mem command - / 命令拦截（session 已注册时）
  *   9. Injection   - 通用 injection pipeline，注入到 body.input[0].content[]
- *   10. Forward    - 转发上游 + tap SSE 上报 langfuse
+ *   10. Forward    - 转发上游 + tap SSE
  */
 export async function runWorkbuddyPipeline(
   c: Context,
@@ -1333,7 +1224,7 @@ export async function runWorkbuddyPipeline(
     return forwardToUpstream(c, config, body, traceId, startTime, keyId, wecomName || keyId, modelId, pipe, null, null, null, presetResolution, teamIdOf(requestTeam));
   }
 
-  // ── 6. Session ID + langfuse turn ctx ────────────────────────────────────
+  // ── 6. Session ID + turn ctx ────────────────────────────────────
   const sessionKey = sessionId ?? `${keyId}:${traceId}`;
   const agentSource = "workbuddy";
   const isStream = body.stream !== false;
@@ -1350,23 +1241,16 @@ export async function runWorkbuddyPipeline(
 
   const turnSeq = countHumanTurnsResponses(body.input);
   const userQuery = workbuddyAdapter.extractUserText(body.input) ?? "";
-  const lf: LangfuseTurnContext = {
-    traceId: langfuseTurnTraceId(sessionKey, turnSeq),
+  const turn: ResponsesTurnContext = {
     turnSeq,
-    traceName: `${modelId} / ${wecomName || keyId}`,
-    userId: wecomName || keyId,
-    sessionId: sessionKey,
-    // 记忆实例 ID（kernel tenant）—— 供 Langfuse 按实例筛选/归集。
-    // 内部仍叫 spaceId（CH/credit 命名）；只有 Langfuse 对外叫 instanceId。
-    instanceId: spaceId || undefined,
+    userQuery,
+    sessionKey,
     tags: [
       `agent_source:${agentSource}`,
       "protocol:responses",
       isStream ? "stream" : "non-stream",
       `session:${sessionKey}`,
     ],
-    routeTags: [],
-    userQuery,
   };
 
   // ── 7. Session-init state machine (reuses CB with agentSource="codex") ───
@@ -1377,7 +1261,7 @@ export async function runWorkbuddyPipeline(
   //   - 是否走两步式分页 (codex-only)
   //   - Default gate 字符串识别
   //   - formData.{teamPage,agentPage,taskPage} 是否填充
-  // 三者都是 codex 客户端专有行为，WorkBuddy 亦然。langfuse tag/日志侧的
+  // 三者都是 codex 客户端专有行为，WorkBuddy 亦然。trace tag/日志侧的
   // agent_source 保持 "workbuddy" 不受影响。
   let sessionInfo: Record<string, unknown> | null | undefined;
   let assetCapabilities: import("../../injection/types.js").AssetCapabilityFlags | undefined;
@@ -1648,7 +1532,7 @@ export async function runWorkbuddyPipeline(
 
         // ── TDAI L0 write + Skill extraction (fire-and-forget) ──
         // 对齐 codexHandler 的 mem-command 后归档逻辑: 命令执行结果不阻塞响应,
-        // 异步触发 L0 write + skill 提取 + langfuse 上报。
+        // 异步触发 L0 write + skill 提取。
         //
         // assistantText 用 memResult.messageText (proxy 给用户的命令响应), 不是
         // userText (用户输入的命令) —— L0 write 把"用户问了什么 / 系统答了什么"
@@ -1670,37 +1554,6 @@ export async function runWorkbuddyPipeline(
               err instanceof Error ? err.message : String(err),
             );
           });
-        }
-
-        // ── Langfuse report for mem-command ──
-        const endTime = new Date().toISOString();
-        try {
-          langfuseReportGeneration({
-            traceId: lf.traceId,
-            name: `workbuddy:${modelId}:mem-${memCmd.command}`,
-            model: modelId,
-            startTime: startTime,
-            endTime,
-            input: userText ?? undefined,
-            output: memResult.messageText ?? "OK",
-            usage: undefined,
-            traceName: lf.traceName,
-            userId: lf.userId,
-            sessionId: lf.sessionId,
-            instanceId: lf.instanceId,
-            tags: [...lf.tags, `mem_cmd:${memCmd.command}`],
-            traceInput: userText ?? undefined,
-            traceOutput: memResult.messageText ?? "OK",
-            observationMetadata: {
-              mem_command: memCmd.command,
-              protocol: "responses",
-            },
-          });
-        } catch (err: unknown) {
-          pipe.info(
-            "WORKBUDDY_MEM_LANGFUSE_ERR",
-            err instanceof Error ? err.message : String(err),
-          );
         }
 
         console.log(
@@ -1749,7 +1602,6 @@ export async function runWorkbuddyPipeline(
         userId: userId || "anonymous",
         spaceId,
         sessionKey,
-        turnSeq,
         requestPath: path,
         custom: {
           session: sessionInfo,
@@ -1845,7 +1697,7 @@ export async function runWorkbuddyPipeline(
     modelId = sourceNow ? requestedModel : resolveModelId(config.creditPricing, requestedModel);
     if (typeof body.model === "string") body.model = modelId;
   }
-  return forwardToUpstream(c, config, body, traceId, startTime, keyId, wecomName || keyId, modelId, pipe, lf, archiveCtx, {
+  return forwardToUpstream(c, config, body, traceId, startTime, keyId, wecomName || keyId, modelId, pipe, turn, archiveCtx, {
     seed: sessionTurnSeed,
     sessionInfo,
     authUserId: userId,
