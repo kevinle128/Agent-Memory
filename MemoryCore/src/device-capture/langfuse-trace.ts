@@ -281,8 +281,11 @@ export async function* buildTurnPayload(turn: TurnRecord, groups: (CaptureRow[] 
     let to = 0;
     for await (const row of Array.isArray(group) ? framesLast(group) : group) {
       ex ??= row.ex;
-      from = Math.min(from, row.t);
-      to = Math.max(to, row.t);
+      // Earlier rows of a socket are read for its deflate context only: the call did not run then.
+      if (row.seq > turn.startSeq) {
+        from = Math.min(from, row.t);
+        to = Math.max(to, row.t);
+      }
       const found = await reader.read(row);
       if (!found) continue;
       parts += 1;

@@ -70,6 +70,24 @@ describe('the raw model calls of a session', () => {
     expect(store.getState().rows.map((r) => r.id)).toEqual(['c1', 'c2']);
   });
 
+  // Langfuse can hold a call that was sent again two times, and the two copies can fall on two pages.
+  it.each([
+    ['the second copy', '2026-12-26T08:20:09.000Z', '2026-12-26T08:20:10.200Z'],
+    ['the first copy', '2026-12-26T08:20:10.200Z', '2026-12-26T08:20:09.000Z'],
+  ])('keeps a call that two pages give once, at its first place, when %s ended later', async (_which, first, second) => {
+    const { store } = setup([
+      { calls: [call('c1'), { ...call('c2'), ended_at: first }], next_cursor: 'n' },
+      { calls: [{ ...call('c2'), ended_at: second }, call('c3')], next_cursor: null },
+    ]);
+    await store.load();
+    await store.load();
+    expect(store.getState().rows.map((r) => [r.id, r.ended_at])).toEqual([
+      ['c1', '2026-12-26T08:20:10.200Z'],
+      ['c2', '2026-12-26T08:20:10.200Z'],
+      ['c3', '2026-12-26T08:20:10.200Z'],
+    ]);
+  });
+
   it('does not say that there is no call while a later page can hold one', async () => {
     const { store, html } = setup([{ calls: [], next_cursor: 'n' }]);
     await store.load();

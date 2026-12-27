@@ -101,7 +101,22 @@ function tokens(details: unknown, side: "input" | "output"): number {
   return Object.entries((details ?? {}) as Record<string, unknown>).reduce((sum, [name, n]) => (name.includes(side) && typeof n === "number" ? sum + n : sum), 0);
 }
 
-/** One page of the model calls of a session and user, newest first. */
+const endOf = (o: Record<string, unknown>): string => str(o.endTime) || str(o.startTime);
+
+/**
+ * Langfuse holds both copies of an observation that was sent again until it merges its tables. Of each id the copy that
+ * ended later is kept (it has the late reply), at the place of the first.
+ */
+function latestCopies(all: Record<string, unknown>[]): Record<string, unknown>[] {
+  const byId = new Map<string, Record<string, unknown>>();
+  for (const o of all) {
+    const kept = byId.get(str(o.id));
+    if (!kept || endOf(o) > endOf(kept)) byId.set(str(o.id), o);
+  }
+  return [...byId.values()];
+}
+
+/** One page of the model calls of a session and user, newest first, each call once. */
 export async function listCalls(cfg: LangfuseConnection, q: { sessionId: string; userId: string; fromStartTime: string; cursor?: string }): Promise<{ calls: RawCall[]; cursor: string | null }> {
   const body = await observations(cfg, {
     fields: "core,basic,usage,model,metadata",
@@ -112,11 +127,11 @@ export async function listCalls(cfg: LangfuseConnection, q: { sessionId: string;
     ...(q.cursor ? { cursor: q.cursor } : {}),
   });
   return {
-    calls: rows(body).map((o) => ({
+    calls: latestCopies(rows(body)).map((o) => ({
       id: str(o.id),
       trace_id: str(o.traceId),
       started_at: str(o.startTime),
-      ended_at: str(o.endTime) || str(o.startTime),
+      ended_at: endOf(o),
       model: str(o.model),
       input_tokens: tokens(o.usageDetails, "input"),
       output_tokens: tokens(o.usageDetails, "output"),
@@ -127,12 +142,13 @@ export async function listCalls(cfg: LangfuseConnection, q: { sessionId: string;
 
 /** The request and response of one call; null when Langfuse does not have it. */
 export async function readCall(cfg: LangfuseConnection, q: { traceId: string; id: string }): Promise<{ id: string; traceId: string; request: string; response: string; cut: boolean } | null> {
-  const o = rows(await observations(cfg, {
+  // Two, for the two copies of a call that was sent again.
+  const o = latestCopies(rows(await observations(cfg, {
     fields: "core,io,metadata",
     traceId: q.traceId,
     filter: JSON.stringify([{ type: "string", column: "id", operator: "=", value: q.id }]),
-    limit: "1",
-  }))[0];
+    limit: "2",
+  })))[0];
   if (!o) return null;
   const text = (v: unknown) => (typeof v === "string" ? v : v === null || v === undefined ? "" : JSON.stringify(v));
   // The export writes the mark as the text "true".

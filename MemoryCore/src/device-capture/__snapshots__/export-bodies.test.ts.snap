@@ -8,7 +8,7 @@ exports[`the bodies of an export are the same bytes > a socket from an earlier t
   },
   {
     "bytes": 2466,
-    "sha": "a6bd68e85ddfc37560605ce8a9ab9487c04cf2cef54d82e3dedc8fcdeb36ab17",
+    "sha": "b46c7d3ede17021ff2b62f2e51a6cc051ffca8eb62f10abfa0fbaf0cba9949ac",
   },
   {
     "bytes": 1714,
@@ -16,7 +16,7 @@ exports[`the bodies of an export are the same bytes > a socket from an earlier t
   },
   {
     "bytes": 1750,
-    "sha": "7880f3f5918458cea083aa38c21cc9d859fc412cdbee2c65f8934c9f07ddc44c",
+    "sha": "523dc1fb954440445f41bc6e1a5108daf2b7cb2821782d8f1b5c4893f843145b",
   },
 ]
 `;
@@ -298,7 +298,7 @@ exports[`the bodies of an export are the same bytes > rows of one turn in both c
   },
   {
     "bytes": 2581,
-    "sha": "87bf901e7c087ed89c0fbac17400a3398230152c9336bb5d22ed040054206610",
+    "sha": "646ec222e695f103d2263b53ddf2c8cd5bb9b0e0c405404ec9857ce5cb675f2c",
   },
 ]
 `;
