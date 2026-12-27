@@ -111,20 +111,40 @@ export function scopeProfileStorageView(
           `refusing to serve a scoped request through an unbound row view`,
       );
     }
-    return new StorageAdapter(backend.withProfileIsolation(isolation));
+    // The rebound row view is a new backend: it shares the refusal of the view it comes from.
+    return new StorageAdapter(backend.withProfileIsolation(isolation), storage.writeStop);
   }
   return createScopedStorageAdapter(storage, prefix);
 }
 
+const WRITE_METHODS = new Set<PropertyKey>(["putObject", "appendObject", "deleteObject", "deleteByPrefix"]);
+
+/**
+ * The backend as every caller sees it, getBackend() included: once `stop.refused` is set its
+ * writes are refused. Views built on it earlier (scoped, project-scoped) hold this guard too.
+ */
+function guardWrites(backend: IStorageBackend, stop: { refused: boolean }): IStorageBackend {
+  return new Proxy(backend, {
+    get(target, prop) {
+      if (stop.refused && WRITE_METHODS.has(prop)) return () => Promise.reject(new Error("the store is stopped"));
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
 export class StorageAdapter {
-  constructor(private backend: IStorageBackend) {}
+  private readonly backend: IStorageBackend;
+
+  constructor(backend: IStorageBackend, /** Shared with the views that must stop with this adapter. */ readonly writeStop: { refused: boolean } = { refused: false }) {
+    this.backend = guardWrites(backend, writeStop);
+  }
 
   get type() { return this.backend.type; }
 
   /** After this every write is refused, so work that was cut at a stop cannot record that it finished. */
   refuseWrites(): void {
-    const refused = () => Promise.reject(new Error("the store is stopped"));
-    this.backend = Object.assign(Object.create(this.backend), { putObject: refused, appendObject: refused, deleteObject: refused, deleteByPrefix: refused });
+    this.writeStop.refused = true;
   }
 
   // ── fs.readFile replacement ──
