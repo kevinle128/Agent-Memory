@@ -164,6 +164,44 @@ describe("createL1Runner failure semantics", () => {
     expect(await readCursor(dataDir, "s-test")).toBe(CURSOR_MS); // advanced past the batch
   });
 
+  it("writes the memory one time when a stop ends the process while the model answers", async () => {
+    const dataDir = await tmpDataDir();
+    let entered!: () => void;
+    const reached = new Promise<void>((r) => (entered = r));
+    // The run that never ends stands for the one that the stop leaves behind.
+    void build(dataDir, { run: () => (entered(), new Promise<string>(() => {})) })({ sessionKey: "s-test" });
+    await reached;
+    expect(await readCursor(dataDir, "s-test")).toBe(0);
+
+    const reply = JSON.stringify([{ scene_name: "trip", message_ids: ["m-0"], memories: [{ content: "记忆:trip", type: "episodic", priority: 80, source_message_ids: [], metadata: {} }] }]);
+    await build(dataDir, runnerReply(reply))({ sessionKey: "s-test" });
+    await build(dataDir, runnerReply(reply))({ sessionKey: "s-test" });
+    expect(await countRecords(dataDir, "记忆:trip")).toBe(1);
+  });
+
+  it("keeps the cursor when a run wakes up after a stop cut it and closed the stores", async () => {
+    const dataDir = await tmpDataDir();
+    const storage = new StorageAdapter(new LocalStorageBackend(dataDir));
+    let closed = false;
+    // The memory store of a closed database answers false to a write.
+    const store = Object.assign(stubStore([{ sessionId: "sess-1", content: "用户说明天要去北京出差,顺便拜访客户" }]), { upsertL1: () => !closed }) as IMemoryStore;
+    let entered!: () => void;
+    let answer!: (reply: string) => void;
+    const reached = new Promise<void>((r) => (entered = r));
+    const run = pf.createL1Runner({
+      pluginDataDir: dataDir, cfg: makeCfg(), openclawConfig: undefined, vectorStore: store, embeddingService: undefined, logger, storage,
+      llmRunner: { run: () => (entered(), new Promise<string>((r) => (answer = r))) },
+    })({ sessionKey: "s-test" });
+    await reached;
+
+    storage.refuseWrites();
+    closed = true;
+    answer(JSON.stringify([{ scene_name: "trip", message_ids: ["m-0"], memories: [{ content: "记忆:trip", type: "episodic", priority: 80, source_message_ids: [], metadata: {} }] }]));
+    await expect(run).rejects.toThrow();
+    const checkpoint = new CheckpointManager(dataDir, logger, new StorageAdapter(new LocalStorageBackend(dataDir)));
+    expect(checkpoint.getRunnerState(await checkpoint.read(), "s-test").last_l1_cursor).toBe(0);
+  });
+
   it("L1ExtractionFailedError is exported as a class for pipeline consumers", () => {
     expect(pf.L1ExtractionFailedError).toBeInstanceOf(Function);
     const err = new pf.L1ExtractionFailedError("no_json", "s");
@@ -1564,3 +1602,151 @@ describe("createL1Runner provider quota pause", () => {
     expect((await readState(dataDir)).l1_failure?.reason).toContain("status=503");
   });
 });
+
+// A stop cuts a run in the middle of a batch: what the finished groups stored must be on disk by then.
+describe("createL1Runner progress after each group", () => {
+  const reply = (name: string, ids: string[]) =>
+    JSON.stringify([{ scene_name: name, message_ids: ids, memories: [{ content: `mem:${name}`, type: "episodic", priority: 80, source_message_ids: [], metadata: {} }] }]);
+  /** Answers by the group whose marker the prompt holds; `hang` never answers and `bad` fails the group. */
+  const scripted = (answers: Record<string, string | "hang" | "bad">) => {
+    const asked: string[] = [];
+    let entered!: () => void;
+    const hung = new Promise<void>((r) => (entered = r));
+    const runner: LLMRunner = {
+      run: async (p) => {
+        const mark = Object.keys(answers).find((m) => (p.prompt ?? "").includes(m))!;
+        asked.push(mark);
+        const answer = answers[mark]!;
+        if (answer === "hang") return (entered(), new Promise<string>(() => {}));
+        return answer === "bad" ? "not JSON" : answer;
+      },
+    };
+    return { runner, asked, hung };
+  };
+  // A has two messages around B, so that A stays past the cursor and only the replay guard keeps it from a second run.
+  const interleaved = () => stubStore([
+    { sessionId: "sess-A", content: "AAAA one" },
+    { sessionId: "sess-B", content: "BBBB" },
+    { sessionId: "sess-A", content: "AAAA two" },
+  ]);
+  const three = () => stubStore([{ sessionId: "sess-A", content: "AAAA" }, { sessionId: "sess-B", content: "BBBB" }, { sessionId: "sess-C", content: "CCCC" }]);
+  const answers = { AAAA: reply("A", ["m-0"]), BBBB: reply("B", ["m-1"]), CCCC: reply("C", ["m-2"]) };
+  const readCheckpoint = async (dataDir: string) => {
+    const checkpoint = new CheckpointManager(dataDir, logger);
+    const cp = await checkpoint.read();
+    return { total: cp.total_memories_extracted, sincePersona: cp.memories_since_last_persona, state: checkpoint.getRunnerState(cp, "s") };
+  };
+  const stored = async (dataDir: string) => Promise.all(["A", "B", "C"].map((n) => countRecords(dataDir, `mem:${n}`)));
+  const cutInSecondGroup = async (dataDir: string, store: () => IMemoryStore) => {
+    const cut = scripted({ ...answers, BBBB: "hang" });
+    void build(dataDir, cut.runner, store())({ sessionKey: "s" });
+    await cut.hung;
+  };
+
+  it.each([["interleaved", interleaved], ["three in a row", three]])("stores each group once when a stop cuts the second one (%s)", async (_name, store) => {
+    const dataDir = await tmpDataDir();
+    await cutInSecondGroup(dataDir, store);
+    expect(await readCheckpoint(dataDir)).toMatchObject({ total: 1, sincePersona: 1 });
+
+    const next = scripted(answers);
+    const result = await build(dataDir, next.runner, store())({ sessionKey: "s" });
+    expect(next.asked).not.toContain("AAAA");
+    expect((await stored(dataDir)).slice(0, 2)).toEqual([1, 1]);
+    // The L2 pass of the group that was done before the cut is asked for by the run that succeeds.
+    expect(result.profileScopes.join(" ")).toContain("sess-A");
+    expect((await readCheckpoint(dataDir)).state.l1_pending_profile_scopes).toEqual([]);
+  });
+
+  it("counts each stored memory once", async () => {
+    const dataDir = await tmpDataDir();
+    await build(dataDir, scripted(answers).runner, three())({ sessionKey: "s" });
+    expect(await readCheckpoint(dataDir)).toMatchObject({ total: 3, sincePersona: 3 });
+  });
+
+  it("counts each stored memory once when a later group fails and runs again", async () => {
+    const dataDir = await tmpDataDir();
+    await expect(build(dataDir, scripted({ ...answers, CCCC: "bad" }).runner, three())({ sessionKey: "s" })).rejects.toMatchObject({ reason: "no_json" });
+    expect(await readCheckpoint(dataDir)).toMatchObject({ total: 2, sincePersona: 2 });
+    await build(dataDir, scripted(answers).runner, three())({ sessionKey: "s" });
+    expect(await readCheckpoint(dataDir)).toMatchObject({ total: 3, sincePersona: 3 });
+  });
+
+  const two = () => stubStore([{ sessionId: "sess-A", content: "AAAA" }, { sessionId: "sess-B", content: "BBBB" }]);
+
+  /** Runs L1 on a checkpoint whose write number `failing` fails one time; `next` is the run after it, on the same files. */
+  const withFailingWrite = async (dataDir: string, store: () => IMemoryStore, failing: number, first: LLMRunner) => {
+    const storage = new StorageAdapter(new LocalStorageBackend(dataDir));
+    const write = storage.writeFile.bind(storage);
+    let writes = 0;
+    vi.spyOn(storage, "writeFile").mockImplementation(async (key, content) => {
+      if (key.includes("checkpoint") && ++writes === failing) throw new Error("disk full");
+      return write(key, content);
+    });
+    const on = (llmRunner: LLMRunner) => pf.createL1Runner({ pluginDataDir: dataDir, cfg: makeCfg(), openclawConfig: undefined, vectorStore: store(), embeddingService: undefined, logger, storage, llmRunner })({ sessionKey: "s" });
+    await expect(on(first)).rejects.toMatchObject({ name: "L1ExtractionFailedError" });
+    const read = async () => {
+      const checkpoint = new CheckpointManager(dataDir, logger, storage);
+      const cp = await checkpoint.read();
+      return { total: cp.total_memories_extracted, sincePersona: cp.memories_since_last_persona, state: checkpoint.getRunnerState(cp, "s") };
+    };
+    return { next: on, read };
+  };
+
+  // With two groups the first write follows A and the second one is the last of the run; with three the second follows B.
+  it.each([
+    ["the final checkpoint write", "two in a row", 2, two],
+    ["the final checkpoint write", "interleaved", 2, interleaved],
+    ["the write after the first group", "two in a row", 1, two],
+    ["the write after the first group", "interleaved", 1, interleaved],
+    ["the write after the second group", "three in a row", 2, three],
+  ])("stores each group once and keeps its L2 scope when %s fails (%s)", async (_write, _shape, failing, store) => {
+    const dataDir = await tmpDataDir();
+    const run = await withFailingWrite(dataDir, store, failing, scripted(answers).runner);
+    const result = await run.next(scripted(answers).runner);
+    const groups = store === three ? 3 : 2;
+    expect((await stored(dataDir)).slice(0, groups)).toEqual(Array(groups).fill(1));
+    expect(result.profileScopes.join(" ")).toContain("sess-A");
+    expect(result.profileScopes.join(" ")).toContain("sess-B");
+    expect(await run.read()).toMatchObject({ total: groups, sincePersona: groups, state: { l1_pending_profile_scopes: [], l1_failure: null } });
+  });
+
+  it("keeps the record of a quarantined group once when the write after a later group fails", async () => {
+    const dataDir = await tmpDataDir();
+    for (let i = 1; i < pf.L1_QUARANTINE_AFTER; i++) {
+      await expect(build(dataDir, scripted({ ...answers, AAAA: "bad" }).runner, three())({ sessionKey: "s" })).rejects.toMatchObject({ reason: "no_json" });
+    }
+    // The earlier failures are in the file that a run without a storage adapter uses; this run starts from a copy of it.
+    await fs.copyFile(path.join(dataDir, ".metadata", "recall_checkpoint.json"), path.join(dataDir, ".metadata", "checkpoint.json"));
+    const run = await withFailingWrite(dataDir, three, 1, scripted({ ...answers, AAAA: "bad" }).runner);
+    await run.next(scripted(answers).runner);
+    const { state } = await run.read();
+    expect(state.l1_quarantine).toHaveLength(1);
+    expect((await stored(dataDir)).slice(1)).toEqual([1, 1]);
+  });
+
+  it("leaves the failure state of earlier runs until a run succeeds", async () => {
+    const dataDir = await tmpDataDir();
+    await expect(build(dataDir, scripted({ ...answers, AAAA: "bad" }).runner, three())({ sessionKey: "s" })).rejects.toMatchObject({ reason: "no_json" });
+    const failure = (await readCheckpoint(dataDir)).state.l1_failure;
+    expect(failure).toMatchObject({ det_attempts: 1 });
+    await cutInSecondGroup(dataDir, three);
+    expect((await readCheckpoint(dataDir)).state.l1_failure).toEqual(failure);
+    await build(dataDir, scripted(answers).runner, three())({ sessionKey: "s" });
+    expect((await readCheckpoint(dataDir)).state.l1_failure).toBeNull();
+  });
+
+  it("records a quarantined group once when a stop cuts a later group", async () => {
+    const dataDir = await tmpDataDir();
+    for (let i = 1; i < pf.L1_QUARANTINE_AFTER; i++) {
+      await expect(build(dataDir, scripted({ ...answers, AAAA: "bad" }).runner, three())({ sessionKey: "s" })).rejects.toMatchObject({ reason: "no_json" });
+    }
+    const cut = scripted({ ...answers, AAAA: "bad", CCCC: "hang" });
+    void build(dataDir, cut.runner, three())({ sessionKey: "s" });
+    await cut.hung;
+    await build(dataDir, scripted(answers).runner, three())({ sessionKey: "s" });
+    const { state } = await readCheckpoint(dataDir);
+    expect(state.l1_quarantine).toHaveLength(1);
+    expect(state.l1_failure).toBeNull();
+  });
+});
+

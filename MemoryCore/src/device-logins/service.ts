@@ -132,11 +132,16 @@ export class DeviceLoginService {
     this.sweep.unref?.();
   }
 
+  /** Closes the socket of every Device, which connects again, and takes no new one. */
+  closeChannel(): void {
+    this.registry.closeAll(1001, "core stopping");
+    this.wss.close();
+  }
+
   async stop(): Promise<void> {
     if (this.sweep) clearInterval(this.sweep);
     this.coordinator.stop();
-    this.registry.closeAll(1001, "core stopping");
-    this.wss.close();
+    this.closeChannel();
     await this.keys.close();
     this.store.close();
   }

@@ -121,6 +121,12 @@ export class StorageAdapter {
 
   get type() { return this.backend.type; }
 
+  /** After this every write is refused, so work that was cut at a stop cannot record that it finished. */
+  refuseWrites(): void {
+    const refused = () => Promise.reject(new Error("the store is stopped"));
+    this.backend = Object.assign(Object.create(this.backend), { putObject: refused, appendObject: refused, deleteObject: refused, deleteByPrefix: refused });
+  }
+
   // ── fs.readFile replacement ──
 
   async readFile(key: string): Promise<string | null> {
