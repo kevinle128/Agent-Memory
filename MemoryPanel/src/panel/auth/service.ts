@@ -5,7 +5,7 @@ import { InstanceRegistry } from '../config/instance-registry.js';
 import type { MetaKernelPort } from '../kernel/ports/meta-kernel-port.js';
 import type { MetaCallContext } from '../kernel/types.js';
 import { FileIdentityStore, decryptSecret, encryptSecret } from './identity-store.js';
-import { MemorySessionStore, type IdpSession, type SessionUser } from './session-store.js';
+import { FileSessionStore, type IdpSession, type SessionStore, type SessionUser } from './session-store.js';
 import { AuthProviderRegistry } from './provider-registry.js';
 import { WoaProvider } from './woa-provider.js';
 import type {
@@ -118,7 +118,7 @@ export class PanelAuthService {
   private readonly instances: InstanceRegistry;
   private readonly metaKernel: MetaKernelPort;
   private readonly logger: Logger;
-  private readonly sessions: MemorySessionStore;
+  private readonly sessions: SessionStore;
   private readonly identities: FileIdentityStore;
   private readonly providers = new AuthProviderRegistry();
   private readonly consumedPendingWoa = new Set<string>();
@@ -137,7 +137,7 @@ export class PanelAuthService {
     if (config.idpEnabled && !config.sessionSecret) {
       throw new Error('session secret is unavailable: internal generation or persistence failed');
     }
-    this.sessions = new MemorySessionStore(config.sessionTtlSeconds);
+    this.sessions = new FileSessionStore(config.sessionDir, config.sessionTtlSeconds);
     this.identities = new FileIdentityStore(config.identityStorePath);
     // Provider 统一走 registry：删除历史上的私有 `this.woa` 字段。
     // 将来接第二个 Provider（OAuth2/OIDC）时，只需在这里新增 `providers.register(...)`，

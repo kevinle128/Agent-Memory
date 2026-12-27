@@ -6,13 +6,13 @@ The cluster, Argo CD and Rancher are described in the operator repo `docs/blr-k3
 | Workload | Port on the node (`100.88.18.71`) | Service | Volume (`local-path`, RWO) |
 |---|---|---|---|
 | `memory-core` | 8420 | `memory-core:8420` | `memory-core-data` 50 Gi at `/data/tdai-memory` |
-| `memory-hub` | 8125 (Panel), 8424 (Knowledge) | `memory-hub:8125`, `:8424` | `memory-hub-data` 5 Gi at `/data/knowledge` |
+| `memory-hub` | 8125 (Panel), 8424 (Knowledge) (Service `externalIPs`, see below) | `memory-hub:8125`, `:8424` | `memory-hub-data` 5 Gi at `/data/knowledge` |
 | `proxy` (until it is removed) | 8096 (Service `externalIPs`, see below) | `proxy:8096` | `proxy-data` 1 Gi at `/data/tdai-memory-proxy` |
 | `redis` (AOF on, `notify-keyspace-events Ex`) | none | `redis:6379` | `redis-data` 1 Gi at `/data` |
 
-All Deployments use `replicas: 1`. `memory-core`, `memory-hub` and `redis` use `strategy: Recreate`; Core and the
-Hub publish their node ports with `hostPort` entries and `hostIP: 100.88.18.71`. The Services `memory-hub`,
-`memory-core` and `proxy` list `10.66.10.49` (the private IP of the node) in `externalIPs`, so the reverse proxy on the Rancher host (10.66.10.19) can reach them over
+All Deployments use `replicas: 1`. `memory-core` and `redis` use `strategy: Recreate`; Core publishes its node
+port with a `hostPort` entry and `hostIP: 100.88.18.71`. The Services `memory-hub`, `memory-core` and `proxy`
+list `10.66.10.49` (the private IP of the node) in `externalIPs`, so the reverse proxy on the Rancher host (10.66.10.19) can reach them over
 the private network. The node firewall allows only 10.66.10.19 on 8125, 8420 and 8096 on that network.
 `tailscale serve` (`:8126 -> 8125`, `:8097 -> 8096`) is unchanged. The public address `https://am.vtczone.vn`
 (Cloudflare, then that nginx) serves the Panel and the Proxy on one origin; the tailnet addresses
@@ -59,7 +59,13 @@ the request read, so a stale pod never moves it back. A last-used refresh of a p
 changes only the timestamp and keeps the account stored now, so it cannot undo a `/sub` switch made through
 the other pod; only a real change of account calls `rebindSession`.
 State kept in memory (pending `mem:` confirmations, caches) is not shared; it rebuilds after a restart.
-The Hub is not safe to roll this way (it caches JSON files in memory), so it stays on `Recreate`.
+The Hub rolls the same way, with its own values. Its Service carries `externalIPs: [100.88.18.71, 10.66.10.49]`,
+`preStop` sleeps 5 s, and then the Panel and Knowledge each stop listening, close their connections and wait up to
+10 s for the requests in flight (`terminationGracePeriodSeconds: 30`). Both Hub pods use `memory-hub-data` for a
+short time: the Panel reads its JSON documents again when they change, its sessions are encrypted files in
+`sessions/`, so people stay signed in, and Knowledge marks only its own unfinished builds as failed when it
+stops. A sign-in that is in progress or a device code starts again after a rollout. The first rollout to this
+manifest still has a gap: the old pod holds the node ports and has the old stop code.
 
 Core stays on `stateBackend: local` in `config/core.yaml`. Core uses Redis only for the device login feature
 (`DEVICE_LOGIN_REDIS_URL`, expiry events of the refresh keys); that feature is on (`DEVICE_LOGINS_ENABLED: "true"`).

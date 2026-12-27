@@ -10,6 +10,7 @@
 import { initTelemetry } from "./telemetry.js";
 initTelemetry();
 
+import type { Server, ServerResponse } from "node:http";
 import { Hono } from "hono";
 import { serve } from "@hono/node-server";
 import { swaggerUI } from "@hono/swagger-ui";
@@ -42,6 +43,9 @@ import {
 import { createAnalyticsRoutes } from "./analytics-routes.js";
 
 const log = createLogger("server");
+
+/** Longest wait for the requests in flight. It must fit in the grace period of the pod. */
+const STOP_LIMIT_MS = 10_000;
 
 export function createApp() {
   const config = loadConfig();
@@ -155,7 +159,7 @@ export function createApp() {
 }
 
 async function startServer(): Promise<void> {
-  const { app, config, knowledgeTelemetry } = createApp();
+  const { app, config, knowledgeModule, knowledgeTelemetry } = createApp();
   await knowledgeTelemetry.initialize();
 
   log.info(`Starting knowledge service on port ${config.port}`);
@@ -175,18 +179,34 @@ async function startServer(): Promise<void> {
 
   const server = serve({ fetch: app.fetch, port: config.port }, (info) => {
     log.info(`Knowledge service listening on http://localhost:${info.port}`);
+  }) as Server;
+
+  // During the stop each answer closes its connection, so a kept-alive client moves to the new pod.
+  let shuttingDown = false;
+  const inFlight = new Set<ServerResponse>();
+  server.prependListener("request", (_req, res) => {
+    if (shuttingDown) res.shouldKeepAlive = false;
+    inFlight.add(res);
+    res.on("close", () => inFlight.delete(res));
   });
 
-  let shuttingDown = false;
   const shutdown = async (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
     log.info(`Received ${signal}, shutting down`);
+    for (const res of inFlight) res.shouldKeepAlive = false;
+    // close() ends the idle connections at once; the limit ends those that still have a request.
+    const limit = setTimeout(() => server.closeAllConnections(), STOP_LIMIT_MS);
+    await new Promise((resolve) => server.close(resolve));
+    clearTimeout(limit);
     await knowledgeTelemetry.shutdown();
-    server.close(() => process.exit(0));
+    // Last, with no await before the exit, so no build can end or start after the mark.
+    const interrupted = knowledgeModule.markUnfinishedAsFailed();
+    if (interrupted > 0) log.info(`marked ${interrupted} unfinished tasks as failed`);
+    process.exit(0);
   };
-  process.once("SIGTERM", () => void shutdown("SIGTERM"));
-  process.once("SIGINT", () => void shutdown("SIGINT"));
+  process.on("SIGTERM", () => void shutdown("SIGTERM"));
+  process.on("SIGINT", () => void shutdown("SIGINT"));
 }
 
 export async function runServer(): Promise<void> {

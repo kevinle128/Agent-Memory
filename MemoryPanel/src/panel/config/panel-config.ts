@@ -170,6 +170,8 @@ export interface PanelAuthConfig {
   sessionTtlSeconds: number;
   sessionCookieName: string;
   sessionSecure: boolean;
+  /** Folder of the session files. Must be on a persistent volume that all Panel processes share. */
+  sessionDir: string;
   sessionSecret: string;
   identityStorePath: string;
   woa: {
@@ -211,7 +213,7 @@ export interface PanelAuthConfig {
   };
 }
 
-function buildAuthConfig(): PanelAuthConfig {
+function buildAuthConfig(agentTemplateDir: string): PanelAuthConfig {
   const modeRaw = env('PANEL_AUTH_MODE', '').trim();
   const legacyUserKey = envBoolFirst(['PANEL_AUTH_USER_KEY_ENABLED'], true);
   const legacyIdp = envBoolFirst(['PANEL_AUTH_IDP_ENABLED'], false);
@@ -241,6 +243,8 @@ function buildAuthConfig(): PanelAuthConfig {
     sessionTtlSeconds: envInt('PANEL_AUTH_SESSION_TTL_SECONDS', 28_800),
     sessionCookieName: env('PANEL_AUTH_SESSION_COOKIE_NAME', 'tdai_idp_session'),
     sessionSecure: envBoolFirst(['PANEL_AUTH_SESSION_SECURE'], appUrl.startsWith('https://')),
+    // Next to the agent templates: in the Hub image that is the knowledge data volume.
+    sessionDir: join(dirname(agentTemplateDir), 'sessions'),
     // 仅在启用 IdP 时才需要密钥；未启用时留空，避免非 WOA 部署也生成密钥文件。
     sessionSecret: idpEnabled ? resolveSessionSecret(identityStorePath) : '',
     identityStorePath,
@@ -318,7 +322,7 @@ export function loadPanelConfig(): PanelConfig {
       ttlDays: envInt('PANEL_CLICKHOUSE_TTL_DAYS', 90),
       requestTimeoutMs: envInt('PANEL_CLICKHOUSE_REQUEST_TIMEOUT_MS', 5000),
     },
-    auth: buildAuthConfig(),
+    auth: buildAuthConfig(agentTemplateDir),
     processingHistory: buildProcessingHistoryConfig(agentTemplateDir),
     extensions: buildExtensionsConfig(agentTemplateDir),
     skillMaxBodyBytes: positiveEnvInt('MEMORY_MAX_BODY_BYTES', DEFAULT_SKILL_MAX_BODY_BYTES),
