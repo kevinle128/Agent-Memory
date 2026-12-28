@@ -56,7 +56,7 @@ describe('public HTTPS redirect', () => {
   it('keeps the Tailscale Panel host', async () => {
     const { app } = await buildVtcApp();
     const res = await app.request('http://vtc.taildae6a9.ts.net:8126/teams?tab=1');
-    expect(res.headers.get('location')).toBe('https://vtc.taildae6a9.ts.net:8126/teams?tab=1');
+    expect(res.headers.get('location')).toBeNull();
   });
 
   it('does not redirect a request whose host is already the public host', async () => {

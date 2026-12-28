@@ -32,7 +32,7 @@ export function publicHttpsRedirectLocation(input: {
   }
   if (pub.protocol !== 'https:' || input.forwardedProto?.toLowerCase() === 'https') return null;
   // Tailscale serve preserves the user's host. Keep that private Panel URL instead of forcing the public host.
-  if (req.hostname.toLowerCase().endsWith('.ts.net')) return `${req.origin}${req.pathname}${req.search}`;
+  if (req.hostname.toLowerCase().endsWith('.ts.net')) return null;
   if (req.host.toLowerCase() === pub.host.toLowerCase()) return null;
   if (isMachinePath(req.pathname)) return null;
   if (!isPlainPath(req.pathname) || req.username || req.password) return null;
