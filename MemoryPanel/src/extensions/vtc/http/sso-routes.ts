@@ -44,6 +44,11 @@ const FAILURE_PAGE: Record<VtcFailReason, ErrorCode> = {
   replayed: 'replayed',
 };
 
+function requestPanelOrigin(c: Context, fallback: string): string {
+  const host = c.req.header('host')?.toLowerCase();
+  return host?.endsWith('.ts.net') ? `https://${c.req.header('host')}` : fallback;
+}
+
 function errorCodeOf(err: unknown): string {
   return err instanceof MetaError ? err.code : 'unexpected';
 }
@@ -81,7 +86,7 @@ export function safeReturnTo(value: string | undefined, publicBaseUrl: string): 
 export function registerSsoRoutes(pages: Hono, deps: SsoRouteDeps): void {
   const { config, provider, nonces, auth } = deps;
 
-  const logoutHref = () => provider.buildLogoutUrl(`${config.publicBaseUrl}/`);
+  const logoutHref = (panelOrigin: string) => provider.buildLogoutUrl(`${panelOrigin}/`);
 
   function errorPage(c: Context, status: number, error: ErrorCode): Response {
     const lang = pickLang(c.req.header('accept-language'));
@@ -115,19 +120,20 @@ export function registerSsoRoutes(pages: Hono, deps: SsoRouteDeps): void {
       }
       userCode = code;
     }
+    const panelOrigin = requestPanelOrigin(c, config.publicBaseUrl);
     const nonce = nonces.create({
       kind: flowName,
       instanceId: deps.instanceId,
-      returnTo: flowName === 'web' ? safeReturnTo(c.req.query('return_to'), config.publicBaseUrl) : '/',
+      returnTo: flowName === 'web' ? safeReturnTo(c.req.query('return_to'), panelOrigin) : '/',
       ...(userCode ? { userCode } : {}),
     });
     if (!nonce) return errorPage(c, 503, 'busy');
     // SameSite=Lax lets the cookie come back on the top-level GET from the SSO.
     const cookie = buildSessionCookie(STATE_COOKIE, nonce, STATE_COOKIE_MAX_AGE_SECONDS, auth.cookieSecure);
-    const returnUrl = `${config.publicBaseUrl}/ext/vtc/sso/return?n=${nonce}`;
+    const returnUrl = `${panelOrigin}/ext/vtc/sso/return?n=${nonce}`;
     const cookies = [cookie];
     if (userCode) cookies.push(buildExpiredSessionCookie(DEVICE_CONFIRM_COOKIE, auth.cookieSecure));
-    return redirectResponse(provider.buildLoginUrl(returnUrl), cookies);
+    return redirectResponse(provider.buildLoginUrl(returnUrl, panelOrigin), cookies);
   });
 
   // The SSO sends the browser here with the ticket. Every answer expires the state cookie and refuses to
@@ -146,7 +152,8 @@ export function registerSsoRoutes(pages: Hono, deps: SsoRouteDeps): void {
 
     // The nonce comes first: a forged request must not use up a ticket in the replay guard.
     const cookieNonce = readCookie(c.req.header('cookie'), STATE_COOKIE);
-    const urlNonce = extractReturnNonce(c.req.query('url'), config.publicBaseUrl);
+    const panelOrigin = requestPanelOrigin(c, config.publicBaseUrl);
+    const urlNonce = extractReturnNonce(c.req.query('url'), panelOrigin);
     if (!cookieNonce || !urlNonce || cookieNonce !== urlNonce) {
       deps.audit('vtc.login.refused', { reason: 'state_mismatch' });
       return failure(400, 'state_mismatch');
@@ -191,9 +198,9 @@ export function registerSsoRoutes(pages: Hono, deps: SsoRouteDeps): void {
       if (!nonce.userCode || !deps.flow.decide(nonce.userCode, outcome)) return answer(400, { kind: 'device_expired' });
       if (decision.kind === 'approved') return answer(200, { kind: 'device_done' });
       // The SSO session stays open; without this link a wrong account would land here again at the next try.
-      if (decision.kind === 'pending') return answer(200, { kind: 'device_waiting', logoutHref: logoutHref() });
+      if (decision.kind === 'pending') return answer(200, { kind: 'device_waiting', logoutHref: logoutHref(panelOrigin) });
       deps.audit('vtc.login.rejected', { vtc_user_id: identity.subject });
-      return answer(403, { kind: 'device_refused', logoutHref: logoutHref() });
+      return answer(403, { kind: 'device_refused', logoutHref: logoutHref(panelOrigin) });
     }
 
     if (decision.kind === 'pending') {
@@ -202,12 +209,12 @@ export function registerSsoRoutes(pages: Hono, deps: SsoRouteDeps): void {
         kind: 'waiting',
         email: decision.record.email,
         requestedAt: decision.record.firstLoginAt,
-        logoutHref: logoutHref(),
+        logoutHref: logoutHref(panelOrigin),
       });
     }
     if (decision.kind === 'rejected') {
       deps.audit('vtc.login.rejected', { vtc_user_id: identity.subject });
-      return answer(403, { kind: 'refused', logoutHref: logoutHref() });
+      return answer(403, { kind: 'refused', logoutHref: logoutHref(panelOrigin) });
     }
 
     const coreUserId = decision.coreUserId;
@@ -258,7 +265,7 @@ export function registerSsoRoutes(pages: Hono, deps: SsoRouteDeps): void {
     const { clearCookie, hadSessionCookie } = auth.destroySession(c);
     if (!hadSessionCookie) return redirectResponse('/');
     deps.audit('vtc.logout.web');
-    return redirectResponse(logoutHref(), [
+    return redirectResponse(logoutHref(requestPanelOrigin(c, config.publicBaseUrl)), [
       clearCookie,
       buildExpiredSessionCookie(STATE_COOKIE, auth.cookieSecure),
     ]);
