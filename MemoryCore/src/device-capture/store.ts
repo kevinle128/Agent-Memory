@@ -357,6 +357,9 @@ const TURN_COLUMNS = TURN_FIELDS.join(", ");
 const isCurrent = (file: File, a = "t") =>
   `NOT EXISTS (SELECT 1 FROM ${otherOf(file)}.device_capture_turns c WHERE c.device_id = ${a}.device_id AND c.stream_id = ${a}.stream_id AND c.turn_id = ${a}.turn_id AND c.rev ${file === "main" ? ">" : ">="} ${a}.rev)`;
 
+/** The turn `t` of the notice `q`. */
+const NOTICE_TURN = "t.device_id = q.device_id AND t.stream_id = q.stream_id AND t.turn_id = q.turn_id";
+
 /** The phases of the take-over of a stream and of the copy of a turn; the last one of each says that its last step may run. */
 const STREAM_PHASES = [1, 2, 3, 4, 5];
 const TURN_PHASES = [1, 2, 3, 4, 100];
@@ -2099,21 +2102,34 @@ export class DeviceCaptureStore {
 
   // ── L1 notice outbox ─────────────────────────────────────────────────────────────────────────
 
+  /** Reads what `nextNotices` reads for each unsent notice and yields after each one, so that the caller can load it in steps. */
+  *noticeReads(): Generator<void> {
+    for (const f of this.files()) {
+      const unsentIndex = `${f}.device_capture_l1_outbox q INDEXED BY device_capture_l1_outbox_unsent`;
+      const unsent = this.db.prepare(`SELECT device_id, stream_id, rowid AS id FROM ${unsentIndex} WHERE sent = 0`).all() as { device_id: string; stream_id: string; id: number }[];
+      const read = this.db.prepare(`SELECT t.session_id${this.attached ? `, ${isCurrent(f)}` : ""} FROM ${unsentIndex} CROSS JOIN ${f}.device_capture_turns t ON ${NOTICE_TURN}
+        WHERE q.sent = 0 AND q.device_id = ? AND q.stream_id = ? AND q.rowid = ?`);
+      for (const n of unsent) {
+        read.get(n.device_id, n.stream_id, n.id);
+        yield;
+      }
+    }
+  }
+
   /** The first unsent notice of each stream, in turn order (and round order within a turn): a notice never goes before an earlier one. Paging as in `headTurns`. */
   nextNotices(limit: number, o: { after?: StreamRef | null; stream?: StreamRef } = {}): NoticeRecord[] {
     const args: string[] = [];
     let scope = "";
-    if (o.after) (scope += " AND (o.device_id, o.stream_id) > (?, ?)", args.push(o.after.deviceId, o.after.streamId));
-    if (o.stream) (scope += " AND o.device_id = ? AND o.stream_id = ?", args.push(o.stream.deviceId, o.stream.streamId));
-    const join = (f: File, a: string, t: string) => `${f}.device_capture_l1_outbox ${a} JOIN ${f}.device_capture_turns ${t} ON ${t}.device_id = ${a}.device_id AND ${t}.stream_id = ${a}.stream_id AND ${t}.turn_id = ${a}.turn_id`;
-    const current = (f: File, t: string) => (this.attached ? ` AND ${isCurrent(f, t)}` : "");
-    const earlier = this.files()
-      .map((f) => ` AND NOT EXISTS (SELECT 1 FROM ${join(f, "q", "u")} WHERE q.device_id = o.device_id AND q.stream_id = o.stream_id AND q.sent = 0${current(f, "u")}
-          AND (u.end_seq, u.ended_at, u.turn_id, q.round_total) < (t.end_seq, t.ended_at, t.turn_id, o.round_total))`)
-      .join("");
-    const sql = `${this.files()
-      .map((f) => `SELECT o.device_id AS device_id, o.stream_id AS stream_id, o.turn_id AS turn_id, o.round_total AS round_total, o.rounds, o.team_id, o.agent_id, t.session_id, t.user_id, t.end_seq AS end_seq, t.ended_at AS ended_at FROM ${join(f, "o", "t")} WHERE o.sent = 0${scope}${current(f, "t")}${earlier}`)
-      .join(" UNION ALL ")} ORDER BY device_id, stream_id, end_seq, ended_at, turn_id, round_total LIMIT ?`;
+    if (o.after) (scope += " AND (q.device_id, q.stream_id) > (?, ?)", args.push(o.after.deviceId, o.after.streamId));
+    if (o.stream) (scope += " AND q.device_id = ? AND q.stream_id = ?", args.push(o.stream.deviceId, o.stream.streamId));
+    // The unsent notices lead the join: a stream can have very many turns, and each notice needs only its own.
+    const waiting = this.files()
+      .map((f) => `SELECT q.device_id, q.stream_id, q.turn_id, q.round_total, q.rounds, q.team_id, q.agent_id, t.session_id, t.user_id, t.end_seq, t.ended_at
+        FROM ${f}.device_capture_l1_outbox q INDEXED BY device_capture_l1_outbox_unsent CROSS JOIN ${f}.device_capture_turns t ON ${NOTICE_TURN}
+        WHERE q.sent = 0${scope}${this.attached ? ` AND ${isCurrent(f)}` : ""}`)
+      .join(" UNION ALL ");
+    const sql = `SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY device_id, stream_id ORDER BY end_seq, ended_at, turn_id, round_total) AS place FROM (${waiting}))
+      WHERE place = 1 ORDER BY device_id, stream_id LIMIT ?`;
     return (this.db.prepare(sql).all(...this.files().flatMap(() => args), o.stream ? 1 : limit) as Record<string, unknown>[]).map((r) => ({
       deviceId: String(r.device_id), streamId: String(r.stream_id), turnId: String(r.turn_id), sessionId: String(r.session_id), userId: String(r.user_id),
       teamId: String(r.team_id), agentId: String(r.agent_id), roundTotal: Number(r.round_total), rounds: Number(r.rounds),
