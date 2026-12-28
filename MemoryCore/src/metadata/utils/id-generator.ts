@@ -61,6 +61,12 @@ export function generateId(prefix: string): string {
   return `${prefix}-${tsPart}${randPart}`;
 }
 
+/** True when the id has the full form that generateId makes for this prefix. A chosen (fixed) id does not. */
+export function isGeneratedId(id: string, prefix: IdPrefix): boolean {
+  const body = id.slice(prefix.length + 1);
+  return id.startsWith(`${prefix}-`) && body.length === TS_LEN + RAND_LEN && [...body].every((c) => CHARS.includes(c));
+}
+
 /** 生成关联表主键（UUID v4）。 */
 export function generateRelationId(): string {
   return randomUUID();
