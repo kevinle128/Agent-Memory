@@ -47,10 +47,15 @@ describe('public HTTPS redirect', () => {
     expect(headerMissing.headers.get('location')).toBeNull();
   });
 
+  it('does not redirect a Tailscale HTTPS request', async () => {
+    const { app } = await buildVtcApp();
+    const res = await app.request('http://vtc.taildae6a9.ts.net:8126/teams?tab=1', { headers: { 'x-forwarded-proto': 'https' } });
+    expect(res.headers.get('location')).toBeNull();
+  });
+
   it('keeps the Tailscale Panel host', async () => {
     const { app } = await buildVtcApp();
-    const res = await app.request('https://vtc.taildae6a9.ts.net:8126/teams?tab=1');
-    expect(res.status).toBe(302);
+    const res = await app.request('http://vtc.taildae6a9.ts.net:8126/teams?tab=1');
     expect(res.headers.get('location')).toBe('https://vtc.taildae6a9.ts.net:8126/teams?tab=1');
   });
 
@@ -72,8 +77,8 @@ describe('public HTTPS redirect', () => {
     const res = await app.request('http://panel.test.invalid:8125/teams?tab=1', {
       headers: { 'x-forwarded-proto': 'https', 'x-forwarded-host': 'evil.example' },
     });
-    expect(res.status).toBe(302);
-    expect(res.headers.get('location')).toBe(`${PUBLIC}/teams?tab=1`);
+    expect(res.status).not.toBe(302);
+    expect(res.headers.get('location')).toBeNull();
   });
 
   it('does not redirect health, API, or a non-navigation method', async () => {
