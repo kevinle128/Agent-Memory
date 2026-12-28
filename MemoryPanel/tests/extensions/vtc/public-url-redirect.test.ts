@@ -77,8 +77,8 @@ describe('public HTTPS redirect', () => {
     const res = await app.request('http://panel.test.invalid:8125/teams?tab=1', {
       headers: { 'x-forwarded-proto': 'https', 'x-forwarded-host': 'evil.example' },
     });
-    expect(res.status).toBe(302);
-    expect(res.headers.get('location')).toBe(`${PUBLIC}/teams?tab=1`);
+    expect(res.status).not.toBe(302);
+    expect(res.headers.get('location')).toBeNull();
   });
 
   it('does not redirect health, API, or a non-navigation method', async () => {
