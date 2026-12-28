@@ -50,10 +50,26 @@ describe("notes of a case", () => {
       ],
     };
     const out = join(temp(), "notes.json");
-    const result = await writeNotes({ packets: packets(), ids: ["c1", "c2"], claudeBin: fakeClaude(answer), model: "claude-sonnet-5-6", out, cap: 1 });
+    const folder = packets();
+    mkdirSync(join(folder, "c2"));
+    writeFileSync(join(folder, "c2", "packet.txt"), "a second case");
+    const result = await writeNotes({ packets: folder, ids: ["c1", "c2"], claudeBin: fakeClaude(answer), model: "claude-sonnet-5-6", out, cap: 1 });
     expect(result.notes.c1!.happened).toEqual([{ text: "Agent đọc file a.", items: ["t2"] }]);
     expect(result.dropped).toEqual({ unknownItem: 1, verdictWord: 1 });
     expect([result.calls, result.errors.c2]).toEqual([1, "not run"]);
+  });
+});
+
+describe("an earlier notes file", () => {
+  it("is not reused for another model or other packets, and no call is made", async () => {
+    const out = join(temp(), "notes.json");
+    const o = { packets: packets(), ids: ["c1"], claudeBin: fakeClaude({ task: "a", skill: "b", happened: [] }), model: "claude-sonnet-5-6", out, cap: 2 };
+    await writeNotes(o);
+    const stored = readFileSync(out, "utf8");
+    await expect(writeNotes({ ...o, model: "claude-opus-5-6" })).rejects.toThrow("another model");
+    writeFileSync(join(o.packets, "c1", "packet.txt"), "changed");
+    await expect(writeNotes(o)).rejects.toThrow("other packets");
+    expect(readFileSync(out, "utf8")).toBe(stored);
   });
 });
 

@@ -1,13 +1,13 @@
 /** A packet is what a model reads about one use: the skill in numbered steps, then the items of the task. */
 
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { SKILL_BODY_PREFIX } from "../../src/device-capture/l0-extract.js";
 import { historyLines, renderHistory, short, type Line } from "../../src/skill-suggestions/split.js";
 import type { SessionItem } from "../../src/skill-suggestions/worker.js";
 import { buildInventory, SafeError, type Candidate, type Item } from "./inventory.js";
-import { mask, maskDeep } from "./mask.js";
+import { maskDeep, maskSecrets } from "./mask.js";
 
 const HISTORY_LIMIT = 48_000;
 export const SKILL_LIMIT = 12_000;
@@ -34,6 +34,21 @@ export interface Manifest {
 }
 
 export const sha256 = (text: string | Buffer) => createHash("sha256").update(text).digest("hex");
+
+/** Names the packets with these ids in a folder: their ids and their texts. */
+export const packetSet = (folder: string, ids: readonly string[]) => sha256(JSON.stringify([...ids].sort().map((id) => [id, sha256(readFileSync(join(folder, id, "packet.txt")))])));
+
+/**
+ * The output file of an earlier run of a command that asks one model about a set of packets, or `fresh` without a file.
+ * A file of another model or of other packets is refused: its answers are not answers of this run.
+ */
+export function earlierOutput<T extends { model: string; packetSet: string }>(out: string, fresh: T): T {
+  if (!existsSync(out)) return fresh;
+  const old = JSON.parse(readFileSync(out, "utf8")) as T;
+  if (old.model !== fresh.model) throw new SafeError(`${out} is of another model: move it away to make a new one`);
+  if (old.packetSet !== fresh.packetSet) throw new SafeError(`${out} is of other packets: move it away to make a new one`);
+  return old;
+}
 
 /** A cut text that does not end in half a character. */
 export const cut = (text: string, limit: number) => text.slice(0, limit).replace(/[\uD800-\uDBFF]$/, "");
@@ -78,7 +93,7 @@ function cutHistory(lines: Line[], mode: "plain" | "orchestrator", loadKey: stri
     .map((row) => {
       const at = /^\[t\d+\] /.test(row) ? next++ : undefined;
       const line = at !== undefined && fixed.includes(at) ? lines[at]! : undefined;
-      return { at, text: mask(line ? `[${line.id}] ${line.role}: ${short(line.text, Number.POSITIVE_INFINITY)}` : row) };
+      return { at, text: maskSecrets(line ? `[${line.id}] ${line.role}: ${short(line.text, Number.POSITIVE_INFINITY)}` : row) };
     });
   const itemRows = rows.filter((r) => r.at !== undefined);
 
@@ -122,12 +137,12 @@ function cutHistory(lines: Line[], mode: "plain" | "orchestrator", loadKey: stri
 }
 
 function packet(row: Candidate, use: { text: string; items: Item[] }, outside?: { before: number; after: number }): { text: string; meta: PacketMeta } {
-  const skill = splitSteps(cut(mask(use.text), SKILL_LIMIT));
+  const skill = splitSteps(cut(maskSecrets(use.text), SKILL_LIMIT));
   // Masked before the render: the render shortens lines, and half a secret matches no pattern.
-  const items = use.items.map((i): SessionItem => ({ ...i, ...("text" in i && { text: mask(i.text) }), ...("args" in i && { args: maskDeep(i.args) }), call: "", key: i.id }) as SessionItem);
+  const items = use.items.map((i): SessionItem => ({ ...i, ...("text" in i && { text: maskSecrets(i.text) }), ...("args" in i && { args: maskDeep(i.args, maskSecrets) }), call: "", key: i.id }) as SessionItem);
   const lines = historyLines(items);
   const { history, kept } = cutHistory(lines, lines.some((l) => l.role === "DELEGATE") ? "orchestrator" : "plain", row.item, outside);
-  const text = `<skill name="${mask(row.skill)}">\n${skill.text}\n</skill>\n\n${history}`;
+  const text = `<skill name="${maskSecrets(row.skill)}">\n${skill.text}\n</skill>\n\n${history}`;
   return {
     text,
     meta: {

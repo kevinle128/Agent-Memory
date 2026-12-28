@@ -50,7 +50,7 @@ bench border --out <the folder of that search> --model <id> --ledger <file> --ca
 
 A session is left out when its id is in `--exclude-ids`, when one of its records ran in a folder of `--exclude-cwd`, or when the team export has its id or one of its tool calls.
 
-Only secrets are masked in an own window: keys, tokens, passwords, private keys, authorization values and passwords in URLs, also where a JSON text escapes them. Names, addresses, hosts, paths and numbers stay. A candidate is left out when `gitleaks` finds something in its masked window, when a check finds a key or a password that the masks left, or when the scanner fails. The masks cannot know every secret: read the report as a filter, not as a proof. The counts of the session lines before and after a window are shown in its packet as `(N items left out)`.
+Only secrets are masked, in the packets of every source and in an own window: keys, tokens, passwords, private keys, authorization values and passwords in URLs, also where a JSON text escapes them. A packet is masked when it is built; `run` scans its text again with the known patterns only, so build an old packet folder again to give it the masks of a name or a line. Names, addresses, hosts, paths and numbers stay. A candidate is left out when `gitleaks` finds something in its masked window, when a check finds a key or a password that the masks left, or when the scanner fails. The masks cannot know every secret: read the report as a filter, not as a proof. The counts of the session lines before and after a window are shown in its packet as `(N items left out)`.
 
 `border` asks a model for the task borders of the team windows, with Core `splitHistory` through the `claude` program, and compares them with the labels. It counts each call in `--ledger` and makes none past `--cap`. `own` calls no model.
 
@@ -59,7 +59,7 @@ bench shortlist --out <the folder of that search>
 bench sort      --out <the folder of that search> --model <id> --cap <n>
 ```
 
-`shortlist` picks at most 40 candidates by a fixed rule. `sort` builds their packets, with the whole window as the task, and asks one model what each use looks like, to choose cases.
+`shortlist` picks at most 40 candidates by a fixed rule. `sort` builds their packets, with the whole window as the task, and asks one model what each use looks like, to choose cases. `sort` and `notes` go on from their output file only for the same model and the same packets; else they stop before any call.
 
 ### Final case set, key and review page
 
