@@ -224,16 +224,15 @@ async function handleSession(body: unknown, auth: V2AuthContext, requestId: stri
   if (!found.isSystemAdmin && !found.isAdmin && (await meta.getTeamById(team_id))?.owner_user_id !== found.userId) return forbidden(requestId);
 
   const resolve = resolver(core, team_id);
+  const read = await store.readSessionSkillLoads(user_id, team_id, session_id);
   const loads = [];
-  for (const stored of store.skillLoadsOfSession(user_id, team_id, session_id)) loads.push(row(stored, await resolve(stored)));
-  const since = store.skillLoadsStartedAt();
-  // Said only for a session that this team has, so the answer tells nothing about another team.
-  const before = since !== null && store.teamSessionTurns(user_id, team_id, session_id).length > 0 && store.firstSessionTurnEnd(user_id, session_id, since) !== null;
+  for (const stored of read.loads) loads.push(row(stored, await resolve(stored)));
   return successEnvelope(
     {
       loads,
-      recording_since: since === null ? null : new Date(since).toISOString(),
-      ...(before ? { no_record_before: new Date(since).toISOString() } : {}),
+      recording_since: read.since === null ? null : new Date(read.since).toISOString(),
+      // Said only for a session that this team has, so the answer tells nothing about another team.
+      ...(read.beganBefore ? { no_record_before: new Date(read.since!).toISOString() } : {}),
       not_recorded: notRecorded(store),
     },
     requestId,

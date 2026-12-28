@@ -585,6 +585,8 @@ export class DeviceCaptureStore {
   private teamIndexed = new Set<File>();
   /** The generation of the switch, when there is a sessions file. */
   private gen = 0;
+  /** The end of the queue of the steps of `readSessionSkillLoads`, one queue for all requests. */
+  private readSteps: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly dbPath: string,
@@ -2378,6 +2380,93 @@ export class DeviceCaptureStore {
         WHERE t.user_id = ? AND t.team_id = ? AND t.session_id = ?`,
       [userId, teamId, sessionId],
     );
+  }
+
+  /** Resolves a pause after the step before, of any request: steps of several requests never run back to back. */
+  private nextReadStep(): Promise<void> {
+    return (this.readSteps = this.readSteps
+      // The step before runs in the microtasks that follow its own turn, so the pause starts after them and not beside them.
+      .then(() => new Promise<void>((done) => setImmediate(done)))
+      .then(() => new Promise<void>((done) => setTimeout(done, FILL_STEP_MS))));
+  }
+
+  /**
+   * What the session route says: the loads of one session of one team, oldest first, and whether the session began before
+   * skill loads were first turned on. No index names a session, so the turns of the user are read in steps with a pause
+   * between: no call here blocks for long, whatever the state of the preparation of old sessions.
+   */
+  async readSessionSkillLoads(userId: string, teamId: string, sessionId: string): Promise<{ loads: StoredSkillLoad[]; since: number | null; beganBefore: boolean }> {
+    const since = this.skillLoadsStartedAt();
+    if (since === null) return { loads: [], since, beganBefore: false };
+    await this.nextReadStep();
+    // Both are read once, so that the parts of the answer agree. A session in the table is old. One that is not in it is
+    // new only when the preparation has read every turn since the switch of the sessions file was last changed.
+    const file = this.loadsFile()!;
+    let old =
+      !!this.db.prepare(`SELECT 1 FROM ${file}.sqlite_master WHERE name = 'device_capture_skill_loads_old_sessions'`).get() &&
+      !!this.db.prepare(`SELECT 1 FROM ${file}.device_capture_skill_loads_old_sessions WHERE user_id = ? AND session_id = ?`).get(userId, sessionId);
+    const prepared = this.sessions && !!this.db.prepare("SELECT 1 FROM main.device_capture_skill_loads_fill WHERE id = 1 AND gen = ? AND done = 1").get(this.gen);
+
+    // One time limit for the whole request: the parts that follow each other without a pause share a step.
+    let until = performance.now() + FILL_STEP_MS;
+    const spent = () => performance.now() >= until;
+    const pause = async () => {
+      await this.nextReadStep();
+      until = performance.now() + FILL_STEP_MS;
+    };
+    // Gives `see` the current turns of the session among those of the user, or of the user in one team, that ended in
+    // [from, to), until it returns true. The file that takes no writes is read first: a turn that moves during a pause goes
+    // to the other one, which is still to be read.
+    const walk = async (team: string | null, from: number, to: number, see: (turn: TurnKey, teamId: string, complete: boolean) => boolean): Promise<void> => {
+      for (const f of this.files().reverse()) {
+        const sql = `SELECT rowid AS turn_row, ended_at, device_id, stream_id, turn_id, team_id, complete, session_id = ?${this.attached ? ` AND ${isCurrent(f)}` : ""} AS hit
+          FROM ${f}.device_capture_turns t INDEXED BY device_capture_turns_user_${team === null ? "ended" : "team"}
+          WHERE user_id = ?${team === null ? "" : " AND team_id = ?"} AND ended_at >= ? AND ended_at < ? AND (ended_at > ? OR rowid > ?) ORDER BY ended_at, rowid`;
+        let ended = from;
+        let turnRow = 0;
+        for (let cut = true; cut; ) {
+          cut = false;
+          for (const r of this.db.prepare(sql).iterate(sessionId, userId, ...(team === null ? [] : [team]), ended, to, ended, turnRow) as Iterable<Record<string, unknown>>) {
+            ended = Number(r.ended_at);
+            turnRow = Number(r.turn_row);
+            if (r.hit && see({ deviceId: String(r.device_id), streamId: String(r.stream_id), turnId: String(r.turn_id) }, String(r.team_id), !!r.complete)) return;
+            if ((cut = spent())) break;
+          }
+          if (cut) await pause();
+        }
+      }
+    };
+
+    const turns = new Map<string, TurnKey>();
+    // A team that has no turn of the session learns nothing about it.
+    let inTeam = false;
+    await walk(teamId, since, Number.MAX_SAFE_INTEGER, (turn, _, complete) => {
+      turns.set(JSON.stringify([turn.deviceId, turn.streamId, turn.turnId]), turn);
+      inTeam ||= complete;
+      return false;
+    });
+    // The older turns are read when the team is not known to have the session, or when nothing says whether it is old. So the
+    // time of an answer is the same for an unknown session and for a session of another team.
+    if (!inTeam || (!old && !prepared)) {
+      await walk(prepared ? teamId : null, Number.MIN_SAFE_INTEGER, since, (_, team, complete) => {
+        old = true;
+        inTeam ||= complete && team === teamId;
+        return inTeam;
+      });
+    }
+
+    const loads: StoredSkillLoad[] = [];
+    for (const turn of turns.values()) {
+      loads.push(...this.selectSkillLoads(
+        (t, l) => `${l} CROSS JOIN ${t} ON ${SKILL_LOAD_TURN}
+          WHERE l.device_id = ? AND l.stream_id = ? AND l.turn_id = ? AND t.user_id = ? AND t.team_id = ? AND t.session_id = ?`,
+        [turn.deviceId, turn.streamId, turn.turnId, userId, teamId, sessionId],
+      ));
+      if (spent()) await pause();
+    }
+    const order = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+    loads.sort((a, b) => a.load.ts - b.load.ts || order(a.turn.streamId, b.turn.streamId) || order(a.load.itemKey, b.load.itemKey));
+    return { loads, since, beganBefore: old && inTeam };
   }
 
   /** The loads in one team of the skills that have this name, whatever their plugin; oldest first. */
