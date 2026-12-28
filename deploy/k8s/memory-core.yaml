@@ -18,11 +18,14 @@ metadata:
   labels:
     app: memory-core
 spec:
-  # These settings state the intended single-writer deployment (one replica, Recreate, one RWO
-  # PVC). They do not stop a pod that someone creates by hand.
+  # One process has the data open at a time: it holds a lock file on the data volume. During a rollout two
+  # pods exist: the new one is Ready, takes the requests and holds them until the old one lets the lock go.
   replicas: 1
   strategy:
-    type: Recreate
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
   selector:
     matchLabels:
       app: memory-core
@@ -33,15 +36,13 @@ spec:
     spec:
       # Service links would inject variables such as REDIS_PORT=tcp://... that shadow settings of the same name.
       enableServiceLinks: false
-      terminationGracePeriodSeconds: 60
+      terminationGracePeriodSeconds: 30
       containers:
         - name: memory-core
           image: ghcr.io/kevinle128/agent-memory-core
           ports:
             - name: http
               containerPort: 8420
-              hostPort: 8420
-              hostIP: 100.88.18.71
           env:
             - { name: TDAI_DEPLOY_MODE, value: standalone }
             - { name: STORE_MODE, value: sqlite }
@@ -82,16 +83,22 @@ spec:
             - { name: DEVICE_LOGIN_REDIS_URL, value: "redis://redis:6379" }
             # Core asks the Panel to make a user's default agent when captured history arrives and the user has none.
             - { name: PANEL_BASE_URL, value: "http://memory-hub.agent-memory.svc:8125" }
-          # Compose healthcheck: GET /health every 15 s, 30 s start period, 10 retries.
+          # /ready is 200 also while another pod still has the data: the old pod is stopped only after that.
           startupProbe:
-            httpGet: { path: /health, port: http }
+            httpGet: { path: /ready, port: http }
             periodSeconds: 5
             timeoutSeconds: 5
             failureThreshold: 60
           readinessProbe:
-            httpGet: { path: /health, port: http }
-            periodSeconds: 15
+            httpGet: { path: /ready, port: http }
+            periodSeconds: 5
             timeoutSeconds: 5
+          lifecycle:
+            # The old pod still serves while kube-proxy drops it from the Service. Short on purpose: the new pod already
+            # holds requests, and each second here is added to their wait.
+            preStop:
+              sleep:
+                seconds: 1
           livenessProbe:
             httpGet: { path: /health, port: http }
             periodSeconds: 15
@@ -120,10 +127,10 @@ kind: Service
 metadata:
   name: memory-core
 spec:
-  # The reverse proxy on the Rancher host (10.66.10.19) reaches Core over the private network.
-  # A Service externalIP is used because a second hostPort entry with the same containerPort is
-  # merged away by the patch (ports merge on containerPort). The node firewall allows only that host.
-  externalIPs: [10.66.10.49]
+  # The Tailscale address of the node (tailscale serve sends /v1/devices here) and its private address, over which the
+  # reverse proxy on the Rancher host (10.66.10.19) reaches Core. The node firewall allows only that host there. A Service
+  # sends traffic to Ready pods only, which a hostPort does not.
+  externalIPs: [100.88.18.71, 10.66.10.49]
   selector:
     app: memory-core
   ports:

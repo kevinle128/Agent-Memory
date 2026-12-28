@@ -30,6 +30,8 @@ import { dbChoiceToStoreConfigs, LocalBackendResolver } from "../core/backend-se
 import type { BackendResolver } from "../core/backend-selection/index.js";
 import { applyMetadataEnvFromGatewayConfig } from "./metadata-env.js";
 import { applyTaskSourceEnvFromGatewayConfig } from "./task-source-env.js";
+import { createBM25Encoder } from "../core/store/bm25-local.js";
+import { WaitingRoom } from "./waiting-room.js";
 import { acquireDataLock, type DataLock } from "./data-lock.js";
 import { initDataDirectories } from "../utils/pipeline-factory.js";
 import { SessionFilter } from "../utils/session-filter.js";
@@ -215,9 +217,13 @@ import { resolveCaptureRowPieces, resolveCaptureSessionsFile, resolveMaxBodyByte
 
 const MAX_BODY_BYTES = resolveMaxBodyBytes();
 const SESSION_MAX_BODY_BYTES = resolveSessionMaxBodyBytes();
-/** The longest wait of a stop for the requests in flight and for each worker, and for the whole stop. */
+/** The longest wait of a stop for the requests and for each store, for each worker, and for the whole stop. */
 const STOP_WAIT_MS = 3_000;
+/** Short: the requests that the next process holds wait for the whole stop. */
+const STOP_WORKER_MS = 1_000;
 const STOP_TOTAL_MS = 10_000;
+/** A stop closes the server only when no new connection or request came for this long. */
+const STOP_QUIET_MS = 200;
 /** Ends a start at the next step boundary once a stop has begun. */
 const START_STOPPED = new Error("the start was stopped");
 
@@ -436,8 +442,13 @@ export class TdaiGateway {
   private analyticsChClientInstance: AnalyticsChClient | null | undefined = undefined; // undefined = not yet initialized
   private analyticsChInitPromise: Promise<void> | null = null;
   private memorySystemUserConfig: MemorySystemUserConfig | undefined;
-  /** What `/ready` answers from: 200 only in `open`. */
-  private state: "preparing" | "opening" | "open" | "stopping" | "failed" = "preparing";
+  /** What `/ready` answers from: 200 while a request sent now gets its normal answer, at once or after a short wait. */
+  private state: "preparing" | "waiting" | "opening" | "open" | "stopping" | "failed" = "preparing";
+  /** True from the moment the data is open: until then no request but a probe goes on, so none can open a store. */
+  private serving = false;
+  private readonly waitingRoom = new WaitingRoom();
+  /** When the last connection or request came. */
+  private arrivedAt = 0;
   private dataLock: DataLock | null = null;
   /** The start that runs now; a stop waits for its running step before it closes anything. */
   private starting: Promise<void> | null = null;
@@ -678,27 +689,32 @@ export class TdaiGateway {
       logStep(name);
       if (this.stopPromise) throw START_STOPPED;
     };
-    // Before any store is opened or migrated: another process of Core can still have the data.
-    this.dataLock = await acquireDataLock(this.config.data.baseDir, () => this.stopPromise !== null, () => this.logger.info("start step=data-lock waits"));
-    if (!this.dataLock) return;
-    this.state = "opening";
     try {
+      await this.prepare(step);
+      this.state = "waiting";
+      // Before any store is opened or migrated: another process of Core can still have the data.
+      this.dataLock = await acquireDataLock(this.config.data.baseDir, () => this.stopPromise !== null, () => this.logger.info("start step=data-lock waits"));
+      if (!this.dataLock) return;
+      this.state = "opening";
       step("data-lock");
-      await this.openAndListen(step);
+      await this.open(step);
     } catch (err) {
       if (err === START_STOPPED) return;
       // The lock stays: stores can be open. It goes when a stop has closed them, or with the process.
       this.state = "failed";
+      this.waitingRoom.refuseAll();
+      // A moment for the refusals to reach their callers: the process ends on this error.
+      await new Promise((r) => setTimeout(r, 100));
       throw err;
     }
-    if (this.state === "opening") this.state = "open";
+    if (this.state !== "opening") return;
+    this.state = "open";
+    this.serving = true;
+    this.waitingRoom.open();
   }
 
-  private async openAndListen(step: (name: string) => void): Promise<void> {
-    // Initialize data directories
-    initDataDirectories(this.config.data.baseDir);
-    step("directories");
-
+  /** Everything that needs no file of the data folder, up to the listening server: requests are held from here on. */
+  private async prepare(step: (name: string) => void): Promise<void> {
     applyMetadataEnvFromGatewayConfig(this.config.metadata);
     // yaml `taskSource.env` → process.env（env 已设置则不覆盖）。
     // 必须在任何 task-source 路由 / provider 调用之前：registry 在构造上下文时
@@ -755,9 +771,6 @@ export class TdaiGateway {
     });
 
     step("settings");
-    const metadataPool = await this.ensureMetadataStorePool();
-    initApiTraceConfig(metadataPool.backend, { enabled: readApiTraceEnabled() });
-    step("metadata-pool");
 
     // ── 初始化可观测性门面层全局后端 ──
     // 必须在 initOTelSDK 之前调用。
@@ -826,6 +839,33 @@ export class TdaiGateway {
 
     step("observability");
 
+    // The dictionaries take seconds to load and are kept for the process: the stores then open with them.
+    createBM25Encoder(this.config.memory.bm25, this.logger);
+    step("bm25");
+
+    this.createServer();
+    const { port, host } = this.config.server;
+    await new Promise<void>((resolve, reject) => {
+      this.server!.listen(port, host, () => {
+        this.startTime = Date.now();
+        this.logger.info(`Gateway listening on http://${host}:${port}`);
+        this.logSecurityPosture();
+        resolve();
+      });
+      this.server!.on("error", reject);
+    });
+    step("listen");
+  }
+
+  /** Opens the data and starts all that works on it. Only the holder of the data lock comes here. */
+  private async open(step: (name: string) => void): Promise<void> {
+    initDataDirectories(this.config.data.baseDir);
+    step("directories");
+
+    const metadataPool = await this.ensureMetadataStorePool();
+    initApiTraceConfig(metadataPool.backend, { enabled: readApiTraceEnabled() });
+    step("metadata-pool");
+
     // Initialize core
     await this.core.initialize();
     step("core");
@@ -872,6 +912,15 @@ export class TdaiGateway {
 
     step("storage");
 
+    await this.startWebhookDeliveryForKnownInstance();
+    step("webhooks");
+
+    this.startSubscriptionPoolForLocalInstance();
+    await this.startDeviceLoginsIfEnabled();
+    step("device-logins");
+  }
+
+  private createServer(): void {
     // Create HTTP server (with Trace middleware wrapping)
     //
     // [skill-perf 2026-07-21] Skill 接口可观测性埋点（issue：/v3/skill/extract
@@ -881,6 +930,7 @@ export class TdaiGateway {
     //   - res.on('finish') 打 skill.perf.req.finish（服务端 flush 时刻）
     // 只针对 /v3/skill/ 前缀，避免污染 meta / memory 主链路日志。
     this.server = http.createServer((req, res) => {
+      this.arrivedAt = performance.now();
       this.activeResponses.add(res);
       res.on("close", () => this.activeResponses.delete(res));
       if (this.state === "stopping") res.shouldKeepAlive = false;
@@ -912,41 +962,49 @@ export class TdaiGateway {
           }
         });
       }
-      wrapWithTrace(req, res, () => this.handleRequest(req, res)).catch((err) => {
-        // wrapWithTrace 内部已经记录了错误，这里只做 fallback
-        if (!res.headersSent) {
-          res.writeHead(500, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "Internal Server Error" }));
-        }
-      });
+      const enter = () =>
+        void wrapWithTrace(req, res, () => this.handleRequest(req, res)).catch((err) => {
+          // wrapWithTrace 内部已经记录了错误，这里只做 fallback
+          if (!res.headersSent) {
+            res.writeHead(500, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "Internal Server Error" }));
+          }
+        });
+      const probe = req.method === "GET" && /^\/(health|ready)(\?|$)/.test(req.url ?? "");
+      if (this.serving || probe) return enter();
+      const refuse = () => {
+        res.setHeader("Retry-After", "1");
+        sendError(res, 503, "Core is not open yet");
+      };
+      if (this.state === "stopping" || this.state === "failed") return refuse();
+      this.waitingRoom.hold({ enter, refuse }, res);
     });
 
     // TCP-level：新 socket 打一条 debug，用来看 keepalive 是否命中（同一 src ip:port
     // 在很短时间内多次触发这条 log = 反代/网关没复用连接）
     this.server.on("connection", (socket) => {
+      this.arrivedAt = performance.now();
       this.logger.debug?.(
         `[skill-perf] tcp.connect t=${Date.now()} src=${socket.remoteAddress ?? "?"}:${socket.remotePort ?? "?"}`,
       );
     });
 
-    await this.startWebhookDeliveryForKnownInstance();
-    step("webhooks");
+    if (deviceLoginsFlagOn()) this.holdUpgrades(this.server);
+  }
 
-    const { port, host } = this.config.server;
-
-    await new Promise<void>((resolve, reject) => {
-      this.server!.listen(port, host, () => {
-        this.startTime = Date.now();
-        this.logger.info(`Gateway listening on http://${host}:${port}`);
-        this.logSecurityPosture();
-        this.startSubscriptionPoolForLocalInstance();
-        resolve();
-      });
-      this.server!.on("error", reject);
+  /**
+   * Holds the upgrades of devices until the device channel takes them: from then on its own listener answers, and each held one
+   * is given to it.
+   */
+  private holdUpgrades(server: http.Server): void {
+    server.on("upgrade", (req, socket, head) => {
+      if (this.deviceGateway) return;
+      // The HTTP server dropped its own error listener for this socket: a reset while it waits must not crash Core.
+      socket.on("error", () => socket.destroy());
+      const refuse = () => void socket.end("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+      if (this.state === "stopping" || this.state === "failed") return refuse();
+      this.waitingRoom.hold({ enter: () => void server.emit("upgrade", req, socket, head), refuse }, socket);
     });
-    step("listen");
-    await this.startDeviceLoginsIfEnabled();
-    step("device-logins");
   }
 
   /** Logs the milliseconds since the last call under the name of the step that just ended. */
@@ -1145,12 +1203,11 @@ export class TdaiGateway {
   }
 
   /**
-   * Open the metadata store of the known instance before the server listens, so that its migration
-   * has finished when /health first answers; a failure stops the start and the pod never becomes
-   * ready. Opening the instance also starts its webhook worker, so rows left in the outbox from
-   * before a restart go out without a request. In service mode only an instance named in the
-   * configuration is known; it is opened in the background, and any other instance starts on its
-   * first metadata request.
+   * Open the metadata store of the known instance before any request is let in, so that its migration
+   * has finished when the first one comes; a failure stops the start. Opening the instance also
+   * starts its webhook worker, so rows left in the outbox from before a restart go out without a
+   * request. In service mode only an instance named in the configuration is known; it is opened in
+   * the background, and any other instance starts on its first metadata request.
    */
   private async startWebhookDeliveryForKnownInstance(): Promise<void> {
     if (!this.webhookDeliveryWorker) return;
@@ -1189,7 +1246,7 @@ export class TdaiGateway {
     let cut = false;
     let failed = false;
     // Every part goes through here, so that one that throws does not skip the parts after it.
-    const within = async (name: string, work: () => unknown) => {
+    const within = async (name: string, work: () => unknown, limit = STOP_WAIT_MS) => {
       const from = performance.now();
       let timer: ReturnType<typeof setTimeout> | undefined;
       const done = await Promise.race([
@@ -1199,7 +1256,7 @@ export class TdaiGateway {
           return true;
         }),
         new Promise<false>((resolve) => {
-          timer = setTimeout(() => resolve(false), Math.max(0, Math.min(STOP_WAIT_MS, deadline - from)));
+          timer = setTimeout(() => resolve(false), Math.max(0, Math.min(limit, deadline - from)));
         }),
       ]);
       clearTimeout(timer);
@@ -1208,12 +1265,21 @@ export class TdaiGateway {
       this.logger.warn(`stop cut=${name} ms=${Math.round(performance.now() - from)}`);
     };
 
+    for (const res of this.activeResponses) if (!res.headersSent) res.shouldKeepAlive = false;
+    // No one will open the data for what is held.
+    this.waitingRoom.refuseAll();
+
+    // A request can have reached this process and not be read yet, when the event loop was busy. So the server goes on listening
+    // and answering, each answer with `Connection: close`, until no request is open and nothing new came for a moment.
+    const requestsBy = Math.min(performance.now() + STOP_WAIT_MS, deadline);
+    this.arrivedAt = performance.now();
+    while (this.server?.listening && performance.now() < requestsBy && (this.activeResponses.size > 0 || performance.now() - this.arrivedAt < STOP_QUIET_MS)) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
     // close() ends the listening at once. Its callback waits for every socket, so it is not awaited.
     this.server?.close();
     this.server?.closeIdleConnections();
-    const inFlight = [...this.activeResponses];
-    for (const res of inFlight) if (!res.headersSent) res.shouldKeepAlive = false;
-    await within("requests", () => Promise.all(inFlight.map((res) => new Promise((resolve) => res.once("close", resolve)))));
+    await within("requests", () => Promise.all([...this.activeResponses].map((res) => new Promise((resolve) => res.once("close", resolve)))), requestsBy - performance.now());
     step("requests");
 
     await within("start", () => this.starting?.catch(() => undefined));
@@ -1226,18 +1292,19 @@ export class TdaiGateway {
 
     const capture = this.deviceCapture;
     this.deviceCapture = null;
+    const worker = (name: string, work: () => unknown) => within(name, work, STOP_WORKER_MS);
     await Promise.all([
-      within("subscription-pool", () => this.subscriptionPoolScheduler?.stop()),
+      worker("subscription-pool", () => this.subscriptionPoolScheduler?.stop()),
       // A send in flight is cancelled and its row keeps its attempts.
-      within("webhooks", () => this.webhookDeliveryWorker?.stop()),
+      worker("webhooks", () => this.webhookDeliveryWorker?.stop()),
       // The search follows the turns that the capture completes, so it stops after it.
-      within("capture", () => capture?.stop().then(() => this.skillSuggestions?.stop())),
-      within("pipeline-worker", () => this.pipelineWorker?.stop()),
-      within("skill-workers", () => this.skillWorkerPool?.stop()),
-      within("timer-scanner", () => this.timerScanner?.stop()),
-      within("telemetry", () => shutdownOTelSDK()),
+      worker("capture", () => capture?.stop().then(() => this.skillSuggestions?.stop())),
+      worker("pipeline-worker", () => this.pipelineWorker?.stop()),
+      worker("skill-workers", () => this.skillWorkerPool?.stop()),
+      worker("timer-scanner", () => this.timerScanner?.stop()),
+      worker("telemetry", () => shutdownOTelSDK()),
     ]);
-    await within("skill-suggestions", () => this.skillSuggestions?.stop());
+    await worker("skill-suggestions", () => this.skillSuggestions?.stop());
     this.skillSuggestions = null;
     this.skillReader = null;
     this.subscriptionPoolScheduler = null;
@@ -1616,9 +1683,11 @@ export class TdaiGateway {
       if (method === "GET" && pathname === "/health") {
         return this.handleHealth(res);
       }
-      // Without auth like /health: it says whether a request sent now gets its normal answer.
+      // Without auth like /health: it says whether a request sent now gets its normal answer, at once or after a short wait. It
+      // is 200 while another process still has the data: a rollout stops that process only when this one is ready.
       if (method === "GET" && pathname === "/ready") {
-        return sendJson(res, this.state === "open" ? 200 : 503, { state: this.state });
+        const ready = this.state === "waiting" || this.state === "opening" || this.state === "open";
+        return sendJson(res, ready ? 200 : 503, { state: this.state });
       }
 
       // All other routes go through the optional auth gate. When apiKey is

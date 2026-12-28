@@ -171,7 +171,7 @@ describe("a start that does not finish", () => {
     await new Promise((r) => setTimeout(r, 300));
     expect(openDataFiles()).toEqual(["core.lock.db"]);
     expect(services).not.toHaveBeenCalled();
-    expect(inside(gateway).server).toBeNull();
+    expect(inside(gateway).server.listening).toBe(false);
     lock!.release();
   });
 
@@ -252,7 +252,7 @@ describe("stop", () => {
     }
     const from = performance.now();
     await gateway.stop();
-    expect(performance.now() - from).toBeLessThan(6_000);
+    expect(performance.now() - from).toBeLessThan(3_000);
     expect(lines.filter((l) => / stop cut=(pipeline-worker|webhooks) ms=\d+$/.test(l))).toHaveLength(2);
     // What was cut can still wake up, so only the end of the process gives the lock away.
     expect(await lockIfFree()).toBeNull();
@@ -316,7 +316,7 @@ const l0Rows = () => {
 describe("readiness", () => {
   const ready = async (gateway: TdaiGateway) => (await fetch(`http://127.0.0.1:${portOf(gateway)}/ready`)).status;
 
-  it("answers without a key: 503 until the device gateway is attached, then 200, and 503 from the start of a stop", async () => {
+  it("answers without a key: 200 while it opens the data and when it is open, and 503 from the start of a stop", async () => {
     const gateway = newGateway(dir);
     running.push(gateway);
     const slow = gateway as unknown as { startDeviceLoginsIfEnabled(): Promise<void> };
@@ -332,7 +332,7 @@ describe("readiness", () => {
     };
     const started = gateway.start();
     await reached;
-    expect(await ready(gateway)).toBe(503);
+    expect(await ready(gateway)).toBe(200);
     release();
     await started;
     expect(await ready(gateway)).toBe(200);
