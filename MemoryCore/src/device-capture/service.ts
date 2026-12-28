@@ -169,6 +169,11 @@ const BLOCK_LOG_EVERY_MS = 3_600_000;
 /** Streams read per page of heads, and turns of one stream a round runs before the next stream gets its turn. */
 const HEAD_PAGE = 200;
 const HEAD_SLICE = 20;
+/** The read before the notices runs this long, then pauses as long: other work gets the loop and the disk. */
+const NOTICE_READ_MS = 15;
+/** A search for the next notice that is slower than this is followed by a pause. */
+const SLOW_SEARCH_MS = 2;
+const SLOW_SEARCH_PAUSE_MS = 5;
 /** One answer of history or export stays under this many bytes (the first turn goes whole, however large). */
 const MAX_REPLY_BYTES = 8 * 1024 * 1024;
 
@@ -1176,13 +1181,30 @@ export class DeviceCaptureService {
    * Tells the L1 pipeline the rounds that each L0 write added, in turn order per stream. A notice is marked sent only after the
    * pipeline took it, and carries a fixed key, so one that is sent again after a crash is counted once.
    */
-  private sendNotices(skip: Set<string>): Promise<number> {
+  private async sendNotices(skip: Set<string>): Promise<number> {
     const { store, afterL0 } = this.d;
-    if (!afterL0) return Promise.resolve(0);
-    return this.eachHead("notice", (o) => store.nextNotices(HEAD_PAGE, o), async (n) => {
+    if (!afterL0) return 0;
+    // With the file not in memory, the search for the first notices reads one turn for each unsent notice from disk.
+    const reads = store.noticeReads();
+    for (let until = performance.now() + NOTICE_READ_MS; !this.stopped && !reads.next().done; ) {
+      if (performance.now() < until) continue;
+      await new Promise<void>((r) => setTimeout(r, NOTICE_READ_MS));
+      until = performance.now() + NOTICE_READ_MS;
+    }
+    let searchMs = 0;
+    const search = (o: { after: StreamRef | null; stream?: StreamRef }) => {
+      const from = performance.now();
+      const found = store.nextNotices(HEAD_PAGE, o);
+      searchMs = performance.now() - from;
+      return found;
+    };
+    return this.eachHead("notice", search, async (n) => {
       await afterL0({ sessionId: n.sessionId, teamId: n.teamId, agentId: n.agentId, userId: n.userId, rounds: n.rounds, key: `capture:${n.deviceId}:${n.streamId}:${n.turnId}:${n.roundTotal}` });
       await this.moveTurn(n);
       store.markNoticeSent(n);
+      // The search reads all unsent notices of the stream. When they are many, a pause gives requests the loop between two sends.
+      // It comes before the next search, so a stop or an earlier notice that arrives in it counts for the next send.
+      if (searchMs > SLOW_SEARCH_MS) await new Promise<void>((r) => setTimeout(r, SLOW_SEARCH_PAUSE_MS));
       return true;
     }, { skip });
   }
