@@ -1,11 +1,14 @@
 import { createCipheriv, createHash, randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 import { cutPieces, isPieced, openPieces, packPieces, readPieces } from "./row-pieces.js";
-import { DeviceCaptureStore, type CaptureRow, type TurnRecord } from "./store.js";
+import { READ_ALL } from "./read-access.js";
+import { DeviceCaptureService, type CaptureTurnMark } from "./service.js";
+import { DeviceCaptureStore, sessionsDbPath, type CaptureRow, type TurnRecord } from "./store.js";
 
 const DEV = "dev-1";
 const ST = "stream-1";
@@ -23,10 +26,13 @@ function setup(rowPieces = true) {
   const file = path.join(dir, "metadata.history.db");
   const h = {
     file,
+    /** The file that takes new pieces. */
+    pieceFile: file,
     store: new DeviceCaptureStore(file, { rowPieces }),
-    reopen(on: boolean) {
+    reopen(on: boolean, sessionsFile = false) {
       h.store.close();
-      h.store = new DeviceCaptureStore(file, { rowPieces: on });
+      h.pieceFile = sessionsFile ? sessionsDbPath(file) : file;
+      h.store = new DeviceCaptureStore(file, { rowPieces: on, sessionsFile });
       h.store.init();
     },
     async put(rows: CaptureRow[], turn: string) {
@@ -36,7 +42,7 @@ function setup(rowPieces = true) {
       return () => h.store.insertBatch({ deviceId: DEV, userId: "u", streamId: ST, batchId: `b-${turn}`, fromSeq: rows[0]!.seq, toSeq: end, rows, bodies, marks: [mark as never], now: 1, ordered: true });
     },
     all: <T>(sql: string): T[] => {
-      const db = new DatabaseSync(file, { readOnly: true });
+      const db = new DatabaseSync(h.pieceFile, { readOnly: true });
       try {
         return db.prepare(sql).all() as T[];
       } finally {
@@ -45,6 +51,16 @@ function setup(rowPieces = true) {
     },
     pieces: () => h.all<{ refs: number; size: number }>("SELECT refs, length(data) AS size FROM device_capture_row_pieces"),
     raw: (seq: number) => h.store.rawOf(DEV, ST, seq),
+    stored: () => h.all<{ sha: Uint8Array; data: Uint8Array }>("SELECT sha, data FROM device_capture_row_pieces ORDER BY sha"),
+    /** Changes one stored piece on the disk, as a fault of the disk or a manual edit does. */
+    overwrite(sha: Uint8Array, data: Uint8Array) {
+      const db = new DatabaseSync(h.pieceFile);
+      try {
+        db.prepare("UPDATE device_capture_row_pieces SET data = ? WHERE sha = ?").run(data, sha);
+      } finally {
+        db.close();
+      }
+    },
   };
   h.store.init();
   open.push(() => (h.store.close(), rmSync(dir, { recursive: true, force: true })));
@@ -70,14 +86,14 @@ describe("rows in pieces", () => {
     const store = new Map<string, Buffer>();
     for (const raw of [randomBytes(16_384), Buffer.alloc(700_000, "a"), Buffer.from("đường ".repeat(9_000)), randomBytes(3_000_001)]) {
       const r = row(1, raw, { truncated: true } as never);
-      const packed = (await packPieces(r, () => false))!;
+      const packed = (await packPieces(r, () => undefined))!;
       expect(isPieced(packed.body)).toBe(true);
       for (const p of packed.pieces) store.set(p.sha.toString("hex"), p.packed!);
       expect(JSON.stringify(await openPieces(readPieces(packed.body, () => (sha) => store.get(sha.toString("hex")))))).toBe(JSON.stringify(r));
     }
-    expect(await packPieces(row(1, randomBytes(9_000)), () => false)).toBeNull();
-    expect(await packPieces(row(1, randomBytes(90_000), { kind: "res" }), () => false)).toBeNull();
-    expect(await packPieces({ ...row(1, randomBytes(90_000)), raw: `${randomBytes(90_000).toString("base64")}\n` }, () => false)).toBeNull();
+    expect(await packPieces(row(1, randomBytes(9_000)), () => undefined)).toBeNull();
+    expect(await packPieces(row(1, randomBytes(90_000), { kind: "res" }), () => undefined)).toBeNull();
+    expect(await packPieces({ ...row(1, randomBytes(90_000)), raw: `${randomBytes(90_000).toString("base64")}\n` }, () => undefined)).toBeNull();
   });
 
   it("an insert near the start changes only the pieces around it", async () => {
@@ -139,8 +155,93 @@ describe("rows in pieces", () => {
   });
 
   it("a damaged or missing piece is an error, never a wrong row", async () => {
-    const packed = (await packPieces(row(1, randomBytes(200_000)), () => false))!;
+    const packed = (await packPieces(row(1, randomBytes(200_000)), () => undefined))!;
     await expect(openPieces(readPieces(packed.body, () => () => undefined))).rejects.toThrow("missing");
     await expect(openPieces(readPieces(packed.body, () => () => packed.pieces[0]!.packed))).rejects.toThrow("damaged");
+  });
+
+  const damages: [string, Buffer][] = [
+    ["is no gzip", Buffer.from("not a gzip")],
+    ["is a gzip of other content", gzipSync("other content")],
+    ["unpacks to more than the piece", gzipSync(Buffer.alloc(8_000_000))],
+  ];
+
+  it.each(damages)("the next row with the same content repairs a shared piece that %s", async (_, damaged) => {
+    const h = setup();
+    const raw = randomBytes(300_000);
+    (await h.put([row(1, raw)], "t1"))();
+    h.overwrite(h.stored()[0]!.sha, damaged);
+    await expect(h.raw(1)).rejects.toThrow();
+    (await h.put([row(2, raw)], "t2"))();
+    for (const seq of [1, 2]) expect((await h.raw(seq))!.equals(raw)).toBe(true);
+    expect(h.pieces().every((p) => p.refs === 2)).toBe(true);
+  });
+
+  it("a batch that is sent again does not count a damaged piece twice; the next new row repairs it", async () => {
+    const h = setup();
+    const raw = randomBytes(300_000);
+    (await h.put([row(1, raw)], "t1"))();
+    h.overwrite(h.stored()[0]!.sha, Buffer.from("not a gzip"));
+    (await h.put([row(1, raw)], "t1"))();
+    expect(h.pieces().every((p) => p.refs === 1)).toBe(true);
+    (await h.put([row(2, raw)], "t2"))();
+    for (const seq of [1, 2]) expect((await h.raw(seq))!.equals(raw)).toBe(true);
+    expect(h.pieces().every((p) => p.refs === 2)).toBe(true);
+  });
+
+  it("a good piece is not written again", async () => {
+    const h = setup();
+    // Text that compresses, so that another level gives other bytes for the same content.
+    const raw = Buffer.from(randomBytes(150_000).toString("hex"));
+    (await h.put([row(1, raw)], "t1"))();
+    const [first] = h.stored();
+    const marker = gzipSync(gunzipSync(first!.data), { level: 1 });
+    expect(marker.equals(Buffer.from(first!.data))).toBe(false);
+    h.overwrite(first!.sha, marker);
+    (await h.put([row(2, raw)], "t2"))();
+    expect(Buffer.from(h.stored()[0]!.data).equals(marker)).toBe(true);
+    expect(h.pieces().every((p) => p.refs === 2)).toBe(true);
+    expect((await h.raw(2))!.equals(raw)).toBe(true);
+  });
+
+  it("a turn that begins in the old file and ends in pieces in sessions.db reads complete, and a damaged piece is repaired", async () => {
+    const h = setup(false);
+    const raw = randomBytes(300_000);
+    const send = async (rows: CaptureRow[], marks: { turn_id: string; end_seq: number }[] = []) => {
+      const service = new DeviceCaptureService({ store: h.store, sink: { upsert: async () => {}, deleteIds: async () => {} }, resolveIdentity: async () => ({ teamId: "t", identity: { teamId: "t", agentId: "a", taskId: "default" }, reason: null }), now: () => 1, log: { info: () => {}, warn: () => {} } });
+      const turns = marks.map((m): CaptureTurnMark => ({ ...m, session_id: "s", tool: "claude", key: { agent: AGENT }, ended_at: m.end_seq }));
+      await service.ingest({ deviceId: DEV, userId: "u" }, { batch_id: `b-${rows[0]!.seq}`, stream_id: ST, from_seq: rows[0]!.seq, to_seq: rows.at(-1)!.seq, rows, turns });
+      await service.settle();
+      service.stop();
+    };
+    const turnRows = [1, 2, 3].map((seq) => row(seq, raw, { d: undefined }));
+    await send(turnRows.slice(0, 2));
+    h.reopen(true, true);
+    const old = statSync(h.file);
+    await send(turnRows.slice(2), [{ turn_id: "t1", end_seq: 3 }]);
+    expect(h.pieces().every((p) => p.refs === 1)).toBe(true);
+    // The first rows stay whole in the old file; only the last one is in sessions.db, in pieces.
+    const seqs = (file: string) => {
+      const db = new DatabaseSync(file, { readOnly: true });
+      try {
+        return db.prepare("SELECT seq, body FROM device_capture_rows ORDER BY seq").all().map((r) => [Number(r.seq), isPieced(r.body as Uint8Array)]);
+      } finally {
+        db.close();
+      }
+    };
+    expect(seqs(h.file)).toEqual([[1, false], [2, false]]);
+    expect(seqs(h.pieceFile)).toEqual([[3, true]]);
+
+    const [turn] = h.store.turnsOf("u", 10, 0, { scope: READ_ALL } as never);
+    const read = async () => (await h.store.rowsOfTurn(turn!, turn!.startSeq)).map((r) => [r.seq, r.raw]);
+    const wanted = turnRows.map((r) => [r.seq, r.raw]);
+    expect(await read()).toEqual(wanted);
+
+    h.overwrite(h.stored()[0]!.sha, Buffer.from("not a gzip"));
+    await send([row(4, raw, { d: undefined })], [{ turn_id: "t2", end_seq: 4 }]);
+    expect(await read()).toEqual(wanted);
+    expect((await h.raw(4))!.equals(raw)).toBe(true);
+    expect(h.pieces().every((p) => p.refs === 2)).toBe(true);
+    expect([statSync(h.file).size, statSync(h.file).mtimeMs]).toEqual([old.size, old.mtimeMs]);
   });
 });

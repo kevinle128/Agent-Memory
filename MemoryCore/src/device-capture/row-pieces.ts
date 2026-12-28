@@ -41,7 +41,7 @@ export interface Piece {
   sha: Buffer;
   /** The bytes of the piece. */
   data: Buffer;
-  /** Its gzip; absent when the piece was stored already at the time of packing. */
+  /** Its gzip; absent when the piece was stored already, with the right content, at the time of packing. */
   packed?: Buffer;
 }
 
@@ -72,8 +72,11 @@ export async function cutPieces(raw: Buffer): Promise<Buffer[]> {
   return out;
 }
 
-/** The row in pieces, or null when this form does not fit it. `has` says whether a piece is stored already. */
-export async function packPieces(row: CaptureRow, has: (sha: Buffer) => boolean): Promise<PiecedBody | null> {
+/** Whether a stored gzip unpacks to exactly these bytes. The output is limited, so a damaged value cannot take much memory. */
+const holds = async (packed: Uint8Array, data: Buffer): Promise<boolean> => !!(await gunzipAsync(packed, { maxOutputLength: data.length }).catch(() => null))?.equals(data);
+
+/** The row in pieces, or null when this form does not fit it. `stored` gives the gzip of a piece that is stored already. */
+export async function packPieces(row: CaptureRow, stored: (sha: Buffer) => Uint8Array | undefined): Promise<PiecedBody | null> {
   // Replies do not repeat.
   if (row.kind === "res" || typeof row.raw !== "string" || row.raw.length < (MIN_RAW_BYTES * 4) / 3) return null;
   const raw = Buffer.from(row.raw, "base64");
@@ -85,7 +88,10 @@ export async function packPieces(row: CaptureRow, has: (sha: Buffer) => boolean)
     const sha = createHash("sha256").update(data).digest();
     list.push(sha);
     const key = sha.toString("latin1");
-    if (!pieces.has(key)) pieces.set(key, { sha, data, ...(has(sha) ? {} : { packed: await gzipAsync(data, { level: 6 }) }) });
+    if (pieces.has(key)) continue;
+    // A stored piece is not trusted by its name: rows that name a damaged one cannot be read, this new row too.
+    const old = stored(sha);
+    pieces.set(key, { sha, data, ...(old && (await holds(old, data)) ? {} : { packed: await gzipAsync(data, { level: 6 }) }) });
   }
   const head = Buffer.from(JSON.stringify({ ...row, raw: raw.length }));
   const length = Buffer.alloc(4);
