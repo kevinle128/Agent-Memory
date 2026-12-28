@@ -65,6 +65,7 @@ import type {
   AuditQueryFilter,
 } from "../types.js";
 import { DEFAULT_ISOLATION_ID, L0_SESSION_PREVIEW_CHARS, rowMatchesIsolation } from "../types.js";
+import { buildIsolationWhere } from "../isolation.js";
 import { SKILLS_DDL, SKILL_FTS_DDL } from "../../skill/skill-store-ddl.js";
 import type { Logger } from "../../types.js";
 import type {
@@ -278,6 +279,28 @@ const SESSION_ROWS_WHERE = "session_id = ? AND team_id = ? AND +user_id = ? AND 
 
 const SESSION_INDEX_COLUMNS = "log_id, session_id, team_id, user_id, agent_id, layer, status, time_ms, log_key";
 
+/** The scope columns of the record of a search hit; a filtered search selects them. */
+interface ScopeOfRecord {
+  record_team_id?: string | null;
+  record_user_id?: string | null;
+  record_agent_id?: string | null;
+  record_session_id?: string | null;
+  record_task_id?: string | null;
+  record_session_key?: string | null;
+}
+
+/** A hit whose record is gone has no scope, so a filter on any field rejects it. */
+function recordMatchesIsolation(row: ScopeOfRecord, filter: IsolationFilter | undefined): boolean {
+  return rowMatchesIsolation({
+    team_id: row.record_team_id ?? undefined,
+    user_id: row.record_user_id ?? undefined,
+    agent_id: row.record_agent_id ?? undefined,
+    session_id: row.record_session_id ?? undefined,
+    task_id: row.record_task_id ?? undefined,
+    session_key: row.record_session_key ?? undefined,
+  }, filter);
+}
+
 /** The index from a session to its memory runs: one row for each user of a session id in a run. */
 const sessionIndexTableDdl = (name: string) => `
   CREATE TABLE IF NOT EXISTS ${name} (
@@ -375,6 +398,8 @@ export class VectorStore implements IMemoryStore {
   private stmtL0FtsDeleteRowid!: StatementSync;
   private stmtL0FtsRecordAtRowid!: StatementSync;
   private stmtL0FtsSearch!: StatementSync;
+  // One statement for each form of the isolation clause, so a filtered search prepares only once.
+  private readonly scopedFtsSearches = new Map<string, StatementSync>();
 
   /** O(1) primary-key lookup of the metadata rowid that FTS rows are aligned to. */
   private stmtL0ContentRowid!: StatementSync;
@@ -1230,8 +1255,11 @@ export class VectorStore implements IMemoryStore {
       this.stmtL0FtsRecordAtRowid = this.db.prepare("SELECT record_id FROM l0_fts WHERE rowid = ?");
 
       this.stmtL0FtsSearch = this.db.prepare(`
-        SELECT record_id, message_text_original AS message_text,
-               session_key, session_id, team_id, task_id, user_id, agent_id, role, recorded_at, timestamp,
+        SELECT l0_fts.record_id AS record_id, l0_fts.message_text_original AS message_text,
+               l0_fts.session_key AS session_key, l0_fts.session_id AS session_id,
+               l0_fts.team_id AS team_id, l0_fts.task_id AS task_id,
+               l0_fts.user_id AS user_id, l0_fts.agent_id AS agent_id,
+               l0_fts.role AS role, l0_fts.recorded_at AS recorded_at, l0_fts.timestamp AS timestamp,
                bm25(l0_fts) AS rank
         FROM l0_fts
         WHERE l0_fts MATCH ?
@@ -1566,8 +1594,8 @@ export class VectorStore implements IMemoryStore {
 
         // Sync FTS5. New rows skip the delete. Updates delete by the metadata
         // rowid when that FTS row still belongs to this record_id.
-        // user_id / agent_id mirrored into FTS so post-recall isolation
-        // filtering doesn't require a join.
+        // The scope columns are mirrored into FTS so the search statement can
+        // filter on them before its LIMIT.
         if (this.ftsAvailable) {
           try {
             if (existingL1Rowid !== undefined) {
@@ -3652,6 +3680,37 @@ export class VectorStore implements IMemoryStore {
   }
 
   /**
+   * The keyword search statement of one layer for a filter. The clause is part of
+   * the statement, so LIMIT counts only rows of the scope. It reads the scope
+   * columns of the FTS row. A failed FTS write is only logged while the record is
+   * committed, so these columns can be old: each row also carries the scope of its
+   * record for a second check.
+   */
+  private scopedFtsSearch(layer: "l0" | "l1", filter: IsolationFilter | undefined): { statement: StatementSync; params: string[] } {
+    const unscoped = layer === "l0" ? this.stmtL0FtsSearch : this.stmtL1FtsSearch;
+    const fts = `${layer}_fts`;
+    const { clause, params } = buildIsolationWhere(filter, `${fts}.`);
+    if (!clause) return { statement: unscoped, params };
+    const key = `${layer} ${clause}`;
+    let statement = this.scopedFtsSearches.get(key);
+    if (!statement) {
+      const columns = ["team_id", "user_id", "agent_id", "session_id", "task_id", "session_key"]
+        .map((c) => `r.${c} AS record_${c}`)
+        .join(", ");
+      let sql = unscoped.sourceSQL
+        .replace(/\bFROM\b/, `, ${columns}\n        FROM`)
+        .replace(`WHERE ${fts} MATCH ?`, `WHERE ${fts} MATCH ? AND ${clause}`);
+      // The L1 statement already joins its record table.
+      if (layer === "l0") {
+        sql = sql.replace("FROM l0_fts", "FROM l0_fts\n        LEFT JOIN l0_conversations r ON r.record_id = l0_fts.record_id");
+      }
+      statement = this.db.prepare(sql);
+      this.scopedFtsSearches.set(key, statement);
+    }
+    return { statement, params };
+  }
+
+  /**
    * FTS5 keyword search on L1 records.
    * Returns top-`limit` results sorted by BM25 relevance (highest first).
    *
@@ -3663,8 +3722,8 @@ export class VectorStore implements IMemoryStore {
   searchL1Fts(ftsQuery: string, limit = 20, filter?: IsolationFilter): FtsSearchResult[] {
     if (this.degraded || !this.ftsAvailable) return [];
     try {
-      const retrieveLimit = filter ? Math.max(limit * 5, limit) : limit;
-      const rows = this.stmtL1FtsSearch.all(ftsQuery, retrieveLimit) as Array<{
+      const { statement, params } = this.scopedFtsSearch("l1", filter);
+      const rows = statement.all(ftsQuery, ...params, limit) as unknown as Array<ScopeOfRecord & {
         record_id: string;
         content: string;
         type: string;
@@ -3687,8 +3746,7 @@ export class VectorStore implements IMemoryStore {
       }>;
 
       return rows
-        .filter((r) => rowMatchesIsolation(r, filter))
-        .slice(0, limit)
+        .filter((r) => recordMatchesIsolation(r, filter))
         .map((r) => ({
           record_id: r.record_id,
           content: r.content,
@@ -3730,8 +3788,8 @@ export class VectorStore implements IMemoryStore {
   searchL0Fts(ftsQuery: string, limit = VectorStore.FTS_DEFAULT_LIMIT, filter?: IsolationFilter): L0FtsSearchResult[] {
     if (this.degraded || !this.ftsAvailable) return [];
     try {
-      const retrieveLimit = filter ? Math.max(limit * 5, limit) : limit;
-      const rows = this.stmtL0FtsSearch.all(ftsQuery, retrieveLimit) as Array<{
+      const { statement, params } = this.scopedFtsSearch("l0", filter);
+      const rows = statement.all(ftsQuery, ...params, limit) as unknown as Array<ScopeOfRecord & {
         record_id: string;
         message_text: string;
         session_key: string;
@@ -3747,8 +3805,7 @@ export class VectorStore implements IMemoryStore {
       }>;
 
       return rows
-        .filter((r) => rowMatchesIsolation(r, filter))
-        .slice(0, limit)
+        .filter((r) => recordMatchesIsolation(r, filter))
         .map((r) => ({
           record_id: r.record_id,
           session_key: r.session_key,
