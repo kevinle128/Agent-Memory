@@ -39,6 +39,32 @@ describe("candidate searches of new memories", () => {
     expect(events.join(" ")).not.toContain("search search");
   });
 
+  it("gives the event loop a turn between two searches of parallel tasks, also after a failed search", async () => {
+    const events: string[] = [];
+    const store = {
+      countL1: async () => 0,
+      isFtsAvailable: () => true,
+      searchL1Fts: () => {
+        if (events.push("search") === 1) throw new Error("search failed");
+        return [];
+      },
+    } as unknown as IMemoryStore;
+    const memories = (task: string) => Array.from({ length: 3 }, (_, i) => ({ record_id: `${task}-${i}`, content: `memory number ${i}` })) as never;
+    let done = false;
+    const tick = () => setImmediate(() => {
+      events.push("turn");
+      if (!done) tick();
+    });
+    tick();
+    try {
+      await Promise.all(["a", "b"].map((t) => batchDedup({ memories: memories(t), config: {}, vectorStore: store })));
+    } finally {
+      done = true;
+    }
+    expect(events.filter((e) => e === "search")).toHaveLength(6);
+    expect(events.join(" ")).not.toContain("search search");
+  });
+
   it("gives each memory the candidates of its own search, in the order of the memories", async () => {
     let call = 0;
     const store = {
