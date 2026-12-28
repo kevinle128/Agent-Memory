@@ -12,13 +12,28 @@ vi.mock('../web/src/pages/ChatMemoryPage/utils/memory-utils', () => ({
   copyToClipboard: (text: string) => fallbackCopy(text),
 }));
 
-const { canCopyMemberKey, copyUserKeyToClipboard, hasValidUserKey } = await import('../web/src/lib/user-key-copy');
+const { canCopyMemberKey, copyUserKeyToClipboard, hasValidUserKey, copyKeyErrorTextKey } = await import('../web/src/lib/user-key-copy');
 
 describe('copy button visibility', () => {
-  it('shows only to the System Admin, and only on a service card', () => {
-    expect(canCopyMemberKey(true, 'service')).toBe(true);
-    expect(canCopyMemberKey(false, 'service')).toBe(false);
-    for (const role of ['admin', 'member', 'reviewer']) expect(canCopyMemberKey(true, role)).toBe(false);
+  it('shows to the System Admin and to an admin of the team, only on a service card', () => {
+    expect(canCopyMemberKey(true, false, 'service')).toBe(true);
+    expect(canCopyMemberKey(false, true, 'service')).toBe(true);
+    expect(canCopyMemberKey(false, false, 'service')).toBe(false);
+    for (const role of ['admin', 'member', 'reviewer']) expect(canCopyMemberKey(true, true, role)).toBe(false);
+  });
+});
+
+describe('failed copy of a team admin', () => {
+  const coreError = (rawMessage: string) => Object.assign(new Error('mapped text'), { rawMessage });
+
+  it('has its own text for a refusal and for an account without a valid key', () => {
+    expect(copyKeyErrorTextKey(coreError('permission_denied: the key of this account can be shown only ...'))).toBe('member.copyKey.refused');
+    expect(copyKeyErrorTextKey(coreError('user_key_not_found: no active user key'))).toBe('member.copyKey.none');
+  });
+
+  it('keeps the error as it is for every other failure', () => {
+    expect(copyKeyErrorTextKey(new Error('Failed to fetch'))).toBeNull();
+    expect(copyKeyErrorTextKey(undefined)).toBeNull();
   });
 });
 

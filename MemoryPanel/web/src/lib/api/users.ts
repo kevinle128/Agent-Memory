@@ -87,7 +87,7 @@ export const userKeysApi = {
   /** Masked keys of one user (System Admin only for another user). */
   listOf: (userId: string) => metaListAll<UserKey>('user-key/list', { user_id: userId }),
 
-  /** Full value of the newest valid key of a user. System Admin only; Core refuses anyone else. */
+  /** Full value of the newest valid key of a service account. Core decides who may have it. */
   reveal: (userId: string) => metaPost<{ key_id: string; key_value: string }>('user-key/reveal', { user_id: userId }),
 
   /** 吊销一把 Key */

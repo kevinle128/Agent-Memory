@@ -11,7 +11,7 @@ import { isTeamAdmin, invalidateBackendCache, type Team } from '@/services';
 import { membersApi, usersApi } from '@/lib/teamApi';
 import { tea } from '@/lib/tea-bridge';
 import { userKeysApi } from '@/lib/api/users';
-import { canCopyMemberKey, copyUserKeyToClipboard, hasValidUserKey } from '@/lib/user-key-copy';
+import { canCopyMemberKey, copyUserKeyToClipboard, hasValidUserKey, copyKeyErrorTextKey } from '@/lib/user-key-copy';
 import { canRemoveMember } from './types';
 import {
   canChangeMemberRole,
@@ -60,7 +60,9 @@ export function MemberSection({
 
   // false = the member has no valid key; a member that is not in the map yet keeps the button enabled.
   const [keyState, setKeyState] = useState<Record<string, boolean>>({});
-  const memberIds = team.members.filter((m) => canCopyMemberKey(isSystemAdmin, m.role)).map((m) => m.user_id).join(',');
+  const isAdminOfTeam = isTeamAdmin(team, currentUser);
+  // Core refuses the key list of another user to a team admin, so only the System Admin checks for a valid key.
+  const memberIds = team.members.filter((m) => isSystemAdmin && canCopyMemberKey(isSystemAdmin, false, m.role)).map((m) => m.user_id).join(',');
   useEffect(() => {
     if (!memberIds) return;
     let cancelled = false;
@@ -78,7 +80,8 @@ export function MemberSection({
       if (await copyUserKeyToClipboard(userId)) tea.notify.success(t('member.copyKey.done', { name: displayName }));
       else tea.notify.error(t('member.copyKey.failed'));
     } catch (err) {
-      tea.notify.error(err);
+      const textKey = isSystemAdmin ? null : copyKeyErrorTextKey(err);
+      tea.notify.error(textKey ? t(textKey) : err);
     }
   }
 
@@ -169,7 +172,7 @@ export function MemberSection({
               canRemove={canRemove}
               removing={removing === m.user_id}
               onRemove={() => void handleRemove(m.user_id)}
-              showCopyKey={canCopyMemberKey(isSystemAdmin, m.role)}
+              showCopyKey={canCopyMemberKey(isSystemAdmin, isAdminOfTeam, m.role)}
               hasValidKey={keyState[m.user_id] !== false}
               onCopyKey={() => void handleCopyKey(m.user_id, m.username?.trim() || m.user_id)}
               canChangeRole={canChangeRole}

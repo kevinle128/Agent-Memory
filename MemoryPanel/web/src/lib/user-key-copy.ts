@@ -1,5 +1,5 @@
 /**
- * Copy a member's API key to the clipboard (System Admin only; Core enforces it).
+ * Copy a member's API key to the clipboard (Core decides who may have it).
  * The key value goes straight to the clipboard and is never rendered.
  */
 
@@ -17,9 +17,16 @@ export function hasValidUserKey(keys: UserKey[], now: number = Date.now()): bool
   return keys.some((key) => isValidUserKey(key, now));
 }
 
-/** Only the System Admin sees the copy button, and only on the card of a service member. */
-export function canCopyMemberKey(isSystemAdmin: boolean, role: string): boolean {
-  return isSystemAdmin && role === 'service';
+/** The System Admin and an admin of the open team see the copy button, only on the card of a service member. */
+export function canCopyMemberKey(isSystemAdmin: boolean, isAdminOfTeam: boolean, role: string): boolean {
+  return (isSystemAdmin || isAdminOfTeam) && role === 'service';
+}
+
+/** The text of a failed copy that a team admin gets instead of the error of Core; null keeps the error. */
+export function copyKeyErrorTextKey(err: unknown): 'member.copyKey.refused' | 'member.copyKey.none' | null {
+  const message = (err as { rawMessage?: string } | null | undefined)?.rawMessage ?? '';
+  if (/^permission_denied\b/.test(message)) return 'member.copyKey.refused';
+  return /^user_key_not_found\b/.test(message) ? 'member.copyKey.none' : null;
 }
 
 /**
