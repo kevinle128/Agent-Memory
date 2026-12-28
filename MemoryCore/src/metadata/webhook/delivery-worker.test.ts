@@ -341,6 +341,22 @@ describe("WebhookDeliveryWorker", () => {
     expect(row).toMatchObject({ status: "pending", attempts: 0 });
   });
 
+  it("delivers an event that a stop cut one time after the next start, when its lease has run out", async () => {
+    receiver.state.delayMs = 300;
+    const first = makeWorker({ leaseMs: 100 });
+    await bind("s-1");
+    first.registerInstance(INSTANCE);
+    await waitFor(() => receiver.received.length >= 1);
+    await first.stop();
+
+    receiver.state.delayMs = 0;
+    makeWorker().registerInstance(INSTANCE);
+    await waitFor(async () => (await store.listOutbox()).length === 0);
+    await new Promise((r) => setTimeout(r, 100));
+    // The receiver saw the cancelled request and the delivery, both of the same event.
+    expect(receiver.received.map((r) => r.body.event_id)).toEqual([receiver.received[0]!.body.event_id, receiver.received[0]!.body.event_id]);
+  });
+
   it("never logs the secret, the signature or the body", async () => {
     receiver.state.status = (n) => (n === 1 ? 500 : 200);
     const worker = makeWorker();

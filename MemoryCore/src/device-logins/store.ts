@@ -5,6 +5,7 @@
  * (see pool-accounts.ts); this store holds none.
  */
 
+import { CLOSED_DB } from "../utils/closed-db.js";
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
@@ -167,6 +168,7 @@ export class DeviceLoginStore {
 
   close(): void {
     this.db?.close();
+    this.db = CLOSED_DB;
   }
 
   private tx<T>(fn: () => T): T {

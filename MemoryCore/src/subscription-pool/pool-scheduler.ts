@@ -51,7 +51,7 @@ function errorCode(error: unknown): string {
 export class SubscriptionPoolScheduler {
   // Timers are armed from inside HTTP requests; they must not carry that request's trace context.
   private readonly queue = new PoolTimerQueue(
-    (entry) => { void this.run(entry); },
+    (entry) => { void this.track(this.run(entry)); },
     Date.now,
     (ms, fn) => apiRequestStorage.exit(() => setTimeout(fn, ms)),
   );
@@ -60,6 +60,8 @@ export class SubscriptionPoolScheduler {
   private readonly sourceModelsFirstDelayMs: number;
   private readonly sourceModelsIntervalMs: number;
   private stopped = false;
+  /** The passes and timer runs that have not ended. */
+  private readonly running = new Set<Promise<void>>();
 
   constructor(private readonly options: SubscriptionPoolSchedulerOptions) {
     this.accountGapMs = options.accountGapMs ?? 1000;
@@ -73,7 +75,12 @@ export class SubscriptionPoolScheduler {
     this.instances.add(instanceId);
     this.armSweep(instanceId);
     this.armSourceModels(instanceId, this.sourceModelsFirstDelayMs);
-    await apiRequestStorage.exit(() => this.pass(instanceId, REFRESH_LEAD_MS, true));
+    await this.track(apiRequestStorage.exit(() => this.pass(instanceId, REFRESH_LEAD_MS, true)));
+  }
+
+  private track(work: Promise<void>): Promise<void> {
+    this.running.add(work);
+    return work.finally(() => this.running.delete(work));
   }
 
   /** Re-plans the timers of one account after any write to it. */
@@ -101,10 +108,12 @@ export class SubscriptionPoolScheduler {
     return this.queue.list();
   }
 
-  stop(): void {
+  /** Arms no new timer. Resolves when the runs that have started are over. */
+  async stop(): Promise<void> {
     this.stopped = true;
     this.queue.stop();
     this.instances.clear();
+    await Promise.allSettled([...this.running]);
   }
 
   private key(instanceId: string, accountId: string, kind: PoolTimerKind): string {

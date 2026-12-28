@@ -28,13 +28,18 @@ const TAG = "[memory-tdai][bm25-local]";
 // Implementation
 // ============================
 
+/** One per language for the process: loading the dictionaries takes seconds, and encoding changes nothing in them. */
+const encoders = new Map<string, BM25Encoder>();
+
 export class BM25LocalEncoder {
   private readonly encoder: BM25Encoder;
   private readonly logger?: Logger;
 
   constructor(language: "zh" | "en" = "zh", logger?: Logger) {
     this.logger = logger;
-    this.encoder = BM25Encoder.default(language);
+    let encoder = encoders.get(language);
+    if (!encoder) encoders.set(language, (encoder = BM25Encoder.default(language)));
+    this.encoder = encoder;
     logger?.debug?.(`${TAG} Initialized BM25 local encoder (language=${language})`);
   }
 

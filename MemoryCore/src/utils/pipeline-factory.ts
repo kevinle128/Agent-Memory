@@ -512,6 +512,8 @@ export function createL1Runner(opts: {
     // Set when available, so the catch below can persist the failure state.
     let checkpointForErrors: CheckpointManager | undefined;
     let stateForErrors: RunnerSessionState | undefined;
+    // What stored groups have that no checkpoint write has taken yet: the catch below writes it too.
+    let unsaved: L1Unsaved = { memories: 0, quarantine: [] };
 
     try {
       const checkpoint = new CheckpointManager(pluginDataDir, logger, storage, checkpointLock);
@@ -765,6 +767,8 @@ export function createL1Runner(opts: {
 
       let totalExtracted = 0;
       let totalStored = 0;
+      // Each checkpoint write adds its number to the counters, so it gets only what no earlier write of this run had.
+      let countedStored = 0;
       let lastSceneName: string | undefined;
       const profileScopes = new Set<string>();
       const quarantineAppend: L1QuarantineRecord[] = [];
@@ -911,7 +915,7 @@ export function createL1Runner(opts: {
           const nextPendingScopes = capPendingScopes([...pendingScopesBefore, ...profileScopes]);
           await checkpoint.markL1ExtractionComplete(
             sessionKey,
-            totalStored,
+            totalStored - countedStored,
             durableMs > 0 ? durableMs : undefined,
             lastSceneName,
             {
@@ -956,6 +960,27 @@ export function createL1Runner(opts: {
         if (l1Result.lastSceneName) {
           lastSceneName = l1Result.lastSceneName;
         }
+
+        // Every stored group is in the state that an error of this run writes back, from before the next write. That state
+        // keeps the old cursor, so the next run reads the rows again, skips them and schedules the L2 of their scopes.
+        const pendingScopes = capPendingScopes([...pendingScopesBefore, ...profileScopes]);
+        // A quarantined group is behind this progress, so the failure that it left is over.
+        const quarantined = quarantineAppend.length > 0;
+        stateForErrors = { ...stateForErrors!, l1_replay_guard: [...replayGuard], l1_pending_profile_scopes: pendingScopes, ...(quarantined ? { l1_failure: null } : {}) };
+        unsaved = { memories: totalStored - countedStored, quarantine: [...quarantineAppend] };
+
+        // A stop can cut the run in a later group. The progress so far goes to disk now, or the next run writes it twice.
+        if (group !== groups.at(-1)) {
+          const cursor = completedPrefixCursor();
+          await checkpoint.markL1ExtractionComplete(sessionKey, unsaved.memories, cursor || undefined, lastSceneName, {
+            replayGuard: guardsPastCursor(cursor),
+            pendingProfileScopes: pendingScopes,
+            ...(quarantined ? { failure: null, quarantineAppend: unsaved.quarantine } : {}),
+          });
+          countedStored = totalStored;
+          quarantineAppend.length = 0;
+          unsaved = { memories: 0, quarantine: [] };
+        }
       }
 
       // A successful slice still must not cross pending rows or a full-page
@@ -964,7 +989,7 @@ export function createL1Runner(opts: {
       const retainedGuard = guardsPastCursor(effectiveCursorMs);
       await checkpoint.markL1ExtractionComplete(
         sessionKey,
-        totalStored,
+        totalStored - countedStored,
         effectiveCursorMs || undefined,
         lastSceneName,
         { replayGuard: retainedGuard, pendingProfileScopes: [], failure: null, quarantineAppend },
@@ -982,25 +1007,29 @@ export function createL1Runner(opts: {
     } catch (err) {
       logger.error(`${TAG} [l1] L1 failed: ${err instanceof Error ? err.stack ?? err.message : String(err)}`);
       if (err instanceof L1ExtractionFailedError) throw err;
-      throw await wrapUnclassifiedL1Error(err, sessionKey, checkpointForErrors, stateForErrors, logger);
+      throw await wrapUnclassifiedL1Error(err, sessionKey, checkpointForErrors, stateForErrors, unsaved, logger);
     }
   };
 }
+
+/** Memories and quarantine records of stored groups that no checkpoint write has taken. */
+type L1Unsaved = { memories: number; quarantine: L1QuarantineRecord[] };
 
 /**
  * Turn an error outside the per-group handling (checkpoint read or lock,
  * L0 query, prompt lookup, final checkpoint write) into a transient
  * L1ExtractionFailedError. The scheduler then retries the batch with
- * backoff instead of dead-lettering it. The cursor did not move, so no
- * message is lost. When the runner state was read, persist the failure
+ * backoff instead of dead-lettering it. This write does not move the cursor,
+ * so no message is lost. When the runner state was read, persist the failure
  * state (best effort) so the backoff grows across runs; the guard and the
- * pending scopes are written back unchanged.
+ * pending scopes are written back as the stored groups of the run left them.
  */
 async function wrapUnclassifiedL1Error(
   err: unknown,
   sessionKey: string,
   checkpoint: CheckpointManager | undefined,
   state: RunnerSessionState | undefined,
+  unsaved: L1Unsaved,
   logger: PipelineLogger,
 ): Promise<L1ExtractionFailedError> {
   const previous = state?.l1_failure ?? null;
@@ -1010,7 +1039,8 @@ async function wrapUnclassifiedL1Error(
   if (checkpoint && state) {
     const now = Date.now();
     try {
-      await checkpoint.markL1ExtractionComplete(sessionKey, 0, undefined, undefined, {
+      await checkpoint.markL1ExtractionComplete(sessionKey, unsaved.memories, undefined, undefined, {
+        quarantineAppend: unsaved.quarantine,
         replayGuard: state.l1_replay_guard ?? [],
         pendingProfileScopes: state.l1_pending_profile_scopes ?? [],
         failure: {

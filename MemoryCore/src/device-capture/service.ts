@@ -1103,7 +1103,8 @@ export class DeviceCaptureService {
     o: { skip: Set<string>; halt?: () => boolean },
   ): AsyncGenerator<void, number> {
     let done = 0;
-    for (let progress = 1; progress > 0 && !o.halt?.(); ) {
+    const halted = () => this.stopped || !!o.halt?.();
+    for (let progress = 1; progress > 0 && !halted(); ) {
       progress = 0;
       for (let after: StreamRef | null = null; ; ) {
         const page = heads({ after });
@@ -1113,7 +1114,7 @@ export class DeviceCaptureService {
           const stream = { deviceId: first.deviceId, streamId: first.streamId };
           const key = `${step}\u0000${stream.deviceId}\u0000${stream.streamId}`;
           let turn: T | undefined = first;
-          for (let n = 0; turn && n < HEAD_SLICE && !o.skip.has(key) && !o.halt?.(); n++) {
+          for (let n = 0; turn && n < HEAD_SLICE && !o.skip.has(key) && !halted(); n++) {
             let out: boolean | string;
             try {
               out = yield* run(turn);
@@ -1232,6 +1233,7 @@ export class DeviceCaptureService {
     const jobs = [...this.jobs.entries()];
     this.jobs.clear();
     for (const [userId, job] of jobs) {
+      if (this.stopped) return;
       if (this.d.now() - job.at > JOB_MAX_WAIT_MS) {
         log.warn(`device-capture: default agent job of user=${userId} waited too long and was dropped`);
         continue;
@@ -1323,6 +1325,7 @@ export class DeviceCaptureService {
   // ── background drain ─────────────────────────────────────────────────────────────────────────
 
   private requestDrain(): void {
+    if (this.stopped) return;
     setImmediate(() => void this.drain().catch(() => undefined));
   }
 
@@ -1345,7 +1348,7 @@ export class DeviceCaptureService {
       await this.runJobs();
       turns += await this.retryPending().catch(() => 0);
       await this.exportPass().catch(() => undefined);
-    } while (this.drainAgain);
+    } while (this.drainAgain && !this.stopped);
     if (turns > 0) this.d.log.info(`device-capture: drain finished turns=${turns} ms=${Math.round(performance.now() - started)}`);
   }
 
@@ -1821,12 +1824,14 @@ export class DeviceCaptureService {
     this.tickTimer.unref?.();
   }
 
-  stop(): void {
+  /** No new step starts after this. Resolves when the work that runs now has ended, so that the store can close. */
+  async stop(): Promise<void> {
     this.stopped = true;
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
     if (this.tickTimer) clearInterval(this.tickTimer);
     this.tickTimer = undefined;
-    void this.buffer.close().catch(() => undefined);
+    await Promise.allSettled([this.drainRun, this.langfuseRun, ...this.locks.values()]);
+    await this.buffer.close().catch(() => undefined);
   }
 }

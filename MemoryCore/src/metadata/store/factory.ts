@@ -292,9 +292,11 @@ export class MetadataStorePool {
     return { db_name: dbName, dropped: true };
   }
 
+  /** Closes every store; throws after that when one of them could not be closed. */
   async closeAll(): Promise<void> {
+    let failure: unknown;
     for (const [key, entry] of this.cache) {
-      await Promise.resolve(entry.store.close()).catch(() => {});
+      await (async () => entry.store.close())().catch((err: unknown) => (failure = err));
       this.cache.delete(key);
     }
     if (this.sharedMongoClient) {
@@ -302,6 +304,7 @@ export class MetadataStorePool {
       this.sharedMongoClient = null;
       this.sharedMongoClientPromise = null;
     }
+    if (failure) throw failure;
   }
 }
 

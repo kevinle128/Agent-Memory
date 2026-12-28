@@ -7,6 +7,7 @@
  * 表前缀 `meta_`，与内核已有 entity_* / l0 / l1 表隔离。
  */
 
+import { CLOSED_DB } from "../../utils/closed-db.js";
 import { createRequire } from "node:module";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
@@ -311,6 +312,7 @@ export class SqliteMetadataStore implements IMetadataStore {
   close(): void {
     if (this.initialized) {
       this.db.close();
+      this.db = CLOSED_DB;
       this.initialized = false;
     }
   }

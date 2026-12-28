@@ -111,15 +111,46 @@ export function scopeProfileStorageView(
           `refusing to serve a scoped request through an unbound row view`,
       );
     }
-    return new StorageAdapter(backend.withProfileIsolation(isolation));
+    // The rebound row view is a new backend: it shares the refusal of the view it comes from.
+    return new StorageAdapter(backend.withProfileIsolation(isolation), storage.writeStop);
   }
   return createScopedStorageAdapter(storage, prefix);
 }
 
+const WRITE_METHODS = new Set<PropertyKey>(["putObject", "appendObject", "deleteObject", "deleteByPrefix"]);
+
+/**
+ * The backend as every caller sees it, getBackend() included: once `stop.refused` is set its
+ * writes are refused. Views built on it earlier (scoped, project-scoped) hold this guard too.
+ */
+function guardWrites(backend: IStorageBackend, stop: { refused: boolean }): IStorageBackend {
+  return new Proxy(backend, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target);
+      if (typeof value !== "function") return value;
+      // Checked at call time, so a write method read before the stop is refused after it too.
+      if (WRITE_METHODS.has(prop)) {
+        return (...args: unknown[]) =>
+          stop.refused ? Promise.reject(new Error("the store is stopped")) : value.apply(target, args);
+      }
+      return value.bind(target);
+    },
+  });
+}
+
 export class StorageAdapter {
-  constructor(private backend: IStorageBackend) {}
+  private readonly backend: IStorageBackend;
+
+  constructor(backend: IStorageBackend, /** Shared with the views that must stop with this adapter. */ readonly writeStop: { refused: boolean } = { refused: false }) {
+    this.backend = guardWrites(backend, writeStop);
+  }
 
   get type() { return this.backend.type; }
+
+  /** After this every write is refused, so work that was cut at a stop cannot record that it finished. */
+  refuseWrites(): void {
+    this.writeStop.refused = true;
+  }
 
   // ── fs.readFile replacement ──
 

@@ -7,6 +7,7 @@
  * other one is attached read-only as `other`. Reads use both files. A row of `sessions.db` has the form of `row-form.ts`.
  */
 
+import { CLOSED_DB } from "../utils/closed-db.js";
 import { existsSync, mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
@@ -243,6 +244,8 @@ export interface CaptureStoreOptions {
   sessionsFile?: boolean;
   /** New large rows are stored in pieces, each piece once (see row-pieces.ts). Off (the default), each row is stored whole. Rows in pieces are read in both cases. */
   rowPieces?: boolean;
+  /** Gets one line with the time of each step of `init`. */
+  log?: { info(message: string): void };
 }
 
 type Sqlite = typeof import("node:sqlite").DatabaseSync;
@@ -570,6 +573,12 @@ export class DeviceCaptureStore {
   ) {}
 
   init(): void {
+    let at = performance.now();
+    const step = (name: string) => {
+      const now = performance.now();
+      this.options.log?.info(`capture-store init step=${name} ms=${Math.round(now - at)}`);
+      at = now;
+    };
     const { DatabaseSync: Db } = nodeRequire("node:sqlite") as typeof import("node:sqlite");
     if (this.dbPath !== ":memory:") mkdirSync(path.dirname(this.dbPath), { recursive: true });
     const sessionsFile = this.dbPath === ":memory:" ? null : sessionsDbPath(this.dbPath);
@@ -586,6 +595,7 @@ export class DeviceCaptureStore {
     this.db.exec("PRAGMA busy_timeout = 5000");
     // An acknowledged batch lets the device drop its copy, so a commit must survive a loss of power.
     if (this.sessions) this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL");
+    step("open");
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS device_capture_batches (
         device_id TEXT NOT NULL, batch_id TEXT NOT NULL, stream_id TEXT NOT NULL, user_id TEXT NOT NULL,
@@ -678,6 +688,7 @@ export class DeviceCaptureStore {
       );
       CREATE INDEX IF NOT EXISTS device_capture_git_blob_chunks_off ON device_capture_git_blob_chunks (sha256, off);
     `);
+    step("tables");
     // A turn or a row stored before digests existed has none; a missing digest is "unknown" and never a conflict.
     this.addMissingColumns("device_capture_rows", { digest: "TEXT" });
     this.addMissingColumns("device_capture_git", { tree_hash: "TEXT" });
@@ -694,10 +705,16 @@ export class DeviceCaptureStore {
       digest: "TEXT",
       langfuse_failed: "INTEGER NOT NULL DEFAULT 0",
     });
+    step("columns");
     // Chunks of a blob that was never marked stored are what a crash left in the middle of a move; no move runs at start.
-    this.db.exec("DELETE FROM device_capture_git_blob_chunks WHERE sha256 NOT IN (SELECT sha256 FROM device_capture_git_blobs)");
+    // The ids come from an index and only their rows are deleted: one DELETE with this condition reads every chunk of the file.
+    const left = this.db.prepare("SELECT DISTINCT sha256 FROM device_capture_git_blob_chunks WHERE sha256 NOT IN (SELECT sha256 FROM device_capture_git_blobs)").all() as { sha256: string }[];
+    const dropChunks = this.db.prepare("DELETE FROM device_capture_git_blob_chunks WHERE sha256 = ?");
+    for (const { sha256 } of left) dropChunks.run(sha256);
+    step("blob-chunks");
     // A turn that Langfuse refused too often before the flag existed is finished: it must not hold up the turns behind it.
     this.db.prepare("UPDATE device_capture_turns SET langfuse_failed = 1 WHERE complete = 1 AND langfuse_done = 0 AND langfuse_failed = 0 AND langfuse_tries >= ?").run(LANGFUSE_MAX_TRIES);
+    step("refused-turns");
     // One partial index per step, ordered like the turns of a stream: the "does an earlier turn still wait" probe of the gates reads the first entry.
     for (const [name, where] of Object.entries(WAITING_INDEXES)) {
       this.db.exec(`CREATE INDEX IF NOT EXISTS device_capture_turns_waiting_${name} ON device_capture_turns (device_id, stream_id, end_seq, ended_at, turn_id) WHERE ${where}`);
@@ -714,9 +731,11 @@ export class DeviceCaptureStore {
       // Made last: its presence says that the schema is whole. The history file does not get it.
       this.db.exec("CREATE INDEX IF NOT EXISTS device_capture_turns_open ON device_capture_turns (device_id, stream_id, end_seq) WHERE complete = 0");
     }
+    step("indexes");
     this.attached = other !== null;
     if (other !== null) this.db.prepare("ATTACH DATABASE ? AS other").run(`${pathToFileURL(other).href}?mode=ro`);
     this.teamIndexed = new Set(this.files().filter((f) => this.db.prepare(`SELECT 1 FROM ${f}.sqlite_master WHERE type = 'index' AND name = ?`).get(TEAM_WAITING_INDEX) !== undefined));
+    step("attach");
   }
 
   /** The stored body of a new row, in the form of the file that takes the writes. */
@@ -780,6 +799,7 @@ export class DeviceCaptureStore {
 
   close(): void {
     this.db.close();
+    this.db = CLOSED_DB;
   }
 
   private tx<T>(fn: () => T): T {

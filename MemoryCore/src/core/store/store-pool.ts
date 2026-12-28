@@ -117,6 +117,9 @@ export class StorePool {
    * <100ms; 异步 worker 路径 L1/L2/L3 受 maxRetries=3 + 指数退避兜底)有时间完成.
    */
   private pendingCloses = new Set<Promise<void>>();
+  /** Set by `closeAll`: a late caller must not open a store again. */
+  private stopped = false;
+  private closeFailed = false;
   /** Grace period 默认 30s, 远大于同步路径墙钟 (recall ~49ms / capture ~54ms),
    *  且 worker 路径即使撞上也有 reEnqueue 重试机制 (5s/15s/45s). */
   private graceCloseDelayMs = 30_000;
@@ -179,6 +182,7 @@ export class StorePool {
     vdbConfig: VdbConfig | null,
     mongoConfig?: MongoConfig | null,
   ): Promise<PooledStore> {
+    if (this.stopped) throw new Error("the store is stopped");
     const now = Date.now();
     // D11: backend selected per-instance from the config actually delivered —
     // mongoConfig present → mongodb; else tcvdb when in tcvdb mode with a vdb;
@@ -260,6 +264,7 @@ export class StorePool {
    * 进程关停场景下, 调用方可以选择缩短 grace 时间避免阻塞: setGraceCloseDelay(0)
    */
   async closeAll(): Promise<void> {
+    this.stopped = true;
     // 关闭 Memory store pool
     const entries = [...this.pool.entries()];
     this.pool.clear();
@@ -274,6 +279,7 @@ export class StorePool {
         store.close();
         this.logger.debug?.(`${TAG} Closed skill store: ${key}`);
       } catch (e) {
+        this.closeFailed = true;
         this.logger.warn(`${TAG} Error closing skill store ${key}: ${e}`);
       }
     }
@@ -289,11 +295,13 @@ export class StorePool {
         await this.mongoPool.closeAll();
         this.logger.debug?.(`${TAG} Closed shared MongoClient pool`);
       } catch (e) {
+        this.closeFailed = true;
         this.logger.warn(`${TAG} Error closing shared MongoClient pool: ${e}`);
       }
       this.mongoPool = undefined;
     }
 
+    if (this.closeFailed) throw new Error("a store could not be closed");
     this.logger.info(`${TAG} All stores closed (${entries.length} memory + skill caches cleared)`);
   }
 
@@ -338,6 +346,7 @@ export class StorePool {
     vdbConfig?: VdbConfig | null,
     mongoConfig?: MongoConfig | null,
   ): Promise<ISkillStore> {
+    if (this.stopped) throw new Error("the store is stopped");
     const key = `skill:${instanceId}`;
     const cached = this.skillStoreCache.get(key);
     if (cached) {
@@ -526,6 +535,7 @@ export class StorePool {
         await entry.pooledStore.store.close();
         this.logger.debug?.(`${TAG} Closed store for ${instanceId} (after ${this.graceCloseDelayMs}ms grace)`);
       } catch (e) {
+        this.closeFailed = true;
         this.logger.warn(`${TAG} Error closing store for ${instanceId}: ${e}`);
       }
     })();

@@ -281,6 +281,8 @@ describe("the health check under load", { timeout: 300_000 }, () => {
       device.close();
       await core.capture.settle();
       await core.gateway.stop();
+      // A stop that cut a worker keeps the data lock for the end of the process. Here that process lives on, so its end is done by hand.
+      (core.gateway as unknown as { dataLock: { release(): void } | null }).dataLock?.release();
       between();
       core = await startGateway(dir, sessionsFile);
       device = await channel(core.port, user);

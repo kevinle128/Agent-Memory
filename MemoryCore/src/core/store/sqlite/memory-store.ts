@@ -4420,6 +4420,8 @@ export class VectorStore implements IMemoryStore {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    // Every write checks this: one that comes after the close is skipped instead of reaching the closed file.
+    this.degraded = true;
     try {
       this.db.close();
     } catch (err) {
