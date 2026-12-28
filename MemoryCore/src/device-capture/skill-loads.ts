@@ -43,7 +43,7 @@ type Found = Omit<SkillLoad, "edited">;
 
 const SKILL_FILE = /(^|[\\/])SKILL\.md$/;
 const isSkillFile = (p: string) => SKILL_FILE.test(p) && !/[*?]/.test(p);
-const folderOf = (skillFile: string) => skillFile.split(/[\\/]/).at(-2) ?? "";
+const folderOf = (skillFile: string) => skillFile.split(/[\\/]+/).at(-2) ?? "";
 const calls = (items: TimelineItem[]) => items.filter((i): i is ToolCallItem => i.type === "tool_call");
 const okCalls = (items: TimelineItem[], names: readonly string[]) => calls(items).filter((c) => c.status === "ok" && names.includes(c.name));
 
@@ -112,16 +112,28 @@ function claudeLoads(items: TimelineItem[], bodies: SkillBodyPart[]): Found[] {
 const CODEX_SHELL = ["exec", "exec_command", "shell"];
 const PRINT = "cat|sed|head|tail|nl|bat|less|Get-Content|type";
 /**
- * A print program where a command starts: at the start of a line or of a `;` part, or where the JavaScript of the `exec`
- * tool opens a command string. A program name that is an argument of another command does not match.
+ * Where a command starts: at the start of a line or of a `;` part, or where the JavaScript of the `exec` tool opens a
+ * command string. Each run of spaces and brackets has one reading only, and only the first `(` of a run starts a search.
+ * The `(?!\s)` after a run of spaces in the patterns that use this serves the same purpose.
  */
-const PRINT_COMMAND = new RegExp(`(?:^\\s*(?:(?:do|then|else|sudo|time)\\s+)?|(?:\\bcmd\\s*:\\s*|-l?c\\s+|\\()\\s*["']?)[({\\s]*(${PRINT})\\s+(.*)$`);
+const COMMAND_START = `(?:^(?:\\s*(?:do|then|else|sudo|time)\\s)?|(?:\\bcmd\\s*:|-l?c\\s)(?:\\s*["'])?|\\((?<!\\([({\\s]*?\\()(?:(?:[({\\s]*\\()?\\s*["'])?)[({\\s]*`;
+/** A print program where a command starts. A program name that is an argument of another command does not match. */
+const PRINT_COMMAND = new RegExp(`${COMMAND_START}(${PRINT})\\s+(?!\\s)(.*)$`);
+/** `name=value` of a shell, or `$name = value` of PowerShell, where a command starts. */
+const ASSIGNMENT = new RegExp(`${COMMAND_START}(?:\\$(\\w+)\\s*=\\s*(?!\\s)|(\\w+)=)(.*)$`);
 const CODEX_CUT = /Warning: truncated output|tokens truncated|Total output lines/;
 const CLAUDE_CUT = /^<persisted-output>|\[\d+ (characters|lines) truncated\]/;
 
+/** The `cmd` string of the JavaScript text of the `exec` tool, as it is written there. */
+const CMD_STRING = /\bcmd\s*:\s*("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')/g;
+
 /** The command of a shell call: the `cmd` or `command` of the arguments, or the JavaScript text of the `exec` tool. */
 function commandText(args: unknown): string {
-  if (typeof args === "string") return args.replace(/\\n/g, "\n").replace(/\\(["'])/g, "$1");
+  if (typeof args === "string") {
+    // The command ends where its string ends: a quote of the command and the quote that closes the string are two. Then
+    // one level of the JavaScript escapes is taken off in one pass, so `\\` of a Windows path is one `\` and no escape.
+    return args.replace(CMD_STRING, "$&\n").replace(/\\(\\|n|["'])/g, (_, c: string) => (c === "n" ? "\n" : c));
+  }
   const a = asRecord(args);
   const cmd = a.cmd ?? a.command;
   if (!Array.isArray(cmd)) return str(cmd);
@@ -166,10 +178,40 @@ interface Printed {
   lines: number | null;
 }
 
+/** The start of a `for` loop with a written list. */
+const FOR_IN = new RegExp(`${COMMAND_START}for\\s+(\\w+)\\s+in\\s+(?!\\s)(.*)$`);
+/** The start of another loop: it has no written list, and its `done` must not end the loop around it. */
+const OTHER_LOOP = new RegExp(`${COMMAND_START}(?:for|while|until)\\b`);
+/** A word that is only a variable: `$f` or `${f}`, with the brackets that close around it. */
+const VARIABLE = /^\$(?:(\w+)|\{(\w+)\})[)\]}]*$/;
+
+/** The words that the command text gives to a variable. What a command gives is not written there. */
+const writtenWords = (text: string) => (text.includes("$(") ? [] : words(text));
+
+/** One more print of a file: partial only when every print is, and the lines of all prints added. */
+const printedAgain = (before: Printed | undefined, { partial, lines }: Printed): Printed => ({
+  partial: (before?.partial ?? true) && partial,
+  lines: before?.lines === null || lines === null ? null : (before?.lines ?? 0) + lines,
+});
+
 /** The SKILL.md files that a command prints. */
 function printedSkillFiles(text: string): Map<string, Printed> {
-  const out = new Map<string, Printed>();
+  // The prints of one written word, or of one value of a variable. They are added up first, and the paths read once.
+  const sources = new Map<string | string[], Printed>();
+  // The written paths that each variable holds at the present command: the list of its loop, or the value it got last.
+  const held = new Map<string, string[]>();
+  // The variables of the loops around the present command, the innermost last.
+  const loops: string[] = [];
   for (const [first, ...rest] of pipelines(text)) {
+    const opened = FOR_IN.exec(first!);
+    const assigned = ASSIGNMENT.exec(first!);
+    if (opened) {
+      loops.push(opened[1]!);
+      held.set(opened[1]!, writtenWords(opened[2]!));
+    } else if (OTHER_LOOP.test(first!)) loops.push("");
+    // After its loop the variable holds what the last pass gave it: that is not followed.
+    else if (/^\s*done\b/.test(first!)) held.delete(loops.pop()!);
+    else if (assigned) held.set(assigned[1] ?? assigned[2]!, writtenWords(assigned[3]!).slice(0, 1));
     const m = PRINT_COMMAND.exec(first!);
     if (!m) continue;
     const [, program, args] = m as unknown as [string, string, string];
@@ -182,10 +224,19 @@ function printedSkillFiles(text: string): Map<string, Printed> {
     const partial = /^(sed|head|tail)$/.test(program) || next.some((p) => /^(cut|sed|head|tail)$/.test(p)) || tokens.some((t) => /^(-TotalCount|-Head|-Tail|-First|-r$|--line-range)/i.test(t));
     const limits = [lineLimit(program, tokens), ...rest.map((s) => lineLimit(s.trim().split(/\s+/)[0]!, words(s).slice(1)))].filter((n) => n !== null);
     const lines = limits.length > 0 ? Math.min(...limits) : null;
-    for (const path of tokens.flatMap(expandBraces).map((p) => p.replace(/[)\]}]+$/, ""))) {
-      if (!isSkillFile(path)) continue;
-      const before = out.get(path) ?? { partial: true, lines: 0 };
-      out.set(path, { partial: before.partial && partial, lines: before.lines === null || lines === null ? null : before.lines + lines });
+    // A variable stands for each written path that it holds.
+    for (const t of tokens) {
+      const variable = VARIABLE.exec(t);
+      const name = variable?.[1] ?? variable?.[2];
+      const source = (name && held.get(name)) || t;
+      sources.set(source, printedAgain(sources.get(source), { partial, lines }));
+    }
+  }
+  // The sources are in the order of their first print, so the paths are too.
+  const out = new Map<string, Printed>();
+  for (const [source, printed] of sources) {
+    for (const path of [source].flat().flatMap(expandBraces).map((p) => p.replace(/[)\]}]+$/, ""))) {
+      if (isSkillFile(path)) out.set(path, printedAgain(out.get(path), printed));
     }
   }
   return out;
@@ -193,20 +244,27 @@ function printedSkillFiles(text: string): Map<string, Printed> {
 
 /**
  * True when a path, as the command writes it, is in a `skills/` folder below the working folder: the source of a skill.
- * A variable of a loop counts when every item of its written list is in such a folder.
+ * A variable of a loop counts when every item of its written list is in such a folder. `answers` keeps that for each
+ * variable name of one command.
  */
-function inSourceFolder(path: string, command: string): boolean {
+function inSourceFolder(path: string, command: string, answers: Map<string, boolean>): boolean {
   if (/^(\.\/)?skills\//.test(path)) return true;
   const name = /^\$\{?(\w+)\}?\//.exec(path)?.[1];
-  const list = name && new RegExp(`\\bfor\\s+${name}\\s+in\\s+([^;\\n]+)`).exec(command)?.[1];
-  return !!list && words(list).every((item) => /^(\.\/)?skills\//.test(item));
+  if (!name) return false;
+  let answer = answers.get(name);
+  if (answer === undefined) {
+    const list = new RegExp(`\\bfor\\s+${name}\\s+in\\s+([^;\\n]+)`).exec(command)?.[1];
+    answers.set(name, (answer = !!list && words(list).every((item) => /^(\.\/)?skills\//.test(item))));
+  }
+  return answer;
 }
 
 /**
  * A Claude `Bash` read of a short part, or of a skill in its source folder, is not a load: such reads are mostly work on
  * the skill. Every case that these two signs do not decide stays a load.
  */
-const isClaudeWorkRead = (path: string, lines: number | null, command: string) => (lines !== null && lines <= SHORT_READ) || inSourceFolder(path, command);
+const isClaudeWorkRead = (path: string, lines: number | null, command: string, answers: Map<string, boolean>) =>
+  (lines !== null && lines <= SHORT_READ) || inSourceFolder(path, command, answers);
 
 /** What a shell call printed, without the header that Codex puts before it. */
 function codexOutputText(result: string): string {
@@ -245,6 +303,23 @@ function isWholeFile(args: unknown): boolean {
   return /^\s*cat\s+("[^"]*"|'[^']*'|[^\s;|&<>'"]+)\s*$/.test(command ?? "");
 }
 
+/** A folder or a front matter value that names no skill: nothing, a drive, a YAML block sign, or a variable. */
+const NO_NAME = /^(\.{0,2}|~|[A-Za-z]:|[|>].*)$|\$|%\w+%/;
+
+/**
+ * The `name` of the front matter at the start of a printed output, or "". A second line that starts with `name:` can be
+ * of the front matter of a second file, so the output then names no skill.
+ */
+function frontMatterName(output: string): string {
+  // The line numbers of `nl` or `cat -n` are not part of the file.
+  const text = output.replace(/^ *\d+\t/gm, "");
+  const front = /^---\r?\n([\s\S]*?)\n---\r?(\n|$)/.exec(text)?.[1];
+  if (!front || text.match(/^name[ \t]*:/gm)?.length !== 1) return "";
+  const value = /^name[ \t]*:(.*)$/m.exec(front)?.[1]?.trim() ?? "";
+  const name = value.replace(/^(["'])(.*)\1$/, "$2").trim();
+  return NO_NAME.test(name) ? "" : name;
+}
+
 /** The loads of the shell calls that print a SKILL.md. `printedText` takes off what the tool adds to the output. */
 function shellLoads(items: TimelineItem[], tools: readonly string[], printedText: (result: string) => string, cut: RegExp, noLoad?: typeof isClaudeWorkRead): Found[] {
   const out: Found[] = [];
@@ -254,11 +329,20 @@ function shellLoads(items: TimelineItem[], tools: readonly string[], printedText
     const truncated = cut.test(c.result ?? "");
     const errors = output.split("\n").filter((l) => /No such file or directory|Permission denied/.test(l));
     const command = commandText(c.args);
-    const read = [...printedSkillFiles(command)].filter(([path, { lines }]) => !errors.some((l) => l.includes(path.replace(/^~/, ""))) && !noLoad?.(path, lines, command));
-    read.forEach(([path, { partial }], i) => {
+    const printed = printedSkillFiles(command);
+    const answers = new Map<string, boolean>();
+    const read = [...printed]
+      .filter(([path, { lines }]) => !errors.some((l) => l.includes(path.replace(/^~/, ""))) && !noLoad?.(path, lines, command, answers))
+      .flatMap(([path, { partial }]) => {
+        const folder = folderOf(path);
+        // A path without a name takes it from the output, which is of one file only when the call printed no other one.
+        const name = !NO_NAME.test(folder) ? folder : printed.size === 1 ? frontMatterName(output) : "";
+        return name ? [{ path, partial, name }] : [];
+      });
+    read.forEach(({ path, partial, name }, i) => {
       const whole = !partial && !truncated && read.length === 1 && isWholeFile(c.args);
       // One call that prints two skills is two loads; the key stays unique in the turn.
-      out.push({ itemKey: i === 0 ? c.id : `${c.id}#${i + 1}`, callId: c.call_id, how: "read", name: folderOf(path), path, partial: partial || truncated, sha256: whole ? fileSha(output) : null, ts: c.ts });
+      out.push({ itemKey: i === 0 ? c.id : `${c.id}#${i + 1}`, callId: c.call_id, how: "read", name, path, partial: partial || truncated, sha256: whole ? fileSha(output) : null, ts: c.ts });
     });
   }
   return out;
@@ -321,7 +405,9 @@ export function findSkillLoads(tool: TimelineTool, items: TimelineItem[], bodies
 }
 
 export function detectSkillLoads(tool: TimelineTool, items: TimelineItem[], bodies: SkillBodyPart[] = []): SkillLoad[] {
-  const found = tool === "claude" ? claudeLoads(items, bodies) : tool === "codex" ? shellLoads(items, CODEX_SHELL, codexOutputText, CODEX_CUT) : agyLoads(items);
+  const all = tool === "claude" ? claudeLoads(items, bodies) : tool === "codex" ? shellLoads(items, CODEX_SHELL, codexOutputText, CODEX_CUT) : agyLoads(items);
+  // A path such as `SKILL.md` or `$d/SKILL.md` gives an empty or a variable folder name.
+  const found = all.filter((f) => !NO_NAME.test(f.name));
   if (found.length === 0) return [];
   const written = writtenSkillFiles(tool, items);
   return found.map((f) => ({ ...f, edited: f.path !== null && written.some((w) => sameFile(w, f.path!)) }));
