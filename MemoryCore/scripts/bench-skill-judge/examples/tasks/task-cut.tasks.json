@@ -1,0 +1,21 @@
+{
+ "items": 5,
+ "tasks": [
+  {
+   "status": "done",
+   "items": [
+    "t1",
+    "t2",
+    "t3",
+    "t4",
+    "t5"
+   ],
+   "skill_events": [
+    {
+     "skill": "deploy-preview",
+     "item": "t2"
+    }
+   ]
+  }
+ ]
+}

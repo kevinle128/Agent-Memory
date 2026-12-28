@@ -1,0 +1,22 @@
+{
+ "items": 6,
+ "tasks": [
+  {
+   "status": "done",
+   "items": [
+    "t1",
+    "t2",
+    "t3",
+    "t4",
+    "t5",
+    "t6"
+   ],
+   "skill_events": [
+    {
+     "skill": "release-package",
+     "item": "t2"
+    }
+   ]
+  }
+ ]
+}

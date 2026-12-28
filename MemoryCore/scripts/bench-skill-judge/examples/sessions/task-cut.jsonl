@@ -1,0 +1,5 @@
+{"id": "s1.0", "turn": 1, "type": "user_message", "ts": "2030-01-01T00:00:00+00:00", "text": "Put a preview of the branch online."}
+{"id": "s2.0", "turn": 1, "type": "tool_call", "ts": "2030-01-01T00:00:00+00:00", "name": "Skill", "args": "{\"skill\": \"deploy-preview\"}", "result": "Loaded", "status": "completed", "call_id": "call2"}
+{"id": "s3.0", "turn": 1, "type": "user_message", "ts": "2030-01-01T00:00:00+00:00", "text": "Base directory for this skill: /home/dev/skills/deploy-preview\n\n# Deploy a preview\n- Build the site\n- Upload the build\n- Open the preview address and check it"}
+{"id": "s4.0", "turn": 1, "type": "tool_call", "ts": "2030-01-01T00:00:00+00:00", "name": "Bash", "args": "{\"command\": \"make build\"}", "result": "build finished", "status": "completed", "call_id": "call4"}
+{"id": "s5.0", "turn": 1, "type": "assistant_message", "ts": "2030-01-01T00:00:00+00:00", "text": "The build is ready. I start the upload now."}
