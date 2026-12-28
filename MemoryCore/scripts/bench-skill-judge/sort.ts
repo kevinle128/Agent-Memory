@@ -1,9 +1,10 @@
 /** The first sort of packets by one model. Its labels only choose cases: no grader and no review page reads them. */
 
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { jsonObject } from "../../src/skill-suggestions/model.js";
 import { maskEmails } from "./mask.js";
+import { earlierOutput, packetSet } from "./packet.js";
 import { callClaude, onePass } from "./run.js";
 
 /** The kinds of the first sort, as its prompt names them. */
@@ -21,6 +22,7 @@ export interface SortLabel {
 
 interface SortFile {
   model: string;
+  packetSet: string;
   calls: number;
   tokens: number;
   costUSD: number;
@@ -39,7 +41,7 @@ function parse(raw: string, steps: string[]): SortLabel | null {
 }
 
 export async function firstSort(o: { packets: string; ids: string[]; claudeBin: string; model: string; out: string; cap: number }) {
-  const file: SortFile = existsSync(o.out) ? (JSON.parse(readFileSync(o.out, "utf8")) as SortFile) : { model: o.model, calls: 0, tokens: 0, costUSD: 0, labels: {}, errors: {} };
+  const file = earlierOutput<SortFile>(o.out, { model: o.model, packetSet: packetSet(o.packets, o.ids), calls: 0, tokens: 0, costUSD: 0, labels: {}, errors: {} });
   const system = readFileSync(SORT_PROMPT_FILE, "utf8");
   let errorsInRow = 0;
   for (const id of o.ids) {

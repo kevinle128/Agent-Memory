@@ -3,11 +3,12 @@
  * Code drops a statement that names an item the packet does not hold, or that uses a verdict word.
  */
 
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { jsonObject } from "../../src/skill-suggestions/model.js";
 import { maskEmails } from "./mask.js";
 import { seededOrder } from "./own.js";
+import { earlierOutput, packetSet } from "./packet.js";
 import { callClaude, onePass } from "./run.js";
 
 export const NOTES_PROMPT_FILE = new URL("./notes-prompt.md", import.meta.url);
@@ -23,6 +24,7 @@ export interface Notes {
 
 interface NotesFile {
   model: string;
+  packetSet: string;
   calls: number;
   tokens: number;
   costUSD: number;
@@ -64,7 +66,7 @@ function parse(raw: string, lines: Record<string, string>, dropped: NotesFile["d
 }
 
 export async function writeNotes(o: { packets: string; ids: string[]; claudeBin: string; model: string; out: string; cap: number }) {
-  const file: NotesFile = existsSync(o.out) ? (JSON.parse(readFileSync(o.out, "utf8")) as NotesFile) : { model: o.model, calls: 0, tokens: 0, costUSD: 0, notes: {}, errors: {}, dropped: { unknownItem: 0, verdictWord: 0 } };
+  const file = earlierOutput<NotesFile>(o.out, { model: o.model, packetSet: packetSet(o.packets, o.ids), calls: 0, tokens: 0, costUSD: 0, notes: {}, errors: {}, dropped: { unknownItem: 0, verdictWord: 0 } });
   const save = () => writeFileSync(o.out, `${JSON.stringify(file, null, 2)}\n`);
   const system = readFileSync(NOTES_PROMPT_FILE, "utf8");
   let errorsInRow = 0;

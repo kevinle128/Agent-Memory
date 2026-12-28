@@ -120,6 +120,18 @@ describe("first sort", () => {
     expect(readFileSync(o.out, "utf8")).not.toContain("a@b.example");
   });
 
+  it("does not reuse the file of another model or of other packets, and makes no call", async () => {
+    const folder = packets(["one", "two"]);
+    const o = options(folder, ["c0", "c1"]);
+    await firstSort(o);
+    const stored = readFileSync(o.out, "utf8");
+    await expect(firstSort({ ...o, model: "claude-opus-5-6" })).rejects.toThrow("another model");
+    await expect(firstSort({ ...o, ids: ["c0"] })).rejects.toThrow("other packets");
+    writeFileSync(join(folder, "c1", "packet.txt"), "changed");
+    await expect(firstSort(o)).rejects.toThrow("other packets");
+    expect(readFileSync(o.out, "utf8")).toBe(stored);
+  });
+
   it("makes no call past the cap", async () => {
     const result = await firstSort(options(packets(["one", "two", "three"]), ["c0", "c1", "c2"], { cap: 2 }));
     expect(result.calls).toBe(2);

@@ -124,6 +124,24 @@ describe("packets", () => {
   });
 });
 
+describe("the strong mask of a packet", () => {
+  // Invented values, built in parts so that no scanner reads this file as a leak. Core patterns and `mask` miss each one.
+  const values = { setting: "zq" + "81", long: "a1b2c3d4" + "e5f6g7h8", header: "dXNlcjpm" + "YWtlcGFzcw", named: "ab" + "c12" };
+
+  it.each([
+    ["the text of a tool call", (command: string) => JSON.stringify({ command })],
+    ["the fields of a tool call", (command: string) => ({ command })],
+  ])("hides what only a name or a line shows to be secret, in the skill, a message and %s", (_, args) => {
+    const { text, meta } = packetOf(`# A\n- set SERVER_PASS=${values.setting} first`, [
+      { type: "assistant_message", text: `the token is ${values.long}` },
+      { type: "tool_call", name: "Bash", args: args(`curl -H 'Authorization: Basic ${values.header}'`), status: "completed", result: "", call_id: "c2" },
+      { type: "tool_call", name: "Bash", args: args(`login credential=${values.named}`), status: "completed", result: "", call_id: "c3" },
+    ]);
+    for (const value of Object.values(values)) expect(text).not.toContain(value);
+    expect(meta.masked).toBe(text.split("[redacted]").length - 1);
+  });
+});
+
 describe("cut of a task", () => {
   const request = { type: "user_message", text: `Please release it. ${"detail ".repeat(400)}END-OF-REQUEST` };
   const between = (n: number) => Array.from({ length: n }, (_, i) => ({ type: "assistant_message", text: `between ${i}` }));
