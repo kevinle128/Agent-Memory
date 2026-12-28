@@ -1,0 +1,2 @@
+{"type":"user","sessionId":"aaaaaaaa-0000-4000-8000-000000000003","cwd":"/home/dev/app","timestamp":"2030-01-01T00:00:02.000Z","message":{"role":"user","content":"Start here."}}
+{"type":"user","sessionId":"aaaaaaaa-0000-4000-8000-000000000003","cwd":"/home/dev/bench/tool","timestamp":"2030-01-01T00:00:03.000Z","message":{"role":"user","content":"Now in the benchmark folder."}}

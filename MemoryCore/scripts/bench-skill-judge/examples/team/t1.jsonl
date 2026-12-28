@@ -1,0 +1,4 @@
+{"id":"s2.0","turn":1,"type":"user_message","ts":"2030-01-01T00:00:00+00:00","text":"List the release files."}
+{"id":"s1.0","turn":1,"type":"tool_call","ts":"2030-01-01T00:00:00+00:00","name":"Bash","args":"{\"command\":\"ls -la release notes and som… [cut 8 chars]","result":"release-1.md release-2.md rele… [cut 8 chars]","status":"completed","call_id":"toolu_team_01"}
+{"id":"s3.0","turn":1,"type":"tool_call","ts":"2030-01-01T00:00:00+00:00","name":"Bash","args":"{\"command\":\"cat release notes and then e… [cut 10 chars]","result":"a second long output of the sa… [cut 9 chars]","status":"completed","call_id":"toolu_team_03"}
+{"id":"s4.0","turn":1,"type":"assistant_message","ts":"2030-01-01T00:00:00+00:00","text":"There are three release files."}

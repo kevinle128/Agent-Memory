@@ -1,0 +1,2 @@
+{"type":"user","sessionId":"aaaaaaaa-0000-4000-8000-000000000002","cwd":"/home/dev/app","timestamp":"2030-01-01T00:00:00.000Z","message":{"role":"user","content":"Run the benchmark."}}
+{"type":"assistant","sessionId":"aaaaaaaa-0000-4000-8000-000000000002","cwd":"/home/dev/app","timestamp":"2030-01-01T00:00:01.000Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_inv_20","name":"Skill","input":{"skill":"add-changelog-entry"}}]}}

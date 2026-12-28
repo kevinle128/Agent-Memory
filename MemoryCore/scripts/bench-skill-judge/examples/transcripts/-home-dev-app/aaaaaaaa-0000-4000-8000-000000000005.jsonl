@@ -1,0 +1,2 @@
+{"type":"user","sessionId":"aaaaaaaa-0000-4000-8000-000000000005","cwd":"/home/dev/app","timestamp":"2030-01-01T00:00:06.000Z","message":{"role":"user","content":"A copy of a team session under another id."}}
+{"type":"assistant","sessionId":"aaaaaaaa-0000-4000-8000-000000000005","cwd":"/home/dev/app","timestamp":"2030-01-01T00:00:07.000Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_team_01","name":"Bash","input":{"command":"ls"}}]}}

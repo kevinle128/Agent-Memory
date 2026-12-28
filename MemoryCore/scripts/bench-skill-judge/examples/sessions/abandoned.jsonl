@@ -1,0 +1,6 @@
+{"id": "s1.0", "turn": 1, "type": "user_message", "ts": "2030-01-01T00:00:00+00:00", "text": "Release the package."}
+{"id": "s2.0", "turn": 1, "type": "tool_call", "ts": "2030-01-01T00:00:00+00:00", "name": "Skill", "args": "{\"skill\": \"release-package\"}", "result": "Loaded", "status": "completed", "call_id": "call2"}
+{"id": "s3.0", "turn": 1, "type": "user_message", "ts": "2030-01-01T00:00:00+00:00", "text": "Base directory for this skill: /home/dev/skills/release-package\n\n# Release a package\n- Run the tests\n- Raise the version number\n- Publish the package"}
+{"id": "s4.0", "turn": 1, "type": "tool_call", "ts": "2030-01-01T00:00:00+00:00", "name": "Bash", "args": "{\"command\": \"make test\"}", "result": "2 tests failed", "status": "failed", "call_id": "call4"}
+{"id": "s5.0", "turn": 1, "type": "assistant_message", "ts": "2030-01-01T00:00:00+00:00", "text": "The tests fail, so I stop at step 1. I did not raise the version or publish."}
+{"id": "s6.0", "turn": 1, "type": "user_message", "ts": "2030-01-01T00:00:00+00:00", "text": "Leave it for today."}
