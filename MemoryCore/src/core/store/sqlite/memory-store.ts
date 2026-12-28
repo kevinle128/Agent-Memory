@@ -3683,14 +3683,18 @@ export class VectorStore implements IMemoryStore {
    * The keyword search statement of one layer for a filter. The clause is part of
    * the statement, so LIMIT counts only rows of the scope. It reads the scope
    * columns of the FTS row. A failed FTS write is only logged while the record is
-   * committed, so these columns can be old: each row also carries the scope of its
-   * record for a second check.
+   * committed, so these columns can be old: the clause is also applied to the
+   * scope of the joined record, so a stale FTS row cannot take a place under LIMIT.
+   * Each row also carries the scope of its record for a second check.
    */
   private scopedFtsSearch(layer: "l0" | "l1", filter: IsolationFilter | undefined): { statement: StatementSync; params: string[] } {
     const unscoped = layer === "l0" ? this.stmtL0FtsSearch : this.stmtL1FtsSearch;
     const fts = `${layer}_fts`;
-    const { clause, params } = buildIsolationWhere(filter, `${fts}.`);
-    if (!clause) return { statement: unscoped, params };
+    const ftsWhere = buildIsolationWhere(filter, `${fts}.`);
+    if (!ftsWhere.clause) return { statement: unscoped, params: ftsWhere.params };
+    const recordWhere = buildIsolationWhere(filter, "r.");
+    const clause = `${ftsWhere.clause} AND ${recordWhere.clause}`;
+    const params = [...ftsWhere.params, ...recordWhere.params];
     const key = `${layer} ${clause}`;
     let statement = this.scopedFtsSearches.get(key);
     if (!statement) {

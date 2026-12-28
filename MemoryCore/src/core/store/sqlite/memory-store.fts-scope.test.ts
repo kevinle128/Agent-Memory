@@ -106,6 +106,16 @@ describe.each(layers)("$name keyword search", ({ fts, put, search }) => {
     expect(search(5, { userId: "b-user" })).toEqual([]);
   });
 
+  it("fills the limit with valid rows when stale text index rows of moved memories rank higher", () => {
+    for (let i = 0; i < 3; i++) put(`moved-${i}`, TEXT, { ...ME, userId: "a-user" });
+    put("own", LONG, { ...ME, userId: "a-user" });
+    const broken = { run: () => { throw new Error("index write failed"); } };
+    const layer = fts === "l1_fts" ? "L1" : "L0";
+    Object.assign(store, { [`stmt${layer}FtsDelete`]: broken, [`stmt${layer}FtsDeleteRowid`]: broken });
+    for (let i = 0; i < 3; i++) put(`moved-${i}`, TEXT, { ...ME, userId: "b-user" });
+    expect(search(1, { userId: "a-user" })).toEqual(["own"]);
+  });
+
   it("does not return a text index row to a filtered search when its record is gone", () => {
     put("m", TEXT, ME);
     db().exec(`DELETE FROM ${fts === "l1_fts" ? "l1_records" : "l0_conversations"}`);
