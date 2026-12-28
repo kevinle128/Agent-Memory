@@ -111,9 +111,11 @@ Core keeps the captured sessions in SQLite files in the metadata folder of the i
 
 - Copy each file with `sqlite3 <file> "VACUUM INTO '<copy>'"`. This gives one complete file. It reads the whole file, and the copy needs its own disk space.
 - `sessions.db`: make the copy at any time. Core continues to write. The `-wal` file holds all that Core writes during the copy, so the volume needs free space for it too. Core uses that space again, but the file does not become smaller while Core runs.
-- `metadata.history.db` while `CAPTURE_SESSIONS_FILE` is `on`: make the copy at any time, because Core only reads this file.
+- `metadata.history.db` while `CAPTURE_SESSIONS_FILE` is `on`: make the copy at any time after Core has started, because Core then only reads this file. During a start, Core can write to it one time: it rolls back a write that a crash cut off (`metadata.history.db-journal`).
 - `metadata.history.db` while the switch is `off`: stop Core before the copy. The copy holds a lock that blocks the writes of Core. While a write waits, Core answers no request, and after 5 seconds the write fails.
 - Do not copy `sessions.db` or `metadata.history.db` with `cp` while Core runs. `sessions.db` is in WAL mode, so a part of its data is in the `-wal` file beside it. `metadata.history.db` keeps its rollback journal, so a copy that is made during a write can be torn.
+
+`CAPTURE_SESSIONS_FILE` is `on` in `memory-core.yaml`. To go back, set it to `off`; Core then writes to `metadata.history.db` again and still reads `sessions.db`. After it was `on`, do not run a Core image older than `4f0cc42`: it does not know `sessions.db`.
 
 ## Large requests are stored in pieces
 
