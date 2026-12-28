@@ -766,16 +766,20 @@ export class DeviceCaptureStore {
 
   /** The stored body of a new row, in the form of the file that takes the writes. */
   async pack(row: CaptureRow): Promise<Buffer | PiecedBody> {
-    const pieced = this.options.rowPieces ? await packPieces(row, (sha) => !!this.db.prepare("SELECT 1 FROM main.device_capture_row_pieces WHERE sha = ?").get(sha)) : null;
+    const pieced = this.options.rowPieces ? await packPieces(row, (sha) => (this.db.prepare("SELECT data FROM main.device_capture_row_pieces WHERE sha = ?").get(sha) as { data: Uint8Array } | undefined)?.data) : null;
     return pieced ?? (this.sessions ? packSessionRow(row) : packRow(row));
   }
 
-  /** Counts one more row for each piece of a body, and stores the pieces that are new. Part of the transaction that stores the row. */
+  /** Counts one more row for each piece of a body, and stores the pieces that are new or were damaged. Part of the transaction that stores the row. */
   private keepPieces(pieces: PiecedBody["pieces"]): void {
     const more = this.db.prepare("UPDATE device_capture_row_pieces SET refs = refs + 1 WHERE sha = ?");
     const insert = this.db.prepare("INSERT INTO device_capture_row_pieces (sha, refs, data) VALUES (?, 1, ?)");
-    // A piece that was stored when the row was packed can be gone by now: `gzipPiece` packs it then.
-    for (const p of pieces) if (Number(more.run(p.sha).changes) === 0) insert.run(p.sha, gzipPiece(p));
+    const write = this.db.prepare("INSERT INTO device_capture_row_pieces (sha, refs, data) VALUES (?, 1, ?) ON CONFLICT (sha) DO UPDATE SET refs = refs + 1, data = excluded.data");
+    for (const p of pieces) {
+      if (p.packed) write.run(p.sha, p.packed);
+      // A piece that was stored when the row was packed can be gone by now: `gzipPiece` packs it then.
+      else if (Number(more.run(p.sha).changes) === 0) insert.run(p.sha, gzipPiece(p));
+    }
   }
 
   /** The other way round, before rows are deleted: a piece that no row names any more goes too. */
