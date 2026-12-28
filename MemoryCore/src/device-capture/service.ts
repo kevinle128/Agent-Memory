@@ -1263,15 +1263,20 @@ export class DeviceCaptureService {
     const { store, log } = this.d;
     let failed = 0;
     const built = await this.eachHead("timeline", (o) => store.headTurns("timeline", HEAD_PAGE, o), async (turn) => {
-      failed += await this.buildTimelineOf(turn);
+      const unreadable = await this.buildTimelineOf(turn);
+      if (unreadable === null) return false;
+      failed += unreadable;
       return true;
     }, { skip });
     if (built > 0) log.info(`device-capture: timelines built=${built} unreadable_requests=${failed}`);
     return built;
   }
 
-  /** Builds and stores one turn's timeline. Returns the count of exchanges it could not read. */
-  private async buildTimelineOf(turn: TurnRecord): Promise<number> {
+  /**
+   * Builds and stores one turn's timeline. Returns the count of exchanges it could not read, or null when Core stops before
+   * it can store the loads: the turn stays pending.
+   */
+  private async buildTimelineOf(turn: TurnRecord): Promise<number | null> {
     const { store, log } = this.d;
     let rows: CaptureRow[];
     try {
@@ -1295,6 +1300,7 @@ export class DeviceCaptureService {
     const before = turn.tool === "agy" ? store.previousTurnOfKey(turn) : null;
     const filled = before ? await fillPendingFromNextTurn(store.itemsOf(before), rows) : null;
     const rewritten = before && filled ? { turn: before, items: filled, ...findSkillLoads("agy", filled) } : undefined;
+    if ((built.loads.length > 0 || (rewritten?.loads.length ?? 0) > 0) && !(await store.skillLoadsLookupReady())) return null;
     await this.moveTurn(turn);
     if (before && filled) await this.moveTurn(before);
     const notStored = store.setTimeline(turn, [...built.items, ...this.gapItems(turn, rows)], rewritten, built.loads);
@@ -1827,6 +1833,8 @@ export class DeviceCaptureService {
   /** No new step starts after this. Resolves when the work that runs now has ended, so that the store can close. */
   async stop(): Promise<void> {
     this.stopped = true;
+    // A turn can wait for this preparation; it ends the wait.
+    this.d.store.stopSkillLoadsFill();
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
     if (this.tickTimer) clearInterval(this.tickTimer);
