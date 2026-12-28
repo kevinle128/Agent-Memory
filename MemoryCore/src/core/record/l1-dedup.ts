@@ -267,6 +267,9 @@ async function findCandidates(
 
   for (let i = 0; i < memories.length; i++) {
     const mem = memories[i];
+    // A search is synchronous: a turn of the event loop before each one lets requests and timers run. The first one
+    // needs it too, because after an I/O callback the next turn runs no timer and reads no new request.
+    await new Promise((resolve) => setImmediate(resolve));
     const recalled = await recallL1Candidates({
       query: mem.content,
       topK: recallTopK,
