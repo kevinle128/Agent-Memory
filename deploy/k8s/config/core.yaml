@@ -23,6 +23,9 @@ memory:
     provider: none
   capture:
     enabled: true
+  # Stores which skills each captured turn loaded. No model call. Needs CAPTURE_SESSIONS_FILE=on.
+  skillLoads:
+    enabled: true
 skill:
   enabled: true
   routing:
