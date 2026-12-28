@@ -726,10 +726,15 @@ export class DeviceCaptureStore {
     });
     step("columns");
     // Chunks of a blob that was never marked stored are what a crash left in the middle of a move; no move runs at start.
-    // The ids come from an index and only their rows are deleted: one DELETE with this condition reads every chunk of the file.
-    const left = this.db.prepare("SELECT DISTINCT sha256 FROM device_capture_git_blob_chunks WHERE sha256 NOT IN (SELECT sha256 FROM device_capture_git_blobs)").all() as { sha256: string }[];
+    // One seek of the primary key for each blob: a read of the whole index takes one step for each chunk, and Core waits on it.
+    const firstBlob = this.db.prepare("SELECT sha256 FROM device_capture_git_blob_chunks WHERE sha256 >= '' ORDER BY sha256 LIMIT 1");
+    const nextBlob = this.db.prepare("SELECT sha256 FROM device_capture_git_blob_chunks WHERE sha256 > ? ORDER BY sha256 LIMIT 1");
+    const stored = this.db.prepare("SELECT 1 FROM device_capture_git_blobs WHERE sha256 = ?");
     const dropChunks = this.db.prepare("DELETE FROM device_capture_git_blob_chunks WHERE sha256 = ?");
-    for (const { sha256 } of left) dropChunks.run(sha256);
+    type Blob = { sha256: string } | undefined;
+    for (let row = firstBlob.get() as Blob; row; row = nextBlob.get(row.sha256) as Blob) {
+      if (stored.get(row.sha256) === undefined) dropChunks.run(row.sha256);
+    }
     step("blob-chunks");
     // A turn that Langfuse refused too often before the flag existed is finished: it must not hold up the turns behind it.
     this.db.prepare("UPDATE device_capture_turns SET langfuse_failed = 1 WHERE complete = 1 AND langfuse_done = 0 AND langfuse_failed = 0 AND langfuse_tries >= ?").run(LANGFUSE_MAX_TRIES);

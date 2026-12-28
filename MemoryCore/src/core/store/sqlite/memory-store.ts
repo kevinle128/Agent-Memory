@@ -646,11 +646,6 @@ export class VectorStore implements IMemoryStore {
     try { this.db.exec("ALTER TABLE l1_records ADD COLUMN project_hash TEXT DEFAULT ''"); } catch { /* exists */ }
     try { this.db.exec("ALTER TABLE l1_records ADD COLUMN version INTEGER NOT NULL DEFAULT 0"); } catch { /* exists */ }
     try { this.db.exec("ALTER TABLE l1_records ADD COLUMN source_message_ids TEXT NOT NULL DEFAULT '[]'"); } catch { /* exists */ }
-    this.db.prepare("UPDATE l1_records SET team_id = ? WHERE team_id = '' OR team_id IS NULL").run(DEFAULT_ISOLATION_ID);
-    this.db.prepare("UPDATE l1_records SET user_id = ? WHERE user_id = '' OR user_id IS NULL").run(DEFAULT_ISOLATION_ID);
-    this.db.prepare("UPDATE l1_records SET agent_id = ? WHERE agent_id = '' OR agent_id IS NULL").run(DEFAULT_ISOLATION_ID);
-    this.db.prepare("UPDATE l1_records SET session_id = ? WHERE session_id = '' OR session_id IS NULL").run(DEFAULT_ISOLATION_ID);
-    this.db.exec("UPDATE l1_records SET version = 0 WHERE version IS NULL OR version < 0");
 
     // Indexes for common queries
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_l1_type ON l1_records(type)");
@@ -670,6 +665,7 @@ export class VectorStore implements IMemoryStore {
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_l1_user_agent_session ON l1_records(user_id, agent_id, session_id)");
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_l1_user_updated  ON l1_records(user_id, updated_time)");
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_l1_agent_updated ON l1_records(agent_id, updated_time)");
+    this.fillIsolationColumns("l1_records");
 
     // Vector virtual table (cosine distance) — only created when dimensions > 0.
     // When provider="none", dimensions=0 and vec0 tables are deferred until a
@@ -776,10 +772,6 @@ export class VectorStore implements IMemoryStore {
     try { this.db.exec("ALTER TABLE l0_conversations ADD COLUMN project_key TEXT DEFAULT ''"); } catch { /* exists */ }
     try { this.db.exec("ALTER TABLE l0_conversations ADD COLUMN project_hash TEXT DEFAULT ''"); } catch { /* exists */ }
     try { this.db.exec("ALTER TABLE l0_conversations ADD COLUMN project_name TEXT DEFAULT ''"); } catch { /* exists */ }
-    this.db.prepare("UPDATE l0_conversations SET team_id = ? WHERE team_id = '' OR team_id IS NULL").run(DEFAULT_ISOLATION_ID);
-    this.db.prepare("UPDATE l0_conversations SET user_id = ? WHERE user_id = '' OR user_id IS NULL").run(DEFAULT_ISOLATION_ID);
-    this.db.prepare("UPDATE l0_conversations SET agent_id = ? WHERE agent_id = '' OR agent_id IS NULL").run(DEFAULT_ISOLATION_ID);
-    this.db.prepare("UPDATE l0_conversations SET session_id = ? WHERE session_id = '' OR session_id IS NULL").run(DEFAULT_ISOLATION_ID);
 
     // Skill schema belongs to the same vectors.db. Initialize its base tables
     // with the SQLite store so a freshly installed in-process OpenClaw plugin
@@ -806,6 +798,7 @@ export class VectorStore implements IMemoryStore {
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_l0_user_agent_session ON l0_conversations(user_id, agent_id, session_id)");
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_l0_user_recorded  ON l0_conversations(user_id, recorded_at)");
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_l0_agent_recorded ON l0_conversations(agent_id, recorded_at)");
+    this.fillIsolationColumns("l0_conversations");
 
     // L0 vector virtual table (cosine distance, same dimensions as L1) — deferred when dimensions=0
     if (this.dimensions > 0) {
@@ -1363,6 +1356,21 @@ export class VectorStore implements IMemoryStore {
 
   /** Default result limit for FTS5 keyword searches. */
   private static readonly FTS_DEFAULT_LIMIT = 20;
+
+  /**
+   * Gives rows with an empty isolation column the default id. Runs after the indexes of the table are made: each row is
+   * found through one, so a start does not read the whole table.
+   */
+  private fillIsolationColumns(table: "l1_records" | "l0_conversations"): void {
+    const columns = this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string; notnull: number }[];
+    for (const column of ["team_id", "user_id", "agent_id", "session_id"]) {
+      const fill = (empty: string) =>
+        this.db.prepare(`UPDATE ${table} SET ${column} = ? WHERE rowid IN (SELECT rowid FROM ${table} WHERE ${column} ${empty})`).run(DEFAULT_ISOLATION_ID);
+      fill("= ''");
+      // A column that was added to an old file can take NULL; a NOT NULL column cannot hold one.
+      if (!columns.some((c) => c.name === column && c.notnull)) fill("IS NULL");
+    }
+  }
 
   private tableRowCount(table: string): number {
     if (!VectorStore.COUNTABLE_TABLES.has(table)) {
