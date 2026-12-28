@@ -16,6 +16,7 @@ export function publicHttpsRedirectLocation(input: {
   method: string;
   requestUrl: string;
   publicBaseUrl: string;
+  forwardedProto?: string;
 }): string | null {
   if (input.method !== 'GET' && input.method !== 'HEAD') return null;
   let req: URL;
@@ -29,7 +30,7 @@ export function publicHttpsRedirectLocation(input: {
   } catch {
     return null;
   }
-  if (pub.protocol !== 'https:') return null;
+  if (pub.protocol !== 'https:' || input.forwardedProto?.toLowerCase() === 'https') return null;
   // Tailscale serve preserves the user's host. Keep that private Panel URL instead of forcing the public host.
   if (req.hostname.toLowerCase().endsWith('.ts.net')) return `${req.origin}${req.pathname}${req.search}`;
   if (req.host.toLowerCase() === pub.host.toLowerCase()) return null;
@@ -58,6 +59,7 @@ export function registerPublicUrlRedirect(app: Hono, publicBaseUrl: string): voi
       method: c.req.method,
       requestUrl: c.req.url,
       publicBaseUrl,
+      forwardedProto: c.req.header('x-forwarded-proto'),
     });
     if (!location) return next();
     return redirectResponse(location);
