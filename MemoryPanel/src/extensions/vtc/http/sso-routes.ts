@@ -45,7 +45,7 @@ const FAILURE_PAGE: Record<VtcFailReason, ErrorCode> = {
 };
 
 function requestPanelOrigin(c: Context, fallback: string): string {
-  const host = c.req.header('host');
+  const host = c.req.header('x-forwarded-host')?.split(',')[0]?.trim() || c.req.header('host');
   if (!host) return fallback;
   try {
     return new URL(`https://${host}`).hostname.endsWith('.ts.net') ? `https://${host}` : fallback;
