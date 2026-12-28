@@ -49,8 +49,9 @@ export class VtcSsoProvider implements RedirectCallbackProvider {
   ) {}
 
   /** The SSO sends `m` back as `r`, so the value we send is the value we expect. */
-  buildLoginUrl(returnUrl: string): string {
-    const { ssoBaseUrl, serviceId, publicBaseUrl, successState } = this.config;
+  buildLoginUrl(returnUrl: string, panelOrigin = this.config.publicBaseUrl): string {
+    const { ssoBaseUrl, serviceId, successState } = this.config;
+    const publicBaseUrl = panelOrigin;
     const continueUrl = `${publicBaseUrl}/ext/vtc/sso/continue`;
     return (
       `${ssoBaseUrl}/Login/?id=${encodeURIComponent(serviceId)}` +
