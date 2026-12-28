@@ -49,6 +49,9 @@ spec:
             - { name: TDAI_DATA_DIR, value: /data/tdai-memory }
             - { name: TDAI_GATEWAY_HOST, value: 0.0.0.0 }
             - { name: TDAI_GATEWAY_PORT, value: "8420" }
+            # New captured sessions go to sessions.db. After the start, Core only reads metadata.history.db. To go back,
+            # set "off" and keep an image from 4f0cc42 or later: an older one does not know sessions.db.
+            - { name: CAPTURE_SESSIONS_FILE, value: "on" }
             # Replaces the 1536 MB of the image: captured turns can be hundreds of MB, and all agents need this process.
             - { name: NODE_OPTIONS, value: "--max-old-space-size=3072" }
             - name: TDAI_GATEWAY_API_KEY
