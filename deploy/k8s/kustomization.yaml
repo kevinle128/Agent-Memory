@@ -25,6 +25,6 @@ images:
   - name: ghcr.io/kevinle128/agent-memory-core
     newTag: "caa6aed"
   - name: ghcr.io/kevinle128/agent-memory-hub
-    newTag: "f1ea55c"
+    newTag: "a538b9d"
   - name: ghcr.io/kevinle128/agent-memory-proxy
     newTag: "0d29f00"
