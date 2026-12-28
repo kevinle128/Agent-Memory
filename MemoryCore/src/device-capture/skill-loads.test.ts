@@ -2,6 +2,7 @@
 import { readFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
+import { SKILL_BODY_PREFIX } from "./l0-extract.js";
 import { detectSkillLoads, skillTextSha } from "./skill-loads.js";
 import type { CaptureRow } from "./store.js";
 import { buildTimeline, type TimelineItem } from "./timeline.js";
@@ -340,9 +341,9 @@ describe("claude bash reads that the two signs do not decide are recorded", () =
     ["an absolute path into a skills folder", "cat /work/repo/skills/a/SKILL.md", "text", "a", "full"],
     ["a path under the home folder", "cat ~/.claude/skills/a/SKILL.md", "text", "a", "full"],
     ["a path that starts with a variable", 'cat "$root/skills/a/SKILL.md"', "text", "a", "full"],
-    ["a path that is all in a variable", 'cat "$S/SKILL.md"', "text", "$S", "full"],
-    ["a loop whose list is not all in skills/", 'for d in skills/a other/b; do cat "$d/SKILL.md"; done', "text", "$d", "full"],
-    ["a path from another command", "cat $(find . -name SKILL.md)", "text", "", "full"],
+    ["a path that is all in a variable", 'cat "$S/SKILL.md"', "---\nname: notes\n---\n", "notes", "full"],
+    ["a loop whose list is not all in skills/", 'for d in skills/a other/b; do cat "$d/SKILL.md"; done', "---\nname: notes\n---\n", "notes", "full"],
+    ["a path from another command", "cat $(find . -name SKILL.md)", "---\nname: notes\n---\n", "notes", "full"],
     ["a path under a folder that the command went to", "cd skills && cat a/SKILL.md", "text", "a", "full"],
     ["a written path in a while-read loop", "while read -r x; do cat a/SKILL.md; done", "text", "a", "full"],
   ])("%s: `%s`", (_, cmd, output, name, how) => {
@@ -352,6 +353,294 @@ describe("claude bash reads that the two signs do not decide are recorded", () =
   it("adds no load for a range that awk selects: awk was never a print program", () => {
     expect(loadedBy("awk 'NR<=20' /work/repo/a/SKILL.md")).toEqual([]);
     expect(loadedBy("cat /work/repo/a/SKILL.md | awk 'NR<=20'")).toEqual([]);
+  });
+});
+
+const A = "/work/tools/a/SKILL.md";
+const B = "/work/tools/b/SKILL.md";
+const seen = (loads: ReturnType<typeof detectSkillLoads>) => loads.map((l) => [l.name, l.path, l.partial ? "partial" : "full"]);
+const codex = (cmd: string) => seen(detectSkillLoads("codex", [shellCall(cmd, "text")]));
+const claude = (cmd: string) => seen(bashLoads(bashCall(cmd, "text")));
+const both = (cmd: string) => [codex(cmd), claude(cmd)];
+const a = ["a", A, "full"];
+const b = ["b", B, "full"];
+
+describe("a print of the variable of a `for` loop", () => {
+  it("loads the file that the `exec` tool of Codex prints", () => {
+    const js = `const r = await tools.exec_command({cmd:"for f in ${A}; do wc -c \\"$f\\"; cat \\"$f\\"; done", workdir:"/work"});\ntext(r.output);`;
+    const call: TimelineItem = { id: "s2.0", type: "tool_call", ts: T, call_id: "k", name: "exec", args: js, status: "ok", result: "text" };
+    expect(detectSkillLoads("codex", [call]).map((l) => [l.name, l.path, l.partial, l.sha256])).toEqual([["a", A, false, null]]);
+  });
+
+  it.each(['cat "$f"', "cat $f", 'cat "${f}"', "cat ${f}", "(cat $f)"])("loads it for `%s`", (print) => {
+    expect(both(`for f in ${A}; do wc -c "$f"; ${print}; done`)).toEqual([[a], [a]]);
+  });
+
+  it("reads a loop that is written on more lines", () => {
+    expect(both(`for f in ${A}\ndo\n  cat "$f"\ndone`)).toEqual([[a], [a]]);
+  });
+
+  it("gives one load for each file of the list", () => {
+    expect(both(`for f in ${A} "${B}"; do cat "$f"; done`)).toEqual([[a, b], [a, b]]);
+  });
+
+  it("gives no load for a loop that only searches or counts", () => {
+    expect(both(`for f in ${A}; do cat "$f"; done`)).toEqual([[a], [a]]);
+    expect(both(`for f in ${A}; do wc -l "$f"; grep -n name "$f"; cat "$f" | grep name; done`)).toEqual([[], []]);
+  });
+
+  it.each([
+    ["different variables", `for f in ${A}; do wc -c "$f"; done; for g in ${B}; do cat "$g"; done`],
+    ["the same variable again", `for f in ${A}; do wc -c "$f"; done; for f in ${B}; do cat "$f"; done`],
+    ["one loop inside the other", `for f in ${B}; do for g in ${A}; do wc -c "$g"; done; cat "$f"; done`],
+    ["the same variable inside the other loop", `for f in ${A}; do for f in ${B}; do cat "$f"; done; done`],
+    ["a loop inside that has no list", `for f in ${B}; do while false; do :; done; cat "$f"; done`],
+  ])("takes the list of the right loop: %s", (_, cmd) => {
+    expect(both(cmd)).toEqual([[b], [b]]);
+  });
+
+  it("gives no load for the variable after its loop has ended", () => {
+    expect(both(`for f in ${A}; do cat "$f"; done; for f in ${B}; do wc -c "$f"; done; f=/tmp/x; cat "$f"`)).toEqual([[a], [a]]);
+  });
+
+  it("sees a loop only where a command starts", () => {
+    expect(both(`echo "waiting for f in ${A}"; cat "$f"; cat ${B}`)).toEqual([[b], [b]]);
+  });
+
+  it("judges each file of the list as if the print command named it", () => {
+    // The source folder of a skill, for Claude only.
+    expect(claude(`for f in skills/a/SKILL.md ${B}; do cat "$f"; done`)).toEqual([b]);
+    expect(codex(`for f in skills/a/SKILL.md ${B}; do cat "$f"; done`)).toEqual([["a", "skills/a/SKILL.md", "full"], b]);
+    // A short read, for Claude only.
+    expect(both(`for f in ${A}; do head -n 20 "$f"; done`)).toEqual([[["a", A, "partial"]], []]);
+    expect(both(`for f in ${A}; do sed -n 1,80p "$f"; done`)).toEqual([[["a", A, "partial"]], [["a", A, "partial"]]]);
+    // A pattern names no file.
+    expect(both(`for f in /work/*/SKILL.md ${B}; do cat "$f"; done`)).toEqual([[b], [b]]);
+  });
+
+  it("takes no list that a command gives", () => {
+    expect(both(`for f in $(find . -name SKILL.md) ${A}; do cat "$f"; done; cat ${B}`)).toEqual([[b], [b]]);
+  });
+});
+
+describe("a print of a variable that got a written path", () => {
+  /** The `exec` tool of Codex: the command is a string literal in JavaScript text. */
+  const exec = (command: string) => {
+    const js = `const r = await tools.exec_command({cmd:${JSON.stringify(command)}, workdir:"/work"});\ntext(r.output);`;
+    return seen(detectSkillLoads("codex", [{ id: "s2.0", type: "tool_call", ts: T, call_id: "k", name: "exec", args: js, status: "ok", result: "text" }]));
+  };
+  const windows = (folder: string) => `C:\\work\\tools\\${folder}\\SKILL.md`;
+
+  it.each(["a", "notes"])("keeps the folder `%s` of a Windows path as the skill name", (folder) => {
+    const path = windows(folder);
+    const load = [[folder, path, "full"]];
+    expect(exec(`$p='${path}'; (Get-Item $p).Length; Get-Content $p`)).toEqual(load);
+    expect(exec(`Get-Content '${path}'`)).toEqual(load);
+    expect(codex(`$p='${path}'; Get-Content $p`)).toEqual(load);
+  });
+
+  it.each([`p='${A}'; cat "$p"`, `p=${A}; cat $p`, `p="${A}" && cat "\${p}"`, `p='${A}'\ncat "$p"`, `cd /work; p=${A}; wc -c "$p"; cat "$p"`])("loads it for `%s`", (cmd) => {
+    expect(both(cmd)).toEqual([[a], [a]]);
+    expect(exec(cmd)).toEqual([a]);
+  });
+
+  it("reads the PowerShell form with spaces around `=`", () => {
+    expect(codex(`$p = "${A}"; Get-Content -Raw $p`)).toEqual([a]);
+  });
+
+  it("gives no load for a variable that only a command without a print uses", () => {
+    expect(both(`p=${A}; cat "$p"`)).toEqual([[a], [a]]);
+    expect(both(`p=${A}; wc -c "$p"; grep -n name "$p"; cat "$p" | grep name`)).toEqual([[], []]);
+    expect(codex(`$p='${A}'; (Get-Item $p).Length`)).toEqual([]);
+  });
+
+  it("takes the last value before the print command", () => {
+    expect(both(`p=${A}; p=${B}; cat "$p"`)).toEqual([[b], [b]]);
+    expect(both(`p=${A}; p=/work/notes.md; cat "$p"; cat ${B}`)).toEqual([[b], [b]]);
+    expect(both(`p=${A}; p=$(find . -name SKILL.md); cat "$p"; cat ${B}`)).toEqual([[b], [b]]);
+  });
+
+  it("gives a variable only the word after `=`", () => {
+    expect(both(`p=/work/notes.md diff - ${A}; cat "$p"; cat ${B}`)).toEqual([[b], [b]]);
+  });
+
+  it("gives no load for a print command before the assignment", () => {
+    expect(both(`cat "$p"; p=${A}; cat ${B}`)).toEqual([[b], [b]]);
+  });
+
+  it("sees an assignment only where a command starts", () => {
+    expect(both(`echo "set p=${A}"; cat "$p"; cat ${B}`)).toEqual([[b], [b]]);
+  });
+
+  it("judges the path as if the print command named it", () => {
+    expect(claude(`p=skills/a/SKILL.md; cat "$p"`)).toEqual([]);
+    expect(codex(`p=skills/a/SKILL.md; cat "$p"`)).toEqual([["a", "skills/a/SKILL.md", "full"]]);
+    expect(both(`p=${A}; head -n 20 "$p"`)).toEqual([[["a", A, "partial"]], []]);
+  });
+
+  it("takes the later of a loop and an assignment with the same name, and nothing after the loop", () => {
+    expect(both(`f=${A}; for f in ${B}; do cat "$f"; done`)).toEqual([[b], [b]]);
+    expect(both(`for f in ${A}; do f=${B}; cat "$f"; done`)).toEqual([[b], [b]]);
+    expect(both(`f=${A}; for f in ${B}; do wc -c "$f"; done; cat "$f"`)).toEqual([[], []]);
+  });
+});
+
+describe("the name of a skill whose path gives none", () => {
+  const text = (front = "name: deploy-notes") => `---\n${front}\ndescription: Notes.\n---\n# Steps\n`;
+  /** Name and path of each load, for Codex and then for Claude `Bash`. */
+  const names = (cmd: string, output: string) =>
+    [detectSkillLoads("codex", [shellCall(cmd, output)]), bashLoads(bashCall(cmd, output))].map((loads) => loads.map((l) => [l.name, l.path]));
+  const named = (path: string) => [[["deploy-notes", path]], [["deploy-notes", path]]];
+  const none = [[], []];
+
+  it.each([
+    ["cd /work/deploy && cat SKILL.md", "SKILL.md"],
+    ["cat ./SKILL.md", "./SKILL.md"],
+    ["cat ../SKILL.md", "../SKILL.md"],
+    ["cat ~/SKILL.md", "~/SKILL.md"],
+    ["Get-Content C:\\SKILL.md", "C:\\SKILL.md"],
+    ['cat "$d/SKILL.md"', "$d/SKILL.md"],
+    ['cat "${d}/SKILL.md"', "${d}/SKILL.md"],
+    ["type %d%\\SKILL.md", "%d%\\SKILL.md"],
+    ["Get-Content $env:HOME\\SKILL.md", "$env:HOME\\SKILL.md"],
+    ["cat tools/step-$s/SKILL.md", "tools/step-$s/SKILL.md"],
+    ["for d in a b; do cat $d/SKILL.md; done", "$d/SKILL.md"],
+  ])("`%s` takes the name from the front matter, and none without it", (cmd, path) => {
+    expect(names(cmd, text())).toEqual(named(path));
+    expect(names(cmd, "text\n")).toEqual(none);
+  });
+
+  it("takes it for Codex when the folder is in `workdir`", () => {
+    const call = (name: string, args: unknown): TimelineItem => ({ id: "s2.0", type: "tool_call", ts: T, call_id: "k", name, args, status: "ok", result: text() });
+    const js = `const r = await tools.exec_command({cmd:"cat SKILL.md", workdir:"/work/deploy"});\ntext(r.output);`;
+    for (const c of [call("exec_command", { cmd: "cat SKILL.md", workdir: "/work/deploy" }), call("exec", js)]) {
+      expect(detectSkillLoads("codex", [c]).map((l) => [l.name, l.path])).toEqual([["deploy-notes", "SKILL.md"]]);
+    }
+  });
+
+  it.each(['name: "deploy-notes"', "name: 'deploy-notes'", "name:    deploy-notes   ", 'name :  " deploy-notes "', "license: x\nname: deploy-notes"])("reads `%s`", (front) => {
+    expect(names('cat "$d/SKILL.md"', text(front))).toEqual(named("$d/SKILL.md"));
+    expect(names('cat "$d/SKILL.md"', text(front).replaceAll("\n", "\r\n"))).toEqual(named("$d/SKILL.md"));
+  });
+
+  it.each(["description: x", "name:", 'name: ""', "name: $d", "name: %d%", "name: |", "name: >-", "metadata:\n  name: inner"])("finds no name in `%s`", (front) => {
+    expect(names('cat "$d/SKILL.md"', `---\n${front}\n---\n# Steps\n`)).toEqual(none);
+  });
+
+  it.each([
+    ["no front matter", "## More\n"],
+    ["a front matter that is not closed", "---\nname: deploy-notes\ndescription: Notes.\n"],
+    ["a name line in the body only", "---\ndescription: x\n---\nname: deploy-notes\n"],
+    ["a line before the front matter", `42 SKILL.md\n${text()}`],
+    ["a cut output of Codex", `Warning: truncated output (original token count: 9)\n${text()}`],
+    ["an output that Claude saved to a file", `<persisted-output>\n${text()}</persisted-output>\n`],
+  ])("stores no load for %s", (_, output) => {
+    expect(names('cat "$d/SKILL.md"', output)).toEqual(none);
+  });
+
+  it("stores no load when the output can be of two files", () => {
+    const loop = "for d in a b; do cat $d/SKILL.md; done";
+    expect(names(loop, text() + text("name: other-notes"))).toEqual(none);
+    // A rule line in the body is no second file.
+    expect(names(loop, `${text()}---\nMore.\n---\n`)).toEqual(named("$d/SKILL.md"));
+    expect(names("cat SKILL.md; cat b/SKILL.md", text())).toEqual([[["b", "b/SKILL.md"]], [["b", "b/SKILL.md"]]]);
+    // Claude does not record the short read, and its text is still in the output.
+    expect(bashLoads(bashCall("head -5 a/SKILL.md; cd b && cat SKILL.md", text()))).toEqual([]);
+  });
+
+  it.each(["nl -ba", "nl", "cat -n"])("reads the front matter under the line numbers of `%s`", (program) => {
+    const numbered = "     1\t---\n     2\tname: deploy-notes\n     3\t---\n      \t\n     4\t# Steps\n";
+    expect(names(`${program} "$d/SKILL.md"`, numbered).map((loads) => loads.map(([name]) => name))).toEqual([["deploy-notes"], ["deploy-notes"]]);
+  });
+
+  it("is partial for a read of the first lines", () => {
+    expect(detectSkillLoads("codex", [shellCall("head -n 80 $d/SKILL.md", text())]).map((l) => [l.name, l.partial])).toEqual([["deploy-notes", true]]);
+  });
+
+  it("keeps the folder name when the front matter has another one", () => {
+    expect(names("cat a/SKILL.md", text())).toEqual([[["a", "a/SKILL.md"]], [["a", "a/SKILL.md"]]]);
+    const read: TimelineItem = { id: "s2.0", type: "tool_call", ts: T, call_id: "r", name: "Read", args: { file_path: "/work/a//SKILL.md" }, status: "ok", result: "1\ttext" };
+    const view: TimelineItem = { id: "s2.0", type: "tool_call", ts: T, call_id: "v", name: "read_file", args: { Path: "/work/a//SKILL.md" }, status: "ok", result: "Showing lines 1-1 of 1\n1: text" };
+    expect([...bashLoads(read), ...detectSkillLoads("agy", [view])].map((l) => l.name)).toEqual(["a", "a"]);
+    expect(names("cat /work/a//SKILL.md", "text\n")).toEqual([[["a", "/work/a//SKILL.md"]], [["a", "/work/a//SKILL.md"]]]);
+  });
+
+  it.each(["SKILL.md", "$d/SKILL.md", "/work/%d%/SKILL.md"])("stores no load for a `Read` or a view of `%s`", (path) => {
+    const read: TimelineItem = { id: "s2.0", type: "tool_call", ts: T, call_id: "r", name: "Read", args: { file_path: path }, status: "ok", result: "1\ttext" };
+    const view: TimelineItem = { id: "s2.0", type: "tool_call", ts: T, call_id: "v", name: "read_file", args: { Path: path }, status: "ok", result: "Showing lines 1-1 of 1\n1: text" };
+    expect([...bashLoads(read), ...detectSkillLoads("agy", [view])]).toEqual([]);
+  });
+
+  it.each([".", "/work/$d"])("stores no load for a Claude body of the folder `%s`", (dir) => {
+    const body = { at: "1", seq: 1, ts: T, text: `${SKILL_BODY_PREFIX}${dir}\n\n# Steps`, resultIds: [] };
+    expect(detectSkillLoads("claude", [], [body])).toEqual([]);
+  });
+
+  it("keeps the name of a plugin skill that the `Skill` tool called", () => {
+    const call: TimelineItem = { id: "s2.0", type: "tool_call", ts: T, call_id: "k", name: "Skill", args: { skill: "plugin:skill" }, status: "ok", result: "ok" };
+    expect(bashLoads(call).map((l) => [l.name, l.how])).toEqual([["plugin:skill", "skill_call"]]);
+  });
+});
+
+describe("reads a long command", () => {
+  const spaces = " ".repeat(100_000);
+
+  it.each([
+    ["spaces", `${spaces}echo a/SKILL.md`, []],
+    ["brackets", `${"(".repeat(100_000)}echo a/SKILL.md`, []],
+    ["brackets and spaces", `${"( ".repeat(50_000)}echo a/SKILL.md`, []],
+    ["spaces after a bracket", `(${spaces}echo a/SKILL.md`, []],
+    ["spaces before a print in brackets", `(${spaces}cat a/SKILL.md)`, ["a"]],
+    ["spaces after `do`", `do${spaces}echo a/SKILL.md`, []],
+    ["spaces after `cmd:`", `cmd:${" ".repeat(3_000)}echo a/SKILL.md`, []],
+    ["spaces after `-lc`", `bash -lc${" ".repeat(3_000)}echo a/SKILL.md`, []],
+    ["spaces in an assignment", `$p =${spaces}x; echo a/SKILL.md`, []],
+    ["spaces before a loop list", `for f in${spaces}x; echo a/SKILL.md`, []],
+  ])("%s", (_, cmd, names) => {
+    const from = performance.now();
+    expect(detectSkillLoads("codex", [shellCall(cmd, "text")]).map((l) => l.name)).toEqual(names);
+    expect(performance.now() - from).toBeLessThan(2000);
+  });
+});
+
+describe("reads a long loop", () => {
+  const paths = Array.from({ length: 4_000 }, (_, i) => `${i}/SKILL.md`).join(" ");
+  const folders = Array.from({ length: 4_000 }, (_, i) => String(i));
+  const words = "a ".repeat(25_000);
+  const onePrint = `cat ${"$f ".repeat(16_000)};`;
+  const manyPrints = "cat $f;".repeat(7_000);
+
+  it.each([
+    ["short words and one print", `for f in ${words}; do ${onePrint} done`, []],
+    ["paths and one print", `for f in ${paths}; do ${onePrint} done`, folders],
+    ["short words and many prints", `for f in ${words}; do ${manyPrints} done`, []],
+    ["paths and many prints", `for f in ${paths}; do ${manyPrints} done`, folders],
+    ["one variable with many values", "p=a/SKILL.md; cat $p; ".repeat(5_000), ["a"]],
+  ])("with %s", (_, cmd, names) => {
+    const from = performance.now();
+    const loads = detectSkillLoads("codex", [shellCall(cmd, "text")]);
+    expect(performance.now() - from).toBeLessThan(2000);
+    expect(loads.map((l) => l.name)).toEqual(names);
+    expect(loads.every((l) => !l.partial)).toBe(true);
+  });
+
+  it("with a variable at the start of the paths", () => {
+    const below = folders.map((i) => `$d/${i}/SKILL.md`).join(" ");
+    const cmd = `for s in skills/x; do cat $s/z/SKILL.md; done; for d in ${words}; do for f in ${below}; do cat $f; done; done`;
+    const from = performance.now();
+    const loads = bashLoads(bashCall(cmd, "text"));
+    expect(performance.now() - from).toBeLessThan(2000);
+    // `s` holds a source folder and `d` does not.
+    expect(loads.map((l) => l.name)).toEqual(folders);
+  });
+
+  it("adds the lines of every print of a path", () => {
+    const load = [["a", A, "partial"]];
+    expect(claude(`p=${A}; head -n 40 $p`)).toEqual([]);
+    expect(claude(`p=${A}; head -n 40 $p; head -n 40 $p`)).toEqual(load);
+    expect(claude(`for f in ${A}; do head -n 40 $f $f; done`)).toEqual(load);
+    expect(claude(`for f in ${A} ${A}; do head -n 40 $f; done`)).toEqual(load);
+    expect(claude(`p=${A}; head -n 40 $p; head -n 40 ${A}`)).toEqual(load);
   });
 });
 
