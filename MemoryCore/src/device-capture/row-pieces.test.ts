@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createCipheriv, createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -11,6 +11,9 @@ const DEV = "dev-1";
 const ST = "stream-1";
 const AGENT = "agent-1";
 const row = (seq: number, raw: Buffer, more: Partial<CaptureRow> = {}): CaptureRow => ({ seq, t: 1000 + seq, kind: "req", tool: "claude", ex: `ex-${seq}`, agent: AGENT, pid: null, raw: raw.toString("base64"), d: `d${seq}`, ...more }) as CaptureRow;
+
+/** Bytes that look random and are the same in each run: the content decides where a piece is cut, and so the stored size. */
+const seededBytes = (seed: number, length: number) => createCipheriv("aes-128-ctr", createHash("sha256").update(String(seed)).digest().subarray(0, 16), Buffer.alloc(16)).update(Buffer.alloc(length));
 
 const open: (() => void)[] = [];
 afterEach(() => open.splice(0).forEach((f) => f()));
@@ -52,7 +55,8 @@ const turnOf = (turnId: string, startSeq: number, endSeq: number) => ({ deviceId
 describe("rows in pieces", () => {
   it("a conversation that grows is stored once: each request adds only its new part", async () => {
     const h = setup();
-    const parts = Array.from({ length: 12 }, () => randomBytes(100_000));
+    const data = seededBytes(1, 1_200_000);
+    const parts = Array.from({ length: 12 }, (_, i) => data.subarray(i * 100_000, (i + 1) * 100_000));
     const requests = parts.map((_, i) => Buffer.concat([Buffer.from(`{"n":${i}}`), ...parts.slice(0, i + 1)]));
     for (const [i, raw] of requests.entries()) (await h.put([row(i + 1, raw)], `t${i + 1}`))();
     const stored = h.pieces().reduce((n, p) => n + p.size, 0);
