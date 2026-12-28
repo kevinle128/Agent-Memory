@@ -502,6 +502,10 @@ const SKILL_LOAD_TURN = "l.device_id = t.device_id AND l.stream_id = t.stream_id
 /** Made last by `createSkillLoadTables`: its presence says that the load tables of a file are whole. */
 const SKILL_LOAD_NAME_INDEX = "device_capture_skill_loads_name";
 
+/** The most one step of the preparation of the old sessions reads before it commits, in time and in turns. */
+const FILL_STEP_MS = 15;
+const FILL_STEP_TURNS = 1000;
+
 /** The tables of the skill loads. Only the sessions file gets them. */
 function createSkillLoadTables(db: DatabaseSync): void {
   db.exec(`
@@ -512,6 +516,13 @@ function createSkillLoadTables(db: DatabaseSync): void {
       partial INTEGER NOT NULL, edited INTEGER NOT NULL, sha256 TEXT, loaded_at INTEGER NOT NULL,
       PRIMARY KEY (device_id, stream_id, turn_id, item_key)
     );
+    -- The sessions with a turn that ended before the start; an entry stays when its turns go.
+    CREATE TABLE IF NOT EXISTS device_capture_skill_loads_old_sessions (user_id TEXT NOT NULL, session_id TEXT NOT NULL, PRIMARY KEY (user_id, session_id)) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS device_capture_skill_loads_fill (id INTEGER PRIMARY KEY CHECK (id = 1), gen INTEGER NOT NULL, file TEXT NOT NULL, ended_at INTEGER NOT NULL, turn_row INTEGER NOT NULL, done INTEGER NOT NULL);
+    -- In the file itself, so that a turn that any Core stores here later is counted.
+    CREATE TRIGGER IF NOT EXISTS device_capture_skill_loads_old_session AFTER INSERT ON device_capture_turns
+      WHEN new.ended_at < (SELECT started_at FROM device_capture_skill_loads_start WHERE id = 1)
+      BEGIN INSERT OR IGNORE INTO device_capture_skill_loads_old_sessions (user_id, session_id) VALUES (new.user_id, new.session_id); END;
     CREATE INDEX IF NOT EXISTS ${SKILL_LOAD_NAME_INDEX} ON device_capture_skill_loads (${SHORT_SKILL_NAME});
   `);
 }
@@ -544,6 +555,11 @@ export class DeviceCaptureStore {
   private db!: DatabaseSync;
   /** When skill loads were first turned on; null while they are off. */
   private skillLoadsSince: number | null = null;
+  /** The table of old sessions is complete: a session that is not in it has no turn before the start. */
+  private oldSessionsKnown = false;
+  private oldSessions: Promise<boolean> | undefined;
+  private oldSessionsFailure: string | undefined;
+  private fillStopped = false;
   private readonly events: string[] = [];
   private readonly changed: TurnChange[] = [];
   /**
@@ -771,12 +787,79 @@ export class DeviceCaptureStore {
 
   /**
    * Turns skill loads on and remembers when that was first done. With the switch of the sessions file off it does nothing:
-   * no file gets a row, and no load is written.
+   * no file gets a row, and no load is written. It starts the preparation of the old sessions and does not wait for it.
    */
   enableSkillLoads(now: number): void {
     if (!this.sessions) return;
     this.db.prepare("INSERT OR IGNORE INTO main.device_capture_skill_loads_start (id, started_at) VALUES (1, ?)").run(now);
     this.skillLoadsSince = this.skillLoadsStartedAt();
+    // Done for this generation of the switch: while the switch was off, the history file can have got turns.
+    this.oldSessionsKnown = !!this.db.prepare("SELECT 1 FROM main.device_capture_skill_loads_fill WHERE id = 1 AND gen = ? AND done = 1").get(this.gen);
+    this.oldSessions ??= this.oldSessionsKnown ? Promise.resolve(true) : this.fillOldSessions(this.skillLoadsSince!);
+  }
+
+  /**
+   * Wait for this before `setTimeline` gets loads. True when the preparation of the old sessions has ended, also when it
+   * failed; false when Core stops first.
+   */
+  skillLoadsLookupReady(): Promise<boolean> {
+    return this.oldSessions ?? Promise.resolve(true);
+  }
+
+  /** Ends the preparation before its next step; the next start of Core goes on from there. */
+  stopSkillLoadsFill(): void {
+    this.fillStopped = true;
+  }
+
+  /** Adds the sessions of the turns that ended before the start, from both capture files, in steps with a pause between. */
+  private async fillOldSessions(since: number): Promise<boolean> {
+    const started = performance.now();
+    let steps = 0;
+    let longest = 0;
+    try {
+      for (let done = false; !done; steps += 1) {
+        // A pause, not setImmediate: steps back to back put one step into each event loop turn that a request needs.
+        await new Promise<void>((r) => setTimeout(r, FILL_STEP_MS));
+        if (this.fillStopped) return false;
+        const at = performance.now();
+        done = this.fillStep(since);
+        longest = Math.max(longest, performance.now() - at);
+      }
+      this.oldSessionsKnown = true;
+      this.options.log?.info(`capture-store old-sessions ms=${Math.round(performance.now() - started)} steps=${steps} longest_step_ms=${Math.round(longest)}`);
+    } catch (error) {
+      this.oldSessionsFailure = `the sessions before the start of skill loads could not be prepared: ${(error as Error).message}`;
+    }
+    return true;
+  }
+
+  /** One step: reads turns for a short time, then commits their sessions with the place reached. True when none is left. */
+  private fillStep(since: number): boolean {
+    const files = this.files();
+    const saved = this.db.prepare("SELECT file, ended_at, turn_row FROM main.device_capture_skill_loads_fill WHERE id = 1 AND gen = ?").get(this.gen) as { file: File; ended_at: number; turn_row: number } | undefined;
+    const from = saved && files.includes(saved.file) ? saved : { file: "main" as const, ended_at: Number.MIN_SAFE_INTEGER, turn_row: 0 };
+    const rest = this.db.prepare(
+      `SELECT rowid AS turn_row, ended_at, user_id, session_id FROM ${from.file}.device_capture_turns INDEXED BY device_capture_turns_ended
+       WHERE ended_at >= ? AND ended_at < ? AND (ended_at > ? OR rowid > ?) ORDER BY ended_at, rowid`,
+    );
+    const turns: { turn_row: number; ended_at: number; user_id: string; session_id: string }[] = [];
+    const until = performance.now() + FILL_STEP_MS;
+    let cut = false;
+    for (const turn of rest.iterate(from.ended_at, since, from.ended_at, from.turn_row) as Iterable<(typeof turns)[number]>) {
+      turns.push(turn);
+      cut = turns.length >= FILL_STEP_TURNS || performance.now() >= until;
+      if (cut) break;
+    }
+    const next = cut ? from.file : files[files.indexOf(from.file) + 1];
+    const reached = cut ? turns.at(-1)! : { ended_at: Number.MIN_SAFE_INTEGER, turn_row: 0 };
+    this.tx(() => {
+      const add = this.db.prepare("INSERT OR IGNORE INTO main.device_capture_skill_loads_old_sessions (user_id, session_id) VALUES (?, ?)");
+      for (const t of turns) add.run(t.user_id, t.session_id);
+      this.db
+        .prepare("INSERT OR REPLACE INTO main.device_capture_skill_loads_fill (id, gen, file, ended_at, turn_row, done) VALUES (1, ?, ?, ?, ?, ?)")
+        .run(this.gen, next ?? from.file, reached.ended_at, reached.turn_row, next === undefined ? 1 : 0);
+    });
+    return next === undefined;
   }
 
   /** When skill loads were first turned on, or null. */
@@ -798,6 +881,7 @@ export class DeviceCaptureStore {
   }
 
   close(): void {
+    this.stopSkillLoadsFill();
     this.db.close();
     this.db = CLOSED_DB;
   }
@@ -2207,13 +2291,17 @@ export class DeviceCaptureStore {
    * stays pending when a late reply reopened it since `t` was read: the next drain builds it again from all its rows. Other work
    * runs while the items are built, so a turn can be deleted meanwhile: nothing is stored for a turn that is gone.
    * The skill loads of each turn replace its earlier ones too. Returns why they could not be stored; the items are stored then.
+   * A caller that gives loads waits for `skillLoadsLookupReady` first.
    */
   setTimeline(t: TurnRecord, items: TimelineItem[], previous?: { turn: TurnRecord; items: TimelineItem[]; loads?: SkillLoad[] }, loads: SkillLoad[] = []): string | undefined {
-    // A session that began before the start gets no loads. It is looked up before the write, so the write reads no other turn,
-    // and only for a turn with loads: for a new session the lookup walks all earlier turns of the user.
+    // A session that began before the start gets no loads. It is looked up before the write, so the write reads no other turn.
     const since = this.skillLoadsSince;
-    const writes = since === null ? [] : [{ turn: t, loads }, ...(previous ? [{ turn: previous.turn, loads: previous.loads ?? [] }] : [])]
-      .map((w) => ({ turn: w.turn, loads: w.loads.length > 0 && this.firstSessionTurnEnd(w.turn.userId, w.turn.sessionId, since) !== null ? [] : w.loads }));
+    const given = since === null ? [] : [{ turn: t, loads }, ...(previous ? [{ turn: previous.turn, loads: previous.loads ?? [] }] : [])];
+    // Without the old sessions a load cannot be judged: what the turn has stays.
+    const writes = given
+      .filter((w) => w.loads.length === 0 || !this.oldSessionsFailure)
+      .map((w) => ({ turn: w.turn, loads: w.loads.length > 0 && this.beganBeforeSkillLoads(w.turn, since!) ? [] : w.loads }));
+    const unjudged = writes.length < given.length ? this.oldSessionsFailure : undefined;
     return this.tx(() => {
       const rev = t.rev + Number(this.move(t) !== null);
       if (!this.hasTurn(t)) return undefined;
@@ -2223,9 +2311,9 @@ export class DeviceCaptureStore {
       if (keptPrevious) this.replaceItems(previous.turn, previous.items);
       if (this.sessions) this.sessionsTimeline?.(t, items);
       this.db.prepare(`UPDATE device_capture_turns SET timeline_done = 1 WHERE ${TURN} AND rev = ?`).run(t.deviceId, t.streamId, t.turnId, rev);
-      if (writes.length === 0) return undefined;
+      if (writes.length === 0) return unjudged;
       this.db.exec("SAVEPOINT skill_loads");
-      let failure: string | undefined;
+      let failure = unjudged;
       try {
         for (const w of writes) if (w.turn === t || keptPrevious) this.replaceSkillLoads(w.turn, w.loads);
       } catch (error) {
@@ -2235,6 +2323,12 @@ export class DeviceCaptureStore {
       this.db.exec("RELEASE skill_loads");
       return failure;
     });
+  }
+
+  private beganBeforeSkillLoads(t: TurnRecord, since: number): boolean {
+    // Only a caller that did not wait for `skillLoadsLookupReady` gets to the walk over the user's turns.
+    if (!this.oldSessionsKnown) return this.firstSessionTurnEnd(t.userId, t.sessionId, since) !== null;
+    return !!this.db.prepare("SELECT 1 FROM main.device_capture_skill_loads_old_sessions WHERE user_id = ? AND session_id = ?").get(t.userId, t.sessionId);
   }
 
   private replaceSkillLoads(t: TurnRecord, loads: SkillLoad[]): void {
