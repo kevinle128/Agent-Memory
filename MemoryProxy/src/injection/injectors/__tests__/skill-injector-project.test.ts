@@ -1,3 +1,5 @@
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { resetProjectEchoWarning } from "../../../tdai/project-echo.js";
@@ -103,5 +105,26 @@ describe("SkillInjector project view", () => {
     expect(none).toBe(injector.cacheVariant);
     expect(a).toContain(HASH);
     expect(injector.cacheVariantFor({ projectHash: "not-a-hash" })).toBe(none);
+  });
+});
+
+describe("SkillInjector while Core does not answer", () => {
+  it("lets the request of the agent go on without the catalog after 1.5 s, and marks the result not to be cached", async () => {
+    const core = createServer(() => {});
+    await new Promise<void>((r) => core.listen(0, "127.0.0.1", r));
+    const config = { ...coreSkill, endpoint: `http://127.0.0.1:${(core.address() as AddressInfo).port}`, timeoutMs: 1500 };
+    const ctx = context(HASH);
+    const report = { degraded: 0 };
+    (ctx.metadata.custom as Record<string, unknown>).hookReport = report;
+    try {
+      const from = performance.now();
+      expect(await new SkillInjector({ coreSkill: config }).execute(ctx)).toEqual([]);
+      expect(performance.now() - from).toBeGreaterThan(1_400);
+      expect(performance.now() - from).toBeLessThan(3_000);
+      expect(report.degraded).toBe(1);
+    } finally {
+      core.closeAllConnections();
+      core.close();
+    }
   });
 });

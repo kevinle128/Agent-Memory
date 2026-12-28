@@ -10,9 +10,9 @@ The cluster, Argo CD and Rancher are described in the operator repo `docs/blr-k3
 | `proxy` (until it is removed) | 8096 (Service `externalIPs`, see below) | `proxy:8096` | `proxy-data` 1 Gi at `/data/tdai-memory-proxy` |
 | `redis` (AOF on, `notify-keyspace-events Ex`) | none | `redis:6379` | `redis-data` 1 Gi at `/data` |
 
-All Deployments use `replicas: 1`. `memory-core` and `redis` use `strategy: Recreate`; Core publishes its node
-port with a `hostPort` entry and `hostIP: 100.88.18.71`. The Services `memory-hub`, `memory-core` and `proxy`
-list `10.66.10.49` (the private IP of the node) in `externalIPs`, so the reverse proxy on the Rancher host (10.66.10.19) can reach them over
+All Deployments use `replicas: 1`. Only `redis` uses `strategy: Recreate`; the others roll. The Services
+`memory-hub`, `memory-core` and `proxy` list `10.66.10.49` (the private IP of the node) in `externalIPs`, so the
+reverse proxy on the Rancher host (10.66.10.19) can reach them over
 the private network. The node firewall allows only 10.66.10.19 on 8125, 8420 and 8096 on that network.
 `tailscale serve` (`:8126 -> 8125`, `:8097 -> 8096`) is unchanged. The public address `https://am.vtczone.vn`
 (Cloudflare, then that nginx) serves the Panel and the Proxy on one origin; the tailnet addresses
@@ -67,6 +67,39 @@ short time: the Panel reads its JSON documents again when they change, its sessi
 stops. A sign-in that is in progress or a device code starts again after a rollout. The first rollout to this
 manifest still has a gap: the old pod holds the node ports and has the old stop code.
 
+## Rollout of Core
+
+Core rolls with `RollingUpdate` (`maxSurge: 1`, `maxUnavailable: 0`), and its Service carries
+`externalIPs: [100.88.18.71, 10.66.10.49]`. Only one process has the data open: it holds an exclusive lock on
+`core.lock.db` in the data folder, which the kernel drops when the process ends.
+
+1. The new pod loads all that needs no data, listens, and answers `/ready` with 200 (state `waiting`). It does
+   not open a data file. It is Ready while the old pod still has the data.
+2. New requests reach the new pod, which holds them without reading their body: at most 1,000, each for at most
+   10 s, then 503 with `Retry-After: 1`.
+3. The old pod leaves the Service endpoints, `preStop` sleeps 1 s, and it gets SIGTERM. It answers what still
+   arrives, each answer with `Connection: close`, until it is quiet for 200 ms (at most 3 s). It then closes the
+   device sockets with 1001, gives each worker 1 s, closes the stores and ends.
+4. The new pod takes the lock, migrates, opens the stores and lets the held requests go in their order.
+
+A caller waits for the length of steps 3 and 4. A caller with a shorter limit, such as the 1.5 s skill calls of
+the proxy, can time out in that time; the proxy then goes on without the optional part. An event loop that is
+blocked in the old process makes the wait longer by the length of the block.
+
+A release whose migration takes more than a few seconds has a gap: held requests get 503 after 10 s, while Core
+goes on opening. If a store cannot open, Core ends with an error and Kubernetes starts it again.
+
+Who has the data: `kubectl -n agent-memory exec <pod> -- curl -s localhost:8420/ready` answers
+`{"state":"open"}` for the pod that holds the lock and `{"state":"waiting"}` for one that waits. The waiting pod
+also logs `start step=data-lock waits`, and `start step=data-lock ms=<n>` when it has the lock.
+
+Rollback to an image from before this manifest: revert `memory-core.yaml` (`Recreate`, `hostPort`, the probes on
+`/health`) in the same commit as the image tag. With `RollingUpdate`, such an image is never Ready beside the
+running pod, or, when it takes no lock, opens the data beside it.
+
+The first rollout to this manifest still has a short gap: the old pod has no `preStop` sleep and the old stop
+code. Do not count it as a measure.
+
 Core stays on `stateBackend: local` in `config/core.yaml`. Core uses Redis only for the device login feature
 (`DEVICE_LOGIN_REDIS_URL`, expiry events of the refresh keys); that feature is on (`DEVICE_LOGINS_ENABLED: "true"`).
 When it is on, Core pushes the pool logins to Devices and only Devices refresh the pool tokens (see ADR 0004).
@@ -96,7 +129,7 @@ A push to `master` runs `.github/workflows/deploy.yml`. It builds and pushes
 `ghcr.io/kevinle128/agent-memory-{core,hub,proxy}:<short-sha>` for the services whose sources changed, then
 commits the new `newTag` of those services in `kustomization.yaml` to `master` with `[skip ci]`. A service
 that did not change keeps its tag, so Argo CD does not restart its pod: a proxy-only change no longer
-recreates Core and the Hub. Argo CD syncs the change (about 3 minutes). The Komodo files under
+rolls Core and the Hub. Argo CD syncs the change (about 3 minutes). The Komodo files under
 `deploy/komodo/` stay for the rollback window; nothing calls them.
 
 `.github/scripts/changed-services.sh` decides what changed. It compares the commit with the commit of the tag
