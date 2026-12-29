@@ -28,6 +28,10 @@ let memoryFails: boolean;
 let skillPart: Record<string, unknown>;
 /** Core refuses a raw read with this; null when it answers. */
 let rawRefusal: { code: number; message: string } | null;
+/** Core refuses a read of the skill loads with this; 'none' when it does not answer at all. */
+let loadsRefusal: { code: number; message: string } | 'none' | null;
+/** Time limit of each Core call, in the order of `calls`. */
+let timeouts: number[];
 let calls: Array<{ path: string; body: Record<string, unknown> }>;
 
 const ok = (data: unknown) => ({ code: 0, message: 'ok', request_id: 'req', data });
@@ -73,6 +77,11 @@ function coreRead(path: string, body: Record<string, unknown>) {
     const { limit, offset } = body.pagination as { limit: number; offset: number };
     return ok({ items: proposals.slice(offset, offset + limit), total: proposals.length });
   }
+  if (path === '/v3/session-history/skill-loads/session') {
+    if (loadsRefusal === 'none') throw new Error(`no answer for ${body.user_key}`);
+    if (loadsRefusal) return { ...loadsRefusal, request_id: 'req', data: null };
+    return ok({ loads: [{ name: 'release-notes' }], recording_since: '2026-12-10T00:00:00.000Z', not_recorded: [] });
+  }
   if (path === '/v3/session-history/raw-calls' || path === '/v3/session-history/raw-call') {
     if (rawRefusal) return { ...rawRefusal, request_id: 'req', data: null };
     return path.endsWith('raw-calls')
@@ -93,11 +102,14 @@ beforeEach(async () => {
   memoryFails = false;
   skillPart = {};
   rawRefusal = null;
+  loadsRefusal = null;
   calls = [];
+  timeouts = [];
   const meta = h.fixture.deps.kernelHttp;
   const postEnvelope = async (path: string, body: Record<string, unknown>, cred: never) => {
     if (path.startsWith('/v3/meta/')) return meta.postEnvelope(path, body, cred);
     calls.push({ path, body });
+    timeouts.push((cred as { timeoutMs?: number } | undefined)?.timeoutMs ?? 0);
     return coreRead(path, body);
   };
   h.fixture.deps.kernelHttp = { postEnvelope } as unknown as PanelDeps['kernelHttp'];
@@ -136,7 +148,7 @@ async function call(route: string, user: string, body: Record<string, unknown>) 
 const sessionA = { team_id: 'A', user_id: 'mia', agent_id: 'agt-a', session_id: 'S' };
 
 describe('session history access', () => {
-  it.each(['list', 'get', 'messages'])('refuses a member, a skill owner and an admin of another team on %s', async (route) => {
+  it.each(['list', 'get', 'messages', 'skill-loads'])('refuses a member, a skill owner and an admin of another team on %s', async (route) => {
     for (const user of ['mia', 'olly', 'bea']) {
       const res = await call(route, user, sessionA);
       expect(res.status).toBe(403);
@@ -145,7 +157,7 @@ describe('session history access', () => {
     expect(calls).toEqual([]);
   });
 
-  it.each(['get', 'messages'])('gives no rows on %s for a session of another team with the same id', async (route) => {
+  it.each(['get', 'messages', 'skill-loads'])('gives no rows on %s for a session of another team with the same id', async (route) => {
     const res = await call(route, 'ann', { team_id: 'A', user_id: 'bea', agent_id: 'agt-b', session_id: 'S' });
     expect(res.status).toBe(404);
     expect(res.body.data).toBeNull();
@@ -154,13 +166,13 @@ describe('session history access', () => {
     expect(calls.map((c) => c.path)).toEqual(['/v3/conversation/query']);
   });
 
-  it.each(['get', 'messages'])('refuses %s for the team of another admin', async (route) => {
+  it.each(['get', 'messages', 'skill-loads'])('refuses %s for the team of another admin', async (route) => {
     const res = await call(route, 'ann', { team_id: 'B', user_id: 'bea', agent_id: 'agt-b', session_id: 'S' });
     expect(res.status).toBe(403);
     expect(calls).toEqual([]);
   });
 
-  it.each(['get', 'messages'])('has no %s for the placeholder session id', async (route) => {
+  it.each(['get', 'messages', 'skill-loads'])('has no %s for the placeholder session id', async (route) => {
     addSession('A', 'mia', 'agt-a', 'default', 2);
     const res = await call(route, 'ann', { ...sessionA, session_id: 'default' });
     expect(res.status).toBe(404);
@@ -170,6 +182,33 @@ describe('session history access', () => {
     const { agent_id: _agent, ...noAgent } = sessionA;
     expect((await call('get', 'ann', noAgent)).status).toBe(400);
     expect((await call('messages', 'ann', noAgent)).status).toBe(400);
+    expect((await call('skill-loads', 'ann', noAgent)).status).toBe(400);
+  });
+});
+
+describe('session history skill loads', () => {
+  const path = '/v3/session-history/skill-loads/session';
+
+  it('asks Core with the key of the caller and the three ids of the checked key, and nothing of the page body', async () => {
+    const res = await call('skill-loads', 'ann', { ...sessionA, user_key: 'other', instance_id: 'other' });
+    expect(res.status).toBe(200);
+    expect(res.body.data.loads).toEqual([{ name: 'release-notes' }]);
+    expect(calls.filter((c) => c.path === path).map((c) => c.body)).toStrictEqual([
+      { user_key: h.world.keyOf('ann'), team_id: 'A', user_id: 'mia', session_id: 'S' },
+    ]);
+    // Core reads an old session in steps, so this read has the long limit.
+    expect(timeouts[calls.findIndex((c) => c.path === path)]).toBe(60_000);
+  });
+
+  it.each([
+    ['refuses', { code: 503, message: 'Device capture is not available' }, 503],
+    ['does not answer', 'none' as const, 502],
+  ])('gives a fixed code without the key when Core %s', async (_, refusal, status) => {
+    loadsRefusal = refusal;
+    const res = await call('skill-loads', 'ann', sessionA);
+    expect(res.status).toBe(status);
+    expect(res.body.message).toBe('SESSION_HISTORY_FETCH_ERROR');
+    expect(JSON.stringify(res.body)).not.toContain(h.world.keyOf('ann'));
   });
 });
 

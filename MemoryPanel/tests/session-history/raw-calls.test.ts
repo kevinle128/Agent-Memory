@@ -177,6 +177,7 @@ describe('the Raw model calls tab', () => {
     detail: part({ memory: null, proposals: [] }),
     messages: part({ messages: [], total: 0 }),
     used: part({ items: [], total: 0, limit: 200, offset: 0 }),
+    skillLoads: part({ loads: [], recording_since: null, not_recorded: [] }),
   };
   const tabs = (raw: string | undefined, tab: 'overview' | 'raw') =>
     renderToStaticMarkup(

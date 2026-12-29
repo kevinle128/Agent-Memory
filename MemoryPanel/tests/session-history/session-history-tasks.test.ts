@@ -213,6 +213,7 @@ function tabs(detail: SessionDetail, tab: TabId) {
     detail: part(detail),
     messages: part({ messages: [], total: 0 }),
     used: part({ items: [], total: 0, limit: 200, offset: 0 }),
+    skillLoads: part({ loads: [], recording_since: null, not_recorded: [] }),
   };
   return renderToStaticMarkup(
     createElement(SessionTabs, {

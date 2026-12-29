@@ -49,6 +49,7 @@ function sessionApi() {
     messages: vi.fn(async (_team: string, k: { sessionId: string }) => page(k.sessionId)),
     used: vi.fn(async () => noInjections),
     head: vi.fn(async (_team: string, k: { sessionId: string }) => item(k.sessionId)),
+    skillLoads: vi.fn(async () => ({ loads: [], recording_since: null, not_recorded: [] })),
   };
 }
 

@@ -12,6 +12,7 @@ import type {
   SessionListQuery,
   SessionMessagePage,
   SessionPage,
+  SkillLoads,
 } from '../../../lib/api/session-history';
 import type { InjectionPage } from '../../../lib/api/processing-history';
 
@@ -30,6 +31,7 @@ export interface SessionState {
   detail: Part<SessionDetail>;
   messages: Part<SessionMessagePage>;
   used: Part<InjectionPage>;
+  skillLoads: Part<SkillLoads>;
 }
 
 export interface SessionApi {
@@ -38,6 +40,7 @@ export interface SessionApi {
   messages(teamId: string, key: SessionKey, limit: number, offset: number): Promise<SessionMessagePage>;
   /** Every recall request of the session that the log still keeps. */
   used(teamId: string, key: SessionKey): Promise<InjectionPage>;
+  skillLoads(teamId: string, key: SessionKey): Promise<SkillLoads>;
 }
 
 export function observable<S>(initial: S) {
@@ -60,14 +63,32 @@ export function observable<S>(initial: S) {
 
 const idle = <T>(): Part<T> => ({ loading: false, data: null, error: null });
 const busy = <T>(): Part<T> => ({ loading: true, data: null, error: null });
-const NOTHING: SessionState = { key: null, head: idle(), detail: idle(), messages: idle(), used: idle() };
+const NOTHING: SessionState = { key: null, head: idle(), detail: idle(), messages: idle(), used: idle(), skillLoads: idle() };
 
-type PartName = 'head' | 'detail' | 'messages' | 'used';
+type PartName = 'head' | 'detail' | 'messages' | 'used' | 'skillLoads';
 
 export function createSessionStore(api: SessionApi, errorText: (e: unknown) => string) {
   const store = observable<SessionState>(NOTHING);
   let generation = 0;
   let teamId = '';
+  /** When skill loads were first recorded, as an answer said; the server has one such time. */
+  let recordingSince: string | null = null;
+
+  /** Ask Core, unless the session ended before the first record; only the head of the session tells that. */
+  async function readSkillLoads(team: string, key: SessionKey, head: Promise<SessionItem | null>): Promise<SkillLoads> {
+    const since = recordingSince;
+    if (since) {
+      // A head that cannot be read tells nothing, so Core is asked.
+      const session = await head.catch(() => null);
+      if (session && Date.parse(session.last_ts) < Date.parse(since)) {
+        return { loads: [], recording_since: since, no_record_before: since, not_recorded: [] };
+      }
+    }
+    const loads = await api.skillLoads(team, key);
+    // Also an answer that comes too late to be shown tells when the recording started.
+    recordingSince = loads.recording_since ?? recordingSince;
+    return loads;
+  }
 
   /** Run one read and store its answer, unless another session was selected meanwhile. */
   async function read<T>(
@@ -97,11 +118,13 @@ export function createSessionStore(api: SessionApi, errorText: (e: unknown) => s
     select(team: string, key: SessionKey) {
       generation++;
       teamId = team;
-      store.set({ key, head: busy(), detail: busy(), messages: busy(), used: busy() });
-      void read('head', () => api.head(team, key));
+      store.set({ key, head: busy(), detail: busy(), messages: busy(), used: busy(), skillLoads: busy() });
+      const head = api.head(team, key);
+      void read('head', () => head);
       void read('detail', () => api.get(team, key));
       void read('messages', () => api.messages(team, key, MESSAGE_PAGE, 0));
       void read('used', () => api.used(team, key));
+      void read('skillLoads', () => readSkillLoads(team, key, head));
     },
     async reloadDetail() {
       const { key } = store.getState();

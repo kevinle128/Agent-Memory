@@ -71,6 +71,7 @@ function tabs(detail: SessionDetail, tab: TabId, head: SessionState['head']['dat
     detail: part(detail),
     messages: part({ messages: [{ id: 'msg', role: 'user', content: 'hello from L0' }], total: 1 }),
     used: part({ items: [], total: 0, limit: 200, offset: 0 }),
+    skillLoads: part({ loads: [], recording_since: null, not_recorded: [] }),
   };
   return renderToStaticMarkup(
     createElement(SessionTabs, {

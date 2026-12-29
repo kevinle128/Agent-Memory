@@ -221,6 +221,31 @@ export interface RawCallDetail {
   cut: boolean;
 }
 
+/** One time that a session loaded a skill. */
+export interface SkillLoad {
+  /** `unknown` when no stored skill could be told apart for this load. */
+  skill: { kind: 'core' | 'team_plugin' | 'local' | 'unknown' };
+  /** Version of the stored skill, the file hash of a local skill, or "unknown". */
+  version: number | string;
+  name: string;
+  how: 'body' | 'skill_call' | 'read';
+  partial: boolean;
+  /** The same turn also wrote the skill file. */
+  edited: boolean;
+  item_key: string;
+  harness: string;
+  ts: string;
+}
+
+export interface SkillLoads {
+  loads: SkillLoad[];
+  /** When skill loads were first recorded; null when this server does not record them. */
+  recording_since: string | null;
+  /** Set for a session that began before that time. */
+  no_record_before?: string;
+  not_recorded: string[];
+}
+
 const sessionBody = (teamId: string, key: SessionKey) => ({
   team_id: teamId,
   user_id: key.userId,
@@ -240,6 +265,7 @@ export const sessionHistoryApi = {
   get: (teamId: string, key: SessionKey) => call<SessionDetail>('get', sessionBody(teamId, key)),
   messages: (teamId: string, key: SessionKey, limit: number, offset: number) =>
     call<SessionMessagePage>('messages', { ...sessionBody(teamId, key), limit, offset }),
+  skillLoads: (teamId: string, key: SessionKey) => call<SkillLoads>('skill-loads', sessionBody(teamId, key)),
   rawCalls: (teamId: string, key: SessionKey, cursor?: string) =>
     call<RawCallPage>('raw-calls', { ...sessionBody(teamId, key), cursor }),
   rawCall: (teamId: string, key: SessionKey, raw: RawCall) =>
