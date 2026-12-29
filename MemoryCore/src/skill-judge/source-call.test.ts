@@ -29,14 +29,14 @@ function sent(fetchImpl: ReturnType<typeof replying>) {
   return { url: String(url), headers: init!.headers, body: JSON.parse(init!.body as string), init: init! };
 }
 
-const anthropicHeaders = { "x-api-key": KEY, "anthropic-version": "2023-06-01", "content-type": "application/json", accept: "application/json" };
+const anthropicHeaders = { "x-api-key": KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" };
 const openaiHeaders = { authorization: `Bearer ${KEY}`, "content-type": "application/json", accept: "application/json" };
 
 const REQUESTS: Record<Format, { url: string; headers: Record<string, string>; body: Record<string, unknown>; level: Record<string, unknown> }> = {
   "anthropic-messages": {
     url: `${BASE}/v1/messages`,
     headers: anthropicHeaders,
-    body: { model: "model-a", max_tokens: 16_000, system: SYSTEM, messages: [{ role: "user", content: USER }] },
+    body: { model: "model-a", max_tokens: 16_000, system: SYSTEM, messages: [{ role: "user", content: USER }], stream: true },
     level: { output_config: { effort: "high" } },
   },
   "openai-chat": {
@@ -61,6 +61,7 @@ describe("the request to a model source", () => {
     const { url, headers, body, init } = sent(fetchImpl);
     expect([url, headers, body]).toStrictEqual([REQUESTS[format].url, REQUESTS[format].headers, REQUESTS[format].body]);
     expect([init.method, init.redirect]).toEqual(["POST", "error"]);
+    expect(init.body).toBe(JSON.stringify(REQUESTS[format].body));
   });
 
   it.each(formats)("adds the level field of %s", async (format) => {
@@ -109,7 +110,7 @@ describe("the request to a model source", () => {
     await expect(call([format], replying(raw, 200, { "content-type": "text/event-stream" }))).resolves.toMatchObject({ text: ANSWER });
   });
 
-  it.each(formats)("does not read a stream of %s", async (format) => {
+  it.each(["openai-chat", "openai-responses"] as const)("does not read a stream of %s", async (format) => {
     const stream = `data: ${JSON.stringify(REPLIES[format])}\ndata: {}\ndata: [DONE]\n\n`;
     await expect(call([format], replying(stream))).rejects.toMatchObject({ kind: "unparseable" });
   });
@@ -324,5 +325,190 @@ describe("a failed call", () => {
 
   it.each([`<html>${ANSWER}</html>`, "null"])("says that an answer which is not the JSON object is unparseable", async (body) => {
     await expect(failure(call(["anthropic-messages"], replying(body)))).resolves.toEqual(["unparseable", 200, 0]);
+  });
+});
+
+// ── The stream of the Anthropic format ──────────────────────────────────────────────────────────
+
+/** One event as the server writes it. */
+const sse = (event: Record<string, unknown>) => `event: ${String(event.type)}\ndata: ${JSON.stringify(event)}\n\n`;
+const started = (usage?: unknown) => sse({ type: "message_start", message: { id: "m", role: "assistant", content: [], stop_reason: null, usage } });
+const delta = (index: number, part: Record<string, unknown>) => sse({ type: "content_block_delta", index, delta: part });
+const opened = (index: number, block: Record<string, unknown>) => sse({ type: "content_block_start", index, content_block: block });
+const closing = (stop: unknown, usage?: unknown) => sse({ type: "message_delta", delta: { stop_reason: stop, stop_sequence: null }, usage });
+const STOP = sse({ type: "message_stop" });
+
+/** A reply without a stream as the events of a stream: each text in two parts. */
+function stream(reply: { content?: any[]; stop_reason?: unknown; usage?: unknown }): string {
+  const blocks = (reply.content ?? []).map((block, index) => {
+    const split = block.type === "text" && typeof block.text === "string";
+    const half = split ? Math.ceil(block.text.length / 2) : 0;
+    const parts = split
+      ? [{ type: "text_delta", text: block.text.slice(0, half) }, { type: "text_delta", text: block.text.slice(half) }]
+      : block.type === "thinking" ? [{ type: "thinking_delta", thinking: "hidden" }, { type: "signature_delta", signature: "s" }] : [];
+    const start = split ? { ...block, text: "" } : block.type === "thinking" ? { type: "thinking", thinking: "" } : block;
+    return `${opened(index, start)}${parts.map((part) => delta(index, part)).join("")}${sse({ type: "content_block_stop", index })}`;
+  });
+  return `${started(reply.usage)}${blocks.join("")}${closing(reply.stop_reason)}${STOP}`;
+}
+
+const anthropic = (fetchImpl: typeof fetch, options: { level?: string; timeoutMs?: number } = {}) =>
+  callSource({ source: source(["anthropic-messages"]), model: "model-a", level: options.level ?? "default", system: SYSTEM, user: USER, timeoutMs: options.timeoutMs }, fetchImpl);
+
+/** A reply of status 200 whose body arrives in these chunks and then breaks off, when an error is given. */
+const arriving = (chunks: string[], end?: Error) =>
+  vi.fn(async () => {
+    let next = 0;
+    return new Response(new ReadableStream({
+      pull: (body) => {
+        if (next < chunks.length) return body.enqueue(new TextEncoder().encode(chunks[next++]));
+        if (end) return body.error(end);
+        body.close();
+      },
+    }));
+  }) as unknown as typeof fetch;
+
+describe("the stream of an answer", () => {
+  it("gives the text of all blocks and the token counts of both events, and leaves the rest out", async () => {
+    const events = [
+      started({ input_tokens: 100, cache_creation_input_tokens: 20, cache_read_input_tokens: 3, output_tokens: 1 }),
+      opened(0, { type: "thinking", thinking: "" }),
+      delta(0, { type: "thinking_delta", thinking: "hidden" }),
+      delta(0, { type: "signature_delta", signature: "s" }),
+      sse({ type: "ping" }),
+      opened(1, { type: "text", text: "" }),
+      delta(1, { type: "text_delta", text: "answer " }),
+      sse({ type: "a_new_event", anything: 1 }),
+      delta(1, { type: "text_delta", text: "words\nwith a second line, " }),
+      opened(2, { type: "text", text: "and " }),
+      delta(2, { type: "text_delta", text: "a second block é😀" }),
+      closing("end_turn", { input_tokens: null, cache_read_input_tokens: null, output_tokens: 50, output_tokens_details: { thinking_tokens: 40 } }),
+      STOP,
+      "data: [DONE]\n\n",
+    ].join("").replace(/\n/g, "\r\n");
+    await expect(anthropic(replying(events))).resolves.toStrictEqual({
+      text: "answer words\nwith a second line, and a second block é😀",
+      tokens: { in: 123, out: 50, thinking: 40 },
+    });
+  });
+
+  const text = (t: unknown) => [{ type: "text", text: t }];
+  const usage = { input_tokens: 100, cache_creation_input_tokens: 20, cache_read_input_tokens: 3, output_tokens: 50, output_tokens_details: { thinking_tokens: 40 } };
+  it.each<[string, Parameters<typeof stream>[0]]>([
+    ["an answer", REPLIES["anthropic-messages"] as Parameters<typeof stream>[0]],
+    ["an answer with all counts", { stop_reason: "end_turn", content: text(ANSWER), usage }],
+    ["counts that cannot be read", { stop_reason: "end_turn", content: text(ANSWER), usage: { input_tokens: 7, cache_creation_input_tokens: null, output_tokens: "many" } }],
+    ["a cached part that cannot be read", { stop_reason: "end_turn", content: text(ANSWER), usage: { input_tokens: 7, cache_read_input_tokens: "many", output_tokens: 2 } }],
+    ["a cut answer", { stop_reason: "max_tokens", content: text(ANSWER), usage }],
+    ["a cut answer without text", { stop_reason: "max_tokens", content: [], usage }],
+    ["a full context", { stop_reason: "model_context_window_exceeded", content: text(ANSWER) }],
+    ["a refusal", { stop_reason: "refusal", content: text(ANSWER), usage }],
+    ["an empty reply", { stop_reason: "end_turn", content: text(" \n ") }],
+    ["a text that is a number", { stop_reason: "end_turn", content: text(7) }],
+    ["a text that is an object", { stop_reason: "end_turn", content: text({ x: ANSWER }) }],
+    ["a text that is null", { stop_reason: "end_turn", content: text(null) }],
+    ["a block without text", { stop_reason: "end_turn", content: [{ type: "text" }] }],
+    ["a good block and a bad one", { stop_reason: "end_turn", content: [...text(ANSWER), ...text(7)] }],
+    ["a cut answer with a bad text", { stop_reason: "max_tokens", content: text(7) }],
+    ["a refusal without text", { stop_reason: "refusal", content: [{ type: "text" }] }],
+  ])("gives the same result as the reply without a stream for %s", async (_name, reply) => {
+    const outcome = (body: unknown) =>
+      anthropic(replying(body)).then((answer) => answer, (e: SourceCallError) => [e.kind, e.status, e.waitMs, e.tokens]);
+    const plain = await outcome(reply);
+    await expect(outcome(stream(reply))).resolves.toStrictEqual(plain);
+  });
+
+  it("takes no answer from a later part that is not a string", async () => {
+    const events = `${started()}${opened(0, { type: "text", text: ANSWER })}${delta(0, { type: "text_delta", text: 7 })}${closing("end_turn")}${STOP}`;
+    await expect(failure(anthropic(replying(events)))).resolves.toEqual(["unknown", 200, 0]);
+  });
+});
+
+/** Half an answer and then the event that ends it with an error. */
+const HALF = `${started()}${opened(0, { type: "text", text: "" })}${delta(0, { type: "text_delta", text: ANSWER })}`;
+const failing = (event: unknown) => `${HALF}event: error\ndata: ${JSON.stringify(event)}\n\n`;
+/** The reset time of a rate limit, which a good reply names too. */
+const RESET_HEADERS = { "anthropic-ratelimit-requests-reset": "2999-01-01T00:00:00Z", "anthropic-ratelimit-tokens-reset": "2999-01-01T00:00:00Z" };
+
+describe("an error event in a stream", () => {
+  const event = (type: string | undefined, message: string) => ({ type: "error", error: { type, message: `${message}: ${KEY} ${SYSTEM} ${USER} ${ANSWER} ${BASE}` } });
+  const REFUSED_LEVEL = "output_config.effort: Input should be 'low', 'medium' or 'high'";
+
+  it.each<[string, number, string, string, string, number]>([
+    ["overloaded", 529, "overloaded_error", "Overloaded", "overloaded", 0],
+    ["an overload that says when it resets", 529, "overloaded_error", "Overloaded (reset after 30s)", "overloaded", 30_000],
+    ["an api error", 500, "api_error", "Internal server error", "server_error", 0],
+    ["a used-up credit", 400, "invalid_request_error", "Your credit balance is too low", "quota_exhausted", 0],
+    ["a refused key", 401, "authentication_error", "invalid x-api-key", "auth", 0],
+    ["a billing fault", 402, "billing_error", "payment is needed", "quota_exhausted", 0],
+    ["no permission", 403, "permission_error", "not allowed", "auth", 0],
+    ["an unknown model", 404, "not_found_error", "no such model", "bad_request", 0],
+    ["a request that is too large", 413, "request_too_large", "request exceeds the size", "bad_request", 0],
+    ["a rate limit", 429, "rate_limit_error", "slow down", "rate_limit", 0],
+    ["a rate limit that says when it resets", 429, "rate_limit_error", "slow down (reset after 30s)", "rate_limit", 30_000],
+    ["a time limit of the provider", 504, "timeout_error", "timed out", "server_error", 0],
+  ])("is %s, as the reply with that status", async (_name, status, type, message, kind, waitMs) => {
+    const body = event(type, message);
+    const same = await failure(anthropic(replying(body, status)));
+    expect(same).toEqual([kind, status, waitMs]);
+    await expect(failure(anthropic(replying(failing(body), 200, RESET_HEADERS)))).resolves.toEqual(same);
+  });
+
+  it("names a refused level as the reply with that status does", async () => {
+    const body = event("invalid_request_error", REFUSED_LEVEL);
+    await expect(failure(anthropic(replying(failing(body), 200), { level: "max" }))).resolves.toEqual(["level_refused", 400, 0]);
+  });
+
+  it.each([
+    ["a router text and no type", undefined, "[fake-router/model] [401]: Unauthorized", "auth"],
+    ["a type that is not known and a used-up credit", "a_new_error", "Your credit balance is too low", "quota_exhausted"],
+    ["a type that is not known", "a_new_error", "something broke", "server_error"],
+  ])("is a 500 for %s", async (_name, type, message, kind) => {
+    await expect(failure(anthropic(replying(failing(event(type, message)))))).resolves.toEqual([kind, 500, 0]);
+  });
+
+  it("is read also when nothing came before it", async () => {
+    await expect(failure(anthropic(replying(`event: error\ndata: ${JSON.stringify(event("overloaded_error", "Overloaded"))}\n\n`)))).resolves.toEqual(["overloaded", 529, 0]);
+  });
+});
+
+describe("a stream that ends too early", () => {
+  const whole = stream({ stop_reason: "end_turn", content: [{ type: "text", text: ANSWER }] });
+
+  it.each([
+    ["after half a text", HALF],
+    ["in the middle of a data line", `${HALF}data: {"type":"content_block_delta","index":0,"delta":{"type":"text_del`],
+    ["after the stop reason", `${HALF}${closing("end_turn")}`],
+  ])("is a network fault %s, never an answer", async (_name, events) => {
+    await expect(failure(anthropic(replying(events)))).resolves.toEqual(["network", 200, 0]);
+  });
+
+  it("is a whole answer when only the last newlines are missing", async () => {
+    await expect(anthropic(replying(whole.trimEnd()))).resolves.toMatchObject({ text: ANSWER });
+  });
+
+  it.each([
+    ["a bad line in the middle", `${HALF}data: {"type":\n\n${closing("end_turn")}${STOP}`],
+    ["a bad line that ends with a newline", `${HALF}data: {"type":\n`],
+    ["no start event", `${opened(0, { type: "text", text: ANSWER })}${closing("end_turn")}${STOP}`],
+    ["data lines that are no stream", `data: ${JSON.stringify(REPLIES["anthropic-messages"])}\ndata: {}\ndata: [DONE]\n\n`],
+  ])("is unparseable with %s", async (_name, events) => {
+    await expect(failure(anthropic(replying(events)))).resolves.toEqual(["unparseable", 200, 0]);
+  });
+
+  it("is a network fault when the connection breaks in the middle", async () => {
+    const broken = new TypeError("terminated", { cause: Object.assign(new Error(`other side closed ${BASE} ${ANSWER}`), { code: "UND_ERR_SOCKET" }) });
+    await expect(failure(anthropic(arriving([HALF], broken)))).resolves.toEqual(["network", 200, 0]);
+  });
+
+  it("is a time limit when the headers came and then nothing more does", async () => {
+    const silent = vi.fn(async (_url: unknown, init?: RequestInit) =>
+      new Response(new ReadableStream({
+        start: (body) => {
+          body.enqueue(new TextEncoder().encode(HALF));
+          init!.signal!.addEventListener("abort", () => body.error(init!.signal!.reason));
+        },
+      }))) as unknown as typeof fetch;
+    await expect(failure(anthropic(silent, { timeoutMs: 100 }))).resolves.toEqual(["timeout", 200, 0]);
   });
 });
