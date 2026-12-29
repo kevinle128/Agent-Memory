@@ -47,6 +47,13 @@ export function splitSteps(skill: string): { text: string; steps: string[] } {
   return { text: marked.join("\n"), steps };
 }
 
+/** The text of a skill that a read printed: the result of the call without the header and the line numbers of the tool. */
+export function readText(tool: string, result: string): string {
+  // shortcut: a shell read keeps the header of its tool output, so its length is an upper bound.
+  if (tool !== "Read" && tool !== "read_file") return result.trim();
+  return result.replace(/^Showing lines .*\n/, "").replace(/^\s*\d+(\t|→|: )/gm, "").trim();
+}
+
 const isBody = (item: SessionItem) => item.type === "user_message" && item.text.trimStart().startsWith(SKILL_BODY_PREFIX);
 
 /**

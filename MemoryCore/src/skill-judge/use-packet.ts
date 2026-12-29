@@ -1,0 +1,163 @@
+/**
+ * The packet of one stored use: the text of the skill and the history of its task. The text of a body is read from the
+ * rows of its turn, or from the Langfuse of the team when the rows are gone. No error here quotes a session.
+ */
+
+import { LangfuseError, listCalls, readCall, type LangfuseConnection, type RawCall } from "../device-capture/langfuse-client.js";
+import { turnTraceId } from "../device-capture/langfuse-trace.js";
+import { asRecord, jsonOf, parseJson, readHttp } from "../device-capture/parse.js";
+import { skillBodyParts, skillBodyText, skillTextSha, type SkillLoad } from "../device-capture/skill-loads.js";
+import type { CaptureRow, StoredSkillLoad, TurnRecord } from "../device-capture/store.js";
+import type { SessionItem } from "../skill-suggestions/worker.js";
+import { NoLoadLine, packet, readText, type PacketMeta } from "./packet.js";
+
+export interface UsePacketInput {
+  use: StoredSkillLoad;
+  /** The items of the task of the use, in order. */
+  items: readonly SessionItem[];
+  /** The loads of the same task, the use among them or not. */
+  loads: readonly StoredSkillLoad[];
+  rowsForTurn: (turn: TurnRecord) => Promise<CaptureRow[]>;
+  /** The Langfuse of the team of the use; null when the team has none. */
+  langfuse: LangfuseConnection | null;
+}
+
+export type UsePacket =
+  /** `loadOfBody` leads from the id of each body item to the item key of its load. */
+  | { state: "packet"; text: string; meta: Omit<PacketMeta, "id">; loadOfBody: Record<string, string> }
+  | { state: "unjudgeable"; reason: "no_skill_text" | "no_load_line" }
+  | { state: "wait"; reason: "langfuse_unreachable" | "langfuse_keys_refused" | "langfuse_not_connected" };
+
+type Unmade = Exclude<UsePacket, { state: "packet" }>;
+
+const NO_TEXT: Unmade = { state: "unjudgeable", reason: "no_skill_text" };
+const NO_LINE: Unmade = { state: "unjudgeable", reason: "no_load_line" };
+/** A call starts at its first row, shortly before the request that names the time of a load. */
+const BEFORE_LOAD_MS = 24 * 60 * 60_000;
+/** A team admin chooses the address: a server that always names a next page must not hold the read. */
+const MAX_PAGES = 20;
+
+const streamOf = (turn: TurnRecord) => `${turn.deviceId}/${turn.streamId}`;
+const keyOf = ({ turn, load }: StoredSkillLoad) => `${streamOf(turn)}/${load.itemKey}`;
+/** The second skill of one shell command has the key of its call and a number. */
+const callKeyOf = (l: StoredSkillLoad) => keyOf(l).replace(/#\d+$/, "");
+/** The row number of an item; NaN for an item that came from no row. */
+const rowOf = (item: SessionItem) => Number(/\/s(\d+)$/.exec(item.call)?.[1]);
+
+/** The one body part of these requests that is the text of the load; none when the parts that fit differ. */
+function partOf(requests: unknown[], load: SkillLoad): string | undefined {
+  const fits = requests
+    .flatMap((r) => {
+      const messages = asRecord(r).messages;
+      return Array.isArray(messages) ? skillBodyParts(messages) : [];
+    })
+    .filter((p) => skillTextSha(skillBodyText(p.text)) === load.sha256 && (!load.callId || p.resultIds.includes(load.callId)));
+  const texts = new Set(fits.map((p) => p.text));
+  return texts.size === 1 ? fits[0]!.text : undefined;
+}
+
+/** The requests in the rows of a turn at the time of the load, without those of a subagent. */
+function requestsOfRows(rows: CaptureRow[], at: number): unknown[] {
+  return rows.flatMap((r) => {
+    if (r.kind !== "req" || !r.raw || r.t !== at) return [];
+    const http = readHttp(Buffer.from(r.raw, "base64"));
+    const body = http && !http.headers["x-claude-code-agent-id"] ? jsonOf(http) : null;
+    // A row whose request cannot be read counts as gone.
+    return body ? [body] : [];
+  });
+}
+
+/** The requests of the calls that ran in the turn at the time of the load. A call that the export cut gives none. */
+async function requestsOfLangfuse(cfg: LangfuseConnection, turn: TurnRecord, at: number): Promise<unknown[]> {
+  const traceId = turnTraceId(turn);
+  const calls: RawCall[] = [];
+  let cursor: string | null = null;
+  let pages = 0;
+  do {
+    if (pages++ === MAX_PAGES) throw new LangfuseError("LANGFUSE_UNREACHABLE", "too many pages of calls");
+    const page: Awaited<ReturnType<typeof listCalls>> = await listCalls(cfg, {
+      sessionId: turn.sessionId, userId: turn.userId, traceId, fromStartTime: new Date(at - BEFORE_LOAD_MS).toISOString(), ...(cursor && { cursor }),
+    });
+    calls.push(...page.calls);
+    cursor = page.cursor;
+  } while (cursor);
+  const requests: unknown[] = [];
+  for (const c of calls.filter((c) => Date.parse(c.started_at) <= at && at <= Date.parse(c.ended_at))) {
+    const call = await readCall(cfg, { traceId, id: c.id });
+    if (call && !call.cut) requests.push(parseJson(call.request));
+  }
+  return requests;
+}
+
+async function bodyOf({ turn, load }: StoredSkillLoad, input: UsePacketInput): Promise<string | Unmade> {
+  // Rows that are gone or cannot be opened are the same here: Langfuse has the turn or nothing has.
+  const rows = await input.rowsForTurn(turn).catch(() => []);
+  let requests = requestsOfRows(rows, load.ts);
+  if (requests.length === 0) {
+    if (!input.langfuse) return { state: "wait", reason: "langfuse_not_connected" };
+    try {
+      requests = await requestsOfLangfuse(input.langfuse, turn, load.ts);
+    } catch (e) {
+      if (!(e instanceof LangfuseError)) throw e;
+      return { state: "wait", reason: e.code === "LANGFUSE_KEYS_REFUSED" ? "langfuse_keys_refused" : "langfuse_unreachable" };
+    }
+  }
+  return partOf(requests, load) ?? NO_TEXT;
+}
+
+/** The order of the loads: their time, then the row and the place in it, which two bodies of one request differ in. */
+function inOrder(a: SkillLoad, b: SkillLoad): number {
+  return a.ts - b.ts || a.itemKey.localeCompare(b.itemKey, "en", { numeric: true });
+}
+
+/** After its call; without a call, after the last item of its row or an earlier one, in its stream or in time. */
+function placeOf(items: SessionItem[], of: StoredSkillLoad): number {
+  if (of.load.callId) {
+    const call = items.findIndex((i) => i.key === keyOf(of));
+    return call < 0 ? -1 : call + 1;
+  }
+  const stream = `${streamOf(of.turn)}/`;
+  const row = Number(/^s(\d+)\./.exec(of.load.itemKey)?.[1]);
+  return items.findLastIndex((i) => (i.key.startsWith(stream) ? rowOf(i) <= row : i.ts <= of.load.ts)) + 1;
+}
+
+export async function buildUsePacket(input: UsePacketInput): Promise<UsePacket> {
+  const { use } = input;
+  let text = "";
+  // The line that shows the load: its call, or the body of a slash command, which has no call.
+  let line = callKeyOf(use);
+  if (use.load.how === "read") {
+    const call = input.items.find((i) => i.key === line);
+    if (call?.type !== "tool_call") return NO_LINE;
+    text = readText(call.name, call.result ?? "");
+    if (!text) return NO_TEXT;
+  } else if (use.load.how === "skill_call") return NO_TEXT;
+
+  const items = [...input.items];
+  const loadOfBody: Record<string, string> = {};
+  const bodies = new Map([use, ...input.loads].filter((l) => l.load.how === "body").map((l) => [keyOf(l), l]));
+  for (const [key, of] of [...bodies].sort(([, a], [, b]) => inOrder(a.load, b.load))) {
+    const part = await bodyOf(of, input);
+    if (typeof part !== "string") return part;
+    const id = `${streamOf(of.turn)}/body.${of.load.itemKey}`;
+    if (key === keyOf(use)) {
+      text = skillBodyText(part);
+      if (!use.load.callId) line = id;
+    }
+    const at = placeOf(items, of);
+    if (at < 0) continue;
+    const row = `${streamOf(of.turn)}/${of.load.itemKey.split(".")[0]}`;
+    items.splice(at, 0, { id, key: id, call: row, ts: of.load.ts, type: "user_message", text: part });
+    loadOfBody[id] = key;
+  }
+  if (!text) return NO_TEXT;
+
+  try {
+    // A row number is unique in its stream only, so the packet names each item by its key.
+    const made = packet({ skill: use.load.name, text, items: items.map((i) => ({ ...i, id: i.key })), load: line });
+    return { state: "packet", ...made, loadOfBody };
+  } catch (e) {
+    if (e instanceof NoLoadLine) return NO_LINE;
+    throw e;
+  }
+}

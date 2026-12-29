@@ -6,10 +6,10 @@
 
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { agyUserMessage, codexUserMessage, extractContentText, extractCurrentTurnUserMessage, isAgySystemNotice, SKILL_BODY_PREFIX } from "./l0-extract.js";
+import { agyUserMessage, codexUserMessage, extractContentText, extractCurrentTurnUserMessage, isAgySystemNotice } from "./l0-extract.js";
 import { groupByExchange } from "./langfuse-trace.js";
 import { asArray, asRecord, codexAuxiliary, jsonOf, parseJson, pathOf, readHttp, sseEvents, str, wsMessagesRaw } from "./parse.js";
-import { findSkillLoads, type SkillBodyPart, type SkillLoad } from "./skill-loads.js";
+import { findSkillLoads, skillBodyParts, type SkillBodyPart, type SkillLoad } from "./skill-loads.js";
 import type { CaptureRow } from "./store.js";
 
 export type TimelineTool = "claude" | "codex" | "agy";
@@ -159,15 +159,7 @@ function claudeExchange(c: Collector, group: CaptureRow[], ctx: TimelineContext)
   const slice = all.slice(all.findLastIndex((m) => asRecord(m).role === "assistant") + 1);
   const results = slice.flatMap((m) => (asRecord(m).role === "user" ? asArray(asRecord(m).content) : [])).map(asRecord).filter((b) => b.type === "tool_result");
   // The message rules drop a skill body, which the human did not type, so it is read here.
-  const resultIds: string[] = [];
-  slice.forEach((m, i) => {
-    if (asRecord(m).role !== "user") return;
-    asArray(asRecord(m).content).map(asRecord).forEach((b, k) => {
-      if (b.type === "tool_result") resultIds.push(str(b.tool_use_id));
-      const text = b.type === "text" ? str(b.text).trimStart() : "";
-      if (text.startsWith(SKILL_BODY_PREFIX)) c.bodies.push({ at: `${all.length - slice.length + i}.${k}`, seq: reqRow.seq, ts: reqRow.t, text, resultIds: [...resultIds] });
-    });
-  });
+  for (const part of skillBodyParts(all)) c.bodies.push({ ...part, seq: reqRow.seq, ts: reqRow.t });
   const user = extractCurrentTurnUserMessage(slice, ctx.injected);
   // Without the class header, a prompt with no human text and no tool result is an internal one of the tool (suggestion mode).
   // A main request keeps its reply even then: an agent message or an attachment can be all the prompt holds.

@@ -17,7 +17,7 @@ describe("the packet of a use", () => {
   });
 
   it("has the fixtures of all cases", () => {
-    expect(names).toHaveLength(9);
+    expect(names).toHaveLength(10);
   });
 
   it("refuses a use whose load has no history line", () => {
