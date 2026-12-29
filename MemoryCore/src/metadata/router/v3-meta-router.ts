@@ -29,7 +29,7 @@ import {
 import { extractInstanceId } from "./instance.js";
 import { resolvePagination } from "./pagination.js";
 import { resolveUserId } from "../service/resolve-user-id.js";
-import type { AgentFilter, TaskFilter, ParticipationLogFilter } from "../types.js";
+import { SKILL_MODEL_SETTINGS, type AgentFilter, type TaskFilter, type ParticipationLogFilter } from "../types.js";
 import * as S from "./v3-meta-schemas.js";
 import {
   createMetaApiTraceContext,
@@ -553,15 +553,17 @@ const routeTable: Record<string, Handler> = {
     return s.deleteDecisionProvider();
   }),
 
-  // The model that judges skill uses, one setting for the instance (System Admin).
-  [`${V3_PREFIX}/skill-judge/get`]: bind(S.skillJudgeGetSchema, async (_d, c, s) => {
-    s.assertCanManageUsers(c);
-    return s.getSkillJudgeSetting();
-  }),
-  [`${V3_PREFIX}/skill-judge/update`]: bind(S.skillJudgeUpdateSchema, async (d, c, s) => {
-    s.assertCanManageUsers(c);
-    return s.updateSkillJudgeSetting(d);
-  }),
+  // The model of each step that calls a model source, one setting for the instance (System Admin).
+  ...Object.fromEntries(SKILL_MODEL_SETTINGS.flatMap((name) => [
+    [`${S.skillModelPath(name)}/get`, bind(S.skillModelGetSchema, async (_d, c, s) => {
+      s.assertCanManageUsers(c);
+      return s.getSkillModelSetting(name);
+    })],
+    [`${S.skillModelPath(name)}/update`, bind(S.skillModelUpdateSchema, async (d, c, s) => {
+      s.assertCanManageUsers(c);
+      return s.updateSkillModelSetting(name, d);
+    })],
+  ])),
   [`${V3_PREFIX}/skill-judge/toggle`]: bind(S.skillJudgeToggleSchema, async (d, c, s) => {
     s.assertCanManageUsers(c);
     return s.toggleSkillJudge(d.enabled);

@@ -15,8 +15,8 @@ import { embed, findSimilar, groupTask, judgeCandidates, namesSomething, PAIR_QU
 import { judgeWith, type Judge } from "./judge.js";
 import { ask, CallError, failureReason, providerGuard, WaitError, type Guard, type Model, type Provider } from "./model.js";
 import { childAgents } from "./parent-links.js";
-import { NAME_PROMPT, SPLIT_PROMPT, SUMMARY_PROMPT } from "./prompts.js";
-import { historyLines, runsOf, splitHistory, type Line, type Split } from "./split.js";
+import { NAME_PROMPT, SUMMARY_PROMPT } from "./prompts.js";
+import { historyLines, runsOf, splitHistory, splitPrompt, type Line, type Split } from "./split.js";
 import { SAME_KIND, type NewTask, type SkillSuggestionStore, type StepRecord, type Task } from "./store.js";
 import { summarizeTask } from "./summary.js";
 import { MIN_MODEL_CALLS, modelCalls, type DueSession } from "./worker.js";
@@ -32,7 +32,6 @@ const SETTLED = new Set(["passed", "stopped", "failed"]);
 
 const version = (prompt: string) => createHash("sha256").update(prompt).digest("hex").slice(0, 12);
 const PAIR_VERSION = version(PAIR_QUESTION(0));
-const SPLIT_VERSION = version(SPLIT_PROMPT);
 
 const key = (line: Line) => line.item.key;
 /** The item keys and the text of a history: a split is kept for this history only. */
@@ -40,7 +39,8 @@ const digestOf = (lines: readonly Line[]) => createHash("sha256").update(JSON.st
 
 export interface StepDeps {
   store: SkillSuggestionStore;
-  model: () => Model;
+  /** The model that splits, summarises and names; its setting is read for each call. */
+  model: () => Model | Promise<Model>;
   /** Null while no embedding provider is configured and on. */
   embedding: () => Promise<Embedder | null>;
   /** The decision provider: its settings, the audit of each answer, and the fetch it calls. */
@@ -79,7 +79,10 @@ function linesOf(task: Task, lines: readonly Line[]): Line[] {
 export async function currentModels(deps: Pick<StepDeps, "model" | "embedding" | "decision">): Promise<Record<Provider, string | null>> {
   const name = async (read: () => Promise<string | undefined>) => read().then((n) => n || null, () => null);
   return {
-    model: await name(async () => deps.model().llm?.modelName),
+    model: await name(async () => {
+      const model = await deps.model();
+      return model.choice ?? model.llm?.modelName;
+    }),
     jev: await name(async () => (await deps.decision.loadConfig())?.model),
     embedding: await name(async () => (await deps.embedding())?.model),
   };
@@ -103,7 +106,7 @@ class Run {
       teamId: () => this.teamId,
       now: deps.now,
       test: {
-        model: () => ask(deps.model(), "test", { prompt: "answer OK", timeoutMs: 45_000 }),
+        model: async () => ask(await deps.model(), "test", { prompt: "answer OK", timeoutMs: 45_000 }),
         jev: () => ping("skill-suggestion-test/v1", { text: "OK" }, [{ id: "test", instructions: "Is 2 greater than 1?", evidence: {} }]),
         embedding: () => embed(deps.embedding, ["ok"]),
       },
@@ -111,8 +114,10 @@ class Run {
     this.judge = (...args) => this.guard("judge", () => judge(...args));
   }
 
-  model(): Model {
-    return { ...this.deps.model(), guard: this.guard };
+  /** The model for the calls of the team whose work the run does now. */
+  async model(): Promise<Model> {
+    const { userId, sessionId } = this.session;
+    return { ...(await this.deps.model()), guard: this.guard, owner: { userId, sessionId, llmCall: { teamId: this.teamId } } };
   }
 
   record(status: StepRecord["status"], reason: string, model = "", prompt = ""): StepRecord {
@@ -140,7 +145,7 @@ class Run {
 
       step = SUMMARY;
       if (!settled(SUMMARY)) {
-        const model = this.model();
+        const model = await this.model();
         by = { model: model.llm?.modelName ?? "", prompt: SUMMARY_PROMPT };
         const out = await summarizeTask(model, own, session.current);
         if (!out || !session.current()) return;
@@ -190,7 +195,7 @@ class Run {
       // A group is checked again while one of its tasks has no result: a task can join after the check.
       const group = store.groupOf(taskId);
       if (!group || store.members(group).every((m) => SETTLED.has(store.step(m.taskId, CHECK)?.status ?? ""))) return;
-      const model = this.model();
+      const model = await this.model();
       by.model = model.llm?.modelName ?? "";
       const record = (status: "passed" | "stopped" | "waiting", reason: string) => this.record(status, reason, by.model, NAME_PROMPT);
       const deps = { store, model, judge: this.judge, catalog: this.deps.catalog, record, taskId, kept: this.kept };
@@ -219,16 +224,18 @@ export function skillSuggestionSteps(deps: StepDeps): (session: DueSession) => P
     for (const { teamId, lines } of teams) {
       if (!session.current()) return;
       const splitBefore = !session.fresh && store.taskCount(teamId, userId, sessionId) > 0;
-      const work = store.openWork(session, teamId, digestOf(lines), SPLIT_VERSION, splitBefore);
+      const prompt = splitPrompt();
+      const splitVersion = version(prompt);
+      const work = store.openWork(session, teamId, digestOf(lines), splitVersion, splitBefore);
       if (work.stored) continue;
       run.teamId = teamId;
-      const model = run.model();
+      const model = await run.model();
       const split = await splitHistory(model, lines, session.current, {
         get: (index) => work.windows[index] ?? undefined,
-        put: (index, window) => store.keepWindow(session, teamId, SPLIT_VERSION, index, window),
+        put: (index, window) => store.keepWindow(session, teamId, splitVersion, index, window),
       });
       if (!split || !session.current()) return;
-      splits.push({ teamId, tasks: newTasks(split, lines, run.record("passed", "", model.llm?.modelName ?? "", SPLIT_PROMPT)) });
+      splits.push({ teamId, tasks: newTasks(split, lines, run.record("passed", "", model.llm?.modelName ?? "", prompt)) });
     }
     if ((splits.length || session.fresh) && !store.storeSplits(session, splits, deps.now())) return;
 

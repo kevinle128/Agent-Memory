@@ -398,14 +398,14 @@ export class SkillSuggestionStore {
     return r && { step: r.step, reason: r.reason, nextAt: Number(r.next_at) };
   }
 
-  /** A stop that is already there keeps its step, reason and start, and gets the new time of its next test. */
-  stopProvider(provider: Provider, step: Step, reason: string, at: number, nextAt: number): void {
+  /** A stop that is already there keeps its step, its start and, unless `newReason`, its reason, and gets the new time of its next test. */
+  stopProvider(provider: Provider, step: Step, reason: string, at: number, nextAt: number, newReason = false): void {
     this.db
       .prepare(`INSERT INTO skill_suggestion_providers (provider, step, reason, since, next_at) VALUES (?, ?, ?, ?, ?)
         ON CONFLICT (provider) DO UPDATE SET step = CASE WHEN next_at IS NULL THEN excluded.step ELSE step END,
-          reason = CASE WHEN next_at IS NULL THEN excluded.reason ELSE reason END,
+          reason = CASE WHEN next_at IS NULL OR ? THEN excluded.reason ELSE reason END,
           since = CASE WHEN next_at IS NULL THEN excluded.since ELSE since END, next_at = excluded.next_at`)
-      .run(provider, step, reason, at, nextAt);
+      .run(provider, step, reason, at, nextAt, newReason ? 1 : 0);
   }
 
   /** A good answer of a provider: it ends its stop. */

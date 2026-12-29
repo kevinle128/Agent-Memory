@@ -1,6 +1,6 @@
 /**
- * What a started Core gives to the task analysis switch of a team: the search of the server, the server model and the stops
- * of the search. Read over HTTP, as the web reads it.
+ * What a started Core gives to the task analysis switch of a team: the search of the server, the model that splits and the
+ * stops of the search. Read over HTTP, as the web reads it.
  */
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { AddressInfo } from "node:net";
@@ -33,7 +33,8 @@ describe("the task analysis switch on a started gateway", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  async function read(searchOn: boolean, during: (gateway: TdaiGateway) => void = () => {}, provider: "openai" | "proxy" = "openai") {
+  /** `split` saves a source and the setting of the model that splits, as its update route does. */
+  async function read(searchOn: boolean, during: (gateway: TdaiGateway) => void = () => {}, split = false) {
     const dbDir = path.join(dir, "metadata", "tdai_metadata_default");
     mkdirSync(dbDir, { recursive: true });
     const seed = new SqliteMetadataStore(path.join(dbDir, "metadata.db"));
@@ -41,6 +42,18 @@ describe("the task analysis switch on a started gateway", () => {
     const owner = await seed.createUser({ auth_provider: "local", external_id: "o", username: "owner", user_type: "system_admin" });
     const team = await seed.createTeam({ name: "t", owner_user_id: owner.user_id });
     const key = (await seed.getDefaultUserKey(owner.user_id))!.key_value;
+    if (split) {
+      const seen = "2026-01-01T00:00:00.000Z";
+      const source = await seed.createInstanceUpstreamGroup({
+        group_type: "custom", name: "api-a", mode: "custom_unified", base_url: "https://models.example.com", api_key: "test-key", enabled: true,
+        source_name: "api-a", source_provider: "other", source_formats: ["anthropic-messages"], source_agents: [], source_enabled: true,
+        source_models: [{ id: "split-model", display_name: "split-model", enabled: true, available: true, first_seen_at: seen, last_seen_at: seen }],
+      } as never);
+      await seed.upsertConfigParam({
+        scope: "global", user_id: null, module: "skill_split", param_name: "setting", description: "d",
+        param_value: JSON.stringify({ enabled: true, source_group_id: source.group_id, model: "split-model", thinking: "medium" }),
+      });
+    }
     await seed.close();
 
     const gateway = new TdaiGateway({
@@ -49,7 +62,7 @@ describe("the task analysis switch on a started gateway", () => {
       server: { port: 0, host: "127.0.0.1" },
       data: { baseDir: dir },
       llm: { baseUrl: "http://127.0.0.1:9/v1", apiKey: "test-key", model: "server-model", provider: "openai" },
-      memory: parseConfig({ llm: { enabled: true, baseUrl: "http://127.0.0.1:9/v1", apiKey: "test-key", model: "server-model", provider }, skillSuggestions: { enabled: searchOn } }),
+      memory: parseConfig({ llm: { enabled: true, baseUrl: "http://127.0.0.1:9/v1", apiKey: "test-key", model: "server-model", provider: "openai" }, skillSuggestions: { enabled: searchOn } }),
     });
     await gateway.start();
     try {
@@ -69,13 +82,13 @@ describe("the task analysis switch on a started gateway", () => {
   it("answers without the database of the search, and says that the search is off", async () => {
     expect(await read(false)).toMatchObject({
       enabled: false, server_enabled: false,
-      models: { model: { state: "ready", stop: null }, jev: { state: "missing" }, embedding: { state: "missing" }, judge: { state: "missing" } },
+      // The server has a model of its own, and it does not count.
+      models: { model: { state: "missing", stop: null }, jev: { state: "missing" }, embedding: { state: "missing" }, judge: { state: "missing" } },
     });
   }, 60_000);
 
-  it("answers that the server model is missing when the server cannot build it", async () => {
-    // A proxy provider without the key that it needs.
-    expect(await read(false, () => {}, "proxy")).toMatchObject({ models: { model: { state: "missing", stop: null } } });
+  it("answers that the model that splits is ready once its setting is saved", async () => {
+    expect(await read(false, () => {}, true)).toMatchObject({ models: { model: { state: "ready", stop: null } } });
   }, 60_000);
 
   it("says that the search is on, and shows the stops that the search stored", async () => {
@@ -85,11 +98,11 @@ describe("the task analysis switch on a started gateway", () => {
     stops.stopProvider("model", "split", "provider_quota status=429 provider=openai step=split", 1_000, 2_000);
     const data = await read(true, (gateway) => {
       (gateway as unknown as { skillReader: { store: SkillSuggestionStore } }).skillReader = { store: stops };
-    });
+    }, true);
     db.close();
     expect(data).toMatchObject({
       server_enabled: true,
-      models: { model: { state: "stopped", stop: { step: "split", model: "server-model", reason: "provider_quota", next_at: new Date(2_000).toISOString() } } },
+      models: { model: { state: "stopped", stop: { step: "split", model: "split-model", reason: "provider_quota", next_at: new Date(2_000).toISOString() } } },
     });
   }, 60_000);
 });

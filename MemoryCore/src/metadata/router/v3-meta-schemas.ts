@@ -6,6 +6,7 @@
  */
 import { z } from "zod";
 import { paginationInputSchema } from "./pagination.js";
+import { SKILL_MODEL_SETTINGS, type SkillModelName } from "../types.js";
 
 // ── 枚举 ──
 const assetType = z.enum(["skill", "llm_wiki", "code_graph", "chat_memory"]);
@@ -783,14 +784,16 @@ export const upstreamDecisionToggleSchema = z.object({
 });
 export const upstreamDecisionDeleteSchema = z.object({}).catchall(z.unknown());
 
-// ── Skill judge ──
+// ── Models of the steps: one get and one update route for each setting ──
 
-export const skillJudgeGetSchema = z.object({}).catchall(z.unknown());
-export const skillJudgeUpdateSchema = z.object({
+export const skillModelGetSchema = z.object({}).catchall(z.unknown());
+export const skillModelUpdateSchema = z.object({
   source_group_id: z.string().min(1),
   model: z.string().min(1),
   thinking: z.string().min(1),
 });
+/** The route prefix of a setting. */
+export const skillModelPath = (name: SkillModelName): string => `/v3/meta/${name.replace("_", "-")}`;
 export const skillJudgeToggleSchema = z.object({ enabled: z.boolean() });
 
 // ── Langfuse connection of a team ──
@@ -908,8 +911,7 @@ export const V3_SCHEMAS = {
   "/v3/meta/instance-upstream/decision/update": upstreamDecisionUpdateSchema,
   "/v3/meta/instance-upstream/decision/toggle": upstreamDecisionToggleSchema,
   "/v3/meta/instance-upstream/decision/delete": upstreamDecisionDeleteSchema,
-  "/v3/meta/skill-judge/get": skillJudgeGetSchema,
-  "/v3/meta/skill-judge/update": skillJudgeUpdateSchema,
+  ...Object.fromEntries(SKILL_MODEL_SETTINGS.flatMap((name) => [[`${skillModelPath(name)}/get`, skillModelGetSchema], [`${skillModelPath(name)}/update`, skillModelUpdateSchema]])),
   "/v3/meta/skill-judge/toggle": skillJudgeToggleSchema,
   "/v3/meta/instance-upstream/extraction/get": upstreamExtractionGetSchema,
   "/v3/meta/instance-upstream/extraction/create": upstreamExtractionCreateSchema,

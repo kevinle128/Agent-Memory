@@ -7,6 +7,7 @@
 import { classifyLlmError, QUOTA_TEXT, REFUSED_KEY_TEXT, type LlmErrorKind } from "../core/report/llm-error-classifier.js";
 import { MAX_PROVIDER_PAUSE_MS, providerErrorStatus, providerResetAfterMs } from "../core/report/provider-pause.js";
 import type { LLMRunParams, LLMRunner } from "../core/types.js";
+import type { SourceCallError, SourceCallKind } from "../skill-judge/source-call.js";
 import type { SkillSuggestionStore } from "./store.js";
 import type { DueSession } from "./worker.js";
 
@@ -34,9 +35,13 @@ export type Guard = <T>(step: Step, call: () => Promise<T>) => Promise<T>;
 
 export interface Model {
   llm: LLMRunner | undefined;
-  /** The configured provider of the server model. */
+  /** The provider of the model, as a failed call names it. */
   provider: string;
+  /** What a change of the chosen model shows in; the model name when there is none. */
+  choice?: string;
   guard?: Guard;
+  /** Whose session and team the calls are for: the call log keeps it, so that a record can be chosen and deleted. */
+  owner?: Pick<LLMRunParams, "userId" | "sessionId" | "llmCall">;
 }
 
 export class CallError extends Error {
@@ -72,14 +77,22 @@ const WAIT_STATUSES = new Set([401, 402, 403, 404, 429]);
 const WAIT_KINDS = new Set<LlmErrorKind>(["auth", "rate_limit", "quota_exhausted"]);
 const DOWN_KINDS = new Set<LlmErrorKind>(["timeout", "server_error", "network", "overloaded"]);
 
+/** A failed call of a model source: it names its own kind and wait. */
+const sourceError = (e: unknown) => ((e as Error)?.name === "SourceCallError" ? (e as SourceCallError) : undefined);
+/** A reply of a model source that is cut, refused, empty or garbled: each step treats it as text that it cannot read. */
+const UNREADABLE = new Set<SourceCallKind>(["cut", "refusal", "empty_reply", "unparseable"]);
+
 /** A failed call as a wait, a wait that may become a try, or a try. */
 export function callError(e: unknown, code: string, step: Step, provider: string, status?: number): CallError {
-  const { kind, message, responseExcerpt, retryAfterMs } = classifyLlmError(e, 0, 0);
+  const source = sourceError(e);
+  const { kind, message, responseExcerpt, retryAfterMs } = source
+    ? { kind: source.kind as LlmErrorKind, message: "", responseExcerpt: "", retryAfterMs: source.waitMs }
+    : classifyLlmError(e, 0, 0);
   const serverError = (status ?? 0) >= 500;
   // A named wait only sets when the next test comes, never the class. The embedding client puts it on its error.
   const waitMs = (e as { retryAfterMs?: number }).retryAfterMs || Math.max(retryAfterMs, providerResetAfterMs(e));
   // The text decides before the number: a server error that names the quota, the credit or the key costs no try. Only read here.
-  const text = `${(e as Error)?.message} ${message} ${responseExcerpt}`;
+  const text = source ? "" : `${(e as Error)?.message} ${message} ${responseExcerpt}`;
   const refused = serverError && (QUOTA_TEXT.test(text) || REFUSED_KEY_TEXT.test(text));
   if (WAIT_STATUSES.has(status ?? 0) || WAIT_KINDS.has(kind) || refused) return new WaitError(code, step, provider, waitMs, status);
   const name = (e as Error)?.name;
@@ -101,20 +114,22 @@ export function quotaWaitMs(e: unknown): number | undefined {
   return paused || reset > 0 || kind === "rate_limit" || kind === "quota_exhausted" ? Math.max(retryAfterMs, reset) : undefined;
 }
 
-/** One text answer of the server model. No tool is offered: the history it reads is data, not an instruction. */
+/** One text answer of the model. No tool is offered: the history it reads is data, not an instruction. */
 export async function ask(model: Model, step: ModelStep, params: Pick<LLMRunParams, "systemPrompt" | "prompt" | "timeoutMs">): Promise<string> {
   const call = async () => {
     if (!model.llm) throw new WaitError("model_not_configured", step, model.provider);
     try {
-      return await model.llm.run({ ...params, taskId: STAGES[step], traceName: STAGES[step], enableTools: false });
+      return await model.llm.run({ ...params, ...model.owner, taskId: STAGES[step], traceName: STAGES[step], enableTools: false });
     } catch (e) {
-      const status = providerErrorStatus(e);
+      const source = sourceError(e);
+      if (source && UNREADABLE.has(source.kind)) return "";
+      const status = source ? source.status || undefined : providerErrorStatus(e);
       const name = (e as Error)?.name;
       // No call was made, so this can never be a try.
       if (name === "ProviderPausedError") throw new WaitError("provider_quota", step, model.provider, providerResetAfterMs(e), status);
-      const { kind } = classifyLlmError(e, 0, 0);
-      const code =
-        kind === "rate_limit" || kind === "quota_exhausted" ? "provider_quota" : name === "TimeoutError" || name === "AbortError" ? "model_timeout" : "model_call_failed";
+      const kind = source?.kind ?? classifyLlmError(e, 0, 0).kind;
+      const late = source?.kind === "timeout" || name === "TimeoutError" || name === "AbortError";
+      const code = kind === "rate_limit" || kind === "quota_exhausted" ? "provider_quota" : late ? "model_timeout" : "model_call_failed";
       throw callError(e, code, step, model.provider, status);
     }
   };
@@ -138,6 +153,9 @@ function inTime(call: Promise<unknown>): Promise<unknown> {
   return Promise.race([call, late]).finally(() => clearTimeout(timer));
 }
 
+/** A stored reason that says only that nothing is configured, so no call was made. That of the decision provider can mean more. */
+export const sawNoCall = (reason: string): boolean => /^(model_not_configured provider=|provider_missing provider=embedding )/.test(reason);
+
 const pause = (asked: number) => Math.min(asked || PROVIDER_WAIT_MS, MAX_PROVIDER_PAUSE_MS);
 
 export function providerGuard({ store, session, teamId, test, now }: GuardDeps): Guard {
@@ -157,8 +175,11 @@ export function providerGuard({ store, session, teamId, test, now }: GuardDeps):
       if (!session.current()) throw new HeldError(stop.reason, 0);
       if (down) {
         const wait = pause(down.waitMs);
-        store.stopProvider(provider, stop.step, stop.reason, now(), now() + wait);
-        throw new HeldError(stop.reason, wait);
+        // A stop of the time without a config takes the fault of the first call that is made, so that it shows.
+        const made = sawNoCall(stop.reason) && !sawNoCall(down.message);
+        const reason = made ? down.message.replace(/step=\S+$/, `step=${stop.step}`) : stop.reason;
+        store.stopProvider(provider, stop.step, reason, now(), now() + wait, made);
+        throw new HeldError(reason, wait);
       }
       store.answered(provider, now());
     }

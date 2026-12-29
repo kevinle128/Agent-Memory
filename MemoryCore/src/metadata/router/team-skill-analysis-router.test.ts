@@ -91,14 +91,21 @@ describe("the task analysis switch of a team", () => {
       scope: "global", user_id: null, module: "skill_judge", param_name: "setting", description: "d",
       param_value: JSON.stringify({ enabled, source_group_id: sourceGroupId, model: "judge-model", thinking: "high" }),
     });
+  /** The setting of the model that splits, on the same source. It has no switch: it is missing while it has no source. */
+  const splitSetting = (sourceGroupId: string) =>
+    store.upsertConfigParam({
+      scope: "global", user_id: null, module: "skill_split", param_name: "setting", description: "d",
+      param_value: JSON.stringify({ enabled: true, source_group_id: sourceGroupId, model: "split-model", thinking: "medium" }),
+    });
   async function addJudge(): Promise<string> {
     const seen = "2026-01-01T00:00:00.000Z";
     const source = await store.createInstanceUpstreamGroup({
       group_type: "custom", name: "api-a", mode: "custom_unified", base_url: ENDPOINT, api_key: SECRET, enabled: true,
       source_name: "api-a", source_provider: "deepseek", source_formats: ["anthropic-messages"], source_agents: [], source_enabled: true,
-      source_models: [{ id: "judge-model", display_name: "judge-model", enabled: true, available: true, first_seen_at: seen, last_seen_at: seen }],
+      source_models: ["judge-model", "split-model"].map((id) => ({ id, display_name: id, enabled: true, available: true, first_seen_at: seen, last_seen_at: seen })),
     } as never);
     await judgeSetting(true, source.group_id);
+    await splitSetting(source.group_id);
     return source.group_id;
   }
 
@@ -110,7 +117,6 @@ describe("the task analysis switch of a team", () => {
   function hooks(over: Partial<SkillAnalysisHooks> = {}): void {
     service.setSkillAnalysisHooks({
       serverEnabled: true,
-      serverModel: () => "server-model",
       stopOf: (model) => stops.stopOf(model as Provider),
       ...over,
     });
@@ -192,6 +198,7 @@ describe("the task analysis switch of a team", () => {
     await removeConfig("decision");
     await removeConfig("embedding");
     await judgeSetting(false, judgeSource);
+    await splitSetting("");
     expect(await get()).toEqual({
       enabled: false, on_since: null, version: null, server_enabled: false,
       models: { model: missing, jev: missing, embedding: missing, judge: missing },
@@ -201,7 +208,8 @@ describe("the task analysis switch of a team", () => {
   });
 
   it.each([
-    ["model", async () => hooks({ serverModel: () => undefined })],
+    ["model", async () => splitSetting("")],
+    ["model", async () => splitSetting("no-such-source")],
     ["jev", async () => removeConfig("decision")],
     ["jev", async () => toggle("decision", false)],
     ["embedding", async () => removeConfig("embedding")],
@@ -267,11 +275,41 @@ describe("the task analysis switch of a team", () => {
     expect((await on()).status).toBe(200);
   });
 
-  it("lists the stop of the server model", async () => {
+  /** The stops that the search stores while nothing is configured: no call was made. */
+  it.each([
+    ["model", "split", "model_not_configured provider=model step=split"],
+    ["embedding", "embed", "provider_missing provider=embedding step=embed"],
+  ] as const)("shows %s as ready once its config is there, while the stop of the time without it is stored", async (name, step, reason) => {
+    stops.stopProvider(name as Provider, step, reason, 1_000, 2_000);
+    if (name === "model") await splitSetting("");
+    else await removeConfig("embedding");
+    expect((await get()).models[name]).toEqual(missing);
+
+    if (name === "model") await splitSetting(judgeSource);
+    else await addConfig("embedding");
+    expect((await get()).models[name]).toEqual(ready);
+    expect((await on()).status).toBe(200);
+    // The search keeps its stop: it ends it with its next test call.
+    expect(stops.stopOf(name as Provider)).toMatchObject({ reason, nextAt: 2_000 });
+  });
+
+  it.each([
+    ["model", "split", "provider_quota status=429 provider=other step=split"],
+    ["jev", "judge", "provider_missing status=401 provider=jev step=judge"],
+    // The decision provider gives this code also for a config that it cannot use.
+    ["jev", "judge", "provider_missing provider=jev step=judge"],
+    ["embedding", "embed", "provider_missing status=403 provider=embedding step=embed"],
+    ["embedding", "embed", "embedding_failed status=500 provider=embedding step=embed"],
+  ] as const)("keeps %s stopped at the step %s for: %s", async (name, step, reason) => {
+    stops.stopProvider(name as Provider, step, reason, 1_000, 2_000);
+    expect((await get()).models[name]).toMatchObject({ state: "stopped", stop: { step, reason: reason.split(" ")[0] } });
+  });
+
+  it("lists the stop of the model that splits", async () => {
     stops.stopProvider("model", "summary", "model_call_failed status=401 provider=openai step=summary", 1_000, 2_000);
     expect((await get()).models.model).toEqual({
       state: "stopped",
-      stop: { step: "summary", model: "server-model", reason: "model_call_failed", next_at: new Date(2_000).toISOString() },
+      stop: { step: "summary", model: "split-model", reason: "model_call_failed", next_at: new Date(2_000).toISOString() },
     });
     expect((await on()).status).toBe(200);
   });

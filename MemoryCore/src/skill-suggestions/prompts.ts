@@ -48,6 +48,18 @@ An interruption has an empty \`parent_task\` unless the history shows that it se
 List tasks in the order they started.
 `;
 
+/** Rules for the split, sent after its prompt. The measured text: a change of a byte is a change of the model. */
+export const SPLIT_SKILL: string = `# Split rules
+
+- Do not cut one goal at a change of stage or component. Diagnosis, fix and release of one bug are one task. A plan phase with two parts, such as an invoice template and the nightly job that mails it, stays one task until both parts are delivered. Revising a plan that was just delivered is still the same planning task.
+- Split problems that have different causes and different fixes, even if they share a product, a time stretch, a commit or one user message. Two plan phases with their own deliverables are two tasks. A separate defect found and fixed along the way is its own task. Test: if the label or work_kind needs "and" to join unrelated results, split it. Example: "correct the tax rounding and stop the duplicate reminder emails" is two tasks.
+- After a result is delivered, a user request for a different deliverable starts a new task, even on the same material. Typical cases after a checkout page is delivered: a load test script, a CSV export of the orders, an accessibility audit, a slide deck for the sales team. Correcting or releasing the delivered result is not a new deliverable.
+- Before you write a long span, check every item in it. Parallel work often hides inside: a background data import, a benchmark run, a log query for another ticket, a reply about database access. Cut the span and give those items to their own task. Identify a bare TOOLS item or helper launch by the nearby message that announces it or reports its result, not by the task around it. No item may be covered by two tasks.
+- Assign a user question and its answer by subject, not by position. "Why did you pick a hash index for the orders table?" asked during other work returns to the index task as a new segment. "Did the backup restore cleanly?" closes the backup task and does not open the next one. A decision to defer an open check belongs to the task that owns the check.
+- Start a task at the user message that asks for it or triggers it, not at the first action after it. A reply such as "sure, try it with Redis" belongs to the caching work it starts, and "next, rename the billing columns" belongs to the rename. Choosing a tool or model for a later step belongs to that step. A workaround made only to keep a job running stays with that job until the user makes the obstacle a goal.
+- For every separate task, ask whether it exists because of another task. Set \`parent_task\` when it fixes defects in that task's deliverable, tests assumptions of its plan, implements part of its plan, closes a gap it left, or prepares material it needs. Example: correcting wrong currency symbols in a delivered sales report is a child of the report task. Sharing only a product or a time stretch is not enough.
+`;
+
 export const SUMMARY_PROMPT = `You summarize ONE task that an AI agent did, so that a semantic search can find other tasks where the same know-how applies. You return exactly one JSON object and nothing else.
 
 # Input

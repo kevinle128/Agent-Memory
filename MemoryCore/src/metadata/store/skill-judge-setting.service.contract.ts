@@ -1,6 +1,6 @@
 /**
- * The setting of the skill judge. Backend independent: the sqlite and mongodb test files each call
- * it with their own store factory.
+ * The settings of the steps that call a model of a model source: the skill judge and the split. Backend independent: the sqlite
+ * and mongodb test files each call it with their own store factory.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type * as http from "node:http";
@@ -15,7 +15,11 @@ const AGENTS: SupportedAgent[] = [{ agent_source: "claude-code", protocol: "anth
 const KEY = "sk-provider-secret-1234";
 const BASE = "https://api.example.test";
 const ANSWER = "PROVIDER-SAID-THIS";
-const DEFAULT = { configured: false, enabled: false, source_group_id: "", source_name: null, model: "claude-haiku-5-5", thinking: "high", problem: null };
+/** What differs between the two settings: the route, the default, and whether it has a switch of its own. */
+const SETTINGS = [
+  { name: "skill_judge", path: "skill-judge", on: false, level: "high", toggles: true },
+  { name: "skill_split", path: "skill-split", on: true, level: "medium", toggles: false },
+] as const;
 const ANTHROPIC_LEVELS = ["default", "low", "medium", "high", "xhigh", "max"];
 const OPENAI_LEVELS = ["default", "low", "medium", "high", "xhigh"];
 
@@ -42,7 +46,9 @@ export function runSkillJudgeSettingContract(
   closeStore: (store: IMetadataStore) => Promise<void>,
   logLines: () => string[] = () => [],
 ): void {
-  describe(`skill judge setting: ${backend}`, () => {
+  describe.each(SETTINGS)(`$name setting: ${backend}`, ({ name, path: route, on, level, toggles }) => {
+    const DEFAULT = { configured: false, enabled: on, source_group_id: "", source_name: null, model: "claude-haiku-5-5", thinking: level, problem: null };
+    const [other] = SETTINGS.filter((s) => s.name !== name);
     let store: IMetadataStore;
     let svc: MetadataService;
     let calls: Call[];
@@ -90,7 +96,7 @@ export function runSkillJudgeSettingContract(
       await closeStore(store);
     });
 
-    async function post(path: string, key: string | null, body: unknown): Promise<Reply> {
+    async function post(path: string, key: string | null, body: unknown, at: string = route): Promise<Reply> {
       const headers: Record<string, string> = { "x-tdai-service-id": "default" };
       if (key) headers["x-tdai-user-key"] = key;
       let reply: Reply | undefined;
@@ -98,7 +104,7 @@ export function runSkillJudgeSettingContract(
       await handleV3MetaRoute(
         { headers } as unknown as http.IncomingMessage,
         {} as http.ServerResponse,
-        `/v3/meta/skill-judge/${path}`,
+        `/v3/meta/${at}/${path}`,
         "POST",
         async <T>() => body as T,
         (_res, status, payload) => {
@@ -106,7 +112,8 @@ export function runSkillJudgeSettingContract(
         },
         { getMetadataService: () => svc, logger: { debug: log, info: log, warn: log, error: log }, getSupportedAgents: () => AGENTS },
       );
-      replies.push(JSON.stringify(reply));
+      // A path without a route gives no answer at all.
+      if (reply) replies.push(JSON.stringify(reply));
       return reply!;
     }
 
@@ -136,13 +143,16 @@ export function runSkillJudgeSettingContract(
 
     const change = (group_id: string, patch: Record<string, unknown>) =>
       store.updateInstanceUpstreamGroup({ group_id, expected_group_type: "custom", ...patch } as never);
-    const storedValue = async () => (await store.getConfigParam("global", null, "skill_judge", "setting"))?.param_value;
+    const storedValue = async () => (await store.getConfigParam("global", null, name, "setting"))?.param_value;
     const storeValue = (param_value: string) =>
-      store.upsertConfigParam({ scope: "global", user_id: null, module: "skill_judge", param_name: "setting", param_value, description: "d" });
+      store.upsertConfigParam({ scope: "global", user_id: null, module: name, param_name: "setting", param_value, description: "d" });
+    /** Puts the switch of a setting that has one on; a setting without one is on from the start. */
+    const switchOn = async () => void (toggles && (await toggle(true)));
 
-    it("refuses no key, a member and a team admin on all three routes", async () => {
+    it("refuses no key, a member and a team admin on all its routes", async () => {
       const group = await source("api-a");
-      for (const [path, body] of [["get", {}], ["update", { source_group_id: group, model: "model-a", thinking: "high" }], ["toggle", { enabled: true }]] as const) {
+      const routes = [["get", {}], ["update", { source_group_id: group, model: "model-a", thinking: "high" }], ...(toggles ? [["toggle", { enabled: true }] as const] : [])] as const;
+      for (const [path, body] of routes) {
         expect((await post(path, null, body)).status).toBe(401);
         expect((await post(path, keys.member, body)).status).toBe(403);
         expect((await post(path, keys.teamAdmin, body)).status).toBe(403);
@@ -153,7 +163,8 @@ export function runSkillJudgeSettingContract(
 
     it("answers the default while nothing was saved", async () => {
       expect(await get()).toEqual({ ...DEFAULT, levels: {} });
-      expect(await svc.skillJudgeReadiness()).toEqual({ state: "missing", model: "claude-haiku-5-5" });
+      expect(await svc.skillModelReadiness(name)).toEqual({ state: "missing", model: "claude-haiku-5-5" });
+      expect(await svc.skillModelRuntime(name)).toBeNull();
     });
 
     it("gives a database that exists the default at the start, and keeps a stored value", async () => {
@@ -162,7 +173,7 @@ export function runSkillJudgeSettingContract(
       const registry = loadDefaultRegistry();
       const start = () => new ConfigParamService(store, registry).initDefaults(registry);
       await start();
-      expect(JSON.parse((await storedValue())!)).toEqual({ enabled: false, source_group_id: "", model: "claude-haiku-5-5", thinking: "high" });
+      expect(JSON.parse((await storedValue())!)).toEqual({ enabled: on, source_group_id: "", model: "claude-haiku-5-5", thinking: level });
       await storeValue(JSON.stringify({ enabled: true, source_group_id: "g-1", model: "m", thinking: "low" }));
       await start();
       expect(JSON.parse((await storedValue())!).source_group_id).toBe("g-1");
@@ -171,8 +182,8 @@ export function runSkillJudgeSettingContract(
     it.each(["{", "null", "[]", '"text"', '{"enabled":"yes"}'])("treats the unreadable stored value %s as not configured", async (value) => {
       await storeValue(value);
       expect(await get()).toEqual({ ...DEFAULT, levels: {} });
-      expect(await svc.skillJudgeReadiness()).toEqual({ state: "missing", model: "claude-haiku-5-5" });
-      expect((await toggle(true)).body.message).toContain("SKILL_JUDGE_NOT_CONFIGURED");
+      expect(await svc.skillModelReadiness(name)).toEqual({ state: "missing", model: "claude-haiku-5-5" });
+      if (toggles) expect((await toggle(true)).body.message).toContain("SKILL_JUDGE_NOT_CONFIGURED");
     });
 
     it("saves with exactly one test call and leaves the switch as it is", async () => {
@@ -183,14 +194,14 @@ export function runSkillJudgeSettingContract(
       limit.mockRestore();
       expect(res.status).toBe(200);
       expect(res.body.data).toEqual({
-        configured: true, enabled: false, source_group_id: group, source_name: "api-a", model: "model-a", thinking: "xhigh",
+        configured: true, enabled: on, source_group_id: group, source_name: "api-a", model: "model-a", thinking: "xhigh",
         problem: null, levels: { [group]: ANTHROPIC_LEVELS },
       });
       expect(calls).toHaveLength(1);
       expect(calls[0]!.url).toBe(`${BASE}/v1/messages`);
       expect(calls[0]!.body).toMatchObject({ model: "model-a", output_config: { effort: "xhigh" }, messages: [{ role: "user", content: "answer OK" }] });
       expect(await get()).toEqual(res.body.data);
-      expect((await toggle(true)).body.data.enabled).toBe(true);
+      await switchOn();
       expect((await update(group)).body.data.enabled).toBe(true);
       expect(calls).toHaveLength(2);
     });
@@ -273,7 +284,7 @@ export function runSkillJudgeSettingContract(
       expect(await storedValue()).toBeUndefined();
     });
 
-    it("refuses to turn on while no source was saved, and turns off without a call", async () => {
+    it.runIf(toggles)("refuses to turn on while no source was saved, and turns off without a call", async () => {
       const res = await toggle(true);
       expect(res.status).toBe(400);
       expect(res.body.message).toMatch(/^SKILL_JUDGE_NOT_CONFIGURED: /);
@@ -295,7 +306,7 @@ export function runSkillJudgeSettingContract(
       return { started: entered, release };
     }
 
-    it("keeps a toggle that was saved while the test call ran", async () => {
+    it.runIf(toggles)("keeps a toggle that was saved while the test call ran", async () => {
       const group = await source("api-a");
       await update(group);
       const held = heldCall();
@@ -347,23 +358,28 @@ export function runSkillJudgeSettingContract(
     ])("reports %s", async (_name, problem, act) => {
       const group = await source("api-a");
       await update(group);
-      await toggle(true);
+      await switchOn();
       await act(group);
       const setting = await get();
       expect(setting.problem).toBe(problem);
       expect(setting.source_name).toBe(problem === "source_missing" ? null : "api-a");
-      expect(await svc.skillJudgeReadiness()).toEqual({ state: problem ? "missing" : "ready", model: "model-a" });
+      expect(await svc.skillModelReadiness(name)).toEqual({ state: problem ? "missing" : "ready", model: "model-a" });
+      const runtime = await svc.skillModelRuntime(name);
+      if (problem) expect(runtime).toBeNull();
+      else expect(runtime).toMatchObject({ source: { base_url: BASE, api_key: KEY, source_formats: ["anthropic-messages"] }, model: "model-a", level: "high" });
+      if (runtime) expect(Object.keys(runtime).sort()).toEqual(["level", "model", "source"]);
       expect(calls).toHaveLength(1);
     });
 
     it("reports level_missing, and is not ready, when the source lost the saved level", async () => {
       const group = await source("api-a");
       await update(group, { thinking: "max" });
-      await toggle(true);
-      expect(await svc.skillJudgeReadiness()).toEqual({ state: "ready", model: "model-a" });
+      await switchOn();
+      expect(await svc.skillModelReadiness(name)).toEqual({ state: "ready", model: "model-a" });
       await change(group, { source_formats: ["openai-chat"] });
       expect((await get()).problem).toBe("level_missing");
-      expect(await svc.skillJudgeReadiness()).toEqual({ state: "missing", model: "model-a" });
+      expect(await svc.skillModelReadiness(name)).toEqual({ state: "missing", model: "model-a" });
+      expect(await svc.skillModelRuntime(name)).toBeNull();
       expect(calls).toHaveLength(1);
     });
 
@@ -377,9 +393,30 @@ export function runSkillJudgeSettingContract(
       expect((await get()).problem).toBe(problem);
     });
 
-    it("is missing while the card is off", async () => {
+    it.runIf(toggles)("is missing while the card is off", async () => {
       await update(await source("api-a"));
-      expect(await svc.skillJudgeReadiness()).toEqual({ state: "missing", model: "model-a" });
+      expect(await svc.skillModelReadiness(name)).toEqual({ state: "missing", model: "model-a" });
+      expect(await svc.skillModelRuntime(name)).toBeNull();
+    });
+
+    it("leaves the other setting as it is", async () => {
+      await update(await source("api-a"), { thinking: "low" });
+      await switchOn();
+      expect((await post("get", keys.admin, {}, other!.path)).body.data).toMatchObject({
+        configured: false, enabled: other!.on, source_group_id: "", thinking: other!.level,
+      });
+      expect(await svc.skillModelRuntime(other!.name)).toBeNull();
+    });
+
+    it.runIf(!toggles)("stays on after the first and after a second save, and has no route to switch it off", async () => {
+      const group = await source("api-a");
+      for (const thinking of ["low", "high"]) {
+        await update(group, { thinking });
+        expect(JSON.parse((await storedValue())!)).toMatchObject({ enabled: true, thinking });
+        expect(await svc.skillModelReadiness(name)).toEqual({ state: "ready", model: "model-a" });
+      }
+      expect(await post("toggle", keys.admin, { enabled: false })).toBeUndefined();
+      expect(await svc.skillModelRuntime(name)).toMatchObject({ level: "high" });
     });
   });
 }
