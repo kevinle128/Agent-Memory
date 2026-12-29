@@ -117,6 +117,12 @@ export function quotaWaitMs(e: unknown): number | undefined {
   return paused || reset > 0 || kind === "rate_limit" || kind === "quota_exhausted" ? Math.max(retryAfterMs, reset) : undefined;
 }
 
+/** The mark stands after the code: `providerGuard` replaces the step, which stays last. */
+function marked(error: CallError, mark: string): CallError {
+  error.message = error.message.replace(error.code, `${error.code} kind=${mark}`);
+  return error;
+}
+
 /** One text answer of the model. No tool is offered: the history it reads is data, not an instruction. */
 export async function ask(model: Model, step: ModelStep, params: Pick<LLMRunParams, "systemPrompt" | "prompt" | "timeoutMs">): Promise<string> {
   const call = async () => {
@@ -129,11 +135,14 @@ export async function ask(model: Model, step: ModelStep, params: Pick<LLMRunPara
       const status = source ? source.status || undefined : providerErrorStatus(e);
       const name = (e as Error)?.name;
       // No call was made, so this can never be a try.
-      if (name === "ProviderPausedError") throw new WaitError("provider_quota", step, model.provider, providerResetAfterMs(e), status);
+      // A pause does not keep its cause, so it is not named a rate limit or a quota.
+      if (name === "ProviderPausedError") throw marked(new WaitError("provider_quota", step, model.provider, providerResetAfterMs(e), status), "paused");
       const kind = source?.kind ?? classifyLlmError(e, 0, 0).kind;
       const late = source?.kind === "timeout" || name === "TimeoutError" || name === "AbortError";
       const code = kind === "rate_limit" || kind === "quota_exhausted" ? "provider_quota" : late ? "model_timeout" : "model_call_failed";
-      throw callError(e, code, step, model.provider, status);
+      const error = callError(e, code, step, model.provider, status);
+      // A rate limit and a used quota have one code, and a 429 can be either.
+      throw kind === "rate_limit" ? marked(error, "rate_limit") : error;
     }
   };
   return model.guard ? model.guard(step, call) : call();

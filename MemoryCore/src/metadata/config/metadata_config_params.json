@@ -67,8 +67,8 @@
       "params": [
         {
           "param_name": "setting",
-          "param_value": "{\"enabled\":false,\"source_group_id\":\"\",\"model\":\"claude-haiku-5-5\",\"thinking\":\"high\"}",
-          "description": "Source, model and thinking level of the skill judge, and its switch",
+          "param_value": "{\"enabled\":false,\"source_group_id\":\"\",\"model\":\"claude-sonnet-5-6\",\"thinking\":\"medium\"}",
+          "description": "Source, model and thinking level of the skill judge",
           "allowed_scopes": ["global"]
         }
       ]

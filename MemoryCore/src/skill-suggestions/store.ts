@@ -482,6 +482,11 @@ export class SkillSuggestionStore {
       .run(provider, at);
   }
 
+  /** Ends a stop without a good answer of a call: `ok_at` stays, so that no waiting fault becomes a try. */
+  endStop(provider: Provider | "judge"): void {
+    this.db.prepare("UPDATE skill_suggestion_providers SET step = NULL, reason = NULL, since = NULL, next_at = NULL WHERE provider = ?").run(provider);
+  }
+
   /** The time of the last good answer of a provider. */
   answeredAt(provider: Provider | "judge"): number | null {
     const r = this.db.prepare("SELECT ok_at FROM skill_suggestion_providers WHERE provider = ?").get(provider) as { ok_at: number | null } | undefined;
