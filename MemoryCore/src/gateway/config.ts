@@ -640,6 +640,7 @@ export function loadGatewayConfig(overrides?: GatewayConfigOverrides): GatewayCo
       if (envVal !== undefined) return envVal === "true";
       return bool(llmConfig, "stream") ?? false;
     })(),
+    serviceTier: env("TDAI_LLM_SERVICE_TIER") || str(llmConfig, "serviceTier") || undefined,
   };
 
   // Memory config (reuse the plugin's parseConfig for full compatibility)
@@ -680,6 +681,7 @@ export function loadGatewayConfig(overrides?: GatewayConfigOverrides): GatewayCo
         useMemorySystemUserKey: llm.proxy?.useMemorySystemUserKey ?? true,
       },
       stream: llm.stream,
+      serviceTier: llm.serviceTier,
     };
   }
 
