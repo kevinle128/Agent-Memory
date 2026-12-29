@@ -219,13 +219,21 @@ function hitToMemoryRecord(r: L1SearchResult): MemoryRecord {
   };
 }
 
-// A search is synchronous: a turn of the event loop before each one lets requests and timers run. The first one needs
-// it too, because after an I/O callback the next turn runs no timer and reads no new request. One queue for all calls:
-// the immediates of parallel tasks would run in the same turn, one search after the other.
+// A search can be synchronous: a turn of the event loop before each one lets requests and timers run. The first one
+// needs it too, because after an I/O callback the next turn runs no timer and reads no new request. One turn does not
+// finish a new request (accept, read, reply), so the queue then waits as long as the search held the event loop. It
+// does not wait for the reply of a search. One queue for all calls: parallel tasks must not search back to back.
 let lastSearchTurn: Promise<unknown> = Promise.resolve();
 
-function nextSearchTurn(): Promise<unknown> {
-  return (lastSearchTurn = lastSearchTurn.then(() => new Promise((resolve) => setImmediate(resolve))));
+function searchInTurn<T>(search: () => Promise<T>): Promise<T> {
+  const turn = lastSearchTurn.then(async () => {
+    await new Promise((resolve) => setImmediate(resolve));
+    const start = performance.now();
+    const result = search(); // async: a failure rejects `result` only, not the queue
+    return { result, heldMs: performance.now() - start };
+  });
+  lastSearchTurn = turn.then(({ heldMs }) => new Promise((resolve) => setTimeout(resolve, heldMs)));
+  return turn.then(({ result }) => result);
 }
 
 /**
@@ -276,8 +284,7 @@ async function findCandidates(
 
   for (let i = 0; i < memories.length; i++) {
     const mem = memories[i];
-    await nextSearchTurn();
-    const recalled = await recallL1Candidates({
+    const recalled = await searchInTurn(() => recallL1Candidates({
       query: mem.content,
       topK: recallTopK,
       vectorStore,
@@ -287,7 +294,7 @@ async function findCandidates(
       queryEmbedding: queryEmbeddings?.[i],
       embeddingTimeoutMs,
       logTag: TAG,
-    });
+    }));
 
     if (recalled.strategy !== "none") searched = true;
 
