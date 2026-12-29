@@ -1043,6 +1043,69 @@ export function runMetadataStoreContract(
       });
     });
 
+    // ── Task analysis switch of a team ──
+
+    describe("team task analysis switch", () => {
+      const save = (teamId: string, enabled: boolean, expected_version?: number) =>
+        store.upsertTeamSkillAnalysis({ team_id: teamId, enabled, expected_version });
+      const open = { from: expect.any(Number), to: null };
+      const ended = { from: expect.any(Number), to: expect.any(Number) };
+
+      it("has no row for a team that was never saved", async () => {
+        expect(await store.getTeamSkillAnalysis("t1")).toBeNull();
+      });
+
+      it("stores off with no period for a team that was never on", async () => {
+        const saved = await save("t1", false);
+        expect(saved).toMatchObject({ team_id: "t1", enabled: false, periods: [], version: 1 });
+        expect(saved.updated_at).toBeTruthy();
+        expect(await store.getTeamSkillAnalysis("t1")).toEqual(saved);
+      });
+
+      it("adds a period for on, ends it for off, and keeps the list when the switch does not change", async () => {
+        const on = await save("t1", true);
+        expect(on).toMatchObject({ enabled: true, periods: [open], version: 1 });
+        const again = await save("t1", true, 1);
+        expect(again).toMatchObject({ periods: on.periods, version: 2 });
+        const off = await save("t1", false, 2);
+        expect(off).toMatchObject({ enabled: false, periods: [ended], version: 3 });
+        expect(off.periods[0]!.from).toBe(on.periods[0]!.from);
+        expect(off.periods[0]!.to).toBeGreaterThanOrEqual(off.periods[0]!.from);
+        expect((await save("t1", false)).periods).toEqual(off.periods);
+        const second = await save("t1", true);
+        expect(second.periods).toEqual([off.periods[0], open]);
+        expect(await store.getTeamSkillAnalysis("t1")).toEqual(second);
+        expect(await store.getTeamSkillAnalysis("t2")).toBeNull();
+      });
+
+      it("refuses a write on another version and keeps the row", async () => {
+        await expect(async () => save("t1", true, 1)).rejects.toMatchObject({ reason: "version_mismatch" });
+        expect(await store.getTeamSkillAnalysis("t1")).toBeNull();
+        const saved = await save("t1", true);
+        await expect(async () => save("t1", false, 7)).rejects.toMatchObject({ reason: "version_mismatch" });
+        expect(await store.getTeamSkillAnalysis("t1")).toEqual(saved);
+      });
+
+      it("lets one of two saves on the same version win", async () => {
+        await save("t1", false);
+        const results = await Promise.allSettled([true, false].map(async (enabled) => save("t1", enabled, 1)));
+        expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+        expect(results.find((r) => r.status === "rejected")).toMatchObject({ reason: { reason: "version_mismatch" } });
+        expect(await store.getTeamSkillAnalysis("t1")).toMatchObject({ version: 2 });
+      });
+
+      it("removes the row when the team is deleted", async () => {
+        const owner = await store.createUser(uniqueUserInput());
+        const gone = await store.createTeam(teamInput(owner.user_id, { name: "gone" }));
+        const kept = await store.createTeam(teamInput(owner.user_id, { name: "kept" }));
+        await save(gone.team_id, true);
+        await save(kept.team_id, true);
+        await store.deleteTeams([gone.team_id]);
+        expect(await store.getTeamSkillAnalysis(gone.team_id)).toBeNull();
+        expect(await store.getTeamSkillAnalysis(kept.team_id)).not.toBeNull();
+      });
+    });
+
     // ── InstanceUpstreamConfig (v2 模型组) ─────────────────────────────────
 
     describe("InstanceUpstreamConfig v2 (model groups)", () => {

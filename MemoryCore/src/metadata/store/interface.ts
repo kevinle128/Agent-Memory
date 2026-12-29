@@ -38,6 +38,8 @@ import type {
   WebhookRecord,
   TeamLangfuseEntity,
   UpsertTeamLangfuseInput,
+  TeamSkillAnalysisEntity,
+  UpsertTeamSkillAnalysisInput,
   TaskSessionEntity,
   WebhookOutboxRow,
   ClaimedOutboxRow,
@@ -203,6 +205,11 @@ export interface IMetadataStore {
   upsertTeamLangfuse(input: UpsertTeamLangfuseInput): MaybePromise<TeamLangfuseEntity>;
   /** The connections that are on, by team id. */
   listEnabledTeamLangfuse(): MaybePromise<TeamLangfuseEntity[]>;
+
+  // ── Task analysis switch of a team ──
+  getTeamSkillAnalysis(teamId: string): MaybePromise<TeamSkillAnalysisEntity | null>;
+  /** Throws InstanceUpstreamWriteConflictError("version_mismatch") when `expected_version` differs from the stored one. */
+  upsertTeamSkillAnalysis(input: UpsertTeamSkillAnalysisInput): MaybePromise<TeamSkillAnalysisEntity>;
 
   // ── Webhook（Plane workspace ↔ team 映射 + 会话推送目标）──
   /**

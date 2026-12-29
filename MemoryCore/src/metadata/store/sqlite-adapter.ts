@@ -28,6 +28,7 @@ import {
   EXTRACTION_GROUP_NAME,
   EMBEDDING_GROUP_NAME,
   InstanceUpstreamWriteConflictError,
+  nextAnalysisPeriods,
   SINGLETON_EXISTS_REASON,
   SubscriptionAccountWriteConflictError,
 } from "../types.js";
@@ -58,6 +59,8 @@ import type {
   WebhookRecord,
   TeamLangfuseEntity,
   UpsertTeamLangfuseInput,
+  TeamSkillAnalysisEntity,
+  UpsertTeamSkillAnalysisInput,
   TaskSessionEntity,
   WebhookOutboxRow,
   ClaimedOutboxRow,
@@ -413,6 +416,13 @@ export class SqliteMetadataStore implements IMetadataStore {
         public_key TEXT NOT NULL,
         secret_key TEXT NOT NULL,
         project_name TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS meta_team_skill_analysis (
+        team_id TEXT PRIMARY KEY,
+        enabled INTEGER NOT NULL,
+        periods TEXT NOT NULL,
         version INTEGER NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -1608,6 +1618,7 @@ export class SqliteMetadataStore implements IMetadataStore {
         );
         this.run(`DELETE FROM meta_webhooks WHERE team_id IN (${ph})`, ...result.deleted_ids);
         this.run(`DELETE FROM meta_team_langfuse WHERE team_id IN (${ph})`, ...result.deleted_ids);
+        this.run(`DELETE FROM meta_team_skill_analysis WHERE team_id IN (${ph})`, ...result.deleted_ids);
         this.run(`DELETE FROM meta_task_session_binds WHERE team_id IN (${ph})`, ...result.deleted_ids);
         this.run(`DELETE FROM meta_task_sessions WHERE team_id IN (${ph})`, ...result.deleted_ids);
         this.run(`DELETE FROM meta_assets WHERE team_id IN (${ph})`, ...result.deleted_ids);
@@ -2125,6 +2136,31 @@ export class SqliteMetadataStore implements IMetadataStore {
 
   private mapTeamLangfuse(row: Record<string, unknown>): TeamLangfuseEntity {
     return { ...(row as unknown as TeamLangfuseEntity), enabled: !!row.enabled, version: Number(row.version) };
+  }
+
+  // ============================================================
+  // Task analysis switch of a team
+  // ============================================================
+  getTeamSkillAnalysis(teamId: string): TeamSkillAnalysisEntity | null {
+    const row = this.get<Record<string, unknown>>("SELECT * FROM meta_team_skill_analysis WHERE team_id = ?", teamId);
+    return row
+      ? { ...(row as unknown as TeamSkillAnalysisEntity), enabled: !!row.enabled, periods: JSON.parse(String(row.periods)), version: Number(row.version) }
+      : null;
+  }
+
+  upsertTeamSkillAnalysis(input: UpsertTeamSkillAnalysisInput): TeamSkillAnalysisEntity {
+    return this.withImmediateTx(() => {
+      const current = this.getTeamSkillAnalysis(input.team_id);
+      if (input.expected_version !== undefined && input.expected_version !== current?.version) {
+        throw new InstanceUpstreamWriteConflictError("version_mismatch", "the task analysis switch was changed by someone else");
+      }
+      this.run(
+        "INSERT OR REPLACE INTO meta_team_skill_analysis (team_id, enabled, periods, version, updated_at) VALUES (?,?,?,?,?)",
+        input.team_id, input.enabled ? 1 : 0, JSON.stringify(nextAnalysisPeriods(current?.periods ?? [], input.enabled, Date.now())),
+        (current?.version ?? 0) + 1, nowIso(),
+      );
+      return this.getTeamSkillAnalysis(input.team_id)!;
+    });
   }
 
   // ============================================================

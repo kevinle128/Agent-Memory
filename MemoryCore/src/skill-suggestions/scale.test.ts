@@ -112,7 +112,7 @@ describe("on a capture database of realistic size", () => {
 
   it("starts without reading the capture tables", async () => {
     new SkillSuggestionStore(store.connection()).init();
-    const r = await recorded(() => (worker = startSkillSuggestions(true, { capture: store, idleMs: 600_000, run: async (s) => void runs.push(s), now: () => clock.now, log: { warn: (m) => console.log(m) } })));
+    const r = await recorded(() => (worker = startSkillSuggestions(true, { capture: store, run: async (s) => void runs.push(s), now: () => clock.now, log: { warn: (m) => console.log(m) } })));
     report("start", r.ms, r.sql);
     expect([...r.sql.keys()].filter((s) => /device_capture/i.test(s))).toEqual([]);
     expect(r.ms).toBeLessThan(QUERY_TIMEOUT_MS);
@@ -120,7 +120,7 @@ describe("on a capture database of realistic size", () => {
 
   it("runs a session of a heavy user with queries that use an index on the capture tables", async () => {
     store.onTurnsChanged!([{ userId: "heavy", sessionId: "new", agentKey: "ag-new", endedAt: START + 1000 }, { userId: "heavy", sessionId: "new", agentKey: "ag-new", endedAt: START + 300_000 }]);
-    clock.now = START + 1_000_000;
+    clock.now = START + 4 * 3_600_000;
     const r = await recorded(() => worker!.runDue());
     report("one pass over one due session of 300 turns", r.ms, r.sql);
     expect(runs).toHaveLength(1);
@@ -149,7 +149,7 @@ describe("on a capture database of realistic size", () => {
 
   it("skips an old session after one look at its earlier turns", async () => {
     store.onTurnsChanged!([{ userId: "heavy", sessionId: "old-799", agentKey: "ag-old-799", endedAt: START + 5000 }]);
-    clock.now = START + 2_000_000;
+    clock.now = START + 8 * 3_600_000;
     const r = await recorded(() => worker!.runDue());
     report("one pass over one old session", r.ms, r.sql);
     expect(runs).toHaveLength(1);

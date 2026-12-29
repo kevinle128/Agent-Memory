@@ -10,7 +10,7 @@ import { SkillSuggestionStore } from "./store.js";
 import { startSkillSuggestions, type DueSession, type SkillSuggestionOptions } from "./worker.js";
 
 export const T0 = Date.parse("2026-12-20T04:00:00Z");
-export const IDLE_MS = 600_000;
+export const IDLE_MS = 3 * 60 * 60_000;
 export const USER = { deviceId: "dev-a", userId: "user-a" };
 
 /** `dir` opens an earlier folder again, as a restart of Core does; `sessionsFile` sets the switch of the second capture file. */
@@ -65,7 +65,7 @@ export function setup(o: { dir?: string; sessionsFile?: boolean } = {}) {
     // As on an install where the search ran before: with the switch off, the history file gets no new table.
     new SkillSuggestionStore(store.connection()).init();
     const models = async () => (await h.models?.()) ?? {};
-    return startSkillSuggestions(true, { capture: store, idleMs: IDLE_MS, run: (s) => h.handler(s), models, now: () => clock.now, log: { warn: (m) => logs.push(m) } })!;
+    return startSkillSuggestions(true, { capture: store, run: (s) => h.handler(s), models, now: () => clock.now, log: { warn: (m) => logs.push(m) } })!;
   };
   const state = (sessionId: string) =>
     store.connection().prepare("SELECT * FROM skill_suggestion_sessions WHERE session_id = ?").get(sessionId) as

@@ -92,11 +92,11 @@ v3 接口按鉴权方式分四层（均需 `Authorization: Bearer <KERNEL_AUTH_T
 | Memory-Generation-Log | 2 | `/v3/memory-generation-log/*` |
 | Session-History | 4 | `/v3/session-history/*` |
 | LLM-Call 日志 + Persona 重生成 | 3 | `/v3/llm-call/*`、`/v3/persona/*` |
-| Meta 元数据 | 55 | `/v3/meta/*` |
+| Meta 元数据 | 57 | `/v3/meta/*` |
 | Internal Meta | 4 | `/v3/internal/meta/*` |
 | Instance Destroy | 1 | `/v3/instance/destroy` |
 
-**合计 116 个接口。**
+**合计 118 个接口。**
 
 ---
 
@@ -1192,7 +1192,7 @@ The loads of one skill in one team, oldest first. The caller is an active member
 | `call_id` | The tool call, or `null` |
 | `user_id`, `project`, `harness`, `ts` | From the turn: its user, `{ key, name }` or `null`, `claude`, `codex` or `agy`; and the time |
 
-## 3.7 Meta 元数据（55）
+## 3.7 Meta 元数据（57）
 
 > 元数据面 `/v3/meta/*`，鉴权 `Bearer + x-tdai-service-id + x-tdai-user-key`（`auth/verify` 免 user-key）。
 > 失败 message 格式 `"{error_code}: {detail}"`，HTTP 状态由 mapErrorCode 映射（见 §4.2）。
@@ -1620,6 +1620,29 @@ A Subscription Pool belongs to one team: one pool row (with `team_id`) per team 
 | `check-all` | `team_id?` | manage; without `team_id`, System Admin only | `{ checked, failed }` for the accounts of the team (or of every team) |
 
 Generic group routes (`instance-upstream/groups/create|update|toggle|delete`) answer `400 POOL_GROUP_TEAM_SCOPED` for a pool row. `groups/source-models/update` and `groups/source-refresh` accept a pool row from an admin of its team or System Admin; every other caller gets `403 permission_denied`, also for an unknown id. `client-sources/list` has no pool sources, and `client-sources/update` with a pool source name answers `404 SOURCE_NOT_FOUND`. The names `sub-claude`, `sub-openai` and `sub-antigravity` are reserved for pool rows: an API source with one of them gets `400 SOURCE_NAME_RESERVED`. `team/delete` also deletes the pool rows and accounts of the team and stops their timers. `groups/list` rows carry `team_id`.
+
+### POST /v3/meta/team-skill-analysis/get, /v3/meta/team-skill-analysis/save
+
+The switch of a team for the analysis of its sessions (the search for repeated tasks). An admin of the team or a System Admin only, else `403 permission_denied`. A team that was never saved is off, and nothing switches a team on by itself.
+
+| Path | Body | Result |
+|---|---|---|
+| `get` | `team_id` | The view below |
+| `save` | `team_id`, `enabled`, `expected_version?` | The view after the save |
+
+View: `{ enabled, on_since, version, server_enabled, models }`. `on_since` is the ISO time of the last switch-on, `null` while off. `version` is `null` for a team that was never saved. `server_enabled` is the main switch of the server, `memory.skillSuggestions.enabled`: it is not one of the models and `save` does not check it.
+
+`models` has the keys `model` (server model), `jev`, `embedding` and `judge`, each `{ state, stop }`, where `stop` is `null` unless the state is `stopped`:
+
+| `state` | Meaning |
+|---|---|
+| `ready` | Configured and on |
+| `stopped` | A call to it failed. `stop` has the `step`, the `model` (model name), the `reason` (a fixed code) and `next_at` (ISO time of the next test). A config that turned itself off after `401` or `403` is also `stopped` |
+| `missing` | No config, or turned off by an admin. `judge` is `missing` while the skill judge is off or its source does not offer the chosen model and level |
+
+No answer holds a key, an address or the text of a provider error.
+
+`save` with `enabled: true` answers `409 SKILL_ANALYSIS_MODEL_MISSING` with `data.models` (the names) while a model is `missing`, or while its config turned itself off. A `stopped` model whose config is on does not refuse it. `enabled: false` is always allowed. A save on another `expected_version` answers `409 WRITE_CONFLICT`. `team/delete` removes the switch with the team.
 
 ### POST /v3/internal/meta/subscription-pool/accounts/list
 

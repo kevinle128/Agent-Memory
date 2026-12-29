@@ -103,7 +103,7 @@ describe("the switch", () => {
   it("off: captured turns are stored and written to L0 with no state row", async () => {
     const h = setup();
     open.push({ cleanup: h.cleanup });
-    expect(startSkillSuggestions(false, { capture: h.store, idleMs: IDLE_MS, run: async () => {}, now: () => h.clock.now, log: { warn: () => {} } })).toBeNull();
+    expect(startSkillSuggestions(false, { capture: h.store, run: async () => {}, now: () => h.clock.now, log: { warn: () => {} } })).toBeNull();
     await h.ingest(oneTurn("t1", "ag1", 1));
     expect(h.l0).toEqual(["what changed?", "Nothing."]);
     expect(tables(h.store)).toEqual([]);
@@ -123,6 +123,33 @@ describe("finding work", () => {
     await h.worker.runDue();
     expect(h.runs.map((s) => [s.sessionId, s.agentKey, texts(s)])).toEqual([["sess-ag1", "ag1", [["team-1", ["what changed?"]]]]]);
     expect(h.state("sess-ag1")).toMatchObject({ status: "done", covered_turn_end: T0 + 1000 });
+  });
+
+  it("starts the idle time again for a turn that arrives within it", async () => {
+    const h = running();
+    await h.ingest(oneTurn("t1", "ag1", 1));
+    h.clock.now = T0 + 1000 + IDLE_MS - 1;
+    await h.ingest(oneTurn("t2", "ag1", 4, { ended_at: h.clock.now }, "one more thing"));
+    h.clock.now += 1;
+    await h.worker.runDue();
+    expect(h.runs).toHaveLength(0);
+    h.clock.now += IDLE_MS - 1;
+    await h.worker.runDue();
+    expect(h.runs).toHaveLength(1);
+  });
+
+  it("runs a session again the same idle time after a turn that follows its run", async () => {
+    const h = running();
+    await h.ingest(oneTurn("t1", "ag1", 1));
+    await idle(h);
+    const turn = h.clock.now;
+    await h.ingest(oneTurn("t2", "ag1", 4, { ended_at: turn }, "one more thing"));
+    h.clock.now = turn + IDLE_MS - 1;
+    await h.worker.runDue();
+    expect(h.runs).toHaveLength(1);
+    h.clock.now += 1;
+    await h.worker.runDue();
+    expect(h.runs).toHaveLength(2);
   });
 
   it("waits the idle time from now for a turn that ended long ago", async () => {
@@ -266,7 +293,8 @@ describe("running", () => {
     h.clock.now = T0 + 2000 + IDLE_MS;
     await h.worker.runDue();
     expect(h.runs.map((s) => s.sessionId)).toEqual(["sess-ag2"]);
-    expect(h.state("sess-ag1")).toMatchObject({ status: "waiting", tries: 0, next_at: h.clock.now + IDLE_MS });
+    // The wait is for our own write, so it is short: 10 minutes.
+    expect(h.state("sess-ag1")).toMatchObject({ status: "waiting", tries: 0, next_at: h.clock.now + 600_000 });
   });
 
   it("never holds the capture drain, and a turn that arrives during a run gives a new run", async () => {
@@ -328,7 +356,7 @@ describe("what a run reads", () => {
     h.clock.now = T0 + 86_400_000;
     const second = h.start();
     second.stop();
-    expect(startSkillSuggestions(false, { capture: h.store, idleMs: IDLE_MS, run: async () => {}, now: () => h.clock.now, log: { warn: () => {} } })).toBeNull();
+    expect(startSkillSuggestions(false, { capture: h.store, run: async () => {}, now: () => h.clock.now, log: { warn: () => {} } })).toBeNull();
     h.clock.now += 86_400_000;
     h.start().stop();
     expect(started()).toEqual([T0]);
