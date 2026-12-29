@@ -1,7 +1,7 @@
 /**
  * The catch-up loop starts the sessions that waited at the start, then the sessions with no scene run, then the open L1
- * failures: only when the pipeline is idle, the oldest first, a failure after a wait that grows with its age, and once
- * for each start.
+ * failures: one old session at a time, while half of the worker slots are free and no model is or was lately limited,
+ * the oldest first, a failure after a wait that grows with its age, and once for each start.
  */
 
 import fs from "node:fs/promises";
@@ -13,7 +13,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { StandaloneLLMRunner } from "../adapters/standalone/llm-runner.js";
 import { parseConfig } from "../config.js";
 import { buildGenerationLogIdentity, MemoryGenerationLogStore } from "../core/memory-generation-log/store.js";
-import { maxProviderPauseRemainingMs, pauseProvider, resetProviderPauses } from "../core/report/provider-pause.js";
+import { maxProviderPauseRemainingMs, pauseProvider, resetProviderPauses, settleProviderCall } from "../core/report/provider-pause.js";
 import { LocalStateBackend } from "../core/state/local-backend.js";
 import type { TaskPayload } from "../core/state/types.js";
 import { StorageAdapter } from "../core/storage/adapter.js";
@@ -49,7 +49,7 @@ function failure(ago: number, age = 0, reason = "llm_error: status=429", det = 0
 }
 
 /** A backend, a checkpoint with the given failures and an L0 store with one message for each session in `rows`. */
-async function setup(failures: Record<string, ReturnType<typeof failure>>, rows = Object.keys(failures)) {
+async function setup(failures: Record<string, ReturnType<typeof failure>>, rows = Object.keys(failures), capacity = 60) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "l1-catch-up-unit-"));
   cleanups.push(() => fs.rm(dir, { recursive: true, force: true }));
   const storage = new StorageAdapter(new LocalStorageBackend(dir));
@@ -68,15 +68,16 @@ async function setup(failures: Record<string, ReturnType<typeof failure>>, rows 
   const backend = new LocalStateBackend();
   cleanups.push(() => backend.destroy());
   const enqueue = vi.spyOn(backend, "enqueueTask");
+  const permits = new WorkerPermitPool(capacity);
   const newLoop = (sessionFilter = new SessionFilter()) => new L1CatchUp({
-    backend, instanceId: "inst-a", resolveStorage: async () => storage, resolveStore: async () => store, sessionFilter,
-    logger: quietLogger,
+    backend, pool: permits, instanceId: "inst-a", resolveStorage: async () => storage, resolveStore: async () => store,
+    sessionFilter, logger: quietLogger,
   });
   /** Sessions of the tasks that the loop enqueued, in order. */
   const started = () => enqueue.mock.calls.filter(([t]) => t.data?.triggeredBy === "l1_catch_up").map(([t]) => t.sessionId);
   /** Takes the next task and ends it, as a worker that changes nothing in the checkpoint. */
   const finishTask = async () => backend.ackTask((await backend.consumeTask("test-worker"))!._msgId!);
-  return { dir, storage, store, backend, enqueue, loop: newLoop(), newLoop, started, finishTask };
+  return { dir, storage, store, backend, enqueue, permits, loop: newLoop(), newLoop, started, finishTask };
 }
 
 function startWorker(
@@ -109,7 +110,7 @@ function otherTask(sessionId = "busy-session"): TaskPayload {
 const idle = (backend: LocalStateBackend) => vi.waitFor(() => expect(backend.getSnapshot()).toMatchObject({ queue: 0, pending: 0 }));
 const taken = (backend: LocalStateBackend) => vi.waitFor(() => expect(backend.getSnapshot()).toMatchObject({ queue: 0, pending: 1 }));
 
-describe("L1CatchUp when the pipeline is not idle", () => {
+describe("L1CatchUp when Core has other work", () => {
   async function expectNoStartThenStart(t: Awaited<ReturnType<typeof setup>>, becomeIdle: () => unknown) {
     await t.loop.tick();
     expect(t.started()).toEqual([]);
@@ -125,33 +126,35 @@ describe("L1CatchUp when the pipeline is not idle", () => {
     await expectNoStartThenStart(t, t.finishTask);
   });
 
-  it("waits while a task runs", async () => {
+  it("starts beside a task that runs for new work", async () => {
     const t = await setup({ "s-1": failure(2 * HOUR) });
     const gate = held();
-    startWorker(t.backend, gate.run);
+    startWorker(t.backend, gate.run, { permitPool: t.permits });
     await t.backend.enqueueTask(otherTask());
     await taken(t.backend);
-    await expectNoStartThenStart(t, gate.release);
+    await t.loop.tick();
+    expect(t.started()).toEqual(["s-1"]);
+    gate.release();
   });
 
-  it("waits while a task is parked on a lock", async () => {
+  it("starts beside a task that is parked on a lock, which holds no slot", async () => {
     const t = await setup({ "s-1": failure(2 * HOUR) });
     const lock = `${buildAgentPipelineLockKey("inst-a", "team-a", "agent-a")}:s:busy-session`;
     await t.backend.acquireLock(lock, "another-owner", HOUR);
-    const worker = startWorker(t.backend, async () => {});
+    const worker = startWorker(t.backend, async () => {}, { permitPool: t.permits });
     await t.backend.enqueueTask(otherTask());
     await vi.waitFor(() => expect(worker.getMetrics().parkedTasks).toBe(1));
-    await expectNoStartThenStart(t, () => t.backend.releaseLock(lock, "another-owner"));
+    await t.loop.tick();
+    expect(t.started()).toEqual(["s-1"]);
   });
 
   it("waits while a task waits for a permit", async () => {
-    const t = await setup({ "s-1": failure(2 * HOUR) });
-    const permits = new WorkerPermitPool(1);
-    await permits.acquire();
-    startWorker(t.backend, async () => {}, { permitPool: permits });
+    const t = await setup({ "s-1": failure(2 * HOUR) }, undefined, 1);
+    await t.permits.acquire();
+    startWorker(t.backend, async () => {}, { permitPool: t.permits });
     await t.backend.enqueueTask(otherTask());
     await taken(t.backend);
-    await expectNoStartThenStart(t, () => permits.release());
+    await expectNoStartThenStart(t, () => t.permits.release());
   });
 
   it("waits while the model is paused", async () => {
@@ -432,11 +435,15 @@ describe("L1CatchUp with a provider that refuses", () => {
     model.reply.status = 200;
     advanceClock(15 * 60_000 + 1);
     await t.loop.tick();
+    expect(t.started()).toEqual(["s-first"]);
+    // The wait after the limit follows the pause.
+    advanceClock(15 * 60_000);
+    await t.loop.tick();
     expect(t.started()).toEqual(["s-first", "s-second"]);
     await vi.waitFor(async () => expect(await storedFailure(t, "s-second")).toBeNull());
   });
 
-  it("starts one session between two pauses for a 503 with a short reset, and waits while a topic task is parked", async () => {
+  it("starts one session between two pauses for a 503 with a short reset, and waits after a pause with a parked topic task", async () => {
     const old = () => failure(2 * DAY, 8 * DAY, "llm_error: status=503");
     const t = await setup({ "s-first": old(), "s-second": { ...old(), last_at: Date.now() - DAY - HOUR } });
     const model = await stubModel(503, "Unavailable (reset after 1m)");
@@ -450,7 +457,8 @@ describe("L1CatchUp with a provider that refuses", () => {
     await startOne();
     expect(t.started()).toEqual(["s-first"]);
     expect(maxProviderPauseRemainingMs()).toBeGreaterThan(0);
-    advanceClock(61_000);
+    // The pause of 60 s, then the wait after a limit.
+    advanceClock(61_000 + 15 * 60_000);
     await startOne();
     expect(t.started()).toEqual(["s-first", "s-second"]);
 
@@ -462,7 +470,7 @@ describe("L1CatchUp with a provider that refuses", () => {
     await startOne();
     expect(t.started()).toEqual(["s-first", "s-second", "s-first"]);
 
-    // A topic task that fails during the pause stays parked, so the loop waits after the pause too.
+    // A topic task that fails during the pause stays parked; the wait after the limit holds the loop after the pause.
     await t.backend.enqueueTask({ ...otherTask(), id: "L2-topic", type: "L2" });
     await vi.waitFor(() => expect(worker.getMetrics().parkedTasks).toBe(1));
     advanceClock(61_000);
@@ -513,19 +521,19 @@ describe("L1CatchUp timer", () => {
 
 /** Gives the store these sessions with no scene run, each with the logs of its failed runs. */
 function lostScenes(
-  t: Awaited<ReturnType<typeof setup>>, sessions: Array<[sessionId: string, failedLogKeys?: string[], userId?: string]>,
+  t: Awaited<ReturnType<typeof setup>>, sessions: Array<[sessionId: string, failedLogKeys?: string[], userId?: string, agentId?: string]>,
   goodRunTimes: number[] = [],
 ) {
   const scan = vi.fn<NonNullable<IMemoryStore["listSessionsWithoutSceneRun"]>>(async () => ({
-    sessions: sessions.map(([sessionId, failedLogKeys = [], userId = "user-a"]) =>
-      ({ teamId: "team-a", userId, agentId: "agent-a", sessionId, failedLogKeys })),
+    sessions: sessions.map(([sessionId, failedLogKeys = [], userId = "user-a", agentId = "agent-a"]) =>
+      ({ teamId: "team-a", userId, agentId, sessionId, failedLogKeys })),
     goodRunTimes,
   }));
   t.store.listSessionsWithoutSceneRun = scan;
   return scan;
 }
 
-const sceneKey = (sessionId: string) => buildProfileL2Key({ teamId: "team-a", agentId: "agent-a", sessionId });
+const sceneKey = (sessionId: string, agentId = "agent-a") => buildProfileL2Key({ teamId: "team-a", agentId, sessionId });
 
 /** Writes the log of a failed scene run, as the scene runner does, and returns its key. */
 async function failedScene(
@@ -772,10 +780,267 @@ describe("L1CatchUp with the scene runner", () => {
     expect(model.reply.calls).toBe(0);
 
     const loop = new L1CatchUp({
-      backend: t.backend, instanceId: "inst-a", resolveStorage: async () => t.storage, resolveStore: async () => store,
+      backend: t.backend, pool: t.permits, instanceId: "inst-a", resolveStorage: async () => t.storage, resolveStore: async () => store,
       sessionFilter: new SessionFilter(), logger: quietLogger,
     });
     await loop.tick();
     expect(t.enqueue.mock.calls.map(([task]) => [task.sessionId, task.data?.retryCount])).toEqual([[sceneKey("s-1"), 1]]);
+  });
+});
+
+/** A task that a worker has taken: it is unfinished and out of the queue. Returns its end. */
+async function running(t: Awaited<ReturnType<typeof setup>>, task: TaskPayload) {
+  await t.backend.enqueueTask(task);
+  const claimed = await t.backend.consumeTask("test-worker");
+  return () => t.backend.ackTask(claimed!._msgId!);
+}
+
+/** A scene or persona task, as the pipeline makes it for new work. */
+const sceneTask = (sessionId: string, agentId = "agent-a", type: "L2" | "L3" = "L2"): TaskPayload =>
+  ({ ...otherTask(sceneKey(sessionId, agentId)), id: `${type}-${sessionId}`, type, agentId });
+
+const takeSlots = async (t: Awaited<ReturnType<typeof setup>>, count: number) => {
+  for (let i = 0; i < count; i++) await t.permits.acquire();
+};
+
+/** The lines of the loop about a long wait. */
+function waitLines() {
+  const info = vi.spyOn(quietLogger, "info");
+  info.mockClear();
+  cleanups.push(() => info.mockRestore());
+  return () => info.mock.calls.map((call: unknown[]) => String(call[0])).filter((line) => line.includes("no old session started"));
+}
+
+const waitLine = (minutes: number, reason: string) => `[l1-catch-up] no old session started for ${minutes} minutes: ${reason}`;
+
+/** A tick, then one an hour later with the same block. */
+async function hourBlocked(t: Awaited<ReturnType<typeof setup>>, again: () => unknown = () => {}) {
+  await t.loop.tick();
+  advanceClock(HOUR);
+  again();
+  await t.loop.tick();
+}
+
+describe("L1CatchUp checks before a start", () => {
+  it.each([
+    ["model paused", () => pauseProvider("http://model.invalid", "stub-model", 60_000)],
+    ["wait after a provider limit", () => settleProviderCall("http://model.invalid", "stub-model", { ok: false, probe: false, resetMs: 0, httpStatus: 429 })],
+  ])("starts nothing, with the reason: %s", async (reason, limit) => {
+    const t = await setup({ "s-1": failure(2 * HOUR) });
+    const lines = waitLines();
+    limit();
+    await hourBlocked(t, limit);
+    expect(t.started()).toEqual([]);
+    expect(lines()).toEqual([waitLine(60, reason)]);
+  });
+
+  it.each([
+    ["a task in the queue", 60, "tasks wait", (t: Awaited<ReturnType<typeof setup>>) => t.backend.enqueueTask(otherTask())],
+    ["a task that waits for a slot", 2, "tasks wait", async (t: Awaited<ReturnType<typeof setup>>) => {
+      await takeSlots(t, 2);
+      void t.permits.acquire();
+    }],
+    ["half of 60 slots", 60, "slots in use: 30 of 60", (t: Awaited<ReturnType<typeof setup>>) => takeSlots(t, 30)],
+    ["half of 8 slots", 8, "slots in use: 4 of 8", (t: Awaited<ReturnType<typeof setup>>) => takeSlots(t, 4)],
+    ["more than half of 5 slots", 5, "slots in use: 3 of 5", (t: Awaited<ReturnType<typeof setup>>) => takeSlots(t, 3)],
+  ])("starts nothing with %s", async (_name, capacity, reason, block) => {
+    const t = await setup({ "s-1": failure(2 * HOUR) }, undefined, capacity);
+    const lines = waitLines();
+    await block(t);
+    await hourBlocked(t);
+    expect(t.started()).toEqual([]);
+    expect(lines()).toEqual([waitLine(60, reason)]);
+  });
+
+  it.each([[60, 29], [8, 3], [5, 2]])("starts with %i slots of which %i are in use", async (capacity, used) => {
+    const t = await setup({ "s-1": failure(2 * HOUR) }, undefined, capacity);
+    await takeSlots(t, used);
+    await t.loop.tick();
+    expect(t.started()).toEqual(["s-1"]);
+  });
+
+  it("starts nothing 14 minutes after a pause, and starts after 15 minutes", async () => {
+    const t = await setup({ "s-1": failure(2 * HOUR) });
+    pauseProvider("http://model.invalid", "stub-model", 60_000);
+    advanceClock(60_000 + 14 * 60_000);
+    await t.loop.tick();
+    expect(t.started()).toEqual([]);
+    advanceClock(60_000);
+    await t.loop.tick();
+    expect(t.started()).toEqual(["s-1"]);
+  });
+});
+
+describe("L1CatchUp with one old session at a time", () => {
+  it("starts no second old session before the last of three batches ends, nor before its scene and persona runs", async () => {
+    // The key of the scene task holds the session id in encoded form.
+    const t = await setup({});
+    waitingSessions(t, "agent:kite:main", "s-second");
+    const lines = waitLines();
+    await t.loop.tick();
+    let end = await t.backend.consumeTask("test-worker");
+    for (const next of [otherTask("agent:kite:main"), otherTask("agent:kite:main"), sceneTask("agent:kite:main"), sceneTask("agent:kite:main", "agent-a", "L3")]) {
+      await t.loop.tick();
+      expect(t.started()).toEqual(["agent:kite:main"]);
+      // The next task is in the queue before the present one ends.
+      await t.backend.enqueueTask(next);
+      await t.backend.ackTask(end!._msgId!);
+      end = await t.backend.consumeTask("test-worker");
+    }
+    await hourBlocked(t);
+    expect(t.started()).toEqual(["agent:kite:main"]);
+    expect(lines().at(-1)).toContain(": old session still runs");
+    await t.backend.ackTask(end!._msgId!);
+    await t.loop.tick();
+    expect(t.started()).toEqual(["agent:kite:main", "s-second"]);
+  });
+
+  it("starts no second old session while the scene run that it started is open", async () => {
+    const t = await setup({ "s-failed": failure(2 * HOUR) });
+    lostScenes(t, [["s-1"], ["s-2", [], "user-a", "agent-b"]]);
+    await t.loop.tick();
+    const scene = await t.backend.consumeTask("test-worker");
+    await t.loop.tick();
+    expect(t.started()).toEqual([sceneKey("s-1")]);
+    await t.backend.ackTask(scene!._msgId!);
+    await t.loop.tick();
+    expect(t.started()).toEqual([sceneKey("s-1"), sceneKey("s-2", "agent-b")]);
+  });
+});
+
+describe("L1CatchUp with a session that Core works on now", () => {
+  it.each([["a team and agent", "team-a"], ["no team, as of /capture", undefined]])(
+    "drops a waiting session with an open task that has %s", async (_name, teamId) => {
+      const t = await setup({});
+      const end = await running(t, { ...otherTask("s-live"), teamId });
+      waitingSessions(t, "s-live", "s-wait");
+      await t.loop.tick();
+      expect(t.started()).toEqual(["s-wait"]);
+      await end();
+      await nextTick(t);
+      expect(t.started()).toEqual(["s-wait"]);
+    },
+  );
+
+  it("starts an old failure with an open task only after the task ended", async () => {
+    const t = await setup({ "s-1": failure(2 * HOUR) });
+    const end = await running(t, { ...otherTask("s-1"), teamId: undefined });
+    await t.loop.tick();
+    expect(t.started()).toEqual([]);
+    await end();
+    await t.loop.tick();
+    expect(t.started()).toEqual(["s-1"]);
+  });
+
+  it("keeps an old failure when its session gets a task during the reads", async () => {
+    const t = await setup({ "s-1": failure(2 * HOUR) });
+    const read = t.store.queryL0GroupedBySessionId;
+    let end!: () => Promise<void>;
+    vi.spyOn(t.store, "queryL0GroupedBySessionId").mockImplementationOnce(async (...args) => {
+      end = await running(t, otherTask("s-1"));
+      return read(...args);
+    });
+    await t.loop.tick();
+    expect(t.started()).toEqual([]);
+    await end();
+    await t.loop.tick();
+    expect(t.started()).toEqual(["s-1"]);
+  });
+});
+
+describe("L1CatchUp scene runs of a busy agent", () => {
+  it.each(["L2", "L3"] as const)("takes the first entry of a free agent while an %s task of another agent is open", async (type) => {
+    const t = await setup({});
+    const end = await running(t, sceneTask("s-new", "agent-a", type));
+    lostScenes(t, [["s-1"], ["s-2", [], "user-a", "agent-b"]]);
+    await t.loop.tick();
+    expect(t.started()).toEqual([sceneKey("s-2", "agent-b")]);
+    await end();
+    await nextTick(t);
+    expect(t.started()).toEqual([sceneKey("s-2", "agent-b"), sceneKey("s-1")]);
+  });
+
+  it("goes on to the old failures when all agents are busy, and keeps the entry", async () => {
+    const t = await setup({ "s-failed": failure(2 * HOUR) });
+    const end = await running(t, sceneTask("s-new"));
+    lostScenes(t, [["s-1"]]);
+    await t.loop.tick();
+    expect(t.started()).toEqual(["s-failed"]);
+    await end();
+    await nextTick(t);
+    expect(t.started()).toEqual(["s-failed", sceneKey("s-1")]);
+  });
+
+  it("gives the reason when all agents are busy and no old failure is due", async () => {
+    const t = await setup({});
+    await running(t, sceneTask("s-new"));
+    lostScenes(t, [["s-1"]]);
+    const lines = waitLines();
+    await hourBlocked(t);
+    expect(t.started()).toEqual([]);
+    expect(lines()).toEqual([waitLine(60, "scene work of the same agents")]);
+  });
+
+  it("keeps the entry when its agent gets a scene task during the reads", async () => {
+    const t = await setup({});
+    lostScenes(t, [["s-1", ["memory-generation-logs/v1/none.json"]]]);
+    let end!: () => Promise<void>;
+    const read = vi.spyOn(MemoryGenerationLogStore.prototype, "getByKey").mockImplementationOnce(async () => {
+      end = await running(t, sceneTask("s-new"));
+      return null;
+    });
+    cleanups.push(() => read.mockRestore());
+    await t.loop.tick();
+    expect(t.started()).toEqual([]);
+    await end();
+    await t.loop.tick();
+    expect(t.started()).toEqual([sceneKey("s-1")]);
+  });
+});
+
+describe("L1CatchUp log line about a long wait", () => {
+  it("writes one line after 60 minutes and then one each hour", async () => {
+    const t = await setup({ "s-1": failure(2 * HOUR) });
+    await takeSlots(t, 30);
+    const lines = waitLines();
+    const tickAfter = async (minutes: number) => {
+      advanceClock(minutes * 60_000);
+      await t.loop.tick();
+      return lines().length;
+    };
+    await t.loop.tick();
+    expect(await tickAfter(59)).toBe(0);
+    expect(await tickAfter(1)).toBe(1);
+    expect(await tickAfter(1)).toBe(1);
+    expect(await tickAfter(58)).toBe(1);
+    expect(await tickAfter(1)).toBe(2);
+    expect(lines()).toEqual([waitLine(60, "slots in use: 30 of 60"), waitLine(120, "slots in use: 30 of 60")]);
+  });
+
+  it.each([
+    ["a start", { "s-1": failure(2 * HOUR), "s-2": failure(2 * HOUR) }],
+    ["a tick that finds nothing left to do", {}],
+  ])("counts the time again after %s", async (_name, failures) => {
+    const t = await setup(failures, undefined, 2);
+    await takeSlots(t, 1);
+    const lines = waitLines();
+    await t.loop.tick();
+    advanceClock(59 * 60_000);
+    t.permits.release();
+    await t.loop.tick();
+    if (t.started().length) await t.finishTask();
+    await takeSlots(t, 1);
+    advanceClock(60_000);
+    await t.loop.tick();
+    advanceClock(59 * 60_000);
+    await t.loop.tick();
+    expect(lines()).toEqual([]);
+  });
+
+  it("writes no line while there is nothing to do", async () => {
+    const t = await setup({});
+    const lines = waitLines();
+    await hourBlocked(t);
+    expect(lines()).toEqual([]);
   });
 });

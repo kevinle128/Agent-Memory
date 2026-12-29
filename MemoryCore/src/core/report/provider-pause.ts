@@ -89,6 +89,12 @@ interface PauseState {
 }
 
 const pauses = new Map<string, PauseState>();
+/** When the last limit of a provider ended or will end; 0 before the first one. */
+let lastLimitEndMs = 0;
+
+export function lastProviderLimitEndMs(): number {
+  return lastLimitEndMs;
+}
 
 function pauseKey(baseUrl: string | undefined, model: string): string {
   return `${baseUrl ?? ""} ${model}`;
@@ -100,6 +106,7 @@ export function pauseProvider(baseUrl: string | undefined, model: string, ms: nu
   const key = pauseKey(baseUrl, model);
   const until = Math.max(pauses.get(key)?.until ?? 0, nowMs + pauseMs);
   pauses.set(key, { until });
+  lastLimitEndMs = Math.max(lastLimitEndMs, until);
   return until - nowMs;
 }
 
@@ -161,6 +168,8 @@ export function settleProviderCall(
     return 0;
   }
   if (result.resetMs > 0) return pauseProvider(baseUrl, model, result.resetMs, nowMs);
+  // A 429 that names no wait starts no pause here, yet it is a limit.
+  if (result.httpStatus === 429) lastLimitEndMs = Math.max(lastLimitEndMs, nowMs);
   // 402 (no credit) is about payment, not about the input, and names no reset time.
   if (result.httpStatus === 402 && !(result.probe && result.aborted)) {
     return pauseProvider(baseUrl, model, MAX_PROVIDER_PAUSE_MS, nowMs);
@@ -183,4 +192,5 @@ export function settleProviderCall(
 /** Clear all pauses. For tests. */
 export function resetProviderPauses(): void {
   pauses.clear();
+  lastLimitEndMs = 0;
 }

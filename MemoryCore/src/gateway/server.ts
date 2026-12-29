@@ -2628,6 +2628,7 @@ export class TdaiGateway {
       const { L1CatchUp } = await import("../services/l1-catch-up.js");
       this.l1CatchUp = new L1CatchUp({
         backend: this.stateBackend,
+        pool: this.workerPermitPool!,
         instanceId,
         resolveStorage: () => this.resolveStorageForInstance(instanceId),
         resolveStore: () => this.resolveMemoryStoreForInstance(instanceId),

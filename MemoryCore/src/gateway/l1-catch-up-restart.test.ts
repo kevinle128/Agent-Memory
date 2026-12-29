@@ -140,6 +140,8 @@ async function restartWithOpenFailure() {
   const failure = checkpoint.runner_states[SESSION].l1_failure;
   failure.first_at = failure.last_at = Date.now() - 2 * HOUR_MS;
   await writeFile(checkpointFile, JSON.stringify(checkpoint));
+  // A new process has no memory of the 429, which would hold back old work.
+  resetProviderPauses();
   model.state.refusing = false;
   model.state.extractionCalls = 0;
 
@@ -225,6 +227,35 @@ describe("session with an unread message at a restart", () => {
     await vi.waitFor(() => expect(startedByLoop()).toEqual([SESSION, "session-canoe"]), { timeout: 10_000 });
     await idle();
     expect(model.state.extractionCalls).toBe(2);
+  });
+});
+
+describe("session with an unread message on a Core that works", () => {
+  it("is read while the model call of a new session does not end", async () => {
+    const { dir, model } = await prepare();
+    await withoutWarmUp(dir);
+    model.state.refusing = false;
+    const first = await startCore(dir, model.baseUrl);
+    await addMessage(first, `I keep a blue kite named ${MARKER} in the shed.`);
+    await first.stop();
+
+    // With the warm-up, the first message of the new session starts its run at once.
+    await writeFile(path.join(dir, "gateway.json"), "{}");
+    const { gateway, memories } = await restart(dir, model.baseUrl);
+    let release!: () => void;
+    model.state.hold = new Promise((resolve) => { release = resolve; });
+    cleanups.push(() => release());
+    await addMessage(gateway, `I keep a canoe named ${LATER_MARKER} there.`, "session-canoe");
+    await vi.waitFor(() => expect(model.state.running).toBe(1), { timeout: 10_000 });
+    // Only the call of the new session waits.
+    model.state.hold = Promise.resolve();
+    model.state.extractionCalls = 0;
+
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    await vi.waitFor(() => expect(model.state.extractionCalls).toBe(1), { timeout: 10_000 });
+    await vi.waitFor(async () => expect((await memories()).items.map((item) => item.content)).toEqual(["The user owns a kite."]), { timeout: 10_000 });
+    expect(model.state.running).toBe(1);
   });
 });
 

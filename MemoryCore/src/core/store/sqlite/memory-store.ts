@@ -2786,14 +2786,20 @@ export class VectorStore implements IMemoryStore {
   }
 
   /**
-   * See `IMemoryStore.listL0SessionsWaiting`. One read for each session: a `GROUP BY` over the recording time reads
-   * every stored row in one step and holds the thread much longer.
+   * See `IMemoryStore.listL0SessionsWaiting`. A read for each session key and one for its first unread message: a read
+   * of all keys or a `GROUP BY` over the recording time holds the thread much longer.
    */
   async listL0SessionsWaiting(cursorOf: (sessionKey: string) => number): Promise<L0WaitingSession[]> {
     if (this.degraded) throw new Error(`${TAG} listL0SessionsWaiting refused: store is degraded`);
-    const sessions = this.db.prepare("SELECT DISTINCT session_key FROM l0_conversations").all() as Array<{ session_key: string }>;
+    const key = "SELECT session_key FROM l0_conversations";
+    // `>=` for the first read: the column permits an empty key.
+    const firstKey = this.db.prepare(`${key} WHERE session_key >= '' ORDER BY session_key LIMIT 1`);
+    const nextKey = this.db.prepare(`${key} WHERE session_key > ? ORDER BY session_key LIMIT 1`);
+    type Key = { session_key: string } | undefined;
     const waiting: Array<{ recordedAt: string; session: L0WaitingSession }> = [];
-    for (const [index, { session_key: sessionKey }] of sessions.entries()) {
+    let next = firstKey.get() as Key;
+    for (let index = 0; next; index++, next = nextKey.get(next.session_key) as Key) {
+      const sessionKey = next.session_key;
       // Give other work a turn: each read holds the thread.
       if (index > 0 && index % 100 === 0) await new Promise((resolve) => setImmediate(resolve));
       const cursor = cursorOf(sessionKey);

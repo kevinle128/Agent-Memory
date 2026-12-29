@@ -66,7 +66,7 @@ describe("listL0SessionsWaiting", () => {
     expect(list.map((s) => s.sessionKey)).toEqual(["c-oldest", "a-newest", "b-oldest-read"]);
   });
 
-  it("reads the session keys from the session index alone", async () => {
+  it("reads one session key at a time, from the session index alone", async () => {
     put("one", 1_000);
     const db = store.getRawDb();
     const prepare = vi.spyOn(db, "prepare");
@@ -74,9 +74,21 @@ describe("listL0SessionsWaiting", () => {
     const sql = prepare.mock.calls.map(([text]) => text);
     prepare.mockRestore();
 
-    expect(sql).toHaveLength(1);
-    const plan = db.prepare(`EXPLAIN QUERY PLAN ${sql[0]}`).all() as Array<{ detail: string }>;
-    expect(plan.map((row) => row.detail)).toEqual([expect.stringContaining("COVERING INDEX idx_l0_session")]);
+    expect(sql).toHaveLength(2);
+    for (const text of sql) {
+      expect(text).toContain("LIMIT 1");
+      const plan = db.prepare(`EXPLAIN QUERY PLAN ${text}`).all(...(text.includes("?") ? [""] : [])) as Array<{ detail: string }>;
+      expect(plan.map((row) => row.detail)).toEqual([expect.stringMatching(/^SEARCH .*COVERING INDEX idx_l0_session/)]);
+    }
+  });
+
+  it("lists a session with an empty key and each other session once", async () => {
+    put("b", 1_000);
+    put("", 2_000);
+    put("a", 3_000);
+    put("a", 4_000);
+
+    expect((await store.listL0SessionsWaiting(unread)).map((s) => s.sessionKey)).toEqual(["b", "", "a"]);
   });
 
   it("gives other work a turn after 100 sessions", async () => {

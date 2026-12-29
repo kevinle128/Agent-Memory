@@ -2,6 +2,7 @@ import { APICallError, NoOutputGeneratedError, RetryError } from "ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   beginProviderCall,
+  lastProviderLimitEndMs,
   MAX_PROVIDER_PAUSE_MS,
   maxProviderPauseRemainingMs,
   pauseProvider,
@@ -183,6 +184,40 @@ describe("a provider without credit (HTTP 402)", () => {
     expect(beginProviderCall("u", "m", after).probe).toBe(true);
     expect(settleProviderCall("u", "m", { ok: false, probe: true, resetMs: 0, httpStatus }, after)).toBe(0);
     expect(beginProviderCall("u", "m", after + 1)).toEqual({ waitMs: 0, probe: false });
+  });
+});
+
+describe("the time of the last limit", () => {
+  const now = 1_000_000;
+  const failed = { ok: false, probe: false, resetMs: 0 } as const;
+
+  it("is the end of the latest pause, and stays after a good call ends the pause", () => {
+    expect(lastProviderLimitEndMs()).toBe(0);
+    expect(pauseProvider("u", "m", 5 * 60_000, now)).toBe(5 * 60_000);
+    pauseProvider("u", "other", 60_000, now);
+    expect(lastProviderLimitEndMs()).toBe(now + 5 * 60_000);
+    settleProviderCall("u", "m", { ok: true }, now + 5 * 60_000 + 1);
+    expect(lastProviderLimitEndMs()).toBe(now + 5 * 60_000);
+    resetProviderPauses();
+    expect(lastProviderLimitEndMs()).toBe(0);
+  });
+
+  it("is the moment of a 429 that names no wait", () => {
+    expect(settleProviderCall("u", "m", { ...failed, httpStatus: 429 }, now)).toBe(0);
+    expect(lastProviderLimitEndMs()).toBe(now);
+    expect(beginProviderCall("u", "m", now)).toEqual({ waitMs: 0, probe: false });
+  });
+
+  it.each([400, 500, 503, undefined])("is not set by status %s without a wait", (httpStatus) => {
+    expect(settleProviderCall("u", "m", { ...failed, httpStatus }, now)).toBe(0);
+    expect(lastProviderLimitEndMs()).toBe(0);
+  });
+
+  it("is the end of the pause that a 429 with a wait or a 402 starts", () => {
+    expect(settleProviderCall("u", "m", { ...failed, resetMs: 30_000, httpStatus: 429 }, now)).toBe(30_000);
+    expect(lastProviderLimitEndMs()).toBe(now + 30_000);
+    expect(settleProviderCall("u", "m", { ...failed, httpStatus: 402 }, now)).toBe(MAX_PROVIDER_PAUSE_MS);
+    expect(lastProviderLimitEndMs()).toBe(now + MAX_PROVIDER_PAUSE_MS);
   });
 });
 
