@@ -42,3 +42,38 @@ describe('two feedback stores on one file', () => {
     expect(readFileSync(path, 'utf8')).toBe('{ not json');
   });
 });
+
+describe('an entry of a type that this Panel does not know', () => {
+  const unknown = {
+    instance_id: 'default',
+    team_id: 'team',
+    target_type: 'a_later_type',
+    target_id: 'x',
+    rating: 'down',
+    note: 'kept as it is',
+    user_id: 'usr',
+    updated_at: '2026-01-01T00:00:00.000Z',
+    a_later_field: { nested: 1 },
+  };
+  const kept = () =>
+    (JSON.parse(readFileSync(path, 'utf8')) as { entries: Array<{ target_type: string }> }).entries.filter(
+      (e) => e.target_type === unknown.target_type,
+    );
+
+  it('stays through a new rating, a changed one and a removed one', () => {
+    writeFileSync(path, JSON.stringify({ version: 1, entries: [unknown] }));
+    const store = new FileFeedbackStore(path);
+    const key = { instance_id: 'default', team_id: 'team', target_type: 'skill' as const, target_id: 'first', user_id: 'usr' };
+    for (const rating of ['up', 'down', null] as const) {
+      store.set(key, rating, '');
+      expect(kept()).toEqual([unknown]);
+    }
+  });
+
+  it('keeps a rating of a judgement', () => {
+    const store = new FileFeedbackStore(path);
+    store.set({ instance_id: 'default', team_id: 'team', target_type: 'skill_use', target_id: 'j', user_id: 'usr' }, 'up', '');
+    const read = new FileFeedbackStore(path).list(scope, [{ target_type: 'skill_use', target_id: 'j' }]);
+    expect(read.map((e) => e.rating)).toEqual(['up']);
+  });
+});

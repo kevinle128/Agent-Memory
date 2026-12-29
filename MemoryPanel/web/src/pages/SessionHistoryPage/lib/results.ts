@@ -28,6 +28,11 @@ export interface ResultItem {
   tag: string;
   tone: Tone;
   steps: ResultStep[];
+  /** Labelled answers, shown on the closed row in place of the tag. */
+  answers?: Array<{ question: string; answer: string; tone: Tone }>;
+  /** Items of the session that show the result; one without a message id has no link. */
+  evidence?: Array<{ key: string; messageId: string | null }>;
+  judgedBy?: { label: string; text: string };
   /** Null when the result has no lasting id to rate. */
   rating: { type: FeedbackTargetType; id: string } | null;
   /** First source message, for the link to the original chat. */

@@ -174,6 +174,7 @@ export function SessionHistoryPage() {
     extraction: useFeedback(activeTeamId, 'extraction', ratedIds('extraction')),
     skill: useFeedback(activeTeamId, 'skill', ratedIds('skill')),
     injection: useFeedback(activeTeamId, 'injection', ratedIds('injection')),
+    skill_use: useFeedback(activeTeamId, 'skill_use', ratedIds('skill_use')),
   };
 
   const memberName = useCallback(
@@ -250,6 +251,7 @@ export function SessionHistoryPage() {
               : []),
             ...(item.stored ? [{ label: t('sessionHistory.link.chatMemory'), onClick: () => openChat() }] : []),
           ],
+    openMessage: ownAgent ? openChat : undefined,
     body: (item) => {
       const p = item.proposal;
       if (!p) return null;

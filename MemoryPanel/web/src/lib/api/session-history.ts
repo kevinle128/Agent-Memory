@@ -221,6 +221,23 @@ export interface RawCallDetail {
   cut: boolean;
 }
 
+/** What the server found about one use of a skill. Codes and answers are its words. */
+export interface SkillJudgement {
+  /** `waiting`, `judged` or `stopped`. */
+  status: string;
+  reason: string | null;
+  task_label: string | null;
+  goal: string | null;
+  follow: string | null;
+  note: string | null;
+  problem: { step: { id: string; line: string }; text: string } | null;
+  evidence: Array<{ item_key: string; message_id: string | null }>;
+  /** Of a waiting use null; of a stopped use those of the last try. */
+  model: string | null;
+  thinking: string | null;
+  judged_at: string | null;
+}
+
 /** One time that a session loaded a skill. */
 export interface SkillLoad {
   /** `unknown` when no stored skill could be told apart for this load. */
@@ -235,6 +252,14 @@ export interface SkillLoad {
   item_key: string;
   harness: string;
   ts: string;
+  /** The place of the load with `item_key`. These and the two below are absent from an older Core. */
+  device_id?: string;
+  stream_id?: string;
+  turn_id?: string;
+  /** First message of the turn; null when it is not stored. */
+  message_id?: string | null;
+  /** Only on the first load of a use, of a team whose sessions are judged. */
+  judgement?: SkillJudgement;
 }
 
 export interface SkillLoads {

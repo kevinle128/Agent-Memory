@@ -263,7 +263,7 @@ export function SessionTabs(props: {
         )}
         {tab === 'skills' && (
           <>
-            <SkillLoadsSection part={skillLoads} />
+            <SkillLoadsSection part={skillLoads} rows={rows} />
             {detail.loading ? (
               <p className="_sh-mut _sh-none">{t('sessionHistory.loading')}</p>
             ) : detail.error ? null : taskError ? (
