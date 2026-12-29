@@ -20,6 +20,11 @@ describe("one-task directive rule in L1 prompts", () => {
   });
 });
 
+it("tells the work prompt not to turn one fix into a general rule", () => {
+  expect(EXTRACT_WORK_MEMORIES_SYSTEM_PROMPT).toContain("Do not turn it into a general rule, standard, or principle.");
+  expect(EXTRACT_WORK_MEMORIES_SYSTEM_PROMPT).toContain("only when a person states or explicitly adopts the rule or method");
+});
+
 describe("one-task directive rule in scene prompts", () => {
   const params = {
     memoriesJson: "[]",

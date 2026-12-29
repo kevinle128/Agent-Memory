@@ -178,6 +178,13 @@ Using the background and the current scene, extract shareable core work informat
    - Extract it only when a human member adopts or confirms it, or when the Agent output itself is a clear tool execution result, deliverable, or experiment result.
    - An AI-generated draft, proposal, or analysis can be extracted as work_artifact or work_method if it is explicitly used as a work asset later.
 
+8. Record only what the messages say:
+   - One fix, one setting, or one decision is a work_fact. Do not turn it into a general rule, standard, or principle.
+   - Extract a work_method only when a person states or explicitly adopts the rule or method, or when the messages show that the project repeats the practice.
+   - A rule that a person states for later work ("always", "never", "from now on") is a work_method. Always extract it, also when the message is short.
+   - Do not add a reason, a constraint, or an importance that the messages do not state.
+   - When a later message corrects an earlier one, write only the corrected fact, not the wrong value and not the story of the correction.
+
 ---
 
 ### The four supported types of work memory
