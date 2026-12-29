@@ -111,6 +111,7 @@ import type {
   InstanceUpstreamConfigEntity,
   TeamLangfuseEntity,
   UpsertTeamLangfuseInput,
+  TeamSkillAnalysisEntity,
   InstanceUpstreamConfigFilter,
   CreateInstanceUpstreamGroupInput,
   UpdateInstanceUpstreamGroupInput,
@@ -304,6 +305,27 @@ interface SkillJudgeStored {
   thinking: string;
 }
 
+/** The four models that the task analysis needs. */
+export type AnalysisModel = "model" | "jev" | "embedding" | "judge";
+
+/** The state of one of them. */
+export interface AnalysisModelStatus {
+  /** `missing`: no config, or an admin turned it off. `stopped`: a call to it failed. */
+  state: "ready" | "stopped" | "missing";
+  /** False while the config is off or absent: "on" is refused then, also for a `stopped` model. */
+  configOn: boolean;
+  stop: { step: string; model: string; reason: string; next_at: string } | null;
+}
+
+/** Wiring of the task analysis, set by the gateway. */
+export interface SkillAnalysisHooks {
+  /** `memory.skillSuggestions.enabled`. */
+  serverEnabled: boolean;
+  /** The name of the server model; undefined while none is configured. */
+  serverModel: () => string | undefined;
+  stopOf: (model: AnalysisModel) => { step: string; reason: string; nextAt: number } | undefined;
+}
+
 /** Time limit of one decision provider call (probe and run-time). */
 const DECISION_PROVIDER_TIMEOUT_MS = 45_000;
 
@@ -452,6 +474,11 @@ export class MetadataService {
   private readonly subscriptionOAuthPending = new Map<string, PendingSubscriptionOAuth & { teamId: string; userId: string }>();
   private subscriptionPoolHooks: SubscriptionPoolHooks = { adapterFor: subscriptionAdapterFor };
   private decisionFetcher: typeof fetch | undefined;
+  private skillAnalysisHooks: SkillAnalysisHooks = {
+    serverEnabled: false,
+    serverModel: () => undefined,
+    stopOf: () => undefined,
+  };
 
   constructor(
     private readonly store: IMetadataStore,
@@ -481,6 +508,10 @@ export class MetadataService {
 
   setSubscriptionPoolHooks(hooks: Partial<SubscriptionPoolHooks>): void {
     this.subscriptionPoolHooks = { ...this.subscriptionPoolHooks, ...hooks };
+  }
+
+  setSkillAnalysisHooks(hooks: Partial<SkillAnalysisHooks>): void {
+    this.skillAnalysisHooks = { ...this.skillAnalysisHooks, ...hooks };
   }
 
   // ── UserSessionDefault (v3.3) ──
@@ -4548,20 +4579,20 @@ export class MetadataService {
 
   // ── Langfuse connection of a team ──────────────────────────────────
 
-  private async assertTeamLangfuseAdmin(ctx: V3AuthContext, teamId: string): Promise<void> {
+  private async assertTeamSettingsAdmin(ctx: V3AuthContext, teamId: string): Promise<void> {
     if ((await this.teamPoolRole(ctx, teamId)) !== "manage") {
-      throw new MetadataError("permission_denied", "only an admin of the team can manage its Langfuse connection");
+      throw new MetadataError("permission_denied", "only an admin of the team can manage this setting");
     }
     await this.assertTeamExists(teamId);
   }
 
   async getTeamLangfuse(ctx: V3AuthContext, teamId: string): Promise<Record<string, unknown>> {
-    await this.assertTeamLangfuseAdmin(ctx, teamId);
+    await this.assertTeamSettingsAdmin(ctx, teamId);
     return this.toPublicTeamLangfuse(await this.store.getTeamLangfuse(teamId));
   }
 
   async testTeamLangfuse(ctx: V3AuthContext, input: TeamLangfuseInput): Promise<{ project_name: string }> {
-    await this.assertTeamLangfuseAdmin(ctx, input.team_id);
+    await this.assertTeamSettingsAdmin(ctx, input.team_id);
     return { project_name: (await this.probeTeamLangfuse(input)).project_name };
   }
 
@@ -4570,7 +4601,7 @@ export class MetadataService {
     ctx: V3AuthContext,
     input: (TeamLangfuseInput & { enabled: true; expected_version?: number }) | { team_id: string; enabled: false; expected_version?: number },
   ): Promise<Record<string, unknown>> {
-    await this.assertTeamLangfuseAdmin(ctx, input.team_id);
+    await this.assertTeamSettingsAdmin(ctx, input.team_id);
     let row: UpsertTeamLangfuseInput;
     if (input.enabled) {
       row = { team_id: input.team_id, enabled: true, ...(await this.probeTeamLangfuse(input)) };
@@ -4620,6 +4651,77 @@ export class MetadataService {
   private toPublicTeamLangfuse(row: TeamLangfuseEntity | null): Record<string, unknown> {
     if (!row) return { configured: false, enabled: false, host: "", public_key: "", project_name: "", version: null, updated_at: null };
     return { configured: true, enabled: row.enabled, host: row.host, public_key: row.public_key, project_name: row.project_name, version: row.version, updated_at: row.updated_at };
+  }
+
+  // ── Task analysis switch of a team ─────────────────────────────────
+
+  /** The switch of a team for the search and the judge: `on` now, and whether it was on at a time (epoch ms). */
+  async teamAnalysis(teamId: string): Promise<{ on: boolean; wasOn: (time: number) => boolean }> {
+    const row = await this.store.getTeamSkillAnalysis(teamId);
+    return {
+      on: row?.enabled ?? false,
+      wasOn: (time) => !!row?.periods.some((p) => time >= p.from && (p.to === null || time < p.to)),
+    };
+  }
+
+  async skillAnalysisModels(): Promise<Record<AnalysisModel, AnalysisModelStatus>> {
+    const { serverModel, stopOf } = this.skillAnalysisHooks;
+    // `model` is undefined when there is no config at all.
+    const status = (model: string | undefined, configOn: boolean, stop: ReturnType<typeof stopOf>): AnalysisModelStatus => {
+      // A config that turned itself off after a refused key still exists, and its stop keeps the status.
+      if (model === undefined || (!configOn && !(stop && /\bstatus=40[13]\b/.test(stop.reason)))) return { state: "missing", configOn, stop: null };
+      if (!stop) return { state: "ready", configOn, stop: null };
+      // A stored reason is a fixed code, then the status, the provider and the step. Only the code is shown.
+      const shown = { step: stop.step, model, reason: stop.reason.split(" ")[0]!, next_at: new Date(stop.nextAt).toISOString() };
+      return { state: "stopped", configOn, stop: shown };
+    };
+    const name = serverModel();
+    const decision = await this.findDecisionRow();
+    const embedding = (await this.store.listInstanceUpstreamGroups({ group_type: "embedding" }))[0];
+    const judge = await this.skillJudgeReadiness();
+    return {
+      model: status(name, name !== undefined, stopOf("model")),
+      jev: status(decision?.model_id, !!(decision?.enabled && decision.api_key), stopOf("jev")),
+      embedding: status(embedding?.model_id, !!(embedding?.enabled && embedding.api_key), stopOf("embedding")),
+      judge: status(judge.state === "ready" ? judge.model : undefined, judge.state === "ready", stopOf("judge")),
+    };
+  }
+
+  async getTeamSkillAnalysis(ctx: V3AuthContext, teamId: string): Promise<Record<string, unknown>> {
+    await this.assertTeamSettingsAdmin(ctx, teamId);
+    return this.toPublicTeamSkillAnalysis(await this.store.getTeamSkillAnalysis(teamId));
+  }
+
+  /** "Off" is always allowed; "on" needs the config of each of the four models to be on. */
+  async saveTeamSkillAnalysis(
+    ctx: V3AuthContext,
+    input: { team_id: string; enabled: boolean; expected_version?: number },
+  ): Promise<Record<string, unknown>> {
+    await this.assertTeamSettingsAdmin(ctx, input.team_id);
+    if (input.enabled) {
+      const off = Object.entries(await this.skillAnalysisModels()).filter(([, m]) => !m.configOn).map(([name]) => name);
+      if (off.length) {
+        throw new MetadataError("SKILL_ANALYSIS_MODEL_MISSING", `these models are not configured or are off: ${off.join(", ")}`, { models: off });
+      }
+    }
+    let row: TeamSkillAnalysisEntity;
+    try {
+      row = await this.store.upsertTeamSkillAnalysis(input);
+    } catch (e) {
+      throw this.translateUpstreamConflict(e);
+    }
+    return this.toPublicTeamSkillAnalysis(row);
+  }
+
+  private async toPublicTeamSkillAnalysis(row: TeamSkillAnalysisEntity | null): Promise<Record<string, unknown>> {
+    const models = Object.entries(await this.skillAnalysisModels()).map(([name, { state, stop }]) => [name, { state, stop }]);
+    return {
+      enabled: row?.enabled ?? false,
+      on_since: row?.enabled ? new Date(row.periods.at(-1)!.from).toISOString() : null,
+      version: row?.version ?? null,
+      server_enabled: this.skillAnalysisHooks.serverEnabled,
+      models: Object.fromEntries(models),
+    };
   }
 
   // ── Embedding provider ───────────────────────────────────────────────

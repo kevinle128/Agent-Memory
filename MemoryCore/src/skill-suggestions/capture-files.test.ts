@@ -60,7 +60,7 @@ describe("the search over two capture files", () => {
     const h = setup();
     open.push(h.cleanup);
     const warnings: string[] = [];
-    const worker = startSkillSuggestions(true, { capture: h.store, idleMs: IDLE_MS, run: async () => {}, now: () => h.clock.now, log: { warn: (m) => warnings.push(m) } });
+    const worker = startSkillSuggestions(true, { capture: h.store, run: async () => {}, now: () => h.clock.now, log: { warn: (m) => warnings.push(m) } });
     expect(worker).toBeNull();
     expect(tables(h)).toEqual([]);
     expect(h.store.onTurnsChanged).toBeUndefined();
@@ -70,7 +70,7 @@ describe("the search over two capture files", () => {
   it("starts with the switch on in a new file, and writes nothing beside it", () => {
     const h = setup({ sessionsFile: true });
     open.push(h.cleanup);
-    const worker = startSkillSuggestions(true, { capture: h.store, idleMs: IDLE_MS, run: async () => {}, now: () => h.clock.now, log: { warn: () => {} } });
+    const worker = startSkillSuggestions(true, { capture: h.store, run: async () => {}, now: () => h.clock.now, log: { warn: () => {} } });
     open.push(() => worker!.stop());
     expect(worker).not.toBeNull();
     expect(tables(h).length).toBeGreaterThan(0);

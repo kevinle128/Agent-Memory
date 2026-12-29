@@ -1030,6 +1030,32 @@ export interface TeamLangfuseEntity {
 /** With `expected_version`, the write happens only on that version of an existing row. */
 export type UpsertTeamLangfuseInput = Omit<TeamLangfuseEntity, "version" | "updated_at"> & { expected_version?: number };
 
+// ── Task analysis switch of a team ──
+
+/** A time span the switch was on, in epoch ms. `to` is null while it is still on. */
+export interface AnalysisPeriod {
+  from: number;
+  to: number | null;
+}
+
+export interface TeamSkillAnalysisEntity {
+  team_id: string;
+  enabled: boolean;
+  periods: AnalysisPeriod[];
+  version: number;
+  updated_at: string;
+}
+
+/** With `expected_version`, the write happens only on that version of an existing row. */
+export type UpsertTeamSkillAnalysisInput = { team_id: string; enabled: boolean; expected_version?: number };
+
+/** "On" opens a period and "off" ends the open one; a save that does not change the switch keeps the list. */
+export function nextAnalysisPeriods(periods: AnalysisPeriod[], enabled: boolean, now: number): AnalysisPeriod[] {
+  const open = periods.at(-1)?.to === null;
+  if (enabled === open) return periods;
+  return enabled ? [...periods, { from: now, to: null }] : [...periods.slice(0, -1), { from: periods.at(-1)!.from, to: now }];
+}
+
 export class InstanceUpstreamWriteConflictError extends Error {
   constructor(
     public readonly reason: "agents_overlap" | "name_duplicate" | "group_not_found" | "group_type_mismatch" | "version_mismatch" | "default_already_exists" | "extraction_already_exists" | "embedding_already_exists" | "decision_already_exists" | "source_name_duplicate" | "team_required",

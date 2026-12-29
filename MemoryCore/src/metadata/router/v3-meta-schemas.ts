@@ -804,7 +804,14 @@ export const teamLangfuseSaveSchema = z.discriminatedUnion("enabled", [
   z.object({ team_id: z.string().min(1), enabled: z.literal(false), expected_version: z.number().int().nonnegative().optional() }),
 ]);
 
+// ── Task analysis switch of a team ──
+
+export const teamSkillAnalysisGetSchema = z.object({ team_id: z.string().min(1) });
+export const teamSkillAnalysisSaveSchema = z.object({ team_id: z.string().min(1), enabled: z.boolean(), expected_version: z.number().int().nonnegative().optional() });
+
 export const V3_SCHEMAS = {
+  "/v3/meta/team-skill-analysis/get": teamSkillAnalysisGetSchema,
+  "/v3/meta/team-skill-analysis/save": teamSkillAnalysisSaveSchema,
   "/v3/meta/team-langfuse/get": teamLangfuseGetSchema,
   "/v3/meta/team-langfuse/test": teamLangfuseTestSchema,
   "/v3/meta/team-langfuse/save": teamLangfuseSaveSchema,

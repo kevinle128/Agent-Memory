@@ -9,6 +9,10 @@ import { CallError, failureReason, HeldError, PROVIDER_WAIT_MS, WaitError, type 
 import { MAX_TRIES, SkillSuggestionStore, type SessionRow } from "./store.js";
 
 const TICK_MS = 60_000;
+/** A session is split when it has had no new turn for this long. */
+const IDLE_MS = 3 * 60 * 60_000;
+/** The wait for our own write of a turn's history, not for the person. */
+const HISTORY_WAIT_MS = 10 * 60_000;
 /** The wait after the first failed try; it doubles with each try. */
 const RETRY_BACKOFF_MS = 2 * 60_000;
 /** A task with fewer model calls is too small to be worth a skill. */
@@ -52,8 +56,6 @@ export function modelCalls(items: readonly SessionItem[]): number {
 
 export interface SkillSuggestionOptions {
   capture: DeviceCaptureStore;
-  /** A session is due when it has had no new turn for this long. */
-  idleMs: number;
   run: (session: DueSession) => Promise<void>;
   /** The model of each provider now; a failed session gets new tries when one changes. */
   models?: () => Promise<Partial<Record<Provider, string | null>>>;
@@ -77,7 +79,7 @@ export class SkillSuggestionWorker {
     this.store.carryStart();
     this.startedAt = this.store.startedAt(this.o.now());
     this.store.recover(this.o.now(), RETRY_BACKOFF_MS);
-    this.o.capture.onTurnsChanged = (turns) => this.store.noteTurns(turns, this.o.now(), this.o.idleMs);
+    this.o.capture.onTurnsChanged = (turns) => this.store.noteTurns(turns, this.o.now(), IDLE_MS);
     this.timer = setInterval(() => void this.runDue(), TICK_MS);
     this.timer.unref();
   }
@@ -109,7 +111,7 @@ export class SkillSuggestionWorker {
   }
 
   private async runOne(row: SessionRow): Promise<void> {
-    const { capture, idleMs, now } = this.o;
+    const { capture, now } = this.o;
     try {
       // The state row knows only the turns that completed while the feature was on, so the session's real first turn is looked up.
       const first = capture.firstSessionTurnEnd(row.userId, row.sessionId, row.firstTurnEnd) ?? row.firstTurnEnd;
@@ -117,7 +119,7 @@ export class SkillSuggestionWorker {
       if (first < this.startedAt) return this.store.skip(row, "before_start");
       const turns = capture.sessionTurns(row.userId, row.sessionId, first, row.lastTurnEnd);
       // A turn with a team waits until its history is written; a turn without a team never gets one, so it does not wait.
-      if (turns.some((t) => !t.resolved || (t.teamId && !t.l0Done))) return this.store.defer(row, now() + idleMs);
+      if (turns.some((t) => !t.resolved || (t.teamId && !t.l0Done))) return this.store.defer(row, now() + HISTORY_WAIT_MS);
       if (!turns.some((t) => t.teamId)) return this.store.skip(row, "no_team");
       const teams = await itemsByTeam(capture, turns, () => this.stopped);
       // A turn that arrived while the items were read makes this run stale before it spends anything.

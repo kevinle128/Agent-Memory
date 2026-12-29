@@ -55,6 +55,8 @@ import type {
   WebhookRecord,
   TeamLangfuseEntity,
   UpsertTeamLangfuseInput,
+  TeamSkillAnalysisEntity,
+  UpsertTeamSkillAnalysisInput,
   TaskSessionEntity,
   WebhookOutboxRow,
   ClaimedOutboxRow,
@@ -111,6 +113,7 @@ import {
   DEFAULT_GROUP_NAME,
   EMBEDDING_GROUP_NAME,
   InstanceUpstreamWriteConflictError,
+  nextAnalysisPeriods,
   SINGLETON_EXISTS_REASON,
   SubscriptionAccountWriteConflictError,
 } from "../types.js";
@@ -331,6 +334,9 @@ export class MongoMetadataStore implements IMetadataStore {
 
       // ── meta_team_langfuse ──
       this.ensureIndex("meta_team_langfuse", { team_id: 1 }, { unique: true }),
+
+      // ── meta_team_skill_analysis ──
+      this.ensureIndex("meta_team_skill_analysis", { team_id: 1 }, { unique: true }),
 
       // ── meta_webhook_outbox ──
       this.ensureIndex("meta_webhook_outbox", { id: 1 }, { unique: true }),
@@ -1150,6 +1156,7 @@ export class MongoMetadataStore implements IMetadataStore {
         }
         await this.col("meta_webhooks").deleteMany({ team_id: { $in: ids } } as Document, { session });
         await this.col("meta_team_langfuse").deleteMany({ team_id: { $in: ids } } as Document, { session });
+        await this.col("meta_team_skill_analysis").deleteMany({ team_id: { $in: ids } } as Document, { session });
         await this.col("meta_task_session_binds").deleteMany({ team_id: { $in: ids } } as Document, { session });
         await this.col("meta_task_sessions").deleteMany({ team_id: { $in: ids } } as Document, { session });
         await this.col("meta_assets").deleteMany({ team_id: { $in: ids } } as Document, { session });
@@ -1683,6 +1690,33 @@ export class MongoMetadataStore implements IMetadataStore {
 
   async listEnabledTeamLangfuse(): Promise<TeamLangfuseEntity[]> {
     return await this.col("meta_team_langfuse").find({ enabled: true } as Document, PROJECT_NO_ID).sort({ team_id: 1 }).toArray() as unknown as TeamLangfuseEntity[];
+  }
+
+  // ============================================================
+  // Task analysis switch of a team
+  // ============================================================
+  async getTeamSkillAnalysis(teamId: string): Promise<TeamSkillAnalysisEntity | null> {
+    return await this.col("meta_team_skill_analysis").findOne({ team_id: teamId } as Document, PROJECT_NO_ID) as TeamSkillAnalysisEntity | null;
+  }
+
+  async upsertTeamSkillAnalysis(input: UpsertTeamSkillAnalysisInput): Promise<TeamSkillAnalysisEntity> {
+    const conflict = () => new InstanceUpstreamWriteConflictError("version_mismatch", "the task analysis switch was changed by someone else");
+    const current = await this.getTeamSkillAnalysis(input.team_id);
+    if (input.expected_version !== undefined && input.expected_version !== current?.version) throw conflict();
+    const row: TeamSkillAnalysisEntity = {
+      team_id: input.team_id, enabled: input.enabled, periods: nextAnalysisPeriods(current?.periods ?? [], input.enabled, Date.now()),
+      version: (current?.version ?? 0) + 1, updated_at: nowIso(),
+    };
+    const table = this.col("meta_team_skill_analysis");
+    try {
+      // The version in the filter refuses a write that another one passed; the unique index refuses a second first row.
+      if (!current) await table.insertOne({ ...row } as Document);
+      else if ((await table.replaceOne({ team_id: input.team_id, version: current.version } as Document, { ...row } as Document)).matchedCount === 0) throw conflict();
+    } catch (err) {
+      if (isDuplicateOnFields(err, ["team_id"])) throw conflict();
+      throw err;
+    }
+    return row;
   }
 
   // ============================================================

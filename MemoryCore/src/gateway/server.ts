@@ -55,7 +55,7 @@ import type {
   SeedResponse,
   GatewayErrorResponse,
 } from "./types.js";
-import type { Logger } from "../core/types.js";
+import type { LLMRunner, Logger } from "../core/types.js";
 import { InstanceConfigProvider } from "../core/instance-config-provider.js";
 import type { VdbConfig, MongoConfig } from "../core/instance-config-provider.js";
 import { wrapWithTrace } from "../core/report/trace-middleware.js";
@@ -83,6 +83,7 @@ import { createLangfuseSender } from "../device-capture/langfuse-export.js";
 import { DeviceCaptureStore, captureDbPath } from "../device-capture/store.js";
 import { createEmbeddingService } from "../core/store/embedding.js";
 import { teamCatalog } from "../skill-suggestions/catalog.js";
+import type { Provider } from "../skill-suggestions/model.js";
 import { currentModels, skillSuggestionSteps, type StepDeps } from "../skill-suggestions/steps.js";
 import { SkillSuggestionStore } from "../skill-suggestions/store.js";
 import type { SkillReader } from "../skill-suggestions/read.js";
@@ -652,6 +653,21 @@ export class TdaiGateway {
         },
       });
 
+      rawSvc.setSkillAnalysisHooks({
+        serverEnabled: this.config.memory.skillSuggestions.enabled,
+        serverModel: () => {
+          try {
+            const runner: LLMRunner | undefined = this.core.buildSkillLlmRunner();
+            return runner?.modelName;
+          } catch {
+            return undefined; // A provider setup that cannot build a runner: the model is missing.
+          }
+        },
+        // The search reads the capture of one instance, so the stops are of that instance. There are none while it is off.
+        // The judge writes its stop into the same table, under its own key.
+        stopOf: (model) => (instanceId === (this.config.instanceId ?? "default") ? this.skillReader?.store.stopOf(model as Provider) : undefined),
+      });
+
       // 归档 Agent 时连带清掉它的 chat_memory 内容（L0–L3 + 向量 + 文件）。
       // metadata 层拿不到 IMemoryStore / StorageAdapter，所以这里把清理能力
       // 注入进去；与 /v3/chat-memory/clear 共用同一份清理实现 + 重试策略，
@@ -1136,7 +1152,6 @@ export class TdaiGateway {
     };
     this.skillSuggestions = startSkillSuggestions(this.config.memory.skillSuggestions.enabled, {
       capture: store,
-      idleMs: this.config.memory.pipeline.l1IdleTimeoutSeconds * 1000,
       run: skillSuggestionSteps(steps),
       models: () => currentModels(steps),
       now: Date.now,

@@ -291,6 +291,9 @@ describe("on the gateway", () => {
       JSON.stringify({ id: "s1.0", ts: endedAt, type: "user_message", text: "fix the failing build" }),
     );
     gateway.deviceCaptureStore.onTurnsChanged!([{ userId: "user-a", sessionId: "sess-a", agentKey: null, endedAt }]);
+    // The pause before a split is 3 hours, whatever the idle time of the memory pipeline is.
+    expect((db.prepare("SELECT next_at FROM skill_suggestion_sessions").get() as { next_at: number }).next_at).toBeGreaterThanOrEqual(endedAt + 3 * 60 * 60_000);
+    db.exec("UPDATE skill_suggestion_sessions SET next_at = 0");
     await gateway.skillSuggestions.runDue();
 
     await expect.poll(() => calls.length).toBe(1);
