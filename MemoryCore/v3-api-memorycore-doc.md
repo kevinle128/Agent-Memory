@@ -1570,6 +1570,27 @@ InstanceUpstreamConfig v2 的 §6.D 接口：Proxy 拉该实例全量组配置�
  Every row has `team_id` (`""` for a group that is not a team pool).
 **响应** `data`：`{ items: InstanceUpstreamConfig[] }`。
 
+### POST /v3/meta/skill-judge/*
+
+One setting for the whole instance: the model source, model and thinking level that judge skill uses, and a switch. System Admin only (`403 permission_denied`). Nothing judges yet. All three calls answer with the same object:
+
+| Field | Meaning |
+|---|---|
+| `configured` | `false` until a source was saved once; then `model` and `thinking` are the defaults (`claude-haiku-5-5`, `high`) |
+| `enabled` | The switch |
+| `source_group_id`, `source_name` | `""` and `null` while not configured; `source_name` is `null` when the source is gone |
+| `model`, `thinking` | The saved model id (sent to the source unchanged) and level |
+| `problem` | Why the saved model cannot judge now: the first of `source_missing`, `source_off`, `model_missing` and `level_missing` (the source no longer has the saved level) that holds, or `null`. `auth`, `quota` and `unreachable` are reserved and are not sent yet |
+| `levels` | The levels of each API source that is on, by group id. The format is the first of `anthropic-messages`, `openai-chat`, `openai-responses` that the source has. Anthropic: `default, low, medium, high, xhigh, max`; OpenAI: `default, low, medium, high, xhigh` |
+
+| Path | Body | Result |
+|---|---|---|
+| `get` | `{}` | The setting. No provider call |
+| `update` | `source_group_id`, `model`, `thinking` (all required) | Makes one test call with a 45 s limit, then stores. `enabled` does not change; a failed call stores nothing |
+| `toggle` | `enabled` | Sets the switch. No provider call |
+
+A source is an API source of the Model Provider page; a subscription pool and a `custom_passthrough` group are not. A source that the judge uses can still be turned off or deleted. Errors: `404 SOURCE_NOT_FOUND`, `409 SOURCE_DISABLED`, `400 SOURCE_MODEL_NOT_FOUND` (not in the list, not selected or not available), `400 SKILL_JUDGE_LEVEL_INVALID`, `400 SKILL_JUDGE_REJECTED` (the test call failed; the text is only its kind, such as `auth`, `timeout`, `quota_exhausted` or `level_refused` (the source does not accept this level for this model)), `400 SKILL_JUDGE_NOT_CONFIGURED` (`toggle` on without a saved source).
+
 ### POST /v3/meta/subscription-pool/*
 
 A Subscription Pool belongs to one team: one pool row (with `team_id`) per team and provider (`claude`, `codex`, `antigravity`), with its accounts. Every call except `settings/update` names the team (`team_id`, required). Rules:

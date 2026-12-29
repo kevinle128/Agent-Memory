@@ -549,6 +549,20 @@ const routeTable: Record<string, Handler> = {
     return s.deleteDecisionProvider();
   }),
 
+  // The model that judges skill uses, one setting for the instance (System Admin).
+  [`${V3_PREFIX}/skill-judge/get`]: bind(S.skillJudgeGetSchema, async (_d, c, s) => {
+    s.assertCanManageUsers(c);
+    return s.getSkillJudgeSetting();
+  }),
+  [`${V3_PREFIX}/skill-judge/update`]: bind(S.skillJudgeUpdateSchema, async (d, c, s) => {
+    s.assertCanManageUsers(c);
+    return s.updateSkillJudgeSetting(d);
+  }),
+  [`${V3_PREFIX}/skill-judge/toggle`]: bind(S.skillJudgeToggleSchema, async (d, c, s) => {
+    s.assertCanManageUsers(c);
+    return s.toggleSkillJudge(d.enabled);
+  }),
+
   // Pools belong to a team. A member of the team views; an admin of the team or the System Admin
   // manages. An account or pool id of a team the caller cannot use answers "not found".
   [`${V3_PREFIX}/subscription-pool/status`]: bind(S.subscriptionPoolStatusSchema, async (d, c, s) => {

@@ -172,6 +172,8 @@ import {
   listDecisionProviders,
   DECISION_PROVIDER_NAME_RE,
 } from "../../core/decision/registry.js";
+import { getParamDef, loadDefaultRegistry } from "../config/param-registry.js";
+import { callSource, sourceLevels, type SourceCallError } from "../../skill-judge/source-call.js";
 import { decisionFailureReason, type DecisionRuntimeConfig } from "../../core/decision/decision-runner.js";
 
 /** `team_id` of every group that is not a team pool. */
@@ -290,6 +292,16 @@ export interface SubscriptionPoolHooks {
    * rotated and log the account out.
    */
   devicesRefreshTokens?: boolean;
+}
+
+/** Time limit of the test call that saves the source of the skill judge. */
+const SKILL_JUDGE_TEST_TIMEOUT_MS = 45_000;
+
+interface SkillJudgeStored {
+  enabled: boolean;
+  source_group_id: string;
+  model: string;
+  thinking: string;
 }
 
 /** Time limit of one decision provider call (probe and run-time). */
@@ -4792,6 +4804,113 @@ export class MetadataService {
     } catch (e) {
       throw new MetadataError("EMBEDDING_PROVIDER_REJECTED", "embedding provider probe failed");
     }
+  }
+
+  // ── Skill judge (one global config parameter) ────────────────────────
+
+  private async readSkillJudge(): Promise<SkillJudgeStored> {
+    // The store, not the config parameter service: that one keeps a read for a minute.
+    const row = await this.store.getConfigParam("global", null, "skill_judge", "setting");
+    try {
+      const v = JSON.parse(row?.param_value ?? "") as SkillJudgeStored;
+      if (typeof v.enabled === "boolean" && [v.source_group_id, v.model, v.thinking].every((f) => typeof f === "string")) {
+        return { enabled: v.enabled, source_group_id: v.source_group_id, model: v.model, thinking: v.thinking };
+      }
+    } catch {
+      // A value that cannot be read is no setting.
+    }
+    return JSON.parse(getParamDef(loadDefaultRegistry(), "skill_judge", "setting")!.param_value) as SkillJudgeStored;
+  }
+
+  private async writeSkillJudge(value: SkillJudgeStored): Promise<void> {
+    await this.store.upsertConfigParam({
+      scope: "global",
+      user_id: null,
+      module: "skill_judge",
+      param_name: "setting",
+      param_value: JSON.stringify(value),
+      description: "Source, model and thinking level of the skill judge, and its switch",
+    });
+  }
+
+  /** The API sources, on or off, by group id. Pool rows and passthrough groups are not among them. */
+  private async skillJudgeSources(): Promise<Map<string, InstanceUpstreamConfigEntity>> {
+    const groups = await this.store.listInstanceUpstreamGroups(undefined, []);
+    return new Map(this.clientSourceGroups(groups).map((g) => [g.group_id, g]));
+  }
+
+  private static skillJudgeProblem(
+    source: InstanceUpstreamConfigEntity | undefined,
+    { model, thinking }: { model: string; thinking: string },
+  ): "source_missing" | "source_off" | "model_missing" | "level_missing" | null {
+    if (!source) return "source_missing";
+    if (!MetadataService.sourceIsOn(source)) return "source_off";
+    if (!source.source_models.some((m) => m.id === model && m.enabled && m.available)) return "model_missing";
+    return sourceLevels(source.source_formats).includes(thinking) ? null : "level_missing";
+  }
+
+  async getSkillJudgeSetting(): Promise<Record<string, unknown>> {
+    const stored = await this.readSkillJudge();
+    const sources = await this.skillJudgeSources();
+    const configured = stored.source_group_id !== "";
+    const source = sources.get(stored.source_group_id);
+    return {
+      configured,
+      enabled: stored.enabled,
+      source_group_id: stored.source_group_id,
+      source_name: source?.source_name ?? null,
+      model: stored.model,
+      thinking: stored.thinking,
+      problem: configured ? MetadataService.skillJudgeProblem(source, stored) : null,
+      levels: Object.fromEntries(
+        [...sources.values()].filter((g) => MetadataService.sourceIsOn(g)).map((g) => [g.group_id, sourceLevels(g.source_formats)]),
+      ),
+    };
+  }
+
+  /** Whether a team can be switched on, as far as the judge goes. Makes no call. */
+  async skillJudgeReadiness(): Promise<{ state: "ready" | "missing"; model: string }> {
+    const stored = await this.readSkillJudge();
+    const source = (await this.skillJudgeSources()).get(stored.source_group_id);
+    const ready = stored.enabled && MetadataService.skillJudgeProblem(source, stored) === null;
+    return { state: ready ? "ready" : "missing", model: stored.model };
+  }
+
+  private async requireSkillJudgeSource(chosen: Omit<SkillJudgeStored, "enabled">): Promise<InstanceUpstreamConfigEntity> {
+    const source = (await this.skillJudgeSources()).get(chosen.source_group_id);
+    const problem = MetadataService.skillJudgeProblem(source, chosen);
+    if (problem === "source_missing") throw new MetadataError("SOURCE_NOT_FOUND", "no such API source");
+    if (problem === "source_off") throw new MetadataError("SOURCE_DISABLED", "the source is off");
+    if (problem === "model_missing") throw new MetadataError("SOURCE_MODEL_NOT_FOUND", `the source does not offer the model ${chosen.model}`);
+    if (problem === "level_missing") throw new MetadataError("SKILL_JUDGE_LEVEL_INVALID", `the source has no level ${chosen.thinking}`);
+    return source!;
+  }
+
+  async updateSkillJudgeSetting(input: { source_group_id: string; model: string; thinking: string }): Promise<Record<string, unknown>> {
+    const { source_group_id, model, thinking } = input;
+    const source = await this.requireSkillJudgeSource(input);
+    try {
+      await callSource(
+        { source, model, level: thinking, system: "Reply with OK.", user: "answer OK", timeoutMs: SKILL_JUDGE_TEST_TIMEOUT_MS },
+        this.subscriptionPoolHooks.sourceFetch,
+      );
+    } catch (e) {
+      // `callSource` keeps the kind only, so no key, address or answer can follow.
+      throw new MetadataError("SKILL_JUDGE_REJECTED", (e as SourceCallError).kind);
+    }
+    // The call takes time: the source and the switch can have changed meanwhile.
+    await this.requireSkillJudgeSource(input);
+    await this.writeSkillJudge({ ...(await this.readSkillJudge()), source_group_id, model, thinking });
+    return this.getSkillJudgeSetting();
+  }
+
+  async toggleSkillJudge(enabled: boolean): Promise<Record<string, unknown>> {
+    const stored = await this.readSkillJudge();
+    if (enabled && !stored.source_group_id) {
+      throw new MetadataError("SKILL_JUDGE_NOT_CONFIGURED", "choose a source and save it first");
+    }
+    await this.writeSkillJudge({ ...stored, enabled });
+    return this.getSkillJudgeSetting();
   }
 
   // ── Decision provider (one row, group_type = 'decision') ─────────────
