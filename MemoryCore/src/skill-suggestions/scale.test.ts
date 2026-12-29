@@ -112,7 +112,7 @@ describe("on a capture database of realistic size", () => {
 
   it("starts without reading the capture tables", async () => {
     new SkillSuggestionStore(store.connection()).init();
-    const r = await recorded(() => (worker = startSkillSuggestions(true, { capture: store, run: async (s) => void runs.push(s), now: () => clock.now, log: { warn: (m) => console.log(m) } })));
+    const r = await recorded(() => (worker = startSkillSuggestions(true, { capture: store, run: async (s) => void runs.push(s), team: async () => ({ on: true, wasOn: () => true }), analysisModels: async () => ({}), now: () => clock.now, log: { warn: (m) => console.log(m) } })));
     report("start", r.ms, r.sql);
     expect([...r.sql.keys()].filter((s) => /device_capture/i.test(s))).toEqual([]);
     expect(r.ms).toBeLessThan(QUERY_TIMEOUT_MS);
@@ -173,7 +173,7 @@ describe("on a capture database of realistic size", () => {
     store.connection()
       .prepare("INSERT INTO skill_suggestion_tasks (task_id, team_id, user_id, session_id, root_session, label, item_ranges, status, work_kind) VALUES ('page-task', 'team-1', 'heavy', 'new', 'new', 'job', ?, 'done', 'kind')")
       .run(JSON.stringify([["dev-heavy/s1/s0.0", "dev-heavy/s1/s2399.0"]]));
-    const r = await recorded(() => readSkillSuggestions({ capture: store, store: own }, "heavy", "team-1", "new"));
+    const r = await recorded(() => readSkillSuggestions({ capture: store, store: own, team: async () => ({ wasOn: () => true }) }, "heavy", "team-1", "new"));
     report(`the page read of a session of 300 turns, ${HEAVY_TURNS} other turns of its user`, r.ms, r.sql);
     expect(r.out.tasks[0]!.items).toEqual([[1, 300 * ITEMS_PER_TURN]]);
     const captureReads = [...r.sql.keys()].filter((q) => /device_capture/i.test(q));

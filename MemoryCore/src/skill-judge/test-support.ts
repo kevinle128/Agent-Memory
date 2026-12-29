@@ -41,8 +41,8 @@ export function judged(o: { setup?: Parameters<typeof setup>[0] } = {}) {
   h.store.enableSkillLoads(T0 - 1000);
 
   let seq = 1;
-  /** One turn of one question; gives its id. `slash` is the body that the question carries, as a slash command does; `at` is the time of its rows. */
-  const turn = async (question: string, steps: Step[] = [], more: { slash?: string; at?: number; task?: string; stream?: string } = {}) => {
+  /** One turn of one question; gives its id. `slash` is the body that the question carries, as a slash command does; `at` is the time of its rows, `endedAt` the end of the turn. */
+  const turn = async (question: string, steps: Step[] = [], more: { slash?: string; at?: number; endedAt?: number; task?: string; stream?: string } = {}) => {
     const at = more.at ?? T0;
     const first = more.slash ? { role: "user", content: [{ type: "text", text: question }, { type: "text", text: more.slash }] } : userText(question);
     const messages: unknown[] = [first];
@@ -57,7 +57,7 @@ export function judged(o: { setup?: Parameters<typeof setup>[0] } = {}) {
     }
     const end = seq + rows.length - 1;
     const turnId = `t-${seq}`;
-    await h.ingest(batch(`b-${seq}`, seq, end, rows, [mark(turnId, "ag1", end, { ended_at: T0 + seq * 100, ...(more.task ? { task_id: more.task } : {}) })], more.stream));
+    await h.ingest(batch(`b-${seq}`, seq, end, rows, [mark(turnId, "ag1", end, { ended_at: more.endedAt ?? T0 + seq * 100, ...(more.task ? { task_id: more.task } : {}) })], more.stream));
     seq = end + 1;
     return turnId;
   };

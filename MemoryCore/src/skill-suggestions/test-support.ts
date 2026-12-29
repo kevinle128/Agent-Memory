@@ -58,14 +58,16 @@ export function setup(o: { dir?: string; sessionsFile?: boolean } = {}) {
 
   const runs: DueSession[] = [];
   /** What a run does; a test replaces it. */
-  const h: { handler: (s: DueSession) => Promise<void>; models?: SkillSuggestionOptions["models"] } = {
+  const h: { handler: (s: DueSession) => Promise<void>; models?: SkillSuggestionOptions["models"]; team?: SkillSuggestionOptions["team"]; analysisModels?: SkillSuggestionOptions["analysisModels"] } = {
     handler: async (s) => void runs.push(s),
   };
   const start = () => {
     // As on an install where the search ran before: with the switch off, the history file gets no new table.
     new SkillSuggestionStore(store.connection()).init();
     const models = async () => (await h.models?.()) ?? {};
-    return startSkillSuggestions(true, { capture: store, run: (s) => h.handler(s), models, now: () => clock.now, log: { warn: (m) => logs.push(m) } })!;
+    const team = async (teamId: string) => (await h.team?.(teamId)) ?? { on: true, wasOn: () => true };
+    const analysisModels = async () => (await h.analysisModels?.()) ?? {};
+    return startSkillSuggestions(true, { capture: store, run: (s) => h.handler(s), models, team, analysisModels, now: () => clock.now, log: { warn: (m) => logs.push(m) } })!;
   };
   const state = (sessionId: string) =>
     store.connection().prepare("SELECT * FROM skill_suggestion_sessions WHERE session_id = ?").get(sessionId) as

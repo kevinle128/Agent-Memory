@@ -1151,14 +1151,17 @@ export class TdaiGateway {
       loads: (userId, teamId, sessionId) => store.skillLoadsOfSession(userId, teamId, sessionId),
       now: Date.now,
     };
+    const analysisModels = async () => (await this.ensureMetadataService(instanceId)).skillAnalysisModels();
     this.skillSuggestions = startSkillSuggestions(this.config.memory.skillSuggestions.enabled, {
       capture: store,
       run: skillSuggestionSteps(steps),
       models: () => currentModels(steps),
+      team: steps.team,
+      analysisModels,
       now: Date.now,
       log: this.logger,
     });
-    this.skillReader = this.skillSuggestions ? { capture: store, store: suggestions } : null;
+    this.skillReader = this.skillSuggestions ? { capture: store, store: suggestions, team: steps.team } : null;
     // The judge of skill uses takes what the split stored, so it runs only with the search.
     const judge = {
       capture: store,
@@ -1173,7 +1176,7 @@ export class TdaiGateway {
     };
     this.skillJudge = startSkillJudge(this.skillSuggestions !== null, {
       ...judge,
-      models: async () => (await this.ensureMetadataService(instanceId)).skillAnalysisModels(),
+      models: analysisModels,
       runtime: async () => (await this.ensureMetadataService(instanceId)).skillModelRuntime("skill_judge"),
       judge: skillJudge(judge),
     });

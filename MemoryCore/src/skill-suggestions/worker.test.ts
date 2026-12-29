@@ -95,7 +95,7 @@ describe("the switch", () => {
     const started = startGatewayCapture(`${h.dir}/on.db`, { skillSuggestions: { enabled: true } });
     expect(started.gateway.skillSuggestions).not.toBeNull();
     expect(tables(started.gateway.deviceCaptureStore).sort()).toEqual(
-      ["group_members", "groups", "parent_links", "providers", "sessions", "start", "steps", "tasks", "work"].map((t) => `skill_suggestion_${t}`),
+      ["group_members", "groups", "owed", "parent_links", "providers", "sessions", "start", "steps", "tasks", "work"].map((t) => `skill_suggestion_${t}`),
     );
     started.stop();
   });
@@ -103,7 +103,7 @@ describe("the switch", () => {
   it("off: captured turns are stored and written to L0 with no state row", async () => {
     const h = setup();
     open.push({ cleanup: h.cleanup });
-    expect(startSkillSuggestions(false, { capture: h.store, run: async () => {}, now: () => h.clock.now, log: { warn: () => {} } })).toBeNull();
+    expect(startSkillSuggestions(false, { capture: h.store, run: async () => {}, team: async () => ({ on: true, wasOn: () => true }), analysisModels: async () => ({}), now: () => h.clock.now, log: { warn: () => {} } })).toBeNull();
     await h.ingest(oneTurn("t1", "ag1", 1));
     expect(h.l0).toEqual(["what changed?", "Nothing."]);
     expect(tables(h.store)).toEqual([]);
@@ -356,7 +356,7 @@ describe("what a run reads", () => {
     h.clock.now = T0 + 86_400_000;
     const second = h.start();
     second.stop();
-    expect(startSkillSuggestions(false, { capture: h.store, run: async () => {}, now: () => h.clock.now, log: { warn: () => {} } })).toBeNull();
+    expect(startSkillSuggestions(false, { capture: h.store, run: async () => {}, team: async () => ({ on: true, wasOn: () => true }), analysisModels: async () => ({}), now: () => h.clock.now, log: { warn: () => {} } })).toBeNull();
     h.clock.now += 86_400_000;
     h.start().stop();
     expect(started()).toEqual([T0]);

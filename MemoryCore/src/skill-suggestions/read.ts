@@ -6,13 +6,14 @@
 import type { DeviceCaptureStore } from "../device-capture/store.js";
 import type { SessionSkillSuggestions } from "../gateway/session-history-schemas.js";
 import { historyLines } from "./split.js";
-import type { SkillSuggestionStore } from "./store.js";
-import { itemsByTeam } from "./worker.js";
+import type { SessionStatus, SkillSuggestionStore } from "./store.js";
+import { countsFor, itemsByTeam } from "./worker.js";
 
 /** The stores that the read routes use. Null while the feature is off: then the routes answer as if it did not exist. */
 export interface SkillReader {
   capture: DeviceCaptureStore;
   store: SkillSuggestionStore;
+  team: (teamId: string) => Promise<{ wasOn: (time: number) => boolean }>;
 }
 
 /** The code of a stored reason and the provider it names. The place in our own code that a reason can hold stays here. */
@@ -22,18 +23,27 @@ function reasonOf(stored: string): { reason: string; provider?: string } {
 }
 
 export async function readSkillSuggestions(
-  { capture, store }: SkillReader, userId: string, teamId: string, sessionId: string,
+  { capture, store, team }: SkillReader, userId: string, teamId: string, sessionId: string,
 ): Promise<SessionSkillSuggestions> {
   const turns = capture.teamSessionTurns(userId, teamId, sessionId);
   const tasks = store.tasks(teamId, userId, sessionId);
   // The place of each item in the history of this team, numbered as the split read it.
   const places = new Map<string, number>();
-  if (tasks.length) {
-    const [team] = await itemsByTeam(capture, turns, () => false);
-    historyLines(team?.items ?? []).forEach((line, i) => places.set(line.item.key, i + 1));
-  }
   // The state of a run is one for all teams of the session, so it says nothing to a team that has no captured turn in it.
-  const run = turns.length ? store.runState(userId, sessionId) : undefined;
+  const span = turns.length ? store.turnSpan(userId, sessionId, teamId) : undefined;
+  let run: { status: SessionStatus; reason: string; covered: boolean } | undefined;
+  if (span) {
+    const own = await team(teamId);
+    if (tasks.length) {
+      const [found] = await itemsByTeam(capture, turns, () => false, span.first, async () => own);
+      historyLines(found?.items ?? []).forEach((line, i) => places.set(line.item.key, i + 1));
+    }
+    const state = store.runState(userId, sessionId, teamId)!;
+    // A team learns from the state of the session only what concerns its own turns.
+    if (!turns.some((t) => countsFor(own.wasOn, span.first, t.endedAt))) run = { status: "skipped", reason: "team_off", covered: false };
+    else if (state.reason === "team_off" && !state.owed) run = { status: "done", reason: "", covered: state.covered };
+    else run = state;
+  }
   const startedAt = store.firstStartedAt();
   return {
     started_at: startedAt === null ? null : new Date(startedAt).toISOString(),

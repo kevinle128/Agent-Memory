@@ -182,6 +182,11 @@ export class SkillSuggestionStore {
         PRIMARY KEY (user_id, session_id, team_id)
       );
       CREATE INDEX IF NOT EXISTS skill_suggestion_work_team ON skill_suggestion_work (team_id);
+      CREATE TABLE IF NOT EXISTS skill_suggestion_owed (
+        user_id TEXT NOT NULL, session_id TEXT NOT NULL, team_id TEXT NOT NULL,
+        PRIMARY KEY (user_id, session_id, team_id)
+      );
+      CREATE INDEX IF NOT EXISTS skill_suggestion_owed_team ON skill_suggestion_owed (team_id);
       CREATE TABLE IF NOT EXISTS skill_suggestion_providers (
         provider TEXT PRIMARY KEY, model TEXT, ok_at INTEGER, step TEXT, reason TEXT, since INTEGER, next_at INTEGER
       );
@@ -211,20 +216,29 @@ export class SkillSuggestionStore {
     return r ? Number(r.started_at) : null;
   }
 
-  /** The turn ends that a session spans, and whether its stored splits cover them all: when they do, no split is to come. */
-  turnSpan(userId: string, sessionId: string): { first: number; last: number; covered: boolean } | undefined {
-    const r = this.db
-      .prepare("SELECT first_turn_end, last_turn_end, covered_turn_end FROM skill_suggestion_sessions WHERE user_id = ? AND session_id = ?")
-      .get(userId, sessionId) as { first_turn_end: number; last_turn_end: number; covered_turn_end: number | null } | undefined;
-    return r && { first: Number(r.first_turn_end), last: Number(r.last_turn_end), covered: r.covered_turn_end != null };
+  /**
+   * The turn ends that a session spans, and whether its stored splits cover them all for a team: when they do, no split is to
+   * come. A team that is owed a split is not covered.
+   */
+  turnSpan(userId: string, sessionId: string, teamId: string): { first: number; last: number; covered: boolean } | undefined {
+    const r = this.sessionFor(userId, sessionId, teamId);
+    return r && { first: Number(r.first_turn_end), last: Number(r.last_turn_end), covered: r.covered_turn_end != null && !r.owed };
   }
 
-  /** How the last run of a session stands. `covered`: the stored tasks come from all the turns of the session. */
-  runState(userId: string, sessionId: string): { status: SessionStatus; reason: string; covered: boolean } | undefined {
-    const r = this.db
-      .prepare("SELECT status, reason, covered_turn_end FROM skill_suggestion_sessions WHERE user_id = ? AND session_id = ?")
-      .get(userId, sessionId) as { status: SessionStatus; reason: string; covered_turn_end: number | null } | undefined;
-    return r && { status: r.status, reason: r.reason, covered: r.covered_turn_end != null };
+  /** How the last run of a session stands for a team. `covered`: its stored tasks come from all the turns of the session. */
+  runState(userId: string, sessionId: string, teamId: string): { status: SessionStatus; reason: string; covered: boolean; owed: boolean } | undefined {
+    const r = this.sessionFor(userId, sessionId, teamId);
+    return r && { status: r.status, reason: r.reason, covered: r.covered_turn_end != null && !r.owed, owed: !!r.owed };
+  }
+
+  private sessionFor(userId: string, sessionId: string, teamId: string) {
+    return this.db
+      .prepare(`SELECT first_turn_end, last_turn_end, covered_turn_end, status, reason,
+        EXISTS (SELECT 1 FROM skill_suggestion_owed o WHERE o.user_id = s.user_id AND o.session_id = s.session_id AND o.team_id = ?) AS owed
+        FROM skill_suggestion_sessions s WHERE user_id = ? AND session_id = ?`)
+      .get(teamId, userId, sessionId) as
+      | { first_turn_end: number; last_turn_end: number; covered_turn_end: number | null; status: SessionStatus; reason: string; owed: number }
+      | undefined;
   }
 
   /**
@@ -302,8 +316,47 @@ export class SkillSuggestionStore {
     this.settle(s, "status = 'waiting', reason = ?, next_at = ?", reason, nextAt);
   }
 
+  /** The first turn of the session as the run looked it up: the state row knows only the turns that it was told of. */
+  noteBegan(s: SessionRow, began: number): void {
+    this.settle(s, "first_turn_end = MIN(first_turn_end, ?)", began);
+  }
+
   finish(s: SessionRow): void {
-    this.settle(s, "status = 'done', reason = '', tries = 0, covered_turn_end = last_turn_end");
+    this.tx(() => {
+      if (this.settle(s, "status = 'done', reason = '', tries = 0, covered_turn_end = last_turn_end")) this.writeOwed(s, []);
+    });
+  }
+
+  /** The end of a run that searched no team that is off. `owed`: those of them that have turns which count. */
+  finishOff(s: SessionRow, owed: readonly string[]): void {
+    this.tx(() => {
+      if (this.settle(s, "status = 'skipped', reason = 'team_off'")) this.writeOwed(s, owed);
+    });
+  }
+
+  private writeOwed(s: Pick<SessionRow, "userId" | "sessionId">, teamIds: readonly string[]): void {
+    this.db.prepare("DELETE FROM skill_suggestion_owed WHERE user_id = ? AND session_id = ?").run(s.userId, s.sessionId);
+    const add = this.db.prepare("INSERT INTO skill_suggestion_owed (user_id, session_id, team_id) VALUES (?, ?, ?)");
+    for (const teamId of teamIds) add.run(s.userId, s.sessionId, teamId);
+  }
+
+  /** The teams that a session which was skipped for a team that is off owes a split. */
+  owedTeams(): string[] {
+    const rows = this.db
+      .prepare(`SELECT DISTINCT o.team_id FROM skill_suggestion_owed o
+        JOIN skill_suggestion_sessions s ON s.user_id = o.user_id AND s.session_id = o.session_id
+        WHERE s.status = 'skipped' AND s.reason = 'team_off'`)
+      .all() as { team_id: string }[];
+    return rows.map((r) => r.team_id);
+  }
+
+  /** Makes the skipped sessions that owe this team due now, with no tries. */
+  reopenOwed(teamId: string, now: number): void {
+    this.db
+      .prepare(`UPDATE skill_suggestion_sessions SET status = 'waiting', reason = '', tries = 0, next_at = ?
+        WHERE status = 'skipped' AND reason = 'team_off'
+          AND (user_id, session_id) IN (SELECT user_id, session_id FROM skill_suggestion_owed WHERE team_id = ?)`)
+      .run(now, teamId);
   }
 
   skip(s: SessionRow, reason: string): void {

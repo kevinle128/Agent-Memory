@@ -34,9 +34,10 @@ describe("the uses of a stored split", () => {
 
   it("takes no load from a time when the team was off, and the first load after it", async () => {
     const h = judged();
-    h.team.wasOn = (time) => time >= T0 + 500;
-    await h.turn("write the notes", [read("c1", "notes"), read("c2", "pages")]);
-    await h.turn("write more", [read("c3", "notes")], { at: T0 + 1000 });
+    h.team.wasOn = (time) => time < T0 + 200 || time >= T0 + 800;
+    await h.turn("start", [], { endedAt: T0 + 100 });
+    await h.turn("write the notes", [read("c1", "notes"), read("c2", "pages")], { endedAt: T0 + 500 });
+    await h.turn("write more", [read("c3", "notes")], { at: T0 + 1000, endedAt: T0 + 1100 });
     h.split.answer = oneTask;
     await h.due();
     expect(h.uses().map((r) => r.item_key)).toEqual([h.loadKey("c3")]);
@@ -59,7 +60,7 @@ describe("the uses of a stored split", () => {
     await h.turn("work for one", [read("c1", "notes")]);
     await h.turn("work for two", [read("c2", "notes")], { task: "team-2/1" });
     await h.due();
-    expect(h.tasks("team-2")).toHaveLength(1);
+    expect(h.tasks("team-2")).toEqual([]);
     expect(h.uses().map((r) => r.team_id)).toEqual(["team-1"]);
   });
 
@@ -71,7 +72,7 @@ describe("the uses of a stored split", () => {
     };
     await h.turn("write the notes", [read("c1", "notes")]);
     await h.due();
-    expect(h.tasks()).toHaveLength(1);
+    expect(h.tasks()).toEqual([]);
     expect(h.uses()).toEqual([]);
   });
 
@@ -93,15 +94,18 @@ describe("the uses of a stored split", () => {
     throw new Error("a read that fails");
   };
   it.each([
-    ["the switch of the team", (h: ReturnType<typeof judged>) => void vi.spyOn(h.team.ids, "has").mockImplementationOnce(broken)],
-    ["the loads of the session", (h: ReturnType<typeof judged>) => void vi.spyOn(h.store, "skillLoadsOfSession").mockImplementationOnce(broken)],
-  ])("stores the tasks and rows in the next run when the read of %s fails after a paid split, and pays no second split", async (_name, breakOnce) => {
+    // A switch that cannot be read costs no try.
+    ["the switch of the team", 0, (h: ReturnType<typeof judged>) => {
+      h.split.answer = (body) => (vi.spyOn(h.team.ids, "has").mockImplementationOnce(broken), splitByQuestion(body));
+    }],
+    ["the loads of the session", 1, (h: ReturnType<typeof judged>) => void vi.spyOn(h.store, "skillLoadsOfSession").mockImplementationOnce(broken)],
+  ])("stores the tasks and rows in the next run when the read of %s fails after a paid split, and pays no second split", async (_name, tries, breakOnce) => {
     const h = judged();
     await h.turn("write the notes", [read("c1", "notes")]);
     breakOnce(h);
     await h.due();
     expect(h.tasks()).toEqual([]);
-    expect(h.state("sess-ag1")).toMatchObject({ status: "waiting", tries: 1 });
+    expect(h.state("sess-ag1")).toMatchObject({ status: "waiting", tries });
     expect(h.model.of("split")).toHaveLength(1);
     await h.due();
     expect(h.tasks()).toHaveLength(1);
@@ -179,16 +183,16 @@ describe("a new split of a session that has rows", () => {
     await h.due();
     h.answer(h.uses()[0]!.id);
     h.team.on = false;
-    await h.turn("work while off", [read("c2", "pages")], { at: T0 + 1000 });
+    await h.turn("work while off", [read("c2", "pages")], { at: T0 + 1000, endedAt: T0 + 1100 });
     await h.due();
     h.team.on = true;
-    await h.turn("work again", [read("c3", "mail")], { at: T0 + 2000 });
+    await h.turn("work again", [read("c3", "mail")], { at: T0 + 2000, endedAt: T0 + 2100 });
     await h.due();
     expect(h.live().map((r) => [r.item_key, r.status])).toEqual([[h.loadKey("c1"), "judged"], [h.loadKey("c3"), "waiting"]]);
   });
 });
 
-describe("a new split while the team is off", () => {
+describe("a run while the team is off", () => {
   const offWithRows = async (first: (body: string) => string = splitByQuestion) => {
     const h = judged();
     h.split.answer = first;
@@ -199,7 +203,7 @@ describe("a new split while the team is off", () => {
     return { h, before: h.uses() };
   };
 
-  it("gives a task with the same content its new id, and adds no row for a new load", async () => {
+  it("keeps the rows of a task, and adds no row for a new load", async () => {
     const { h, before } = await offWithRows();
     await h.turn("fix the build", [read("c3", "mail")]);
     await h.due();
@@ -207,7 +211,7 @@ describe("a new split while the team is off", () => {
     expect(h.astray()).toEqual([]);
   });
 
-  it("gives a task that went on its new id, and keeps digest, status and answer", async () => {
+  it("keeps a task that went on, and judges it as it is once back on", async () => {
     const { h, before } = await offWithRows(oneTask);
     await h.turn("and more");
     await h.due();
@@ -221,10 +225,13 @@ describe("a new split while the team is off", () => {
     expect(h.uses()).toHaveLength(4);
   });
 
-  it("replaces the rows of a use that is gone, and adds none", async () => {
-    const { h } = await offWithRows();
+  it("replaces the rows of a use that is gone only once the team is on again", async () => {
+    const { h, before } = await offWithRows();
     h.split.answer = () => JSON.stringify({ tasks: [] });
     await h.turn("fix the build");
+    await h.due();
+    expect(h.uses()).toEqual(before);
+    h.team.on = true;
     await h.due();
     expect(h.uses()).toHaveLength(2);
     expect(h.live()).toEqual([]);

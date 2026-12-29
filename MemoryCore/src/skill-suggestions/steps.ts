@@ -22,7 +22,7 @@ import { NAME_PROMPT, SUMMARY_PROMPT } from "./prompts.js";
 import { historyLines, runsOf, splitHistory, splitPrompt, type Line, type Split } from "./split.js";
 import { SAME_KIND, type NewTask, type SkillSuggestionStore, type StepRecord, type Task } from "./store.js";
 import { summarizeTask } from "./summary.js";
-import { MIN_MODEL_CALLS, modelCalls, type DueSession } from "./worker.js";
+import { countsFor, MIN_MODEL_CALLS, modelCalls, type DueSession } from "./worker.js";
 
 const FILTER = 2;
 const SUMMARY = 3;
@@ -95,19 +95,27 @@ export async function currentModels(deps: Pick<StepDeps, "model" | "embedding" |
   };
 }
 
+/**
+ * The team of the work went off, or its switch cannot be read: its work stops. It is no wait and no fault, so it costs no try,
+ * stops no provider and writes no record.
+ */
+class TeamLeft extends Error {}
+
 /** One run of one session: the guard of its calls, and the steps of its tasks. */
 class Run {
   private readonly guard: Guard;
   private readonly judge: Judge;
   private judgeModel = "";
   teamId = "";
+  /** The teams whose work this run stopped. */
+  readonly left = new Set<string>();
   private readonly kept = () => void this.deps.store.progress(this.session, this.teamId);
 
   constructor(private readonly deps: StepDeps, private readonly session: DueSession) {
     const judge = judgeWith(deps.decision, (model) => (this.judgeModel = model));
     // The model of a test call is not the model of a step.
     const ping = judgeWith(deps.decision, () => {});
-    this.guard = providerGuard({
+    const guard = providerGuard({
       store: deps.store,
       session,
       teamId: () => this.teamId,
@@ -118,7 +126,34 @@ class Run {
         embedding: () => embed(deps.embedding, ["ok"]),
       },
     });
+    // Read before the guard, which can make a test call first, and again directly before the call.
+    this.guard = async (step, call) => {
+      await this.stillOn();
+      return guard(step, async () => {
+        await this.stillOn();
+        return call();
+      });
+    };
     this.judge = (...args) => this.guard("judge", () => judge(...args));
+  }
+
+  private async stillOn(): Promise<void> {
+    const { teamId } = this;
+    let on = false;
+    let fault: unknown;
+    try {
+      on = (await this.deps.team(teamId)).on;
+    } catch (e) {
+      fault = e;
+    }
+    if (on) return;
+    this.leave(teamId, fault);
+    throw new TeamLeft();
+  }
+
+  leave(teamId: string, fault?: unknown): void {
+    this.left.add(teamId);
+    this.session.leaveOut(teamId, fault);
   }
 
   /** The model for the calls of the team whose work the run does now. */
@@ -208,6 +243,7 @@ class Run {
       const deps = { store, model, judge: this.judge, catalog: this.deps.catalog, record, taskId, kept: this.kept };
       await checkGroup(deps, group, teamId, session.current);
     } catch (e) {
+      if (e instanceof TeamLeft) throw e;
       const ends = !(e instanceof WaitError) && ((e instanceof CallError && e.final) || session.lastTry());
       const status = ends ? "failed" : "waiting";
       const model = step === JUDGE || step === GROUP ? this.judgeModel : by.model;
@@ -236,34 +272,47 @@ export function skillSuggestionSteps(deps: StepDeps): (session: DueSession) => P
       const work = store.openWork(session, teamId, digestOf(lines), splitVersion, splitBefore);
       if (work.stored) continue;
       run.teamId = teamId;
-      const model = await run.model();
-      const split = await splitHistory(model, lines, session.current, {
-        get: (index) => work.windows[index] ?? undefined,
-        put: (index, window) => store.keepWindow(session, teamId, splitVersion, index, window),
-      });
-      if (!split || !session.current()) return;
-      splits.push({ teamId, tasks: newTasks(split, lines, run.record("passed", "", model.llm?.modelName ?? "", prompt)) });
+      try {
+        const model = await run.model();
+        const split = await splitHistory(model, lines, session.current, {
+          get: (index) => work.windows[index] ?? undefined,
+          put: (index, window) => store.keepWindow(session, teamId, splitVersion, index, window),
+        });
+        if (!split || !session.current()) return;
+        splits.push({ teamId, tasks: newTasks(split, lines, run.record("passed", "", model.llm?.modelName ?? "", prompt)) });
+      } catch (e) {
+        if (!(e instanceof TeamLeft)) throw e;
+      }
     }
-    const switches = await Promise.all(splits.map((split) => deps.team(split.teamId)));
+    // Each switch for itself: the split of a team that is off or cannot be read is not stored, and its answers stay.
+    const switches = await Promise.all(splits.map(({ teamId }) => deps.team(teamId).catch((e: unknown) => void run.leave(teamId, e))));
     if (!session.current()) return;
     // No await from here to the write: the rows that are read are the ones that are replaced.
-    const judged = splits.map((split, i) => {
-      const { on, wasOn } = switches[i]!;
+    const judged = splits.flatMap((split, i) => {
+      const team = switches[i];
+      if (!team) return [];
+      if (!team.on) {
+        run.leave(split.teamId);
+        return [];
+      }
       const rowed = store.rowedLoads({ teamId: split.teamId, userId, sessionId });
-      const counts = ({ turn, load }: StoredSkillLoad) => rowed.has(loadId({ ...turn, itemKey: load.itemKey })) || (on && wasOn(load.ts));
+      const counts = ({ turn, load }: StoredSkillLoad) =>
+        rowed.has(loadId({ ...turn, itemKey: load.itemKey })) || countsFor(team.wasOn, session.began, turn.endedAt);
       const items = session.teams.find((t) => t.teamId === split.teamId)!.items;
       const uses = usesOfTasks(split.tasks.map((t) => t.itemRanges), items, deps.loads(userId, split.teamId, sessionId), counts);
-      return { teamId: split.teamId, tasks: split.tasks.map((t, j) => ({ ...t, uses: uses[j]! })), on };
+      return [{ teamId: split.teamId, tasks: split.tasks.map((t, j) => ({ ...t, uses: uses[j]! })), on: true }];
     });
-    if ((splits.length || session.fresh) && !store.storeSplits(session, judged, deps.now())) return;
+    if ((judged.length || session.fresh) && !store.storeSplits(session, judged, deps.now())) return;
 
     let wait: WaitError | undefined;
     for (const { teamId, lines } of teams) {
       for (const { taskId } of store.tasks(teamId, userId, sessionId)) {
+        if (run.left.has(teamId)) break;
         if (!session.current()) return;
         try {
           await run.task(teamId, taskId, lines);
         } catch (e) {
+          if (e instanceof TeamLeft) continue;
           if (!(e instanceof WaitError)) throw e;
           if (!wait || e.waitMs > wait.waitMs) wait = e;
         }
