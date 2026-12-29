@@ -21,7 +21,7 @@ import { againstGraders, checkRuns, compareRuns, renderTable, scoreRuns, without
 const USAGE = `usage:
   inventory --data <sessions folder> --tasks <task label folder> --out <file>
   packets   --cases <inventory or case file> --data <folder> --tasks <folder> --out <folder> [--ids <id,...>]
-  run       --model <id> --route gateway|claude-code|jev --run <n> --out <folder> [--base-url <url>, for gateway and jev] [--cases <folder>] [--effort <level>] [--max-tokens <n>] [--timeout <seconds>] [--parallel 1|2] [--pause <seconds>, with --parallel 1 [--rest <seconds>] [--slow-pause <seconds>]] [--again-timeouts] [--budget-tokens <n> --budget-files <glob>]
+  run       --model <id> --route gateway|claude-code|jev --run <n> --out <folder> [--base-url <url>, for gateway and jev] [--cases <folder>] [--prompt <file>, for gateway and claude-code] [--effort <level>] [--max-tokens <n>] [--timeout <seconds>] [--parallel 1|2] [--pause <seconds>, with --parallel 1 [--rest <seconds>] [--slow-pause <seconds>]] [--again-timeouts] [--budget-tokens <n> --budget-files <glob>]
   compare   --a <run file> --b <run file> --out <file>
   own       --transcripts <projects folder> --team <sessions folder> --out <folder> --exclude-ids <id,...> --exclude-cwd <path,...> --gitleaks <program> [--after <n>] [--tasks <label folder> --cases <case file>]
   border    --out <folder of an own search> --model <id> --ledger <file> --cap <n>
@@ -67,6 +67,7 @@ const { positionals, values } = parseArgs({
     tasks: text,
     out: text,
     cases: text,
+    prompt: text,
     ids: text,
     model: text,
     route: text,
@@ -207,6 +208,7 @@ const commands: Record<string, () => void | Promise<void>> = {
       model: need("model"),
       route,
       cases: caseFolder(),
+      prompt: values.prompt,
       out: need("out"),
       run: Number(need("run")),
       parallel,
