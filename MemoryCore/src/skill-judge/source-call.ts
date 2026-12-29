@@ -68,14 +68,15 @@ function address(baseUrl: string, format: Format): string {
 
 /** Signed by the format, not by the provider of the source: the Proxy does the same. */
 function headers(format: Format, key: string): Record<string, string> {
-  const signature: Record<string, string> = format === "anthropic-messages" ? { "x-api-key": key, "anthropic-version": "2023-06-01" } : { authorization: `Bearer ${key}` };
-  return { ...signature, "content-type": "application/json", accept: "application/json" };
+  if (format === "anthropic-messages") return { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json" };
+  return { authorization: `Bearer ${key}`, "content-type": "application/json", accept: "application/json" };
 }
 
 function requestBody(format: Format, { model, level, system, user, maxOutputTokens = MAX_OUTPUT_TOKENS }: SourceCall): object {
   const effort = level === "default" ? undefined : level;
   const asked = { role: "user", content: user };
-  if (format === "anthropic-messages") return { model, max_tokens: maxOutputTokens, system, messages: [asked], ...(effort && { output_config: { effort } }) };
+  // Always a stream: without one the headers come with the finished answer, and a router gives up on a long one before that.
+  if (format === "anthropic-messages") return { model, max_tokens: maxOutputTokens, system, messages: [asked], ...(effort && { output_config: { effort } }), stream: true };
   if (format === "openai-chat") return { model, max_tokens: maxOutputTokens, messages: [{ role: "system", content: system }, asked], ...(effort && { reasoning_effort: effort }) };
   // `store: false`: the text of a session must not stay at the provider.
   return { model, max_output_tokens: maxOutputTokens, instructions: system, input: user, store: false, ...(effort && { reasoning: { effort } }) };
@@ -129,15 +130,65 @@ function readTokens(format: Format, usage: any): SourceTokens {
   return Object.fromEntries(Object.entries(read).filter(([, v]) => v !== undefined));
 }
 
-function parseReply(format: Format, raw: string, status: number): SourceAnswer {
-  // A gateway can add the end line of a stream after the one JSON object of its reply.
-  const json = raw.replace(/\s*data: \[DONE\]\s*$/, "");
-  let reply: unknown;
+/** The value of a JSON text, or undefined: the message of a parse error quotes the text. */
+function parsed(text: string): unknown {
   try {
-    reply = JSON.parse(json);
+    return JSON.parse(text);
   } catch {
-    // The message of a parse error quotes the text.
+    return undefined;
   }
+}
+
+/** The status of each type of error event; every other type is a 500. */
+const ERROR_STATUS: Record<string, number> = {
+  invalid_request_error: 400, authentication_error: 401, billing_error: 402, permission_error: 403, not_found_error: 404,
+  request_too_large: 413, rate_limit_error: 429, api_error: 500, timeout_error: 504, overloaded_error: 529,
+};
+
+/** The events of an Anthropic stream as the object that a reply without a stream has. An error event is thrown as a failed status. */
+function foldStream(raw: string, status: number): Record<string, any> {
+  const lines = raw.split("\n");
+  const content: any[] = [];
+  let usage: Record<string, unknown> | undefined;
+  let stop: unknown;
+  let started = false;
+  let ended = false;
+  for (const [i, line] of lines.entries()) {
+    if (!line.startsWith("data:")) continue;
+    const data = line.slice(5).trim();
+    if (data === "[DONE]") continue;
+    const event = parsed(data) as any;
+    if (event === undefined) {
+      // The last line without a newline is only cut off.
+      if (i === lines.length - 1) continue;
+      throw new SourceCallError("unparseable", status);
+    }
+    // Without the headers of this reply: they belong to its 200, and name the reset of a rate limit on a good reply too.
+    if (event?.error && typeof event.error === "object") throw { statusCode: ERROR_STATUS[event.error.type] ?? 500, responseBody: data };
+    if (event?.type === "message_start") {
+      started = true;
+      usage = event.message?.usage;
+    } else if (event?.type === "content_block_start") {
+      content[event.index] = { ...event.content_block };
+    } else if (event?.type === "content_block_delta" && event.delta?.type === "text_delta") {
+      const block = content[event.index];
+      // A part that is no string makes the text unreadable: a join would turn it into words.
+      block.text = typeof block.text === "string" && typeof event.delta.text === "string" ? block.text + event.delta.text : undefined;
+    } else if (event?.type === "message_delta") {
+      stop = event.delta?.stop_reason;
+      usage = { ...usage, ...Object.fromEntries(Object.entries(event.usage ?? {}).filter(([, v]) => v != null)) };
+    } else if (event?.type === "message_stop") {
+      ended = true;
+    }
+  }
+  if (!started) throw new SourceCallError("unparseable", status);
+  if (!ended) throw new SourceCallError("network", status);
+  return { content: content.filter(Boolean), stop_reason: stop, usage };
+}
+
+function parseReply(format: Format, raw: string, status: number): SourceAnswer {
+  // A gateway without streams answers with the one JSON object, and can add the end line of a stream after it.
+  const reply = format === "anthropic-messages" && !raw.trimStart().startsWith("{") ? foldStream(raw, status) : parsed(raw.replace(/\s*data: \[DONE\]\s*$/, ""));
   if (!reply || typeof reply !== "object") throw new SourceCallError("unparseable", status);
   const { text, failed } = readReply(format, reply as Record<string, any>);
   const tokens = readTokens(format, (reply as Record<string, any>).usage);
@@ -174,6 +225,8 @@ export async function callSource(call: SourceCall, fetchImpl: SubscriptionFetch 
     return parseReply(format, raw, status);
   } catch (e) {
     if (e instanceof SourceCallError) throw e;
+    // An error event of a stream has a status of its own.
+    status = (e as { statusCode?: number }).statusCode ?? status;
     // The text of the cause is read for its kind only, and is not kept.
     const body = String((e as { responseBody?: unknown }).responseBody);
     throw new SourceCallError(namedByBody(status, body, call.level) ?? classifyLlmError(e, 0, 0).kind, status, quotaWaitMs(e) ?? 0);
