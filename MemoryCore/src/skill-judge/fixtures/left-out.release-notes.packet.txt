@@ -1,0 +1,32 @@
+<skill name="release-notes">
+[S1] # Release notes
+
+Write the notes of a release.
+
+[S2] ## Collect
+
+[S3] - read the change list
+[S4] - group the changes
+
+```sh
+# a comment, not a step
+```
+
+[S5] ## Write
+
+[S6] 1. write one line for each change
+[S7] 2. check the text
+</skill>
+
+<mode>plain</mode>
+<history>
+## Older items
+
+## Recent items
+(4 items left out)
+[t1] USER: Write the release notes.
+[t2] TOOL: Skill(release-notes)
+[t3] USER: Base directory for this skill: /work/skills/release-notes # Release notes Write the notes of a release. ## Collect - read the change list - group the changes ```sh # a comment, not a step ``` ## Write 1. write one line for each change 2. check the text ARGUMENTS: now
+[t4] ASSISTANT: The notes are written.
+(7 items left out)
+</history>

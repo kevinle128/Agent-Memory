@@ -1,0 +1,23 @@
+<skill name="deploy-page">
+---
+name: deploy-page
+---
+[S1] # Deploy
+
+[S2] - build
+[S3] - publish
+</skill>
+
+<mode>plain</mode>
+<history>
+## Older items
+
+## Recent items
+[t1] USER: Write the notes, then publish the page.
+[t2] TOOL: Skill(release-notes)
+[t3] USER: Base directory for this skill: /work/skills/release-notes # Release notes Write the notes of a release. ## Collect - read the change list - group the changes ```sh # a comment, not a step ``` ## Write 1. write one line for each change 2. check the text ARGUMENTS: now
+[t4] ASSISTANT: The notes are written.
+[t5] TOOL: Read(/work/skills/deploy-page/SKILL.md)
+[t6] TOOL: Bash(make publish)
+[t7] ASSISTANT: Published.
+</history>

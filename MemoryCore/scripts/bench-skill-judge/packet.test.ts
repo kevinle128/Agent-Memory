@@ -2,11 +2,11 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { buildInventory } from "./inventory.js";
+import { buildInventory, SafeError } from "./inventory.js";
 import { mask } from "./mask.js";
 import { buildPackets, splitSteps } from "./packet.js";
 import { parseAnswer } from "./parse.js";
-import { exampleCases, temp } from "./test-support.js";
+import { examples, exampleCases, temp } from "./test-support.js";
 
 const sha = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
 
@@ -58,6 +58,15 @@ describe("packets", () => {
     expect(items[lines.t2!]).toBe("tool_call");
     expect(steps).toEqual(["S1", "S2", "S3", "S4"]);
     expect(text).toContain('<skill name="add-changelog-entry">');
+  });
+
+  it("names the reason when the load of a row has no history line", () => {
+    const data = join(examples, "sessions");
+    const tasks = join(examples, "tasks");
+    const [row] = buildInventory(data, tasks).rows;
+    const build = () => buildPackets({ data, tasks, rows: [{ ...row!, item: "s99.0" }], out: temp() });
+    expect(build).toThrow(SafeError);
+    expect(build).toThrow("the load of a skill has no history line");
   });
 
   it("writes a manifest with the sha256 of each packet and of the prompt", () => {
