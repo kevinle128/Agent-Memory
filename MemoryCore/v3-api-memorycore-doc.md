@@ -1663,14 +1663,16 @@ The switch of a team for the analysis of its sessions (the search for repeated t
 | `get` | `team_id` | The view below |
 | `save` | `team_id`, `enabled`, `expected_version?` | The view after the save |
 
-View: `{ enabled, on_since, version, server_enabled, models }`. `on_since` is the ISO time of the last switch-on, `null` while off. `version` is `null` for a team that was never saved. `server_enabled` is the main switch of the server, `memory.skillSuggestions.enabled`: it is not one of the models and `save` does not check it.
+View: `{ enabled, on_since, version, server_enabled, sessions, models }`. `on_since` is the ISO time of the last switch-on, `null` while off. `version` is `null` for a team that was never saved. `server_enabled` is the main switch of the server, `memory.skillSuggestions.enabled`: it is not one of the models and `save` does not check it.
+
+`sessions` is `{ done, waiting, failed }`, the sessions that the search has taken for the team, or `null` when the search does not run. `waiting` holds also the running sessions and those that the team is still owed from a time when it was off. `failed` sessions were not finished after their tries. A session that the search has not taken yet, or that was skipped for another reason, is in no number.
 
 `models` has the keys `model` (the model that splits, see `skill-split`), `jev`, `embedding` and `judge`, each `{ state, stop }`, where `stop` is `null` unless the state is `stopped`:
 
 | `state` | Meaning |
 |---|---|
 | `ready` | Configured and on |
-| `stopped` | A call to it failed. `stop` has the `step`, the `model` (model name), the `reason` (a fixed code) and `next_at` (ISO time of the next test). A config that turned itself off after `401` or `403` is also `stopped` |
+| `stopped` | A call to it failed. `stop` has the `step`, the `model` (model name), the `reason` (a fixed code), `problem`, `since` (ISO time of the first fault of this stop) and `next_at` (ISO time of the next test). `problem` is `auth`, `quota`, `rate_limit`, `limited` (a `429` of the decision or embedding provider, which does not say whether the credit is used or the calls are limited), `unreachable`, `level_refused`, `not_found`, or `null` when the reason names no fault. A config that turned itself off after `401` or `403` is also `stopped` |
 | `missing` | No config, or turned off by an admin. `model` and `judge` are `missing` while no source is saved for them, or the source is off or does not offer the chosen model |
 
 No answer holds a key, an address or the text of a provider error.

@@ -20,6 +20,7 @@ import { AnalyticsPage } from '@/pages/AnalyticsPage';
 import { ProcessingHistoryPage } from '@/pages/ProcessingHistoryPage';
 import { SessionHistoryPage } from '@/pages/SessionHistoryPage';
 import { LangfusePage } from '@/pages/LangfusePage';
+import { SessionAnalysisPage } from '@/pages/SessionAnalysisPage';
 import { extensionRouteObjects } from '@/extensions/ExtensionRoute';
 
 export const routes: RouteObject[] = [
@@ -35,6 +36,7 @@ export const routes: RouteObject[] = [
       { path: 'processing-history', element: <ProcessingHistoryPage /> },
       { path: 'analytics', element: <AnalyticsPage /> },
       { path: 'langfuse', element: <LangfusePage /> },
+      { path: 'session-analysis', element: <SessionAnalysisPage /> },
       { path: 'team/members', element: <MembersPage /> },
       { path: 'team/agents', element: <AgentsPage /> },
       { path: 'team/api-keys', element: <ApiKeysPage /> },

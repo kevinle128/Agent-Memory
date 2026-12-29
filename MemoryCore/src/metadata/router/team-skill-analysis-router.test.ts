@@ -29,6 +29,7 @@ const ENDPOINT = "https://models.example/v1";
 const MODELS = ["model", "jev", "embedding", "judge"];
 const ready = { state: "ready", stop: null };
 const missing = { state: "missing", stop: null };
+const noSessions = { done: 0, waiting: 0, failed: 0 };
 
 describe("the task analysis switch of a team", () => {
   let store: SqliteMetadataStore;
@@ -112,12 +113,15 @@ describe("the task analysis switch of a team", () => {
   /** As the search stores it after a failed call. */
   const stopJev = (status: number, code = "provider_quota") =>
     stops.stopProvider("jev", "judge", `${code} status=${status} provider=jev step=judge`, 1_000, 2_000);
-  const jevStop = (reason: string) => ({ step: "judge", model: "decision-model", reason, next_at: new Date(2_000).toISOString() });
+  const jevStop = (reason: string, problem: string | null) => ({
+    step: "judge", model: "decision-model", reason, problem, since: new Date(1_000).toISOString(), next_at: new Date(2_000).toISOString(),
+  });
 
   function hooks(over: Partial<SkillAnalysisHooks> = {}): void {
     service.setSkillAnalysisHooks({
       serverEnabled: true,
       stopOf: (model) => stops.stopOf(model as Provider),
+      sessionsOf: (teamId) => stops.teamSessions(teamId),
       ...over,
     });
   }
@@ -164,6 +168,7 @@ describe("the task analysis switch of a team", () => {
     for (const who of [member, otherAdmin]) {
       for (const reply of [await call("get", who, { team_id: teamA }), await on(who), await off(who)]) {
         expect(reply).toMatchObject({ status: 403, body: { code: 403, message: expect.stringMatching(/^permission_denied: /) } });
+        expect(reply.body.data).toBeUndefined();
       }
     }
     expect(await store.getTeamSkillAnalysis(teamA)).toBeNull();
@@ -172,7 +177,7 @@ describe("the task analysis switch of a team", () => {
 
   it("shows a team that was never saved as off", async () => {
     expect(await get()).toEqual({
-      enabled: false, on_since: null, version: null, server_enabled: true,
+      enabled: false, on_since: null, version: null, server_enabled: true, sessions: noSessions,
       models: { model: ready, jev: ready, embedding: ready, judge: ready },
     });
     expect((await service.teamAnalysis(teamA)).on).toBe(false);
@@ -200,7 +205,7 @@ describe("the task analysis switch of a team", () => {
     await judgeSetting("");
     await splitSetting("");
     expect(await get()).toEqual({
-      enabled: false, on_since: null, version: null, server_enabled: false,
+      enabled: false, on_since: null, version: null, server_enabled: false, sessions: null,
       models: { model: missing, jev: missing, embedding: missing, judge: missing },
     });
     expect(await on()).toMatchObject(refused(MODELS));
@@ -235,7 +240,7 @@ describe("the task analysis switch of a team", () => {
 
   it("lets a team switch on over a stop, shows it, and shows it no more after the first good call", async () => {
     stopJev(429);
-    expect((await get()).models.jev).toEqual({ state: "stopped", stop: jevStop("provider_quota") });
+    expect((await get()).models.jev).toEqual({ state: "stopped", stop: jevStop("provider_quota", "limited") });
     expect((await on()).status).toBe(200);
     const guard = providerGuard({
       store: stops, session: { userId: "u", sessionId: "s", current: () => true }, teamId: () => teamA,
@@ -251,7 +256,7 @@ describe("the task analysis switch of a team", () => {
     stops.stopProvider("embedding", "embed", `provider_missing status=${status} provider=embedding step=embed`, 1_000, 2_000);
     await service.disableEmbeddingIfVersion((await service.getEmbeddingRuntimeConfig())!.version);
     expect((await get()).models).toMatchObject({
-      jev: { state: "stopped", stop: jevStop("provider_missing") },
+      jev: { state: "stopped", stop: jevStop("provider_missing", "auth") },
       embedding: { state: "stopped", stop: { step: "embed", model: "embedding-model", reason: "provider_missing" } },
     });
     expect(await on()).toMatchObject(refused(["jev", "embedding"]));
@@ -270,7 +275,10 @@ describe("the task analysis switch of a team", () => {
     stops.stopProvider("judge" as Provider, "judge", "provider_quota status=429 provider=judge step=judge", 1_000, 2_000);
     expect((await get()).models.judge).toEqual({
       state: "stopped",
-      stop: { step: "judge", model: "judge-model", reason: "provider_quota", next_at: new Date(2_000).toISOString() },
+      stop: {
+        step: "judge", model: "judge-model", reason: "provider_quota", problem: null,
+        since: new Date(1_000).toISOString(), next_at: new Date(2_000).toISOString(),
+      },
     });
     expect((await on()).status).toBe(200);
   });
@@ -309,9 +317,33 @@ describe("the task analysis switch of a team", () => {
     stops.stopProvider("model", "summary", "model_call_failed status=401 provider=openai step=summary", 1_000, 2_000);
     expect((await get()).models.model).toEqual({
       state: "stopped",
-      stop: { step: "summary", model: "split-model", reason: "model_call_failed", next_at: new Date(2_000).toISOString() },
+      stop: {
+        step: "summary", model: "split-model", reason: "model_call_failed", problem: "auth",
+        since: new Date(1_000).toISOString(), next_at: new Date(2_000).toISOString(),
+      },
     });
     expect((await on()).status).toBe(200);
+  });
+
+  it("names the problem of each model by the words of its own step", async () => {
+    stops.stopProvider("model", "split", "provider_quota status=429 provider=other step=split", 1_000, 2_000);
+    stops.stopProvider("embedding", "embed", "embedding_failed status=404 provider=embedding step=embed", 1_000, 2_000);
+    stops.stopProvider("judge" as Provider, "skill_judge", "rate_limit status=429 provider=other step=skill_judge", 1_000, 2_000);
+    stopJev(429);
+    const { models } = await get();
+    expect(Object.fromEntries(Object.entries<any>(models).map(([name, m]) => [name, m.stop.problem]))).toEqual({
+      model: "quota", jev: "limited", embedding: "not_found", judge: "rate_limit",
+    });
+  });
+
+  it("counts the sessions of the team, in get and in save", async () => {
+    stops.noteTurns([{ userId: "u", sessionId: "s", agentKey: "a", endedAt: 1_000 }], 1_000, 0);
+    const row = stops.takeDue(2_000)!;
+    stops.openWork(row, teamA, "digest", "version", false);
+    stops.finish(row);
+    const one = { done: 1, waiting: 0, failed: 0 };
+    expect((await get()).sessions).toEqual(one);
+    expect((await on()).body.data.sessions).toEqual(one);
   });
 
   it("refuses a save on an earlier version", async () => {

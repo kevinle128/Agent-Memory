@@ -1,0 +1,37 @@
+._sa-page { padding: 4px 0 24px; }
+._sa-page h2, ._sa-page h3, ._sa-page p, ._sa-page ul { margin: 0; }
+._sa-title { margin-bottom: 16px; }
+._sa-title h2 { font-size: 20px; }
+._sa-page h3 { font-size: 15px; font-weight: 600; }
+._sa-mut { color: rgba(0, 0, 0, 0.6); }
+._sa-small { font-size: 12px; }
+._sa-block { display: block; }
+._sa-card { max-width: 780px; border: 1px solid #dce4eb; border-radius: 10px; background: #fff; }
+._sa-sec { padding: 18px 20px; border-top: 1px solid #dce4eb; }
+._sa-sec:first-child { border-top: 0; }
+._sa-row { display: flex; align-items: center; gap: 14px; }
+._sa-row > div:first-child { flex: 1; min-width: 0; }
+._sa-status { display: inline-flex; flex: none; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 99px; background: #f3f5f7; color: #586775; font-size: 12px; font-weight: 600; }
+._sa-status._is-running { background: #e8f7ef; color: #087443; }
+._sa-status._is-paused { background: #fef2f2; color: #991b1b; }
+._sa-box { margin-top: 12px; padding: 10px 14px; border-radius: 8px; overflow-wrap: anywhere; }
+._sa-box._is-warn { background: #fff4dc; color: #7a4d00; }
+._sa-box._is-bad { background: #fef2f2; color: #991b1b; }
+._sa-box > div + div { margin-top: 10px; }
+._sa-models { padding: 0; list-style: none; }
+._sa-models li { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-top: 1px solid #dce4eb; }
+._sa-models li:first-child { border-top: 0; }
+._sa-models li > div { flex: 1; min-width: 0; }
+._sa-tag { flex: none; padding: 2px 10px; border-radius: 99px; font-size: 12px; font-weight: 600; white-space: nowrap; }
+._sa-tag._is-ok { background: #e8f7ef; color: #087443; }
+._sa-tag._is-warn { background: #fff4dc; color: #7a4d00; }
+._sa-tag._is-bad { background: #fef2f2; color: #991b1b; }
+._sa-nums { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin: 10px 0; }
+._sa-nums div { padding: 10px 12px; border-radius: 8px; background: #f6f8fa; }
+._sa-nums b { display: block; font-size: 20px; }
+@media (max-width: 600px) {
+  ._sa-row { flex-wrap: wrap; }
+  ._sa-row > div:first-child { flex-basis: 100%; }
+  ._sa-models li { flex-wrap: wrap; }
+  ._sa-models li > div { flex-basis: 100%; }
+}

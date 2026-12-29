@@ -34,7 +34,7 @@ describe("the task analysis switch on a started gateway", () => {
   });
 
   /** `split` saves a source and the setting of the model that splits, as its update route does. */
-  async function read(searchOn: boolean, during: (gateway: TdaiGateway) => void = () => {}, split = false) {
+  async function read(searchOn: boolean, during: (gateway: TdaiGateway, teamId: string) => void = () => {}, split = false) {
     const dbDir = path.join(dir, "metadata", "tdai_metadata_default");
     mkdirSync(dbDir, { recursive: true });
     const seed = new SqliteMetadataStore(path.join(dbDir, "metadata.db"));
@@ -66,7 +66,7 @@ describe("the task analysis switch on a started gateway", () => {
     });
     await gateway.start();
     try {
-      during(gateway);
+      during(gateway, team.team_id);
       const { port } = (gateway as unknown as { server: { address(): AddressInfo } }).server.address();
       const response = await fetch(`http://127.0.0.1:${port}/v3/meta/team-skill-analysis/get`, {
         method: "POST",
@@ -81,7 +81,7 @@ describe("the task analysis switch on a started gateway", () => {
 
   it("answers without the database of the search, and says that the search is off", async () => {
     expect(await read(false)).toMatchObject({
-      enabled: false, server_enabled: false,
+      enabled: false, server_enabled: false, sessions: null,
       // The server has a model of its own, and it does not count.
       models: { model: { state: "missing", stop: null }, jev: { state: "missing" }, embedding: { state: "missing" }, judge: { state: "missing" } },
     });
@@ -96,13 +96,24 @@ describe("the task analysis switch on a started gateway", () => {
     const stops = new SkillSuggestionStore(db);
     stops.init();
     stops.stopProvider("model", "split", "provider_quota status=429 provider=openai step=split", 1_000, 2_000);
-    const data = await read(true, (gateway) => {
+    const data = await read(true, (gateway, teamId) => {
+      stops.noteTurns([{ userId: "u", sessionId: "s", agentKey: "a", endedAt: 1_000 }], 1_000, 0);
+      stops.openWork(stops.takeDue(2_000)!, teamId, "digest", "version", false);
       (gateway as unknown as { skillReader: { store: SkillSuggestionStore } }).skillReader = { store: stops };
     }, true);
     db.close();
     expect(data).toMatchObject({
       server_enabled: true,
-      models: { model: { state: "stopped", stop: { step: "split", model: "split-model", reason: "provider_quota", next_at: new Date(2_000).toISOString() } } },
+      sessions: { done: 0, waiting: 1, failed: 0 },
+      models: {
+        model: {
+          state: "stopped",
+          stop: {
+            step: "split", model: "split-model", reason: "provider_quota", problem: "quota",
+            since: new Date(1_000).toISOString(), next_at: new Date(2_000).toISOString(),
+          },
+        },
+      },
     });
   }, 60_000);
 });

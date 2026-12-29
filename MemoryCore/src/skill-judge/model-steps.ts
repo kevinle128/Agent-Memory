@@ -5,7 +5,7 @@
 
 import { readFileSync } from "node:fs";
 import type { SkillModelName } from "../metadata/types.js";
-import { jsonObject } from "../skill-suggestions/model.js";
+import { jsonObject, providerOf } from "../skill-suggestions/model.js";
 import { checkSplit, historyLines, renderHistory, splitWindowPrompt } from "../skill-suggestions/split.js";
 import type { SessionItem } from "../skill-suggestions/worker.js";
 import { packet } from "./packet.js";
@@ -39,15 +39,20 @@ const CALL_PROBLEMS: Record<string, string> = {
 };
 
 /** The same words for the codes of the search, which stands for one code of several statuses. */
-function searchProblem(reason: string): string | null {
+export function searchProblem(reason: string): string | null {
   const code = reason.split(" ")[0]!;
   const status = /\bstatus=(\d+)\b/.exec(reason)?.[1];
   if (code === "provider_quota") {
     if (/ kind=rate_limit\b/.test(reason)) return "rate_limit";
-    return / kind=paused\b/.test(reason) ? "unreachable" : "quota";
+    if (/ kind=paused\b/.test(reason)) return "unreachable";
+    // Only a call of the server model tells a rate limit from a used credit.
+    return status === "429" && providerOf(/ step=(\S+)/.exec(reason)?.[1] ?? "") !== "model" ? "limited" : "quota";
   }
-  if (code === "model_timeout" || code === "test_timeout") return "unreachable";
-  if (code !== "model_call_failed") return null;
+  if (["model_timeout", "test_timeout", "embedding_timeout", "fetch_failed"].includes(code) || /^http_5\d\d$/.test(code)) return "unreachable";
+  if (code === "http_404") return "not_found";
+  // Without a status it says only that there is no config that can be used.
+  if (code === "provider_missing") return status === "401" || status === "403" ? "auth" : null;
+  if (code !== "model_call_failed" && code !== "embedding_failed") return null;
   if (status === "401" || status === "403") return "auth";
   return status === "404" ? "not_found" : "unreachable";
 }
