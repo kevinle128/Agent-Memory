@@ -63,8 +63,8 @@ spec:
               valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: MEMORY_LLM_BASE_URL } }
             - name: TDAI_LLM_API_KEY
               valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: MEMORY_LLM_API_KEY } }
-            - name: TDAI_LLM_MODEL
-              valueFrom: { secretKeyRef: { name: agent-memory-secrets, key: MEMORY_LLM_MODEL } }
+            # Only Core uses this model; the hub keeps MEMORY_LLM_MODEL of the Secret. To go back, read that key here again.
+            - { name: TDAI_LLM_MODEL, value: fpt/Qwen4-35B-A3B }
             # 9Router answers AntiGravity models with SSE even without "stream", so Core must stream.
             - { name: TDAI_LLM_STREAM, value: "true" }
             # Reasoning models need more than 4096 output tokens so L1/L3 JSON is not cut off.
