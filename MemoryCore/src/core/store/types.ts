@@ -275,6 +275,13 @@ export interface L0SessionGroup {
   }>;
 }
 
+/** A session with a message after its L1 cursor. Team and agent are those of the first such message. */
+export interface L0WaitingSession {
+  sessionKey: string;
+  teamId?: string;
+  agentId: string;
+}
+
 // ============================
 // Store Init Result
 // ============================
@@ -787,6 +794,12 @@ export interface IMemoryStore extends MemoryPromptStore, MemoryGenerationRefStor
   countL0Exact?(filter?: L0CountFilter): MaybePromise<number>;
   queryL0ForL1(sessionKey: string, afterRecordedAtMs?: number, limit?: number): MaybePromise<L0QueryRow[]>;
   queryL0GroupedBySessionId(sessionKey: string, afterRecordedAtMs?: number, limit?: number): MaybePromise<L0SessionGroup[]>;
+  /**
+   * The sessions with a message after `cursorOf(sessionKey)` (epoch ms, 0 = nothing read), oldest such message first.
+   * Throws when the store is degraded or a read fails, so that no session is lost as an empty answer.
+   * Only SQLite implements it.
+   */
+  listL0SessionsWaiting?(cursorOf: (sessionKey: string) => number): Promise<L0WaitingSession[]>;
   getAllL0Texts(): MaybePromise<Array<{ record_id: string; message_text: string; recorded_at: string }>>;
 
   // ── L0 Search ────────────────────────────────────────────

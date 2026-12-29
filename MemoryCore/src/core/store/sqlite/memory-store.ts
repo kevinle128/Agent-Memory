@@ -36,6 +36,7 @@ import type {
   L0SearchResult,
   L0FtsResult,
   L0QueryRow,
+  L0WaitingSession,
   L1RecordRow,
   L1QueryFilter,
   L0CountFilter,
@@ -2781,6 +2782,32 @@ export class VectorStore implements IMemoryStore {
       );
       return [];
     }
+  }
+
+  /**
+   * See `IMemoryStore.listL0SessionsWaiting`. One read for each session: a `GROUP BY` over the recording time reads
+   * every stored row in one step and holds the thread much longer.
+   */
+  async listL0SessionsWaiting(cursorOf: (sessionKey: string) => number): Promise<L0WaitingSession[]> {
+    if (this.degraded) throw new Error(`${TAG} listL0SessionsWaiting refused: store is degraded`);
+    const sessions = this.db.prepare("SELECT DISTINCT session_key FROM l0_conversations").all() as Array<{ session_key: string }>;
+    const waiting: Array<{ recordedAt: string; session: L0WaitingSession }> = [];
+    for (const [index, { session_key: sessionKey }] of sessions.entries()) {
+      // Give other work a turn: each read holds the thread.
+      if (index > 0 && index % 100 === 0) await new Promise((resolve) => setImmediate(resolve));
+      const cursor = cursorOf(sessionKey);
+      // The same comparison and order as the read of an L1 run.
+      const row = (cursor > 0
+        ? this.stmtL0QueryAfter.get(sessionKey, new Date(cursor).toISOString(), 1)
+        : this.stmtL0QueryAll.get(sessionKey, 1)) as { team_id: string; agent_id: string; recorded_at: string } | undefined;
+      if (row) {
+        waiting.push({
+          recordedAt: row.recorded_at,
+          session: { sessionKey, teamId: row.team_id || undefined, agentId: row.agent_id || "" },
+        });
+      }
+    }
+    return waiting.sort((a, b) => a.recordedAt.localeCompare(b.recordedAt)).map(({ session }) => session);
   }
 
   // ── Cursor-based pagination for migration ──────────────────

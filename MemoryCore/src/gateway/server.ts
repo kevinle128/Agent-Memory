@@ -2556,6 +2556,7 @@ export class TdaiGateway {
         instanceId,
         resolveStorage: () => this.resolveStorageForInstance(instanceId),
         resolveStore: () => this.resolveMemoryStoreForInstance(instanceId),
+        sessionFilter: new SessionFilter(this.config.memory.capture.excludeAgents),
         logger: this.logger,
       });
       this.l1CatchUp.start();
