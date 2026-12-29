@@ -26,6 +26,8 @@ export interface RowContext {
   rate: (item: ResultItem, rating: FeedbackRating | null) => void;
   /** Links to other pages; empty when this user cannot open them. */
   links: (item: ResultItem) => Array<{ label: string; onClick: () => void }>;
+  /** Opens the chat at a message; absent when this user cannot open it. */
+  openMessage?: (messageId: string) => void;
   /** Content above the steps, for example a proposed change. */
   body: (item: ResultItem) => ReactNode;
 }
@@ -57,8 +59,18 @@ export function ResultRow({ item, rows, showKind }: { item: ResultItem; rows: Ro
         <span className="_sh-itext">
           {showKind && <span className={`_sh-kind _sh-kind--${item.kind}`}>{t(KIND_KEY[item.kind])}</span>} <b>{item.title}</b>
           {item.place && <span className="_sh-mut _sh-small _sh-block">{item.place}</span>}
+          {item.answers && (
+            <span className="_sh-answers">
+              {item.answers.map((a) => (
+                <span key={a.question}>
+                  <span className="_sh-mut _sh-small">{a.question}</span>
+                  <StatusTag label={a.answer} theme={TONE_THEME[a.tone]} />
+                </span>
+              ))}
+            </span>
+          )}
         </span>
-        <StatusTag label={item.tag} theme={TONE_THEME[item.tone]} />
+        {!item.answers && <StatusTag label={item.tag} theme={TONE_THEME[item.tone]} />}
       </button>
       {open && (
         <div className="_sh-ib">
@@ -72,6 +84,34 @@ export function ResultRow({ item, rows, showKind }: { item: ResultItem; rows: Ro
                 </li>
               ))}
             </ol>
+          )}
+          {item.evidence && item.evidence.length > 0 && (
+            <>
+              <p className="_sh-sub">{t('sessionHistory.judgement.evidence')}</p>
+              <ul className="_sh-ev">
+                {item.evidence.map(({ key, messageId }, i) => {
+                  const label = t('sessionHistory.judgement.item', { key });
+                  const open = rows.openMessage;
+                  return (
+                    <li key={i}>
+                      {open && messageId ? (
+                        <Button type="link" onClick={() => open(messageId)}>
+                          {label} ↗
+                        </Button>
+                      ) : (
+                        label
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            </>
+          )}
+          {item.judgedBy && (
+            <>
+              <p className="_sh-sub">{item.judgedBy.label}</p>
+              <p className="_sh-small">{item.judgedBy.text}</p>
+            </>
           )}
           {links.length > 0 && (
             <div className="_sh-links">

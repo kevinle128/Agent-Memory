@@ -141,7 +141,7 @@ export interface ExtractionPage {
 
 // ── Feedback ──
 
-export type FeedbackTargetType = 'injection' | 'extraction' | 'skill' | 'memory';
+export type FeedbackTargetType = 'injection' | 'extraction' | 'skill' | 'memory' | 'skill_use';
 export type FeedbackRating = 'up' | 'down';
 
 export interface FeedbackEntry {

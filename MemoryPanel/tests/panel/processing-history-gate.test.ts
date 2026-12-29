@@ -130,6 +130,15 @@ describe('processing history data of a team', () => {
     }
   });
 
+  it.each([
+    ['feedback/list', (type: string) => ({ team_id: 'A', targets: [{ target_type: type, target_id: '7' }] })],
+    ['feedback/set', (type: string) => ({ team_id: 'A', target_type: type, target_id: '7', rating: 'up' })],
+  ])('takes a rating of a skill use and refuses an unknown type on %s', async (route, body) => {
+    const { admin } = twoTeams();
+    expect((await post(route, admin, body('skill_use'))).status).toBe(200);
+    expect((await post(route, admin, body('a_later_type'))).status).toBe(400);
+  });
+
   it('stores no rating from a refused caller', async () => {
     const { admin, refused } = twoTeams();
     for (const key of refused) await post('feedback/set', key, { team_id: 'A', ...target, rating: 'up' });

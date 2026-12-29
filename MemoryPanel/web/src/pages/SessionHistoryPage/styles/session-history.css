@@ -395,6 +395,33 @@
   gap: 6px 10px;
 }
 
+/* a judged use is a result row in the list of loads */
+._sh-load--judged {
+  padding: 0;
+}
+/* In line with the text of the row above it. */
+._sh-load--judged > p {
+  padding: 0 0 11px 24px;
+}
+._sh-answers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin-top: 4px;
+}
+._sh-answers > span {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  min-width: 0;
+}
+._sh-ev {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  list-style: disc;
+}
+
 /* memory levels */
 ._sh-level {
   padding: 14px 0;

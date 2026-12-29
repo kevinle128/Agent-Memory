@@ -2,8 +2,8 @@
  * 👍/👎 ratings of the Processing History page, kept by the Panel server.
  *
  * One rating per user per target: an injection (recall log row, or one memory
- * found by it), an extraction (memory generation log), a skill proposal, or a
- * memory (one decision of an L1 run). The ratings are the
+ * found by it), an extraction (memory generation log), a skill proposal, a
+ * memory (one decision of an L1 run), or a skill use (one judgement of it). The ratings are the
  * seed of a fixed evaluation set, so they are kept until a person removes them.
  *
  * Storage: one JSON file. The file is written with a temp file and rename, so a
@@ -17,7 +17,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { fileStamp } from '../extensions/json-store.js';
 
-export const FEEDBACK_TARGET_TYPES = ['injection', 'extraction', 'skill', 'memory'] as const;
+export const FEEDBACK_TARGET_TYPES = ['injection', 'extraction', 'skill', 'memory', 'skill_use'] as const;
 export type FeedbackTargetType = (typeof FEEDBACK_TARGET_TYPES)[number];
 export type FeedbackRating = 'up' | 'down';
 
@@ -41,6 +41,7 @@ interface FeedbackFile {
   entries: FeedbackEntry[];
 }
 
+// Any type name passes: a write rewrites the whole file, so a type of a later Panel must survive it. The routes refuse unknown types.
 function isEntry(v: unknown): v is FeedbackEntry {
   if (!v || typeof v !== 'object') return false;
   const e = v as Record<string, unknown>;
@@ -48,7 +49,6 @@ function isEntry(v: unknown): v is FeedbackEntry {
     typeof e.instance_id === 'string' &&
     typeof e.team_id === 'string' &&
     typeof e.target_type === 'string' &&
-    (FEEDBACK_TARGET_TYPES as readonly string[]).includes(e.target_type) &&
     typeof e.target_id === 'string' &&
     (e.rating === 'up' || e.rating === 'down') &&
     typeof e.note === 'string' &&

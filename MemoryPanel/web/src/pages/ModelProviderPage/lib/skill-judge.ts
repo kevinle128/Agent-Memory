@@ -1,8 +1,8 @@
 /** Rules of the card and the drawer of the model that judges skill uses. */
 import type { ProviderGroup } from '@/lib/api/model-providers';
 import { SKILL_JUDGE_PROBLEMS, type SkillJudgeInput, type SkillJudgeSetting } from '@/lib/api/skill-judge';
+import { levelText } from '@/lib/skill-level';
 
-const LEVELS = ['default', 'low', 'medium', 'high', 'xhigh', 'max'];
 const REJECTED_KINDS = ['quota_exhausted', 'auth', 'level_refused', 'timeout'];
 const ERROR_CODES = [
   'SOURCE_NOT_FOUND',
@@ -24,9 +24,7 @@ export function problemName(problem: string): string {
   return (SKILL_JUDGE_PROBLEMS as readonly string[]).includes(problem) ? problem : 'unknown';
 }
 
-export function levelText(t: Translate, level: string): string {
-  return LEVELS.includes(level) ? t(`skillJudge.level.${level}`) : level;
-}
+export { levelText };
 
 /** The sources of the page, without the legacy groups that are not model sources. */
 export function apiSources(groups: readonly ProviderGroup[]): ProviderGroup[] {
