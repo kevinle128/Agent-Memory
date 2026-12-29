@@ -89,6 +89,8 @@ import { currentModels, skillSuggestionSteps, type StepDeps } from "../skill-sug
 import { SkillSuggestionStore } from "../skill-suggestions/store.js";
 import type { SkillReader } from "../skill-suggestions/read.js";
 import { startSkillSuggestions, type SkillSuggestionWorker } from "../skill-suggestions/worker.js";
+import { skillJudge } from "../skill-judge/judge.js";
+import { startSkillJudge, type SkillJudgeWorker } from "../skill-judge/worker.js";
 import { answerRetiredCaptureRoute, DEVICE_HTTP_PREFIX, DeviceGateway, isRetiredCaptureRoute } from "../device-logins/gateway-glue.js";
 import { handleV3TaskSourceRoute } from "../metadata/router/v3-task-source-router.js";
 import { handleV3SessionRoute, V3_SESSION_ADD_PATH } from "./v3-session-router.js";
@@ -441,6 +443,7 @@ export class TdaiGateway {
   private deviceCapture: DeviceCaptureService | null = null;
   private deviceCaptureStore: DeviceCaptureStore | null = null;
   private skillSuggestions: SkillSuggestionWorker | null = null;
+  private skillJudge: SkillJudgeWorker | null = null;
   /** What the session history routes read; set only while the search runs. */
   private skillReader: SkillReader | null = null;
   private analyticsChClientInstance: AnalyticsChClient | null | undefined = undefined; // undefined = not yet initialized
@@ -1144,6 +1147,8 @@ export class TdaiGateway {
         const core = mode === "tcvdb" || mode === "mongodb" ? await this.resolveSkillCoreForInstance(instanceId) : this.core.getSkillCore();
         return core ? teamCatalog(core, await this.ensureMetadataService(instanceId), teamId) : null;
       },
+      team: async (teamId) => (await this.ensureMetadataService(instanceId)).teamAnalysis(teamId),
+      loads: (userId, teamId, sessionId) => store.skillLoadsOfSession(userId, teamId, sessionId),
       now: Date.now,
     };
     this.skillSuggestions = startSkillSuggestions(this.config.memory.skillSuggestions.enabled, {
@@ -1154,6 +1159,24 @@ export class TdaiGateway {
       log: this.logger,
     });
     this.skillReader = this.skillSuggestions ? { capture: store, store: suggestions } : null;
+    // The judge of skill uses takes what the split stored, so it runs only with the search.
+    const judge = {
+      capture: store,
+      team: steps.team,
+      langfuse: async (teamId: string) => {
+        const row = await (await this.ensureMetadataService(instanceId)).teamLangfuseConnection(teamId);
+        return row?.enabled ? { host: row.host, publicKey: row.public_key, secretKey: row.secret_key } : null;
+      },
+      rowsForTurn: (turn: Parameters<typeof capture.rowsForTurn>[0]) => capture.rowsForTurn(turn),
+      now: Date.now,
+      log: this.logger,
+    };
+    this.skillJudge = startSkillJudge(this.skillSuggestions !== null, {
+      ...judge,
+      models: async () => (await this.ensureMetadataService(instanceId)).skillAnalysisModels(),
+      runtime: async () => (await this.ensureMetadataService(instanceId)).skillModelRuntime("skill_judge"),
+      judge: skillJudge(judge),
+    });
     return capture;
   }
 
@@ -1322,7 +1345,10 @@ export class TdaiGateway {
       worker("telemetry", () => shutdownOTelSDK()),
     ]);
     await worker("skill-suggestions", () => this.skillSuggestions?.stop());
+    // A call in flight writes nothing after this: the next start counts it as one try.
+    await worker("skill-judge", () => this.skillJudge?.stop());
     this.skillSuggestions = null;
+    this.skillJudge = null;
     this.skillReader = null;
     this.subscriptionPoolScheduler = null;
     this.webhookDeliveryWorker = null;

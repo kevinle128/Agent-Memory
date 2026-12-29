@@ -1168,7 +1168,7 @@ The loads of one session, oldest first. For a team admin, the team owner or a sy
 
 The loads of one skill in one team, oldest first. The caller is an active member of the team.
 
-**Body:** `user_key`, `team_id`, `skill`. `skill` is one of:
+**Body:** `user_key`, `team_id`, `skill`, and optional `since` (an ISO time: `score` counts the loads from this time on; `loads`, `total` and `flagged` do not change). `skill` is one of:
 
 | `kind` | Fields |
 |---|---|
@@ -1176,7 +1176,7 @@ The loads of one skill in one team, oldest first. The caller is an active member
 | `team_plugin` | `item_id`, `path` (of the `SKILL.md` in the plugin) |
 | `local` | `user_id` (owner), `machine_id`, `harness`, `root_kind`, `relative_path` |
 
-**`data`:** `{ skill, loads, total, flagged, not_recorded }`. `flagged` is the number of loads with `edited`, out of `total`. A team admin gets all loads of the team. A member gets their own loads; for a team skill (a Core skill with visibility `team`, or a team plugin skill) `total` and `flagged` count all users. A private Core skill is for its owner and the team admins. A local skill is for its owner and the team admins.
+**`data`:** `{ skill, loads, total, flagged, score, not_recorded }`. `flagged` is the number of loads with `edited`, out of `total`. A team admin gets all loads of the team. A member gets their own loads; for a team skill (a Core skill with visibility `team`, or a team plugin skill) `total` and `flagged` count all users. A private Core skill is for its owner and the team admins. A local skill is for its owner and the team admins.
 
 #### A load
 
@@ -1191,6 +1191,29 @@ The loads of one skill in one team, oldest first. The caller is an active member
 | `session_id`, `device_id`, `stream_id`, `turn_id`, `item_key` | The load's place. `item_key` is the timeline item of the call or of the request; a call that reads two skills adds `#2` to the second |
 | `call_id` | The tool call, or `null` |
 | `user_id`, `project`, `harness`, `ts` | From the turn: its user, `{ key, name }` or `null`, `claude`, `codex` or `agy`; and the time |
+| `message_id` | The id of the first message of the turn, or `null` when that message is not stored |
+| `judgement` | Only on the first load of a use (one skill in one task), of a team whose sessions are judged. See below |
+
+#### The judgement of a use
+
+One model call for each use answers two questions: did the task get done (`goal`), and did the agent follow the skill (`follow`). A repeated load of the same skill in the same task has no `judgement`. A member gets it on their own loads only.
+
+| Field | Content |
+|---|---|
+| `status` | `waiting` (not judged yet), `judged`, or `stopped` (3 failed tries; asked again after a change of the source, model or level) |
+| `reason` | A fixed code or `null`. On a `judged` use it says why an answer is `unknown`: `no_skill_text`, `other_load_no_text` (the text of another load of the task is gone), `no_load_line`, `no_evidence`. On a `waiting` or `stopped` use it is the last fault, for example `task_changed`, `langfuse_unreachable`, `quota_exhausted`, `timeout` |
+| `task_label` | The label of the task |
+| `goal` | `yes`, `no`, `unknown`, or `null` while there is no answer |
+| `follow` | `full`, `broken`, `not_used`, `unknown`, or `null` |
+| `note` | What happened, in the words of the model, masked |
+| `problem` | `null`, or `{ step: { id, line }, text }` when a step was broken |
+| `correction` | The item key of a message of the user that corrects the agent, or `null` |
+| `evidence` | `[{ item_key, message_id }]` |
+| `model`, `thinking`, `prompt_version`, `judged_at` | Who judged, and when; `null` while `waiting` |
+
+#### The score of a skill
+
+`score` counts the judged uses that the caller may count (the same loads as `total`), without loads with `edited`. It has `full`, `broken`, `not_used`, `follow_unknown`, `goal_yes`, `goal_no`, `goal_unknown`; `score` = `full` / (`full` + `broken` + `not_used`) x 100, or `null` below 5 of these; `goal_share` = `goal_yes` / (`goal_yes` + `goal_no`), or `null` without one; and `models`, the names of the models that gave these judgements, each once, sorted. `versions` holds the same counts for each version that is known, with `version`; a use of an unknown version counts for the skill only. `weeks` holds the same counts for each of the last five weeks, oldest first, with `from` and `to`.
 
 ## 3.7 Meta 元数据（57）
 
@@ -1580,7 +1603,7 @@ One setting for the whole instance: the model source, model and thinking level t
 | `enabled` | The switch |
 | `source_group_id`, `source_name` | `""` and `null` while not configured; `source_name` is `null` when the source is gone |
 | `model`, `thinking` | The saved model id (sent to the source unchanged) and level |
-| `problem` | Why the saved model cannot judge now: the first of `source_missing`, `source_off`, `model_missing` and `level_missing` (the source no longer has the saved level) that holds, or `null`. `auth`, `quota` and `unreachable` are reserved and are not sent yet |
+| `problem` | Why the saved model cannot judge now, or `null`. First the setting: the first of `source_missing`, `source_off`, `model_missing` and `level_missing` (the source no longer has the saved level) that holds. Else, while the judge has stopped its source, the word for the fault: `auth` (key refused), `quota` (no credit or quota), `rate_limit`, `unreachable` (time limit, network, server error or overload), `level_refused` (the source does not accept this level for this model), `not_found` (404). A stopped source changes this field only; the judge tests it again by itself and the word goes when it answers |
 | `levels` | The levels of each API source that is on, by group id. The format is the first of `anthropic-messages`, `openai-chat`, `openai-responses` that the source has. Anthropic: `default, low, medium, high, xhigh, max`; OpenAI: `default, low, medium, high, xhigh` |
 
 | Path | Body | Result |

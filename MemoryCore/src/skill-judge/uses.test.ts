@@ -1,0 +1,233 @@
+/** The uses that a stored split gives: one skill in one task, one row that waits for its judgement. */
+import { describe, expect, it, vi } from "vitest";
+import { splitByQuestion } from "../skill-suggestions/run-test-support.js";
+import { T0 } from "../skill-suggestions/test-support.js";
+import { bodyText, edit, judged, oneTask, read, skillCall } from "./test-support.js";
+
+describe("the uses of a stored split", () => {
+  it("gives one row for two loads of one skill in one task, at the first load", async () => {
+    const h = judged();
+    await h.turn("write the notes", [read("c1", "notes"), read("c2", "notes")]);
+    await h.due();
+    expect(h.uses()).toEqual([
+      expect.objectContaining({ team_id: "team-1", user_id: "user-a", session_id: "sess-ag1", item_key: h.loadKey("c1"), task_id: h.taskOf("write the notes"), status: "waiting", tries: 0, replaced_at: null }),
+    ]);
+  });
+
+  it("gives a row for each task that used the skill, also for a task too small for the search", async () => {
+    const h = judged();
+    await h.turn("write the notes", [read("c1", "notes")]);
+    await h.turn("explain the release", [read("c2", "notes")]);
+    await h.due();
+    expect(h.uses().map((r) => [r.item_key, r.task_id])).toEqual([
+      [h.loadKey("c1"), h.taskOf("write the notes")],
+      [h.loadKey("c2"), h.taskOf("explain the release")],
+    ]);
+  });
+
+  it("gives no row for an edited skill or a name that is a variable, and one for a partial read", async () => {
+    const h = judged();
+    await h.turn("work", [read("c1", "mail"), edit("c2", "mail"), read("c3", "pages", { limit: 5 }), read("c4", "$name"), read("c5", "50%")]);
+    await h.due();
+    expect(h.uses().map((r) => r.item_key)).toEqual([h.loadKey("c3")]);
+  });
+
+  it("takes no load from a time when the team was off, and the first load after it", async () => {
+    const h = judged();
+    h.team.wasOn = (time) => time >= T0 + 500;
+    await h.turn("write the notes", [read("c1", "notes"), read("c2", "pages")]);
+    await h.turn("write more", [read("c3", "notes")], { at: T0 + 1000 });
+    h.split.answer = oneTask;
+    await h.due();
+    expect(h.uses().map((r) => r.item_key)).toEqual([h.loadKey("c3")]);
+  });
+
+  it("puts a Skill call and a slash command each into the task that holds it", async () => {
+    const h = judged();
+    await h.turn("first question", [skillCall("c1", "notes")]);
+    await h.turn("second question", [], { slash: bodyText("pages") });
+    await h.due();
+    const slash = h.store.skillLoadsOfSession("user-a", "team-1", "sess-ag1").find((l) => l.load.name === "pages")!.load;
+    expect(h.uses().map((r) => [r.item_key, r.task_id])).toEqual([
+      [h.loadKey("c1"), h.taskOf("first question")],
+      [slash.itemKey, h.taskOf("second question")],
+    ]);
+  });
+
+  it("gives rows to the team that is on only, in a session of two teams", async () => {
+    const h = judged();
+    await h.turn("work for one", [read("c1", "notes")]);
+    await h.turn("work for two", [read("c2", "notes")], { task: "team-2/1" });
+    await h.due();
+    expect(h.tasks("team-2")).toHaveLength(1);
+    expect(h.uses().map((r) => r.team_id)).toEqual(["team-1"]);
+  });
+
+  it("gives no row to a team that is off, also when it goes off while its session is split", async () => {
+    const h = judged();
+    h.split.answer = (body) => {
+      h.team.on = false;
+      return splitByQuestion(body);
+    };
+    await h.turn("write the notes", [read("c1", "notes")]);
+    await h.due();
+    expect(h.tasks()).toHaveLength(1);
+    expect(h.uses()).toEqual([]);
+  });
+
+  it("stores the tasks and their rows together or not at all", async () => {
+    const h = judged();
+    const db = h.store.connection();
+    db.exec("CREATE TRIGGER no_use BEFORE INSERT ON skill_use_judgements BEGIN SELECT RAISE(ABORT, 'no'); END");
+    await h.turn("write the notes", [read("c1", "notes")]);
+    await h.due();
+    expect(h.tasks()).toEqual([]);
+    expect(h.state("sess-ag1")).toMatchObject({ status: "waiting", covered_turn_end: null });
+    db.exec("DROP TRIGGER no_use");
+    await h.due();
+    expect(h.tasks()).toHaveLength(1);
+    expect(h.live()).toHaveLength(1);
+  });
+
+  const broken = () => {
+    throw new Error("a read that fails");
+  };
+  it.each([
+    ["the switch of the team", (h: ReturnType<typeof judged>) => void vi.spyOn(h.team.ids, "has").mockImplementationOnce(broken)],
+    ["the loads of the session", (h: ReturnType<typeof judged>) => void vi.spyOn(h.store, "skillLoadsOfSession").mockImplementationOnce(broken)],
+  ])("stores the tasks and rows in the next run when the read of %s fails after a paid split, and pays no second split", async (_name, breakOnce) => {
+    const h = judged();
+    await h.turn("write the notes", [read("c1", "notes")]);
+    breakOnce(h);
+    await h.due();
+    expect(h.tasks()).toEqual([]);
+    expect(h.state("sess-ag1")).toMatchObject({ status: "waiting", tries: 1 });
+    expect(h.model.of("split")).toHaveLength(1);
+    await h.due();
+    expect(h.tasks()).toHaveLength(1);
+    expect(h.live()).toHaveLength(1);
+    expect(h.model.of("split")).toHaveLength(1);
+  });
+
+  it("makes no table when the history file may get none, and still stores the tasks", async () => {
+    const h = judged({ setup: { sessionsFile: false } });
+    await h.turn("write the notes", [read("c1", "notes")]);
+    await h.due();
+    expect(h.tasks()).toHaveLength(1);
+    expect(h.store.connection().prepare("SELECT name FROM sqlite_master WHERE name = 'skill_use_judgements'").all()).toEqual([]);
+  });
+});
+
+describe("a new split of a session that has rows", () => {
+  const twoUses = async () => {
+    const h = judged();
+    await h.turn("write the notes", [read("c1", "notes"), read("c2", "pages")]);
+    await h.due();
+    h.answer(h.uses()[0]!.id);
+    return { h, before: h.uses() };
+  };
+
+  it("keeps the rows of a task that did not change and gives them its new id", async () => {
+    const { h, before } = await twoUses();
+    await h.turn("fix the build");
+    await h.due();
+    const task = h.taskOf("write the notes");
+    expect(task).not.toBe(before[0]!.task_id);
+    expect(h.uses()).toEqual(before.map((r) => ({ ...r, task_id: task })));
+  });
+
+  it("replaces the row of a task that went on, keeps the old answer and waits again", async () => {
+    const h = judged();
+    h.split.answer = oneTask;
+    await h.turn("write the notes", [read("c1", "notes")]);
+    await h.due();
+    h.answer(h.uses()[0]!.id);
+    await h.turn("and more");
+    await h.due();
+    const [old, now] = h.uses();
+    expect(old).toMatchObject({ status: "judged", goal: "yes", follow: "full", task_id: null, replaced_at: expect.any(Number) });
+    expect(now).toMatchObject({ status: "waiting", goal: null, item_key: h.loadKey("c1"), task_id: h.taskOf("all"), replaced_at: null });
+    expect(now!.digest).not.toBe(old!.digest);
+  });
+
+  it("waits again when a turn of the task was rebuilt", async () => {
+    const { h, before } = await twoUses();
+    h.store.connection().exec("UPDATE device_capture_turns SET rev = rev + 1 WHERE turn_id = 't-1'");
+    await h.turn("fix the build");
+    await h.due();
+    expect(h.live().map((r) => r.status)).toEqual(["waiting", "waiting"]);
+    expect(h.live().map((r) => r.id)).not.toContain(before[0]!.id);
+    expect(h.uses()).toHaveLength(4);
+  });
+
+  it("replaces the rows of a use that is gone", async () => {
+    const { h } = await twoUses();
+    h.split.answer = (body) => {
+      const last = [...body.matchAll(/^\[(t\d+)\] USER: fix the build/gm)][0]![1];
+      return JSON.stringify({ tasks: [{ label: "fix", segments: [`${last}-${last}`], parent_task: "", status: "done", pattern: "execution", work_kind: "work" }] });
+    };
+    await h.turn("fix the build");
+    await h.due();
+    expect(h.live()).toEqual([]);
+    expect(h.astray()).toEqual([]);
+  });
+
+  it("keeps the answer over off and on, and gives a load from the off time no row", async () => {
+    const h = judged();
+    h.team.wasOn = (time) => time < T0 + 1000 || time >= T0 + 2000;
+    await h.turn("write the notes", [read("c1", "notes")]);
+    await h.due();
+    h.answer(h.uses()[0]!.id);
+    h.team.on = false;
+    await h.turn("work while off", [read("c2", "pages")], { at: T0 + 1000 });
+    await h.due();
+    h.team.on = true;
+    await h.turn("work again", [read("c3", "mail")], { at: T0 + 2000 });
+    await h.due();
+    expect(h.live().map((r) => [r.item_key, r.status])).toEqual([[h.loadKey("c1"), "judged"], [h.loadKey("c3"), "waiting"]]);
+  });
+});
+
+describe("a new split while the team is off", () => {
+  const offWithRows = async (first: (body: string) => string = splitByQuestion) => {
+    const h = judged();
+    h.split.answer = first;
+    await h.turn("write the notes", [read("c1", "notes"), read("c2", "pages")]);
+    await h.due();
+    h.answer(h.uses()[0]!.id);
+    h.team.on = false;
+    return { h, before: h.uses() };
+  };
+
+  it("gives a task with the same content its new id, and adds no row for a new load", async () => {
+    const { h, before } = await offWithRows();
+    await h.turn("fix the build", [read("c3", "mail")]);
+    await h.due();
+    expect(h.uses()).toEqual(before.map((r) => ({ ...r, task_id: h.taskOf("write the notes") })));
+    expect(h.astray()).toEqual([]);
+  });
+
+  it("gives a task that went on its new id, and keeps digest, status and answer", async () => {
+    const { h, before } = await offWithRows(oneTask);
+    await h.turn("and more");
+    await h.due();
+    expect(h.uses()).toEqual(before.map((r) => ({ ...r, task_id: h.taskOf("all") })));
+    expect(h.astray()).toEqual([]);
+    // Back on: the content is not the one of the rows, so both wait for a judgement of the task as it is now.
+    h.team.on = true;
+    await h.turn("and the last");
+    await h.due();
+    expect(h.live().map((r) => [r.status, r.goal])).toEqual([["waiting", null], ["waiting", null]]);
+    expect(h.uses()).toHaveLength(4);
+  });
+
+  it("replaces the rows of a use that is gone, and adds none", async () => {
+    const { h } = await offWithRows();
+    h.split.answer = () => JSON.stringify({ tasks: [] });
+    await h.turn("fix the build");
+    await h.due();
+    expect(h.uses()).toHaveLength(2);
+    expect(h.live()).toEqual([]);
+    expect(h.astray()).toEqual([]);
+  });
+});

@@ -2593,7 +2593,7 @@ export class DeviceCaptureStore {
 
   // ── removal of a turn ────────────────────────────────────────────────────────────────────────
 
-  l0IdsOfTurn(t: TurnRecord): string[] {
+  l0IdsOfTurn(t: Pick<TurnRecord, "deviceId" | "streamId" | "turnId">): string[] {
     return (this.db.prepare(`SELECT l0_id FROM ${this.fileOfTurn(t)}.device_capture_turn_l0 WHERE device_id = ? AND stream_id = ? AND turn_id = ?`).all(t.deviceId, t.streamId, t.turnId) as { l0_id: string }[]).map((r) => r.l0_id);
   }
 

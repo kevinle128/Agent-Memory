@@ -323,6 +323,7 @@ describe("on the gateway", () => {
       getDecisionProviderRuntime: async () => null,
       recordDecision: async () => {},
       disableDecisionProviderAfterAuthFailure: async () => {},
+      teamAnalysis: async () => ({ on: false, wasOn: () => false }),
     };
     const gateway = { config: { memory: config, observability: {} }, logger, core, ensureMetadataService: async () => metadata } as unknown as {
       deviceCaptureStore: DeviceCaptureStore;

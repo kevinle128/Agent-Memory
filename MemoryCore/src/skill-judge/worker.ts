@@ -1,0 +1,152 @@
+/**
+ * Takes the waiting uses one at a time, on a timer of its own. It is never part of the capture drain: a slow or failing
+ * call delays only the judge. A source that is stopped gets one short test call after its wait, and no use until it answers.
+ */
+
+import type { DeviceCaptureStore } from "../device-capture/store.js";
+import { failureReason, pause } from "../skill-suggestions/model.js";
+import { SkillSuggestionStore } from "../skill-suggestions/store.js";
+import type { SubscriptionFetch } from "../subscription-pool/providers/types.js";
+import { faultClass, stopReason } from "./judge.js";
+import { callSource, SourceCallError, type SourceCall } from "./source-call.js";
+import { JudgeStore, type UseRow } from "./store.js";
+
+const TICK_MS = 60_000;
+const TEST_TIMEOUT_MS = 45_000;
+
+/** The source, model and level of the judge now. */
+export interface JudgeRuntime {
+  source: SourceCall["source"] & { source_name: string };
+  model: string;
+  level: string;
+}
+
+export interface SkillJudgeOptions {
+  capture: DeviceCaptureStore;
+  /** The switch of a team for the judge. */
+  team: (teamId: string) => Promise<{ on: boolean; wasOn: (time: number) => boolean }>;
+  /** The state of the four models that the judge needs. */
+  models: () => Promise<Record<string, { state: string }>>;
+  /** Null while the judge has no source that can be used. */
+  runtime: () => Promise<JudgeRuntime | null>;
+  /** Judges one use. `current` turns false once the worker stopped. It moves the row: judged, stopped or due later. */
+  judge: (use: UseRow, runtime: JudgeRuntime, current: () => boolean) => Promise<void>;
+  /** The fetch of the test call of a stopped source. */
+  fetch?: SubscriptionFetch;
+  now: () => number;
+  log: { warn(message: string): void };
+}
+
+export class SkillJudgeWorker {
+  private readonly store: JudgeStore;
+  private readonly sources: SkillSuggestionStore;
+  private timer: ReturnType<typeof setInterval> | undefined;
+  private busy = false;
+  private stopped = false;
+
+  constructor(private readonly o: SkillJudgeOptions) {
+    this.store = new JudgeStore(o.capture.connection());
+    this.sources = new SkillSuggestionStore(o.capture.connection());
+  }
+
+  start(): void {
+    this.recover();
+    this.timer = setInterval(() => void this.runDue(), TICK_MS);
+    this.timer.unref();
+  }
+
+  /** A call that the last stop of Core cut off counts one try of its use. */
+  recover(): void {
+    this.store.recover(this.o.now());
+  }
+
+  stop(): void {
+    this.stopped = true;
+    clearInterval(this.timer);
+  }
+
+  /** Judges every use that is due. A call while one runs does nothing. */
+  async runDue(): Promise<void> {
+    if (this.busy) return;
+    this.busy = true;
+    try {
+      await this.reopenStopped();
+      /** The teams that this pass already warned of. */
+      const unread = new Set<string>();
+      // The switch and the models are read again before each use: either can change while a call runs.
+      while (!this.stopped) {
+        const next = await this.next(unread);
+        if (!next || this.stopped) break;
+        await this.o.judge(next.use, next.runtime, () => !this.stopped);
+      }
+    } catch (e) {
+      this.o.log.warn(`skill-judge: the worker stopped a pass: ${failureReason(e)}`);
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  /** A row that stopped on another source, model or level than the one of now is asked again. */
+  private async reopenStopped(): Promise<void> {
+    if (!this.store.hasStopped()) return;
+    const runtime = await this.o.runtime();
+    if (runtime && !this.stopped) this.store.reopen({ sourceName: runtime.source.source_name, model: runtime.model, thinking: runtime.level }, this.o.now());
+  }
+
+  /** The next use of a team that is on; none while one of the four models is missing or the source is stopped. */
+  private async next(unread: Set<string>): Promise<{ use: UseRow; runtime: JudgeRuntime } | undefined> {
+    const teams = this.store.dueTeams(this.o.now());
+    if (teams.length === 0 || Object.values(await this.o.models()).some((m) => m.state === "missing")) return undefined;
+    const on: string[] = [];
+    for (const teamId of teams) {
+      try {
+        if ((await this.o.team(teamId)).on) on.push(teamId);
+      } catch (e) {
+        // Left out of this look only: its rows stay as they are, and the other teams go on.
+        if (!unread.has(teamId)) this.o.log.warn(`skill-judge: the switch of a team cannot be read team=${teamId}: ${failureReason(e)}`);
+        unread.add(teamId);
+      }
+    }
+    // Without a use of a team that is on there is nothing to test the source for.
+    if (on.length === 0) return undefined;
+    const runtime = await this.o.runtime();
+    if (!runtime || this.stopped || !(await this.sourceAnswers(runtime)) || this.stopped) return undefined;
+    const use = this.store.nextDue(on, this.o.now());
+    return use && { use, runtime };
+  }
+
+  /** False while the source is stopped. After its wait, one fixed question without session text decides. */
+  private async sourceAnswers(runtime: JudgeRuntime): Promise<boolean> {
+    const stop = this.sources.stopOf("judge");
+    if (!stop) return true;
+    if (stop.nextAt > this.o.now()) return false;
+    let still: SourceCallError | undefined;
+    try {
+      await callSource({ ...runtime, system: "Reply with OK.", user: "answer OK", timeoutMs: TEST_TIMEOUT_MS }, this.o.fetch);
+    } catch (e) {
+      // Any other reply, also one that cannot be read, shows that the source works.
+      if (!(e instanceof SourceCallError)) throw e;
+      if (faultClass(e) !== "try") still = e;
+    }
+    if (this.stopped) return false;
+    if (still) {
+      // The stop names the fault of now, which can be another one than the one that stopped the source.
+      this.sources.stopProvider("judge", stop.step, stopReason(still), this.o.now(), this.o.now() + pause(still.waitMs), true, runtime.model);
+      return false;
+    }
+    this.sources.answered("judge", this.o.now());
+    return true;
+  }
+}
+
+/** Starts the judge with the search. Without the search, or without its table, there is nothing to take. */
+export function startSkillJudge(enabled: boolean, o: SkillJudgeOptions): SkillJudgeWorker | null {
+  if (!enabled) return null;
+  if (!o.capture.mayKeep("skill_use_judgements")) {
+    o.log.warn("skill-judge: not started: the capture sessions file is off and the history file has no table of the judge");
+    return null;
+  }
+  const worker = new SkillJudgeWorker(o);
+  worker.start();
+  return worker;
+}

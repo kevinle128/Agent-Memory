@@ -1,0 +1,273 @@
+/**
+ * The judgements of skill uses, in a table of their own in the capture database, on the connection of the capture store.
+ * A row is one state of one use: the load that shows it, the task that holds it, and the digest of that task. A replaced row
+ * is history: nothing reads its answer again. No method awaits and none opens a transaction.
+ */
+
+import type { DatabaseSync } from "node:sqlite";
+import { MAX_TRIES } from "../skill-suggestions/store.js";
+import type { NewUse } from "./uses.js";
+
+const TABLE = "skill_use_judgements";
+
+/** The columns that name one load: the use of a row. */
+const LOAD = "device_id, stream_id, turn_id, item_key";
+
+export function createJudgeTable(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS ${TABLE} (
+      id INTEGER PRIMARY KEY, team_id TEXT NOT NULL, user_id TEXT NOT NULL, session_id TEXT NOT NULL,
+      device_id TEXT NOT NULL, stream_id TEXT NOT NULL, turn_id TEXT NOT NULL, item_key TEXT NOT NULL,
+      task_id TEXT, digest TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'waiting', reason TEXT NOT NULL DEFAULT '', tries INTEGER NOT NULL DEFAULT 0,
+      next_at INTEGER NOT NULL, asked_at INTEGER, fault_at INTEGER,
+      goal TEXT, follow TEXT, note TEXT, problem_step TEXT, problem_text TEXT, correction TEXT, evidence TEXT,
+      source_name TEXT, model TEXT, thinking TEXT, prompt_version TEXT, judged_at INTEGER,
+      tokens_in INTEGER, tokens_out INTEGER, replaced_at INTEGER
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS ${TABLE}_use ON ${TABLE} (user_id, session_id, team_id, ${LOAD}) WHERE replaced_at IS NULL;
+    -- The queue holds the rows that wait, and the stopped ones are few: each index holds only those.
+    CREATE INDEX IF NOT EXISTS ${TABLE}_due ON ${TABLE} (next_at) WHERE status = 'waiting' AND replaced_at IS NULL;
+    CREATE INDEX IF NOT EXISTS ${TABLE}_stopped ON ${TABLE} (status) WHERE status = 'stopped' AND replaced_at IS NULL;
+  `);
+}
+
+/** Only the file that takes the writes counts: a table of the other capture file is left as it is. */
+export const hasJudgeTable = (db: DatabaseSync): boolean => !!db.prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?").get(TABLE);
+
+export const loadId = (l: { deviceId: string; streamId: string; turnId: string; itemKey: string }): string => JSON.stringify([l.deviceId, l.streamId, l.turnId, l.itemKey]);
+
+export interface UseOwner {
+  teamId: string;
+  userId: string;
+  sessionId: string;
+}
+
+interface LiveRow {
+  id: number;
+  device_id: string;
+  stream_id: string;
+  turn_id: string;
+  item_key: string;
+  digest: string;
+}
+
+function liveRows(db: DatabaseSync, o: UseOwner): Map<string, LiveRow> {
+  const rows = db
+    .prepare(`SELECT id, ${LOAD}, digest FROM main.${TABLE} WHERE user_id = ? AND session_id = ? AND team_id = ? AND replaced_at IS NULL`)
+    .all(o.userId, o.sessionId, o.teamId) as unknown as LiveRow[];
+  return new Map(rows.map((r) => [loadId({ deviceId: r.device_id, streamId: r.stream_id, turnId: r.turn_id, itemKey: r.item_key }), r]));
+}
+
+/** The loads of a session that have a row for this team now. */
+export const rowedLoads = (db: DatabaseSync, o: UseOwner): Set<string> => new Set(hasJudgeTable(db) ? liveRows(db, o).keys() : []);
+
+/**
+ * Puts the uses of a new split in the place of the rows of the earlier one. The same content keeps its row. New content of
+ * a team that is on gets a new row; a team that is off gets none, and its row stays for a split while it is on.
+ */
+export function storeUses(db: DatabaseSync, owner: UseOwner, uses: readonly (NewUse & { taskId: string })[], on: boolean, at: number): void {
+  if (!hasJudgeTable(db)) return;
+  const rows = liveRows(db, owner);
+  const move = db.prepare(`UPDATE ${TABLE} SET task_id = ? WHERE id = ?`);
+  // The task of a replaced row is deleted with the earlier split.
+  const replace = db.prepare(`UPDATE ${TABLE} SET replaced_at = ?, task_id = NULL WHERE id = ?`);
+  const add = db.prepare(`INSERT INTO ${TABLE} (team_id, user_id, session_id, ${LOAD}, task_id, digest, next_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  for (const use of uses) {
+    const key = loadId(use);
+    const row = rows.get(key);
+    rows.delete(key);
+    if (row && (row.digest === use.digest || !on)) {
+      move.run(use.taskId, row.id);
+      continue;
+    }
+    if (row) replace.run(at, row.id);
+    if (on) add.run(owner.teamId, owner.userId, owner.sessionId, use.deviceId, use.streamId, use.turnId, use.itemKey, use.taskId, use.digest, at);
+  }
+  for (const gone of rows.values()) replace.run(at, gone.id);
+}
+
+/** A cited item of an answer as it is stored: its key, and the turn that holds it. */
+export interface CitedItem {
+  key: string;
+  deviceId: string;
+  streamId: string;
+  turnId: string;
+}
+
+/** One row as a read route needs it. */
+export interface ReadRow {
+  status: "waiting" | "judged" | "stopped";
+  reason: string;
+  taskLabel: string | null;
+  goal: string | null;
+  follow: string | null;
+  note: string | null;
+  problemStep: string | null;
+  problemText: string | null;
+  correction: string | null;
+  evidence: string | null;
+  model: string | null;
+  thinking: string | null;
+  promptVersion: string | null;
+  judgedAt: number | null;
+}
+
+export type RowReader = (o: UseOwner, l: { deviceId: string; streamId: string; turnId: string; itemKey: string }) => ReadRow | undefined;
+
+/**
+ * Reads the row of a load as it is now; undefined when the load is no use, or while the judge has no table. The table is
+ * looked up and the statement made once, for a request that reads the rows of many loads.
+ */
+export function rowReader(db: DatabaseSync): RowReader {
+  if (!hasJudgeTable(db)) return () => undefined;
+  const row = db.prepare(`SELECT j.status, j.reason, t.label AS taskLabel, j.goal, j.follow, j.note, j.problem_step AS problemStep, j.problem_text AS problemText,
+      j.correction, j.evidence, j.model, j.thinking, j.prompt_version AS promptVersion, j.judged_at AS judgedAt
+    FROM main.${TABLE} j LEFT JOIN main.skill_suggestion_tasks t ON t.task_id = j.task_id
+    WHERE j.user_id = ? AND j.session_id = ? AND j.team_id = ? AND j.device_id = ? AND j.stream_id = ? AND j.turn_id = ? AND j.item_key = ? AND j.replaced_at IS NULL`);
+  return (o, l) => row.get(o.userId, o.sessionId, o.teamId, l.deviceId, l.streamId, l.turnId, l.itemKey) as unknown as ReadRow | undefined;
+}
+
+/** One row as the worker reads it. */
+export interface UseRow {
+  id: number;
+  teamId: string;
+  userId: string;
+  sessionId: string;
+  deviceId: string;
+  streamId: string;
+  turnId: string;
+  itemKey: string;
+  taskId: string;
+  digest: string;
+  tries: number;
+  /** The code of the last fault, empty when there is nothing to say. */
+  reason: string;
+  /** A fault that becomes a try once the source gives a good answer after it. */
+  faultAt: number | null;
+}
+
+/** Who gave, or gives, the answer of a row. */
+export interface JudgedBy {
+  sourceName: string;
+  model: string;
+  thinking: string;
+  promptVersion: string;
+}
+
+export interface Judgement {
+  goal: string;
+  follow: string;
+  reason: string;
+  note?: string;
+  problemStep?: string;
+  problemText?: string;
+  correction?: string;
+  evidence?: string;
+}
+
+/** The wait after the first failed try of a use; it doubles with each try. */
+const RETRY_BACKOFF_MS = 2 * 60_000;
+const USE_ROW = `id, team_id AS teamId, user_id AS userId, session_id AS sessionId, device_id AS deviceId, stream_id AS streamId,
+  turn_id AS turnId, item_key AS itemKey, task_id AS taskId, digest, tries, reason, fault_at AS faultAt`;
+/** A row that a call holds is not due: `asked_at` is set before the call and cleared after it. */
+const DUE = "status = 'waiting' AND replaced_at IS NULL AND asked_at IS NULL AND next_at <= ?";
+/** Only a row that still waits takes a change: a new split can replace it at any time. */
+const WAITS = "id = ? AND status = 'waiting' AND replaced_at IS NULL";
+
+/** The queue of the judge: the rows that wait, and what became of each. */
+export class JudgeStore {
+  constructor(private readonly db: DatabaseSync) {}
+
+  /** The teams that have a row that is due. */
+  dueTeams(now: number): string[] {
+    return (this.db.prepare(`SELECT DISTINCT team_id FROM ${TABLE} WHERE ${DUE}`).all(now) as { team_id: string }[]).map((r) => r.team_id);
+  }
+
+  /** The row of these teams that has been due the longest. */
+  nextDue(teamIds: readonly string[], now: number): UseRow | undefined {
+    if (teamIds.length === 0) return undefined;
+    const marks = teamIds.map(() => "?").join(", ");
+    return this.db
+      .prepare(`SELECT ${USE_ROW} FROM ${TABLE} WHERE ${DUE} AND team_id IN (${marks}) ORDER BY next_at, id LIMIT 1`)
+      .get(now, ...teamIds) as unknown as UseRow | undefined;
+  }
+
+  /** The task that holds the use of a row now; null once the row is replaced. */
+  taskOf(id: number): string | null {
+    const r = this.db.prepare(`SELECT task_id FROM ${TABLE} WHERE id = ?`).get(id) as { task_id: string | null } | undefined;
+    return r?.task_id ?? null;
+  }
+
+  /** A row that a stop of Core left in a call counts one try. */
+  recover(now: number): void {
+    const rows = this.db.prepare(`SELECT ${USE_ROW} FROM ${TABLE} WHERE status = 'waiting' AND replaced_at IS NULL AND asked_at IS NOT NULL`).all() as unknown as UseRow[];
+    for (const row of rows) this.tried(row, "core_stopped", now);
+  }
+
+  hasStopped(): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM ${TABLE} WHERE status = 'stopped' AND replaced_at IS NULL LIMIT 1`).get();
+  }
+
+  /** A stopped row of another source, model or level than the one of now gets new tries. */
+  reopen(by: Omit<JudgedBy, "promptVersion">, now: number): void {
+    this.db
+      .prepare(`UPDATE ${TABLE} SET status = 'waiting', tries = 0, reason = '', fault_at = NULL, next_at = ?
+        WHERE status = 'stopped' AND replaced_at IS NULL AND (source_name IS NOT ? OR model IS NOT ? OR thinking IS NOT ?)`)
+      .run(now, by.sourceName, by.model, by.thinking);
+  }
+
+  /** Takes the digest of now for a row whose tasks no split is going to replace. */
+  redigest(use: UseRow, digest: string): boolean {
+    const done = this.db.prepare(`UPDATE ${TABLE} SET digest = ? WHERE ${WAITS} AND digest = ?`).run(digest, use.id, use.digest);
+    if (!Number(done.changes)) return false;
+    use.digest = digest;
+    return true;
+  }
+
+  /** For a try that ends before its call: a stopped row holds the source, model and level of its last try. */
+  note(use: UseRow, by: Omit<JudgedBy, "promptVersion">): void {
+    this.db.prepare(`UPDATE ${TABLE} SET source_name = ?, model = ?, thinking = ? WHERE ${WAITS}`).run(by.sourceName, by.model, by.thinking, use.id);
+  }
+
+  /** The claim of the one call for this state of the use. False when another writer holds or changed the row. */
+  claim(use: UseRow, by: JudgedBy, at: number): boolean {
+    return Number(this.db
+      .prepare(`UPDATE ${TABLE} SET asked_at = ?, source_name = ?, model = ?, thinking = ?, prompt_version = ? WHERE ${WAITS} AND digest = ? AND asked_at IS NULL`)
+      .run(at, by.sourceName, by.model, by.thinking, by.promptVersion, use.id, use.digest).changes) > 0;
+  }
+
+  /** The counts of one call go to the row whatever became of it: they are paid for. */
+  addTokens(id: number, tokens: { in?: number; out?: number } | undefined): void {
+    if (tokens?.in === undefined && tokens?.out === undefined) return;
+    this.db
+      .prepare(`UPDATE ${TABLE} SET tokens_in = COALESCE(tokens_in + ?, tokens_in, ?), tokens_out = COALESCE(tokens_out + ?, tokens_out, ?) WHERE id = ?`)
+      .run(tokens.in ?? null, tokens.in ?? null, tokens.out ?? null, tokens.out ?? null, id);
+  }
+
+  /** The row waits, and the wait is no try. Without a time it stays due when it was. */
+  later(use: UseRow, reason: string, nextAt?: number): void {
+    this.db.prepare(`UPDATE ${TABLE} SET reason = ?, next_at = COALESCE(?, next_at), asked_at = NULL WHERE ${WAITS}`).run(reason, nextAt ?? null, use.id);
+  }
+
+  faulted(use: UseRow, reason: string, at: number, nextAt: number): void {
+    this.db.prepare(`UPDATE ${TABLE} SET reason = ?, fault_at = ?, next_at = ?, asked_at = NULL WHERE ${WAITS}`).run(reason, at, nextAt, use.id);
+  }
+
+  /** One try. The third one stops the row with its reason. Gives the number of tries. */
+  tried(use: UseRow, reason: string, now: number, nextAt = now + RETRY_BACKOFF_MS * 2 ** use.tries): number {
+    const tries = use.tries + 1;
+    this.db
+      .prepare(`UPDATE ${TABLE} SET status = ?, tries = ?, reason = ?, next_at = ?, asked_at = NULL, fault_at = NULL WHERE ${WAITS}`)
+      .run(tries >= MAX_TRIES ? "stopped" : "waiting", tries, reason, nextAt, use.id);
+    return tries;
+  }
+
+  /** The answer of a row. Only a row that still waits with this digest takes it, so two answers never count. */
+  judged(use: UseRow, j: Judgement, at: number): void {
+    this.db
+      .prepare(`UPDATE ${TABLE} SET status = 'judged', reason = ?, goal = ?, follow = ?, note = ?, problem_step = ?, problem_text = ?,
+        correction = ?, evidence = ?, judged_at = ?, asked_at = NULL, fault_at = NULL WHERE ${WAITS} AND digest = ?`)
+      .run(j.reason, j.goal, j.follow, j.note ?? null, j.problemStep ?? null, j.problemText ?? null, j.correction ?? null, j.evidence ?? null, at, use.id, use.digest);
+  }
+}

@@ -12,8 +12,11 @@ import type { SkillSuggestionStore } from "./store.js";
 import type { DueSession } from "./worker.js";
 
 export type ModelStep = "split" | "summary" | "name" | "test";
-/** Where a call can fail: a step of the server model, or a call to another provider. */
-export type Step = ModelStep | "embed" | "judge" | "catalog";
+/**
+ * Where a call can fail: a step of the server model, or a call to another provider. `skill_judge` is the call of the judge of
+ * skill uses, which no run of the search makes.
+ */
+export type Step = ModelStep | "embed" | "judge" | "catalog" | "skill_judge";
 export type Provider = "model" | "jev" | "embedding";
 
 /** The provider that a step calls, as the stops and the faults of sessions name it. */
@@ -156,7 +159,7 @@ function inTime(call: Promise<unknown>): Promise<unknown> {
 /** A stored reason that says only that nothing is configured, so no call was made. That of the decision provider can mean more. */
 export const sawNoCall = (reason: string): boolean => /^(model_not_configured provider=|provider_missing provider=embedding )/.test(reason);
 
-const pause = (asked: number) => Math.min(asked || PROVIDER_WAIT_MS, MAX_PROVIDER_PAUSE_MS);
+export const pause = (asked: number) => Math.min(asked || PROVIDER_WAIT_MS, MAX_PROVIDER_PAUSE_MS);
 
 export function providerGuard({ store, session, teamId, test, now }: GuardDeps): Guard {
   return async (step, call) => {

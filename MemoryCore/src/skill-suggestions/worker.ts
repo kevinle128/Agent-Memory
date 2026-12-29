@@ -23,6 +23,8 @@ export type SessionItem = TimelineItem & {
   call: string;
   /** The item in the whole capture: its device, its stream and its id in the stream. */
   key: string;
+  /** The turn of the item and its revision: a rebuilt turn has another. */
+  turn: string;
 };
 
 /** The items of one team in a session, in order. A session with turns of several teams gives one entry for each. */
@@ -75,7 +77,7 @@ export class SkillSuggestionWorker {
   }
 
   start(): void {
-    this.store.init();
+    this.store.init({ judge: this.o.capture.mayKeep("skill_use_judgements") });
     this.store.carryStart();
     this.startedAt = this.store.startedAt(this.o.now());
     this.store.recover(this.o.now(), RETRY_BACKOFF_MS);
@@ -145,6 +147,9 @@ export class SkillSuggestionWorker {
   }
 }
 
+/** What an item holds of its turn: the turn and its revision. */
+export const turnOfItem = (turn: TurnRecord): string => `${turn.deviceId}/${turn.streamId}/${turn.turnId}@${turn.rev}`;
+
 /** The items of each team, from the turns of that team only, each with the keys that the tasks refer to. */
 export async function itemsByTeam(capture: Pick<DeviceCaptureStore, "itemsOf">, turns: readonly TurnRecord[], stopped: () => boolean): Promise<TeamSession[]> {
   const teams = new Map<string, SessionItem[]>();
@@ -156,7 +161,8 @@ export async function itemsByTeam(capture: Pick<DeviceCaptureStore, "itemsOf">, 
     let items = teams.get(turn.teamId);
     if (!items) teams.set(turn.teamId, (items = []));
     const stream = `${turn.deviceId}/${turn.streamId}`;
-    for (const item of capture.itemsOf(turn)) items.push({ ...item, call: `${stream}/${item.id.split(".")[0]}`, key: `${stream}/${item.id}` });
+    const at = turnOfItem(turn);
+    for (const item of capture.itemsOf(turn)) items.push({ ...item, call: `${stream}/${item.id.split(".")[0]}`, key: `${stream}/${item.id}`, turn: at });
   }
   return [...teams].map(([teamId, items]) => ({ teamId, items }));
 }

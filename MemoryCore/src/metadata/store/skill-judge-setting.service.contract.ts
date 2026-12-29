@@ -418,5 +418,54 @@ export function runSkillJudgeSettingContract(
       expect(await post("toggle", keys.admin, { enabled: false })).toBeUndefined();
       expect(await svc.skillModelRuntime(name)).toMatchObject({ level: "high" });
     });
+
+    it.runIf(!toggles)("does not name a stop on its card: the stops of this step hold other codes", async () => {
+      await update(await source("api-a"));
+      svc.setSkillAnalysisHooks({ stopOf: () => ({ step: "split", reason: "timeout", nextAt: 0 }) });
+      expect((await get()).problem).toBeNull();
+    });
+
+    it.runIf(toggles).each([
+      ["auth status=401", "auth"],
+      ["quota_exhausted status=503", "quota"],
+      ["rate_limit status=429", "rate_limit"],
+      ["timeout", "unreachable"],
+      ["server_error status=500", "unreachable"],
+      ["overloaded status=529", "unreachable"],
+      ["network", "unreachable"],
+      ["level_refused status=400", "level_refused"],
+      ["bad_request status=404", "not_found"],
+    ])("reports a source that stopped with %s as %s, and stays ready", async (reason, problem) => {
+      await update(await source("api-a"));
+      await toggle(true);
+      svc.setSkillAnalysisHooks({ stopOf: (model) => (model === "judge" ? { step: "skill_judge", reason, nextAt: 0 } : undefined) });
+      expect((await get()).problem).toBe(problem);
+      // A stop is retried by itself: the teams keep their switch and the judge stays configured.
+      expect(await svc.skillModelReadiness(name)).toEqual({ state: "ready", model: "model-a" });
+      expect(await svc.skillModelRuntime(name)).not.toBeNull();
+    });
+
+    it.runIf(toggles).each([
+      ["source_missing", (id: string) => store.deleteInstanceUpstreamGroup({ group_id: id })],
+      ["source_off", (id: string) => change(id, { source_enabled: false })],
+      ["model_missing", (id: string) => change(id, { source_models: [] })],
+      ["level_missing", (id: string) => change(id, { source_formats: ["openai-chat"] })],
+    ])("reports %s of the setting before the stop of the source", async (problem, act) => {
+      const group = await source("api-a");
+      await update(group, { thinking: "max" });
+      svc.setSkillAnalysisHooks({ stopOf: () => ({ step: "skill_judge", reason: "timeout", nextAt: 0 }) });
+      await act(group);
+      expect((await get()).problem).toBe(problem);
+    });
+
+    it.runIf(toggles)("reports no problem again once the stop of the source has ended, without a save", async () => {
+      await update(await source("api-a"));
+      let stop: { step: string; reason: string; nextAt: number } | undefined = { step: "skill_judge", reason: "auth status=401", nextAt: 0 };
+      svc.setSkillAnalysisHooks({ stopOf: () => stop });
+      expect((await get()).problem).toBe("auth");
+      stop = undefined;
+      expect((await get()).problem).toBeNull();
+      expect(calls).toHaveLength(1);
+    });
   });
 }

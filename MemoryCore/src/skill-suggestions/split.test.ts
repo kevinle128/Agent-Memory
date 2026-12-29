@@ -9,8 +9,8 @@ import type { SessionItem } from "./worker.js";
 const KIND = "Diagnose a failing build: read the logs, find the root cause, patch the code and verify; most effort: tracing the cause across two modules";
 
 let n = 0;
-const text = (type: "user_message" | "assistant_message" | "reasoning" | "system_message", value: string): SessionItem => ({ id: `s${++n}.0`, ts: 0, type, text: value, call: `c${n}`, key: `k${n}` });
-const call = (name: string, args: unknown, status: "ok" | "failed" = "ok"): SessionItem => ({ id: `s${++n}.0`, ts: 0, type: "tool_call", call_id: `c${n}`, name, args, status, call: `c${n}`, key: `k${n}` });
+const text = (type: "user_message" | "assistant_message" | "reasoning" | "system_message", value: string): SessionItem => ({ id: `s${++n}.0`, ts: 0, type, text: value, call: `c${n}`, key: `k${n}`, turn: "t1" });
+const call = (name: string, args: unknown, status: "ok" | "failed" = "ok"): SessionItem => ({ id: `s${++n}.0`, ts: 0, type: "tool_call", call_id: `c${n}`, name, args, status, call: `c${n}`, key: `k${n}`, turn: "t1" });
 
 describe("the history the model reads", () => {
   const items = [

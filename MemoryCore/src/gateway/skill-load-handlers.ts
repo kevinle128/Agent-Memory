@@ -7,11 +7,14 @@ import { z } from "zod";
 
 import type { SkillCore } from "../core/skill/skill-core.js";
 import { parseSkillFile } from "../core/skill/skill-format.js";
+import { l0Id } from "../device-capture/service.js";
 import { skillTextSha } from "../device-capture/skill-loads.js";
 import type { DeviceCaptureStore, StoredSkillLoad } from "../device-capture/store.js";
 import { deviceIdOf } from "../device-logins/identity.js";
 import { authenticateV3 } from "../metadata/router/auth.js";
 import type { MetadataService } from "../metadata/service/metadata-service.js";
+import { judgementOf, scoreOf, type JudgedUse } from "../skill-judge/read.js";
+import { rowReader, type CitedItem, type ReadRow, type RowReader } from "../skill-judge/store.js";
 import { errorEnvelope, successEnvelope } from "./v2-router.js";
 import type { ApiResponseEnvelope, V2AuthContext } from "./v2-schemas.js";
 
@@ -52,6 +55,8 @@ const skillSchema = z
   .object({
     user_key: id,
     team_id: id,
+    /** The score counts the loads from this time on. */
+    since: z.string().datetime({ offset: true }).optional(),
     skill: z.discriminatedUnion("kind", [
       z.object({ kind: z.literal("core"), skill_id: id }).strict(),
       z.object({ kind: z.literal("team_plugin"), item_id: id, path: id }).strict(),
@@ -190,6 +195,41 @@ function row({ turn, load }: StoredSkillLoad, found: Resolved) {
   };
 }
 
+/**
+ * The message that shows a turn: its first one. Null when that one is not stored. The ids of a turn are compared as a set,
+ * so their order does not matter.
+ */
+function messageId(store: DeviceCaptureStore, t: { deviceId: string; streamId: string; turnId: string }, sessionId: string): string | null {
+  const id = l0Id(t.deviceId, t.streamId, sessionId, t.turnId, 0);
+  return store.l0IdsOfTurn(t).includes(id) ? id : null;
+}
+
+/** A load with its message, and with the judgement when it is the first load of a use. */
+function judgedRow(store: DeviceCaptureStore, stored: StoredSkillLoad, found: Resolved, judged: ReadRow | undefined) {
+  const { turn, load } = stored;
+  return {
+    ...row(stored, found),
+    message_id: messageId(store, turn, turn.sessionId),
+    ...(judged && { judgement: judgementOf(judged, (item: CitedItem) => messageId(store, item, turn.sessionId)) }),
+  };
+}
+
+const rowOfLoad = (read: RowReader, teamId: string, { turn, load }: StoredSkillLoad) =>
+  read({ teamId, userId: turn.userId, sessionId: turn.sessionId }, { ...turn, itemKey: load.itemKey });
+
+/** Loads that are worked without a pause: a skill can have thousands, and each takes several reads. */
+const LOADS_PER_PART = 100;
+
+/** Works a list in parts, so that the other requests of Core run between them. */
+async function inParts<T, R>(list: readonly T[], work: (item: T) => R | Promise<R>): Promise<R[]> {
+  const out: R[] = [];
+  for (const [i, item] of list.entries()) {
+    if (i % LOADS_PER_PART === LOADS_PER_PART - 1) await new Promise((resolve) => setImmediate(resolve));
+    out.push(await work(item));
+  }
+  return out;
+}
+
 /** The store, the caller of the key and their place in the team; or the error answer. */
 async function open(userKey: string, teamId: string, auth: V2AuthContext, requestId: string, deps: SkillLoadDeps) {
   const store = deps.getSkillLoadStore?.();
@@ -225,8 +265,8 @@ async function handleSession(body: unknown, auth: V2AuthContext, requestId: stri
 
   const resolve = resolver(core, team_id);
   const read = await store.readSessionSkillLoads(user_id, team_id, session_id);
-  const loads = [];
-  for (const stored of read.loads) loads.push(row(stored, await resolve(stored)));
+  const rowsOf = rowReader(store.connection());
+  const loads = await inParts(read.loads, async (stored) => judgedRow(store, stored, await resolve(stored), rowOfLoad(rowsOf, team_id, stored)));
   return successEnvelope(
     {
       loads,
@@ -246,7 +286,7 @@ async function handleSession(body: unknown, auth: V2AuthContext, requestId: stri
 async function handleSkill(body: unknown, auth: V2AuthContext, requestId: string, deps: unknown): Promise<ApiResponseEnvelope> {
   const parsed = skillSchema.safeParse(body);
   if (!parsed.success) return invalid(parsed.error, requestId);
-  const { user_key, team_id, skill } = parsed.data;
+  const { user_key, team_id, skill, since } = parsed.data;
   const found = await open(user_key, team_id, auth, requestId, deps as SkillLoadDeps);
   if (found.error) return found.error;
   const { store, meta, core, userId, isAdmin } = found;
@@ -274,14 +314,24 @@ async function handleSkill(body: unknown, auth: V2AuthContext, requestId: string
 
   const resolve = resolver(core, team_id);
   const want = JSON.stringify(skill, Object.keys(skill).sort());
-  const all = [];
-  for (const stored of store.skillLoadsByName(team_id, shortName(name))) {
-    const match = await resolve(stored);
-    if (JSON.stringify(match.skill, Object.keys(skill).sort()) === want) all.push(row(stored, match));
-  }
-  const loads = isAdmin ? all : all.filter((l) => l.user_id === userId);
-  const counted = isAdmin || teamSkill ? all : loads;
-  return successEnvelope({ skill, loads, total: counted.length, flagged: counted.filter((l) => l.edited).length, not_recorded: notRecorded(store) }, requestId);
+  const named = await inParts(store.skillLoadsByName(team_id, shortName(name)), async (stored) => ({ stored, match: await resolve(stored) }));
+  const all = named.filter((l) => JSON.stringify(l.match.skill, Object.keys(skill).sort()) === want);
+  const own = isAdmin ? all : all.filter((l) => l.stored.turn.userId === userId);
+  const counted = isAdmin || teamSkill ? all : own;
+  const rowsOf = rowReader(store.connection());
+  const rows = new Map(await inParts(counted, (l) => [l, rowOfLoad(rowsOf, team_id, l.stored)] as const));
+  // A load whose turn also wrote the skill file is no use, whatever was judged before it was marked.
+  const uses: JudgedUse[] = counted.flatMap((l) => {
+    const judged = rows.get(l);
+    const { load } = l.stored;
+    return judged && !load.edited && (!since || load.ts >= Date.parse(since)) ? [{ ts: load.ts, version: l.match.version, row: judged }] : [];
+  });
+  // A member reads the answers of their own uses; the counts of a team skill are those of all users.
+  const loads = await inParts(own, (l) => judgedRow(store, l.stored, l.match, rows.get(l)));
+  return successEnvelope(
+    { skill, loads, total: counted.length, flagged: counted.filter((l) => l.stored.load.edited).length, score: scoreOf(uses, Date.now()), not_recorded: notRecorded(store) },
+    requestId,
+  );
 }
 
 type RouteHandler = (body: unknown, auth: V2AuthContext, requestId: string, deps: unknown) => Promise<ApiResponseEnvelope>;

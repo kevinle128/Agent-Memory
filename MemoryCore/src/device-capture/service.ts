@@ -405,7 +405,8 @@ const gitField = (g: unknown) => (g ? { git: g } : {});
 
 const turnKey = (t: TurnRecord) => `${t.deviceId}\u0000${t.streamId}\u0000${t.turnId}`;
 
-const l0Id = (device: string, stream: string, session: string, turn: string, index: number) =>
+/** The id of the message at this place of a turn: the same for every write of the turn. */
+export const l0Id = (device: string, stream: string, session: string, turn: string, index: number) =>
   `l0-${createHash("sha256").update(`${device}\u0000${stream}\u0000${session}\u0000${turn}\u0000${index}`).digest("hex").slice(0, 40)}`;
 
 export class DeviceCaptureService {
@@ -1401,7 +1402,7 @@ export class DeviceCaptureService {
    * The rows of a turn. A socket of deflated frames that began in an earlier turn is read from its upgrade on (the deflate
    * context runs from its first frame); only the requests after startSeq belong to this turn.
    */
-  private async rowsForTurn(turn: TurnRecord): Promise<CaptureRow[]> {
+  async rowsForTurn(turn: TurnRecord): Promise<CaptureRow[]> {
     const { store } = this.d;
     const turnRows = await store.rowsOfTurn(turn, turn.startSeq);
     // Only frames packed with a shared deflate context need the socket's earlier frames; decoded messages and plain frames stand alone.
