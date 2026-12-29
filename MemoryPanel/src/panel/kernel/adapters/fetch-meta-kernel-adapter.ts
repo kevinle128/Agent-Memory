@@ -27,6 +27,10 @@ const SECRET_BODY_ACTIONS = new Set([
   'subscription-pool/account/oauth-complete',
 ]);
 
+// Core makes a test call of up to 45 s before it stores, so a shorter wait reports a stored setting as failed.
+const TEST_CALL_ACTIONS = new Set(['skill-judge/update']);
+const TEST_CALL_TIMEOUT_MS = 60_000;
+
 function sanitizeBody(action: string, body: Record<string, unknown>): Record<string, unknown> {
   if (META_LIST_ACTIONS.has(action)) return body;
   if (body.limit === undefined && body.offset === undefined) return body;
@@ -43,7 +47,8 @@ export class FetchMetaKernelAdapter implements MetaKernelPort {
   invoke(action: string, body: Record<string, unknown>, ctx: MetaCallContext) {
     const payload = sanitizeBody(action, body);
     const omitUserKey = OMIT_USER_KEY_ACTIONS.has(action);
-    const cred = toKernelCredentials(ctx, { timeoutMs: this.timeoutMs }, { omitUserKey });
+    const timeoutMs = TEST_CALL_ACTIONS.has(action) ? Math.max(this.timeoutMs, TEST_CALL_TIMEOUT_MS) : this.timeoutMs;
+    const cred = toKernelCredentials(ctx, { timeoutMs }, { omitUserKey });
     return this.http.postEnvelope(
       `/v3/meta/${action}`,
       payload,

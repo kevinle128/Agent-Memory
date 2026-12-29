@@ -32,3 +32,16 @@
 ._memory-pc-foot > span { color: rgba(0, 0, 0, 0.6); font-size: 12px; }
 ._memory-pc-foot > div, ._memory-pc-drawer-foot { display: flex; align-items: center; gap: 8px; }
 ._memory-pc-drawer-foot { justify-content: flex-end; }
+._memory-pc-card._is-wide { grid-column: 1 / -1; }
+._memory-pc-card._is-wide h3 { overflow-wrap: anywhere; }
+._memory-pc-icon._is-judge { background: #fff0e6; color: #b54708; }
+._memory-pc-status._is-error { background: #fdecea; color: #b42318; }
+._memory-pc-facts._is-three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+@media (max-width: 760px) { ._memory-pc-facts._is-three { grid-template-columns: minmax(0, 1fr); } }
+._memory-pc-problem { margin-top: 14px; padding: 10px 12px; border-radius: 8px; background: #fdecea; color: #b42318; line-height: 1.5; overflow-wrap: anywhere; }
+/* The Tea form is a table, which a long model id would widen past the drawer. */
+._memory-pc-judge-form { width: 100%; table-layout: fixed; }
+@media (max-width: 760px) {
+  ._memory-pc-card._is-wide ._memory-pc-head { flex-wrap: wrap; }
+  ._memory-pc-card._is-wide ._memory-pc-name { flex-basis: calc(100% - 52px); }
+}

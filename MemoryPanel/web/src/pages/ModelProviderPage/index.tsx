@@ -22,6 +22,8 @@ import { ProviderTable } from './components/ProviderTable';
 import { AddProviderModal } from './components/AddProviderModal';
 import { DeleteGroupDialog } from './components/DeleteGroupDialog';
 import { ProviderCard } from './components/ProviderCard';
+import { SkillJudgeCard } from './components/SkillJudgeCard';
+import { apiSources } from './lib/skill-judge';
 import './style.css';
 
 export function ModelProviderPage() {
@@ -35,8 +37,7 @@ function ModelProviderContent() {
   const { auth } = useAuthStore();
   const readOnly = !auth || !isGlobalAdmin(auth.user, auth.isAdmin);
   const { groups, loading, error, takenNames, reload } = useProviderGroups();
-  // Legacy groups without a source name are not model sources and stay out of this table.
-  const sources = groups.filter((g) => g.source_name && g.mode === 'custom_unified');
+  const sources = apiSources(groups);
   const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(new Set());
   const [adding, setAdding] = useState(false);
   const [deleting, setDeleting] = useState<ProviderGroup | null>(null);
@@ -116,6 +117,7 @@ function ModelProviderContent() {
       <div className="_memory-pc-grid">
         {!readOnly && <ProviderCard kind="decision" readOnly={readOnly} />}
         <ProviderCard kind="embedding" readOnly={readOnly} />
+        {!readOnly && <SkillJudgeCard groups={groups} loading={loading} />}
       </div>
       {error && groups.length === 0 ? (
         <Card>
