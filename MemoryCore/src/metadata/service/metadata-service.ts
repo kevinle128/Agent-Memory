@@ -300,6 +300,20 @@ export interface SubscriptionPoolHooks {
 /** Time limit of the test call that saves the source of a step. */
 const SKILL_MODEL_TEST_TIMEOUT_MS = 45_000;
 
+/** The word on the card of the judge for each kind of fault that stops its source: it names what is really wrong. */
+const SKILL_JUDGE_STOP_PROBLEMS: Record<string, string> = {
+  auth: "auth",
+  quota_exhausted: "quota",
+  rate_limit: "rate_limit",
+  timeout: "unreachable",
+  server_error: "unreachable",
+  overloaded: "unreachable",
+  network: "unreachable",
+  level_refused: "level_refused",
+  // Of this kind, only a 404 stops the source.
+  bad_request: "not_found",
+};
+
 interface SkillModelStored {
   enabled: boolean;
   source_group_id: string;
@@ -4963,11 +4977,19 @@ export class MetadataService {
       source_name: source?.source_name ?? null,
       model: stored.model,
       thinking: stored.thinking,
-      problem: configured ? MetadataService.skillModelProblem(source, stored) : null,
+      // Only the judge names its stop here: the stops of the split hold other codes.
+      problem: configured ? MetadataService.skillModelProblem(source, stored) ?? (name === "skill_judge" ? this.skillJudgeStop() : null) : null,
       levels: Object.fromEntries(
         [...sources.values()].filter((g) => MetadataService.sourceIsOn(g)).map((g) => [g.group_id, sourceLevels(g.source_formats)]),
       ),
     };
+  }
+
+  /** What the judge says of a source that it stopped: the word for the fault that stopped it. */
+  private skillJudgeStop(): string | null {
+    // A stored reason is the code of the fault, then the status.
+    const code = this.skillAnalysisHooks.stopOf("judge")?.reason.split(" ")[0];
+    return (code && SKILL_JUDGE_STOP_PROBLEMS[code]) || null;
   }
 
   /** The stored setting and, when a call can be made with it, its source. */

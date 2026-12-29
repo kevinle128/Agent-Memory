@@ -7,11 +7,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createSkillHarness, skillMd, type SkillHarness } from "../core/skill/__contract__/skill-core-harness.js";
 import { SkillResourceStore } from "../core/skill/skill-resource-store.js";
 import { teamCatalogContentHash, teamCatalogFileKey } from "../core/skill/team-catalog.js";
-import { DeviceCaptureService } from "../device-capture/service.js";
+import { DeviceCaptureService, l0Id } from "../device-capture/service.js";
 import { skillTextSha, type SkillLoad } from "../device-capture/skill-loads.js";
 import { DeviceCaptureStore } from "../device-capture/store.js";
 import { httpRequest, httpResponse } from "../device-capture/test-support.js";
 import { deviceIdOf } from "../device-logins/identity.js";
+import { SkillSuggestionStore } from "../skill-suggestions/store.js";
 import { makeSkillLoadRouteTable } from "./skill-load-handlers.js";
 
 const AUTH = { serviceId: "default", apiKey: "key" };
@@ -365,7 +366,6 @@ describe("loads of one skill", () => {
     const admin = (await ofSkill("admin", key)).data;
     expect([admin.loads.map((l: any) => l.user_id), admin.total, admin.flagged]).toEqual([["ana", "ben"], 2, 1]);
     expect(admin).not.toHaveProperty("uses");
-    expect(admin).not.toHaveProperty("score");
   });
 
   it("show a private skill to its owner and the admins only", async () => {
@@ -396,5 +396,195 @@ describe("an unknown skill", () => {
   it("is not found, whatever its kind", async () => {
     expect((await ofSkill("admin", { kind: "core", skill_id: "skl_none" })).code).toBe(404);
     expect((await ofSkill("admin", { kind: "team_plugin", item_id: "none", path: "skills/a/SKILL.md" })).code).toBe(404);
+  });
+});
+
+// ── the judgements of the uses ──
+
+interface JudgedRow {
+  status?: string;
+  reason?: string;
+  goal?: string | null;
+  follow?: string | null;
+  model?: string | null;
+  note?: string | null;
+  evidence?: unknown[];
+  teamId?: string;
+  replaced?: boolean;
+  label?: string;
+}
+
+let rowNo = 0;
+
+/** One stored turn with one load, and the judgement row of that load. */
+function use(userId: string, over: Partial<SkillLoad>, row: JudgedRow = {}, o: Parameters<typeof turn>[2] = {}) {
+  new SkillSuggestionStore(store.connection()).init({ judge: true });
+  const sessionId = turn(userId, [load(over)], o);
+  const at = { deviceId: deviceIdOf(userId, "machine-a"), streamId: o.stream ?? "s1", turnId: `t${turnNo}` };
+  judge(userId, sessionId, at, over.itemKey ?? "s1.0", row);
+  return { sessionId, ...at };
+}
+
+function judge(userId: string, sessionId: string, at: { deviceId: string; streamId: string; turnId: string }, itemKey: string, row: JudgedRow) {
+  const taskId = `task-${++rowNo}`;
+  const db = store.connection();
+  db.prepare("INSERT INTO skill_suggestion_tasks (task_id, team_id, user_id, session_id, root_session, label, item_ranges, status, work_kind) VALUES (?, ?, ?, ?, ?, ?, '[]', 'done', 'work')")
+    .run(taskId, row.teamId ?? "team-1", userId, sessionId, sessionId, row.label ?? "Release the build");
+  const judged = (row.status ?? "judged") === "judged";
+  db.prepare(`INSERT INTO skill_use_judgements (team_id, user_id, session_id, device_id, stream_id, turn_id, item_key, task_id, digest, status, reason,
+      goal, follow, note, evidence, source_name, model, thinking, prompt_version, judged_at, tokens_in, tokens_out, replaced_at, next_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'digest', ?, ?, ?, ?, ?, ?, 'Invented source', ?, 'medium', 'prompt-1', ?, 100, 10, ?, 0)`)
+    .run(
+      row.teamId ?? "team-1", userId, sessionId, at.deviceId, at.streamId, at.turnId, itemKey, taskId, row.status ?? "judged", row.reason ?? "",
+      row.goal === undefined ? (judged ? "yes" : null) : row.goal, row.follow === undefined ? (judged ? "full" : null) : row.follow,
+      row.note === undefined ? (judged ? `note of ${userId}` : null) : row.note, row.evidence ? JSON.stringify(row.evidence) : null,
+      row.model === undefined ? "model-a" : row.model, judged ? T0 + 5000 : null, row.replaced ? T0 + 6000 : null,
+    );
+}
+
+/** The message rows of a turn as the capture wrote them, in the given order of their places in the turn. */
+function messages(at: { deviceId: string; streamId: string; turnId: string }, sessionId: string, order: number[]) {
+  for (const index of order) {
+    store.connection().prepare("INSERT INTO device_capture_turn_l0 (device_id, stream_id, turn_id, l0_id) VALUES (?, ?, ?, ?)")
+      .run(at.deviceId, at.streamId, at.turnId, l0Id(at.deviceId, at.streamId, sessionId, at.turnId, index));
+  }
+}
+
+const first = (at: { deviceId: string; streamId: string; turnId: string }, sessionId: string) => l0Id(at.deviceId, at.streamId, sessionId, at.turnId, 0);
+
+async function teamSkill(visibility = "team") {
+  const skill = await coreSkill("alpha", visibility);
+  return { key: { kind: "core", skill_id: skill.id }, v1: skillTextSha(skill.bodies[0]!), v2: skillTextSha(skill.bodies[1]!) };
+}
+
+const counts = (over: Record<string, unknown> = {}) => ({ full: 0, broken: 0, not_used: 0, follow_unknown: 0, goal_yes: 0, goal_no: 0, goal_unknown: 0, score: null, goal_share: null, models: [], ...over });
+
+describe("the judgement on a load", () => {
+  it("is on the first load of a use, with the task, the model and the message of each cited item", async () => {
+    const { v1 } = await teamSkill();
+    const at = use("ana", { sha256: v1 }, {
+      goal: "no", follow: "broken", label: "Release 0.12",
+      evidence: [{ key: "k-1", deviceId: deviceIdOf("ana", "machine-a"), streamId: "s1", turnId: "t-none" }],
+    });
+    messages(at, at.sessionId, [2, 0, 1]);
+    store.connection().prepare("UPDATE skill_use_judgements SET problem_step = ?, problem_text = 'no such command', correction = 'k-2'").run(JSON.stringify({ id: "S4", line: "Build the image" }));
+    // A second load of the same use has no row of its own.
+    store.connection().prepare("INSERT INTO device_capture_skill_loads SELECT device_id, stream_id, turn_id, 's2.0', call_id, how, skill_name, skill_path, partial, edited, sha256, loaded_at + 1 FROM device_capture_skill_loads").run();
+
+    const { data } = await session("admin", "ana", at.sessionId);
+    expect(data.loads[0].judgement).toEqual({
+      status: "judged", reason: null, task_label: "Release 0.12", goal: "no", follow: "broken", note: "note of ana",
+      problem: { step: { id: "S4", line: "Build the image" }, text: "no such command" }, correction: "k-2",
+      evidence: [{ item_key: "k-1", message_id: null }], model: "model-a", thinking: "medium", prompt_version: "prompt-1", judged_at: new Date(T0 + 5000).toISOString(),
+    });
+    expect(data.loads.map((l: any) => l.message_id)).toEqual([first(at, at.sessionId), first(at, at.sessionId)]);
+    expect(data.loads[1]).not.toHaveProperty("judgement");
+    expect(JSON.stringify(data)).not.toMatch(/Invented source|tokens|digest/);
+  });
+
+  it("gives the first message of the turn of a cited item, whatever the order of the stored messages", async () => {
+    const { v1 } = await teamSkill();
+    const cited = use("ana", { sha256: v1 }, { status: "waiting" });
+    messages(cited, cited.sessionId, [1, 0]);
+    const at = use("ana", { sha256: v1 }, { evidence: [{ key: "k-1", deviceId: cited.deviceId, streamId: cited.streamId, turnId: cited.turnId }] }, { sessionId: cited.sessionId, stream: "s2" });
+
+    const { data } = await session("admin", "ana", at.sessionId);
+    expect(data.loads.map((l: any) => l.message_id).filter(Boolean)).toEqual([first(cited, cited.sessionId)]);
+    expect(data.loads.find((l: any) => l.stream_id === "s2")).toMatchObject({ message_id: null, judgement: { evidence: [{ item_key: "k-1", message_id: first(cited, cited.sessionId) }] } });
+  });
+
+  it("is null for a turn whose first message is not stored", async () => {
+    const at = use("ana", {});
+    messages(at, at.sessionId, [1]);
+    expect((await session("admin", "ana", at.sessionId)).data.loads[0].message_id).toBeNull();
+  });
+
+  it("says why a use waits, without the answer fields and the place in the code", async () => {
+    const at = use("ana", {}, { status: "waiting", reason: "internal_error TypeError at store.ts:1" });
+    const { data } = await session("admin", "ana", at.sessionId);
+    expect(data.loads[0].judgement).toMatchObject({ status: "waiting", reason: "internal_error", goal: null, follow: null, note: null, model: null, judged_at: null, evidence: [] });
+  });
+
+  it("is not there for a replaced row, for the row of another team, or without the table", async () => {
+    const plain = turn("ana", [load()]);
+    expect((await session("admin", "ana", plain)).data.loads[0]).not.toHaveProperty("judgement");
+    const replaced = use("ana", {}, { replaced: true });
+    const other = use("ana", {}, { teamId: "team-2" });
+    for (const at of [replaced, other]) expect((await session("admin", "ana", at.sessionId)).data.loads[0]).not.toHaveProperty("judgement");
+  });
+
+  it("gives a member the notes of their own uses only", async () => {
+    const { key, v1 } = await teamSkill();
+    use("ana", { sha256: v1 });
+    use("ben", { sha256: v1 });
+    const mine = (await ofSkill("ana", key)).data;
+    expect(mine.loads.map((l: any) => l.judgement.note)).toEqual(["note of ana"]);
+    expect(JSON.stringify(mine)).not.toContain("note of ben");
+    expect(mine.score).toMatchObject({ full: 2 });
+  });
+});
+
+describe("the score of a skill", () => {
+  it("is a number from 5 judged uses, and leaves out unknown, replaced, waiting and edited ones", async () => {
+    const { key, v1 } = await teamSkill();
+    for (const follow of ["full", "full", "full", "broken"]) use("ana", { sha256: v1 }, { follow });
+    use("ana", { sha256: v1 }, { follow: "unknown", goal: "unknown", reason: "no_skill_text", model: null });
+    use("ana", { sha256: v1 }, { replaced: true, model: "model-old" });
+    use("ana", { sha256: v1 }, { status: "waiting", model: "model-waiting" });
+    use("ana", { sha256: v1, edited: true }, { model: "model-edited" });
+    expect((await ofSkill("admin", key)).data.score).toMatchObject({ full: 3, broken: 1, follow_unknown: 1, goal_yes: 4, goal_unknown: 1, score: null, goal_share: 1, models: ["model-a"] });
+
+    use("ana", { sha256: v1 }, { follow: "not_used", goal: "no", model: "model-b" });
+    expect((await ofSkill("admin", key)).data.score).toMatchObject({ full: 3, broken: 1, not_used: 1, score: 60, goal_share: 0.8, models: ["model-a", "model-b"] });
+  });
+
+  it("counts a use with an unknown version for the skill and for no version", async () => {
+    const skill = await coreSkill("alpha");
+    // The first body is now the text of versions 1 and 4, so a load of it names no version.
+    await h.core.update({ team_id: "team-1", agent_id: "agent-1", user_id: "ana", skill_id: skill.id, expected_version: 3, content: skillMd("alpha", skill.bodies[0]) });
+    use("ana", { sha256: skillTextSha(skill.bodies[0]!) });
+    use("ana", { sha256: skillTextSha(skill.bodies[1]!) });
+    use("ana", { sha256: skillTextSha(skill.bodies[2]!) }, { follow: "broken", model: "model-b" });
+    const { score } = (await ofSkill("admin", { kind: "core", skill_id: skill.id })).data;
+    expect(score).toMatchObject({ full: 2, broken: 1, models: ["model-a", "model-b"] });
+    expect(score.versions).toEqual([
+      { version: 2, ...counts({ full: 1, goal_yes: 1, goal_share: 1, models: ["model-a"] }) },
+      { version: 3, ...counts({ broken: 1, goal_yes: 1, goal_share: 1, models: ["model-b"] }) },
+    ]);
+  });
+
+  it("counts for a member what the member may count, with the models of those uses", async () => {
+    const own = await teamSkill("private");
+    use("ana", { sha256: own.v1 });
+    use("ben", { sha256: own.v1 }, { model: "model-of-ben" });
+    expect((await ofSkill("ana", own.key)).data.score).toMatchObject({ full: 1, models: ["model-a"] });
+    expect((await ofSkill("admin", own.key)).data.score).toMatchObject({ full: 2, models: ["model-a", "model-of-ben"] });
+  });
+
+  it("lets other work of Core run while it reads a long list of loads", async () => {
+    const { key, v1 } = await teamSkill();
+    for (let i = 0; i < 250; i++) turn("ana", [load({ sha256: v1 })]);
+    let other = false;
+    setImmediate(() => (other = true));
+    const { data } = await ofSkill("admin", key);
+    expect(other).toBe(true);
+    expect(data.loads).toHaveLength(250);
+  });
+
+  it("gives the last five weeks, and counts from a time on request", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const now = T0 + 40 * 86_400_000;
+    vi.setSystemTime(now);
+    const { key, v1 } = await teamSkill();
+    const daysAgo = (n: number) => now - n * 86_400_000;
+    for (const n of [1, 8, 30, 39]) use("ana", { sha256: v1, ts: daysAgo(n) });
+    const all = (await ofSkill("admin", key)).data.score;
+    expect(all.full).toBe(4);
+    expect(all.weeks.map((w: any) => [w.from, w.to, w.full])).toEqual([4, 3, 2, 1, 0].map((n, i) => [new Date(daysAgo((n + 1) * 7)).toISOString(), new Date(daysAgo(n * 7)).toISOString(), [1, 0, 0, 1, 1][i]]));
+    const since = (await call("skill", { user_key: "admin", team_id: "team-1", skill: key, since: new Date(daysAgo(10)).toISOString() })).data;
+    expect(since.score.full).toBe(2);
+    expect(since.total).toBe(4);
+    expect((await call("skill", { user_key: "admin", team_id: "team-1", skill: key, since: "last week" })).code).toBe(400);
+    vi.useRealTimers();
   });
 });

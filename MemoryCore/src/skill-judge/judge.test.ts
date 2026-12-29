@@ -1,0 +1,368 @@
+/** What the judge stores for a use, when it calls, and when a use waits. */
+import { describe, expect, it } from "vitest";
+import { ACTIVE_PROMPT } from "./prompt.js";
+import { bodyText, failed, judgement, judging, oneTask, oneUse, read, reply, skillCall, teamLangfuse, RUNTIME, type Answering } from "./test-support.js";
+import { SkillJudgeWorker } from "./worker.js";
+import { readFileSync } from "node:fs";
+
+const MINUTE = 60_000;
+
+/** A source that holds its answer until the test lets it go. */
+function held(answer: Answering) {
+  let release!: () => void;
+  let asked!: () => void;
+  const sent = new Promise<void>((resolve) => (asked = resolve));
+  const answering: Answering = (r) => new Promise((resolve) => ((release = () => resolve(answer(r))), asked()));
+  return { answering, sent, release: () => release() };
+}
+
+describe("a judged use", () => {
+  it("holds the answer, the model and the prompt that gave it", async () => {
+    const h = judging();
+    h.source.answering = (r) =>
+      reply(r, judgement({
+        goal: "no", follow: "broken", note: "The build step was left out. password: Zq81kLm29xPw",
+        problem: { step: "S1", text: "token=Zq81kLm29xPwRt5u was not rotated" }, correction: "t1", evidence: ["t1", "t2", "t9"],
+      }));
+    await oneUse(h);
+    await h.pass(0);
+    const [row] = h.rows();
+    const [task] = h.tasks();
+    const call = h.loadKey("c1");
+    expect(row).toMatchObject({
+      status: "judged", reason: "", goal: "no", follow: "broken", tries: 0, asked_at: null, fault_at: null,
+      source_name: "Test source", model: "model-a", thinking: "medium", prompt_version: ACTIVE_PROMPT.version, judged_at: h.clock.now,
+      tokens_in: 100, tokens_out: 10,
+    });
+    expect(row!.note).toBe("The build step was left out. password: [redacted]");
+    expect(row!.problem_text).toBe("token=[redacted] was not rotated");
+    expect(JSON.parse(String(row!.problem_step))).toEqual({ id: "S1", line: "# notes" });
+    const first = task!.itemRanges[0]![0];
+    expect(row!.correction).toBe(first);
+    const turn = { deviceId: "dev-a", streamId: "s1", turnId: "t-1" };
+    expect(JSON.parse(String(row!.evidence))).toEqual([{ key: first, ...turn }, { key: `dev-a/s1/${call}`, ...turn }]);
+    const [sent] = h.source.asked();
+    expect(sent!.body.messages[0]).toEqual({ role: "system", content: readFileSync(ACTIVE_PROMPT.file, "utf8") });
+    expect(sent!.body).toMatchObject({ model: "model-a", reasoning_effort: "medium", max_completion_tokens: 16_000 });
+    expect(sent!.user).toContain('<skill name="notes">');
+    expect(sent!.user).toContain("[t1] USER: write the notes");
+  });
+
+  it("holds the turn of each cited item, also for a stream whose id has a slash", async () => {
+    const h = judging();
+    const turnId = await h.turn("write the notes", [skillCall("c1", "notes")], { stream: "pane/1" });
+    await h.due();
+    await h.pass(0);
+    expect(JSON.parse(String(h.rows()[0]!.evidence))).toEqual([expect.objectContaining({ deviceId: "dev-a", streamId: "pane/1", turnId })]);
+  });
+
+  it("stores the body that the evidence cites as the key of its load", async () => {
+    const h = judging();
+    h.source.answering = (r) => reply(r, judgement({ evidence: ["t2"] }));
+    await h.turn("run it", [], { slash: bodyText("notes") });
+    await h.due();
+    await h.pass(0);
+    const load = h.store.skillLoadsOfSession("user-a", "team-1", "sess-ag1")[0]!.load;
+    const [sent] = h.source.asked();
+    expect(sent!.user).toContain("[t2] USER: Base directory for this skill:");
+    expect(JSON.parse(String(h.rows()[0]!.evidence))).toEqual([{ key: `dev-a/s1/${load.itemKey}`, deviceId: "dev-a", streamId: "s1", turnId: "t-1" }]);
+  });
+
+  it("is unknown without evidence, and says so", async () => {
+    const h = judging();
+    h.source.answering = (r) => reply(r, judgement({ evidence: ["t99"] }));
+    await oneUse(h);
+    await h.pass(0);
+    expect(h.rows()).toEqual([expect.objectContaining({ status: "judged", goal: "unknown", follow: "unknown", reason: "no_evidence" })]);
+  });
+
+  it.each([["the Anthropic format", "anthropic-messages", "vendor/model-x"], ["the chat format", "openai-chat", "other-model-y"]])(
+    "gets the same result through a source in %s",
+    async (_name, format, model) => {
+      const h = judging();
+      h.config.runtime = { ...RUNTIME, model, source: { ...RUNTIME.source, source_formats: [format] } };
+      await oneUse(h);
+      await h.pass(0);
+      expect(h.rows()).toEqual([expect.objectContaining({ status: "judged", goal: "yes", follow: "full", model, tokens_in: 100, tokens_out: 10 })]);
+    },
+  );
+
+  it("sums the tokens of every call that reported them, a cut answer too", async () => {
+    const h = judging();
+    const replies: Parameters<typeof reply>[2][] = [{ stop: "cut", tokens: [1000, 20] }, { stop: "cut", tokens: [2000, 30] }, { tokens: [3000, 40] }];
+    h.source.answering = (r) => reply(r, judgement(), replies.shift());
+    await oneUse(h);
+    for (let i = 0; i < 3; i++) await h.pass();
+    expect(h.rows()).toEqual([expect.objectContaining({ status: "judged", tokens_in: 6000, tokens_out: 90 })]);
+  });
+
+  it("leaves the token columns empty when the source reports none", async () => {
+    const h = judging();
+    h.source.answering = (r) => reply(r, judgement(), { tokens: null });
+    await oneUse(h);
+    await h.pass(0);
+    expect(h.rows()).toEqual([expect.objectContaining({ status: "judged", tokens_in: null, tokens_out: null })]);
+  });
+
+  it("is stored once, also with two workers on one database", async () => {
+    const h = judging();
+    await oneUse(h);
+    const other = new SkillJudgeWorker(h.options());
+    await Promise.all([h.judge.runDue(), other.runDue()]);
+    expect(h.source.requests).toHaveLength(1);
+    expect(h.rows()).toEqual([expect.objectContaining({ status: "judged" })]);
+  });
+
+  it("is not written over an answer that another writer stored during the call", async () => {
+    const h = judging();
+    const call = held((r) => reply(r, judgement({ note: "late" })));
+    h.source.answering = call.answering;
+    await oneUse(h);
+    const running = h.judge.runDue();
+    await call.sent;
+    h.store.connection().prepare("UPDATE skill_use_judgements SET status = 'judged', note = 'first'").run();
+    call.release();
+    await running;
+    expect(h.rows()).toEqual([expect.objectContaining({ status: "judged", note: "first", tokens_in: 100 })]);
+  });
+
+  it("is stored when the team goes off during the call, and no next use is sent", async () => {
+    const h = judging();
+    const call = held((r) => reply(r, judgement()));
+    h.source.answering = call.answering;
+    await h.turn("write the notes", [skillCall("c1", "notes"), skillCall("c2", "pages")]);
+    await h.due();
+    const running = h.judge.runDue();
+    await call.sent;
+    h.team.on = false;
+    call.release();
+    await running;
+    expect(h.rows().map((r) => r.status)).toEqual(["judged", "waiting"]);
+    expect(h.source.requests).toHaveLength(1);
+  });
+
+  it("is not stored when a turn of the task changes during the call", async () => {
+    const h = judging();
+    const call = held((r) => reply(r, judgement()));
+    h.source.answering = call.answering;
+    await oneUse(h);
+    const running = h.judge.runDue();
+    await call.sent;
+    // A late reply opens the turn again: its revision goes up and the session waits for a new split.
+    h.store.connection().exec("UPDATE device_capture_turns SET rev = rev + 1; UPDATE skill_suggestion_sessions SET covered_turn_end = NULL, status = 'waiting'");
+    call.release();
+    await running;
+    expect(h.rows()).toEqual([expect.objectContaining({ status: "waiting", goal: null, asked_at: null, tries: 0, reason: "task_changed", tokens_in: 100 })]);
+  });
+
+  it("is stored when a new split of the same content comes during the call", async () => {
+    const h = judging();
+    const call = held((r) => reply(r, judgement()));
+    h.source.answering = call.answering;
+    await oneUse(h);
+    const running = h.judge.runDue();
+    await call.sent;
+    const before = h.rows()[0]!.task_id;
+    await h.turn("another job");
+    await h.due();
+    expect(h.rows()[0]!.task_id).not.toBe(before);
+    call.release();
+    await running;
+    expect(h.rows()).toEqual([expect.objectContaining({ status: "judged" })]);
+    expect(h.source.requests).toHaveLength(1);
+  });
+
+  it("is not made when the team goes off while the packet is built", async () => {
+    const h = judging();
+    await oneUse(h);
+    const options = h.options();
+    const off = new SkillJudgeWorker({ ...options, judge: async (use, runtime, current) => ((h.team.on = false), options.judge(use, runtime, current)) });
+    await off.runDue();
+    expect(h.source.requests).toEqual([]);
+    expect(h.rows()).toEqual([expect.objectContaining({ status: "waiting", tries: 0 })]);
+  });
+});
+
+describe("the content of a task", () => {
+  const changed = async (change: (h: ReturnType<typeof judging>) => void | Promise<void>) => {
+    const h = judging();
+    await oneUse(h);
+    await change(h);
+    await h.pass(0);
+    return h;
+  };
+  const rev = (h: ReturnType<typeof judging>) => h.store.connection().exec("UPDATE device_capture_turns SET rev = rev + 1");
+  const onceJudged = (h: ReturnType<typeof judging>) => {
+    expect(h.source.requests).toHaveLength(1);
+    expect(h.rows().filter((r) => r.replaced_at == null)).toEqual([expect.objectContaining({ status: "judged" })]);
+  };
+
+  it("is judged as it is now when a turn was rebuilt with the same text and no split is to come", async () => {
+    // The turn opens again, and the run that follows keeps the tasks: the text of the history did not change.
+    const h = await changed(async (h) => {
+      rev(h);
+      h.store.connection().exec("UPDATE skill_suggestion_sessions SET covered_turn_end = NULL, status = 'waiting'");
+      await h.due();
+    });
+    onceJudged(h);
+  });
+
+  it("is judged when a turn moved to the other capture file, which no run follows", async () => {
+    onceJudged(await changed(rev));
+  });
+
+  it("is judged when the team was off at a later split and is on again with no new turn", async () => {
+    const h = judging();
+    h.split.answer = oneTask;
+    await oneUse(h);
+    h.team.on = false;
+    await h.turn("and more");
+    await h.due();
+    await h.pass(0);
+    expect(h.source.requests).toEqual([]);
+    h.team.on = true;
+    await h.pass(0);
+    onceJudged(h);
+  });
+
+  it("waits while a new turn of the session is not split yet", async () => {
+    const h = await changed(async (h) => {
+      rev(h);
+      await h.turn("and more", [read("c9", "pages")]);
+    });
+    expect(h.source.requests).toEqual([]);
+    expect(h.rows()).toEqual([expect.objectContaining({ status: "waiting", tries: 0, reason: "task_changed", next_at: h.clock.now + 10 * MINUTE })]);
+  });
+});
+
+describe("a use without its text", () => {
+  /** Two skills in one task; the request that carried the body of `gone` can no longer be read for it. */
+  const twoBodies = async (gone: string[]) => {
+    const h = judging();
+    await h.turn("write the notes", [skillCall("c1", "notes"), skillCall("c2", "pages")]);
+    await h.due();
+    for (const name of gone) h.store.connection().prepare("UPDATE device_capture_skill_loads SET sha256 = 'other' WHERE skill_name = ?").run(name);
+    await h.pass(0);
+    return h;
+  };
+
+  it("says that the text of another load is gone, without a call", async () => {
+    const h = await twoBodies(["pages"]);
+    expect(h.rows().map((r) => [r.status, r.follow, r.goal, r.reason])).toEqual([["judged", "unknown", "unknown", "other_load_no_text"], ["judged", "unknown", "unknown", "no_skill_text"]]);
+    expect(h.source.requests).toEqual([]);
+  });
+
+  it("says that its own text is gone when both are", async () => {
+    const h = await twoBodies(["notes", "pages"]);
+    expect(h.rows().map((r) => r.reason)).toEqual(["no_skill_text", "no_skill_text"]);
+    expect(h.source.requests).toEqual([]);
+  });
+
+  it("waits for the Langfuse of its team only, and is judged once the rows are read", async () => {
+    const h = judging();
+    h.team.ids.add("team-2");
+    await h.turn("work for two", [skillCall("c1", "notes")], { task: "team-2/1" });
+    await h.turn("another job", [skillCall("c2", "pages")]);
+    await h.due();
+    h.config.rowsGone.add("team-2");
+    await h.pass(0);
+    const of = (teamId: string) => h.rows().find((r) => r.team_id === teamId);
+    expect(of("team-2")).toMatchObject({ status: "waiting", tries: 0, reason: "langfuse_not_connected", next_at: h.clock.now + 10 * MINUTE });
+    expect(of("team-1")).toMatchObject({ status: "judged" });
+    h.config.rowsGone.clear();
+    await h.pass(10 * MINUTE);
+    expect(of("team-2")).toMatchObject({ status: "judged", goal: "yes" });
+  });
+
+  it("does not hold a later use of the same team whose rows are there", async () => {
+    const h = judging();
+    await oneUse(h);
+    await h.turn("another job", [skillCall("c2", "pages")]);
+    await h.due();
+    // The request of the first use is gone, that of the second one is not.
+    h.store.connection().prepare("DELETE FROM device_capture_rows WHERE seq <= 6").run();
+    for (let i = 0; i < 3; i++) await h.pass(10 * MINUTE);
+    expect(h.rows().map((r) => [r.status, r.reason])).toEqual([["waiting", "langfuse_not_connected"], ["judged", ""]]);
+  });
+
+  /** Team 2 has three uses whose rows are deleted and a Langfuse that is down; team 1 has one use with its rows. */
+  const deadLangfuse = async (withRows: string[] = []) => {
+    const h = judging();
+    h.team.ids.add("team-2");
+    const gone: string[] = [];
+    for (const [i, question] of ["work for two", "explain the release", "tune the query"].entries()) gone.push(await h.turn(question, [skillCall(`g${i}`, `skill-${i}`)], { task: "team-2/1" }));
+    for (const question of withRows) await h.turn(question, [skillCall("c2", "pages")], { task: "team-2/1" });
+    await h.turn("another job", [skillCall("c1", "notes")]);
+    await h.due();
+    for (const turnId of gone) h.config.rowsGone.add(turnId);
+    const langfuse = await teamLangfuse(h);
+    h.config.langfuse.set("team-2", langfuse.connection);
+    const of = (teamId: string) => h.rows().filter((r) => r.team_id === teamId).map((r) => [r.status, r.tries, r.reason]);
+    return { h, gone, langfuse, of };
+  };
+
+  it("asks a Langfuse that is down once, however many uses of its team wait, and judges the other team", async () => {
+    const { h, langfuse, of } = await deadLangfuse();
+    await h.pass(0);
+    expect(langfuse.requests).toHaveLength(1);
+    expect(of("team-1")).toEqual([["judged", 0, ""]]);
+    expect(of("team-2")).toEqual(Array(3).fill(["waiting", 0, "langfuse_unreachable"]));
+  });
+
+  it("judges a use of that team whose rows are there while its Langfuse is left alone", async () => {
+    const { h, langfuse, of } = await deadLangfuse(["a job with its rows"]);
+    // It comes due a minute after the read that failed.
+    h.store.connection().prepare("UPDATE skill_use_judgements SET next_at = ? WHERE id = (SELECT MAX(id) FROM skill_use_judgements WHERE team_id = 'team-2')").run(h.clock.now + MINUTE);
+    await h.pass(0);
+    expect(of("team-2").at(-1)).toEqual(["waiting", 0, ""]);
+    await h.pass(MINUTE);
+    expect(of("team-2").at(-1)).toEqual(["judged", 0, ""]);
+    expect(langfuse.requests).toHaveLength(1);
+  });
+
+  it("judges the uses of that team after 10 minutes once its Langfuse answers, without a try", async () => {
+    const { h, gone, langfuse, of } = await deadLangfuse();
+    await h.pass(0);
+    await langfuse.serve(gone);
+    await h.pass(10 * MINUTE);
+    expect(of("team-2")).toEqual(Array(3).fill(["judged", 0, ""]));
+  });
+
+  it("uses a changed connection of the team at the latest after those 10 minutes", async () => {
+    const { h, gone, langfuse, of } = await deadLangfuse();
+    await h.pass(0);
+    const next = await teamLangfuse(h);
+    await next.serve(gone);
+    h.config.langfuse.set("team-2", next.connection);
+    await h.pass(10 * MINUTE);
+    expect(next.requests.length).toBeGreaterThan(0);
+    expect(langfuse.requests).toHaveLength(1);
+    expect(of("team-2")).toEqual(Array(3).fill(["judged", 0, ""]));
+  });
+
+  it("is judged by itself once the model of the judge is back", async () => {
+    const h = judging();
+    h.config.missing = true;
+    await oneUse(h);
+    await h.pass(0);
+    expect(h.source.requests).toEqual([]);
+    h.config.missing = false;
+    await h.pass(0);
+    expect(h.rows()).toEqual([expect.objectContaining({ status: "judged" })]);
+  });
+});
+
+it("asks for no model or provider by name outside the call of a source", () => {
+  for (const file of ["judge.ts", "worker.ts", "store.ts", "uses.ts", "read.ts"]) {
+    expect(readFileSync(new URL(file, import.meta.url), "utf8")).not.toMatch(/claude|sonnet|haiku|opus|gpt|gemini|anthropic|openai/i);
+  }
+});
+
+it("does not send a use while the source refuses it for the text of its quota", async () => {
+  const h = judging();
+  h.source.answering = () => failed(503, "insufficient_quota");
+  await oneUse(h);
+  await h.pass(0);
+  await h.pass(MINUTE);
+  expect(h.source.requests).toHaveLength(1);
+});

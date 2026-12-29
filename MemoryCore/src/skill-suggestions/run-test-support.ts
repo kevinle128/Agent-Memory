@@ -100,6 +100,7 @@ export interface Providers {
   record: (record: DecisionRecord) => void;
   fetcher: typeof fetch;
   catalog: (teamId: string) => Promise<CatalogEntry[] | null>;
+  team: StepDeps["team"];
 }
 
 /** The embedding provider, the decision provider and the skill catalog, each replaceable by a test. */
@@ -141,12 +142,13 @@ export function providers(): Providers {
       return new Response(JSON.stringify({ model: "jev-test", answers }), { status: 200 });
     }) as typeof fetch,
     catalog: async () => [{ name: "fix-build", description: "Fix a failing build from its logs.", byName: false }],
+    team: async () => ({ on: true, wasOn: () => true }),
   };
   return p;
 }
 
-export function running(model = scripted(), p = providers()) {
-  const h = setup();
+export function running(model = scripted(), p = providers(), install?: Parameters<typeof setup>[0]) {
+  const h = setup(install);
   const db = () => new SkillSuggestionStore(h.store.connection());
   const use = (next: ReturnType<typeof scripted>) => {
     const deps = (): StepDeps => ({
@@ -155,6 +157,8 @@ export function running(model = scripted(), p = providers()) {
       embedding: () => p.embedding(),
       decision: { loadConfig: async () => p.config, recordAudit: (r) => p.record(r), fetcher: p.fetcher },
       catalog: (teamId) => p.catalog(teamId),
+      team: (teamId) => p.team(teamId),
+      loads: (userId, teamId, sessionId) => h.store.skillLoadsOfSession(userId, teamId, sessionId),
       now: () => h.clock.now,
     });
     h.h.handler = (s) => skillSuggestionSteps(deps())(s);

@@ -11,6 +11,8 @@
 import type { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import type { TurnChange } from "../device-capture/store.js";
+import { createJudgeTable, rowedLoads, storeUses, type UseOwner } from "../skill-judge/store.js";
+import type { NewUse } from "../skill-judge/uses.js";
 import type { GroupName } from "./check.js";
 import { providerOf, type Provider, type Step } from "./model.js";
 import type { Checked } from "./split.js";
@@ -76,6 +78,8 @@ export interface NewTask {
   workKind: string;
   /** The record of the split step. */
   split: StepRecord;
+  /** The skill uses of the task, for the judge. */
+  uses?: NewUse[];
 }
 
 export interface Task {
@@ -140,8 +144,9 @@ const toBlob = (v: Float32Array): Uint8Array => new Uint8Array(v.buffer, v.byteO
 export class SkillSuggestionStore {
   constructor(private readonly db: DatabaseSync) {}
 
-  /** Creates the new tables only: no capture table is altered or read. */
-  init(): void {
+  /** Creates the new tables only: no capture table is altered or read. `judge`: the table of the judgements may be made. */
+  init(o: { judge?: boolean } = {}): void {
+    if (o.judge) createJudgeTable(this.db);
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS skill_suggestion_start (id INTEGER PRIMARY KEY CHECK (id = 1), started_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS skill_suggestion_sessions (
@@ -204,6 +209,14 @@ export class SkillSuggestionStore {
   firstStartedAt(): number | null {
     const r = this.db.prepare("SELECT started_at FROM skill_suggestion_start WHERE id = 1").get() as { started_at: number } | undefined;
     return r ? Number(r.started_at) : null;
+  }
+
+  /** The turn ends that a session spans, and whether its stored splits cover them all: when they do, no split is to come. */
+  turnSpan(userId: string, sessionId: string): { first: number; last: number; covered: boolean } | undefined {
+    const r = this.db
+      .prepare("SELECT first_turn_end, last_turn_end, covered_turn_end FROM skill_suggestion_sessions WHERE user_id = ? AND session_id = ?")
+      .get(userId, sessionId) as { first_turn_end: number; last_turn_end: number; covered_turn_end: number | null } | undefined;
+    return r && { first: Number(r.first_turn_end), last: Number(r.last_turn_end), covered: r.covered_turn_end != null };
   }
 
   /** How the last run of a session stands. `covered`: the stored tasks come from all the turns of the session. */
@@ -391,7 +404,7 @@ export class SkillSuggestionStore {
 
   // ── Stopped providers ──
 
-  stopOf(provider: Provider): { step: Step; reason: string; nextAt: number } | undefined {
+  stopOf(provider: Provider | "judge"): { step: Step; reason: string; nextAt: number } | undefined {
     const r = this.db.prepare("SELECT step, reason, next_at FROM skill_suggestion_providers WHERE provider = ? AND next_at IS NOT NULL").get(provider) as
       | { step: Step; reason: string; next_at: number }
       | undefined;
@@ -399,21 +412,27 @@ export class SkillSuggestionStore {
   }
 
   /** A stop that is already there keeps its step, its start and, unless `newReason`, its reason, and gets the new time of its next test. */
-  stopProvider(provider: Provider, step: Step, reason: string, at: number, nextAt: number, newReason = false): void {
+  stopProvider(provider: Provider | "judge", step: Step, reason: string, at: number, nextAt: number, newReason = false, model?: string): void {
     this.db
-      .prepare(`INSERT INTO skill_suggestion_providers (provider, step, reason, since, next_at) VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT (provider) DO UPDATE SET step = CASE WHEN next_at IS NULL THEN excluded.step ELSE step END,
+      .prepare(`INSERT INTO skill_suggestion_providers (provider, step, reason, since, next_at, model) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT (provider) DO UPDATE SET model = COALESCE(excluded.model, model), step = CASE WHEN next_at IS NULL THEN excluded.step ELSE step END,
           reason = CASE WHEN next_at IS NULL OR ? THEN excluded.reason ELSE reason END,
           since = CASE WHEN next_at IS NULL THEN excluded.since ELSE since END, next_at = excluded.next_at`)
-      .run(provider, step, reason, at, nextAt, newReason ? 1 : 0);
+      .run(provider, step, reason, at, nextAt, model ?? null, newReason ? 1 : 0);
   }
 
   /** A good answer of a provider: it ends its stop. */
-  answered(provider: Provider, at: number): void {
+  answered(provider: Provider | "judge", at: number): void {
     this.db
       .prepare(`INSERT INTO skill_suggestion_providers (provider, ok_at) VALUES (?, ?)
         ON CONFLICT (provider) DO UPDATE SET ok_at = excluded.ok_at, step = NULL, reason = NULL, since = NULL, next_at = NULL`)
       .run(provider, at);
+  }
+
+  /** The time of the last good answer of a provider. */
+  answeredAt(provider: Provider | "judge"): number | null {
+    const r = this.db.prepare("SELECT ok_at FROM skill_suggestion_providers WHERE provider = ?").get(provider) as { ok_at: number | null } | undefined;
+    return r?.ok_at ?? null;
   }
 
   /** A model name that differs from the last one gives every failed session new tries. A null name is not compared. */
@@ -470,16 +489,23 @@ export class SkillSuggestionStore {
     }));
   }
 
+  /** The loads of a session that have a judgement row for this team now. */
+  rowedLoads(owner: UseOwner): Set<string> {
+    return rowedLoads(this.db, owner);
+  }
+
   /**
    * Puts the new split of each team in the place of its earlier tasks in this session, and marks the turns of the run as
    * covered, all at once. Until then the earlier tasks stay as they are, and a run that is cut off splits again.
    * False when the run no longer owns the session.
    */
-  storeSplits(session: Pick<SessionRow, "userId" | "sessionId">, splits: readonly { teamId: string; tasks: readonly NewTask[] }[], at: number): boolean {
+  storeSplits(session: Pick<SessionRow, "userId" | "sessionId">, splits: readonly { teamId: string; tasks: readonly NewTask[]; on?: boolean }[], at: number): boolean {
     return this.tx(() => {
       if (!this.settle(session, "covered_turn_end = last_turn_end")) return false;
       for (const split of splits) {
-        this.replaceTasks(split.teamId, session.userId, session.sessionId, split.tasks, at);
+        const ids = this.replaceTasks(split.teamId, session.userId, session.sessionId, split.tasks, at);
+        const uses = split.tasks.flatMap((t, i) => (t.uses ?? []).map((use) => ({ ...use, taskId: ids[i]! })));
+        storeUses(this.db, { teamId: split.teamId, userId: session.userId, sessionId: session.sessionId }, uses, split.on ?? false, at);
         this.db
           .prepare("UPDATE skill_suggestion_work SET stored = 1, answers = NULL WHERE user_id = ? AND session_id = ? AND team_id = ?")
           .run(session.userId, session.sessionId, split.teamId);
@@ -488,7 +514,8 @@ export class SkillSuggestionStore {
     });
   }
 
-  private replaceTasks(teamId: string, userId: string, sessionId: string, tasks: readonly NewTask[], at: number): void {
+  /** Gives the ids of the new tasks, in their order. */
+  private replaceTasks(teamId: string, userId: string, sessionId: string, tasks: readonly NewTask[], at: number): string[] {
     const where = "user_id = ? AND session_id = ? AND team_id = ?";
     const old = `SELECT task_id FROM skill_suggestion_tasks WHERE ${where}`;
     // The earlier tasks leave their groups, and each group that held one counts its sessions again.
@@ -506,6 +533,7 @@ export class SkillSuggestionStore {
       add.run(ids[i]!, teamId, userId, sessionId, root, t.label, JSON.stringify(t.itemRanges), t.parent === null ? null : ids[t.parent]!, t.status, t.workKind);
       this.writeStep(ids[i]!, 1, t.split);
     });
+    return ids;
   }
 
   recordStep(taskId: string, step: number, record: StepRecord): void {

@@ -25,7 +25,8 @@ export interface UsePacketInput {
 export type UsePacket =
   /** `loadOfBody` leads from the id of each body item to the item key of its load. */
   | { state: "packet"; text: string; meta: Omit<PacketMeta, "id">; loadOfBody: Record<string, string> }
-  | { state: "unjudgeable"; reason: "no_skill_text" | "no_load_line" }
+  /** `other_load_no_text`: the text of the use is there, and the text of another load of its task is not. */
+  | { state: "unjudgeable"; reason: "no_skill_text" | "no_load_line" | "other_load_no_text" }
   | { state: "wait"; reason: "langfuse_unreachable" | "langfuse_keys_refused" | "langfuse_not_connected" };
 
 type Unmade = Exclude<UsePacket, { state: "packet" }>;
@@ -106,14 +107,14 @@ async function bodyOf({ turn, load }: StoredSkillLoad, input: UsePacketInput): P
 }
 
 /** The order of the loads: their time, then the row and the place in it, which two bodies of one request differ in. */
-function inOrder(a: SkillLoad, b: SkillLoad): number {
+export function inOrder(a: SkillLoad, b: SkillLoad): number {
   return a.ts - b.ts || a.itemKey.localeCompare(b.itemKey, "en", { numeric: true });
 }
 
 /** After its call; without a call, after the last item of its row or an earlier one, in its stream or in time. */
-function placeOf(items: SessionItem[], of: StoredSkillLoad): number {
+export function placeOf(items: readonly SessionItem[], of: StoredSkillLoad): number {
   if (of.load.callId) {
-    const call = items.findIndex((i) => i.key === keyOf(of));
+    const call = items.findIndex((i) => i.key === callKeyOf(of));
     return call < 0 ? -1 : call + 1;
   }
   const stream = `${streamOf(of.turn)}/`;
@@ -136,9 +137,17 @@ export async function buildUsePacket(input: UsePacketInput): Promise<UsePacket> 
   const items = [...input.items];
   const loadOfBody: Record<string, string> = {};
   const bodies = new Map([use, ...input.loads].filter((l) => l.load.how === "body").map((l) => [keyOf(l), l]));
+  let ownGone = false;
+  let otherGone = false;
   for (const [key, of] of [...bodies].sort(([, a], [, b]) => inOrder(a.load, b.load))) {
     const part = await bodyOf(of, input);
-    if (typeof part !== "string") return part;
+    if (typeof part !== "string") {
+      // A wait ends the build; a text that is gone is noted, so that the reason says which one.
+      if (part.state === "wait") return part;
+      if (key === keyOf(use)) ownGone = true;
+      else otherGone = true;
+      continue;
+    }
     const id = `${streamOf(of.turn)}/body.${of.load.itemKey}`;
     if (key === keyOf(use)) {
       text = skillBodyText(part);
@@ -147,10 +156,11 @@ export async function buildUsePacket(input: UsePacketInput): Promise<UsePacket> 
     const at = placeOf(items, of);
     if (at < 0) continue;
     const row = `${streamOf(of.turn)}/${of.load.itemKey.split(".")[0]}`;
-    items.splice(at, 0, { id, key: id, call: row, ts: of.load.ts, type: "user_message", text: part });
+    items.splice(at, 0, { id, key: id, call: row, turn: "", ts: of.load.ts, type: "user_message", text: part });
     loadOfBody[id] = key;
   }
-  if (!text) return NO_TEXT;
+  if (ownGone || !text) return NO_TEXT;
+  if (otherGone) return { state: "unjudgeable", reason: "other_load_no_text" };
 
   try {
     // A row number is unique in its stream only, so the packet names each item by its key.

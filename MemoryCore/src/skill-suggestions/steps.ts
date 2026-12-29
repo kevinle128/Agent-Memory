@@ -9,6 +9,9 @@
 
 import { createHash } from "node:crypto";
 import type { RunDecisionDeps } from "../core/decision/decision-runner.js";
+import type { StoredSkillLoad } from "../device-capture/store.js";
+import { loadId } from "../skill-judge/store.js";
+import { usesOfTasks } from "../skill-judge/uses.js";
 import type { CatalogEntry } from "./catalog.js";
 import { checkGroup } from "./check.js";
 import { embed, findSimilar, groupTask, judgeCandidates, namesSomething, PAIR_QUESTION, type Embedder } from "./compare.js";
@@ -47,6 +50,10 @@ export interface StepDeps {
   decision: RunDecisionDeps;
   /** Null when the skills of the team cannot be read. */
   catalog: (teamId: string) => Promise<CatalogEntry[] | null>;
+  /** The switch of a team for the judge: `on` now, and whether it was on at a time. */
+  team: (teamId: string) => Promise<{ on: boolean; wasOn: (time: number) => boolean }>;
+  /** The stored skill loads of one session of one team. */
+  loads: (userId: string, teamId: string, sessionId: string) => StoredSkillLoad[];
   now: () => number;
 }
 
@@ -237,7 +244,18 @@ export function skillSuggestionSteps(deps: StepDeps): (session: DueSession) => P
       if (!split || !session.current()) return;
       splits.push({ teamId, tasks: newTasks(split, lines, run.record("passed", "", model.llm?.modelName ?? "", prompt)) });
     }
-    if ((splits.length || session.fresh) && !store.storeSplits(session, splits, deps.now())) return;
+    const switches = await Promise.all(splits.map((split) => deps.team(split.teamId)));
+    if (!session.current()) return;
+    // No await from here to the write: the rows that are read are the ones that are replaced.
+    const judged = splits.map((split, i) => {
+      const { on, wasOn } = switches[i]!;
+      const rowed = store.rowedLoads({ teamId: split.teamId, userId, sessionId });
+      const counts = ({ turn, load }: StoredSkillLoad) => rowed.has(loadId({ ...turn, itemKey: load.itemKey })) || (on && wasOn(load.ts));
+      const items = session.teams.find((t) => t.teamId === split.teamId)!.items;
+      const uses = usesOfTasks(split.tasks.map((t) => t.itemRanges), items, deps.loads(userId, split.teamId, sessionId), counts);
+      return { teamId: split.teamId, tasks: split.tasks.map((t, j) => ({ ...t, uses: uses[j]! })), on };
+    });
+    if ((splits.length || session.fresh) && !store.storeSplits(session, judged, deps.now())) return;
 
     let wait: WaitError | undefined;
     for (const { teamId, lines } of teams) {
