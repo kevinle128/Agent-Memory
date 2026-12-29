@@ -69,7 +69,7 @@ function address(baseUrl: string, format: Format): string {
 /** Signed by the format, not by the provider of the source: the Proxy does the same. */
 function headers(format: Format, key: string): Record<string, string> {
   if (format === "anthropic-messages") return { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json" };
-  return { authorization: `Bearer ${key}`, "content-type": "application/json", accept: "application/json" };
+  return { authorization: `Bearer ${key}`, "content-type": "application/json" };
 }
 
 function requestBody(format: Format, { model, level, system, user, maxOutputTokens = MAX_OUTPUT_TOKENS }: SourceCall): object {
@@ -77,9 +77,10 @@ function requestBody(format: Format, { model, level, system, user, maxOutputToke
   const asked = { role: "user", content: user };
   // Always a stream: without one the headers come with the finished answer, and a router gives up on a long one before that.
   if (format === "anthropic-messages") return { model, max_tokens: maxOutputTokens, system, messages: [asked], ...(effort && { output_config: { effort } }), stream: true };
-  if (format === "openai-chat") return { model, max_tokens: maxOutputTokens, messages: [{ role: "system", content: system }, asked], ...(effort && { reasoning_effort: effort }) };
+  // A chat stream reports its token counts only when asked; `max_tokens` is deprecated and refused by the o-series models.
+  if (format === "openai-chat") return { model, max_completion_tokens: maxOutputTokens, messages: [{ role: "system", content: system }, asked], ...(effort && { reasoning_effort: effort }), stream: true, stream_options: { include_usage: true } };
   // `store: false`: the text of a session must not stay at the provider.
-  return { model, max_output_tokens: maxOutputTokens, instructions: system, input: user, store: false, ...(effort && { reasoning: { effort } }) };
+  return { model, max_output_tokens: maxOutputTokens, instructions: system, input: user, store: false, ...(effort && { reasoning: { effort } }), stream: true };
 }
 
 /** The joined text of the parts, or undefined when one of them is not a string: a join would turn it into words. */
@@ -145,14 +146,18 @@ const ERROR_STATUS: Record<string, number> = {
   request_too_large: 413, rate_limit_error: 429, api_error: 500, timeout_error: 504, overloaded_error: 529,
 };
 
-/** The events of an Anthropic stream as the object that a reply without a stream has. An error event is thrown as a failed status. */
-function foldStream(raw: string, status: number): Record<string, any> {
+/** The same for the types and codes of OpenAI; a code says more than its type. */
+const OPENAI_ERROR_STATUS: Record<string, number> = {
+  invalid_request_error: 400, invalid_prompt: 400, context_length_exceeded: 400, unsupported_parameter: 400,
+  authentication_error: 401, invalid_api_key: 401, permission_error: 403, misalignment_policy_violation: 403, model_not_found: 404,
+  rate_limit_error: 429, insufficient_quota: 429, credit_balance_exhausted: 429, rate_limit_exceeded: 429, slow_down: 429,
+  organization_spend_limit_exceeded: 429, project_spend_limit_exceeded: 429, api_key_spend_limit_exceeded: 429, organization_usage_limit_exceeded: 429,
+  server_error: 500, service_unavailable_error: 503, server_is_overloaded: 503,
+};
+
+/** The data of each event of a stream, parsed and as written. */
+function* streamData(raw: string, status: number): Generator<[any, string]> {
   const lines = raw.split("\n");
-  const content: any[] = [];
-  let usage: Record<string, unknown> | undefined;
-  let stop: unknown;
-  let started = false;
-  let ended = false;
   for (const [i, line] of lines.entries()) {
     if (!line.startsWith("data:")) continue;
     const data = line.slice(5).trim();
@@ -163,6 +168,18 @@ function foldStream(raw: string, status: number): Record<string, any> {
       if (i === lines.length - 1) continue;
       throw new SourceCallError("unparseable", status);
     }
+    yield [event, data];
+  }
+}
+
+/** The events of an Anthropic stream as the object that a reply without a stream has. An error event is thrown as a failed status. */
+function foldStream(raw: string, status: number): Record<string, any> {
+  const content: any[] = [];
+  let usage: Record<string, unknown> | undefined;
+  let stop: unknown;
+  let started = false;
+  let ended = false;
+  for (const [event, data] of streamData(raw, status)) {
     // Without the headers of this reply: they belong to its 200, and name the reset of a rate limit on a good reply too.
     if (event?.error && typeof event.error === "object") throw { statusCode: ERROR_STATUS[event.error.type] ?? 500, responseBody: data };
     if (event?.type === "message_start") {
@@ -186,9 +203,57 @@ function foldStream(raw: string, status: number): Record<string, any> {
   return { content: content.filter(Boolean), stop_reason: stop, usage };
 }
 
+/** An error inside a stream as the failed reply that it is without one, and without the headers of the 200. */
+function openAiError(error: any): object {
+  return { statusCode: OPENAI_ERROR_STATUS[error.code] ?? OPENAI_ERROR_STATUS[error.type] ?? 500, responseBody: JSON.stringify({ error }) };
+}
+
+/** The chunks of a chat stream as the object that a reply without a stream has. */
+function foldChat(raw: string, status: number): Record<string, any> {
+  let content: string | undefined = "";
+  let refusal: unknown;
+  let finish: unknown;
+  let usage: unknown;
+  let started = false;
+  for (const [event] of streamData(raw, status)) {
+    if (event?.error && typeof event.error === "object") throw openAiError(event.error);
+    // The counts come in a chunk of their own, with no choice; every other chunk has `usage: null`.
+    usage = event?.usage ?? usage;
+    if (!Array.isArray(event?.choices)) continue;
+    started = true;
+    const choice = event.choices[0];
+    const part = choice?.delta?.content;
+    if (part != null) content = typeof part === "string" && content !== undefined ? content + part : undefined;
+    refusal ||= choice?.delta?.refusal;
+    finish ||= choice?.finish_reason;
+  }
+  if (!started) throw new SourceCallError("unparseable", status);
+  // The end line can follow a cut answer; only a finish reason says that it is whole.
+  if (!finish) throw new SourceCallError("network", status);
+  return { choices: [{ finish_reason: finish, message: { content, refusal } }], usage };
+}
+
+/** The last event of a Responses stream holds the object that a reply without a stream is. */
+function foldResponses(raw: string, status: number): Record<string, any> {
+  let started = false;
+  for (const [event] of streamData(raw, status)) {
+    const type = event?.type;
+    if (type === "response.failed") throw openAiError(event.response?.error ?? {});
+    // The fields of the event `error` are its own; its WebSocket form nests them in `error`.
+    if (type === "error") throw openAiError(event.error ?? event);
+    if (type === "response.completed") return { ...event.response };
+    // By the name of the event: a gateway can leave the status out, and that reads as completed.
+    if (type === "response.incomplete") return { ...event.response, status: "incomplete" };
+    started ||= typeof type === "string" && type.startsWith("response.");
+  }
+  throw new SourceCallError(started ? "network" : "unparseable", status);
+}
+
+const FOLDS: Record<Format, (raw: string, status: number) => Record<string, any>> = { "anthropic-messages": foldStream, "openai-chat": foldChat, "openai-responses": foldResponses };
+
 function parseReply(format: Format, raw: string, status: number): SourceAnswer {
   // A gateway without streams answers with the one JSON object, and can add the end line of a stream after it.
-  const reply = format === "anthropic-messages" && !raw.trimStart().startsWith("{") ? foldStream(raw, status) : parsed(raw.replace(/\s*data: \[DONE\]\s*$/, ""));
+  const reply = raw.trimStart().startsWith("{") ? parsed(raw.replace(/\s*data: \[DONE\]\s*$/, "")) : FOLDS[format](raw, status);
   if (!reply || typeof reply !== "object") throw new SourceCallError("unparseable", status);
   const { text, failed } = readReply(format, reply as Record<string, any>);
   const tokens = readTokens(format, (reply as Record<string, any>).usage);

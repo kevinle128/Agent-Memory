@@ -30,7 +30,7 @@ function sent(fetchImpl: ReturnType<typeof replying>) {
 }
 
 const anthropicHeaders = { "x-api-key": KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" };
-const openaiHeaders = { authorization: `Bearer ${KEY}`, "content-type": "application/json", accept: "application/json" };
+const openaiHeaders = { authorization: `Bearer ${KEY}`, "content-type": "application/json" };
 
 const REQUESTS: Record<Format, { url: string; headers: Record<string, string>; body: Record<string, unknown>; level: Record<string, unknown> }> = {
   "anthropic-messages": {
@@ -42,13 +42,13 @@ const REQUESTS: Record<Format, { url: string; headers: Record<string, string>; b
   "openai-chat": {
     url: `${BASE}/chat/completions`,
     headers: openaiHeaders,
-    body: { model: "model-a", max_tokens: 16_000, messages: [{ role: "system", content: SYSTEM }, { role: "user", content: USER }] },
+    body: { model: "model-a", max_completion_tokens: 16_000, messages: [{ role: "system", content: SYSTEM }, { role: "user", content: USER }], stream: true, stream_options: { include_usage: true } },
     level: { reasoning_effort: "high" },
   },
   "openai-responses": {
     url: `${BASE}/responses`,
     headers: openaiHeaders,
-    body: { model: "model-a", max_output_tokens: 16_000, instructions: SYSTEM, input: USER, store: false },
+    body: { model: "model-a", max_output_tokens: 16_000, instructions: SYSTEM, input: USER, store: false, stream: true },
     level: { reasoning: { effort: "high" } },
   },
 };
@@ -110,14 +110,9 @@ describe("the request to a model source", () => {
     await expect(call([format], replying(raw, 200, { "content-type": "text/event-stream" }))).resolves.toMatchObject({ text: ANSWER });
   });
 
-  it.each(["openai-chat", "openai-responses"] as const)("does not read a stream of %s", async (format) => {
-    const stream = `data: ${JSON.stringify(REPLIES[format])}\ndata: {}\ndata: [DONE]\n\n`;
-    await expect(call([format], replying(stream))).rejects.toMatchObject({ kind: "unparseable" });
-  });
-
   it.each([
     ["anthropic-messages", "max_tokens"],
-    ["openai-chat", "max_tokens"],
+    ["openai-chat", "max_completion_tokens"],
     ["openai-responses", "max_output_tokens"],
   ] as const)("sends the output limit of the caller to %s", async (format, field) => {
     const fetchImpl = replying(REPLIES[format]);
@@ -510,5 +505,241 @@ describe("a stream that ends too early", () => {
         },
       }))) as unknown as typeof fetch;
     await expect(failure(anthropic(silent, { timeoutMs: 100 }))).resolves.toEqual(["timeout", 200, 0]);
+  });
+});
+
+// ── The streams of the two OpenAI formats ───────────────────────────────────────────────────────
+
+const OPENAI = ["openai-chat", "openai-responses"] as const;
+type OpenAi = (typeof OPENAI)[number];
+
+const chunk = (delta: Record<string, unknown>, finish_reason: unknown = null) => `data: ${JSON.stringify({ object: "chat.completion.chunk", choices: [{ index: 0, delta, finish_reason }], usage: null })}\n\n`;
+const counted = (usage: unknown) => `data: ${JSON.stringify({ object: "chat.completion.chunk", choices: [], usage })}\n\n`;
+const DONE = "data: [DONE]\n\n";
+const CREATED = sse({ type: "response.created", response: { status: "in_progress", output: [] } });
+const textDelta = (t: string) => sse({ type: "response.output_text.delta", output_index: 1, content_index: 0, delta: t });
+const last = (type: "completed" | "incomplete", response: unknown) => sse({ type: `response.${type}`, response });
+
+/** A reply without a stream as the events of its format: each chat text in two parts. */
+function openaiStream(format: OpenAi, reply: any): string {
+  if (format === "openai-responses") return `${CREATED}${textDelta("a part that the last event replaces")}${last(reply.status === "incomplete" ? "incomplete" : "completed", reply)}`;
+  const [{ finish_reason, message }] = reply.choices;
+  const parts = (key: "content" | "refusal") => {
+    const value = message[key];
+    if (value == null) return [];
+    if (typeof value !== "string") return [chunk({ [key]: value })];
+    const half = Math.ceil(value.length / 2);
+    return [chunk({ [key]: value.slice(0, half) }), chunk({ [key]: value.slice(half) })];
+  };
+  const usage = reply.usage === undefined ? "" : counted(reply.usage);
+  return `${chunk({ role: "assistant" })}${parts("content").join("")}${parts("refusal").join("")}${chunk({}, finish_reason)}${usage}${DONE}`;
+}
+
+/** Half an answer of the format, without an end. */
+const HALVES: Record<OpenAi, string> = {
+  "openai-chat": `${chunk({ role: "assistant" })}${chunk({ content: ANSWER })}`,
+  "openai-responses": `${CREATED}${textDelta(ANSWER)}`,
+};
+
+describe("the stream of an answer of an OpenAI format", () => {
+  const chat = (content: unknown, finish_reason = "stop", refusal?: unknown) => ({ choices: [{ finish_reason, message: { content, refusal } }] });
+  const parts = (...content: object[]) => ({ status: "completed", output: [{ type: "message", content }] });
+  const said = (t: unknown) => ({ type: "output_text", text: t });
+  const cut = (reason: string, output: object[] = []) => ({ status: "incomplete", incomplete_details: { reason }, output });
+  const chatUsage = { prompt_tokens: 123, completion_tokens: 50, completion_tokens_details: { reasoning_tokens: 40 } };
+  const responsesUsage = { input_tokens: 123, output_tokens: 50, output_tokens_details: { reasoning_tokens: 40 } };
+
+  it.each<[OpenAi, string, object]>([
+    ["openai-chat", "an answer", REPLIES["openai-chat"]],
+    ["openai-chat", "an answer with all counts", { ...chat(ANSWER), usage: chatUsage }],
+    ["openai-chat", "counts that are not there", { ...chat(ANSWER), usage: null }],
+    ["openai-chat", "counts that cannot be read", { ...chat(ANSWER), usage: { prompt_tokens: null, completion_tokens: 2, completion_tokens_details: null } }],
+    ["openai-chat", "a cut answer", { ...chat(ANSWER, "length"), usage: chatUsage }],
+    ["openai-chat", "a cut answer without text", { ...chat("", "length"), usage: chatUsage }],
+    ["openai-chat", "a filtered answer", { ...chat("", "content_filter"), usage: chatUsage }],
+    ["openai-chat", "a refusal", chat(null, "stop", ANSWER)],
+    ["openai-chat", "an empty reply", chat(" \n ")],
+    ["openai-chat", "a reply without content", chat(null)],
+    ["openai-chat", "a text that is a number", chat(7)],
+    ["openai-chat", "a text that is an object", chat({ x: ANSWER })],
+    ["openai-chat", "a cut answer with a bad text", chat(7, "length")],
+    ["openai-responses", "an answer", REPLIES["openai-responses"]],
+    ["openai-responses", "an answer with all counts", { ...parts(said(ANSWER)), usage: responsesUsage }],
+    ["openai-responses", "counts that cannot be read", { ...parts(said(ANSWER)), usage: { input_tokens: 0, output_tokens: -1 } }],
+    ["openai-responses", "a cut answer", { ...cut("max_output_tokens", parts(said(ANSWER)).output), usage: responsesUsage }],
+    ["openai-responses", "a filtered answer", cut("content_filter")],
+    ["openai-responses", "a refusal", parts({ type: "refusal", refusal: ANSWER })],
+    ["openai-responses", "an empty reply", { status: "completed", output: [] }],
+    ["openai-responses", "a wrong shape", { output: ANSWER }],
+    ["openai-responses", "a failed status", { status: "failed", error: { message: ANSWER }, output: [] }],
+    ["openai-responses", "counts that are no object", { ...parts(said(ANSWER)), usage: "none" }],
+    ["openai-responses", "a text that is a number", parts(said(7))],
+    ["openai-responses", "a text that is an object", parts(said({ x: ANSWER }))],
+    ["openai-responses", "a text that is null", parts(said(null))],
+    ["openai-responses", "a part without text", parts({ type: "output_text" })],
+    ["openai-responses", "a cut answer with a bad text", cut("max_output_tokens", parts(said(7)).output)],
+    ["openai-responses", "a good part and a bad one", parts(said(ANSWER), said(7))],
+    ["openai-responses", "a refusal with a bad text", parts({ type: "output_text" }, { type: "refusal", refusal: ANSWER })],
+  ])("of %s gives the same result as the reply without a stream for %s", async (format, _name, reply) => {
+    const outcome = (body: unknown) =>
+      call([format], replying(body)).then((answer) => answer, (e: SourceCallError) => [e.kind, e.status, e.waitMs, e.tokens]);
+    const plain = await outcome(reply);
+    await expect(outcome(openaiStream(format, reply))).resolves.toStrictEqual(plain);
+  });
+
+  it("takes no answer from a later chat part that is not a string", async () => {
+    const events = `${HALVES["openai-chat"]}${chunk({ content: 7 })}${chunk({ content: "more" })}${chunk({}, "stop")}`;
+    await expect(failure(call(["openai-chat"], replying(events)))).resolves.toEqual(["empty_reply", 200, 0]);
+  });
+
+  it("reads lines that end with CR LF and comment lines", async () => {
+    const events = `: keep-alive\n\n${HALVES["openai-chat"]}${chunk({}, "stop")}${counted(chatUsage)}${DONE}`.replace(/\n/g, "\r\n");
+    await expect(call(["openai-chat"], replying(events))).resolves.toStrictEqual({ text: ANSWER, tokens: { in: 123, out: 50, thinking: 40 } });
+  });
+});
+
+describe("the end of a stream of an OpenAI format", () => {
+  const whole = `${HALVES["openai-chat"]}${chunk({}, "stop")}`;
+  const usage = { prompt_tokens: 7, completion_tokens: 2 };
+
+  it.each([
+    ["with the counts after the finish reason", `${whole}${counted(usage)}${DONE}`, { in: 7, out: 2 }],
+    ["without counts", `${whole}${DONE}`, {}],
+    ["without the end line", `${whole}${counted(usage)}`, { in: 7, out: 2 }],
+    ["with a chunk after the counts", `${whole}${counted(usage)}${chunk({})}${DONE}`, { in: 7, out: 2 }],
+    ["that breaks off before the counts", `${whole}data: {"choices":[],"usa`, {}],
+  ])("is a whole chat answer %s", async (_name, events, tokens) => {
+    await expect(call(["openai-chat"], replying(events))).resolves.toStrictEqual({ text: ANSWER, tokens });
+  });
+
+  it.each<[OpenAi, string, string]>([
+    ["openai-chat", "after half a text", HALVES["openai-chat"]],
+    ["openai-chat", "in the middle of a data line", `${HALVES["openai-chat"]}data: {"choices":[{"index":0,"delta":{},"finish_rea`],
+    ["openai-chat", "with the end line and no finish reason", `${HALVES["openai-chat"]}${counted(usage)}${DONE}`],
+    ["openai-chat", "with the counts only", `${counted(usage)}${DONE}`],
+    ["openai-responses", "after half a text", HALVES["openai-responses"]],
+    ["openai-responses", "in the middle of a data line", `${HALVES["openai-responses"]}data: {"type":"response.completed","resp`],
+    ["openai-responses", "after the end of the text", `${HALVES["openai-responses"]}${sse({ type: "response.output_text.done", text: ANSWER })}${DONE}`],
+  ])("of %s is a network fault %s, never an answer", async (format, _name, events) => {
+    await expect(failure(call([format], replying(events)))).resolves.toEqual(["network", 200, 0]);
+  });
+
+  it.each(OPENAI)("is a network fault when the connection of %s breaks in the middle", async (format) => {
+    const broken = new TypeError("terminated", { cause: Object.assign(new Error(`other side closed ${BASE} ${ANSWER}`), { code: "UND_ERR_SOCKET" }) });
+    await expect(failure(call([format], arriving([HALVES[format]], broken)))).resolves.toEqual(["network", 200, 0]);
+  });
+
+  it.each<[OpenAi, string, string]>([
+    ["openai-chat", "a bad line in the middle", `${HALVES["openai-chat"]}data: {"choices":\n\n${chunk({}, "stop")}`],
+    ["openai-chat", "data lines that are no stream", `data: {}\n${DONE}`],
+    ["openai-chat", "the end line only", DONE],
+    ["openai-responses", "a bad line in the middle", `${HALVES["openai-responses"]}data: {"type":\n\n${last("completed", REPLIES["openai-responses"])}`],
+    ["openai-responses", "data lines that are no stream", `data: ${JSON.stringify(REPLIES["openai-responses"])}\ndata: {}\n${DONE}`],
+  ])("of %s is unparseable with %s", async (format, _name, events) => {
+    await expect(failure(call([format], replying(events)))).resolves.toEqual(["unparseable", 200, 0]);
+  });
+
+  const output = [{ type: "message", content: [{ type: "output_text", text: ANSWER }] }];
+  const counts = { input_tokens: 123, output_tokens: 50, output_tokens_details: { reasoning_tokens: 40 } };
+  it.each<[string, object, string]>([
+    ["the output limit", { status: "incomplete", incomplete_details: { reason: "max_output_tokens" } }, "cut"],
+    ["a filter", { status: "incomplete", incomplete_details: { reason: "content_filter" } }, "refusal"],
+    ["another reason", { status: "incomplete", incomplete_details: { reason: "a_new_reason" } }, "unknown"],
+    ["no reason", { status: "incomplete" }, "unknown"],
+    ["no status and no reason", {}, "unknown"],
+    ["a status that says completed", { status: "completed" }, "unknown"],
+    ["no status and the output limit", { incomplete_details: { reason: "max_output_tokens" } }, "cut"],
+  ])("is never an answer for response.incomplete with %s", async (_name, response, kind) => {
+    const events = `${HALVES["openai-responses"]}${last("incomplete", { ...response, output, usage: counts })}`;
+    const error = await call(["openai-responses"], replying(events)).then(() => expect.unreachable("the call did not fail"), (e: SourceCallError) => e);
+    expect([error.kind, error.status, error.tokens]).toStrictEqual([kind, 200, kind === "cut" ? { in: 123, out: 50, thinking: 40 } : undefined]);
+  });
+
+  it.each([
+    ["length", "cut"],
+    ["content_filter", "refusal"],
+  ])("is never an answer for a chat text that ends with %s", async (finish, kind) => {
+    await expect(failure(call(["openai-chat"], replying(`${HALVES["openai-chat"]}${chunk({}, finish)}${DONE}`)))).resolves.toEqual([kind, 200, 0]);
+  });
+});
+
+describe("an error in a stream of an OpenAI format", () => {
+  const quoted = (message: string) => `${message}: ${KEY} ${SYSTEM} ${USER} ${ANSWER} ${BASE}`;
+  type Fault = { type?: string; code?: string; param?: string; message: string };
+  /** The three events of an error; only the chat one can carry the type. */
+  const EVENTS: [OpenAi, string, (fault: Fault) => string][] = [
+    ["openai-chat", "a data object", (error) => `data: ${JSON.stringify({ error })}\n\n`],
+    ["openai-responses", "the event error", ({ type: _, ...flat }) => sse({ ...flat, type: "error", sequence_number: 3 })],
+    ["openai-responses", "response.failed", ({ type: _, ...error }) => sse({ type: "response.failed", response: { status: "failed", error, output: [] } })],
+  ];
+  /** Reset times, which a good reply names too. */
+  const RESETS = { "retry-after": "7", "x-ratelimit-reset-requests": "6m0s" };
+
+  it.each<[string, number, Fault, string, number]>([
+    ["a spent quota", 429, { type: "insufficient_quota", code: "insufficient_quota", message: "You exceeded your current quota" }, "quota_exhausted", 0],
+    ["a spent credit", 429, { code: "credit_balance_exhausted", message: "Your credit balance is depleted" }, "quota_exhausted", 0],
+    ["a rate limit", 429, { type: "rate_limit_error", code: "rate_limit_exceeded", message: "slow down" }, "rate_limit", 0],
+    ["a rate limit that says when it resets", 429, { code: "slow_down", message: "slow down (reset after 30s)" }, "rate_limit", 30_000],
+    ["a refused key", 401, { type: "invalid_request_error", code: "invalid_api_key", message: "Incorrect API key provided" }, "auth", 0],
+    ["a server error", 500, { type: "server_error", code: "server_error", message: "The server had an error" }, "server_error", 0],
+    ["a busy model", 503, { type: "service_unavailable_error", code: "server_is_overloaded", message: "The model is overloaded" }, "overloaded", 0],
+    ["a text that is too long", 400, { type: "invalid_request_error", code: "context_length_exceeded", message: "too long" }, "context_too_long", 0],
+    ["a code that is not known", 500, { code: "a_new_code", message: "something broke" }, "server_error", 0],
+    ["a code that is not known and a used-up credit", 500, { code: "a_new_code", message: "Your credit balance is too low" }, "quota_exhausted", 0],
+  ])("is %s, as the reply with that status", async (_name, status, fault, kind, waitMs) => {
+    const error = { ...fault, message: quoted(fault.message) };
+    for (const [format, _event, of] of EVENTS) {
+      const { type: _, ...untyped } = error;
+      const same = await failure(call([format], replying({ error: format === "openai-chat" ? error : untyped }, status)));
+      expect(same).toEqual([kind, status, waitMs]);
+      await expect(failure(call([format], replying(`${HALVES[format]}${of(error)}`, 200, RESETS)))).resolves.toEqual(same);
+    }
+  });
+
+  it.each(EVENTS)("of %s is read from %s also when nothing came before it", async (format, _event, of) => {
+    await expect(failure(call([format], replying(of({ code: "server_is_overloaded", message: quoted("busy") }))))).resolves.toEqual(["overloaded", 503, 0]);
+  });
+
+  it.each([
+    ["invalid_request_error", 400],
+    ["authentication_error", 401],
+    ["permission_error", 403],
+    ["rate_limit_error", 429],
+    ["invalid_prompt", 400],
+    ["unsupported_parameter", 400],
+    ["misalignment_policy_violation", 403],
+    ["model_not_found", 404],
+    ["organization_spend_limit_exceeded", 429],
+    ["project_spend_limit_exceeded", 429],
+    ["api_key_spend_limit_exceeded", 429],
+    ["organization_usage_limit_exceeded", 429],
+  ])("gives the code or type %s the status %i", async (name, status) => {
+    for (const fault of [{ code: name }, { type: name }]) {
+      await expect(call(["openai-chat"], replying(EVENTS[0]![2]({ ...fault, message: "no" })))).rejects.toMatchObject({ status });
+    }
+  });
+
+  it("reads an error that the event error nests", async () => {
+    const events = sse({ type: "error", error: { type: "rate_limit_error", message: quoted("slow down") } });
+    await expect(failure(call(["openai-responses"], replying(events)))).resolves.toEqual(["rate_limit", 429, 0]);
+  });
+
+  it("takes the status of the type when the code is not known", async () => {
+    const events = EVENTS[0]![2]({ type: "invalid_request_error", code: "a_new_code", message: quoted("bad field") });
+    await expect(failure(call(["openai-chat"], replying(events)))).resolves.toEqual(["bad_request", 400, 0]);
+  });
+
+  it.each([
+    ["openai-chat", "reasoning_effort"],
+    ["openai-responses", "reasoning.effort"],
+  ] as const)("names a refused level of %s", async (format, param) => {
+    const of = EVENTS.find(([f]) => f === format)![2];
+    const events = of({ type: "invalid_request_error", code: "unsupported_parameter", param, message: quoted("Unsupported value") });
+    await expect(failure(call([format], replying(events), { level: "max" }))).resolves.toEqual(["level_refused", 400, 0]);
+  });
+
+  it("is a server error for response.failed without an error", async () => {
+    const events = `${HALVES["openai-responses"]}${sse({ type: "response.failed", response: { status: "failed", output: [] } })}`;
+    await expect(failure(call(["openai-responses"], replying(events)))).resolves.toEqual(["server_error", 500, 0]);
   });
 });
