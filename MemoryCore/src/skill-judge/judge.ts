@@ -8,7 +8,7 @@ import type { LangfuseConnection } from "../device-capture/langfuse-client.js";
 import type { CaptureRow, DeviceCaptureStore, TurnRecord } from "../device-capture/store.js";
 import { failureReason, pause } from "../skill-suggestions/model.js";
 import { MAX_TRIES, SkillSuggestionStore } from "../skill-suggestions/store.js";
-import { itemsByTeam, turnOfItem, type SessionItem } from "../skill-suggestions/worker.js";
+import { countsFor, itemsByTeam, turnOfItem, type SessionItem } from "../skill-suggestions/worker.js";
 import type { SubscriptionFetch } from "../subscription-pool/providers/types.js";
 import { mask, maskSecrets } from "./mask.js";
 import { cut } from "./packet.js";
@@ -39,7 +39,7 @@ export const stopReason = ({ kind, status }: SourceCallError): string => `${kind
 
 export interface SkillJudgeDeps {
   capture: DeviceCaptureStore;
-  team: (teamId: string) => Promise<{ on: boolean }>;
+  team: (teamId: string) => Promise<{ on: boolean; wasOn: (time: number) => boolean }>;
   /** The Langfuse of a team; null when the team has none that is on. */
   langfuse: (teamId: string) => Promise<LangfuseConnection | null>;
   rowsForTurn: (turn: TurnRecord) => Promise<CaptureRow[]>;
@@ -48,8 +48,10 @@ export interface SkillJudgeDeps {
   log: { warn(message: string): void };
 }
 
+type Switch = Awaited<ReturnType<SkillJudgeDeps["team"]>>;
+
 interface Content {
-  /** The items of the whole session for the team of the use. */
+  /** The items of the session that count for the team of the use. */
   items: SessionItem[];
   /** The turn of each item, by the `turn` that the item holds. */
   turns: Map<string, TurnRecord>;
@@ -57,6 +59,8 @@ interface Content {
   digest: string;
   /** No split of the session is to come: the stored tasks are the ones of now. */
   covered: boolean;
+  /** Whether a skill load of this turn can be of a task. */
+  counts: (turn: { endedAt: number }) => boolean;
 }
 
 export function skillJudge(deps: SkillJudgeDeps): (use: UseRow, runtime: JudgeRuntime, current: () => boolean) => Promise<void> {
@@ -68,17 +72,18 @@ export function skillJudge(deps: SkillJudgeDeps): (use: UseRow, runtime: JudgeRu
   const leftAlone = new Map<string, { until: number; reason: string }>();
 
   /** The task of a use and its items now, built as the split built them; undefined when the task is not there. */
-  async function contentOf(search: SkillSuggestionStore, use: UseRow, current: () => boolean): Promise<Content | undefined> {
-    const span = search.turnSpan(use.userId, use.sessionId);
+  async function contentOf(search: SkillSuggestionStore, use: UseRow, team: Switch, current: () => boolean): Promise<Content | undefined> {
+    const span = search.turnSpan(use.userId, use.sessionId, use.teamId);
     const task = search.tasks(use.teamId, use.userId, use.sessionId).find((t) => t.taskId === use.taskId);
     if (!span || !task) return undefined;
     const first = capture.firstSessionTurnEnd(use.userId, use.sessionId, span.first) ?? span.first;
     const turns = capture.sessionTurns(use.userId, use.sessionId, first, span.last).filter((t) => t.teamId === use.teamId);
-    const [team] = await itemsByTeam(capture, turns, () => !current());
-    const items = team?.items ?? [];
+    const [found] = await itemsByTeam(capture, turns, () => !current(), first, async () => team);
+    const items = found?.items ?? [];
     // Read after the items: a turn that arrived while they were read makes the session wait for a split.
-    const covered = !!search.turnSpan(use.userId, use.sessionId)?.covered;
-    return { items, turns: new Map(turns.map((t) => [turnOfItem(t), t])), ranges: task.itemRanges, digest: taskDigest(task.itemRanges, items), covered };
+    const covered = !!search.turnSpan(use.userId, use.sessionId, use.teamId)?.covered;
+    const counts = (turn: { endedAt: number }) => countsFor(team.wasOn, first, turn.endedAt);
+    return { items, turns: new Map(turns.map((t) => [turnOfItem(t), t])), ranges: task.itemRanges, digest: taskDigest(task.itemRanges, items), covered, counts };
   }
 
   async function judge(rows: JudgeStore, search: SkillSuggestionStore, use: UseRow, runtime: JudgeRuntime, current: () => boolean): Promise<void> {
@@ -89,7 +94,20 @@ export function skillJudge(deps: SkillJudgeDeps): (use: UseRow, runtime: JudgeRu
     }
 
     const wait = (reason: string) => rows.later(use, reason, now() + WAIT_MS);
-    const content = await contentOf(search, use, current);
+    /** The switch now. One that cannot be read is no fault of the use: it waits, at no try. */
+    const switchOf = async () => {
+      try {
+        return await deps.team(use.teamId);
+      } catch (e) {
+        if (!current()) return;
+        wait("team_switch_unread");
+        deps.log.warn(`skill-judge: the switch of a team cannot be read team=${use.teamId}: ${failureReason(e)}`);
+      }
+    };
+    // Read once for the content: what was on at a past time does not change, so a paid answer does not depend on a second read.
+    const team = await switchOf();
+    if (!team) return;
+    const content = await contentOf(search, use, team, current);
     if (!current()) return;
     if (!content) return wait("task_changed");
     if (content.digest !== use.digest) {
@@ -106,7 +124,8 @@ export function skillJudge(deps: SkillJudgeDeps): (use: UseRow, runtime: JudgeRu
     const made: UsePacket = await buildUsePacket({
       use: own,
       items: taskItems(content.ranges, content.items),
-      loads: loadsOfTask(content.ranges, content.items, loads),
+      // A load of a turn that is left out is in no task: its place would be in an earlier one.
+      loads: loadsOfTask(content.ranges, content.items, loads.filter(({ turn }) => content.counts(turn))),
       rowsForTurn: deps.rowsForTurn,
       langfuse: asks ? await deps.langfuse(use.teamId) : null,
     });
@@ -121,7 +140,7 @@ export function skillJudge(deps: SkillJudgeDeps): (use: UseRow, runtime: JudgeRu
     const store = async (judgement: Judgement) => {
       // A split of the same content meanwhile gave the task a new id, and the row holds it.
       use.taskId = rows.taskOf(use.id) ?? use.taskId;
-      const after = await contentOf(search, use, current);
+      const after = await contentOf(search, use, team, current);
       if (!current()) return;
       if (after?.digest !== use.digest) return wait("task_changed");
       rows.judged(use, judgement, now());
@@ -129,7 +148,7 @@ export function skillJudge(deps: SkillJudgeDeps): (use: UseRow, runtime: JudgeRu
     if (made.state === "unjudgeable") return store({ goal: "unknown", follow: "unknown", reason: made.reason });
 
     // The switch and the worker again: a packet can take long to build.
-    if (!(await deps.team(use.teamId)).on || !current()) return;
+    if (!(await switchOf())?.on || !current()) return;
     const { source, model, level } = runtime;
     if (!rows.claim(use, { sourceName: source.source_name, model, thinking: level, promptVersion: ACTIVE_PROMPT.version }, now())) return;
     const system = readFileSync(ACTIVE_PROMPT.file, "utf8");

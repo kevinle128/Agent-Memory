@@ -50,7 +50,7 @@ describe("the search over two capture files", () => {
     await next.runDue();
     const items = h.runs.flatMap((s) => s.teams.flatMap((t) => t.items.filter((i) => i.type === "user_message").map((i) => i.text)));
     expect(items).toEqual(["first question", "second question"]);
-    const read = await readSkillSuggestions({ capture: h.store, store: own }, USER.userId, "team-1", "sess-ag1");
+    const read = await readSkillSuggestions({ capture: h.store, store: own, team: async () => ({ wasOn: () => true }) }, USER.userId, "team-1", "sess-ag1");
     expect(read.tasks).toEqual([]);
     expect([own.groupOf("old-task"), own.group("old-group")]).toEqual([undefined, undefined]);
     expect(sha(before.file)).toBe(history);
@@ -60,7 +60,7 @@ describe("the search over two capture files", () => {
     const h = setup();
     open.push(h.cleanup);
     const warnings: string[] = [];
-    const worker = startSkillSuggestions(true, { capture: h.store, run: async () => {}, now: () => h.clock.now, log: { warn: (m) => warnings.push(m) } });
+    const worker = startSkillSuggestions(true, { capture: h.store, run: async () => {}, team: async () => ({ on: true, wasOn: () => true }), analysisModels: async () => ({}), now: () => h.clock.now, log: { warn: (m) => warnings.push(m) } });
     expect(worker).toBeNull();
     expect(tables(h)).toEqual([]);
     expect(h.store.onTurnsChanged).toBeUndefined();
@@ -70,7 +70,7 @@ describe("the search over two capture files", () => {
   it("starts with the switch on in a new file, and writes nothing beside it", () => {
     const h = setup({ sessionsFile: true });
     open.push(h.cleanup);
-    const worker = startSkillSuggestions(true, { capture: h.store, run: async () => {}, now: () => h.clock.now, log: { warn: () => {} } });
+    const worker = startSkillSuggestions(true, { capture: h.store, run: async () => {}, team: async () => ({ on: true, wasOn: () => true }), analysisModels: async () => ({}), now: () => h.clock.now, log: { warn: () => {} } });
     open.push(() => worker!.stop());
     expect(worker).not.toBeNull();
     expect(tables(h).length).toBeGreaterThan(0);

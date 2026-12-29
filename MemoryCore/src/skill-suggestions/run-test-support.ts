@@ -163,6 +163,7 @@ export function running(model = scripted(), p = providers(), install?: Parameter
     });
     h.h.handler = (s) => skillSuggestionSteps(deps())(s);
     h.h.models = () => currentModels(deps());
+    h.h.team = (teamId) => p.team(teamId);
   };
   use(model);
   const worker = h.start();
@@ -198,13 +199,13 @@ export function running(model = scripted(), p = providers(), install?: Parameter
 }
 
 /** One captured turn of one team, written as the capture history leaves it. */
-export function captureTurn(h: ReturnType<typeof running>, turn: string, texts: string[], o: { session?: string; endedAt?: number } = {}) {
+export function captureTurn(h: ReturnType<typeof running>, turn: string, texts: string[], o: { session?: string; endedAt?: number; team?: string } = {}) {
   const session = o.session ?? "sess-long";
   const endedAt = o.endedAt ?? T0 + 1000;
   const db = h.store.connection();
   db.prepare(
-    "INSERT INTO device_capture_turns (device_id, stream_id, turn_id, user_id, session_id, tool, end_seq, ended_at, complete, l0_done, timeline_done, resolved, team_id) VALUES ('dev-a', ?, ?, 'user-a', ?, 'claude', 1, ?, 1, 1, 1, 1, 'team-1')",
-  ).run(turn, turn, session, endedAt);
+    "INSERT INTO device_capture_turns (device_id, stream_id, turn_id, user_id, session_id, tool, end_seq, ended_at, complete, l0_done, timeline_done, resolved, team_id) VALUES ('dev-a', ?, ?, 'user-a', ?, 'claude', 1, ?, 1, 1, 1, 1, ?)",
+  ).run(turn, turn, session, endedAt, o.team ?? "team-1");
   const add = db.prepare("INSERT INTO device_capture_items (device_id, stream_id, turn_id, idx, item) VALUES ('dev-a', ?, ?, ?, ?)");
   db.exec("BEGIN");
   texts.forEach((text, i) => {

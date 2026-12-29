@@ -16,7 +16,7 @@ import { USER } from "./test-support.js";
 const JOB = "fix the failing build";
 
 type Running = ReturnType<typeof running>;
-const reader = (h: Running): SkillReader => ({ capture: h.store, store: new SkillSuggestionStore(h.store.connection()) });
+const reader = (h: Running): SkillReader => ({ capture: h.store, store: new SkillSuggestionStore(h.store.connection()), team: h.p.team });
 const read = (h: Running, team = "team-1", agent = "ag1") => readSkillSuggestions(reader(h), USER.userId, team, `sess-${agent}`);
 const oneEach = async (h: Running, agents: string[]) => {
   for (const agent of agents) await h.turns([[JOB, 10]], agent);

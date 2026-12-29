@@ -323,7 +323,9 @@ describe("on the gateway", () => {
       getDecisionProviderRuntime: async () => null,
       recordDecision: async () => {},
       disableDecisionProviderAfterAuthFailure: async () => {},
-      teamAnalysis: async () => ({ on: false, wasOn: () => false }),
+      teamAnalysis: async () => ({ on: true, wasOn: () => true }),
+      // Nothing is missing: what each model does when it is not set is what these tests read.
+      skillAnalysisModels: async () => ({}),
     };
     const gateway = { config: { memory: config, observability: {} }, logger, core, ensureMetadataService: async () => metadata } as unknown as {
       deviceCaptureStore: DeviceCaptureStore;
