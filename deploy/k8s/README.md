@@ -119,7 +119,7 @@ Core keeps the captured sessions in SQLite files in the metadata folder of the i
 
 ## Large requests are stored in pieces
 
-`CAPTURE_ROW_PIECES` of Core: `on` stores each new large request as a list of pieces, and each piece once for the whole file. A coding tool sends its whole conversation with every request, so this takes much less space. `off` (the default) stores each request whole. Core reads both forms in both cases.
+`CAPTURE_ROW_PIECES` of Core: `on` stores each new large request as a list of pieces, and each piece once for the whole file. A coding tool sends its whole conversation with every request, so this takes much less space. `off` (the default) stores each request whole. Core reads both forms in both cases. It is `on` in `memory-core.yaml`.
 
 - Turn it on only after a Core that knows the switch runs. An older Core cannot read the rows in pieces.
 - After it was on, do not run a Core image older than `caa6aed`: it cannot read the rows in pieces. Turn the switch `off` instead: new rows are whole again, and the rows in pieces stay readable.

@@ -52,6 +52,9 @@ spec:
             # New captured sessions go to sessions.db. After the start, Core only reads metadata.history.db. To go back,
             # set "off" and keep an image from 4f0cc42 or later: an older one does not know sessions.db.
             - { name: CAPTURE_SESSIONS_FILE, value: "on" }
+            # New large captured rows are stored in shared pieces. To go back, set "off": rows in pieces stay readable. Keep an
+            # image from caa6aed or later: an older one cannot read them.
+            - { name: CAPTURE_ROW_PIECES, value: "on" }
             # Replaces the 1536 MB of the image: captured turns can be hundreds of MB, and all agents need this process.
             - { name: NODE_OPTIONS, value: "--max-old-space-size=3072" }
             - name: TDAI_GATEWAY_API_KEY
