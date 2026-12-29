@@ -1,6 +1,7 @@
 /**
  * A keyword search is synchronous. The loop over the new memories gives the event
- * loop a turn before each search, without a change of what it finds or writes.
+ * loop a turn before each search and a pause after it, without a change of what it
+ * finds or writes.
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -63,6 +64,41 @@ describe("candidate searches of new memories", () => {
     }
     expect(events.filter((e) => e === "search")).toHaveLength(6);
     expect(events.join(" ")).not.toContain("search search");
+  });
+
+  it("pauses after a search for as long as it held the event loop, also between parallel tasks", async () => {
+    const spans: { start: number; end: number }[] = [];
+    const store = {
+      countL1: async () => 0,
+      isFtsAvailable: () => true,
+      searchL1Fts: () => {
+        const start = performance.now();
+        while (performance.now() - start < 50);
+        spans.push({ start, end: performance.now() });
+        return [];
+      },
+    } as unknown as IMemoryStore;
+    const memories = (task: string) => Array.from({ length: 3 }, (_, i) => ({ record_id: `${task}-${i}`, content: `memory number ${i}` })) as never;
+    await Promise.all(["a", "b"].map((t) => batchDedup({ memories: memories(t), config: {}, vectorStore: store })));
+    expect(spans).toHaveLength(6);
+    expect(Math.min(...spans.slice(1).map((s, i) => s.start - spans[i].end))).toBeGreaterThanOrEqual(40);
+  });
+
+  it("starts the search of another task while a search still waits for its reply", async () => {
+    const events: string[] = [];
+    const store = {
+      countL1: async () => 0,
+      isFtsAvailable: () => true,
+      searchL1Fts: async () => {
+        events.push("start");
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        events.push("reply");
+        return [];
+      },
+    } as unknown as IMemoryStore;
+    const memories = (task: string) => [{ record_id: task, content: "memory number one" }] as never;
+    await Promise.all(["a", "b"].map((t) => batchDedup({ memories: memories(t), config: {}, vectorStore: store })));
+    expect(events).toEqual(["start", "start", "reply", "reply"]);
   });
 
   it("gives each memory the candidates of its own search, in the order of the memories", async () => {
