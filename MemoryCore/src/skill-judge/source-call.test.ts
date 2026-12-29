@@ -57,7 +57,7 @@ const formats = Object.keys(REQUESTS) as Format[];
 describe("the request to a model source", () => {
   it.each(formats)("is exact for %s and gives the text of the answer", async (format) => {
     const fetchImpl = replying(REPLIES[format]);
-    await expect(call([format], fetchImpl)).resolves.toBe(ANSWER);
+    await expect(call([format], fetchImpl)).resolves.toMatchObject({ text: ANSWER });
     const { url, headers, body, init } = sent(fetchImpl);
     expect([url, headers, body]).toStrictEqual([REQUESTS[format].url, REQUESTS[format].headers, REQUESTS[format].body]);
     expect([init.method, init.redirect]).toEqual(["POST", "error"]);
@@ -96,8 +96,68 @@ describe("the request to a model source", () => {
     expect(timeout).toHaveBeenCalledWith(300_000);
   });
 
-  it("accepts the end line that a gateway adds after the JSON of openai-chat", async () => {
-    await expect(call(["openai-chat"], replying(`${JSON.stringify(REPLIES["openai-chat"])}\n\ndata: [DONE]\n\n`))).resolves.toBe(ANSWER);
+  it("stops after the limit that the caller gives", async () => {
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    await callSource({ source: source(["openai-chat"]), model: "model-a", level: "default", system: SYSTEM, user: USER, timeoutMs: 45_000 }, replying(REPLIES["openai-chat"]));
+    expect(timeout).toHaveBeenCalledWith(45_000);
+    timeout.mockRestore();
+  });
+
+  it.each(formats)("accepts the end line that a gateway adds after the JSON of %s", async (format) => {
+    const raw = `${JSON.stringify(REPLIES[format])}\ndata: [DONE]\n\n`;
+    await expect(call([format], replying(raw))).resolves.toMatchObject({ text: ANSWER });
+    await expect(call([format], replying(raw, 200, { "content-type": "text/event-stream" }))).resolves.toMatchObject({ text: ANSWER });
+  });
+
+  it.each(formats)("does not read a stream of %s", async (format) => {
+    const stream = `data: ${JSON.stringify(REPLIES[format])}\ndata: {}\ndata: [DONE]\n\n`;
+    await expect(call([format], replying(stream))).rejects.toMatchObject({ kind: "unparseable" });
+  });
+
+  it.each([
+    ["anthropic-messages", "max_tokens"],
+    ["openai-chat", "max_tokens"],
+    ["openai-responses", "max_output_tokens"],
+  ] as const)("sends the output limit of the caller to %s", async (format, field) => {
+    const fetchImpl = replying(REPLIES[format]);
+    await callSource({ source: source([format]), model: "model-a", level: "default", system: SYSTEM, user: USER, maxOutputTokens: 1234 }, fetchImpl);
+    expect(sent(fetchImpl).body).toStrictEqual({ ...REQUESTS[format].body, [field]: 1234 });
+  });
+
+  /** The usage of each format with all counts, and with what a reply can leave out. */
+  const USAGE = {
+    "anthropic-messages": { input_tokens: 100, cache_creation_input_tokens: 20, cache_read_input_tokens: 3, output_tokens: 50, output_tokens_details: { thinking_tokens: 40 } },
+    "openai-chat": { prompt_tokens: 123, prompt_tokens_details: { cached_tokens: 3 }, completion_tokens: 50, completion_tokens_details: { reasoning_tokens: 40 } },
+    "openai-responses": { input_tokens: 123, input_tokens_details: { cached_tokens: 3 }, output_tokens: 50, output_tokens_details: { reasoning_tokens: 40 } },
+  };
+
+  it.each(formats)("gives the token counts of %s", async (format) => {
+    await expect(call([format], replying({ ...REPLIES[format], usage: USAGE[format] }))).resolves.toStrictEqual({ text: ANSWER, tokens: { in: 123, out: 50, thinking: 40 } });
+  });
+
+  it.each([
+    ["anthropic-messages", undefined, {}],
+    ["anthropic-messages", { input_tokens: 7, cache_creation_input_tokens: null, output_tokens: "many" }, { in: 7 }],
+    ["anthropic-messages", { input_tokens: 7, cache_read_input_tokens: "many", output_tokens: 2 }, { out: 2 }],
+    ["openai-chat", null, {}],
+    ["openai-chat", { prompt_tokens: null, completion_tokens: 2, completion_tokens_details: null }, { out: 2 }],
+    ["openai-responses", "none", {}],
+    ["openai-responses", { input_tokens: 0, output_tokens: -1 }, { in: 0 }],
+  ] as const)("leaves out what %s does not report: %j", async (format, usage, tokens) => {
+    await expect(call([format], replying({ ...REPLIES[format], usage }))).resolves.toStrictEqual({ text: ANSWER, tokens });
+  });
+
+  it.each([
+    ["anthropic-messages", { stop_reason: "max_tokens", content: [] }],
+    ["openai-chat", { choices: [{ finish_reason: "length", message: { content: "" } }] }],
+    ["openai-responses", { status: "incomplete", incomplete_details: { reason: "max_output_tokens" }, output: [] }],
+  ] as const)("keeps the token counts of a cut answer of %s", async (format, reply) => {
+    await expect(call([format], replying({ ...reply, usage: USAGE[format] }))).rejects.toMatchObject({ kind: "cut", tokens: { in: 123, out: 50, thinking: 40 } });
+  });
+
+  it("keeps no token counts for another failure", async () => {
+    const reply = { stop_reason: "refusal", content: [], usage: USAGE["anthropic-messages"] };
+    await expect(call(["anthropic-messages"], replying(reply))).rejects.toMatchObject({ kind: "refusal", tokens: undefined });
   });
 });
 
@@ -108,7 +168,7 @@ beforeEach(() => {
 });
 
 /** The error of a call that fails, checked to hold nothing of the request, the answer, the address or the key. */
-async function failure(promise: Promise<string>) {
+async function failure(promise: Promise<unknown>) {
   const error = await promise.then(() => expect.unreachable("the call did not fail"), (e: unknown) => e as SourceCallError);
   expect(error).toBeInstanceOf(SourceCallError);
   const seen = `${error.message}\n${error.stack}\n${inspect(error, { depth: 9, showHidden: true })}\n${JSON.stringify(error)}`;
@@ -133,6 +193,44 @@ describe("a failed call", () => {
     ["a redirect that fetch gives back", 302, "", { location: "http://127.0.0.1/" }, "unknown", 0],
   ] as const)("names %s", async (_, status, body, headers, kind, waitMs) => {
     await expect(failure(call(["anthropic-messages"], replying(body, status, headers)))).resolves.toEqual([kind, status, waitMs]);
+  });
+
+  it.each([
+    ["a used-up credit", '{"error":{"message":"Your credit balance is too low"}}', "quota_exhausted"],
+    ["a refused key", '{"error":{"type":"authentication_error","message":"x"}}', "auth"],
+    ["an invalid x-api-key", '{"error":{"message":"invalid x-api-key"}}', "auth"],
+    ["an invalid api key", "Invalid API key", "auth"],
+    ["no such text", '{"error":{"message":"no capacity"}}', "overloaded"],
+  ])("names a 503 with %s", async (_name, body, kind) => {
+    await expect(call(["anthropic-messages"], replying(body, 503))).rejects.toMatchObject({ kind, status: 503 });
+  });
+
+  it.each([
+    [529, '{"error":{"message":"Your credit balance is too low"}}', "quota_exhausted"],
+    [529, '{"error":{"type":"authentication_error"}}', "auth"],
+    [529, '{"error":{"message":"busy"}}', "overloaded"],
+    [502, "insufficient_quota", "quota_exhausted"],
+    [502, "invalid api key", "auth"],
+    [502, "bad gateway", "server_error"],
+  ])("names a %i by its text %s", async (status, body, kind) => {
+    await expect(call(["openai-chat"], replying(body, status))).rejects.toMatchObject({ kind, status });
+  });
+
+  const REFUSED = `{"error":{"message":"output_config.effort: Input should be 'low', 'medium', 'high', 'xhigh' or 'max'"}}`;
+
+  it.each([
+    ["anthropic-messages", REFUSED],
+    ["openai-chat", '{"error":{"message":"Unsupported value for reasoning_effort"}}'],
+    ["openai-responses", '{"error":{"message":"Unsupported value","param":"reasoning.effort"}}'],
+  ])("names a refused level of %s", async (format, body) => {
+    await expect(call([format], replying(body, 400), { level: "max" })).rejects.toMatchObject({ kind: "level_refused", status: 400 });
+  });
+
+  it.each([
+    ["that names no level field", '{"error":{"message":"bad model"}}', "max"],
+    ["for a call without a level", REFUSED, "default"],
+  ])("keeps a 400 %s a bad request", async (_name, body, level) => {
+    await expect(call(["anthropic-messages"], replying(body, 400), { level })).rejects.toMatchObject({ kind: "bad_request" });
   });
 
   it("names a time limit", async () => {
@@ -223,7 +321,7 @@ describe("a failed call", () => {
     await expect(failure(call(["openai-chat"], fetchImpl))).resolves.toEqual(["timeout", 200, 0]);
   });
 
-  it.each([`<html>${ANSWER}</html>`, "null", `${JSON.stringify(REPLIES["anthropic-messages"])}\ndata: [DONE]`])("says that an answer which is not the JSON object is unparseable", async (body) => {
+  it.each([`<html>${ANSWER}</html>`, "null"])("says that an answer which is not the JSON object is unparseable", async (body) => {
     await expect(failure(call(["anthropic-messages"], replying(body)))).resolves.toEqual(["unparseable", 200, 0]);
   });
 });

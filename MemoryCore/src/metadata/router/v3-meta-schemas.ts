@@ -783,6 +783,16 @@ export const upstreamDecisionToggleSchema = z.object({
 });
 export const upstreamDecisionDeleteSchema = z.object({}).catchall(z.unknown());
 
+// ── Skill judge ──
+
+export const skillJudgeGetSchema = z.object({}).catchall(z.unknown());
+export const skillJudgeUpdateSchema = z.object({
+  source_group_id: z.string().min(1),
+  model: z.string().min(1),
+  thinking: z.string().min(1),
+});
+export const skillJudgeToggleSchema = z.object({ enabled: z.boolean() });
+
 // ── Langfuse connection of a team ──
 
 const teamLangfuseFields = { team_id: z.string().min(1), host: z.string(), public_key: z.string().min(1), secret_key: z.string().optional() };
@@ -891,6 +901,9 @@ export const V3_SCHEMAS = {
   "/v3/meta/instance-upstream/decision/update": upstreamDecisionUpdateSchema,
   "/v3/meta/instance-upstream/decision/toggle": upstreamDecisionToggleSchema,
   "/v3/meta/instance-upstream/decision/delete": upstreamDecisionDeleteSchema,
+  "/v3/meta/skill-judge/get": skillJudgeGetSchema,
+  "/v3/meta/skill-judge/update": skillJudgeUpdateSchema,
+  "/v3/meta/skill-judge/toggle": skillJudgeToggleSchema,
   "/v3/meta/instance-upstream/extraction/get": upstreamExtractionGetSchema,
   "/v3/meta/instance-upstream/extraction/create": upstreamExtractionCreateSchema,
   "/v3/meta/instance-upstream/extraction/update": upstreamExtractionUpdateSchema,

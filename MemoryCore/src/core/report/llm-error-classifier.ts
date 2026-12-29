@@ -137,7 +137,7 @@ function parseProviderBody(body: unknown): ProviderBody {
 
 const NETWORK_CODES = /\b(ECONNREFUSED|ENOTFOUND|ECONNRESET|ETIMEDOUT|EAI_AGAIN|EPIPE|EHOSTUNREACH|ENETUNREACH|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT)\b/i;
 const NETWORK_TEXT = /socket hang up|fetch failed|network error|other side closed|cannot connect to api|connection (?:closed|reset|refused)/i;
-const QUOTA_TEXT = /insufficient[_ ]quota|exceeded your current quota|billing|credit balance|out of credits?|credits? (?:are )?exhausted|quota (?:has been )?(?:exceeded|exhausted)|insufficient[_ ](?:balance|funds|credits?)|balance (?:is )?(?:insufficient|too low)|please recharge|payment required/i;
+export const QUOTA_TEXT = /insufficient[_ ]quota|exceeded your current quota|billing|credit balance|out of credits?|credits? (?:are )?exhausted|quota (?:has been )?(?:exceeded|exhausted)|insufficient[_ ](?:balance|funds|credits?)|balance (?:is )?(?:insufficient|too low)|please recharge|payment required/i;
 const CONTEXT_TEXT = /context[_ ]length|maximum context|context window|too many tokens|prompt is too long|reduce the length|maximum.{0,30}tokens/i;
 /** The output limit, not the context window, was too small or too large. */
 const OUTPUT_LIMIT_TEXT = /output tokens|max_tokens|max_completion_tokens|completion tokens/i;

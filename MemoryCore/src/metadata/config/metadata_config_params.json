@@ -60,6 +60,18 @@
           "allowed_scopes": ["global"]
         }
       ]
+    },
+    {
+      "module": "skill_judge",
+      "description": "Skill judge settings",
+      "params": [
+        {
+          "param_name": "setting",
+          "param_value": "{\"enabled\":false,\"source_group_id\":\"\",\"model\":\"claude-haiku-5-5\",\"thinking\":\"high\"}",
+          "description": "Source, model and thinking level of the skill judge, and its switch",
+          "allowed_scopes": ["global"]
+        }
+      ]
     }
   ]
 }
