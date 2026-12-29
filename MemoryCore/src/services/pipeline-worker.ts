@@ -20,6 +20,7 @@ import { serializeTraceContext } from "../core/report/trace-propagation.js";
 import { obsLogger } from "../core/report/obs-logger.js";
 import { l1RearmDelayMs } from "../core/record/l1-failure.js";
 import { maxProviderPauseRemainingMs } from "../core/report/provider-pause.js";
+import { L1_CATCH_UP_TRIGGER } from "./l1-catch-up.js";
 
 // ============================
 // Types
@@ -1240,6 +1241,15 @@ export class PipelineWorker {
       ? l1RearmDelayMs(cause)
       : undefined;
     if (retryAfterMs !== undefined) {
+      // The catch-up loop tries its session again after a longer wait; a timer would start a second retry cycle.
+      if (task.data?.triggeredBy === L1_CATCH_UP_TRIGGER) {
+        if (!(await this.ackTaskIfOwned(claimedTask))) {
+          this.noteOwnershipLost(claimedTask, "catch-up ACK");
+          return;
+        }
+        this.logger.warn(`${TAG} L1 catch-up failed, no retry timer: [${task.instanceId}/${task.sessionId}]: ${error}`);
+        return;
+      }
       await this.rearmFailedL1(claimedTask, error, retryCount, retryAfterMs);
       return;
     }

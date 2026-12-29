@@ -32,8 +32,8 @@ export class ProviderPausedError extends Error {
 }
 
 /**
- * Responses that mean "the provider cannot serve now". Only these start a
- * pause: providers send rate-limit reset headers on every response, so a
+ * Responses that mean "the provider cannot serve now". Only these, and 402,
+ * start a pause: providers send rate-limit reset headers on every response, so a
  * 400 for one bad input must not pause the model for all callers.
  */
 const PAUSE_STATUSES: ReadonlySet<number> = new Set([429, 503, 529]);
@@ -145,7 +145,7 @@ export function beginProviderCall(
 
 /**
  * Record the result of an allowed call. A success ends the pause. A failure
- * with a provider wait starts a new pause. A failed probe without a wait
+ * with a provider wait, or a 402, starts a new pause. A failed probe without a wait
  * pauses the model for PROBE_WAIT_MS, so the waiting callers do not all try.
  * Returns the new pause in ms, or 0.
  */
@@ -161,6 +161,10 @@ export function settleProviderCall(
     return 0;
   }
   if (result.resetMs > 0) return pauseProvider(baseUrl, model, result.resetMs, nowMs);
+  // 402 (no credit) is about payment, not about the input, and names no reset time.
+  if (result.httpStatus === 402 && !(result.probe && result.aborted)) {
+    return pauseProvider(baseUrl, model, MAX_PROVIDER_PAUSE_MS, nowMs);
+  }
   if (result.probe) {
     if (result.aborted) {
       const state = pauses.get(key);
