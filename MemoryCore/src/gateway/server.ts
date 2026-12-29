@@ -2219,6 +2219,7 @@ export class TdaiGateway {
         ["model", this.config.llm.model],
         ["maxTokens", this.config.llm.maxTokens],
         ["timeoutMs", this.config.llm.timeoutMs],
+        ["serviceTier", this.config.llm.serviceTier],
       ]),
     };
     if (body.config_override) {
@@ -2729,6 +2730,7 @@ export class TdaiGateway {
         model: effective.model ?? "default",
         timeoutMs: effective.timeoutMs ?? 120_000,
         stream: effective.stream ?? false,
+        serviceTier: effective.serviceTier,
       },
     });
     const cfg = this.core.getResolvedSkillConfig();

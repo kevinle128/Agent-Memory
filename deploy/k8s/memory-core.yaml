@@ -66,6 +66,9 @@ spec:
             # A combo of 9Router (dashboard, Combos): when one model fails, the router tries the next one. The order of the models
             # changes there without a restart of Core. The hub keeps MEMORY_LLM_MODEL of the Secret.
             - { name: TDAI_LLM_MODEL, value: memory-extract }
+            # Half price at OpenAI for slower answers. A call that OpenAI refuses for lack of room goes on to the next model of the
+            # combo. To go back, remove this.
+            - { name: TDAI_LLM_SERVICE_TIER, value: flex }
             # 9Router answers AntiGravity models with SSE even without "stream", so Core must stream.
             - { name: TDAI_LLM_STREAM, value: "true" }
             # Reasoning models need more than 4096 output tokens so L1/L3 JSON is not cut off.

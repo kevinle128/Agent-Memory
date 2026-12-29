@@ -265,6 +265,8 @@ export interface StandaloneLLMOverrideConfig {
    * 等待完整文本",给只接受流式的兼容后端做兼容层用。
    */
   stream?: boolean;
+  /** Sent as `service_tier` with every call. Unset: not sent. */
+  serviceTier?: string;
 }
 
 /** Context Offload settings — controls multi-layer context compression. */
@@ -768,6 +770,7 @@ export function parseConfig(raw: Record<string, unknown> | undefined): MemoryTda
         timeoutMs: num(llmGroup, "timeoutMs") ?? 120_000,
         provider,
         stream: bool(llmGroup, "stream") ?? false,
+        serviceTier: str(llmGroup, "serviceTier"),
         proxy: {
           // 默认 true：走 proxy 时用 memory 系统用户 key 作为 Authorization。
           useMemorySystemUserKey: bool(proxyGroup, "useMemorySystemUserKey") ?? true,

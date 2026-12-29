@@ -111,7 +111,13 @@ export interface StandaloneLLMConfig {
    * 透传给调用方,只是"以流式协议请求上游后等待完整文本"的兼容层。
    */
   stream?: boolean;
+  /** Sent as `service_tier` with every call, for example "flex" (half price at OpenAI, slower). Unset: not sent. */
+  serviceTier?: string;
 }
+
+/** The SDK drops "flex" for a model name that it does not know, and a router combo is such a name. */
+const fetchWithServiceTier = (tier: string): typeof fetch => (url, init) =>
+  fetch(url, { ...init, body: JSON.stringify({ ...JSON.parse(String(init?.body)), service_tier: tier }) });
 
 // ============================
 // Sandboxed tool execution helpers
@@ -311,6 +317,7 @@ export class StandaloneLLMRunner implements LLMRunner {
       baseURL: this.config.baseUrl,
       apiKey: this.config.apiKey,
       compatibility: "compatible",
+      ...(this.config.serviceTier ? { fetch: fetchWithServiceTier(this.config.serviceTier) } : {}),
     });
 
     // Select tools based on mode + storage

@@ -8,6 +8,7 @@ import { loadGatewayConfig } from "../config.js";
 const ENV_KEYS = [
   "TDAI_GATEWAY_CONFIG",
   "TDAI_LLM_STREAM",
+  "TDAI_LLM_SERVICE_TIER",
   "TDAI_LLM_BASE_URL",
   "TDAI_LLM_API_KEY",
   "TDAI_LLM_MODEL",
@@ -46,6 +47,16 @@ describe("top-level llm.stream is spliced onto memory.llm", () => {
     expect(loadGatewayConfig().memory.llm.stream).toBe(true);
     process.env.TDAI_LLM_STREAM = "false";
     expect(loadGatewayConfig().memory.llm.stream).toBe(false);
+  });
+
+  it("copies TDAI_LLM_SERVICE_TIER to both llm blocks and leaves it out when it is unset or empty", () => {
+    writeFileSync(file, JSON.stringify({ llm: { baseUrl: "http://llm.test/v1", apiKey: "k", model: "m" } }));
+    process.env.TDAI_LLM_SERVICE_TIER = "flex";
+    expect([loadGatewayConfig().llm.serviceTier, loadGatewayConfig().memory.llm.serviceTier]).toEqual(["flex", "flex"]);
+    process.env.TDAI_LLM_SERVICE_TIER = "";
+    expect(loadGatewayConfig().memory.llm.serviceTier).toBeUndefined();
+    delete process.env.TDAI_LLM_SERVICE_TIER;
+    expect(loadGatewayConfig().memory.llm.serviceTier).toBeUndefined();
   });
 
   it("leaves stream false when the variable is unset", () => {
