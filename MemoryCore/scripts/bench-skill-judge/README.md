@@ -20,7 +20,7 @@ bench inventory --data <sessions folder> --tasks <task label folder> --out <file
 bench packets --cases <file> --data <sessions folder> --tasks <task label folder> --out <case folder> [--ids <id,...>]
 
 # 3. Run one model over the case folder.
-bench run --model <id> --route claude-code --run 1 --out <run folder> [--cases <case folder>]
+bench run --model <id> --route claude-code --run 1 --out <run folder> [--cases <case folder>] [--prompt <file>]
 bench run --model jev-1.16.0 --route jev --base-url <url of the choice endpoint> --run 1 --out <run folder> [--cases <case folder>]
 
 # 4. Compare the two key models, score against the key, print the table.
@@ -109,6 +109,8 @@ One self-contained page in Vietnamese with counts, model names and case names on
 
 - The runner removes the proxy variables (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`, upper and lower case) before the first call, on both routes.
 - A new model is one argument: `--model <id>`.
+- `--prompt <file>` (routes `gateway` and `claude-code`; the route `jev` refuses it) sends that file as the system prompt in place of `prompt.md`. The run file records its hash, and a second `run` on the file needs the same prompt. `score` takes such a run; `compare` needs two runs of one prompt, and `key` refuses a run with another prompt than the frozen one.
+- `prompt-v3.3.md` is `prompt.md` with one more rule: a step that does not work as written is a break. `prompt.md` stays version 3.1, because the record of the benchmark names its hash.
 - `--effort <level>` sets the reasoning level. Without it, the request has no reasoning field. A run file holds one level: use another `--run` number or folder for another level.
 - `--parallel 1|2` (default 2).
 - `--max-tokens <n>` (routes `gateway` and `claude-code`) and `--timeout <seconds>` set another output limit and timeout for a call. The run file records both and `reasoning_effort`, and a second `run` on the file needs the same values. The reservation of a call follows the output limit.

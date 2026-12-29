@@ -30,6 +30,8 @@ export interface RunOptions {
   route: Route;
   /** A folder of packets with its manifest. */
   cases: string;
+  /** The file of the system prompt, in place of `prompt.md`. */
+  prompt?: string;
   out: string;
   run: number;
   parallel: number;
@@ -252,7 +254,8 @@ export async function runCases(o: RunOptions): Promise<RunFile> {
   if (o.limitOutput === false && o.budgetTokens !== undefined) throw new SafeError("--no-output-limit is outside the token limit: give a larger --max-tokens instead");
   if (o.pauseMs !== undefined && o.parallel > 1) throw new SafeError("--pause requires --parallel 1");
   if (o.maxTokens !== undefined && o.route === "jev") throw new SafeError("the jev route takes no output limit");
-  const system = readFileSync(PROMPT_FILE, "utf8");
+  if (o.prompt !== undefined && o.route === "jev") throw new SafeError("the jev route takes no prompt");
+  const system = readFileSync(o.prompt ?? PROMPT_FILE, "utf8");
   const manifest = readJson<Manifest>(join(o.cases, "manifest.json"));
   const packets = Object.entries(manifest.packets).map(([id, sha]) => {
     const text = readFileSync(join(o.cases, id, "packet.txt"), "utf8");

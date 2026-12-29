@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import { basename, delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
+import { sha256 } from "./packet.js";
 import { runCases, type RunOptions } from "./run.js";
 import { exampleCases, temp } from "./test-support.js";
 
@@ -158,6 +159,62 @@ describe("gateway runner", () => {
   });
 });
 
+describe("another prompt", () => {
+  const folder = fileURLToPath(new URL(".", import.meta.url));
+  const judge = readFileSync(new URL("./prompt.md", import.meta.url), "utf8");
+  const said = "Another judge prompt.\n";
+  const other = () => {
+    const path = join(temp(), "other.md");
+    writeFileSync(path, said);
+    return path;
+  };
+
+  it("sends the file of the prompt option, stores its hash, and refuses to go on with a run file of another prompt", async () => {
+    const { out: cases } = exampleCases();
+    const { requests, baseUrl } = await gateway();
+    const o = options(cases, baseUrl, { prompt: other() });
+    const run = await runCases(o);
+    expect(requests[0]!.body.messages[0]).toEqual({ role: "system", content: said });
+    expect(run.promptSha256).toBe(sha256(said));
+    await expect(runCases({ ...o, prompt: undefined })).rejects.toThrow("another prompt");
+    expect(requests).toHaveLength(4);
+  });
+
+  it("gives the file of the prompt option to claude as the system prompt", async () => {
+    const { out: cases } = exampleCases();
+    const claude = fakeClaude({ is_error: false, result: reply });
+    await runCases(options(cases, "", { route: "claude-code", claudeBin: claude.path, gateway: undefined, prompt: other() }));
+    const { argv } = claude.seen();
+    expect(argv[argv.indexOf("--system-prompt") + 1]).toBe(said);
+  });
+
+  it("sends prompt.md and stores its hash without the prompt option", async () => {
+    const { out: cases } = exampleCases();
+    const { requests, baseUrl } = await gateway();
+    const run = await runCases(options(cases, baseUrl));
+    expect(requests[0]!.body.messages[0]).toEqual({ role: "system", content: judge });
+    expect(run.promptSha256).toBe(sha256(judge));
+  });
+
+  it("takes --prompt on the command line", async () => {
+    const { out: cases } = exampleCases();
+    const { requests, baseUrl } = await gateway();
+    const args = ["cli.ts", "run", "--model", "cx/model-a", "--route", "gateway", "--base-url", baseUrl, "--run", "1", "--cases", cases, "--out", temp(), "--prompt", other()];
+    const code = await new Promise((done) => execFile(process.execPath, ["--import", "tsx", ...args], { cwd: folder, env: { PATH: process.env.PATH, NINEROUTER_API_KEY: "key-for-test" } }, (error) => done(error?.code ?? 0)));
+    expect(code).toBe(0);
+    expect(requests[0]!.body.messages[0].content).toBe(said);
+  });
+
+  // Version 3.3 adds one rule. Without it and the version line, the judge is asked what version 3.1 asks.
+  it("has in prompt-v3.3.md the text of prompt.md with its own version line and one rule more", () => {
+    const ruled = readFileSync(new URL("./prompt-v3.3.md", import.meta.url), "utf8");
+    const rule = 'A step of the skill that does not work as written counts as a break: answer "broken", also when the agent found another way and finished the task. The note then says that the text of the skill is out of date.\n\n';
+    const answerPart = judge.indexOf("Answer with one JSON object");
+    expect(answerPart).toBeGreaterThan(0);
+    expect(ruled).toBe((judge.slice(0, answerPart) + rule + judge.slice(answerPart)).replace("version 3.1", "version 3.3"));
+  });
+});
+
 describe("proxy variables", () => {
   it("removes them from the runner before a gateway call", async () => {
     const { out: cases } = exampleCases();
@@ -255,6 +312,11 @@ describe("another output limit and timeout", () => {
   it("takes no output limit on the jev route", async () => {
     const { out: cases } = exampleCases();
     await expect(runCases(options(cases, "", { route: "jev", model: "jev-1.16.0", maxTokens: 16_000 }))).rejects.toThrow("no output limit");
+  });
+
+  it("takes no prompt on the jev route", async () => {
+    const { out: cases } = exampleCases();
+    await expect(runCases(options(cases, "", { route: "jev", model: "jev-1.16.0", prompt: "no-such-prompt.md" }))).rejects.toThrow("the jev route takes no prompt");
   });
 
   it("takes --max-tokens, --timeout in seconds and --effort on the command line", async () => {

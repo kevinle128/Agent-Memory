@@ -156,6 +156,12 @@ describe("score", () => {
     expect(renderTable(out)).toContain("4000 / 400 / -");
   });
 
+  it("counts a run with another prompt", () => {
+    const { cases, key, a } = fixtures();
+    const [run] = scoreRuns({ key, runs: [{ ...a, promptSha256: "another" }], cases, prices: {} }).runs;
+    expect([run!.goal, run!.follow, run!.step]).toEqual([{ right: 3, n: 4 }, { right: 3, n: 4 }, { right: 1, n: 2 }]);
+  });
+
   it("refuses a run of another case set", () => {
     const { cases, key, a } = fixtures();
     expect(() => scoreRuns({ key, runs: [{ ...a, caseSetSha256: "q" }], cases, prices: {} })).toThrow("case set");
