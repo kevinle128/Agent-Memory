@@ -1,0 +1,21 @@
+{
+  "id": "c9176143cbd",
+  "lines": {
+    "t1": "s0.0",
+    "t2": "s1.0",
+    "t3": "s2.0"
+  },
+  "items": {
+    "s0.0": "user_message",
+    "s1.0": "user_message",
+    "s2.0": "assistant_message"
+  },
+  "bodies": [
+    "s1.0"
+  ],
+  "steps": [
+    "S1",
+    "S2"
+  ],
+  "masked": 0
+}

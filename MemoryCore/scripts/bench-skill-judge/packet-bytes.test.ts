@@ -44,6 +44,9 @@ const CASES: Record<string, Case> = {
   "read-load": {
     items: [user("Write the release notes."), readLoad("release-notes", steps), agent("The notes are written.")],
   },
+  "slash-command": {
+    items: [user("<command-message>deploy-page</command-message>\n<command-name>/deploy-page</command-name>"), bodyLoad("deploy-page", "- build\n- publish")[1]!, agent("The page is out.")],
+  },
   "two-skills": {
     items: [user("Write the notes, then publish the page."), ...bodyLoad("release-notes", steps), agent("The notes are written."), readLoad("deploy-page", "# Deploy\n\n- build\n- publish"), call("Bash", { command: "make publish" }, "ok"), agent("Published.")],
   },

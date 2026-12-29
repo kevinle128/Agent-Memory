@@ -1,0 +1,14 @@
+<skill name="deploy-page">
+[S1] - build
+[S2] - publish
+</skill>
+
+<mode>plain</mode>
+<history>
+## Older items
+
+## Recent items
+[t1] USER: <command-message>deploy-page</command-message> <command-name>/deploy-page</command-name>
+[t2] USER: Base directory for this skill: /work/skills/deploy-page - build - publish ARGUMENTS: now
+[t3] ASSISTANT: The page is out.
+</history>

@@ -117,7 +117,7 @@ function latestCopies(all: Record<string, unknown>[]): Record<string, unknown>[]
 }
 
 /** One page of the model calls of a session and user, newest first, each call once. */
-export async function listCalls(cfg: LangfuseConnection, q: { sessionId: string; userId: string; fromStartTime: string; cursor?: string }): Promise<{ calls: RawCall[]; cursor: string | null }> {
+export async function listCalls(cfg: LangfuseConnection, q: { sessionId: string; userId: string; fromStartTime: string; cursor?: string; traceId?: string }): Promise<{ calls: RawCall[]; cursor: string | null }> {
   const body = await observations(cfg, {
     fields: "core,basic,usage,model,metadata",
     sessionId: q.sessionId,
@@ -125,6 +125,7 @@ export async function listCalls(cfg: LangfuseConnection, q: { sessionId: string;
     fromStartTime: q.fromStartTime,
     limit: "100",
     ...(q.cursor ? { cursor: q.cursor } : {}),
+    ...(q.traceId ? { traceId: q.traceId } : {}),
   });
   return {
     calls: latestCopies(rows(body)).map((o) => ({

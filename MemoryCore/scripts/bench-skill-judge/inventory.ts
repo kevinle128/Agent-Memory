@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { SKILL_BODY_PREFIX } from "../../src/device-capture/l0-extract.js";
 import { detectSkillLoads, type SkillBodyPart, type SkillLoad } from "../../src/device-capture/skill-loads.js";
 import type { TimelineItem, TimelineTool } from "../../src/device-capture/timeline.js";
+import { readText } from "../../src/skill-judge/packet.js";
 import { historyLines } from "../../src/skill-suggestions/split.js";
 import type { SessionItem } from "../../src/skill-suggestions/worker.js";
 
@@ -97,9 +98,7 @@ function skillText(load: SkillLoad, items: readonly Item[], at: number): string 
   const item = asCoreItem(items[at]!);
   if (load.how !== "read" || item.type !== "tool_call") return "";
   const result = item.result ?? "";
-  // shortcut: a shell read keeps the header of its tool output, so its length is an upper bound.
-  if (item.name !== "Read" && item.name !== "read_file") return result.trim();
-  return result.replace(/^Showing lines .*\n/, "").replace(/^\s*\d+(\t|→|: )/gm, "").trim();
+  return readText(item.name, result);
 }
 
 /** `detectSkillLoads` for each turn, as Core calls it: a write in a later turn does not mark an earlier load. */

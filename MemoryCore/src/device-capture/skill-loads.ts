@@ -5,7 +5,7 @@
 
 import { createHash } from "node:crypto";
 import { SKILL_BODY_PREFIX } from "./l0-extract.js";
-import { asRecord, str } from "./parse.js";
+import { asArray, asRecord, str } from "./parse.js";
 import type { TimelineItem, TimelineTool, ToolCallItem } from "./timeline.js";
 
 export type SkillLoadHow = "body" | "skill_call" | "read";
@@ -38,6 +38,31 @@ export interface SkillBodyPart {
 }
 
 export const skillTextSha = (text: string): string => createHash("sha256").update(text).digest("hex");
+
+/** The skill body parts in the new part of a Claude request: what follows its last assistant message. */
+export function skillBodyParts(messages: unknown[]): Omit<SkillBodyPart, "seq" | "ts">[] {
+  const from = messages.findLastIndex((m) => asRecord(m).role === "assistant") + 1;
+  const parts: Omit<SkillBodyPart, "seq" | "ts">[] = [];
+  const resultIds: string[] = [];
+  messages.slice(from).forEach((m, i) => {
+    if (asRecord(m).role !== "user") return;
+    asArray(asRecord(m).content).map(asRecord).forEach((b, k) => {
+      if (b.type === "tool_result") resultIds.push(str(b.tool_use_id));
+      const text = b.type === "text" ? str(b.text).trimStart() : "";
+      if (text.startsWith(SKILL_BODY_PREFIX)) parts.push({ at: `${from + i}.${k}`, text, resultIds: [...resultIds] });
+    });
+  });
+  return parts;
+}
+
+/** The text of a skill in its body part: what is under the first line, without what the user typed after a slash command. */
+export function skillBodyText(part: string): string {
+  const end = part.indexOf("\n");
+  const rest = end < 0 ? "" : part.slice(end);
+  // What the user typed after a slash command is added under the body and is not part of it.
+  const args = rest.lastIndexOf("\n\nARGUMENTS: ");
+  return (args < 0 ? rest : rest.slice(0, args)).trim();
+}
 
 type Found = Omit<SkillLoad, "edited">;
 
@@ -74,9 +99,6 @@ function claudeLoads(items: TimelineItem[], bodies: SkillBodyPart[]): Found[] {
     const end = part.text.indexOf("\n");
     const dir = part.text.slice(SKILL_BODY_PREFIX.length, end < 0 ? undefined : end).trim().replace(/[\\/]+$/, "");
     if (!dir) continue;
-    const rest = end < 0 ? "" : part.text.slice(end);
-    // What the user typed after a slash command is added under the body and is not part of it.
-    const args = rest.lastIndexOf("\n\nARGUMENTS: ");
     const path = `${dir}/SKILL.md`;
     const name = folderOf(path);
     // A plugin skill is called as `plugin:skill`; its folder is `skill`, and some are named `plugin-skill`.
@@ -89,7 +111,7 @@ function claudeLoads(items: TimelineItem[], bodies: SkillBodyPart[]): Found[] {
       perSeq.set(part.seq, n + 1);
       itemKey = `s${part.seq}.${n}`;
     }
-    out.push({ itemKey: itemKey!, callId: call?.call_id ?? null, how: "body", name, path, partial: false, sha256: skillTextSha((args < 0 ? rest : rest.slice(0, args)).trim()), ts: part.ts });
+    out.push({ itemKey: itemKey!, callId: call?.call_id ?? null, how: "body", name, path, partial: false, sha256: skillTextSha(skillBodyText(part.text)), ts: part.ts });
   }
   for (const c of skillCalls) {
     const name = str(asRecord(c.args).skill);

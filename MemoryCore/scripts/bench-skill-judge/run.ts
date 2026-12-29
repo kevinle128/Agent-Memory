@@ -201,6 +201,8 @@ export function callClaude(o: RunOptions, system: string, user: string, timeoutM
   if (o.limitOutput !== false) env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = String(o.maxTokens ?? MAX_TOKENS);
   // An advisor tool from the settings of the machine stays on with --tools "" and --safe-mode: it sends the packet again.
   env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL = "1";
+  // The packet is sent as plain text.
+  env.CLAUDE_CODE_DISABLE_ATTACHMENTS = "1";
   return new Promise((done) => {
     const child = execFile(o.claudeBin!, claudeArgs(o, system), { cwd, env, timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 32_000_000 }, (error, stdout) => {
       rmSync(cwd, { recursive: true, force: true });

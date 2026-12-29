@@ -569,6 +569,13 @@ describe("claude-code runner", () => {
     options(cases, "", { route: "claude-code", claudeBin: fakeClaude(...results).path, gateway: undefined });
   const errors = (run: { cases: Record<string, { error: string | null }> }) => Object.values(run.cases).map((r) => r.error);
 
+  it("tells the program to send the packet as plain text", async () => {
+    const { out: cases } = exampleCases();
+    const claude = fakeClaude({ is_error: false, result: reply, modelUsage });
+    await runCases(options(cases, "", { route: "claude-code", model: "model-main", claudeBin: claude.path, gateway: undefined }));
+    expect(claude.seen().env.CLAUDE_CODE_DISABLE_ATTACHMENTS).toBe("1");
+  });
+
   it("runs the program with tools off, the packet on stdin, and no proxy or API variable", async () => {
     const { out: cases } = exampleCases();
     const claude = fakeClaude({ is_error: false, result: reply, modelUsage });
