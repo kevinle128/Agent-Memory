@@ -126,6 +126,10 @@ export const META_ACTIONS = [
   'instance-upstream/decision/update',
   'instance-upstream/decision/toggle',
   'instance-upstream/decision/delete',
+  // The model that judges skill uses. System Admin only; `update` makes one test call.
+  'skill-judge/get',
+  'skill-judge/update',
+  'skill-judge/toggle',
   // Which model sources each client uses. `list` is open to any signed-in user, `update` needs System Admin.
   'instance-upstream/client-sources/list',
   'instance-upstream/client-sources/update',
