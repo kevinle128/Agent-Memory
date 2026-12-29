@@ -1,0 +1,15 @@
+<skill name="deploy-page">
+[S1] Just build the page.
+Then publish it. 🚀
+</skill>
+
+<mode>plain</mode>
+<history>
+## Older items
+
+## Recent items
+[t1] USER: Ship it.
+[t2] TOOL: Skill(deploy-page)
+[t3] USER: Base directory for this skill: /work/skills/deploy-page Just build the page. Then publish it. 🚀 ARGUMENTS: now
+[t4] ASSISTANT: The page is out.
+</history>

@@ -1,0 +1,34 @@
+{
+  "id": "c0bd6247681",
+  "lines": {
+    "t1": "s0.0",
+    "t2": "s1.0",
+    "t3": "s2.0",
+    "t4": "s3.0",
+    "t5": "s4.0",
+    "t6": "s5.0",
+    "t7": "s6.0"
+  },
+  "items": {
+    "s0.0": "user_message",
+    "s1.0": "tool_call",
+    "s2.0": "user_message",
+    "s3.0": "assistant_message",
+    "s4.0": "tool_call",
+    "s5.0": "tool_call",
+    "s6.0": "assistant_message"
+  },
+  "bodies": [
+    "s2.0"
+  ],
+  "steps": [
+    "S1",
+    "S2",
+    "S3",
+    "S4",
+    "S5",
+    "S6",
+    "S7"
+  ],
+  "masked": 0
+}

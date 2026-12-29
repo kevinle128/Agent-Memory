@@ -207,7 +207,7 @@ describe("another prompt", () => {
 
   // Version 3.3 adds one rule. Without it and the version line, the judge is asked what version 3.1 asks.
   it("has in prompt-v3.3.md the text of prompt.md with its own version line and one rule more", () => {
-    const ruled = readFileSync(new URL("./prompt-v3.3.md", import.meta.url), "utf8");
+    const ruled = readFileSync(new URL("../../src/skill-judge/prompt-v3.3.md", import.meta.url), "utf8");
     const rule = 'A step of the skill that does not work as written counts as a break: answer "broken", also when the agent found another way and finished the task. The note then says that the text of the skill is out of date.\n\n';
     const answerPart = judge.indexOf("Answer with one JSON object");
     expect(answerPart).toBeGreaterThan(0);

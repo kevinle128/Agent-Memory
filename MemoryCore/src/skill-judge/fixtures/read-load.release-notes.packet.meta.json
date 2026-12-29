@@ -1,0 +1,24 @@
+{
+  "id": "c0bd6247681",
+  "lines": {
+    "t1": "s0.0",
+    "t2": "s1.0",
+    "t3": "s2.0"
+  },
+  "items": {
+    "s0.0": "user_message",
+    "s1.0": "tool_call",
+    "s2.0": "assistant_message"
+  },
+  "bodies": [],
+  "steps": [
+    "S1",
+    "S2",
+    "S3",
+    "S4",
+    "S5",
+    "S6",
+    "S7"
+  ],
+  "masked": 0
+}
