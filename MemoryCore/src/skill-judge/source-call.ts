@@ -1,6 +1,6 @@
 /** One text answer of a model of a model source. The request and the answer hold a conversation: no error or log quotes them. */
 
-import { classifyLlmError, QUOTA_TEXT, type LlmErrorKind } from "../core/report/llm-error-classifier.js";
+import { classifyLlmError, QUOTA_TEXT, REFUSED_KEY_TEXT, type LlmErrorKind } from "../core/report/llm-error-classifier.js";
 import { quotaWaitMs } from "../skill-suggestions/model.js";
 import { parseFetchableBaseUrl, type ApiSourceInput } from "../subscription-pool/model-catalog.js";
 import type { SubscriptionFetch } from "../subscription-pool/providers/types.js";
@@ -26,7 +26,6 @@ export function sourceLevels(sourceFormats: string[]): string[] {
 
 export type SourceCallKind = LlmErrorKind | "cut" | "refusal" | "level_refused";
 
-const KEY_REFUSED_TEXT = /authentication_error|invalid x-api-key|invalid api key/i;
 /** The request field of the level in one of the three formats. */
 const LEVEL_FIELD_TEXT = /output_config\.effort|reasoning_effort|reasoning\.effort/;
 
@@ -151,7 +150,7 @@ function parseReply(format: Format, raw: string, status: number): SourceAnswer {
 /** The kind that only the text of the reply tells; a router answers a 5xx for a spent credit and a refused key too. */
 function namedByBody(status: number, body: string, level: string): SourceCallKind | undefined {
   if (status >= 500 && QUOTA_TEXT.test(body)) return "quota_exhausted";
-  if (status >= 500 && KEY_REFUSED_TEXT.test(body)) return "auth";
+  if (status >= 500 && REFUSED_KEY_TEXT.test(body)) return "auth";
   if (status === 400 && level !== "default" && LEVEL_FIELD_TEXT.test(body)) return "level_refused";
 }
 

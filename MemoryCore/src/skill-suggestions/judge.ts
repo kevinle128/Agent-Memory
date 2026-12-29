@@ -1,11 +1,11 @@
 /**
- * Yes/no questions to the decision provider. A provider that is missing, turned off or out of quota makes the task wait; any
- * other failure is a failed try. Only fixed codes leave this module.
+ * Yes/no questions to the decision provider. A provider that is missing, refused, out of quota or gives no good answer makes
+ * the task wait; any other failure is a failed try. Only fixed codes leave this module.
  */
 
 import { runDecision, type RunDecisionDeps } from "../core/decision/decision-runner.js";
 import { parseRetryAfterMs } from "../core/report/llm-error-classifier.js";
-import { CallError, WaitError } from "./model.js";
+import { CallError, DownError, WaitError } from "./model.js";
 
 export interface Question {
   id: string;
@@ -39,8 +39,12 @@ export function judgeWith(deps: RunDecisionDeps, asked: (model: string) => void)
     const failed = run.results.find((r) => r.status !== "ok");
     if (failed) {
       const reason = failed.errorReason ?? "judge_failed";
-      if (reason === "http_429" || reason === "http_402") throw new WaitError("provider_quota", "judge", "jev", waitMs, Number(reason.slice(5)));
-      if (UNUSABLE.has(reason)) throw new WaitError("provider_missing", "judge", "jev");
+      const status = Number(/^http_(\d+)$/.exec(reason)?.[1]) || undefined;
+      if (status === 429 || status === 402) throw new WaitError("provider_quota", "judge", "jev", waitMs, status);
+      if (UNUSABLE.has(reason)) throw new WaitError("provider_missing", "judge", "jev", waitMs, status);
+      if (status === 404) throw new WaitError(reason, "judge", "jev", waitMs);
+      // The client gives one reason for a timeout and for no network.
+      if (reason === "fetch_failed" || (status ?? 0) >= 500) throw new DownError(reason, "judge", "jev", waitMs);
       throw new CallError(reason, "judge", "jev");
     }
     return run.results.map((r) => r.probability!);

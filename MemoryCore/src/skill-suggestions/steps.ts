@@ -3,17 +3,17 @@
  * each task as far as it goes: size, summary, similar tasks, the check of each pair, its group, and the skill check of the
  * group. Each step writes its record before the next one starts, so a run that was cut off goes on from there.
  *
- * A step that has to wait for a provider stops its task only. The other tasks go on, that provider gets no further call in the
- * run, and the run ends as waiting.
+ * A step that has to wait for a provider stops its task only. The other tasks go on, that provider gets no further call until
+ * its next test, and the run ends as waiting.
  */
 
 import { createHash } from "node:crypto";
 import type { RunDecisionDeps } from "../core/decision/decision-runner.js";
 import type { CatalogEntry } from "./catalog.js";
 import { checkGroup } from "./check.js";
-import { findSimilar, groupTask, judgeCandidates, namesSomething, PAIR_QUESTION, type Embedder } from "./compare.js";
+import { embed, findSimilar, groupTask, judgeCandidates, namesSomething, PAIR_QUESTION, type Embedder } from "./compare.js";
 import { judgeWith, type Judge } from "./judge.js";
-import { failureReason, WaitError, type Model } from "./model.js";
+import { ask, CallError, failureReason, providerGuard, WaitError, type Guard, type Model, type Provider } from "./model.js";
 import { childAgents } from "./parent-links.js";
 import { NAME_PROMPT, SPLIT_PROMPT, SUMMARY_PROMPT } from "./prompts.js";
 import { historyLines, runsOf, splitHistory, type Line, type Split } from "./split.js";
@@ -32,8 +32,11 @@ const SETTLED = new Set(["passed", "stopped", "failed"]);
 
 const version = (prompt: string) => createHash("sha256").update(prompt).digest("hex").slice(0, 12);
 const PAIR_VERSION = version(PAIR_QUESTION(0));
+const SPLIT_VERSION = version(SPLIT_PROMPT);
 
 const key = (line: Line) => line.item.key;
+/** The item keys and the text of a history: a split is kept for this history only. */
+const digestOf = (lines: readonly Line[]) => createHash("sha256").update(JSON.stringify(lines.map((l) => [key(l), l.text]))).digest("hex");
 
 export interface StepDeps {
   store: SkillSuggestionStore;
@@ -72,27 +75,44 @@ function linesOf(task: Task, lines: readonly Line[]): Line[] {
   return task.itemRanges.flatMap(([a, b]) => lines.slice(at.get(a) ?? lines.length, (at.get(b) ?? -1) + 1));
 }
 
-/** One run of one session: the providers that asked it to wait, and the steps of its tasks. */
+/** The models that the calls of now go to. A name that cannot be read is null: it counts as not changed. */
+export async function currentModels(deps: Pick<StepDeps, "model" | "embedding" | "decision">): Promise<Record<Provider, string | null>> {
+  const name = async (read: () => Promise<string | undefined>) => read().then((n) => n || null, () => null);
+  return {
+    model: await name(async () => deps.model().llm?.modelName),
+    jev: await name(async () => (await deps.decision.loadConfig())?.model),
+    embedding: await name(async () => (await deps.embedding())?.model),
+  };
+}
+
+/** One run of one session: the guard of its calls, and the steps of its tasks. */
 class Run {
-  private readonly blocked = new Map<string, WaitError>();
+  private readonly guard: Guard;
   private readonly judge: Judge;
   private judgeModel = "";
+  teamId = "";
+  private readonly kept = () => void this.deps.store.progress(this.session, this.teamId);
 
   constructor(private readonly deps: StepDeps, private readonly session: DueSession) {
     const judge = judgeWith(deps.decision, (model) => (this.judgeModel = model));
-    this.judge = (...args) => this.from("jev", () => judge(...args));
+    // The model of a test call is not the model of a step.
+    const ping = judgeWith(deps.decision, () => {});
+    this.guard = providerGuard({
+      store: deps.store,
+      session,
+      teamId: () => this.teamId,
+      now: deps.now,
+      test: {
+        model: () => ask(deps.model(), "test", { prompt: "answer OK", timeoutMs: 45_000 }),
+        jev: () => ping("skill-suggestion-test/v1", { text: "OK" }, [{ id: "test", instructions: "Is 2 greater than 1?", evidence: {} }]),
+        embedding: () => embed(deps.embedding, ["ok"]),
+      },
+    });
+    this.judge = (...args) => this.guard("judge", () => judge(...args));
   }
 
-  /** A provider that asked to wait is not called again in this run. */
-  private async from<T>(provider: string, call: () => Promise<T>): Promise<T> {
-    const held = this.blocked.get(provider);
-    if (held) throw held;
-    try {
-      return await call();
-    } catch (e) {
-      if (e instanceof WaitError) this.blocked.set(e.provider, e);
-      throw e;
-    }
+  model(): Model {
+    return { ...this.deps.model(), guard: this.guard };
   }
 
   record(status: StepRecord["status"], reason: string, model = "", prompt = ""): StepRecord {
@@ -102,6 +122,7 @@ class Run {
   async task(teamId: string, taskId: string, lines: readonly Line[]): Promise<void> {
     const { store } = this.deps;
     const { session } = this;
+    this.teamId = teamId;
     const read = () => store.tasks(teamId, session.userId, session.sessionId).find((t) => t.taskId === taskId);
     let task = read()!;
     const settled = (step: number) => SETTLED.has(task.steps.get(step)?.status ?? "");
@@ -119,12 +140,13 @@ class Run {
 
       step = SUMMARY;
       if (!settled(SUMMARY)) {
-        const model = this.deps.model();
+        const model = this.model();
         by = { model: model.llm?.modelName ?? "", prompt: SUMMARY_PROMPT };
-        const out = await this.from(model.provider, () => summarizeTask(model, own, session.current));
+        const out = await summarizeTask(model, own, session.current);
         if (!out || !session.current()) return;
         const named = out.names.length > 0;
         store.recordSummary(taskId, out.summary, out.tries, this.record(named ? "stopped" : "passed", named ? "internal_name" : "", by.model, by.prompt));
+        this.kept();
         task = read()!;
       }
       if (task.steps.get(SUMMARY)!.status !== "passed") return;
@@ -137,14 +159,10 @@ class Run {
           store.recordStep(taskId, SIMILAR, this.record("stopped", "internal_name"));
           return;
         }
-        let model = "";
-        const embedding = async () => {
-          const embedder = await this.deps.embedding();
-          model = embedder?.model ?? "";
-          return embedder;
-        };
-        await this.from("embedding", () => findSimilar(store, embedding, ref(), (status, reason) => this.record(status, reason, model), session.current));
+        const call = (texts: string[]) => this.guard("embed", () => embed(this.deps.embedding, texts));
+        await findSimilar(store, call, ref(), (status, reason, model) => this.record(status, reason, model), session.current);
         if (!session.current()) return;
+        this.kept();
         task = read()!;
       }
       if (task.steps.get(SIMILAR)?.status !== "passed") return;
@@ -155,7 +173,7 @@ class Run {
       // A step that waited is settled here, also when other sessions answered its pairs and checked its group meanwhile.
       if (![JUDGE, GROUP, CHECK].every(settled)) {
         const pair = () => ({ ...this.record("passed", "", this.judgeModel), promptVersion: PAIR_VERSION });
-        await judgeCandidates(store, this.judge, ref(), pair, session.current);
+        await judgeCandidates(store, this.judge, ref(), pair, session.current, this.kept);
         if (!session.current()) return;
         // The step ends here even when no candidate is left to ask about.
         const yes = !!read()!.steps.get(JUDGE)?.data?.answers?.some((a) => a.probability >= SAME_KIND);
@@ -163,7 +181,7 @@ class Run {
         if (!yes) return;
 
         step = GROUP;
-        await groupTask(store, this.judge, ref(), pair, session.current, this.deps.now);
+        await groupTask(store, this.judge, ref(), pair, session.current, this.deps.now, this.kept);
         if (!session.current()) return;
       }
 
@@ -172,13 +190,14 @@ class Run {
       // A group is checked again while one of its tasks has no result: a task can join after the check.
       const group = store.groupOf(taskId);
       if (!group || store.members(group).every((m) => SETTLED.has(store.step(m.taskId, CHECK)?.status ?? ""))) return;
-      const model = this.deps.model();
+      const model = this.model();
       by.model = model.llm?.modelName ?? "";
-      const record = (status: "passed" | "stopped", reason: string) => this.record(status, reason, by.model, NAME_PROMPT);
-      const deps = { store, model, judge: this.judge, catalog: this.deps.catalog, record };
-      await this.from(model.provider, () => checkGroup(deps, group, teamId, session.current));
+      const record = (status: "passed" | "stopped" | "waiting", reason: string) => this.record(status, reason, by.model, NAME_PROMPT);
+      const deps = { store, model, judge: this.judge, catalog: this.deps.catalog, record, taskId, kept: this.kept };
+      await checkGroup(deps, group, teamId, session.current);
     } catch (e) {
-      const status = session.lastTry && !(e instanceof WaitError) ? "failed" : "waiting";
+      const ends = !(e instanceof WaitError) && ((e instanceof CallError && e.final) || session.lastTry());
+      const status = ends ? "failed" : "waiting";
       const model = step === JUDGE || step === GROUP ? this.judgeModel : by.model;
       if (session.current()) store.recordStep(taskId, step, this.record(status, failureReason(e), model, by.prompt));
       throw e;
@@ -199,13 +218,19 @@ export function skillSuggestionSteps(deps: StepDeps): (session: DueSession) => P
     const splits: { teamId: string; tasks: NewTask[] }[] = [];
     for (const { teamId, lines } of teams) {
       if (!session.current()) return;
-      if (!session.fresh && store.tasks(teamId, userId, sessionId).length) continue;
-      const model = deps.model();
-      const split = await splitHistory(model, lines, session.current);
+      const splitBefore = !session.fresh && store.taskCount(teamId, userId, sessionId) > 0;
+      const work = store.openWork(session, teamId, digestOf(lines), SPLIT_VERSION, splitBefore);
+      if (work.stored) continue;
+      run.teamId = teamId;
+      const model = run.model();
+      const split = await splitHistory(model, lines, session.current, {
+        get: (index) => work.windows[index] ?? undefined,
+        put: (index, window) => store.keepWindow(session, teamId, SPLIT_VERSION, index, window),
+      });
       if (!split || !session.current()) return;
       splits.push({ teamId, tasks: newTasks(split, lines, run.record("passed", "", model.llm?.modelName ?? "", SPLIT_PROMPT)) });
     }
-    if (splits.length && !store.storeSplits(session, splits, deps.now())) return;
+    if ((splits.length || session.fresh) && !store.storeSplits(session, splits, deps.now())) return;
 
     let wait: WaitError | undefined;
     for (const { teamId, lines } of teams) {

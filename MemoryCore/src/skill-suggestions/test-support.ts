@@ -7,7 +7,7 @@ import { DeviceCaptureService, type CaptureBatch, type CaptureRow, type CaptureT
 import { DeviceCaptureStore } from "../device-capture/store.js";
 import { httpRequest, httpResponse, sse } from "../device-capture/test-support.js";
 import { SkillSuggestionStore } from "./store.js";
-import { startSkillSuggestions, type DueSession } from "./worker.js";
+import { startSkillSuggestions, type DueSession, type SkillSuggestionOptions } from "./worker.js";
 
 export const T0 = Date.parse("2026-12-20T04:00:00Z");
 export const IDLE_MS = 600_000;
@@ -58,13 +58,14 @@ export function setup(o: { dir?: string; sessionsFile?: boolean } = {}) {
 
   const runs: DueSession[] = [];
   /** What a run does; a test replaces it. */
-  const h: { handler: (s: DueSession) => Promise<void> } = {
+  const h: { handler: (s: DueSession) => Promise<void>; models?: SkillSuggestionOptions["models"] } = {
     handler: async (s) => void runs.push(s),
   };
   const start = () => {
     // As on an install where the search ran before: with the switch off, the history file gets no new table.
     new SkillSuggestionStore(store.connection()).init();
-    return startSkillSuggestions(true, { capture: store, idleMs: IDLE_MS, run: (s) => h.handler(s), now: () => clock.now, log: { warn: (m) => logs.push(m) } })!;
+    const models = async () => (await h.models?.()) ?? {};
+    return startSkillSuggestions(true, { capture: store, idleMs: IDLE_MS, run: (s) => h.handler(s), models, now: () => clock.now, log: { warn: (m) => logs.push(m) } })!;
   };
   const state = (sessionId: string) =>
     store.connection().prepare("SELECT * FROM skill_suggestion_sessions WHERE session_id = ?").get(sessionId) as

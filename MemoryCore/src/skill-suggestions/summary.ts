@@ -45,6 +45,6 @@ export async function summarizeTask(model: Model, lines: readonly Line[], curren
     if (!names.length) break;
     system = `${SUMMARY_PROMPT}\nYour last answer had these forbidden names: ${names.join(", ")}. Describe them by role instead.`;
   }
-  if (!summary) throw new CallError("model_output_invalid", "summary", model.provider);
+  if (!summary) throw Object.assign(new CallError("model_output_invalid", "summary", model.provider), { final: true });
   return { summary, tries, names };
 }

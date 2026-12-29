@@ -63,13 +63,13 @@ describe("the first three steps", () => {
     expect(h.tasks().map((t) => [t.workKind, records(t)[0]])).toEqual([["Fix: it; most effort: it", [1, "passed", "check_errors:work_kind_words"]]]);
   });
 
-  it("fails the try when no answer of the split can be read", async () => {
+  it("fails the session when no answer of the split can be read", async () => {
     const model = scripted({ split: (_p, nth) => (nth === 2 ? '{"tasks": [' : "not json") });
     const h = running(model);
     await h.turns([["what changed?", 1]]);
     await h.due();
     expect(model.of("split")).toHaveLength(3);
-    expect(h.state("sess-ag1")).toMatchObject({ status: "waiting", tries: 1, reason: "model_output_invalid provider=openai step=split" });
+    expect(h.state("sess-ag1")).toMatchObject({ status: "failed", tries: 3, reason: "model_output_invalid provider=openai step=split" });
     expect(h.tasks()).toEqual([]);
   });
 
@@ -81,9 +81,10 @@ describe("the first three steps", () => {
     await h.turns([["fix the failing build", 10]]);
     for (let i = 0; i < 5; i++) await h.due();
     const reason = `model_call_failed status=500 provider=openai step=${failing}`;
-    expect(h.state("sess-ag1")).toMatchObject({ status: "failed", tries: 5, reason });
+    expect(h.state("sess-ag1")).toMatchObject({ status: "failed", tries: 3, reason });
     expect(h.stored()).not.toContain(MARKER);
-    expect(h.logs.filter((l) => l.includes(reason))).toHaveLength(5);
+    // Three waits for the provider, then the end.
+    expect(h.logs.filter((l) => l.includes(reason))).toHaveLength(4);
     expect(h.logs.join("\n")).not.toContain(MARKER);
     if (failing === "summary") expect(records(h.tasks()[0]!)[2]).toEqual([3, "failed", reason]);
   });
@@ -128,7 +129,7 @@ describe("the first three steps", () => {
       waits("split", 600_000);
     }
     await h.due();
-    waits("summary", 3_600_000);
+    waits("summary", 900_000);
     expect(records(h.tasks()[0]!)[2]).toEqual([3, "waiting", "provider_quota status=429 provider=openai step=summary"]);
     await h.due();
     expect(h.state("sess-ag1")).toMatchObject({ status: "done", tries: 0, reason: "" });
@@ -162,7 +163,7 @@ describe("the first three steps", () => {
     const before = h.tasks();
     await h.turns([["second job", 1]]);
     for (let i = 0; i < 5; i++) await h.due();
-    expect(h.state("sess-ag1")).toMatchObject({ status: "failed", tries: 5, reason: "model_call_failed status=500 provider=openai step=split", covered_turn_end: null });
+    expect(h.state("sess-ag1")).toMatchObject({ status: "failed", tries: 3, reason: "model_call_failed status=500 provider=openai step=split", covered_turn_end: null });
     expect(h.tasks()).toEqual(before);
     expect(before[0]!.steps.get(1)!.at).toBeLessThan(h.clock.now);
   });

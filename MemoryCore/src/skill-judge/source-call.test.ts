@@ -200,6 +200,7 @@ describe("a failed call", () => {
     ["a refused key", '{"error":{"type":"authentication_error","message":"x"}}', "auth"],
     ["an invalid x-api-key", '{"error":{"message":"invalid x-api-key"}}', "auth"],
     ["an invalid api key", "Invalid API key", "auth"],
+    ["the status of the provider behind a router", "[fake-router/model] [401]: Unauthorized", "auth"],
     ["no such text", '{"error":{"message":"no capacity"}}', "overloaded"],
   ])("names a 503 with %s", async (_name, body, kind) => {
     await expect(call(["anthropic-messages"], replying(body, 503))).rejects.toMatchObject({ kind, status: 503 });

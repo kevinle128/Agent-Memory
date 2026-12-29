@@ -3,16 +3,14 @@
  * run delays only the search.
  */
 
-import { LANGFUSE_MAX_TRIES, type DeviceCaptureStore, type TurnRecord } from "../device-capture/store.js";
+import type { DeviceCaptureStore, TurnRecord } from "../device-capture/store.js";
 import type { TimelineItem } from "../device-capture/timeline.js";
-import { failureReason, WaitError } from "./model.js";
-import { SkillSuggestionStore, type SessionRow } from "./store.js";
+import { CallError, failureReason, HeldError, PROVIDER_WAIT_MS, WaitError, type Provider } from "./model.js";
+import { MAX_TRIES, SkillSuggestionStore, type SessionRow } from "./store.js";
 
 const TICK_MS = 60_000;
 /** The wait after the first failed try; it doubles with each try. */
 const RETRY_BACKOFF_MS = 2 * 60_000;
-/** A session that waits for a provider is looked at again after this long, or later when the provider says so. */
-export const PROVIDER_WAIT_MS = 10 * 60_000;
 /** A task with fewer model calls is too small to be worth a skill. */
 export const MIN_MODEL_CALLS = 10;
 
@@ -39,7 +37,7 @@ export interface DueSession {
   /** False once a turn arrived for the session, or the worker stopped: the run spends and writes no more. */
   current: () => boolean;
   /** A failure of this run is not tried again. */
-  lastTry: boolean;
+  lastTry: () => boolean;
 }
 
 /**
@@ -57,6 +55,8 @@ export interface SkillSuggestionOptions {
   /** A session is due when it has had no new turn for this long. */
   idleMs: number;
   run: (session: DueSession) => Promise<void>;
+  /** The model of each provider now; a failed session gets new tries when one changes. */
+  models?: () => Promise<Partial<Record<Provider, string | null>>>;
   now: () => number;
   log: { warn(message: string): void };
 }
@@ -76,7 +76,7 @@ export class SkillSuggestionWorker {
     this.store.init();
     this.store.carryStart();
     this.startedAt = this.store.startedAt(this.o.now());
-    this.store.recover();
+    this.store.recover(this.o.now(), RETRY_BACKOFF_MS);
     this.o.capture.onTurnsChanged = (turns) => this.store.noteTurns(turns, this.o.now(), this.o.idleMs);
     this.timer = setInterval(() => void this.runDue(), TICK_MS);
     this.timer.unref();
@@ -94,6 +94,8 @@ export class SkillSuggestionWorker {
     if (this.busy) return;
     this.busy = true;
     try {
+      const models = await this.o.models?.();
+      if (models && !this.stopped) this.store.noteModels(models, this.o.now());
       while (!this.stopped) {
         const row = this.store.takeDue(this.o.now());
         if (!row) break;
@@ -123,20 +125,20 @@ export class SkillSuggestionWorker {
       await this.o.run({
         userId: row.userId, sessionId: row.sessionId, agentKey: row.agentKey, teams, fresh: row.coveredTurnEnd === null,
         current: () => !this.stopped && this.store.isRunning(row),
-        lastTry: row.tries + 1 >= LANGFUSE_MAX_TRIES,
+        lastTry: () => this.store.tries(row) + 1 >= MAX_TRIES,
       });
       if (!this.stopped) this.store.finish(row);
     } catch (e) {
       if (this.stopped) return;
       const reason = failureReason(e);
       if (e instanceof WaitError) {
-        this.store.wait(row, reason, now() + Math.max(PROVIDER_WAIT_MS, e.waitMs));
-        // A missing provider made no call, and it shows in the state row; only the answer of a provider is logged.
-        if (e.code === "provider_quota") this.o.log.warn(`skill-suggestions: run waits session=${row.sessionId}: ${reason}`);
+        this.store.wait(row, reason, now() + (e.waitMs || PROVIDER_WAIT_MS));
+        // A missing or stopped provider made no call, and it shows in the state row; only the answer of a provider is logged.
+        if (!(e instanceof HeldError) && e.code !== "provider_missing") this.o.log.warn(`skill-suggestions: run waits session=${row.sessionId}: ${reason}`);
         return;
       }
-      this.store.fail(row, reason, now() + RETRY_BACKOFF_MS * 2 ** row.tries);
-      this.o.log.warn(`skill-suggestions: run failed session=${row.sessionId} try=${row.tries + 1}: ${reason}`);
+      const tries = this.store.fail(row, reason, now(), RETRY_BACKOFF_MS, e instanceof CallError && e.final);
+      this.o.log.warn(`skill-suggestions: run failed session=${row.sessionId} try=${tries}: ${reason}`);
     }
   }
 }

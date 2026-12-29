@@ -227,6 +227,34 @@ describe("on a capture database of realistic size", () => {
     });
   });
 
+  it("reads and writes unfinished work, faults, stops and model names through indexes", async () => {
+    const db = store.connection();
+    const own = new SkillSuggestionStore(db);
+    const session = { userId: "heavy", sessionId: "new" };
+    const running = () => db.exec("UPDATE skill_suggestion_sessions SET status = 'running' WHERE user_id = 'heavy' AND session_id = 'new'");
+    running();
+    const r = await recorded(() => {
+      own.openWork(session, "team-1", "digest", "prompt", false);
+      own.keepWindow(session, "team-1", "prompt", 0, { tasks: [], errors: [], covered: 0 });
+      own.noteFault(session, "team-1", "model_timeout provider=openai step=split", 1);
+      own.stopProvider("model", "split", "model_timeout provider=openai step=split", 1, 2);
+      own.stopOf("model");
+      own.answered("model", 2);
+      own.countFaults(session);
+      own.fail({ ...session, agentKey: "ag-new", tries: 0 } as Parameters<typeof own.fail>[0], "reason", 1, 1, true);
+      own.noteModels({ model: "one" }, 1);
+      own.noteModels({ model: "two" }, 2);
+      running();
+      own.recover(3, 1);
+    });
+    report("unfinished work, faults, stops and a changed model", r.ms, r.sql);
+    // The restart walks the state rows once, as it did before, and the other left-out statement is the setup of this test.
+    const isRead = (s: string) => /^\s*(SELECT|INSERT|UPDATE|DELETE)/i.test(s) && !s.includes("'core_stopped'") && !s.includes("SET status = 'running' WHERE user_id");
+    const steps = [...r.sql.keys()].filter(isRead).flatMap(plan);
+    // The index of failed sessions holds only those, so to walk it is to read what is wanted.
+    for (const step of steps.filter((s) => /^SCAN/.test(s))) expect(step).toContain("skill_suggestion_sessions_failed");
+  });
+
   it("adds little to a capture write that completes 500 turns", () => {
     const db = store.connection();
     const stateRows = () => Number((db.prepare("SELECT COUNT(*) AS n FROM skill_suggestion_sessions WHERE session_id LIKE 'batch-%'").get() as { n: number }).n);

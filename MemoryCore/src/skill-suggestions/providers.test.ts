@@ -42,14 +42,14 @@ function spied(): () => string {
 }
 
 /** The embedding step through the real service, with the provider behind `fetch` scripted. */
-function realEmbedding(h: Running, reply: () => Response | undefined) {
+function realEmbedding(h: Running, reply: (texts: number) => Response | undefined) {
   const logger = { debug: (m: string) => h.logs.push(m), info: (m: string) => h.logs.push(m), warn: (m: string) => h.logs.push(m), error: (m: string) => h.logs.push(m) };
   const service = createEmbeddingService({ provider: "openai", baseUrl: "https://embed.example.test/v1", apiKey: "test-key", model: "test-embed", dimensions: 2 }, logger);
   h.p.embedding = async () => ({ model: "test-embed:2", embed: (texts) => service.embedBatch(texts) });
   vi.stubGlobal("fetch", async (_url: unknown, init?: RequestInit) => {
-    const failed = reply();
-    if (failed) return failed;
     const { input } = JSON.parse(String(init?.body)) as { input: string[] };
+    const failed = reply(input.length);
+    if (failed) return failed;
     return new Response(JSON.stringify({ data: input.map((_, index) => ({ index, embedding: [1, 0] })) }), { status: 200 });
   });
 }
@@ -200,13 +200,13 @@ describe("a provider that is missing or out of quota", () => {
     expect(h.stored() + JSON.stringify(p.audit) + h.logs.join("\n") + said()).not.toContain(MARKER);
   });
 
-  it("waits as long as the embedding provider asks", async () => {
+  it("waits as long as the embedding provider asks, at most 15 minutes", async () => {
     const h = running();
     let refuse = true;
     realEmbedding(h, () => (refuse ? new Response(MARKER, { status: 429, headers: { "retry-after": "3600" } }) : undefined));
     const said = spied();
     await sessions(h, ["ag2"]);
-    waiting(h, "provider_quota status=429 provider=embedding step=embed", 3_600_000);
+    waiting(h, "provider_quota status=429 provider=embedding step=embed", 900_000);
     refuse = false;
     await h.due();
     expect(h.state("sess-ag2")).toMatchObject({ status: "done", tries: 0 });
@@ -217,7 +217,7 @@ describe("a provider that is missing or out of quota", () => {
 describe("a provider that fails", () => {
   const failedFor = async (h: Running, session: string, step: number, task: string, reason: string) => {
     for (let i = 0; i < 4; i++) await h.due();
-    expect(h.state(session)).toMatchObject({ status: "failed", tries: 5, reason });
+    expect(h.state(session)).toMatchObject({ status: "failed", tries: 3, reason });
     expect(stepOf(h.task(task), step)).toEqual([step, "failed", reason]);
     expect(h.stored() + JSON.stringify(h.p.audit) + h.logs.join("\n")).not.toContain(MARKER);
   };
@@ -225,7 +225,8 @@ describe("a provider that fails", () => {
 
   it("keeps the text of a failed embedding call out of every log and record", async () => {
     const h = running();
-    realEmbedding(h, quoting);
+    // The one-word test call is answered, so each server error of the session counts.
+    realEmbedding(h, (texts) => (texts > 1 ? quoting() : undefined));
     const said = spied();
     await sessions(h, ["ag1"]);
     await failedFor(h, "sess-ag1", 4, "ag1", "embedding_failed status=500 provider=embedding step=embed");
@@ -235,11 +236,13 @@ describe("a provider that fails", () => {
   it("keeps the text of a failed decision call out of every log, record and audit record", async () => {
     const p = providers();
     p.fail = quoting;
+    p.failTest = () => undefined;
     const h = running(scripted(), p);
     const said = spied();
     await sessions(h, ["ag1", "ag2"]);
     await failedFor(h, "sess-ag2", 5, "ag2", "http_500 provider=jev step=judge");
-    expect(p.audit).toHaveLength(5);
+    // Three calls of the session and three test calls.
+    expect(p.audit).toHaveLength(6);
     expect(h.task("ag2").steps.get(5)!.model).toBe("jev-latest");
     expect(said()).not.toContain(MARKER);
   });
@@ -324,6 +327,7 @@ describe("on the gateway", () => {
     const states = () => db.prepare("SELECT session_id, status, tries, reason FROM skill_suggestion_sessions ORDER BY session_id").all();
     const due = async () => {
       db.exec("UPDATE skill_suggestion_sessions SET next_at = rowid WHERE status = 'waiting'");
+      db.exec("UPDATE skill_suggestion_providers SET next_at = 0 WHERE next_at IS NOT NULL");
       await gateway.skillSuggestions.runDue();
     };
 

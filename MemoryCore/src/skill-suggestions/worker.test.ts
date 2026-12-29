@@ -95,7 +95,7 @@ describe("the switch", () => {
     const started = startGatewayCapture(`${h.dir}/on.db`, { skillSuggestions: { enabled: true } });
     expect(started.gateway.skillSuggestions).not.toBeNull();
     expect(tables(started.gateway.deviceCaptureStore).sort()).toEqual(
-      ["group_members", "groups", "parent_links", "sessions", "start", "steps", "tasks"].map((t) => `skill_suggestion_${t}`),
+      ["group_members", "groups", "parent_links", "providers", "sessions", "start", "steps", "tasks", "work"].map((t) => `skill_suggestion_${t}`),
     );
     started.stop();
   });
@@ -218,12 +218,14 @@ describe("running", () => {
     h.h.handler = async (s) => void h.runs.push(s);
     const next = h.start();
     h.entry.worker = next;
+    // The cut-off run counts one try, so it waits as after a failed one.
+    h.clock.now += 120_000;
     await next.runDue();
-    expect(h.runs.map((s) => s.sessionId)).toEqual(["sess-ag1", "sess-ag2"]);
+    expect(h.runs.map((s) => s.sessionId)).toEqual(["sess-ag2", "sess-ag1"]);
     expect([h.state("sess-ag1")!.status, h.state("sess-ag2")!.status]).toEqual(["done", "done"]);
   });
 
-  it("retries a provider error with a growing wait, fails after five tries, and leaves capture and L1 running", async () => {
+  it("retries a provider error with a growing wait, fails after three tries, and leaves capture and L1 running", async () => {
     const h = running();
     let calls = 0;
     h.h.handler = async () => {
@@ -240,9 +242,9 @@ describe("running", () => {
       waits.push(row.next_at - h.clock.now);
       h.clock.now = row.next_at;
     }
-    expect(waits).toEqual([120_000, 240_000, 480_000, 960_000]);
-    expect(calls).toBe(5);
-    expect(h.state("sess-ag1")).toMatchObject({ status: "failed", tries: 5 });
+    expect(waits).toEqual([120_000, 240_000]);
+    expect(calls).toBe(3);
+    expect(h.state("sess-ag1")).toMatchObject({ status: "failed", tries: 3 });
     // The text of an error is not kept: only its name and where it was thrown.
     expect(h.state("sess-ag1")!.reason).toMatch(/^internal_error Error at worker\.test\.ts:\d+$/);
     expect(h.logs.join("\n")).not.toContain("abcdef0123456789");
