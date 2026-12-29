@@ -16,6 +16,7 @@
  *   /session-history/messages  one page of the messages of one session
  *   /session-history/raw-calls one page of the model calls of one session, read from Langfuse
  *   /session-history/raw-call  request and response of one of these calls
+ *   /session-history/skill-loads  skills that one session loaded
  */
 import type { Context, Hono } from 'hono';
 import type { PanelDeps } from '../../panel-deps.js';
@@ -28,7 +29,7 @@ import { requireTeamAdmin } from './team-admin.js';
 import { fetchSessionMessages } from './chat-memory.js';
 
 const CORE_TIMEOUT_MS = 30_000;
-/** Core reads Langfuse for a raw call, and can read more than one page of it. */
+/** Core reads Langfuse for a raw call, and can read more than one page of it; a read of skill loads can also be long. */
 const RAW_TIMEOUT_MS = 60_000;
 /** Longest cursor, trace id and call id of a raw read. */
 const MAX_RAW_ID = 2000;
@@ -308,6 +309,27 @@ export function registerSessionHistoryRoutes(api: Hono, deps: PanelDeps): void {
       return coreError(c, ctx, err);
     }
   }
+
+  // body: { team_id, user_id, agent_id, session_id }
+  api.post('/session-history/skill-loads', validatePanelMetaHeaders(deps), async (c) => {
+    const ctx = buildCtx(c);
+    const body = await readJson(c);
+    try {
+      const open = await openSession(c, ctx, body, 1, 0);
+      if ('response' in open) return open.response;
+      const { team_id, user_id, session_id } = open.key;
+      const env = await deps.kernelHttp.postEnvelope(
+        '/v3/session-history/skill-loads/session',
+        // Core reads the key of the caller from the body of this route, not from the header.
+        { user_key: ctx.userKey, team_id, user_id, session_id },
+        toKernelCredentials(ctx, { timeoutMs: RAW_TIMEOUT_MS }),
+      );
+      if (env.code !== 0) return respondControlError(c, env.code, refused(ctx, 'skill load read', env));
+      return respondEnvelope(c, env);
+    } catch (err) {
+      return coreError(c, ctx, err);
+    }
+  });
 
   // body: { team_id, user_id, agent_id, session_id, cursor? }
   api.post('/session-history/raw-calls', validatePanelMetaHeaders(deps), (c) =>

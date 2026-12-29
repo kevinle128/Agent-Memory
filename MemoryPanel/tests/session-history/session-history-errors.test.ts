@@ -128,6 +128,7 @@ describe('the text of a failed call on the history pages', () => {
           detail: part(detail),
           messages,
           used: part({ items: [], total: 0, limit: 200, offset: 0 }),
+          skillLoads: part({ loads: [], recording_since: null, not_recorded: [] }),
         },
         tab,
         onTab: () => {},

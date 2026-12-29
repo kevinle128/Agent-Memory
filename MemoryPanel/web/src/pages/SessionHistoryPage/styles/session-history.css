@@ -167,8 +167,14 @@
 }
 ._sh-over {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 12px;
+}
+/* Beside the session list, four tiles are too narrow for whole words below this width. */
+@media (max-width: 1199px) {
+  ._sh-over {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 /* A button centres its content; every tile starts at the top. */
 ._sh-tile {
@@ -178,6 +184,8 @@
   padding: 14px;
   text-align: left;
   cursor: pointer;
+  /* A tile is narrow, and an error text can hold one long word. */
+  overflow-wrap: anywhere;
 }
 ._sh-tile:hover,
 ._sh-stage:hover {
@@ -361,6 +369,30 @@
   margin-top: 12px;
   padding-top: 12px;
   border-top: 1px dashed var(--sh-line);
+}
+
+/* skill loads of the session, above the rest of the skill tab */
+._sh-loads {
+  margin-bottom: 14px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--sh-line);
+}
+._sh-loads > ._sh-sub {
+  margin-top: 0 !important;
+}
+._sh-load {
+  padding: 11px 0;
+  border-bottom: 1px solid var(--sh-line);
+  overflow-wrap: anywhere;
+}
+._sh-load:last-of-type {
+  border-bottom: 0;
+}
+._sh-load-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
 }
 
 /* memory levels */

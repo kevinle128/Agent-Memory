@@ -108,7 +108,13 @@ export function SessionHistoryPage() {
   const [listStore] = useState(() => createListStore(sessionHistoryApi.list, errorText));
   const [store] = useState(() =>
     createSessionStore(
-      { head: findSession, get: sessionHistoryApi.get, messages: sessionHistoryApi.messages, used: usedMemories },
+      {
+        head: findSession,
+        get: sessionHistoryApi.get,
+        messages: sessionHistoryApi.messages,
+        used: usedMemories,
+        skillLoads: sessionHistoryApi.skillLoads,
+      },
       errorText,
     ),
   );

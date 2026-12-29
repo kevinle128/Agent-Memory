@@ -21,6 +21,7 @@ import { SKILL_STEPS, skillNotes, taskResults } from '../lib/task-results';
 import type { SessionState } from '../lib/stores';
 import { KIND_KEY, ResultList, type RowContext } from './ResultRow';
 import { MemoryTab, type MessagesView } from './MemoryTab';
+import { SkillLoadsSection, SkillLoadsTile } from './SkillLoads';
 import { useErrorText } from '../../ProcessingHistoryPage/components/shared';
 
 export const TABS = ['overview', 'memory', 'skills', 'used', 'raw'] as const;
@@ -111,7 +112,7 @@ export function SessionTabs(props: {
   const { state, tab, rows } = props;
   const [step, setStep] = useState<number | null>(null);
 
-  const { detail, used, head } = state;
+  const { detail, used, head, skillLoads } = state;
   const memory = detail.data?.memory ?? null;
   const proposals = detail.data?.proposals ?? null;
   // A failed part carries a fixed code; the page says which part it is and why.
@@ -231,6 +232,7 @@ export function SessionTabs(props: {
                   <span className="_sh-mut _sh-block">{t(kind === 'skill' && tasks ? 'sessionHistory.desc.tasks' : KIND_DESC[kind])}</span>
                 </button>
               ))}
+              <SkillLoadsTile part={skillLoads} onOpen={() => props.onTab('skills')} />
             </div>
             <p className="_sh-sub">{t('sessionHistory.overview.results')}</p>
             {memoryError && <div className="_sh-error">{memoryError}</div>}
@@ -261,6 +263,7 @@ export function SessionTabs(props: {
         )}
         {tab === 'skills' && (
           <>
+            <SkillLoadsSection part={skillLoads} />
             {detail.loading ? (
               <p className="_sh-mut _sh-none">{t('sessionHistory.loading')}</p>
             ) : detail.error ? null : taskError ? (
