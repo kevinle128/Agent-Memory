@@ -4,7 +4,7 @@
  * server.
  */
 
-import { CallError, WaitError } from "./model.js";
+import { callError, CallError, WaitError } from "./model.js";
 import type { Judge } from "./judge.js";
 import { internalNames } from "./names.js";
 import { rootKey, SAME_KIND, type SkillSuggestionStore, type StepRecord, type Task, type TaskRef, type Vectors } from "./store.js";
@@ -33,13 +33,29 @@ export const sides = (t: Pick<TaskRef, "workKind" | "summary">) => ({ short: t.w
 export const namesSomething = (task: Pick<Task, "workKind" | "summary">): boolean =>
   internalNames(task.workKind).length + internalNames(task.summary ?? "").length > 0;
 
-/** A failed embedding call as a wait or a failed try. The text of the error is dropped. */
+/** A failed embedding call by the fault rule. The text of the error is dropped. */
 function embeddingError(e: unknown): CallError {
   const { name, httpStatus: status, retryAfterMs } = e as { name?: string; httpStatus?: number; retryAfterMs?: number };
   if (status === 429 || status === 402) return new WaitError("provider_quota", "embed", "embedding", retryAfterMs, status);
   // The embedding service has turned its own config off by now.
-  if (status === 401 || status === 403) return new WaitError("provider_missing", "embed", "embedding", 0, status);
-  return new CallError(name === "AbortError" || name === "TimeoutError" ? "embedding_timeout" : "embedding_failed", "embed", "embedding", status);
+  if (status === 401 || status === 403) return new WaitError("provider_missing", "embed", "embedding", retryAfterMs, status);
+  return callError(e, name === "AbortError" || name === "TimeoutError" ? "embedding_timeout" : "embedding_failed", "embed", "embedding", status);
+}
+
+export interface Embedded {
+  model: string;
+  vectors: Float32Array[];
+}
+
+/** One call to the embedding provider that is configured now. */
+export async function embed(embedding: () => Promise<Embedder | null>, texts: string[]): Promise<Embedded> {
+  const embedder = await embedding();
+  if (!embedder) throw new WaitError("provider_missing", "embed", "embedding");
+  try {
+    return { model: embedder.model, vectors: await embedder.embed(texts) };
+  } catch (e) {
+    throw embeddingError(e);
+  }
 }
 
 function cosine(a: Float32Array, b: Float32Array): number {
@@ -56,21 +72,14 @@ function cosine(a: Float32Array, b: Float32Array): number {
 
 /** Embeds a task, scores it against the tasks of its team from other roots, and records the closest ones. */
 export async function findSimilar(
-  store: SkillSuggestionStore, embedding: () => Promise<Embedder | null>, task: TaskRef, record: (status: "passed" | "stopped", reason: string) => StepRecord,
-  current: () => boolean,
+  store: SkillSuggestionStore, call: (texts: string[]) => Promise<Embedded>, task: TaskRef,
+  record: (status: "passed" | "stopped", reason: string, model: string) => StepRecord, current: () => boolean,
 ): Promise<void> {
-  const embedder = await embedding();
-  if (!embedder) throw new WaitError("provider_missing", "embed", "embedding");
-  let out: Float32Array[];
-  try {
-    out = await embedder.embed([task.workKind, task.summary]);
-  } catch (e) {
-    throw embeddingError(e);
-  }
+  const { model, vectors: out } = await call([task.workKind, task.summary]);
   if (!current()) return;
   const vectors: Vectors = { workKind: out[0]!, summary: out[1]! };
   const scored: { taskId: string; score: number }[] = [];
-  const peers = store.peers(task, embedder.model);
+  const peers = store.peers(task, model);
   for (let i = 0; i < peers.length; i++) {
     // The scoring runs on the gateway thread: a large team must not hold the requests of the agents.
     if (i % 500 === 499) await new Promise((resolve) => setImmediate(resolve));
@@ -82,13 +91,15 @@ export async function findSimilar(
   if (!current()) return;
   // A task that a later split replaced while this run scored is no candidate any more.
   const found = candidates.filter((c) => store.ref(c.taskId));
-  store.recordSimilar(task.taskId, vectors, record(found.length ? "passed" : "stopped", found.length ? "" : "no_similar_task"), found);
+  store.recordSimilar(task.taskId, vectors, record(found.length ? "passed" : "stopped", found.length ? "" : "no_similar_task", model), found);
 }
 
 type Pair = readonly [TaskRef, TaskRef];
 
 /** Asks about pairs, a few per call, and stores the answers of each call before the next one. */
-async function askPairs(store: SkillSuggestionStore, judge: Judge, pairs: readonly Pair[], record: () => StepRecord, current: () => boolean): Promise<void> {
+async function askPairs(
+  store: SkillSuggestionStore, judge: Judge, pairs: readonly Pair[], record: () => StepRecord, current: () => boolean, kept: () => void,
+): Promise<void> {
   for (let i = 0; i < pairs.length && current(); i += PAIRS_PER_CALL) {
     const batch = pairs.slice(i, i + PAIRS_PER_CALL);
     const probabilities = await judge(
@@ -98,6 +109,7 @@ async function askPairs(store: SkillSuggestionStore, judge: Judge, pairs: readon
     );
     if (!current()) return;
     store.recordAnswers(batch.map(([a, b], n) => ({ a: a.taskId, b: b.taskId, probability: probabilities[n]! })), record());
+    kept();
   }
 }
 
@@ -105,12 +117,14 @@ const answerOf = (store: SkillSuggestionStore, [a, b]: Pair): number | undefined
   store.step(a.taskId, 5)?.data.answers?.find((x) => x.taskId === b.taskId)?.probability;
 
 /** Asks about each candidate of the task that has no answer yet. */
-export async function judgeCandidates(store: SkillSuggestionStore, judge: Judge, task: TaskRef, record: () => StepRecord, current: () => boolean): Promise<void> {
+export async function judgeCandidates(
+  store: SkillSuggestionStore, judge: Judge, task: TaskRef, record: () => StepRecord, current: () => boolean, kept: () => void,
+): Promise<void> {
   const pairs = (store.step(task.taskId, 4)?.data.candidates ?? [])
     .flatMap((c) => store.ref(c.taskId) ?? [])
     .map((other): Pair => [task, other])
     .filter((pair) => answerOf(store, pair) === undefined);
-  await askPairs(store, judge, pairs, record, current);
+  await askPairs(store, judge, pairs, record, current, kept);
 }
 
 /**
@@ -118,7 +132,7 @@ export async function judgeCandidates(store: SkillSuggestionStore, judge: Judge,
  * across the two groups is the same kind of work on average and none is far from it.
  */
 export async function groupTask(
-  store: SkillSuggestionStore, judge: Judge, task: TaskRef, record: () => StepRecord, current: () => boolean, at: () => number,
+  store: SkillSuggestionStore, judge: Judge, task: TaskRef, record: () => StepRecord, current: () => boolean, at: () => number, kept: () => void,
 ): Promise<void> {
   const scores = new Map(store.step(task.taskId, 4)?.data.candidates?.map((c) => [c.taskId, c.score]));
   const yes = (store.step(task.taskId, 5)?.data.answers ?? [])
@@ -135,7 +149,7 @@ export async function groupTask(
     if (group && group === store.groupOf(taskId)) continue;
     const theirs = groupOf(other);
     const cross = groupOf(task).flatMap((a) => theirs.filter((b) => rootKey(a) !== rootKey(b)).map((b): Pair => [a, b]));
-    await askPairs(store, judge, cross.filter((pair) => answerOf(store, pair) === undefined), record, current);
+    await askPairs(store, judge, cross.filter((pair) => answerOf(store, pair) === undefined), record, current, kept);
     if (!current()) return;
     const known = cross.map((pair) => answerOf(store, pair) ?? 0);
     if (known.length && known.reduce((sum, p) => sum + p, 0) / known.length >= SAME_KIND && Math.min(...known) >= MIN_LINK) {

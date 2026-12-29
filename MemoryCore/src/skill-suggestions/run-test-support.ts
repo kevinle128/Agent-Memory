@@ -10,7 +10,7 @@ import type { DecisionRecord } from "../metadata/types.js";
 import type { CatalogEntry } from "./catalog.js";
 import type { Embedder } from "./compare.js";
 import { STAGES, type ModelStep } from "./model.js";
-import { skillSuggestionSteps } from "./steps.js";
+import { currentModels, skillSuggestionSteps, type StepDeps } from "./steps.js";
 import { SkillSuggestionStore, type Task } from "./store.js";
 import { T0, USER, batch, mark, setup, toolLoop, type ToolBlocks } from "./test-support.js";
 import type { SkillSuggestionWorker } from "./worker.js";
@@ -51,7 +51,7 @@ export const nameAnswer = (skill: string) => JSON.stringify({ groups: [{ id: 0, 
 
 type Answer = (params: LLMRunParams, nth: number) => string | Promise<string>;
 
-export function scripted(answers: Partial<Record<ModelStep, Answer>> = {}) {
+export function scripted(answers: Partial<Record<ModelStep, Answer>> = {}, modelName = "scripted-model") {
   const calls: LLMRunParams[] = [];
   const of = (step: ModelStep) => calls.filter((c) => c.taskId === STAGES[step]);
   const standard: Record<ModelStep, Answer> = {
@@ -61,9 +61,10 @@ export function scripted(answers: Partial<Record<ModelStep, Answer>> = {}) {
       return JSON.stringify({ summary: p.prompt.includes("leaky") ? `${summary} See ZZ-42.` : summary });
     },
     name: () => nameAnswer("fix-build"),
+    test: () => "OK",
   };
   const llm: LLMRunner = {
-    modelName: "scripted-model",
+    modelName,
     run: async (params) => {
       calls.push(params);
       const step = (Object.keys(STAGES) as ModelStep[]).find((s) => STAGES[s] === params.taskId)!;
@@ -90,7 +91,13 @@ export interface Providers {
   /** The probability for one question. */
   answer: (id: string, body: JevBody) => number;
   /** A failed reply in place of the answers, while it returns one. */
-  fail: () => Response | undefined;
+  fail: (body?: JevBody) => Response | undefined;
+  /** The same for the small test call of a stopped provider; as `fail` unless a test sets it. */
+  failTest: () => Response | undefined;
+  /** Every test call, and the number of calls of sessions that got no answer. */
+  tests: JevBody[];
+  refused: number;
+  record: (record: DecisionRecord) => void;
   fetcher: typeof fetch;
   catalog: (teamId: string) => Promise<CatalogEntry[] | null>;
 }
@@ -114,11 +121,22 @@ export function providers(): Providers {
     config: { provider: "jev", endpoint: "https://jev.example.test/v1/systemone", model: "jev-latest", apiKey: "test-key", timeoutMs: 1000, version: 1 },
     answer: () => 0.9,
     fail: () => undefined,
+    failTest: () => p.fail(),
+    tests: [],
+    refused: 0,
+    record: (r) => void audit.push(r),
     fetcher: (async (_url: unknown, init?: RequestInit) => {
-      const failed = p.fail();
-      if (failed) return failed;
       const body = JSON.parse(String(init?.body)) as JevBody;
-      judged.push(body);
+      const test = "test" in body.questions;
+      // A call that is refused or gets no answer is counted before the fake throws or answers.
+      if (!test) p.refused++;
+      if (test) p.tests.push(body);
+      const failed = test ? p.failTest() : p.fail(body);
+      if (failed) return failed;
+      if (!test) {
+        p.refused--;
+        judged.push(body);
+      }
       const answers = Object.fromEntries(Object.keys(body.questions).map((id) => [id, { type: "noul", noul: p.answer(id, body) }]));
       return new Response(JSON.stringify({ model: "jev-test", answers }), { status: 200 });
     }) as typeof fetch,
@@ -131,15 +149,16 @@ export function running(model = scripted(), p = providers()) {
   const h = setup();
   const db = () => new SkillSuggestionStore(h.store.connection());
   const use = (next: ReturnType<typeof scripted>) => {
-    h.h.handler = (s) =>
-      skillSuggestionSteps({
-        store: db(),
-        model: () => ({ llm: next.llm, provider: "openai" }),
-        embedding: () => p.embedding(),
-        decision: { loadConfig: async () => p.config, recordAudit: (r) => void p.audit.push(r), fetcher: p.fetcher },
-        catalog: (teamId) => p.catalog(teamId),
-        now: () => h.clock.now,
-      })(s);
+    const deps = (): StepDeps => ({
+      store: db(),
+      model: () => ({ llm: next.llm, provider: "openai" }),
+      embedding: () => p.embedding(),
+      decision: { loadConfig: async () => p.config, recordAudit: (r) => p.record(r), fetcher: p.fetcher },
+      catalog: (teamId) => p.catalog(teamId),
+      now: () => h.clock.now,
+    });
+    h.h.handler = (s) => skillSuggestionSteps(deps())(s);
+    h.h.models = () => currentModels(deps());
   };
   use(model);
   const worker = h.start();
@@ -168,7 +187,7 @@ export function running(model = scripted(), p = providers()) {
   const rows = (table: string) => h.store.connection().prepare(`SELECT * FROM skill_suggestion_${table}`).all() as Record<string, unknown>[];
   // Vectors are numbers and hold no text.
   const stored = () =>
-    JSON.stringify(["sessions", "tasks", "steps", "parent_links", "groups", "group_members"].map((t) =>
+    JSON.stringify(["sessions", "tasks", "steps", "parent_links", "groups", "group_members", "work", "providers"].map((t) =>
       rows(t).map(({ vector_work_kind: _a, vector_summary: _b, ...row }) => row),
     ));
   return { ...h, worker, entry, use, turns, due, tasks, task, rows, stored, model, p };

@@ -137,6 +137,8 @@ function parseProviderBody(body: unknown): ProviderBody {
 
 const NETWORK_CODES = /\b(ECONNREFUSED|ENOTFOUND|ECONNRESET|ETIMEDOUT|EAI_AGAIN|EPIPE|EHOSTUNREACH|ENETUNREACH|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT)\b/i;
 const NETWORK_TEXT = /socket hang up|fetch failed|network error|other side closed|cannot connect to api|connection (?:closed|reset|refused)/i;
+/** A router answers with a status of its own when the provider behind it refuses the key: the inner status or its words. */
+export const REFUSED_KEY_TEXT = /\[40[13]\]:|authentication_error|invalid[\s_-]*(?:x-)?api[\s_-]*key/i;
 export const QUOTA_TEXT = /insufficient[_ ]quota|exceeded your current quota|billing|credit balance|out of credits?|credits? (?:are )?exhausted|quota (?:has been )?(?:exceeded|exhausted)|insufficient[_ ](?:balance|funds|credits?)|balance (?:is )?(?:insufficient|too low)|please recharge|payment required/i;
 const CONTEXT_TEXT = /context[_ ]length|maximum context|context window|too many tokens|prompt is too long|reduce the length|maximum.{0,30}tokens/i;
 /** The output limit, not the context window, was too small or too large. */

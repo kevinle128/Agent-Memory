@@ -3,6 +3,7 @@
  * the group, each of its tasks and the skill. The questions and limits were measured on captured sessions.
  */
 
+import { createHash } from "node:crypto";
 import type { CatalogEntry } from "./catalog.js";
 import { sides } from "./compare.js";
 import type { Judge } from "./judge.js";
@@ -28,17 +29,20 @@ export interface CheckDeps {
   judge: Judge;
   /** Null when the skills of the team cannot be read at all. */
   catalog: (teamId: string) => Promise<CatalogEntry[] | null>;
-  record: (status: "passed" | "stopped", reason: string) => StepRecord;
+  record: (status: "passed" | "stopped" | "waiting", reason: string) => StepRecord;
+  /** The task of this run: a paid name is kept on its record until the check is written. */
+  taskId: string;
+  /** Told when a paid answer is stored. */
+  kept: () => void;
 }
 
-interface GroupName {
+export interface GroupName {
   title: string;
   why: string;
   skill: string;
 }
 
-async function nameGroup(model: Model, entries: readonly CatalogEntry[], members: readonly TaskRef[]): Promise<GroupName> {
-  const listing = entries.map((e) => (e.description ? `${e.name}: ${e.description.slice(0, 220)}` : e.name)).join("\n");
+async function nameGroup(model: Model, listing: string, members: readonly TaskRef[]): Promise<GroupName> {
   const groups = JSON.stringify([{ id: 0, tasks: members.slice(0, 5).map((m) => m.summary) }]);
   const answer = await ask(model, "name", { systemPrompt: NAME_PROMPT, prompt: `<catalog>\n${listing}\n</catalog>\n<groups>\n${groups}\n</groups>` });
   let row: Record<string, unknown> | undefined;
@@ -58,8 +62,16 @@ export async function checkGroup(deps: CheckDeps, groupId: string, teamId: strin
   const entries = await deps.catalog(teamId);
   if (!entries) throw new WaitError("provider_missing", "catalog", "skill_catalog");
   if (!current()) return;
-  const name = await nameGroup(deps.model, entries, members);
-  if (!current()) return;
+  const listing = entries.map((e) => (e.description ? `${e.name}: ${e.description.slice(0, 220)}` : e.name)).join("\n");
+  const digest = createHash("sha256").update(JSON.stringify([members.map((m) => m.summary), listing])).digest("hex");
+  let name: GroupName | undefined = members.map((m) => deps.store.step(m.taskId, 7)?.data.name).find((kept) => kept?.digest === digest);
+  if (!name) {
+    name = await nameGroup(deps.model, listing, members);
+    if (!current()) return;
+    const data = { ...deps.store.step(deps.taskId, 7)?.data, name: { digest, ...name } };
+    deps.store.recordStep(deps.taskId, 7, { ...deps.record("waiting", ""), data });
+    deps.kept();
+  }
   // A name that is not in the catalog is no skill.
   const skill = entries.find((e) => e.name === name.skill);
   // Only the name goes to the decision provider, and not one that points at a machine, a person or a ticket.
@@ -96,4 +108,5 @@ export async function checkGroup(deps: CheckDeps, groupId: string, teamId: strin
       return { taskId: m.taskId, record: { ...deps.record(reason ? "stopped" : "passed", reason), data } };
     }),
   );
+  deps.kept();
 }

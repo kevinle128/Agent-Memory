@@ -271,7 +271,7 @@ async function splitWindow(model: Model, lines: readonly Line[], body: string, c
     if (!checked.errors.length) break;
     feedback = checked.errors.map((e) => e.text);
   }
-  if (!best) throw new CallError("model_output_invalid", "split", model.provider);
+  if (!best) throw Object.assign(new CallError("model_output_invalid", "split", model.provider), { final: true });
   return best;
 }
 
@@ -281,17 +281,29 @@ export interface Split {
   errors: CheckError[];
 }
 
+/** The finished windows of a split that was cut off, by position. */
+export interface KeptWindows {
+  get(index: number): Checked | undefined;
+  put(index: number, window: Checked): void;
+}
+
 /**
  * The tasks of a history. An answer that fails its checks three times is kept at its best, with the codes of what it fails.
  * Null when `current` says the history is out of date.
  */
-export async function splitHistory(model: Model, lines: readonly Line[], current: () => boolean): Promise<Split | null> {
+export async function splitHistory(model: Model, lines: readonly Line[], current: () => boolean, kept?: KeptWindows): Promise<Split | null> {
   const mode = lines.some((l) => l.role === "DELEGATE") ? "orchestrator" : "plain";
   const windows: Checked[] = [];
   for (let start = 0; start < lines.length; start += MAX_ITEMS) {
-    const window = lines.slice(start, start + MAX_ITEMS);
-    const checked = await splitWindow(model, window, renderHistory(window, mode), current);
-    if (!checked) return null;
+    const index = start / MAX_ITEMS;
+    let checked = kept?.get(index);
+    if (!checked) {
+      const window = lines.slice(start, start + MAX_ITEMS);
+      checked = (await splitWindow(model, window, renderHistory(window, mode), current)) ?? undefined;
+      // An answer that arrives when the run is over is not kept.
+      if (!checked || !current()) return null;
+      kept?.put(index, checked);
+    }
     windows.push(checked);
   }
   const tasks = mergeTasks(windows.map((w) => w.tasks));

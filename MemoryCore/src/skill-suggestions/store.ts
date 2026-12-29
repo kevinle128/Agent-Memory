@@ -2,14 +2,18 @@
  * The durable state of the search for repeated tasks, in tables of its own in the capture database, on the connection of the
  * capture store. A state row is one session of one user: when it is due and how its last run ended. It holds keys, times and
  * codes only, because a session can hold turns of several teams. Tasks, the records of their steps, parent links and groups
- * belong to one team, and every read of them is bound to it.
+ * belong to one team, and every read of them is bound to it. A work row holds what one team of a session has paid for but
+ * not stored as tasks, and a provider row holds the stop of a provider for all sessions.
  *
  * No method awaits: a transaction that stayed open across a model call would fail the capture write that shares the connection.
  */
 
 import type { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
-import { LANGFUSE_MAX_TRIES, type TurnChange } from "../device-capture/store.js";
+import type { TurnChange } from "../device-capture/store.js";
+import type { GroupName } from "./check.js";
+import { providerOf, type Provider, type Step } from "./model.js";
+import type { Checked } from "./split.js";
 
 export type SessionStatus = "waiting" | "running" | "done" | "failed" | "skipped";
 export type StepStatus = "passed" | "stopped" | "waiting" | "failed";
@@ -18,6 +22,8 @@ export type StepStatus = "passed" | "stopped" | "waiting" | "failed";
 export const MIN_GROUP_SESSIONS = 3;
 /** A probability of "yes" from which two tasks are the same kind of work. */
 export const SAME_KIND = 0.5;
+/** A session is failed after this many tries at the same step. */
+export const MAX_TRIES = 3;
 
 export interface SessionRow {
   userId: string;
@@ -28,6 +34,12 @@ export interface SessionRow {
   /** The last turn end that the stored splits cover. Null when turns arrived since: the tasks then come from an earlier run. */
   coveredTurnEnd: number | null;
   tries: number;
+}
+
+/** What a work row keeps until its split is stored. */
+interface Answers {
+  version: string;
+  windows: (Checked | null)[];
 }
 
 export interface StepRecord {
@@ -50,6 +62,8 @@ export interface StepData {
   guide?: number;
   fit?: number;
   skill?: number;
+  /** The paid name of the group, until its check is written. */
+  name?: GroupName & { digest: string };
 }
 
 export interface NewTask {
@@ -157,6 +171,16 @@ export class SkillSuggestionStore {
         title TEXT, reason TEXT, skill TEXT, skill_state TEXT, skill_reason TEXT, skill_by_name INTEGER
       );
       CREATE TABLE IF NOT EXISTS skill_suggestion_group_members (task_id TEXT PRIMARY KEY, group_id TEXT NOT NULL, team_id TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS skill_suggestion_work (
+        user_id TEXT NOT NULL, session_id TEXT NOT NULL, team_id TEXT NOT NULL, digest TEXT NOT NULL,
+        stored INTEGER NOT NULL DEFAULT 0, answers TEXT, fault_at INTEGER, fault_reason TEXT,
+        PRIMARY KEY (user_id, session_id, team_id)
+      );
+      CREATE INDEX IF NOT EXISTS skill_suggestion_work_team ON skill_suggestion_work (team_id);
+      CREATE TABLE IF NOT EXISTS skill_suggestion_providers (
+        provider TEXT PRIMARY KEY, model TEXT, ok_at INTEGER, step TEXT, reason TEXT, since INTEGER, next_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS skill_suggestion_sessions_failed ON skill_suggestion_sessions (user_id, session_id) WHERE status = 'failed';
     `);
   }
 
@@ -214,12 +238,18 @@ export class SkillSuggestionStore {
         last_turn_end = MAX(last_turn_end, excluded.last_turn_end),
         covered_turn_end = NULL, status = 'waiting', reason = '', tries = 0,
         next_at = MAX(last_turn_end, excluded.last_turn_end, ?) + ?`);
-    for (const s of sessions.values()) up.run(s.userId, s.sessionId, s.agentKey, s.firstEnd, s.endedAt, Math.max(s.endedAt, now) + idleMs, now, idleMs);
+    for (const s of sessions.values()) {
+      up.run(s.userId, s.sessionId, s.agentKey, s.firstEnd, s.endedAt, Math.max(s.endedAt, now) + idleMs, now, idleMs);
+      this.clearFaults(s);
+    }
   }
 
-  /** A run that a restart cut off runs again. */
-  recover(): void {
-    this.db.prepare("UPDATE skill_suggestion_sessions SET status = 'waiting' WHERE status = 'running'").run();
+  /** A run that a restart cut off counts one try, and runs again after the wait of that try. */
+  recover(now: number, backoffMs: number): void {
+    this.db
+      .prepare(`UPDATE skill_suggestion_sessions SET status = CASE WHEN tries + 1 >= ? THEN 'failed' ELSE 'waiting' END,
+        tries = tries + 1, reason = 'core_stopped', next_at = ? + ? * (1 << tries) WHERE status = 'running'`)
+      .run(MAX_TRIES, now, backoffMs);
   }
 
   /** The session that has been due the longest, now marked running. */
@@ -267,9 +297,149 @@ export class SkillSuggestionStore {
     this.settle(s, "status = 'skipped', reason = ?", reason);
   }
 
-  /** One failed try. The row is failed for good after as many tries as a Langfuse export gets. */
-  fail(s: SessionRow, reason: string, nextAt: number): void {
-    this.settle(s, "status = ?, tries = ?, reason = ?, next_at = ?", s.tries + 1 >= LANGFUSE_MAX_TRIES ? "failed" : "waiting", s.tries + 1, reason, nextAt);
+  tries(s: Pick<SessionRow, "userId" | "sessionId">): number {
+    const r = this.db.prepare("SELECT tries FROM skill_suggestion_sessions WHERE user_id = ? AND session_id = ?").get(s.userId, s.sessionId) as { tries: number } | undefined;
+    return Number(r?.tries ?? 0);
+  }
+
+  /** One failed try, or the end at once when no further try can help. The wait doubles with each try. Gives the number of tries. */
+  fail(s: SessionRow, reason: string, now: number, backoffMs: number, final: boolean): number {
+    const tries = final ? MAX_TRIES : this.tries(s) + 1;
+    this.settle(s, "status = ?, tries = ?, reason = ?, next_at = ?", tries >= MAX_TRIES ? "failed" : "waiting", tries, reason, now + backoffMs * 2 ** (tries - 1));
+    return tries;
+  }
+
+  // ── Unfinished work of a session ──
+
+  /** The kept work of one team for this history and prompt. `splitBefore` marks a split stored before there were work rows. */
+  openWork(s: Pick<SessionRow, "userId" | "sessionId">, teamId: string, digest: string, version: string, splitBefore: boolean): { stored: boolean; windows: (Checked | null)[] } {
+    return this.tx(() => {
+      const nothing = { stored: false, windows: [] };
+      if (!this.isRunning(s)) return nothing;
+      const key = [s.userId, s.sessionId, teamId];
+      const where = "user_id = ? AND session_id = ? AND team_id = ?";
+      const row = this.db.prepare(`SELECT digest, stored, answers FROM skill_suggestion_work WHERE ${where}`).get(...key) as
+        | { digest: string; stored: number; answers: string | null }
+        | undefined;
+      if (!row) {
+        this.db.prepare("INSERT INTO skill_suggestion_work (user_id, session_id, team_id, digest, stored) VALUES (?, ?, ?, ?, ?)").run(...key, digest, splitBefore ? 1 : 0);
+        return { stored: splitBefore, windows: [] };
+      }
+      if (row.digest !== digest) {
+        this.db.prepare(`UPDATE skill_suggestion_work SET digest = ?, stored = 0, answers = NULL, fault_at = NULL, fault_reason = NULL WHERE ${where}`).run(digest, ...key);
+        return nothing;
+      }
+      const answers = row.answers ? (JSON.parse(row.answers) as Answers) : undefined;
+      return { stored: !!row.stored, windows: answers?.version === version ? answers.windows : [] };
+    });
+  }
+
+  /** A finished window of a split, kept at once. Of its errors only the codes: their texts quote the answer. */
+  keepWindow(s: Pick<SessionRow, "userId" | "sessionId">, teamId: string, version: string, index: number, window: Checked): void {
+    this.tx(() => {
+      if (!this.progress(s, teamId)) return;
+      const where = "user_id = ? AND session_id = ? AND team_id = ?";
+      const key = [s.userId, s.sessionId, teamId];
+      const row = this.db.prepare(`SELECT answers FROM skill_suggestion_work WHERE ${where}`).get(...key) as { answers: string | null } | undefined;
+      const have = row?.answers ? (JSON.parse(row.answers) as Answers) : undefined;
+      const answers: Answers = have?.version === version ? have : { version, windows: [] };
+      answers.windows[index] = { ...window, errors: window.errors.map(({ code }) => ({ code, text: code })) };
+      this.db.prepare(`UPDATE skill_suggestion_work SET answers = ? WHERE ${where}`).run(JSON.stringify(answers), ...key);
+    });
+  }
+
+  /** A paid result of a team is stored: the tries count from none again. False when the run no longer owns the session. */
+  progress(s: Pick<SessionRow, "userId" | "sessionId">, teamId: string): boolean {
+    if (!this.settle(s, "tries = 0")) return false;
+    this.clearFaults(s, teamId);
+    return true;
+  }
+
+  /** The faults of one team, or of every team of the session. */
+  private clearFaults(s: Pick<SessionRow, "userId" | "sessionId">, teamId?: string): void {
+    this.db
+      .prepare(`UPDATE skill_suggestion_work SET fault_at = NULL, fault_reason = NULL WHERE user_id = ? AND session_id = ?${teamId === undefined ? "" : " AND team_id = ?"}`)
+      .run(s.userId, s.sessionId, ...(teamId === undefined ? [] : [teamId]));
+  }
+
+  /** A fault that becomes a try once its provider answers again. */
+  noteFault(s: Pick<SessionRow, "userId" | "sessionId">, teamId: string, reason: string, at: number): void {
+    if (!this.isRunning(s)) return;
+    this.db
+      .prepare("UPDATE skill_suggestion_work SET fault_at = ?, fault_reason = ? WHERE user_id = ? AND session_id = ? AND team_id = ?")
+      .run(at, reason, s.userId, s.sessionId, teamId);
+  }
+
+  /** Counts a try for each fault whose provider answered after it. Gives the reason of the last try, to fail without a call. */
+  countFaults(s: Pick<SessionRow, "userId" | "sessionId">): string | undefined {
+    if (!this.isRunning(s)) return undefined;
+    const faults = this.db
+      .prepare("SELECT team_id, fault_at, fault_reason FROM skill_suggestion_work WHERE user_id = ? AND session_id = ? AND fault_at IS NOT NULL")
+      .all(s.userId, s.sessionId) as { team_id: string; fault_at: number; fault_reason: string }[];
+    for (const fault of faults) {
+      const provider = providerOf(/ step=(\S+)/.exec(fault.fault_reason)?.[1] ?? "");
+      const ok = this.db.prepare("SELECT ok_at FROM skill_suggestion_providers WHERE provider = ?").get(provider) as { ok_at: number | null } | undefined;
+      if (ok?.ok_at == null || ok.ok_at <= fault.fault_at) continue;
+      this.tx(() => {
+        this.settle(s, "tries = tries + 1");
+        this.clearFaults(s, fault.team_id);
+      });
+      if (this.tries(s) >= MAX_TRIES) return fault.fault_reason;
+    }
+    return undefined;
+  }
+
+  // ── Stopped providers ──
+
+  stopOf(provider: Provider): { step: Step; reason: string; nextAt: number } | undefined {
+    const r = this.db.prepare("SELECT step, reason, next_at FROM skill_suggestion_providers WHERE provider = ? AND next_at IS NOT NULL").get(provider) as
+      | { step: Step; reason: string; next_at: number }
+      | undefined;
+    return r && { step: r.step, reason: r.reason, nextAt: Number(r.next_at) };
+  }
+
+  /** A stop that is already there keeps its step, reason and start, and gets the new time of its next test. */
+  stopProvider(provider: Provider, step: Step, reason: string, at: number, nextAt: number): void {
+    this.db
+      .prepare(`INSERT INTO skill_suggestion_providers (provider, step, reason, since, next_at) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT (provider) DO UPDATE SET step = CASE WHEN next_at IS NULL THEN excluded.step ELSE step END,
+          reason = CASE WHEN next_at IS NULL THEN excluded.reason ELSE reason END,
+          since = CASE WHEN next_at IS NULL THEN excluded.since ELSE since END, next_at = excluded.next_at`)
+      .run(provider, step, reason, at, nextAt);
+  }
+
+  /** A good answer of a provider: it ends its stop. */
+  answered(provider: Provider, at: number): void {
+    this.db
+      .prepare(`INSERT INTO skill_suggestion_providers (provider, ok_at) VALUES (?, ?)
+        ON CONFLICT (provider) DO UPDATE SET ok_at = excluded.ok_at, step = NULL, reason = NULL, since = NULL, next_at = NULL`)
+      .run(provider, at);
+  }
+
+  /** A model name that differs from the last one gives every failed session new tries. A null name is not compared. */
+  noteModels(models: Partial<Record<Provider, string | null>>, now: number): void {
+    this.tx(() => {
+      let changed = false;
+      for (const [provider, model] of Object.entries(models)) {
+        if (!model) continue;
+        const have = this.db.prepare("SELECT model FROM skill_suggestion_providers WHERE provider = ?").get(provider) as { model: string | null } | undefined;
+        if (have?.model === model) continue;
+        changed ||= !!have?.model;
+        this.db
+          .prepare("INSERT INTO skill_suggestion_providers (provider, model) VALUES (?, ?) ON CONFLICT (provider) DO UPDATE SET model = excluded.model")
+          .run(provider, model);
+      }
+      if (!changed) return;
+      const failed = "FROM skill_suggestion_sessions AS s INDEXED BY skill_suggestion_sessions_failed WHERE s.status = 'failed'";
+      this.db
+        .prepare(`UPDATE skill_suggestion_steps SET status = 'waiting' WHERE status = 'failed' AND task_id IN (
+          SELECT t.task_id FROM skill_suggestion_tasks t WHERE (t.user_id, t.session_id) IN (SELECT s.user_id, s.session_id ${failed}))`)
+        .run();
+      this.db.prepare(`UPDATE skill_suggestion_work SET fault_at = NULL, fault_reason = NULL WHERE (user_id, session_id) IN (SELECT s.user_id, s.session_id ${failed})`).run();
+      this.db
+        .prepare("UPDATE skill_suggestion_sessions INDEXED BY skill_suggestion_sessions_failed SET status = 'waiting', tries = 0, reason = '', next_at = ? WHERE status = 'failed'")
+        .run(now);
+    });
   }
 
   // ── Tasks of one team and the records of their steps ──
@@ -308,7 +478,12 @@ export class SkillSuggestionStore {
   storeSplits(session: Pick<SessionRow, "userId" | "sessionId">, splits: readonly { teamId: string; tasks: readonly NewTask[] }[], at: number): boolean {
     return this.tx(() => {
       if (!this.settle(session, "covered_turn_end = last_turn_end")) return false;
-      for (const split of splits) this.replaceTasks(split.teamId, session.userId, session.sessionId, split.tasks, at);
+      for (const split of splits) {
+        this.replaceTasks(split.teamId, session.userId, session.sessionId, split.tasks, at);
+        this.db
+          .prepare("UPDATE skill_suggestion_work SET stored = 1, answers = NULL WHERE user_id = ? AND session_id = ? AND team_id = ?")
+          .run(session.userId, session.sessionId, split.teamId);
+      }
       return true;
     });
   }

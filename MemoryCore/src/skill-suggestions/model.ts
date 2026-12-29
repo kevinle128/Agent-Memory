@@ -4,24 +4,45 @@
  * The text of an error is never stored or logged, because a provider can quote the request, and that is a conversation.
  */
 
-import { classifyLlmError } from "../core/report/llm-error-classifier.js";
-import { providerErrorStatus, providerResetAfterMs } from "../core/report/provider-pause.js";
+import { classifyLlmError, QUOTA_TEXT, REFUSED_KEY_TEXT, type LlmErrorKind } from "../core/report/llm-error-classifier.js";
+import { MAX_PROVIDER_PAUSE_MS, providerErrorStatus, providerResetAfterMs } from "../core/report/provider-pause.js";
 import type { LLMRunParams, LLMRunner } from "../core/types.js";
+import type { SkillSuggestionStore } from "./store.js";
+import type { DueSession } from "./worker.js";
 
-export type ModelStep = "split" | "summary" | "name";
+export type ModelStep = "split" | "summary" | "name" | "test";
 /** Where a call can fail: a step of the server model, or a call to another provider. */
 export type Step = ModelStep | "embed" | "judge" | "catalog";
+export type Provider = "model" | "jev" | "embedding";
+
+/** The provider that a step calls, as the stops and the faults of sessions name it. */
+export function providerOf(step: string): Provider {
+  return step === "judge" ? "jev" : step === "embed" ? "embedding" : "model";
+}
+
+/** A session that waits for a provider is looked at again after this long, when the provider names no time. */
+export const PROVIDER_WAIT_MS = 10 * 60_000;
+const TEST_TIMEOUT_MS = 45_000;
 
 /** The name of each model step in the call log and the traces: fixed, so that its cost and errors can be read apart. */
-export const STAGES: Record<ModelStep, string> = { split: "skill-suggestion-split", summary: "skill-suggestion-summary", name: "skill-suggestion-name" };
+export const STAGES: Record<ModelStep, string> = {
+  split: "skill-suggestion-split", summary: "skill-suggestion-summary", name: "skill-suggestion-name", test: "skill-suggestion-test",
+};
+
+/** Every call of a run goes through this, so that a stopped provider is not called. */
+export type Guard = <T>(step: Step, call: () => Promise<T>) => Promise<T>;
 
 export interface Model {
   llm: LLMRunner | undefined;
   /** The configured provider of the server model. */
   provider: string;
+  guard?: Guard;
 }
 
 export class CallError extends Error {
+  /** True when no further try can help: the session fails at once. */
+  final = false;
+
   constructor(readonly code: string, step: Step, readonly provider: string, status?: number) {
     super(`${code}${status ? ` status=${status}` : ""} provider=${provider} step=${step}`);
     this.name = "CallError";
@@ -30,10 +51,42 @@ export class CallError extends Error {
 
 /** A step that has to wait for its provider. It is not a failed try. `waitMs` is the wait the provider asked for. */
 export class WaitError extends CallError {
-  constructor(code: "provider_quota" | "provider_missing", step: Step, provider: string, readonly waitMs = 0, status?: number) {
+  constructor(readonly code: string, step: Step, provider: string, public waitMs = 0, status?: number) {
     super(code, step, provider, status);
     this.name = "WaitError";
   }
+}
+
+/** A wait for a provider that gave no good answer. It becomes a try of the session when the provider answers again. */
+export class DownError extends WaitError {}
+
+/** A wait that made no call: the provider is stopped, and the stop gives the reason. */
+export class HeldError extends WaitError {
+  constructor(reason: string, waitMs: number) {
+    super("provider_stopped", "test", "", waitMs);
+    this.message = reason;
+  }
+}
+
+const WAIT_STATUSES = new Set([401, 402, 403, 404, 429]);
+const WAIT_KINDS = new Set<LlmErrorKind>(["auth", "rate_limit", "quota_exhausted"]);
+const DOWN_KINDS = new Set<LlmErrorKind>(["timeout", "server_error", "network", "overloaded"]);
+
+/** A failed call as a wait, a wait that may become a try, or a try. */
+export function callError(e: unknown, code: string, step: Step, provider: string, status?: number): CallError {
+  const { kind, message, responseExcerpt, retryAfterMs } = classifyLlmError(e, 0, 0);
+  const serverError = (status ?? 0) >= 500;
+  // A named wait only sets when the next test comes, never the class. The embedding client puts it on its error.
+  const waitMs = (e as { retryAfterMs?: number }).retryAfterMs || Math.max(retryAfterMs, providerResetAfterMs(e));
+  // The text decides before the number: a server error that names the quota, the credit or the key costs no try. Only read here.
+  const text = `${(e as Error)?.message} ${message} ${responseExcerpt}`;
+  const refused = serverError && (QUOTA_TEXT.test(text) || REFUSED_KEY_TEXT.test(text));
+  if (WAIT_STATUSES.has(status ?? 0) || WAIT_KINDS.has(kind) || refused) return new WaitError(code, step, provider, waitMs, status);
+  const name = (e as Error)?.name;
+  // A status below 500 whose text speaks of load or capacity is still another 4xx.
+  const loadedByText = kind === "overloaded" && !!status;
+  const down = serverError || (DOWN_KINDS.has(kind) && !loadedByText) || name === "TimeoutError" || name === "AbortError";
+  return down ? new DownError(code, step, provider, waitMs, status) : new CallError(code, step, provider, status);
 }
 
 /**
@@ -50,16 +103,85 @@ export function quotaWaitMs(e: unknown): number | undefined {
 
 /** One text answer of the server model. No tool is offered: the history it reads is data, not an instruction. */
 export async function ask(model: Model, step: ModelStep, params: Pick<LLMRunParams, "systemPrompt" | "prompt" | "timeoutMs">): Promise<string> {
-  if (!model.llm) throw new CallError("model_not_configured", step, model.provider);
-  try {
-    return await model.llm.run({ ...params, taskId: STAGES[step], traceName: STAGES[step], enableTools: false });
-  } catch (e) {
-    const wait = quotaWaitMs(e);
-    if (wait !== undefined) throw new WaitError("provider_quota", step, model.provider, wait, providerErrorStatus(e));
-    const name = (e as Error)?.name;
-    const code = name === "TimeoutError" || name === "AbortError" ? "model_timeout" : "model_call_failed";
-    throw new CallError(code, step, model.provider, providerErrorStatus(e));
-  }
+  const call = async () => {
+    if (!model.llm) throw new WaitError("model_not_configured", step, model.provider);
+    try {
+      return await model.llm.run({ ...params, taskId: STAGES[step], traceName: STAGES[step], enableTools: false });
+    } catch (e) {
+      const status = providerErrorStatus(e);
+      const name = (e as Error)?.name;
+      // No call was made, so this can never be a try.
+      if (name === "ProviderPausedError") throw new WaitError("provider_quota", step, model.provider, providerResetAfterMs(e), status);
+      const { kind } = classifyLlmError(e, 0, 0);
+      const code =
+        kind === "rate_limit" || kind === "quota_exhausted" ? "provider_quota" : name === "TimeoutError" || name === "AbortError" ? "model_timeout" : "model_call_failed";
+      throw callError(e, code, step, model.provider, status);
+    }
+  };
+  return model.guard ? model.guard(step, call) : call();
+}
+
+export interface GuardDeps {
+  store: Pick<SkillSuggestionStore, "stopOf" | "stopProvider" | "answered" | "countFaults" | "noteFault">;
+  session: Pick<DueSession, "userId" | "sessionId" | "current">;
+  /** The team whose work the run does now: a fault is kept on its row. */
+  teamId: () => string;
+  /** One small call to each provider, without session text. */
+  test: Record<Provider, () => Promise<unknown>>;
+  now: () => number;
+}
+
+/** Gives up a test call that takes too long, as a provider that gave no answer. */
+function inTime(call: Promise<unknown>): Promise<unknown> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new DownError("test_timeout", "test", "")), TEST_TIMEOUT_MS)));
+  return Promise.race([call, late]).finally(() => clearTimeout(timer));
+}
+
+const pause = (asked: number) => Math.min(asked || PROVIDER_WAIT_MS, MAX_PROVIDER_PAUSE_MS);
+
+export function providerGuard({ store, session, teamId, test, now }: GuardDeps): Guard {
+  return async (step, call) => {
+    const provider = providerOf(step);
+    const stop = store.stopOf(provider);
+    if (stop) {
+      if (stop.nextAt > now()) throw new HeldError(stop.reason, stop.nextAt - now());
+      let down: WaitError | undefined;
+      try {
+        await inTime(test[provider]());
+      } catch (e) {
+        // Any other answer, also an unreadable one, shows that the provider works.
+        if (e instanceof WaitError) down = e;
+      }
+      // A run that is over writes nothing: the next one can own the row, and an aborted call must not stop the provider.
+      if (!session.current()) throw new HeldError(stop.reason, 0);
+      if (down) {
+        const wait = pause(down.waitMs);
+        store.stopProvider(provider, stop.step, stop.reason, now(), now() + wait);
+        throw new HeldError(stop.reason, wait);
+      }
+      store.answered(provider, now());
+    }
+    const spent = store.countFaults(session);
+    if (spent) {
+      const error = new CallError("provider_failed", step, provider);
+      error.message = spent;
+      error.final = true;
+      throw error;
+    }
+    try {
+      const out = await call();
+      if (session.current()) store.answered(provider, now());
+      return out;
+    } catch (e) {
+      if (e instanceof WaitError && session.current()) {
+        e.waitMs = pause(e.waitMs);
+        store.stopProvider(provider, step, e.message, now(), now() + e.waitMs);
+        if (e instanceof DownError) store.noteFault(session, teamId(), e.message, now());
+      }
+      throw e;
+    }
+  };
 }
 
 /** The JSON object of an answer, with or without a code fence around it. */

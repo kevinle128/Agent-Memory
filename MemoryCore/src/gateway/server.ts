@@ -83,7 +83,7 @@ import { createLangfuseSender } from "../device-capture/langfuse-export.js";
 import { DeviceCaptureStore, captureDbPath } from "../device-capture/store.js";
 import { createEmbeddingService } from "../core/store/embedding.js";
 import { teamCatalog } from "../skill-suggestions/catalog.js";
-import { skillSuggestionSteps } from "../skill-suggestions/steps.js";
+import { currentModels, skillSuggestionSteps, type StepDeps } from "../skill-suggestions/steps.js";
 import { SkillSuggestionStore } from "../skill-suggestions/store.js";
 import type { SkillReader } from "../skill-suggestions/read.js";
 import { startSkillSuggestions, type SkillSuggestionWorker } from "../skill-suggestions/worker.js";
@@ -1107,36 +1107,38 @@ export class TdaiGateway {
     capture.startRetention();
     this.deviceCapture = capture;
     const suggestions = new SkillSuggestionStore(store.connection());
+    const steps: StepDeps = {
+      store: suggestions,
+      model: () => ({
+        // The runner's error line quotes the provider, so it is dropped: the steps log a code of their own.
+        llm: this.core.buildSkillLlmRunner({ debug: (m) => this.logger.debug?.(m), info: (m) => this.logger.info(m), warn: (m) => this.logger.warn(m), error: () => {} }),
+        provider: this.config.memory.llm.provider ?? "openai",
+      }),
+      // Only the provider that an admin configured: the local fallback model of the factory is never used here.
+      embedding: async () => {
+        const config = await (await this.ensureMetadataService(instanceId)).getEmbeddingRuntimeConfig();
+        if (!config) return null;
+        const service = createEmbeddingService(config, this.logger);
+        return { model: `${config.model}:${config.dimensions}`, embed: (texts) => service.embedBatch(texts) };
+      },
+      decision: {
+        loadConfig: async () => (await this.ensureMetadataService(instanceId)).getDecisionProviderRuntime(),
+        recordAudit: async (record) => (await this.ensureMetadataService(instanceId)).recordDecision(record),
+        onAuthRejected: async (config) => (await this.ensureMetadataService(instanceId)).disableDecisionProviderAfterAuthFailure(config),
+      },
+      catalog: async (teamId) => {
+        // The same skill core that a request of this instance gets.
+        const mode = this.storePool?.mode;
+        const core = mode === "tcvdb" || mode === "mongodb" ? await this.resolveSkillCoreForInstance(instanceId) : this.core.getSkillCore();
+        return core ? teamCatalog(core, await this.ensureMetadataService(instanceId), teamId) : null;
+      },
+      now: Date.now,
+    };
     this.skillSuggestions = startSkillSuggestions(this.config.memory.skillSuggestions.enabled, {
       capture: store,
       idleMs: this.config.memory.pipeline.l1IdleTimeoutSeconds * 1000,
-      run: skillSuggestionSteps({
-        store: suggestions,
-        model: () => ({
-          // The runner's error line quotes the provider, so it is dropped: the steps log a code of their own.
-          llm: this.core.buildSkillLlmRunner({ debug: (m) => this.logger.debug?.(m), info: (m) => this.logger.info(m), warn: (m) => this.logger.warn(m), error: () => {} }),
-          provider: this.config.memory.llm.provider ?? "openai",
-        }),
-        // Only the provider that an admin configured: the local fallback model of the factory is never used here.
-        embedding: async () => {
-          const config = await (await this.ensureMetadataService(instanceId)).getEmbeddingRuntimeConfig();
-          if (!config) return null;
-          const service = createEmbeddingService(config, this.logger);
-          return { model: `${config.model}:${config.dimensions}`, embed: (texts) => service.embedBatch(texts) };
-        },
-        decision: {
-          loadConfig: async () => (await this.ensureMetadataService(instanceId)).getDecisionProviderRuntime(),
-          recordAudit: async (record) => (await this.ensureMetadataService(instanceId)).recordDecision(record),
-          onAuthRejected: async (config) => (await this.ensureMetadataService(instanceId)).disableDecisionProviderAfterAuthFailure(config),
-        },
-        catalog: async (teamId) => {
-          // The same skill core that a request of this instance gets.
-          const mode = this.storePool?.mode;
-          const core = mode === "tcvdb" || mode === "mongodb" ? await this.resolveSkillCoreForInstance(instanceId) : this.core.getSkillCore();
-          return core ? teamCatalog(core, await this.ensureMetadataService(instanceId), teamId) : null;
-        },
-        now: Date.now,
-      }),
+      run: skillSuggestionSteps(steps),
+      models: () => currentModels(steps),
       now: Date.now,
       log: this.logger,
     });
