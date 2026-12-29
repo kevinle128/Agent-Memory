@@ -55,7 +55,7 @@ import type {
   SeedResponse,
   GatewayErrorResponse,
 } from "./types.js";
-import type { LLMRunner, Logger } from "../core/types.js";
+import type { Logger } from "../core/types.js";
 import { InstanceConfigProvider } from "../core/instance-config-provider.js";
 import type { VdbConfig, MongoConfig } from "../core/instance-config-provider.js";
 import { wrapWithTrace } from "../core/report/trace-middleware.js";
@@ -84,6 +84,7 @@ import { DeviceCaptureStore, captureDbPath } from "../device-capture/store.js";
 import { createEmbeddingService } from "../core/store/embedding.js";
 import { teamCatalog } from "../skill-suggestions/catalog.js";
 import type { Provider } from "../skill-suggestions/model.js";
+import { sourceRunner } from "../skill-suggestions/source-runner.js";
 import { currentModels, skillSuggestionSteps, type StepDeps } from "../skill-suggestions/steps.js";
 import { SkillSuggestionStore } from "../skill-suggestions/store.js";
 import type { SkillReader } from "../skill-suggestions/read.js";
@@ -655,16 +656,6 @@ export class TdaiGateway {
 
       rawSvc.setSkillAnalysisHooks({
         serverEnabled: this.config.memory.skillSuggestions.enabled,
-        serverModel: () => {
-          try {
-            const runner: LLMRunner | undefined = this.core.buildSkillLlmRunner();
-            return runner?.modelName;
-          } catch {
-            return undefined; // A provider setup that cannot build a runner: the model is missing.
-          }
-        },
-        // The search reads the capture of one instance, so the stops are of that instance. There are none while it is off.
-        // The judge writes its stop into the same table, under its own key.
         stopOf: (model) => (instanceId === (this.config.instanceId ?? "default") ? this.skillReader?.store.stopOf(model as Provider) : undefined),
       });
 
@@ -1125,11 +1116,16 @@ export class TdaiGateway {
     const suggestions = new SkillSuggestionStore(store.connection());
     const steps: StepDeps = {
       store: suggestions,
-      model: () => ({
-        // The runner's error line quotes the provider, so it is dropped: the steps log a code of their own.
-        llm: this.core.buildSkillLlmRunner({ debug: (m) => this.logger.debug?.(m), info: (m) => this.logger.info(m), warn: (m) => this.logger.warn(m), error: () => {} }),
-        provider: this.config.memory.llm.provider ?? "openai",
-      }),
+      // The model that an admin saved for this; the server model is never used here.
+      model: async () => {
+        const setting = await (await this.ensureMetadataService(instanceId)).skillModelRuntime("skill_split");
+        const callLog = { config: this.config.memory.llmCallLog, getStore: l0Store, getInstanceId: () => instanceId, logger: this.logger };
+        return {
+          llm: setting ? sourceRunner(setting, { info: (m) => this.logger.info(m) }, callLog, this.config.memory.llm.timeoutMs) : undefined,
+          provider: setting?.source.source_provider ?? "model",
+          choice: setting ? `${setting.source.group_id}:${setting.model}:${setting.level}` : undefined,
+        };
+      },
       // Only the provider that an admin configured: the local fallback model of the factory is never used here.
       embedding: async () => {
         const config = await (await this.ensureMetadataService(instanceId)).getEmbeddingRuntimeConfig();

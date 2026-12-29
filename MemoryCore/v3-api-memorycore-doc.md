@@ -1591,6 +1591,17 @@ One setting for the whole instance: the model source, model and thinking level t
 
 A source is an API source of the Model Provider page; a subscription pool and a `custom_passthrough` group are not. A source that the judge uses can still be turned off or deleted. Errors: `404 SOURCE_NOT_FOUND`, `409 SOURCE_DISABLED`, `400 SOURCE_MODEL_NOT_FOUND` (not in the list, not selected or not available), `400 SKILL_JUDGE_LEVEL_INVALID`, `400 SKILL_JUDGE_REJECTED` (the test call failed; the text is only its kind, such as `auth`, `timeout`, `quota_exhausted` or `level_refused` (the source does not accept this level for this model)), `400 SKILL_JUDGE_NOT_CONFIGURED` (`toggle` on without a saved source).
 
+### POST /v3/meta/skill-split/*
+
+One setting for the whole instance: the model source, model and thinking level with which the search for repeated tasks splits a session into tasks, summarises each task and names each group. System Admin only (`403 permission_denied`). There is no switch for it. The server model is not used in its place: while no source is saved, the search waits and calls no model. The paths, the fields of the answer, the test call and the errors are those of `skill-judge`, with these differences:
+
+| | `skill-split` |
+|---|---|
+| Paths | `get`, `update`. There is no `toggle` |
+| Defaults | `claude-haiku-5-5`, `medium`; `enabled` is always `true` |
+
+A change of source, model or level gives each failed session of the search new tries. A new key of the source is used by the next call.
+
 ### POST /v3/meta/subscription-pool/*
 
 A Subscription Pool belongs to one team: one pool row (with `team_id`) per team and provider (`claude`, `codex`, `antigravity`), with its accounts. Every call except `settings/update` names the team (`team_id`, required). Rules:
@@ -1632,13 +1643,13 @@ The switch of a team for the analysis of its sessions (the search for repeated t
 
 View: `{ enabled, on_since, version, server_enabled, models }`. `on_since` is the ISO time of the last switch-on, `null` while off. `version` is `null` for a team that was never saved. `server_enabled` is the main switch of the server, `memory.skillSuggestions.enabled`: it is not one of the models and `save` does not check it.
 
-`models` has the keys `model` (server model), `jev`, `embedding` and `judge`, each `{ state, stop }`, where `stop` is `null` unless the state is `stopped`:
+`models` has the keys `model` (the model that splits, see `skill-split`), `jev`, `embedding` and `judge`, each `{ state, stop }`, where `stop` is `null` unless the state is `stopped`:
 
 | `state` | Meaning |
 |---|---|
 | `ready` | Configured and on |
 | `stopped` | A call to it failed. `stop` has the `step`, the `model` (model name), the `reason` (a fixed code) and `next_at` (ISO time of the next test). A config that turned itself off after `401` or `403` is also `stopped` |
-| `missing` | No config, or turned off by an admin. `judge` is `missing` while the skill judge is off or its source does not offer the chosen model and level |
+| `missing` | No config, or turned off by an admin. `model` is `missing` while no source is saved for it, or the source is off or does not offer the chosen model and level. `judge` is `missing` while the skill judge is off or its source does not offer the chosen model and level |
 
 No answer holds a key, an address or the text of a provider error.
 

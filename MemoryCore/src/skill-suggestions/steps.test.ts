@@ -1,7 +1,5 @@
 /** The first three steps of a run, on captured turns, with a model that answers from a script. */
 
-import { createServer, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
 import { describe, expect, it, vi } from "vitest";
 import { StandaloneHostAdapter } from "../adapters/standalone/host-adapter.js";
 import { parseConfig } from "../config.js";
@@ -251,21 +249,24 @@ describe("the first three steps", () => {
 
 describe("on the gateway", () => {
   it("logs a failed split under its own stage name, and its text in no server log line or state row", async () => {
-    const server: Server = createServer((_req, res) => {
-      res.writeHead(400, { "content-type": "application/json" });
-      res.end(JSON.stringify({ error: { message: `bad request ${MARKER}`, type: "invalid_request_error" } }));
-    });
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    // The model source of the split setting, which refuses the request and quotes it.
+    vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ error: { message: `bad request ${MARKER}`, type: "invalid_request_error" } }), { status: 400 }));
+    cleanups.push(() => vi.unstubAllGlobals());
+    const setting = {
+      source: { group_id: "group-1", base_url: "https://models.example.com", api_key: "source-key", source_provider: "other", source_formats: ["anthropic-messages"] },
+      model: "model-a",
+      level: "medium",
+    };
     const h = setup();
-    const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
     const lines: string[] = [];
     const logger = { debug: (m: string) => lines.push(m), info: (m: string) => lines.push(m), warn: (m: string) => lines.push(m), error: (m: string) => lines.push(m) };
-    const llm = { enabled: true, baseUrl, apiKey: "test-key", model: "test-model" };
+    const llm = { enabled: true, baseUrl: "http://127.0.0.1:9/v1", apiKey: "test-key", model: "server-model" };
     const config = parseConfig({ llm, skillSuggestions: { enabled: true }, pipeline: { l1IdleTimeoutSeconds: 0 } });
     const core = new TdaiCore({ hostAdapter: new StandaloneHostAdapter({ dataDir: h.dir, llmConfig: llm, logger, platform: "gateway" }), config, instanceId: "instance-1" });
     const calls: { stage: string; trace_name: string; outcome: string }[] = [];
     (core as unknown as { vectorStore: unknown }).vectorStore = { insertLlmCall: async (r: (typeof calls)[number]) => void calls.push(r) };
-    const gateway = { config: { memory: config, observability: {} }, logger, core } as unknown as {
+    const metadata = { skillModelRuntime: async () => setting, getEmbeddingRuntimeConfig: async () => null, getDecisionProviderRuntime: async () => null };
+    const gateway = { config: { memory: config, observability: {} }, logger, core, ensureMetadataService: async () => metadata } as unknown as {
       deviceCaptureStore: DeviceCaptureStore;
       skillSuggestions: SkillSuggestionWorker;
     };
@@ -275,7 +276,6 @@ describe("on the gateway", () => {
     const capture = start.call(gateway, `${h.dir}/gateway.db`, "instance-1");
     vi.unstubAllEnvs();
     cleanups.push(h.cleanup, () => {
-      server.close();
       gateway.skillSuggestions.stop();
       capture.stop();
       gateway.deviceCaptureStore.close();
@@ -298,7 +298,7 @@ describe("on the gateway", () => {
 
     await expect.poll(() => calls.length).toBe(1);
     expect(calls[0]).toMatchObject({ stage: "skill-suggestion-split", trace_name: "skill-suggestion-split", outcome: "error" });
-    expect(db.prepare("SELECT reason, status FROM skill_suggestion_sessions").get()).toEqual({ reason: "model_call_failed status=400 provider=openai step=split", status: "waiting" });
+    expect(db.prepare("SELECT reason, status FROM skill_suggestion_sessions").get()).toEqual({ reason: "model_call_failed status=400 provider=other step=split", status: "waiting" });
     expect(lines.filter((l) => l.includes("step=split"))).toHaveLength(1);
     expect(lines.join("\n")).not.toContain(MARKER);
   });

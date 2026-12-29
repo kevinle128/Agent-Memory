@@ -6,7 +6,7 @@
 import { redactSecrets } from "../core/report/llm-error-classifier.js";
 import { ask, CallError, jsonObject, type Model } from "./model.js";
 import { productNames } from "./names.js";
-import { SPLIT_PROMPT } from "./prompts.js";
+import { SPLIT_PROMPT, SPLIT_SKILL } from "./prompts.js";
 import type { SessionItem } from "./worker.js";
 
 const MAX_ITEMS = 800;
@@ -14,7 +14,7 @@ const MAX_ATTEMPTS = 3;
 /** The newest lines keep more of their text. */
 const RECENT_LINES = 60;
 /** A split of a long history takes minutes, and it holds nothing but the next session of the search. */
-const SPLIT_TIMEOUT_MS = 900_000;
+const SPLIT_TIMEOUT_MS = 290_000;
 
 export type Role = "USER" | "ASSISTANT" | "THINKING" | "TOOL" | "DELEGATE" | "INTERNAL SUBAGENT";
 
@@ -250,13 +250,16 @@ function better(a: Checked, b: Checked): boolean {
   return at >= 0 && x[at]! < y[at]!;
 }
 
+/** The split prompt with the split skill. An empty skill leaves the prompt, and so its version, as they are. */
+export const splitPrompt = (): string => (SPLIT_SKILL ? `${SPLIT_PROMPT}\n${SPLIT_SKILL}` : SPLIT_PROMPT);
+
 /** The best of up to three answers about one window. An answer that fails its checks is asked again with its errors. */
 async function splitWindow(model: Model, lines: readonly Line[], body: string, current: () => boolean): Promise<Checked | null> {
   let best: Checked | undefined;
   let feedback: string[] = [];
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
     if (!current()) return null;
-    let prompt = `${SPLIT_PROMPT}\n\nReturn only JSON. The history may be a window of a longer session. Assign only the item ids shown in this window.\n`;
+    let prompt = `${splitPrompt()}\n\nReturn only JSON. The history may be a window of a longer session. Assign only the item ids shown in this window.\n`;
     if (feedback.length) prompt += `Previous response errors to fix:\n${feedback.slice(0, 20).join("\n")}`;
     const answer = await ask(model, "split", { systemPrompt: prompt, prompt: body, timeoutMs: SPLIT_TIMEOUT_MS });
     let reply: Record<string, unknown>;

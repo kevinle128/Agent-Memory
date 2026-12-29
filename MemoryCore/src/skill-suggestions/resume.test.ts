@@ -4,7 +4,7 @@
  */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { nameAnswer, providers, running, scripted, splitByQuestion, SUMMARY, type JevBody } from "./run-test-support.js";
+import { captureTurn, nameAnswer, providers, running, scripted, splitByQuestion, SUMMARY, type JevBody } from "./run-test-support.js";
 import { IDLE_MS, T0 } from "./test-support.js";
 
 /** A text that must reach no log, record or state row. */
@@ -27,24 +27,6 @@ const refused = (statusCode: number, retryAfter?: string): never => {
 
 const stopped = (h: Running) => h.rows("providers").filter((r) => r.next_at != null).map((r) => r.provider);
 const faults = (h: Running) => h.rows("work").filter((r) => r.fault_at != null).map((r) => r.fault_reason);
-
-/** One captured turn of one team, written as the capture history leaves it. */
-function captureTurn(h: Running, turn: string, texts: string[], o: { session?: string; endedAt?: number } = {}) {
-  const session = o.session ?? "sess-long";
-  const endedAt = o.endedAt ?? T0 + 1000;
-  const db = h.store.connection();
-  db.prepare(
-    "INSERT INTO device_capture_turns (device_id, stream_id, turn_id, user_id, session_id, tool, end_seq, ended_at, complete, l0_done, timeline_done, resolved, team_id) VALUES ('dev-a', ?, ?, 'user-a', ?, 'claude', 1, ?, 1, 1, 1, 1, 'team-1')",
-  ).run(turn, turn, session, endedAt);
-  const add = db.prepare("INSERT INTO device_capture_items (device_id, stream_id, turn_id, idx, item) VALUES ('dev-a', ?, ?, ?, ?)");
-  db.exec("BEGIN");
-  texts.forEach((text, i) => {
-    const type = text.startsWith("looked") ? "assistant_message" : "user_message";
-    add.run(turn, turn, i, JSON.stringify({ id: `s1.${i}`, ts: endedAt, type, text }));
-  });
-  db.exec("COMMIT");
-  h.store.onTurnsChanged!([{ userId: "user-a", sessionId: session, agentKey: null, endedAt }]);
-}
 
 /** A history that the split reads in three windows of 800 lines, each with its own question. */
 const PARTS = ["alpha job", "bravo work", "charlie task"];
@@ -486,6 +468,77 @@ describe("a stopped provider", () => {
     await run;
     expect(h.state("sess-ag1")).toMatchObject({ status: "waiting", tries: 0, next_at: h.clock.now + 10 * MINUTE });
     expect(model.of("split")).toHaveLength(1);
+  });
+});
+
+describe("a stop of the time without a config", () => {
+  const stop = (h: Running, provider: string) => h.rows("providers").find((r) => r.provider === provider)!;
+
+  /** One session that meets a model which is not there, and a second run of it with `answer` as the model. */
+  async function configured(answer: () => never) {
+    const model = scripted({ split: answer, test: answer });
+    const h = running(model);
+    h.use({ ...model, llm: undefined } as unknown as Script);
+    await h.turns([[JOB, 1]]);
+    await h.due();
+    const first = stop(h, "model");
+    expect(first).toMatchObject({ reason: "model_not_configured provider=openai step=split", step: "split" });
+    h.use(model);
+    await h.due();
+    return { h, first };
+  }
+
+  it("takes the fault of the first call that is made, and keeps its start and its step", async () => {
+    const { h, first } = await configured(() => refused(429));
+    const reason = "provider_quota status=429 provider=openai step=split";
+    expect(stop(h, "model")).toMatchObject({ reason, step: "split", since: first.since, next_at: h.clock.now + 10 * MINUTE });
+    expect(h.state("sess-ag1")).toMatchObject({ status: "waiting", tries: 0, reason });
+  });
+
+  it("does the same for the embedding provider", async () => {
+    const h = running();
+    let there = false;
+    h.p.embedding = async () =>
+      there
+        ? {
+          model: "test-embed:2",
+          embed: async () => {
+            throw failure({ httpStatus: 429 });
+          },
+        }
+        : null;
+    await h.turns([[JOB, 10]]);
+    await h.due();
+    expect(stop(h, "embedding").reason).toBe("provider_missing provider=embedding step=embed");
+    there = true;
+    await h.due();
+    expect(stop(h, "embedding").reason).toBe("provider_quota status=429 provider=embedding step=embed");
+  });
+
+  it("keeps the first reason of a stop that a failed call made", async () => {
+    let status = 429;
+    const model = scripted({ split: () => refused(status), test: () => refused(status) });
+    const h = running(model);
+    await h.turns([[JOB, 1]]);
+    await h.due();
+    status = 500;
+    await h.due();
+    expect(stop(h, "model").reason).toBe("provider_quota status=429 provider=openai step=split");
+  });
+
+  it("keeps the reason of the decision provider, which can mean more than no config", async () => {
+    const p = providers();
+    const config = p.config;
+    p.config = null;
+    const h = running(scripted(), p);
+    await h.turns([[JOB, 10]], "ag0");
+    await h.due();
+    await h.turns([[JOB, 10]], "ag1");
+    await h.due();
+    p.config = config;
+    p.fail = () => new Response("", { status: 429 });
+    await h.due();
+    expect(stop(h, "jev").reason).toBe("provider_missing provider=jev step=judge");
   });
 });
 

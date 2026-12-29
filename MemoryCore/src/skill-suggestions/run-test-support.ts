@@ -193,4 +193,22 @@ export function running(model = scripted(), p = providers()) {
   return { ...h, worker, entry, use, turns, due, tasks, task, rows, stored, model, p };
 }
 
+/** One captured turn of one team, written as the capture history leaves it. */
+export function captureTurn(h: ReturnType<typeof running>, turn: string, texts: string[], o: { session?: string; endedAt?: number } = {}) {
+  const session = o.session ?? "sess-long";
+  const endedAt = o.endedAt ?? T0 + 1000;
+  const db = h.store.connection();
+  db.prepare(
+    "INSERT INTO device_capture_turns (device_id, stream_id, turn_id, user_id, session_id, tool, end_seq, ended_at, complete, l0_done, timeline_done, resolved, team_id) VALUES ('dev-a', ?, ?, 'user-a', ?, 'claude', 1, ?, 1, 1, 1, 1, 'team-1')",
+  ).run(turn, turn, session, endedAt);
+  const add = db.prepare("INSERT INTO device_capture_items (device_id, stream_id, turn_id, idx, item) VALUES ('dev-a', ?, ?, ?, ?)");
+  db.exec("BEGIN");
+  texts.forEach((text, i) => {
+    const type = text.startsWith("looked") ? "assistant_message" : "user_message";
+    add.run(turn, turn, i, JSON.stringify({ id: `s1.${i}`, ts: endedAt, type, text }));
+  });
+  db.exec("COMMIT");
+  h.store.onTurnsChanged!([{ userId: "user-a", sessionId: session, agentKey: null, endedAt }]);
+}
+
 export const records = (task: Task) => [...task.steps].sort(([a], [b]) => a - b).map(([step, r]) => [step, r.status, r.reason]);

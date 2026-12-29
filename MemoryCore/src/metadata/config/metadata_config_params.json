@@ -72,6 +72,18 @@
           "allowed_scopes": ["global"]
         }
       ]
+    },
+    {
+      "module": "skill_split",
+      "description": "Skill split settings",
+      "params": [
+        {
+          "param_name": "setting",
+          "param_value": "{\"enabled\":true,\"source_group_id\":\"\",\"model\":\"claude-haiku-5-5\",\"thinking\":\"medium\"}",
+          "description": "Source, model and thinking level that split sessions into tasks, summarise them and name their groups",
+          "allowed_scopes": ["global"]
+        }
+      ]
     }
   ]
 }

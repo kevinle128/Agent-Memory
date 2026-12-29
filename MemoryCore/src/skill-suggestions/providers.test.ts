@@ -260,39 +260,66 @@ describe("a provider that fails", () => {
 });
 
 describe("on the gateway", () => {
-  it("waits for the providers that an admin has not set up, and uses the embedding provider once it is there", async () => {
-    let embeddingCalls = 0;
+  const SOURCE = "https://models.example.com";
+  /** The setting of the model that splits, as the metadata service gives it to a run. */
+  const setting = (model: string, key = "source-key-1") => ({
+    source: { group_id: "group-1", base_url: SOURCE, api_key: key, source_provider: "other", source_formats: ["anthropic-messages"] },
+    model,
+    level: "medium",
+  });
+
+  /** A gateway with two captured sessions; the model source, the embedding provider and the server model are fakes. */
+  async function onGateway() {
+    const served = { embeddings: 0, chat: 0 };
     const server: Server = createServer((req, res) => {
       let raw = "";
       req.on("data", (chunk) => (raw += chunk));
       req.on("end", () => {
-        const body = JSON.parse(raw) as { input: string[]; messages: { content: string | { text: string }[] }[] };
         res.writeHead(200, { "content-type": "application/json" });
-        if (req.url!.endsWith("/embeddings")) {
-          embeddingCalls++;
-          return void res.end(JSON.stringify({ data: body.input.map((_, index) => ({ index, embedding: [1, 0] })) }));
+        if (!req.url!.endsWith("/embeddings")) {
+          served.chat++;
+          return void res.end("{}");
         }
-        const content = body.messages.at(-1)!.content;
-        const prompt = typeof content === "string" ? content : content.map((c) => c.text).join("");
-        const answer = /^\[t1\] /m.test(prompt) ? splitByQuestion(prompt) : JSON.stringify({ summary: SUMMARY });
-        res.end(JSON.stringify({
-          id: "c", object: "chat.completion", created: 1, model: "test-model",
-          choices: [{ index: 0, message: { role: "assistant", content: answer }, finish_reason: "stop" }],
-          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
-        }));
+        served.embeddings++;
+        const { input } = JSON.parse(raw) as { input: string[] };
+        res.end(JSON.stringify({ data: input.map((_, index) => ({ index, embedding: [1, 0] })) }));
       });
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    /** The calls to the model source, and what it answers with while a test sets it. */
+    const calls: { key: string; model: string; split: boolean; timeoutMs: number | undefined }[] = [];
+    const made = new WeakMap<AbortSignal, number>();
+    const timeout = AbortSignal.timeout.bind(AbortSignal);
+    vi.spyOn(AbortSignal, "timeout").mockImplementation((ms: number) => {
+      const signal = timeout(ms);
+      made.set(signal, ms);
+      return signal;
+    });
+    const source: { refuse?: () => Response } = {};
+    const real = globalThis.fetch;
+    vi.stubGlobal("fetch", async (url: string | URL | Request, init?: RequestInit) => {
+      if (!String(url).startsWith(SOURCE)) return real(url, init);
+      const body = JSON.parse(String(init!.body)) as { model: string; messages: { content: string }[] };
+      const prompt = body.messages[0]!.content;
+      const split = /^\[t1\] /m.test(prompt);
+      calls.push({ key: (init!.headers as Record<string, string>)["x-api-key"]!, model: body.model, split, timeoutMs: made.get(init!.signal!) });
+      const text = split ? splitByQuestion(prompt) : JSON.stringify({ summary: SUMMARY });
+      return source.refuse?.() ?? new Response(JSON.stringify({ stop_reason: "end_turn", content: [{ type: "text", text }], usage: { input_tokens: 7, output_tokens: 3 } }));
+    });
+
     const h = setup();
     const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
-    const logger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} };
-    const llm = { enabled: true, baseUrl, apiKey: "test-key", model: "test-model" };
-    const config = parseConfig({ llm, skillSuggestions: { enabled: true }, pipeline: { l1IdleTimeoutSeconds: 0 } });
+    const lines: string[] = [];
+    const logger = { debug: () => {}, info: (m: string) => void lines.push(m), warn: (m: string) => void lines.push(m), error: (m: string) => void lines.push(m) };
+    const llm = { enabled: true, baseUrl, apiKey: "test-key", model: "server-model", timeoutMs: 300_000 };
+    const config = parseConfig({ llm, skillSuggestions: { enabled: true } });
     const core = new TdaiCore({ hostAdapter: new StandaloneHostAdapter({ dataDir: h.dir, llmConfig: llm, logger, platform: "gateway" }), config, instanceId: "instance-1" });
-    (core as unknown as { vectorStore: unknown }).vectorStore = { insertLlmCall: async () => {} };
-    let embeddingConfig: object | null = null;
+    const rows: unknown[] = [];
+    (core as unknown as { vectorStore: unknown }).vectorStore = { insertLlmCall: async (row: unknown) => void rows.push(row) };
+    const set: { split: ReturnType<typeof setting> | null; embedding: object | null } = { split: null, embedding: null };
     const metadata = {
-      getEmbeddingRuntimeConfig: async () => embeddingConfig,
+      skillModelRuntime: async (name: string) => (name === "skill_split" ? set.split : null),
+      getEmbeddingRuntimeConfig: async () => set.embedding,
       getDecisionProviderRuntime: async () => null,
       recordDecision: async () => {},
       disableDecisionProviderAfterAuthFailure: async () => {},
@@ -313,35 +340,79 @@ describe("on the gateway", () => {
       gateway.deviceCaptureStore.close();
     });
 
-    // One captured turn of ten model calls in each of two sessions, as the capture history leaves them.
     const db = gateway.deviceCaptureStore.connection();
-    const endedAt = Date.now();
-    for (const [stream, session] of [["s1", "sess-a"], ["s2", "sess-b"]]) {
+    /** One captured turn of ten model calls, as the capture history leaves it. */
+    const captured = (session: string) => {
+      const endedAt = Date.now();
       db.prepare(
         "INSERT INTO device_capture_turns (device_id, stream_id, turn_id, user_id, session_id, tool, end_seq, ended_at, complete, l0_done, timeline_done, resolved, team_id) VALUES ('dev-a', ?, 't1', 'user-a', ?, 'claude', 1, ?, 1, 1, 1, 1, 'team-1')",
-      ).run(stream!, session!, endedAt);
+      ).run(session, session, endedAt);
       const items = [{ id: "s1.0", ts: endedAt, type: "user_message", text: JOB }, ...Array.from({ length: 10 }, (_, n) => ({ id: `s${n + 2}.0`, ts: endedAt, type: "assistant_message", text: "Looked." }))];
-      items.forEach((item, idx) => db.prepare("INSERT INTO device_capture_items (device_id, stream_id, turn_id, idx, item) VALUES ('dev-a', ?, 't1', ?, ?)").run(stream!, idx, JSON.stringify(item)));
-      gateway.deviceCaptureStore.onTurnsChanged!([{ userId: "user-a", sessionId: session!, agentKey: null, endedAt }]);
-    }
+      items.forEach((item, idx) => db.prepare("INSERT INTO device_capture_items (device_id, stream_id, turn_id, idx, item) VALUES ('dev-a', ?, 't1', ?, ?)").run(session, idx, JSON.stringify(item)));
+      gateway.deviceCaptureStore.onTurnsChanged!([{ userId: "user-a", sessionId: session, agentKey: null, endedAt }]);
+    };
     const states = () => db.prepare("SELECT session_id, status, tries, reason FROM skill_suggestion_sessions ORDER BY session_id").all();
     const due = async () => {
       db.exec("UPDATE skill_suggestion_sessions SET next_at = rowid WHERE status = 'waiting'");
       db.exec("UPDATE skill_suggestion_providers SET next_at = 0 WHERE next_at IS NOT NULL");
       await gateway.skillSuggestions.runDue();
     };
+    return { db, baseUrl, set, served, source, calls, lines, rows, captured, states, due };
+  }
 
-    await due();
-    const missing = { status: "waiting", tries: 0, reason: "provider_missing provider=embedding step=embed" };
-    expect(states()).toEqual([{ session_id: "sess-a", ...missing }, { session_id: "sess-b", ...missing }]);
-    expect(embeddingCalls).toBe(0);
+  it("waits for the model that an admin has not set, never takes the server model, and goes on by itself", async () => {
+    const g = await onGateway();
+    g.captured("sess-a");
+    g.captured("sess-b");
+    await g.due();
+    const noModel = { status: "waiting", tries: 0, reason: "model_not_configured provider=model step=split" };
+    expect(g.states()).toEqual([{ session_id: "sess-a", ...noModel }, { session_id: "sess-b", ...noModel }]);
+    expect([g.calls.length, g.served.chat, g.served.embeddings]).toEqual([0, 0, 0]);
 
-    embeddingConfig = { provider: "openai", baseUrl, apiKey: "test-key", model: "test-embed", dimensions: 2, version: 1 };
-    await due();
-    expect(states()).toEqual([
+    g.set.split = setting("model-a");
+    await g.due();
+    const noEmbedding = { status: "waiting", tries: 0, reason: "provider_missing provider=embedding step=embed" };
+    expect(g.states()).toEqual([{ session_id: "sess-a", ...noEmbedding }, { session_id: "sess-b", ...noEmbedding }]);
+
+    g.set.embedding = { provider: "openai", baseUrl: g.baseUrl, apiKey: "test-key", model: "test-embed", dimensions: 2, version: 1 };
+    await g.due();
+    expect(g.states()).toEqual([
       { session_id: "sess-a", status: "done", tries: 0, reason: "" },
       { session_id: "sess-b", status: "waiting", tries: 0, reason: "provider_missing provider=jev step=judge" },
     ]);
-    expect(db.prepare("SELECT DISTINCT model FROM skill_suggestion_steps WHERE step = 4").all()).toEqual([{ model: "test-embed:2" }]);
+    // Split and summary of both sessions, all by the chosen model.
+    expect(g.calls.filter((c) => c.split)).toHaveLength(2);
+    expect(g.calls.filter((c) => !c.split).length).toBeGreaterThanOrEqual(2);
+    expect(g.calls.every((c) => c.model === "model-a" && c.key === "source-key-1")).toBe(true);
+    // The split has its own time; a summary gets the time of the server config.
+    expect(g.calls.filter((c) => c.split).map((c) => c.timeoutMs)).toEqual([290_000, 290_000]);
+    expect(g.calls.filter((c) => !c.split && c.timeoutMs !== 45_000).map((c) => c.timeoutMs)).toEqual([300_000, 300_000]);
+    expect(g.served.chat).toBe(0);
+    expect(g.db.prepare("SELECT DISTINCT model FROM skill_suggestion_steps WHERE step IN (1, 3) ORDER BY step").all()).toEqual([{ model: "model-a" }]);
+    expect(g.lines.filter((line) => line.startsWith("[skill-suggestions] call=skill-suggestion-split model=model-a "))).toHaveLength(2);
+  });
+
+  it("gives a failed session new tries after another choice of model, and takes a new key in the next run", async () => {
+    const g = await onGateway();
+    g.set.split = setting("model-a");
+    g.source.refuse = () => new Response("bad request", { status: 400 });
+    g.captured("sess-a");
+    for (let i = 0; i < 3; i++) await g.due();
+    expect(g.states()).toEqual([{ session_id: "sess-a", status: "failed", tries: 3, reason: "model_call_failed status=400 provider=other step=split" }]);
+    expect(g.rows).toHaveLength(3);
+
+    // A new key is no other model: the failed session stays, and the next run of a session uses the key.
+    g.source.refuse = undefined;
+    g.set.split = setting("model-a", "source-key-2");
+    g.captured("sess-b");
+    await g.due();
+    expect(g.states()[0]).toMatchObject({ status: "failed" });
+    expect(g.calls.at(-1)).toMatchObject({ key: "source-key-2" });
+
+    g.set.split = setting("model-b", "source-key-2");
+    await g.due();
+    expect(g.states()[0]).toMatchObject({ session_id: "sess-a", status: "waiting", tries: 0 });
+    expect(g.calls.at(-1)).toMatchObject({ model: "model-b" });
+    expect(g.served.chat).toBe(0);
   });
 });
