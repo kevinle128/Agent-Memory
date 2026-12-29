@@ -1,6 +1,6 @@
 /**
- * The catch-up loop starts open L1 failures again: only when the pipeline is idle, the oldest first, after a wait that
- * grows with the age of the failure, and once for each stored failure and start.
+ * The catch-up loop starts the sessions that waited at the start, then the open L1 failures: only when the pipeline is
+ * idle, the oldest first, a failure after a wait that grows with its age, and once for each start.
  */
 
 import fs from "node:fs/promises";
@@ -19,6 +19,7 @@ import { StoragePaths } from "../core/storage/types.js";
 import type { IMemoryStore } from "../core/store/types.js";
 import type { LLMRunner } from "../core/types.js";
 import { createL1Runner } from "../utils/pipeline-factory.js";
+import { SessionFilter } from "../utils/session-filter.js";
 import { L1CatchUp } from "./l1-catch-up.js";
 import { buildAgentPipelineLockKey, PipelineWorker, type PipelineWorkerConfig, type TaskExecutor } from "./pipeline-worker.js";
 import { WorkerPermitPool } from "./worker-permit-pool.js";
@@ -63,8 +64,9 @@ async function setup(failures: Record<string, ReturnType<typeof failure>>, rows 
   const backend = new LocalStateBackend();
   cleanups.push(() => backend.destroy());
   const enqueue = vi.spyOn(backend, "enqueueTask");
-  const newLoop = () => new L1CatchUp({
-    backend, instanceId: "inst-a", resolveStorage: async () => storage, resolveStore: async () => store, logger: quietLogger,
+  const newLoop = (sessionFilter = new SessionFilter()) => new L1CatchUp({
+    backend, instanceId: "inst-a", resolveStorage: async () => storage, resolveStore: async () => store, sessionFilter,
+    logger: quietLogger,
   });
   /** Sessions of the tasks that the loop enqueued, in order. */
   const started = () => enqueue.mock.calls.filter(([t]) => t.data?.triggeredBy === "l1_catch_up").map(([t]) => t.sessionId);
@@ -238,6 +240,133 @@ describe("L1CatchUp order and waits", () => {
     await t.loop.tick();
     await t.loop.tick();
     expect(t.started()).toEqual(["s-1"]);
+  });
+});
+
+/** Gives the store these sessions with unread messages, in this order. */
+function waitingSessions(t: Awaited<ReturnType<typeof setup>>, ...sessionKeys: string[]) {
+  const scan = vi.fn<NonNullable<IMemoryStore["listL0SessionsWaiting"]>>(
+    async () => sessionKeys.map((sessionKey) => ({ sessionKey, teamId: "team-a", agentId: "agent-a" })),
+  );
+  t.store.listL0SessionsWaiting = scan;
+  return scan;
+}
+
+/** Ends the running task, then gives the loop its next idle tick. */
+async function nextTick(t: Awaited<ReturnType<typeof setup>>, loop = t.loop) {
+  await t.finishTask();
+  await loop.tick();
+}
+
+describe("L1CatchUp with sessions that waited at the start", () => {
+  it("starts them before a due failure, and the failure when none is left", async () => {
+    const t = await setup({ "s-failed": failure(2 * HOUR) });
+    const scan = waitingSessions(t, "s-wait-1", "s-wait-2");
+    await t.loop.tick();
+    await nextTick(t);
+    await nextTick(t);
+    await nextTick(t);
+    expect(t.started()).toEqual(["s-wait-1", "s-wait-2", "s-failed"]);
+    expect(scan).toHaveBeenCalledTimes(1);
+    expect(t.enqueue.mock.calls[0]![0]).toMatchObject({
+      type: "L1", instanceId: "inst-a", teamId: "team-a", agentId: "agent-a",
+      data: { instanceId: "inst-a", teamId: "team-a", agentId: "agent-a", triggeredBy: "l1_catch_up" },
+    });
+  });
+
+  it("gives the store the stored cursor of each session, and 0 without one", async () => {
+    const t = await setup({});
+    await t.storage.writeFile(StoragePaths.checkpoint, JSON.stringify({ runner_states: { "s-read": { last_l1_cursor: 5_000 } } }));
+    const scan = waitingSessions(t);
+    await t.loop.tick();
+    const cursorOf = scan.mock.calls[0]![0];
+    expect([cursorOf("s-read"), cursorOf("s-new")]).toEqual([5_000, 0]);
+  });
+
+  it("leaves a session with a stored failure to the wait of the failure", async () => {
+    const t = await setup({ "s-failed": failure(5 * 60_000) });
+    waitingSessions(t, "s-failed", "s-wait");
+    await t.loop.tick();
+    await nextTick(t);
+    expect(t.started()).toEqual(["s-wait"]);
+  });
+
+  it("scans again at the next idle tick after a scan that threw", async () => {
+    const t = await setup({});
+    const scan = waitingSessions(t, "s-wait");
+    scan.mockRejectedValueOnce(new Error("database is locked"));
+    await t.loop.tick();
+    expect(t.started()).toEqual([]);
+    await t.loop.tick();
+    expect(t.started()).toEqual(["s-wait"]);
+    expect(scan).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not start a session that a timer in memory will run", async () => {
+    const t = await setup({});
+    await t.backend.captureAtomic({
+      instanceId: "inst-a", sessionId: "s-live", teamId: "team-a", agentId: "agent-a", threshold: 5,
+      fireAtMs: Date.now() + HOUR, timerMember: "s-live:L1_idle", taskPayload: otherTask("s-live"), nowMs: Date.now(), rounds: 1,
+    });
+    waitingSessions(t, "s-live", "s-wait");
+    await t.loop.tick();
+    await nextTick(t);
+    expect(t.started()).toEqual(["s-wait"]);
+  });
+
+  it("does not start a session whose timer has no team and agent, though its stored rows have the defaults", async () => {
+    const t = await setup({});
+    await t.backend.captureAtomic({
+      instanceId: "inst-a", sessionId: "s-live", threshold: 5,
+      fireAtMs: Date.now() + HOUR, timerMember: "s-live:L1_idle", taskPayload: otherTask("s-live"), nowMs: Date.now(), rounds: 1,
+    });
+    waitingSessions(t).mockResolvedValue([
+      { sessionKey: "s-live", teamId: "default", agentId: "default" },
+      { sessionKey: "s-wait", teamId: "default", agentId: "default" },
+    ]);
+    await t.loop.tick();
+    await nextTick(t);
+    expect(t.started()).toEqual(["s-wait"]);
+  });
+
+  it("does not start a session of an excluded agent or of a built-in rule", async () => {
+    const t = await setup({});
+    waitingSessions(t, "agent:bench-judge-1:main", "temp:slug", "agent:kite:main");
+    const loop = t.newLoop(new SessionFilter(["bench-judge-*"]));
+    await loop.tick();
+    await nextTick(t, loop);
+    expect(t.started()).toEqual(["agent:kite:main"]);
+  });
+
+  it("starts the same session at the next idle tick when a task arrives after the scan", async () => {
+    const t = await setup({});
+    waitingSessions(t, "s-wait-1", "s-wait-2").mockImplementationOnce(async () => {
+      await t.backend.enqueueTask(otherTask());
+      return [{ sessionKey: "s-wait-1", agentId: "agent-a" }, { sessionKey: "s-wait-2", agentId: "agent-a" }];
+    });
+    await t.loop.tick();
+    expect(t.started()).toEqual([]);
+    await nextTick(t);
+    expect(t.started()).toEqual(["s-wait-1"]);
+  });
+
+  it("sets no timer for a failed run, and starts it again only when the failure is due", async () => {
+    const t = await setup({}, ["s-wait"]);
+    waitingSessions(t, "s-wait");
+    const model = await stubModel(400);
+    startL1Worker(t, model.llmRunner);
+    const timers = [vi.spyOn(t.backend, "setTimer"), vi.spyOn(t.backend, "setTimerIfEarlier")];
+
+    await t.loop.tick();
+    await vi.waitFor(async () => expect((await storedFailure(t, "s-wait")).reason).toBe("llm_error: status=400"));
+    await idle(t.backend);
+    await t.loop.tick();
+    expect(t.started()).toEqual(["s-wait"]);
+    for (const timer of timers) expect(timer).not.toHaveBeenCalled();
+
+    advanceClock(HOUR);
+    await t.loop.tick();
+    expect(t.started()).toEqual(["s-wait", "s-wait"]);
   });
 });
 

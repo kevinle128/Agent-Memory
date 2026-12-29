@@ -1,4 +1,4 @@
-/** A memory extraction that failed is tried again after a restart of Core, without a new message. */
+/** A memory extraction that failed, or that still waited, runs after a restart of Core without a new message. */
 
 import { readFile, writeFile, mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
@@ -6,6 +6,7 @@ import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { LocalStateBackend } from "../core/state/local-backend.js";
 import { API_KEY, portOf, stubGatewayEnv } from "./server-lifecycle-test-support.js";
 import { TdaiGateway } from "./server.js";
 
@@ -82,11 +83,15 @@ async function post(gateway: TdaiGateway, route: string, body: object) {
   return (await res.json()) as { data: { total: number; items: Array<{ content: string }> } };
 }
 
-const addMessage = (gateway: TdaiGateway, content: string) =>
-  post(gateway, "/v2/conversation/add", { session_id: SESSION, ...OWNER, messages: [{ role: "user", content }] });
+const addMessage = (gateway: TdaiGateway, content: string, session = SESSION) =>
+  post(gateway, "/v2/conversation/add", { session_id: session, ...OWNER, messages: [{ role: "user", content }] });
 
-/** A message gets a 429, Core stops, the failure gets old, and a new Core starts on the same folder. */
-async function restartWithOpenFailure() {
+/** With no warm-up, one message stays below the threshold: only an idle timer in memory holds it. */
+const withoutWarmUp = (dir: string) =>
+  writeFile(path.join(dir, "gateway.json"), JSON.stringify({ memory: { pipeline: { enableWarmup: false } } }));
+
+/** An empty data folder, a local model and the environment of a Core that uses both. */
+async function prepare() {
   const dir = await mkdtemp(path.join(os.tmpdir(), "l1-catch-up-"));
   cleanups.push(() => rm(dir, { recursive: true, force: true }));
   const model = await stubModel();
@@ -94,6 +99,20 @@ async function restartWithOpenFailure() {
   vi.stubEnv("TDAI_LLM_BASE_URL", model.baseUrl);
   vi.stubEnv("TDAI_LLM_API_KEY", "test-key");
   vi.stubEnv("TDAI_LLM_MODEL", "stub-model");
+  return { dir, model };
+}
+
+/** A new Core on the same folder. Only the repeating timers are fake: the worker and the server run in real time. */
+async function restart(dir: string, baseUrl: string) {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  const gateway = await startCore(dir, baseUrl);
+  const memories = async () => (await post(gateway, "/v2/atomic/query", OWNER)).data;
+  return { gateway, memories };
+}
+
+/** A message gets a 429, Core stops, the failure gets old, and a new Core starts on the same folder. */
+async function restartWithOpenFailure() {
+  const { dir, model } = await prepare();
 
   const checkpointFile = path.join(dir, ".metadata", "checkpoint.json");
   const readCheckpoint = async () => JSON.parse(await readFile(checkpointFile, "utf-8"));
@@ -112,10 +131,7 @@ async function restartWithOpenFailure() {
   model.state.refusing = false;
   model.state.extractionCalls = 0;
 
-  // Only the repeating timers are fake: the worker and the server run in real time.
-  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
-  const second = await startCore(dir, model.baseUrl);
-  const memories = async () => (await post(second, "/v2/atomic/query", OWNER)).data;
+  const { gateway: second, memories } = await restart(dir, model.baseUrl);
   return { model: model.state, second, openFailure, memories };
 }
 
@@ -147,5 +163,55 @@ describe("open extraction failure after a restart", () => {
     expect(model.mostRunning).toBe(1);
     const texts = (await memories()).items.map((item) => item.content).sort();
     expect(texts).toEqual(["The user owns a canoe.", "The user owns a kite."]);
+  });
+});
+
+describe("session with an unread message at a restart", () => {
+  it("is read without a new message", async () => {
+    const { dir, model } = await prepare();
+    await withoutWarmUp(dir);
+    model.state.refusing = false;
+    const first = await startCore(dir, model.baseUrl);
+    await addMessage(first, `I keep a blue kite named ${MARKER} in the shed.`);
+    await first.stop();
+    expect(model.state.extractionCalls).toBe(0);
+
+    const { memories } = await restart(dir, model.baseUrl);
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    await vi.waitFor(() => expect(model.state.extractionCalls).toBe(1), { timeout: 10_000 });
+    await vi.waitFor(async () => expect((await memories()).total).toBe(1), { timeout: 10_000 });
+  });
+
+  it("causes no model call when a new message ran it first", async () => {
+    const { dir, model } = await prepare();
+    await withoutWarmUp(dir);
+    model.state.refusing = false;
+    const first = await startCore(dir, model.baseUrl);
+    await addMessage(first, `I keep a blue kite named ${MARKER} in the shed.`);
+    await addMessage(first, `I keep a canoe named ${LATER_MARKER} there.`, "session-canoe");
+    await first.stop();
+
+    // With the warm-up, the next message of a session starts its run at once.
+    await writeFile(path.join(dir, "gateway.json"), "{}");
+    const enqueue = vi.spyOn(LocalStateBackend.prototype, "enqueueTask");
+    const startedByLoop = () => enqueue.mock.calls.flatMap(([t]) => (t.data?.triggeredBy === "l1_catch_up" ? [t.sessionId] : []));
+    const { gateway, memories } = await restart(dir, model.baseUrl);
+    const idle = () => vi.waitFor(
+      () => expect((gateway as unknown as { stateBackend: LocalStateBackend }).stateBackend.getSnapshot()).toMatchObject({ queue: 0, pending: 0 }),
+      { timeout: 10_000 },
+    );
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.waitFor(async () => expect((await memories()).total).toBe(1), { timeout: 10_000 });
+    await addMessage(gateway, `The ${LATER_MARKER} canoe is red.`, "session-canoe");
+    await vi.waitFor(async () => expect((await memories()).total).toBe(2), { timeout: 10_000 });
+    await idle();
+    expect(model.state.extractionCalls).toBe(2);
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.waitFor(() => expect(startedByLoop()).toEqual([SESSION, "session-canoe"]), { timeout: 10_000 });
+    await idle();
+    expect(model.state.extractionCalls).toBe(2);
   });
 });

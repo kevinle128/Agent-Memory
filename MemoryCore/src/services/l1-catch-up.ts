@@ -1,15 +1,17 @@
 /**
- * Try open L1 extraction failures again. The retry timers of the local state backend are only in memory, so after a
- * restart nothing reads such a session again until it gets a new message. The loop is slow on purpose: at most one
- * session per tick, and only while the pipeline has nothing else to do.
+ * Run the L1 extractions that a restart lost: the sessions with unread messages, then the open failures. The timers of
+ * the local state backend are only in memory, so after a restart nothing reads such a session again until it gets a
+ * new message. The loop is slow on purpose: at most one session per tick, and only while the pipeline has nothing else
+ * to do.
  */
 
 import { isL1ProviderReason } from "../core/record/l1-failure.js";
 import { maxProviderPauseRemainingMs } from "../core/report/provider-pause.js";
 import type { LocalStateBackend } from "../core/state/local-backend.js";
 import type { StorageAdapter } from "../core/storage/adapter.js";
-import type { IMemoryStore } from "../core/store/types.js";
+import type { IMemoryStore, L0WaitingSession } from "../core/store/types.js";
 import { CheckpointManager, type L1FailureState } from "../utils/checkpoint.js";
+import type { SessionFilter } from "../utils/session-filter.js";
 
 const TAG = "[l1-catch-up]";
 
@@ -34,6 +36,8 @@ export interface L1CatchUpOptions {
   instanceId: string;
   resolveStorage: () => Promise<StorageAdapter>;
   resolveStore: () => Promise<IMemoryStore | undefined>;
+  /** A session that capture does not count gets no run here either. */
+  sessionFilter: SessionFilter;
   logger: { info: (message: string) => void; warn: (message: string) => void };
 }
 
@@ -41,6 +45,8 @@ export class L1CatchUp {
   private timer: ReturnType<typeof setInterval> | null = null;
   private ticking = false;
   private stopped = false;
+  /** Sessions that waited at the start and have not had their run; made once, at the first idle tick. */
+  private waiting: L0WaitingSession[] | undefined;
   /** `last_at` of the failure that was already tried, per session: one try for each stored failure and start. */
   private readonly tried = new Map<string, number>();
 
@@ -60,7 +66,7 @@ export class L1CatchUp {
     if (this.stopped || this.ticking || this.isBusy()) return;
     this.ticking = true;
     try {
-      await this.enqueueOldest();
+      await this.enqueueNext();
     } catch (err) {
       this.options.logger.warn(`${TAG} tick failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -74,9 +80,26 @@ export class L1CatchUp {
     return queue > 0 || pending > 0 || maxProviderPauseRemainingMs() > 0;
   }
 
-  private async enqueueOldest(): Promise<void> {
-    const { backend, instanceId, resolveStorage, resolveStore, logger } = this.options;
+  private async enqueueNext(): Promise<void> {
+    const { backend, instanceId, resolveStorage, resolveStore, sessionFilter, logger } = this.options;
     const { runner_states } = await new CheckpointManager("", logger, await resolveStorage()).read();
+    const store = await resolveStore();
+
+    // A session with a failure follows the wait of the failure.
+    this.waiting ??= (await store?.listL0SessionsWaiting?.((id) => runner_states[id]?.last_l1_cursor ?? 0))
+      ?.filter(({ sessionKey }) => !runner_states[sessionKey]?.l1_failure && !sessionFilter.shouldSkip(sessionKey));
+    while (this.waiting?.[0]) {
+      const { sessionKey, teamId, agentId } = this.waiting[0];
+      // A count in memory means a timer of this start, which runs the session. `/capture` counts without team and agent.
+      const scoped = await backend.getSessionState(instanceId, sessionKey, teamId, agentId);
+      const unscoped = await backend.getSessionState(instanceId, sessionKey);
+      if (!scoped?.conversation_count && !unscoped?.conversation_count) {
+        if (await this.enqueue(sessionKey, teamId, agentId, "unread messages")) this.waiting.shift();
+        return;
+      }
+      this.waiting.shift();
+    }
+
     const now = Date.now();
     const [next] = Object.entries(runner_states)
       .flatMap(([sessionId, { l1_failure: failure, last_l1_cursor: cursor }]) =>
@@ -89,17 +112,18 @@ export class L1CatchUp {
     this.tried.set(next.sessionId, next.failure.last_at);
 
     // Team and agent of the oldest unread message give the same lock as a run for a new message.
-    const store = await resolveStore();
     const [row] = (await store?.queryL0GroupedBySessionId(next.sessionId, next.cursor || undefined, 1)) ?? [];
     if (!row || this.stopped) return;
 
-    const { sessionId } = next;
-    const { teamId, agentId } = row;
-    // The reads take time. No await from this check to the enqueue, and the session stays open for the next idle tick.
-    if (this.isBusy()) {
-      this.tried.delete(sessionId);
-      return;
-    }
+    if (!(await this.enqueue(next.sessionId, row.teamId, row.agentId, "open L1 failure"))) this.tried.delete(next.sessionId);
+  }
+
+  /** False when the pipeline got work during the reads: the session then stays open for the next idle tick. */
+  private async enqueue(sessionId: string, teamId: string | undefined, agentId: string, why: string): Promise<boolean> {
+    // No await from this check to the enqueue.
+    if (this.stopped || this.isBusy()) return false;
+    const { backend, instanceId, logger } = this.options;
+    const now = Date.now();
     await backend.enqueueTask({
       id: `L1-catch-up-${sessionId}-${now}`,
       type: "L1",
@@ -111,6 +135,7 @@ export class L1CatchUp {
       data: { instanceId, teamId, agentId, triggeredBy: L1_CATCH_UP_TRIGGER },
       createdAt: now,
     });
-    logger.info(`${TAG} [${instanceId}/${sessionId}] open L1 failure: L1 task enqueued`);
+    logger.info(`${TAG} [${instanceId}/${sessionId}] ${why}: L1 task enqueued`);
+    return true;
   }
 }
