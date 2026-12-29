@@ -282,6 +282,14 @@ export interface L0WaitingSession {
   agentId: string;
 }
 
+/** The sessions that need a scene run, and what the loop needs to count their failures. */
+export interface SessionsWithoutSceneRun {
+  /** Oldest newest-memory first. `failedLogKeys`: logs of the failed scene runs after the last good one, newest first. */
+  sessions: Array<SessionKey & { failedLogKeys: string[] }>;
+  /** End times (epoch ms) of the good scene runs that the read saw, of all sessions. */
+  goodRunTimes: number[];
+}
+
 // ============================
 // Store Init Result
 // ============================
@@ -800,6 +808,11 @@ export interface IMemoryStore extends MemoryPromptStore, MemoryGenerationRefStor
    * Only SQLite implements it.
    */
   listL0SessionsWaiting?(cursorOf: (sessionKey: string) => number): Promise<L0WaitingSession[]>;
+  /**
+   * The sessions whose newest memory no good scene run has read.
+   * Throws when the store is degraded or a read fails. Only SQLite implements it.
+   */
+  listSessionsWithoutSceneRun?(): Promise<SessionsWithoutSceneRun>;
   getAllL0Texts(): MaybePromise<Array<{ record_id: string; message_text: string; recorded_at: string }>>;
 
   // ── L0 Search ────────────────────────────────────────────

@@ -1,6 +1,7 @@
 /**
- * The catch-up loop starts the sessions that waited at the start, then the open L1 failures: only when the pipeline is
- * idle, the oldest first, a failure after a wait that grows with its age, and once for each start.
+ * The catch-up loop starts the sessions that waited at the start, then the sessions with no scene run, then the open L1
+ * failures: only when the pipeline is idle, the oldest first, a failure after a wait that grows with its age, and once
+ * for each start.
  */
 
 import fs from "node:fs/promises";
@@ -10,15 +11,18 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { StandaloneLLMRunner } from "../adapters/standalone/llm-runner.js";
+import { parseConfig } from "../config.js";
+import { buildGenerationLogIdentity, MemoryGenerationLogStore } from "../core/memory-generation-log/store.js";
 import { maxProviderPauseRemainingMs, pauseProvider, resetProviderPauses } from "../core/report/provider-pause.js";
 import { LocalStateBackend } from "../core/state/local-backend.js";
 import type { TaskPayload } from "../core/state/types.js";
 import { StorageAdapter } from "../core/storage/adapter.js";
 import { LocalStorageBackend } from "../core/storage/local-backend.js";
 import { StoragePaths } from "../core/storage/types.js";
+import { VectorStore } from "../core/store/sqlite/memory-store.js";
 import type { IMemoryStore } from "../core/store/types.js";
 import type { LLMRunner } from "../core/types.js";
-import { createL1Runner } from "../utils/pipeline-factory.js";
+import { buildProfileL2Key, createL1Runner, createL2Runner } from "../utils/pipeline-factory.js";
 import { SessionFilter } from "../utils/session-filter.js";
 import { L1CatchUp } from "./l1-catch-up.js";
 import { buildAgentPipelineLockKey, PipelineWorker, type PipelineWorkerConfig, type TaskExecutor } from "./pipeline-worker.js";
@@ -403,7 +407,7 @@ async function stubModel(status: number, message = "refused") {
   cleanups.push(() => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve); }));
   const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
   const llmRunner = new StandaloneLLMRunner({ config: { baseUrl, apiKey: "test-key", model: "stub-model" } as never });
-  return { reply, llmRunner };
+  return { reply, llmRunner, baseUrl };
 }
 
 /** Moves the clock only: the pause and the waits end, the real timers go on. */
@@ -504,5 +508,274 @@ describe("L1CatchUp timer", () => {
     t.loop.stop();
     await tick;
     expect(t.started()).toEqual([]);
+  });
+});
+
+/** Gives the store these sessions with no scene run, each with the logs of its failed runs. */
+function lostScenes(
+  t: Awaited<ReturnType<typeof setup>>, sessions: Array<[sessionId: string, failedLogKeys?: string[], userId?: string]>,
+  goodRunTimes: number[] = [],
+) {
+  const scan = vi.fn<NonNullable<IMemoryStore["listSessionsWithoutSceneRun"]>>(async () => ({
+    sessions: sessions.map(([sessionId, failedLogKeys = [], userId = "user-a"]) =>
+      ({ teamId: "team-a", userId, agentId: "agent-a", sessionId, failedLogKeys })),
+    goodRunTimes,
+  }));
+  t.store.listSessionsWithoutSceneRun = scan;
+  return scan;
+}
+
+const sceneKey = (sessionId: string) => buildProfileL2Key({ teamId: "team-a", agentId: "agent-a", sessionId });
+
+/** Writes the log of a failed scene run, as the scene runner does, and returns its key. */
+async function failedScene(
+  t: Awaited<ReturnType<typeof setup>>,
+  { kind, message = "no scene tool call", at = Date.now() - HOUR }: { kind?: string; message?: string; at?: number } = {},
+) {
+  const { generationId, logId, key } = buildGenerationLogIdentity("l2", at, undefined, "failed");
+  await new MemoryGenerationLogStore(t.storage, "inst-a").write({
+    schema_version: 1, log_id: logId, generation_id: generationId, instance_id: "inst-a", layer: "l2", status: "failed",
+    prompt: { memory_prompt_id: "builtin:l2", version: 1, source: "system", prompt_sha256: "" },
+    input_refs: [], output_refs: [], started_at_ms: at, finished_at_ms: at, latency_ms: 0,
+    error_code: "scene_extract_failed", error_message: message, ...(kind ? { error_kind: kind } : {}),
+  }, key);
+  return key;
+}
+
+/** The tries that the worker has left for the first task of the loop. */
+const retryCounts = (t: Awaited<ReturnType<typeof setup>>) => t.enqueue.mock.calls.map(([task]) => task.data?.retryCount);
+
+function watchWarnings() {
+  const warn = vi.spyOn(quietLogger, "warn");
+  cleanups.push(() => warn.mockRestore());
+  return warn;
+}
+
+describe("L1CatchUp with sessions that have no scene run", () => {
+  it("starts them after the waiting sessions and before a due failure, from one list", async () => {
+    const t = await setup({ "s-failed": failure(2 * HOUR) });
+    waitingSessions(t, "s-wait");
+    const scan = lostScenes(t, [["s-1"], ["s-2"]]);
+    await t.loop.tick();
+    expect(scan).not.toHaveBeenCalled();
+    await nextTick(t);
+    await nextTick(t);
+    await nextTick(t);
+    await nextTick(t);
+    expect(t.started()).toEqual(["s-wait", sceneKey("s-1"), sceneKey("s-2"), "s-failed"]);
+    expect(scan).toHaveBeenCalledTimes(1);
+  });
+
+  it("makes the task of a scene timer: same key, team, agent and instance", async () => {
+    const t = await setup({});
+    lostScenes(t, [["s-1"]]);
+    await t.loop.tick();
+    expect(t.enqueue.mock.calls[0]![0]).toMatchObject({
+      type: "L2", instanceId: "inst-a", sessionId: "profile:team:team-a|agent:agent-a|session:s-1",
+      teamId: "team-a", agentId: "agent-a", priority: 0,
+      data: { instanceId: "inst-a", teamId: "team-a", agentId: "agent-a", retryCount: 1, triggeredBy: "l1_catch_up" },
+    });
+  });
+
+  it("takes the agent lock, as a task of a scene timer", async () => {
+    const t = await setup({});
+    lostScenes(t, [["s-1"]]);
+    await t.backend.acquireLock(buildAgentPipelineLockKey("inst-a", "team-a", "agent-a"), "another-owner", HOUR);
+    let runs = 0;
+    const worker = startWorker(t.backend, async () => {}, {}, async () => { runs++; });
+    await t.loop.tick();
+    await vi.waitFor(() => expect(worker.getMetrics().parkedTasks).toBe(1));
+    expect(runs).toBe(0);
+  });
+
+  it("makes the list again at the next start", async () => {
+    const t = await setup({});
+    const scan = lostScenes(t, [["s-1"]]);
+    await t.loop.tick();
+    await nextTick(t);
+    await t.newLoop().tick();
+    expect(t.started()).toEqual([sceneKey("s-1"), sceneKey("s-1")]);
+    expect(scan).toHaveBeenCalledTimes(2);
+  });
+
+  it("scans again at the next idle tick after a scan that threw", async () => {
+    const t = await setup({});
+    const scan = lostScenes(t, [["s-1"]]);
+    scan.mockRejectedValueOnce(new Error("database is locked"));
+    await t.loop.tick();
+    expect(t.started()).toEqual([]);
+    await t.loop.tick();
+    expect(t.started()).toEqual([sceneKey("s-1")]);
+    expect(scan).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not start a session that has state of this start, with or without team and agent", async () => {
+    const t = await setup({});
+    lostScenes(t, [["s-scoped"], ["s-unscoped"], ["s-lost"]]);
+    await t.backend.updateSessionState("inst-a", sceneKey("s-scoped"), { l2_pending_l1_count: 1 }, "team-a", "agent-a");
+    await t.backend.updateSessionState("inst-a", sceneKey("s-unscoped"), { l2_pending_l1_count: 1 });
+    await t.loop.tick();
+    expect(t.started()).toEqual([sceneKey("s-lost")]);
+  });
+
+  it.each([
+    ["a task arrives", (t: Awaited<ReturnType<typeof setup>>) => t.backend.enqueueTask(otherTask()),
+      (t: Awaited<ReturnType<typeof setup>>) => t.finishTask()],
+    ["a pause starts", () => pauseProvider("http://model.invalid", "stub-model", 60_000), () => resetProviderPauses()],
+  ])("keeps the session when %s during the reads", async (_name, arrive, end) => {
+    const t = await setup({});
+    lostScenes(t, [["s-1", ["memory-generation-logs/v1/none.json"]], ["s-1", [], "user-b"]]);
+    const read = vi.spyOn(MemoryGenerationLogStore.prototype, "getByKey").mockImplementationOnce(async () => {
+      await arrive(t);
+      return null;
+    });
+    cleanups.push(() => read.mockRestore());
+    await t.loop.tick();
+    expect(t.started()).toEqual([]);
+    await end(t);
+    await idle(t.backend);
+    await t.loop.tick();
+    expect(t.started()).toEqual([sceneKey("s-1")]);
+    // The two entries of the key left the list with that one start.
+    await nextTick(t);
+    expect(t.started()).toEqual([sceneKey("s-1")]);
+  });
+
+  it("starts one run for two users with one session id, also when that run fails", async () => {
+    const t = await setup({});
+    lostScenes(t, [["s-1"], ["s-1", [], "user-b"], ["s-2"]]);
+    // The run fails for good, so no state of its key is written.
+    startWorker(t.backend, async () => {}, { retryBaseDelayMs: 1 }, async () => { throw new Error("no scene tool call"); });
+    for (let i = 0; i < 3; i++) {
+      await t.loop.tick();
+      await idle(t.backend);
+    }
+    expect(t.started()).toEqual([sceneKey("s-1"), sceneKey("s-2")]);
+  });
+
+  it("warns once when a key with 3 failures has entries of two users", async () => {
+    const t = await setup({});
+    const keys = await Promise.all([1, 2, 3].map(() => failedScene(t)));
+    lostScenes(t, [["s-1", keys], ["s-1", keys, "user-b"], ["s-2"]]);
+    const warn = watchWarnings();
+    await t.loop.tick();
+    expect(t.started()).toEqual([sceneKey("s-2")]);
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  it("reads and starts nothing over several ticks while the model is paused", async () => {
+    const t = await setup({});
+    const scan = lostScenes(t, [["s-1"]]);
+    pauseProvider("http://model.invalid", "stub-model", 60_000);
+    for (let i = 0; i < 3; i++) await t.loop.tick();
+    expect(scan).not.toHaveBeenCalled();
+    expect(t.enqueue).not.toHaveBeenCalled();
+    resetProviderPauses();
+    await t.loop.tick();
+    expect(t.started()).toEqual([sceneKey("s-1")]);
+  });
+});
+
+describe("L1CatchUp tries of a lost scene run", () => {
+  it.each([[0, 3], [1, 2], [2, 1]])("gives a session with %i failed runs %i tries of the worker", async (failed, tries) => {
+    const t = await setup({});
+    const keys = await Promise.all(Array.from({ length: failed }, () => failedScene(t)));
+    lostScenes(t, [["s-1", keys]]);
+    let runs = 0;
+    startWorker(t.backend, async () => {}, { retryBaseDelayMs: 1 }, async () => { runs++; throw new Error("no scene tool call"); });
+    await t.loop.tick();
+    await idle(t.backend);
+    expect(runs).toBe(tries);
+  });
+
+  it("starts nothing after 3 failures, warns once, and goes on with the next session", async () => {
+    const t = await setup({});
+    const keys = await Promise.all([1, 2, 3].map(() => failedScene(t, { kind: "bad_request", message: "private words" })));
+    lostScenes(t, [["s-broken", keys], ["s-next"]]);
+    const warn = watchWarnings();
+    await t.loop.tick();
+    await nextTick(t);
+    expect(t.started()).toEqual([sceneKey("s-next")]);
+    expect(warn.mock.calls).toEqual([[`[l1-catch-up] [inst-a/${sceneKey("s-broken")}] no scene run: it failed 3 times, last kind=bad_request`]]);
+  });
+
+  it("does not count a skipped call or a refusal of the provider", async () => {
+    const t = await setup({});
+    const paused = { message: "LLM provider paused for model stub-model: quota resets in 60s; call skipped" };
+    const keys = await Promise.all([
+      paused, { kind: "rate_limit" }, {}, { kind: "quota_exhausted" }, { kind: "auth" }, paused, { kind: "aborted" }, {},
+    ].map((run) => failedScene(t, run)));
+    lostScenes(t, [["s-1", keys]]);
+    await t.loop.tick();
+    expect(retryCounts(t)).toEqual([3]);
+  });
+
+  it("counts a log that cannot be read", async () => {
+    const t = await setup({});
+    const broken = await failedScene(t);
+    await t.storage.writeFile(`instances/inst-a/${broken}`, "{ half a log");
+    lostScenes(t, [["s-1", ["memory-generation-logs/v1/missing.json", broken]]]);
+    await t.loop.tick();
+    expect(retryCounts(t)).toEqual([3]);
+  });
+
+  describe.each(["timeout", "server_error", "overloaded", "network"])("with three failures of kind %s", (kind) => {
+    /** Runs the loop on three such failures, with good runs of other sessions at these numbers of minutes ago. */
+    async function withGoodRuns(...minutesAgo: number[]) {
+      const t = await setup({});
+      const now = Date.now();
+      const keys = await Promise.all([1, 2, 3].map((hours) => failedScene(t, { kind, at: now - hours * HOUR })));
+      lostScenes(t, [["s-1", keys]], minutesAgo.map((minutes) => now - minutes * 60_000));
+      await t.loop.tick();
+      return retryCounts(t);
+    }
+
+    it("starts the session with all tries when no good run ended after them", async () => {
+      expect(await withGoodRuns(240)).toEqual([1]);
+    });
+
+    it("counts one outage once", async () => {
+      expect(await withGoodRuns(30)).toEqual([2]);
+    });
+
+    it("starts nothing when a good run ended after each one", async () => {
+      expect(await withGoodRuns(150, 90, 30)).toEqual([]);
+    });
+  });
+});
+
+describe("L1CatchUp with the scene runner", () => {
+  it("starts a session with all tries when the model was paused for its earlier runs", async () => {
+    const t = await setup({});
+    const store = new VectorStore(path.join(t.dir, "v.db"), 0);
+    store.init();
+    cleanups.push(() => store.close());
+    store.upsertL0({
+      id: "m-0", sessionKey: "s-1", sessionId: "s-1", teamId: "team-a", agentId: "agent-a", userId: "user-a",
+      role: "user", messageText: "I keep a kite in the shed.", recordedAt: new Date(1_000).toISOString(), timestamp: 1_000,
+    }, undefined);
+    const model = await stubModel(200);
+    const shared = {
+      pluginDataDir: t.dir, storage: t.storage, vectorStore: store, openclawConfig: undefined, instanceId: "inst-a",
+      cfg: parseConfig({ extraction: { enableDedup: false } }), logger: quietLogger,
+    };
+    const memory = { content: "The user owns a kite.", type: "persona", priority: 50, source_message_ids: [], metadata: {} };
+    await createL1Runner({
+      ...shared, embeddingService: undefined, getInstanceId: () => "inst-a",
+      llmRunner: { run: async () => JSON.stringify([{ scene_name: "shed", message_ids: [], memories: [memory] }]) },
+    })({ sessionKey: "s-1" });
+    pauseProvider(model.baseUrl, "stub-model", 60_000);
+    const sceneRun = createL2Runner({ ...shared, llmRunner: model.llmRunner });
+    for (let i = 0; i < 3; i++) await expect(sceneRun(sceneKey("s-1"))).rejects.toThrow("call skipped");
+    resetProviderPauses();
+    expect((await store.listSessionsWithoutSceneRun()).sessions[0]!.failedLogKeys).toHaveLength(3);
+    expect(model.reply.calls).toBe(0);
+
+    const loop = new L1CatchUp({
+      backend: t.backend, instanceId: "inst-a", resolveStorage: async () => t.storage, resolveStore: async () => store,
+      sessionFilter: new SessionFilter(), logger: quietLogger,
+    });
+    await loop.tick();
+    expect(t.enqueue.mock.calls.map(([task]) => [task.sessionId, task.data?.retryCount])).toEqual([[sceneKey("s-1"), 1]]);
   });
 });

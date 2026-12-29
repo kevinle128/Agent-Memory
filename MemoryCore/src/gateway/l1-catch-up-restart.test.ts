@@ -1,4 +1,4 @@
-/** A memory extraction that failed, or that still waited, runs after a restart of Core without a new message. */
+/** A memory extraction that failed or still waited, and a scene run that was lost, run after a restart of Core without a new message. */
 
 import { readFile, writeFile, mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
@@ -6,7 +6,9 @@ import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { resetProviderPauses } from "../core/report/provider-pause.js";
 import { LocalStateBackend } from "../core/state/local-backend.js";
+import type { PipelineWorker } from "../services/pipeline-worker.js";
 import { API_KEY, portOf, stubGatewayEnv } from "./server-lifecycle-test-support.js";
 import { TdaiGateway } from "./server.js";
 
@@ -22,11 +24,12 @@ const cleanups: Array<() => unknown> = [];
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
   vi.useRealTimers();
+  resetProviderPauses();
 });
 
 /** A local model: it refuses with 429 while `refusing`, else it returns one memory for the newest stored message it reads. */
 async function stubModel() {
-  const state = { refusing: true, extractionCalls: 0, running: 0, mostRunning: 0, hold: Promise.resolve() };
+  const state = { refusing: true, extractionCalls: 0, running: 0, mostRunning: 0, hold: Promise.resolve(), sceneCalls: 0, refusingScenes: false };
   const server: Server = createServer((req, res) => {
     let body = "";
     req.on("data", (chunk) => { body += chunk; });
@@ -34,6 +37,15 @@ async function stubModel() {
       // A later run reads the first message too, as background.
       const read = [LATER_MARKER, MARKER].find((marker) => body.includes(marker));
       if (read) state.extractionCalls++;
+      // A scene run has file tools and reads stored memories, not stored messages.
+      const scene = body.includes('"tools"') && body.includes("The user owns a ");
+      if (scene) state.sceneCalls++;
+      if (scene && state.refusingScenes) {
+        // A reset time pauses the whole model, as a used-up quota does.
+        res.writeHead(503, { "content-type": "application/json", "retry-after-ms": "0" });
+        res.end(JSON.stringify({ error: { message: "Unavailable (reset after 1m)" } }));
+        return;
+      }
       if (state.refusing) {
         // No wait for the retries of the SDK, and no pause of the whole model.
         res.writeHead(429, { "content-type": "application/json", "retry-after-ms": "0" });
@@ -213,5 +225,60 @@ describe("session with an unread message at a restart", () => {
     await vi.waitFor(() => expect(startedByLoop()).toEqual([SESSION, "session-canoe"]), { timeout: 10_000 });
     await idle();
     expect(model.state.extractionCalls).toBe(2);
+  });
+});
+
+/** How long a good extraction waits for its scene run. The wait is only in memory, so a stop drops the run. */
+const sceneDelay = (dir: string, seconds: number) =>
+  writeFile(path.join(dir, "gateway.json"), JSON.stringify({ memory: { pipeline: { l2DelayAfterL1Seconds: seconds } } }));
+
+const snapshotOf = (gateway: TdaiGateway) => (gateway as unknown as { stateBackend: LocalStateBackend }).stateBackend.getSnapshot();
+const parkedIn = (gateway: TdaiGateway) => (gateway as unknown as { pipelineWorker: PipelineWorker }).pipelineWorker.getMetrics().parkedTasks;
+
+/** A first Core that extracts one memory from one message. */
+async function extractOnce(sceneDelaySeconds: number, refusingScenes: boolean) {
+  const { dir, model } = await prepare();
+  await sceneDelay(dir, sceneDelaySeconds);
+  model.state.refusing = false;
+  model.state.refusingScenes = refusingScenes;
+  const first = await startCore(dir, model.baseUrl);
+  await addMessage(first, `I keep a blue kite named ${MARKER} in the shed.`);
+  await vi.waitFor(async () => expect((await post(first, "/v2/atomic/query", OWNER)).data.total).toBe(1), { timeout: 10_000 });
+  return { dir, model, first };
+}
+
+describe("scene run that a restart drops", () => {
+  it("runs without a new message when the stop came before its timer", async () => {
+    const { dir, model, first } = await extractOnce(600, false);
+    await vi.waitFor(() => expect(snapshotOf(first)).toMatchObject({ queue: 0, pending: 0 }), { timeout: 10_000 });
+    await first.stop();
+    expect(model.state.sceneCalls).toBe(0);
+
+    await restart(dir, model.baseUrl);
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    await vi.waitFor(() => expect(model.state.sceneCalls).toBe(1), { timeout: 10_000 });
+  });
+
+  it("runs without a new message when it was parked for a paused model", async () => {
+    const { dir, model, first } = await extractOnce(1, true);
+    await vi.waitFor(() => expect(parkedIn(first)).toBe(1), { timeout: 30_000, interval: 100 });
+    await first.stop();
+    // A new process has no pause.
+    resetProviderPauses();
+    model.state.refusingScenes = false;
+    model.state.sceneCalls = 0;
+    const enqueue = vi.spyOn(LocalStateBackend.prototype, "enqueueTask");
+    enqueue.mockClear();
+    cleanups.push(() => enqueue.mockRestore());
+
+    await restart(dir, model.baseUrl);
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    await vi.waitFor(() => expect(model.state.sceneCalls).toBe(1), { timeout: 10_000 });
+    // The 503 is not a failure of the scene work: no good run ended after it, so the run has all its tries.
+    // Only the scene task: the persona task that follows it gets a copy of its data.
+    const scene = enqueue.mock.calls.flatMap(([t]) => (t.type === "L2" && t.data?.triggeredBy === "l1_catch_up" ? [t] : []));
+    expect(scene.map((t) => t.data?.retryCount)).toEqual([1]);
   });
 });
