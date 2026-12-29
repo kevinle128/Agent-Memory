@@ -145,6 +145,47 @@ describe("probe after a pause", () => {
   });
 });
 
+describe("a provider without credit (HTTP 402)", () => {
+  const now = 1_000_000;
+  const after = now + 60_001;
+  const refused = { ok: false, resetMs: 0, httpStatus: 402 } as const;
+
+  it("pauses the model for the maximum time after a normal call", () => {
+    expect(settleProviderCall("u", "m", { ...refused, probe: false }, now)).toBe(MAX_PROVIDER_PAUSE_MS);
+    expect(providerPauseRemainingMs("u", "m", now + 1)).toBe(MAX_PROVIDER_PAUSE_MS - 1);
+  });
+
+  it("pauses the model for the maximum time after a probe", () => {
+    pauseProvider("u", "m", 60_000, now);
+    expect(beginProviderCall("u", "m", after).probe).toBe(true);
+    expect(settleProviderCall("u", "m", { ...refused, probe: true }, after)).toBe(MAX_PROVIDER_PAUSE_MS);
+    expect(beginProviderCall("u", "m", after + 1).waitMs).toBe(MAX_PROVIDER_PAUSE_MS - 1);
+  });
+
+  it("ends the pause when a later call succeeds", () => {
+    settleProviderCall("u", "m", { ...refused, probe: false }, now);
+    const end = now + MAX_PROVIDER_PAUSE_MS + 1;
+    expect(beginProviderCall("u", "m", end)).toEqual({ waitMs: 0, probe: true });
+    settleProviderCall("u", "m", { ok: true }, end);
+    expect(beginProviderCall("u", "m", end + 1)).toEqual({ waitMs: 0, probe: false });
+  });
+
+  it("does not pause when the caller aborted the probe", () => {
+    pauseProvider("u", "m", 60_000, now);
+    expect(beginProviderCall("u", "m", after).probe).toBe(true);
+    expect(settleProviderCall("u", "m", { ...refused, probe: true, aborted: true }, after)).toBe(0);
+    expect(beginProviderCall("u", "m", after + 1)).toEqual({ waitMs: 0, probe: true });
+  });
+
+  it.each([400, 404])("does not pause on status %i", (httpStatus) => {
+    expect(settleProviderCall("u", "m", { ok: false, probe: false, resetMs: 0, httpStatus }, now)).toBe(0);
+    pauseProvider("u", "m", 60_000, now);
+    expect(beginProviderCall("u", "m", after).probe).toBe(true);
+    expect(settleProviderCall("u", "m", { ok: false, probe: true, resetMs: 0, httpStatus }, after)).toBe(0);
+    expect(beginProviderCall("u", "m", after + 1)).toEqual({ waitMs: 0, probe: false });
+  });
+});
+
 describe("StandaloneLLMRunner provider pause", () => {
   const config = { baseUrl: "https://router.example/v1", apiKey: "test", model: "ag/gemini-4-hydrogen-medium" };
 
@@ -160,6 +201,16 @@ describe("StandaloneLLMRunner provider pause", () => {
     // The provider said 20h 58m 26s; the pause is capped.
     expect((skipped as ProviderPausedError).retryAfterMs).toBeGreaterThan(MAX_PROVIDER_PAUSE_MS - 5_000);
     expect((skipped as ProviderPausedError).retryAfterMs).toBeLessThanOrEqual(MAX_PROVIDER_PAUSE_MS);
+    expect(generateText).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips the call while the model is paused after a 402", async () => {
+    generateText.mockRejectedValueOnce(new APICallError({
+      message: "Payment Required", url: `${config.baseUrl}/chat/completions`, requestBodyValues: {}, statusCode: 402,
+    }));
+    const runner = new StandaloneLLMRunner({ config: config as never });
+    await expect(runner.run({ prompt: "p", taskId: "l1" } as never)).rejects.toThrow("Payment Required");
+    await expect(runner.run({ prompt: "p", taskId: "l1" } as never)).rejects.toBeInstanceOf(ProviderPausedError);
     expect(generateText).toHaveBeenCalledTimes(1);
   });
 

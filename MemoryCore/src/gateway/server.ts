@@ -163,6 +163,7 @@ import type { TaskExecutor } from "../services/pipeline-worker.js";
 import type { IStateBackend } from "../core/state/types.js";
 import type { TimerScanner } from "../services/timer-scanner.js";
 import type { PipelineWorker } from "../services/pipeline-worker.js";
+import type { L1CatchUp } from "../services/l1-catch-up.js";
 import type { StatefulPipelineManager } from "../utils/stateful-pipeline-manager.js";
 import type { PipelineLogger } from "../utils/pipeline-factory.js";
 import { parsePipelineTimerMember } from "../core/state/timer-member.js";
@@ -405,6 +406,7 @@ export class TdaiGateway {
   private stateBackend: IStateBackend | null = null;
   private timerScanner: TimerScanner | null = null;
   private pipelineWorker: PipelineWorker | null = null;
+  private l1CatchUp: L1CatchUp | null = null;
   /**
    * 跨模块共享的并发信号量 —— memory PipelineWorker 用；skill 侧走
    * conversation-add wire 出的 SkillConversationExtractWorker (agent 级串行 lock,
@@ -1293,6 +1295,8 @@ export class TdaiGateway {
     const capture = this.deviceCapture;
     this.deviceCapture = null;
     const worker = (name: string, work: () => unknown) => within(name, work, STOP_WORKER_MS);
+    // Before the worker stops, so that no new catch-up task comes.
+    this.l1CatchUp?.stop();
     await Promise.all([
       worker("subscription-pool", () => this.subscriptionPoolScheduler?.stop()),
       // A send in flight is cancelled and its row keeps its attempts.
@@ -2542,6 +2546,20 @@ export class TdaiGateway {
     }, this.logger);
     await this.pipelineWorker.start();
     this.logger.info("Pipeline Worker started");
+
+    // The retry timers of the local backend are gone after a restart. A remote backend keeps its timers.
+    const { LocalStateBackend } = await import("../core/state/local-backend.js");
+    if (this.stateBackend instanceof LocalStateBackend) {
+      const { L1CatchUp } = await import("../services/l1-catch-up.js");
+      this.l1CatchUp = new L1CatchUp({
+        backend: this.stateBackend,
+        instanceId,
+        resolveStorage: () => this.resolveStorageForInstance(instanceId),
+        resolveStore: () => this.resolveMemoryStoreForInstance(instanceId),
+        logger: this.logger,
+      });
+      this.l1CatchUp.start();
+    }
 
     // Skill worker 由 ensureConversationAddForInstance/Standalone 内的
     // wireConversationAdd 起, 无需在此额外启动 (对齐 2026-07-17 skill_extract

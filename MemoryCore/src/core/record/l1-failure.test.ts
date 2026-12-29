@@ -1,6 +1,6 @@
 import { APICallError, RetryError } from "ai";
 import { describe, expect, it } from "vitest";
-import { classifyL1Failure, l1RearmDelayMs } from "./l1-failure.js";
+import { classifyL1Failure, isL1ProviderReason, l1RearmDelayMs } from "./l1-failure.js";
 
 function apiError(statusCode: number | undefined, message = "error", responseBody?: string): APICallError {
   return new APICallError({ message, url: "https://llm.example/v1/chat", requestBodyValues: {}, statusCode, responseBody });
@@ -121,5 +121,36 @@ describe("l1RearmDelayMs", () => {
     expect(l1RearmDelayMs(new Error("x"))).toBeUndefined();
     expect(l1RearmDelayMs(Object.assign(new Error("x"), { name: "AI_APICallError", retryAfterMs: 5 }))).toBeUndefined();
     expect(l1RearmDelayMs(undefined)).toBeUndefined();
+  });
+});
+
+describe("isL1ProviderReason", () => {
+  it.each([
+    "llm_error: status=429",
+    "llm_error: status=500",
+    "llm_error: status=503",
+    "llm_error: status=529",
+    "llm_error: status=401",
+    "llm_error: status=402",
+    "llm_error: status=403",
+    "llm_error: status=404",
+    "llm_error: network: fetch failed",
+    "llm_error: LLM provider paused for model stub-model: quota resets in 60s; call skipped",
+    "exception: status=503",
+  ])("is true for %s", (reason) => {
+    expect(isL1ProviderReason(reason)).toBe(true);
+  });
+
+  it.each([
+    "llm_error: status=400",
+    "llm_error: status=408",
+    "llm_error: status=409",
+    "llm_error: status=413 request mentions network: and status=429",
+    "llm_error: TimeoutError",
+    "exception: database is locked",
+    "exception",
+    "no_json",
+  ])("is false for %s", (reason) => {
+    expect(isL1ProviderReason(reason)).toBe(false);
   });
 });

@@ -393,3 +393,28 @@ describe("PipelineWorker during an LLM provider pause", () => {
     expect(runs).toBe(runsAfterPark);
   });
 });
+
+describe("PipelineWorker L1 catch-up task", () => {
+  it.each([
+    ["sets no retry timer for a failed catch-up task", { triggeredBy: "l1_catch_up" }, 0],
+    ["sets a retry timer for any other failed task", {}, 1],
+  ])("%s", async (_name, data, timers) => {
+    const backend = new LocalStateBackend();
+    const onDeadLetter = vi.fn(async () => {});
+    const worker = startWorker(backend, {
+      executeL1: async () => { throw transientL1Error(); },
+      executeL2: async () => {},
+      executeL3: async () => {},
+    }, onDeadLetter);
+
+    await backend.enqueueTask(task("L1", "L1-task", data));
+    await vi.waitFor(() => {
+      expect(worker.getMetrics().tasksFailed).toBe(1);
+      expect(backend.getSnapshot()).toMatchObject({ queue: 0, pending: 0 });
+    });
+
+    expect(await backend.getExpiredTimers(INSTANCE, Date.now() + 7_200_000)).toHaveLength(timers);
+    expect(worker.getDeadLetterQueue()).toEqual([]);
+    expect(onDeadLetter).not.toHaveBeenCalled();
+  });
+});

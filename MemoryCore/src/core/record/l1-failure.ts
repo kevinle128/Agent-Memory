@@ -162,3 +162,11 @@ export function l1RearmDelayMs(err: unknown): number | undefined {
 
 /** Retry delay when an L1 failure does not carry its own delay. */
 const DEFAULT_REARM_DELAY_MS = 60_000;
+
+/** `<reason>: <detail>` of a stored failure whose cause is the provider or its settings. */
+const PROVIDER_REASON_PATTERN = /^(?:\w+: )?(?:status=(?:401|402|403|404|429|5\d\d)(?!\d)|network: |LLM provider paused)/;
+
+/** True when the same input can succeed at any time, because the cause of the failure is not the input. */
+export function isL1ProviderReason(reason: string): boolean {
+  return PROVIDER_REASON_PATTERN.test(reason);
+}

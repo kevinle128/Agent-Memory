@@ -414,6 +414,7 @@ export class LocalStateBackend implements IStateBackend {
       buffers: this.buffers.size,
       timers: this.timers.size,
       queue: this.taskQueue.length,
+      pending: this.pendingTasks.size,
       locks: this.locks.size,
     };
   }
