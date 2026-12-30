@@ -2330,6 +2330,8 @@ export const enUS = {
   'skillModels.step.skill-split.what': 'Splits a session, writes a summary of each task, names the groups.',
   'skillModels.step.skill-judge.name': 'Judge a skill use',
   'skillModels.step.skill-judge.what': 'Was the task done, and did the agent follow the skill.',
+  'skillModels.step.skill-group.name': 'Group equal problems of a skill',
+  'skillModels.step.skill-group.what': 'Joins judgements that name the same problem.',
   'skillModels.choose': 'Choose a model',
   'skillModels.none': 'No model chosen. Teams cannot turn this feature on. Suggested: {{model}}.',
   'skillModels.gone': '{{model}} · no longer there',

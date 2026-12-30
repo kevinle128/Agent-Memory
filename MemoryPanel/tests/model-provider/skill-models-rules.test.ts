@@ -9,11 +9,15 @@ import {
 import { setting, sources, unset } from './skill-models-fixture';
 
 const choice = (source_group_id: string, model: string) => ({ source_group_id, model });
-const settings = { 'skill-split': setting(), 'skill-judge': setting({ model: 'claude-sonnet-5-6' }) };
+const settings = {
+  'skill-split': setting(),
+  'skill-judge': setting({ model: 'claude-sonnet-5-6' }),
+  'skill-group': setting(),
+};
 
 describe('rows', () => {
-  it('has the split and then the judge', () => {
-    expect([...SKILL_STEPS]).toEqual(['skill-split', 'skill-judge']);
+  it('has the split, the judge and then the grouping', () => {
+    expect([...SKILL_STEPS]).toEqual(['skill-split', 'skill-judge', 'skill-group']);
   });
 });
 
@@ -108,6 +112,20 @@ describe('save', () => {
         expect(get).not.toHaveBeenCalled();
       },
     );
+  });
+
+  it('sends three updates for three rows, and one refused row does not stop the other two', async () => {
+    const three = [...rows, { step: 'skill-group' as const, choice: choice('g-openai', 'gpt-example') }];
+    const answer = setting({ source_group_id: 'g-openai', model: 'gpt-example' });
+    const update = vi.fn(async (step: string) => {
+      if (step === 'skill-judge') throw new Error('SKILL_JUDGE_REJECTED: auth');
+      return answer;
+    });
+    expect(await saveRows(three, update, vi.fn())).toEqual({
+      saved: { 'skill-split': answer, 'skill-group': answer },
+      failures: { 'skill-judge': 'SKILL_JUDGE_REJECTED: auth' },
+    });
+    expect(update.mock.calls).toEqual(three.map((r) => [r.step, r.choice]));
   });
 
   it('sends nothing for a second click', async () => {

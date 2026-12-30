@@ -205,10 +205,11 @@ describe('what the page shows', () => {
   });
 
   it('lists the models in the order of the steps, whatever the order of the answer', () => {
-    expect(keys(viewOf({ ...off, models: { embedding: ready, jev: ready, judge: ready, model: ready } }).rows)).toEqual([
+    expect(keys(viewOf({ ...off, models: { embedding: ready, group: ready, jev: ready, judge: ready, model: ready } }).rows)).toEqual([
       'model',
       'judge',
       'jev',
+      'group',
       'embedding',
     ]);
     // A row follows the answer: a model that the answer does not have is not shown.
@@ -219,6 +220,15 @@ describe('what the page shows', () => {
     const [split, judge] = viewOf(off).rows;
     expect([split!.name, split!.what]).toEqual(['skillModels.step.skill-split.name', 'skillModels.step.skill-split.what']);
     expect([judge!.name, judge!.what]).toEqual(['skillModels.step.skill-judge.name', 'skillModels.step.skill-judge.what']);
+  });
+
+  it.each([
+    ['ready', ready],
+    ['missing', missing],
+    ['stopped', stopped('quota')],
+  ])('names the model that groups equal problems as its card does, when it is %s', (_state, group) => {
+    const row = viewOf({ ...on, models: { ...models, group } }).rows.find((r) => r.key === 'group')!;
+    expect([row.name, row.what]).toEqual(['skillModels.step.skill-group.name', 'skillModels.step.skill-group.what']);
   });
 
   it.each([
