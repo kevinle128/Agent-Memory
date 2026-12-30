@@ -13,6 +13,8 @@ import { SessionTabs, type TabId } from '../../web/src/pages/SessionHistoryPage/
 import { SessionList } from '../../web/src/pages/SessionHistoryPage/components/SessionList';
 import type { RowContext } from '../../web/src/pages/SessionHistoryPage/components/ResultRow';
 import { skillNotes, taskResults } from '../../web/src/pages/SessionHistoryPage/lib/task-results';
+import { enUS } from '../../web/src/i18n/en-US';
+import { zhCN } from '../../web/src/i18n/zh-CN';
 import type { SessionState } from '../../web/src/pages/SessionHistoryPage/lib/stores';
 import type { SessionDetail, SessionMemory, SkillStep, SkillSuggestions, SkillTask } from '../../web/src/lib/api/session-history';
 
@@ -178,6 +180,46 @@ describe('what the skill tab says above the tasks', () => {
     expect(waits[0]).toContain('sessionHistory.task.quota|provider=sessionHistory.provider.jev');
     // Tasks from all the turns of the session need no such line.
     expect(notes({ tasks })).toEqual(['sessionHistory.task.helperNote']);
+  });
+
+  const off = { status: 'skipped', reason: 'team_off', covered: false } as const;
+  const unread = { status: 'waiting', reason: 'team_switch_unread', covered: false } as const;
+  const earlier = [task(step(7), { group: group() })];
+
+  it.each([
+    ['no task, the team was off', { run: off }, ['sessionHistory.task.none.teamOff']],
+    ['no task, the team switch is unread', { run: unread }, ['sessionHistory.task.teamUnread']],
+    [
+      'earlier tasks, the newer part began with the team off',
+      { run: off, tasks: earlier },
+      [/^sessionHistory\.task\.earlier\.waiting\|time=[^ ]+.* sessionHistory\.task\.earlier\.teamOff$/],
+    ],
+    [
+      'earlier tasks, the team switch is unread',
+      { run: unread, tasks: earlier },
+      [/^sessionHistory\.task\.earlier\.waiting\|time=.* sessionHistory\.task\.teamUnread$/],
+    ],
+  ])('says in words why: %s', (_name, more, first) => {
+    const [note] = notes(more);
+    if (typeof first[0] === 'string') expect(note).toBe(first[0]);
+    else expect(note).toMatch(first[0]);
+    expect(note).not.toContain('team_');
+  });
+
+  it('keeps the code of a reason that it does not know', () => {
+    expect(notes({ run: { ...off, reason: 'new_reason' } })).toEqual(['sessionHistory.task.none.skipped|code=new_reason']);
+    expect(notes({ run: { ...unread, reason: 'new_reason' } })).toEqual(['sessionHistory.task.retry|code=new_reason']);
+    // With earlier tasks, no second sentence follows.
+    expect(notes({ run: { ...off, reason: 'new_reason' }, tasks: earlier })[0]).not.toMatch(/ sessionHistory/);
+  });
+
+  it.each([
+    ['English', enUS],
+    ['Chinese', zhCN],
+  ])('has the texts of these reasons in %s', (_name, texts) => {
+    for (const key of ['none.teamOff', 'earlier.teamOff', 'teamUnread']) {
+      expect((texts as Record<string, string>)[`sessionHistory.task.${key}`]).toBeTruthy();
+    }
   });
 
   it('says that Antigravity calls are counted too low, for its sessions only', () => {
