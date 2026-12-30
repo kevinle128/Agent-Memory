@@ -3,7 +3,7 @@ import type { ProviderGroup } from '@/lib/api/model-providers';
 import type { SkillModelChoice, SkillModelSetting } from '@/lib/api/skill-models';
 
 /** One row of the card for each entry, named by the action prefix of its setting. */
-export const SKILL_STEPS = ['skill-split', 'skill-judge'] as const;
+export const SKILL_STEPS = ['skill-split', 'skill-judge', 'skill-group'] as const;
 export type SkillStep = (typeof SKILL_STEPS)[number];
 export type PerStep<T> = Partial<Record<SkillStep, T>>;
 

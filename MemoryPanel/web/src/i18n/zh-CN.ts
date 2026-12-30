@@ -2287,6 +2287,8 @@ export const zhCN = {
   'skillModels.step.skill-split.what': '拆分会话、撰写任务摘要、为分组命名。',
   'skillModels.step.skill-judge.name': '评判技能使用',
   'skillModels.step.skill-judge.what': '任务是否完成，智能体是否遵循技能。',
+  'skillModels.step.skill-group.name': '合并技能的相同问题',
+  'skillModels.step.skill-group.what': '将指出同一问题的评判合并。',
   'skillModels.choose': '选择模型',
   'skillModels.none': '未选择模型。团队无法开启该功能。建议：{{model}}。',
   'skillModels.gone': '{{model}} · 已不存在',

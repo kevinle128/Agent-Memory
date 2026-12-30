@@ -41,6 +41,7 @@ import { ModelProviderPage } from '../../web/src/pages/ModelProviderPage';
 import { SkillModelsView, type SkillModelsViewProps } from '../../web/src/pages/ModelProviderPage/components/SkillModelsCard';
 import { enUS } from '../../web/src/i18n/en-US';
 import { zhCN } from '../../web/src/i18n/zh-CN';
+import { SKILL_STEPS } from '../../web/src/pages/ModelProviderPage/lib/skill-models';
 import { setting, sources, unset } from './skill-models-fixture';
 
 type Props = Partial<SkillModelsViewProps>;
@@ -48,7 +49,7 @@ type Props = Partial<SkillModelsViewProps>;
 const view = (more: Props = {}) =>
   renderToStaticMarkup(
     createElement(SkillModelsView, {
-      settings: { 'skill-split': setting(), 'skill-judge': setting({ model: 'claude-sonnet-5-6' }) },
+      settings: { 'skill-split': setting(), 'skill-judge': setting({ model: 'claude-sonnet-5-6' }), 'skill-group': setting() },
       sources,
       drafts: {},
       failures: {},
@@ -61,9 +62,9 @@ const view = (more: Props = {}) =>
     }),
   );
 
-/** The view with one state for the split row; the judge row has nothing to say. */
+/** The view with one state for the split row; the other rows have nothing to say. */
 const split = (value: ReturnType<typeof setting>, more: Props = {}) =>
-  view({ settings: { 'skill-split': value, 'skill-judge': setting() }, ...more });
+  view({ settings: { 'skill-split': value, 'skill-judge': setting(), 'skill-group': setting() }, ...more });
 
 const choice = (source_group_id: string, model: string) => ({ source_group_id, model });
 const saveButton = (html: string) => /<button[^>]*>(?:(?!<\/button>).)*skillModels\.sav[\s\S]*?<\/button>/.exec(html)![0];
@@ -82,22 +83,24 @@ describe('who sees the card', () => {
   it('shows the card to a System Admin and reads each step once', () => {
     viewer.admin = true;
     expect(renderToStaticMarkup(createElement(ModelProviderPage))).toContain('skillModels.title');
-    expect(get.mock.calls).toEqual([['skill-split'], ['skill-judge']]);
+    expect(get.mock.calls).toEqual([['skill-split'], ['skill-judge'], ['skill-group']]);
   });
 });
 
 describe('the card', () => {
   it('has one numbered row for each step, each with a select that has a label', () => {
     const html = view();
-    expect(html.match(/<select/g)).toHaveLength(2);
+    expect(html.match(/<select/g)).toHaveLength(SKILL_STEPS.length);
     expect(html.indexOf('skillModels.step.skill-split.name')).toBeLessThan(html.indexOf('skillModels.step.skill-judge.name'));
-    for (const step of ['skill-split', 'skill-judge']) {
+    expect(html.indexOf('skillModels.step.skill-judge.name')).toBeLessThan(html.indexOf('skillModels.step.skill-group.name'));
+    for (const step of SKILL_STEPS) {
       expect(html).toContain(`for="skill-model-${step}"`);
       expect(html).toContain(`id="skill-model-${step}"`);
       expect(html).toContain(`skillModels.step.${step}.what`);
     }
     expect(html).toContain('1. skillModels.step.skill-split.name');
     expect(html).toContain('2. skillModels.step.skill-judge.name');
+    expect(html).toContain('3. skillModels.step.skill-group.name');
     expect(html).not.toContain('role="alert"');
   });
 
@@ -176,7 +179,7 @@ describe('the card', () => {
 
   it('locks the selects and the button while the test calls run', () => {
     const html = view({ busy: true, drafts: { 'skill-split': choice('g-openai', 'gpt-example') } });
-    expect(html.match(/<select[^>]*disabled=""/g)).toHaveLength(2);
+    expect(html.match(/<select[^>]*disabled=""/g)).toHaveLength(SKILL_STEPS.length);
     expect(saveButton(html)).toContain('disabled');
     expect(html).toContain('skillModels.saving');
   });
@@ -268,7 +271,7 @@ describe('texts', () => {
   const file = (name: string) => readFileSync(new URL(`../../web/src/pages/ModelProviderPage/${name}`, import.meta.url), 'utf8');
   const used = [
     ...[...`${file('components/SkillModelsCard.tsx')}${file('lib/skill-models.ts')}`.matchAll(/'((?:skillModels|modelProvider|subscriptionPool)\.[\w.-]+)'/g)].map((m) => m[1]!),
-    ...['skill-split', 'skill-judge'].flatMap((s) => [`skillModels.step.${s}.name`, `skillModels.step.${s}.what`]),
+    ...SKILL_STEPS.flatMap((s) => [`skillModels.step.${s}.name`, `skillModels.step.${s}.what`]),
     ...['source_missing', 'source_off', 'model_missing', 'quota', 'auth', 'rate_limit', 'level_refused', 'not_found', 'unreachable', 'unknown'].map((p) => `skillModels.problem.${p}`),
     ...['auth', 'quota_exhausted', 'rate_limit', 'timeout', 'level_refused', 'bad_request', 'bad_form', 'other'].map((k) => `skillModels.fail.${k}`),
     ...['SOURCE_NOT_FOUND', 'SOURCE_DISABLED', 'SOURCE_MODEL_NOT_FOUND', 'other'].map((c) => `skillModels.error.${c}`),
@@ -306,6 +309,8 @@ describe('the agreed wording', () => {
     say(texts, 'step.skill-split.what'),
     say(texts, 'step.skill-judge.name'),
     say(texts, 'step.skill-judge.what'),
+    say(texts, 'step.skill-group.name'),
+    say(texts, 'step.skill-group.what'),
     say(texts, 'choose'),
     say(texts, 'none', { model: 'M' }),
     say(texts, 'problem.quota', { source: 'S' }),
@@ -330,6 +335,8 @@ describe('the agreed wording', () => {
       'Splits a session, writes a summary of each task, names the groups.',
       'Judge a skill use',
       'Was the task done, and did the agent follow the skill.',
+      'Group equal problems of a skill',
+      'Joins judgements that name the same problem.',
       'Choose a model',
       'No model chosen. Teams cannot turn this feature on. Suggested: M.',
       'Source S has no credit left. This step waits and loses no work. It goes on by itself after you add credit, or choose another model.',
@@ -355,6 +362,8 @@ describe('the agreed wording', () => {
       '拆分会话、撰写任务摘要、为分组命名。',
       '评判技能使用',
       '任务是否完成，智能体是否遵循技能。',
+      '合并技能的相同问题',
+      '将指出同一问题的评判合并。',
       '选择模型',
       '未选择模型。团队无法开启该功能。建议：M。',
       '来源 S 的额度已用完。此步骤正在等待，不会丢失任何工作。充值后会自动继续，也可以选择其他模型。',
