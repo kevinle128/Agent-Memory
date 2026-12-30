@@ -37,7 +37,8 @@ export type CorePageId =
   | 'model_provider'
   | 'analytics'
   | 'langfuse'
-  | 'session_analysis';
+  | 'session_analysis'
+  | 'memory_extraction';
 
 /** Core pages and the pages that extensions add. */
 export type PageId = CorePageId | ExtPageId;
@@ -72,6 +73,7 @@ function corePageMeta(t: TFunction): Record<CorePageId, PageMeta> {
     analytics: entry('analytics', 'observability', 0),
     langfuse: entry('langfuse', 'observability', 1),
     session_analysis: entry('session_analysis', 'observability', 2),
+    memory_extraction: entry('memory_extraction', 'observability', 3),
     wiki: entry('wiki', 'assets', 2),
     code: entry('code', 'assets', 3),
     chat_memory: entry('chat_memory', 'assets', 5),
@@ -102,6 +104,7 @@ export const CORE_PAGE_PATHS: Record<CorePageId, string> = {
   analytics: '/analytics',
   langfuse: '/langfuse',
   session_analysis: '/session-analysis',
+  memory_extraction: '/memory-extraction',
   team_members: '/team/members',
   team_agents: '/team/agents',
   api_keys: '/team/api-keys',
@@ -133,6 +136,9 @@ export const ITEM_ICON: Record<CorePageId, JSX.Element> = {
       <circle cx="10.5" cy="10.5" r="6.5" />
       <path d="M15.5 15.5 21 21M7.5 10.5h6M10.5 7.5v6" />
     </svg>
+  ),
+  memory_extraction: (
+    <svg width={16} height={16} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M4 5h16v14H4z" /><path d="M8 9h8M8 13h5" /></svg>
   ),
   team_members: <UserIcon size={16} />,
   team_agents: <UsergroupIcon size={16} />,

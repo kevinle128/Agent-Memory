@@ -76,6 +76,10 @@ export interface L1CatchUpOptions {
   instanceId: string;
   resolveStorage: () => Promise<StorageAdapter>;
   resolveStore: () => Promise<IMemoryStore | undefined>;
+  /** Current team policy used before scheduling lost scene runs. */
+  isTeamExtractionOnNow?: (teamId: string) => Promise<boolean>;
+  /** Historical team policy at the newest memory time. */
+  wasTeamExtractionOnAt?: (teamId: string, userId: string, newestMemoryAt: number) => Promise<boolean>;
   /** A session that capture does not count gets no run here either. */
   sessionFilter: SessionFilter;
   logger: { info: (message: string) => void; warn: (message: string) => void };
@@ -184,7 +188,18 @@ export class L1CatchUp {
     if (!this.sceneless) {
       // All entries of a scene key share its session id, so the filter keeps or drops them together.
       const list = await store?.listSessionsWithoutSceneRun?.();
-      this.sceneless = list && { ...list, sessions: list.sessions.filter(({ sessionId }) => !sessionFilter.shouldSkip(sessionId)) };
+      if (list) {
+        const sessions = [] as SessionsWithoutSceneRun["sessions"];
+        for (const session of list.sessions) {
+          if (sessionFilter.shouldSkip(session.sessionId)) continue;
+          if (this.options.isTeamExtractionOnNow && !(await this.options.isTeamExtractionOnNow(session.teamId))) continue;
+          if (this.options.wasTeamExtractionOnAt) {
+            if (!(await this.options.wasTeamExtractionOnAt(session.teamId, session.userId, session.newestMemoryAt))) continue;
+          }
+          sessions.push(session);
+        }
+        this.sceneless = { ...list, sessions };
+      }
     }
     while (this.sceneless) {
       // The first entry whose agent is free; an entry of a busy agent stays in the list.

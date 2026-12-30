@@ -480,6 +480,8 @@ const routeTable: Record<string, Handler> = {
   // Task analysis switch of a team (team admin or system admin)
   [`${V3_PREFIX}/team-skill-analysis/get`]: bind(S.teamSkillAnalysisGetSchema, async (d, c, s) => s.getTeamSkillAnalysis(c, d.team_id)),
   [`${V3_PREFIX}/team-skill-analysis/save`]: bind(S.teamSkillAnalysisSaveSchema, async (d, c, s) => s.saveTeamSkillAnalysis(c, d)),
+  [`${V3_PREFIX}/team-memory-extraction/get`]: bind(S.teamMemoryExtractionGetSchema, async (d, c, s) => s.getTeamMemoryExtraction(c, d.team_id)),
+  [`${V3_PREFIX}/team-memory-extraction/save`]: bind(S.teamMemoryExtractionSaveSchema, async (d, c, s) => s.saveTeamMemoryExtraction(c, d)),
 
   // §6.D embedding provider/*
   [`${V3_PREFIX}/instance-upstream/embedding/get`]: bind(S.upstreamEmbeddingGetSchema, async (_d, c, s) => {

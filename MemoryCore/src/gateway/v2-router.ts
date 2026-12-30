@@ -265,7 +265,7 @@ export interface V2RouterDeps {
    *   - standalone: LocalStateBackend (single-process, default)
    * When absent (misconfiguration), v2 add writes L0 only — pipeline is not triggered.
    */
-  notifyPipeline?: (instanceId: string, sessionId: string, messageCount: number, teamId?: string, agentId?: string) => Promise<void>;
+  notifyPipeline?: (instanceId: string, sessionId: string, messageCount: number, teamId?: string, agentId?: string, userId?: string) => Promise<void>;
 
   /** Quota manager for memory/credit limit checks and usage reporting (service mode). */
   quotaManager?: import("../core/quota/quota-manager.js").QuotaManager;
@@ -787,7 +787,7 @@ async function handleConversationAdd(body: unknown, auth: V2AuthContext, request
     const rounds = messages.filter((m) => m.role === "user").length;
     if (rounds > 0) {
       try {
-        await deps.notifyPipeline(auth.serviceId, session_id, rounds, iso?.teamId, iso?.agentId);
+        await deps.notifyPipeline(auth.serviceId, session_id, rounds, iso?.teamId, iso?.agentId, iso?.userId);
       } catch (err) {
         // Non-fatal: L0 is already persisted, pipeline will catch up later
         deps.logger.warn(`${TAG} Pipeline notify failed for ${session_id}: ${err instanceof Error ? err.message : String(err)}`);

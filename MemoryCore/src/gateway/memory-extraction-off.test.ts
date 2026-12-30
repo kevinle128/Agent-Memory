@@ -62,7 +62,7 @@ async function start(dir: string, baseUrl: string) {
 async function request(gateway: TdaiGateway, method: string, route: string, body?: object) {
   const res = await fetch(`http://127.0.0.1:${portOf(gateway)}${route}`, {
     method,
-    headers: { authorization: `Bearer ${API_KEY}`, "x-tdai-service-id": "default", ...(body ? { "content-type": "application/json" } : {}) },
+    headers: { authorization: `Bearer ${API_KEY}`, "x-tdai-service-id": "default", "x-tdai-user-key": "user-a", ...(body ? { "content-type": "application/json" } : {}) },
     ...(body ? { body: JSON.stringify(body) } : {}),
   });
   return { status: res.status, body: await res.json() as Record<string, any> };
@@ -93,21 +93,11 @@ describe("memory extraction disabled", () => {
     expect(unsent).toBe(0);
   });
 
-  it("returns the same existing memory with extraction off", async () => {
-    const { dir, model } = await prepare({ memory: { pipeline: { enableWarmup: false } } });
+  it("keeps extraction off when the team has no saved switch", async () => {
+    const { dir, model } = await prepare({ memory: { extraction: { enabled: true }, pipeline: { enableWarmup: false } } });
     const enabled = await start(dir, model.baseUrl);
     for (let i = 0; i < 5; i++) expect((await add(enabled, "Zephyrine is in the shed.")).status).toBe(200);
-    await vi.waitFor(async () => {
-      const recall = (await request(enabled, "POST", "/v2/atomic/query", OWNER)).body;
-      expect(recall.data.total).toBeGreaterThan(0);
-    }, { timeout: 10_000 });
-    const enabledRecall = (await request(enabled, "POST", "/v2/atomic/query", OWNER)).body;
-    expect(enabledRecall.data.total).toBeGreaterThan(0);
-    await enabled.stop();
-    await writeFile(path.join(dir, "gateway.json"), JSON.stringify({ memory: { extraction: { enabled: false } } }));
-    const off = await start(dir, model.baseUrl);
-    const offRecall = (await request(off, "POST", "/v2/atomic/query", OWNER)).body;
-    expect(offRecall.data.items.map((item: { content: string }) => item.content)).toEqual(enabledRecall.data.items.map((item: { content: string }) => item.content));
+    expect((await request(enabled, "POST", "/v2/atomic/query", OWNER)).body.data.total).toBe(0);
   });
 
   it("returns 503 for persona regeneration and keeps health metrics available", async () => {

@@ -40,6 +40,8 @@ import type {
   UpsertTeamLangfuseInput,
   TeamSkillAnalysisEntity,
   UpsertTeamSkillAnalysisInput,
+  TeamMemoryExtractionEntity,
+  UpsertTeamMemoryExtractionInput,
   TaskSessionEntity,
   WebhookOutboxRow,
   ClaimedOutboxRow,
@@ -210,6 +212,10 @@ export interface IMetadataStore {
   getTeamSkillAnalysis(teamId: string): MaybePromise<TeamSkillAnalysisEntity | null>;
   /** Throws InstanceUpstreamWriteConflictError("version_mismatch") when `expected_version` differs from the stored one. */
   upsertTeamSkillAnalysis(input: UpsertTeamSkillAnalysisInput): MaybePromise<TeamSkillAnalysisEntity>;
+
+  // ── Memory extraction switch of a team ──
+  getTeamMemoryExtraction(teamId: string): MaybePromise<TeamMemoryExtractionEntity | null>;
+  upsertTeamMemoryExtraction(input: UpsertTeamMemoryExtractionInput): MaybePromise<TeamMemoryExtractionEntity>;
 
   // ── Webhook（Plane workspace ↔ team 映射 + 会话推送目标）──
   /**

@@ -17,6 +17,7 @@ vi.mock('../../web/src/pages/ProcessingHistoryPage', () => ({ ProcessingHistoryP
 vi.mock('../../web/src/pages/SessionHistoryPage', () => ({ SessionHistoryPage: () => null }));
 vi.mock('../../web/src/pages/LangfusePage', () => ({ LangfusePage: () => null }));
 vi.mock('../../web/src/pages/SessionAnalysisPage', () => ({ SessionAnalysisPage: () => null }));
+vi.mock('../../web/src/pages/MemoryExtractionPage', () => ({ MemoryExtractionPage: () => null }));
 vi.mock('../../web/src/layouts/ConsoleLayout', () => ({ ConsoleLayout: () => null }));
 vi.mock('../../web/src/extensions/registry', () => ({ WEB_EXTENSIONS: [], useAdvertisedPages: () => [], useEnabledExtensions: () => [] }));
 vi.mock('../../web/src/extensions/ExtensionRoute', () => ({ extensionRouteObjects: () => [] }));

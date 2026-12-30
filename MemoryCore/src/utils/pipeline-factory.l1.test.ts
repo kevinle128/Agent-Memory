@@ -64,12 +64,12 @@ afterEach(async () => {
 
 /** Stub L0 store with configurable session groups; honors the L1 cursor. */
 const CURSOR_MS = 1_700_000_000_000;
-function stubStore(groups: Array<{ sessionId: string; content: string }>): IMemoryStore {
+function stubStore(groups: Array<{ sessionId: string; content: string }>, teamId?: string, userId = "") : IMemoryStore {
   const rows = groups.map((g, i) => ({
     sessionId: g.sessionId,
-    teamId: undefined,
+    teamId,
     taskId: undefined,
-    userId: "",
+    userId,
     agentId: "",
     message: { id: `m-${i}`, role: "user" as const, content: g.content, timestamp: CURSOR_MS + i, recordedAtMs: CURSOR_MS + i },
   }));
@@ -125,6 +125,19 @@ async function readCursor(dataDir: string, sessionKey: string): Promise<number> 
 }
 
 describe("createL1Runner failure semantics", () => {
+  it("marks messages outside the team periods done without an LLM call", async () => {
+    const dataDir = await tmpDataDir();
+    const calls: string[] = [];
+    const store = stubStore([{ sessionId: "sess-1", content: "old chat" }], "team-1", "user-1");
+    const runner = pf.createL1Runner({
+      pluginDataDir: dataDir, cfg: makeCfg(), openclawConfig: undefined, vectorStore: store, embeddingService: undefined, logger,
+      llmRunner: { run: async () => (calls.push("call"), JSON.stringify([])) },
+      isMessageOn: () => false,
+    });
+    const result = await runner({ sessionKey: "s-test" });
+    expect(calls).toEqual([]);
+    expect(result.storedCount).toBe(0);
+  });
   it("throws L1ExtractionFailedError and does NOT advance the cursor on a hard parse failure", async () => {
     const dataDir = await tmpDataDir();
     const l1Runner = build(dataDir, runnerReply("模型完全没输出 JSON,只是闲聊"));
@@ -790,19 +803,12 @@ describe("createL1Runner failure semantics", () => {
     const storageDir = await tmpDataDir();
     const storage = new StorageAdapter(new LocalStorageBackend(storageDir));
     const content = "用户说明天要去北京出差并携带客户演示设备";
-    await storage.writeFile("conversations/2023-11-14.jsonl", JSON.stringify({
-      sessionKey: "s-test",
-      sessionId: "sess-A",
-      teamId: "team-A",
-      taskId: "task-A",
-      userId: "user-A",
-      agentId: "agent-A",
-      recordedAt: new Date(CURSOR_MS).toISOString(),
-      id: "remote-l0",
-      role: "user",
-      content,
-      timestamp: CURSOR_MS,
-    }) + "\n");
+    const offContent = "关闭期间的聊天不能发送给模型";
+    const rows = [
+      { sessionKey: "s-test", sessionId: "sess-A", teamId: "team-A", taskId: "task-A", userId: "off-user", agentId: "agent-A", recordedAt: new Date(CURSOR_MS).toISOString(), id: "remote-off", role: "user", content: offContent, timestamp: CURSOR_MS },
+      { sessionKey: "s-test", sessionId: "sess-A", teamId: "team-A", taskId: "task-A", userId: "on-user", agentId: "agent-A", recordedAt: new Date(CURSOR_MS + 1).toISOString(), id: "remote-l0", role: "user", content, timestamp: CURSOR_MS + 1 },
+    ];
+    await storage.writeFile("conversations/2023-11-14.jsonl", rows.map((row) => JSON.stringify(row)).join("\n") + "\n");
     let calls = 0;
     const runner = pf.createL1Runner({
       pluginDataDir: dataDir,
@@ -812,9 +818,11 @@ describe("createL1Runner failure semantics", () => {
       embeddingService: undefined,
       logger,
       storage,
+      isMessageOn: (_team, user) => user === "on-user",
       llmRunner: {
         run: async (params) => {
           expect(params.prompt).toContain(content);
+          expect(params.prompt).not.toContain(offContent);
           calls++;
           return JSON.stringify([{
             scene_name: "客户拜访安排",
@@ -831,9 +839,9 @@ describe("createL1Runner failure semantics", () => {
     expect(calls).toBe(1);
     const recordFiles = await fs.readdir(path.join(storageDir, "records"));
     const stored = JSON.parse((await fs.readFile(path.join(storageDir, "records", recordFiles[0]!), "utf-8")).trim());
-    expect(stored).toMatchObject({ teamId: "team-A", taskId: "task-A", userId: "user-A", agentId: "agent-A" });
+    expect(stored).toMatchObject({ teamId: "team-A", taskId: "task-A", userId: "on-user", agentId: "agent-A" });
     const checkpoint = new CheckpointManager(dataDir, logger, storage);
-    expect(checkpoint.getRunnerState(await checkpoint.read(), "s-test").last_l1_cursor).toBe(CURSOR_MS);
+    expect(checkpoint.getRunnerState(await checkpoint.read(), "s-test").last_l1_cursor).toBe(CURSOR_MS + 1);
     expect((await runner({ sessionKey: "s-test" })).processedCount).toBe(0);
     expect(calls).toBe(1);
   });

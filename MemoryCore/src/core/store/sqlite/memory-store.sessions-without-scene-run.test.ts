@@ -25,6 +25,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   store.close();
   fs.rmSync(dir, { recursive: true, force: true });
@@ -70,7 +71,7 @@ describe("listSessionsWithoutSceneRun: which sessions are due", () => {
   it("lists a session with a good extraction and no scene run", async () => {
     extracted(owner("s-1"));
     expect(await list()).toEqual({
-      sessions: [{ teamId: "team-a", userId: "user-a", agentId: "agent-a", sessionId: "s-1", failedLogKeys: [] }],
+      sessions: [{ teamId: "team-a", userId: "user-a", agentId: "agent-a", sessionId: "s-1", newestMemoryAt: 1_000, failedLogKeys: [] }],
       goodRunTimes: [],
     });
   });
@@ -345,6 +346,7 @@ describe("listSessionsWithoutSceneRun with the rows of the real runners", () => 
 
   /** One stored message without team and agent, extracted by the real runner. */
   async function extract() {
+    vi.useFakeTimers({ now: 2_000, toFake: ["Date"] });
     const storage = new StorageAdapter(new LocalStorageBackend(dir));
     store.upsertL0({
       id: "msg-1", sessionKey: "s-real", sessionId: "s-real", teamId: "", agentId: "", userId: "",
@@ -371,7 +373,7 @@ describe("listSessionsWithoutSceneRun with the rows of the real runners", () => 
   it("lists the session after the extraction, and not after a good scene run", async () => {
     const storage = await extract();
     expect((await list()).sessions).toEqual([
-      { teamId: "default", userId: "default", agentId: "default", sessionId: "s-real", failedLogKeys: [] },
+      { teamId: "default", userId: "default", agentId: "default", sessionId: "s-real", newestMemoryAt: 2_000, failedLogKeys: [] },
     ]);
 
     await sceneRun(storage, { run: async () => "No scene to change." }, sceneKey);

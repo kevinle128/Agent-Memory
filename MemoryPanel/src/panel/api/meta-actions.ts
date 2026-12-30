@@ -148,6 +148,8 @@ export const META_ACTIONS = [
   // The switch of one team for the analysis of its sessions: a team admin or System Admin. Core enforces the role.
   'team-skill-analysis/get',
   'team-skill-analysis/save',
+  'team-memory-extraction/get',
+  'team-memory-extraction/save',
 ] as const;
 
 export type MetaAction = (typeof META_ACTIONS)[number];

@@ -6,6 +6,7 @@
     { "id": "analytics", "group": "observability", "order": 0, "path": "/analytics" },
     { "id": "langfuse", "group": "observability", "order": 1, "path": "/langfuse" },
     { "id": "session_analysis", "group": "observability", "order": 2, "path": "/session-analysis" },
+    { "id": "memory_extraction", "group": "observability", "order": 3, "path": "/memory-extraction" },
     { "id": "wiki", "group": "assets", "order": 2, "path": "/wiki" },
     { "id": "code", "group": "assets", "order": 3, "path": "/code" },
     { "id": "chat_memory", "group": "assets", "order": 5, "path": "/memory" },
@@ -22,7 +23,7 @@
       "ctx": { "userRole": "admin", "isSystemAdmin": true, "historyVisible": true, "analyticsVisible": false },
       "groups": [
         { "group": "workbench", "ids": ["workbench_board"] },
-        { "group": "observability", "ids": ["langfuse", "session_analysis"] },
+        { "group": "observability", "ids": ["langfuse", "session_analysis", "memory_extraction"] },
         { "group": "organization", "ids": ["team_members", "team_agents", "api_keys", "subscription_pool", "model_provider"] },
         { "group": "assets", "ids": ["wiki", "code", "chat_memory", "session_history", "processing_history"] }
       ]
@@ -31,7 +32,7 @@
       "ctx": { "userRole": "admin", "isSystemAdmin": true, "historyVisible": true, "analyticsVisible": true },
       "groups": [
         { "group": "workbench", "ids": ["workbench_board"] },
-        { "group": "observability", "ids": ["analytics", "langfuse", "session_analysis"] },
+        { "group": "observability", "ids": ["analytics", "langfuse", "session_analysis", "memory_extraction"] },
         { "group": "organization", "ids": ["team_members", "team_agents", "api_keys", "subscription_pool", "model_provider"] },
         { "group": "assets", "ids": ["wiki", "code", "chat_memory", "session_history", "processing_history"] }
       ]
@@ -40,7 +41,7 @@
       "ctx": { "userRole": "admin", "isSystemAdmin": false, "historyVisible": true, "analyticsVisible": false },
       "groups": [
         { "group": "workbench", "ids": ["workbench_board"] },
-        { "group": "observability", "ids": ["langfuse", "session_analysis"] },
+        { "group": "observability", "ids": ["langfuse", "session_analysis", "memory_extraction"] },
         { "group": "organization", "ids": ["team_members", "team_agents", "api_keys", "subscription_pool", "model_provider"] },
         { "group": "assets", "ids": ["wiki", "code", "chat_memory", "session_history", "processing_history"] }
       ]
@@ -62,5 +63,5 @@
       ]
     }
   },
-  "routes": ["", "wiki", "code", "memory", "session-history", "processing-history", "analytics", "team/members", "team/agents", "team/api-keys", "team/subscription-pool", "team/model-provider", "guide"]
+  "routes": ["", "wiki", "code", "memory", "session-history", "processing-history", "analytics", "langfuse", "session-analysis", "memory-extraction", "team/members", "team/agents", "team/api-keys", "team/subscription-pool", "team/model-provider", "guide"]
 }
