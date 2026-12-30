@@ -80,8 +80,8 @@ export function maskKeepingIds(text: string): string {
 export class ModelCallFile {
   private db: DatabaseSync | undefined;
   private closed = false;
-  /** The deletions that run now; the pass for open marks leaves them alone. */
-  private readonly deleting = new Set<string>();
+  /** How many deletions of an id run now; the pass for open marks leaves it alone until the last one ends. */
+  private readonly deleting = new Map<string, number>();
 
   constructor(private readonly file: string, private readonly logger?: Pick<Logger, "info" | "warn">) {}
 
@@ -144,7 +144,7 @@ export class ModelCallFile {
       ON CONFLICT (kind, id, user_id) DO UPDATE SET state = 'open'`);
     this.writeSafely(db, () => wanted.forEach((id) => mark.run(kind, id, owner)));
     const keys = wanted.map((id) => keyOf(kind, id, owner));
-    keys.forEach((key) => this.deleting.add(key));
+    keys.forEach((key) => this.deleting.set(key, (this.deleting.get(key) ?? 0) + 1));
     let done = false;
     try {
       for (const id of wanted) {
@@ -159,7 +159,7 @@ export class ModelCallFile {
       done = true;
     } finally {
       // A removal of a team or a user goes on in its store; `end` closes it.
-      if (!done || kind === "session") keys.forEach((key) => this.deleting.delete(key));
+      if (!done || kind === "session") keys.forEach((key) => this.release(key));
     }
   }
 
@@ -173,8 +173,8 @@ export class ModelCallFile {
         for (const id of kept) drop.run(kind, id);
       });
     } finally {
-      // An id that stays open leaves this set too, else no later pass in this process sees its mark.
-      for (const id of [...removed, ...kept, ...open]) this.deleting.delete(keyOf(kind, id));
+      // The count of an id that stays open goes down too, else no later pass in this process sees its mark.
+      for (const id of [...removed, ...kept, ...open]) this.release(keyOf(kind, id));
     }
   }
 
@@ -189,6 +189,13 @@ export class ModelCallFile {
     this.closed = true;
     this.db?.close();
     this.db = undefined;
+  }
+
+  /** The pass calls `end` with no deletion of its own; it does so only when none runs, so the count is zero then. */
+  private release(key: string): void {
+    const left = (this.deleting.get(key) ?? 0) - 1;
+    if (left > 0) this.deleting.set(key, left);
+    else this.deleting.delete(key);
   }
 
   private exists(): boolean {

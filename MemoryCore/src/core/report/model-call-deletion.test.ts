@@ -364,13 +364,13 @@ describe("a removal by the service that fails or is not complete", () => {
   const later = (name: string, userId: string) => keep(name, { userId, teamId: "team-1", sessions: [] });
   const states = () => queryModelCalls(dir, "SELECT id, state FROM model_call_deleted").map((m) => [m.id, m.state]).sort();
 
-  it("keeps no record of a user that is gone, when the removal fails after it", async () => {
+  it("records the users again after a removal that fails, for each is still there", async () => {
     const { service, ids } = await users("meta_user_keys");
     await expect(service.deleteUsers(ids)).rejects.toThrow("forced failure");
-    for (const id of ids) expect(await service.getUserById(id)).toBeNull();
+    for (const id of ids) expect(await service.getUserById(id)).toBeTruthy();
+    await vi.waitFor(() => expect(states()).toEqual([]));
     for (const id of ids) later(id, id);
-    expect(names()).toEqual([]);
-    await vi.waitFor(() => expect(states()).toEqual(ids.map((id) => [id, "done"]).sort()));
+    expect(names()).toEqual([...ids].sort());
   });
 
   /** Each read of a user fails from the next removal on, until the returned function is called. */
@@ -406,9 +406,9 @@ describe("a removal by the service that fails or is not complete", () => {
     await settleModelCallMarks({
       getStore: () => store, exists: async (_kind, id) => !!(await service.getUserById(id)), logger: { warn }, everyMs: 5,
     }).done;
-    expect(states()).toEqual(ids.map((id) => [id, "done"]).sort());
+    expect(states()).toEqual([]);
     for (const id of ids) later(id, id);
-    expect(names()).toEqual([]);
+    expect(names()).toEqual([...ids].sort());
   });
 
   it("shows the open marks to the store, and a repeat of the removal closes one", async () => {
@@ -422,18 +422,21 @@ describe("a removal by the service that fails or is not complete", () => {
     other.exec("DROP TRIGGER fail_delete");
     other.close();
     expect((await service.deleteUsers([second])).deleted_ids).toEqual([second]);
-    // The repeat made the reads fail again. The pass of the first removal settles the user that is gone.
+    // The repeat made the reads fail again. The pass of the first removal settles the user that is still there.
     readsWork();
-    await vi.waitFor(() => expect(states()).toEqual(ids.map((id) => [id, "done"]).sort()));
+    await vi.waitFor(() => expect(states()).toEqual([[second, "done"]]));
+    later("removed", second);
+    later("there", member);
+    expect(names()).toEqual(["there"]);
   });
 
-  it("records a user again that is still there after the failure", async () => {
+  it("records both users again when the removal fails at the second one", async () => {
     const { service, member, second, ids } = await users("meta_users", (id) => `WHEN OLD.user_id = '${id}'`);
     await expect(service.deleteUsers(ids)).rejects.toThrow("forced failure");
-    await vi.waitFor(() => expect(states()).toEqual([[member, "done"]]));
-    later("gone", member);
-    later("there", second);
-    expect(names()).toEqual(["there"]);
+    await vi.waitFor(() => expect(states()).toEqual([]));
+    later("first", member);
+    later("second", second);
+    expect(names()).toEqual(["first", "second"]);
   });
 
   /** From the next removal on, each read of this kind waits until the test answers it. */
@@ -467,6 +470,40 @@ describe("a removal by the service that fails or is not complete", () => {
   const turn = () => new Promise((resolve) => setImmediate(resolve));
   /** The pass reads after the answer to the caller. */
   const asked = (reads: { held: unknown[] }, count = 1) => vi.waitFor(() => expect(reads.held.length).toBeGreaterThanOrEqual(count));
+
+  it.each([["team", "first"], ["team", "second"], ["user", "first"], ["user", "second"]] as const)(
+    "keeps no record of a %s with two removals at the same time, when the %s one fails",
+    async (kind, failing) => {
+      const { meta, service, member, team } = await metadata();
+      const id = kind === "team" ? team : member;
+      const method = kind === "team" ? "deleteTeams" : "deleteUsers";
+      const remove = meta[method].bind(meta);
+      const held: { remove: () => void; fail: () => void }[] = [];
+      vi.spyOn(meta, method).mockImplementation(((ids: string[]) => new Promise((resolve, reject) => {
+        held.push({ remove: () => resolve(remove(ids)), fail: () => reject(new Error("forced failure")) });
+      })) as never);
+      const call = (name: string) => keep(name, { teamId: team, userId: member, sessions: [] });
+      const removals: ReturnType<typeof removeBy>[] = [];
+      for (const n of [1, 2]) {
+        removals.push(removeBy(service, kind, [id]));
+        await vi.waitFor(() => expect(held).toHaveLength(n));
+      }
+      call("while both run");
+
+      const [fails, removes] = failing === "first" ? [0, 1] : [1, 0];
+      held[fails]!.fail();
+      await expect(removals[fails]).rejects.toThrow("forced failure");
+      await passes.at(-1)!.done;
+      call("after the failure");
+      expect(states()).toEqual([[id, "open"]]);
+
+      held[removes]!.remove();
+      expect((await removals[removes]!).deleted_ids).toEqual([id]);
+      call("after both");
+      expect(names()).toEqual([]);
+      expect(states()).toEqual([[id, "done"]]);
+    },
+  );
 
   it.each(["team", "user"] as const)("answers the removal of a %s with the error of the store, also when the read never answers", async (kind) => {
     const { meta, service, member, team } = await metadata();

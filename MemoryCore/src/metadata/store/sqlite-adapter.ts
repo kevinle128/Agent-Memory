@@ -1266,6 +1266,8 @@ export class SqliteMetadataStore implements IMetadataStore {
       const userId = input.user_id ?? generateId(ID_PREFIX.user);
       try {
         this.tx(() => {
+          // A new user gets only what this creation gives. In this transaction, so a creation that fails deletes nothing.
+          this.deleteKeysMembershipsAndRights([userId]);
           this.run(
             `INSERT INTO meta_users
               (user_id, password, auth_provider, external_id, username,
@@ -1357,15 +1359,20 @@ export class SqliteMetadataStore implements IMetadataStore {
     return this.getUserById(userId);
   }
 
+  /** One transaction: a removal that fails leaves each user with keys, memberships and rights. */
   deleteUsers(userIds: string[]): BatchDeleteResult {
-    const result = this.batchDelete("meta_users", "user_id", userIds);
-    if (result.deleted_ids.length > 0) {
-      const ph = result.deleted_ids.map(() => "?").join(",");
-      this.run(`DELETE FROM meta_user_keys WHERE user_id IN (${ph})`, ...result.deleted_ids);
-      this.run(`DELETE FROM meta_team_members WHERE user_id IN (${ph})`, ...result.deleted_ids);
-      this.run(`DELETE FROM meta_asset_acl WHERE subject_type = 'user' AND subject_id IN (${ph})`, ...result.deleted_ids);
-    }
-    return result;
+    return this.withImmediateTx(() => {
+      const result = this.batchDelete("meta_users", "user_id", userIds);
+      if (result.deleted_ids.length > 0) this.deleteKeysMembershipsAndRights(result.deleted_ids);
+      return result;
+    });
+  }
+
+  private deleteKeysMembershipsAndRights(userIds: string[]): void {
+    const ph = userIds.map(() => "?").join(",");
+    this.run(`DELETE FROM meta_user_keys WHERE user_id IN (${ph})`, ...userIds);
+    this.run(`DELETE FROM meta_team_members WHERE user_id IN (${ph})`, ...userIds);
+    this.run(`DELETE FROM meta_asset_acl WHERE subject_type = 'user' AND subject_id IN (${ph})`, ...userIds);
   }
 
   listUsersByTeam(
