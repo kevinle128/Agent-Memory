@@ -1375,7 +1375,7 @@ export function createL2Runner(opts: {
       }));
       const writeL2NoOutputLog = (
         status: MemoryGenerationStatus,
-        detail: { error?: { code: string; message: string }; emptyReason?: string },
+        detail: { error?: { code: string; message: string; kind?: string }; emptyReason?: string },
       ): Promise<void> => writeNoOutputGenerationLog({
         storage, pluginDataDir, instanceId, logger, layer: "l2", status, vectorStore,
         sessions: groupRecords,
@@ -1391,6 +1391,7 @@ export function createL2Runner(opts: {
           prompt_mode: cfg.persona.promptMode,
           started_at_ms: l2StartMs,
           ...(detail.error ? { error_code: detail.error.code, error_message: detail.error.message } : {}),
+          ...(detail.error?.kind ? { error_kind: detail.error.kind } : {}),
           ...(detail.emptyReason ? { empty_reason: detail.emptyReason } : {}),
         },
       });
@@ -1405,7 +1406,7 @@ export function createL2Runner(opts: {
       }
       if (!extractResult.success) {
         await writeL2NoOutputLog("failed", {
-          error: { code: "scene_extract_failed", message: generationLogErrorText(extractResult.error ?? "unknown error") },
+          error: { code: "scene_extract_failed", message: generationLogErrorText(extractResult.error ?? "unknown error"), kind: extractResult.errorKind },
         });
         throw new Error(
           `${TAG} [L2] Scene extraction failed (scope=${groupScope}${projectHash ? `, project=${projectHash}` : ""}): ${extractResult.error ?? "unknown error"}`,

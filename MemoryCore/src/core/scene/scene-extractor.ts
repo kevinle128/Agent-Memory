@@ -26,6 +26,7 @@ import { generateSceneNavigation, stripSceneNavigation } from "../scene/scene-na
 import { normalizeSceneFilenames } from "./filename-normalizer.js";
 import type { MemoryPromptMode } from "../../config.js";
 import { buildSceneExtractionPrompt } from "../prompts/scene-extraction.js";
+import { classifyLlmError, type LlmErrorKind } from "../report/llm-error-classifier.js";
 import { report } from "../report/reporter.js";
 import { reportL2LatencyMetrics } from "../report/metric-tracking-l2-latency.js";
 import type { LLMRunner, Logger, TraceContext } from "../types.js";
@@ -44,6 +45,8 @@ export interface ExtractionResult {
   memoriesProcessed: number;
   success: boolean;
   error?: string;
+  /** Cause of the failed model call. */
+  errorKind?: LlmErrorKind;
   /** True if LLM ran but produced no file changes (scene_index unchanged). */
   emptyExtraction?: boolean;
   /** Persisted final scene-file delta, captured after index synchronization. */
@@ -273,9 +276,9 @@ export class SceneExtractor {
     // Phase 4: Run LLM agent (sandboxed to scene_blocks/)
     let llmOutput = "";
     let llmDurationMs = 0;
+    const runnerStartMs = Date.now();
     try {
       this.logger?.debug?.(`${TAG} extract() starting LLM runner (timeout=${this.timeoutMs}ms, maxTokens=model default)...`);
-      const runnerStartMs = Date.now();
       // langfuse trace 语义：L2 场景抽取有独立 name / 顶级 user/session 列 / 可筛选 tags。
       const traceParams = buildTraceParams("memory.scene-extract", this.traceContext);
       llmOutput = await this.runner.run({
@@ -293,6 +296,7 @@ export class SceneExtractor {
       llmDurationMs = Date.now() - runnerStartMs;
       this.logger?.debug?.(`${TAG} extract() LLM runner completed: ${llmDurationMs}ms`);
     } catch (err) {
+      const errorKind = classifyLlmError(err, Date.now() - runnerStartMs, this.timeoutMs).kind;
       const errMsg = err instanceof Error ? err.message : String(err);
       const totalMs = Date.now() - extractStartMs;
       this.logger?.error(`${TAG} extract() LLM runner failed after ${totalMs}ms: ${errMsg}`);
@@ -317,7 +321,7 @@ export class SceneExtractor {
         }
       }
 
-      return { memoriesProcessed: 0, success: false, error: errMsg };
+      return { memoriesProcessed: 0, success: false, error: errMsg, errorKind };
     }
 
     // Phase 5: Subsequent processing — safe cleanup of soft-deleted files

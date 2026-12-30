@@ -65,6 +65,7 @@ import type {
   AuditEntry,
   AuditQueryFilter,
 } from "../types.js";
+import type { SessionsWithoutSceneRun } from "../types.js";
 import { DEFAULT_ISOLATION_ID, L0_SESSION_PREVIEW_CHARS, rowMatchesIsolation } from "../types.js";
 import { buildIsolationWhere } from "../isolation.js";
 import { SKILLS_DDL, SKILL_FTS_DDL } from "../../skill/skill-store-ddl.js";
@@ -3129,6 +3130,98 @@ export class VectorStore implements IMemoryStore {
       .prepare("SELECT MIN(time_ms) AS ms FROM memory_generation_sessions WHERE team_id = ?")
       .get(teamId) as { ms: number | null } | undefined;
     return row?.ms ?? null;
+  }
+
+  /**
+   * See `IMemoryStore.listSessionsWithoutSceneRun`. A scene run row has the end time of the run. An extraction row has
+   * the time of the model answer, so it is older than the memories of its run. Each read takes a few rows through an
+   * index, so no read holds the thread for long.
+   */
+  async listSessionsWithoutSceneRun(): Promise<SessionsWithoutSceneRun> {
+    if (this.degraded) throw new Error(`${TAG} listSessionsWithoutSceneRun refused: store is degraded`);
+    const turn = () => new Promise((resolve) => setImmediate(resolve));
+    const sessionColumns = "SELECT user_id, agent_id, session_id FROM l1_records";
+    const sessionOrder = "ORDER BY user_id, agent_id, session_id LIMIT 1";
+    const firstSession = this.db.prepare(`${sessionColumns} ${sessionOrder}`);
+    const nextSession = this.db.prepare(`${sessionColumns} WHERE (user_id, agent_id, session_id) > (?, ?, ?) ${sessionOrder}`);
+    // Only index columns limit each page: a filter on another column would read on until it finds enough matching rows.
+    const memoriesBefore = this.db.prepare(
+      `SELECT rowid AS id, user_id, agent_id, team_id, updated_time FROM l1_records INDEXED BY idx_l1_session_updated
+       WHERE session_id = ? AND (updated_time, rowid) < (?, ?) ORDER BY updated_time DESC, rowid DESC LIMIT 10`,
+    );
+    const runRows = "FROM memory_generation_sessions INDEXED BY idx_memory_generation_sessions_session";
+    // At the time of the memory itself, an extraction row counts as before it and a scene run row as after it.
+    const runsSince = this.db.prepare(
+      `SELECT rowid AS id, layer, user_id, agent_id, status, time_ms, log_key ${runRows}
+       WHERE session_id = ? AND team_id = ? AND (time_ms, rowid) > (?, ?) ORDER BY time_ms, rowid LIMIT 10`,
+    );
+    const runsBefore = this.db.prepare(
+      `SELECT rowid AS id, layer, user_id, agent_id, status, time_ms ${runRows}
+       WHERE session_id = ? AND team_id = ? AND (time_ms, rowid) < (?, ?) ORDER BY time_ms DESC, rowid DESC LIMIT 10`,
+    );
+    /** The first row that matches, newest first. */
+    const newestMatch = async <R>(page: (last?: R) => R[], matches: (row: R) => boolean): Promise<R | undefined> => {
+      for (let rows = page(); ; rows = page(rows[9])) {
+        const found = rows.find(matches);
+        if (found || rows.length < 10) return found;
+        await turn();
+      }
+    };
+
+    type Session = { user_id: string; agent_id: string; session_id: string };
+    type Memory = { id: number; user_id: string; agent_id: string; team_id: string; updated_time: string };
+    type Run = { id: number; layer: string; user_id: string; agent_id: string; status: string; time_ms: number; log_key: string };
+    const due: Array<{ at: number; session: SessionsWithoutSceneRun["sessions"][number] }> = [];
+    const goodRunTimes: number[] = [];
+    let next = firstSession.get() as Session | undefined;
+    while (next) {
+      const { user_id: userId, agent_id: agentId, session_id: sessionId } = next;
+      const isOfSession = (row: Memory | Run) => row.user_id === userId && row.agent_id === agentId;
+      const memory = await newestMatch<Memory>(
+        // "~" is after every stored time.
+        (last) => memoriesBefore.all(sessionId, last?.updated_time ?? "~", last?.id ?? 0) as Memory[],
+        isOfSession,
+      );
+      // A memory that changed between two pages is not found: the scan of the next start reads this session again.
+      if (!memory) {
+        next = nextSession.get(userId, agentId, sessionId) as Session | undefined;
+        continue;
+      }
+      const at = Date.parse(memory.updated_time);
+      let failedLogKeys: string[] = [];
+      let hasSceneRun = false;
+      let page = runsSince.all(sessionId, memory.team_id, at, 0) as Run[];
+      while (page.length > 0) {
+        for (const run of page) {
+          if (run.layer !== "l2" || !isOfSession(run)) continue;
+          hasSceneRun = true;
+          if (run.status === "failed") {
+            failedLogKeys.push(run.log_key);
+          } else {
+            failedLogKeys = [];
+            goodRunTimes.push(run.time_ms);
+          }
+        }
+        await turn();
+        const last = page[page.length - 1];
+        page = page.length < 10 ? [] : runsSince.all(sessionId, memory.team_id, last.time_ms, last.id) as Run[];
+      }
+      let isDue = failedLogKeys.length > 0;
+      if (!hasSceneRun) {
+        const before = await newestMatch<Run>(
+          (last) => runsBefore.all(sessionId, memory.team_id, last?.time_ms ?? at, last?.id ?? Number.MAX_SAFE_INTEGER) as Run[],
+          (run) => isOfSession(run) && (run.layer === "l2" || (run.layer === "l1" && run.status === "succeeded")),
+        );
+        isDue = before?.layer === "l1";
+        if (before?.layer === "l2" && before.status === "succeeded") goodRunTimes.push(before.time_ms);
+      }
+      if (isDue) {
+        due.push({ at, session: { teamId: memory.team_id, userId, agentId, sessionId, failedLogKeys: failedLogKeys.reverse() } });
+      }
+      await turn();
+      next = nextSession.get(userId, agentId, sessionId) as Session | undefined;
+    }
+    return { sessions: due.sort((a, b) => a.at - b.at).map(({ session }) => session), goodRunTimes };
   }
 
   /** WHERE clause for the L0 session, scope and message-time filters. */

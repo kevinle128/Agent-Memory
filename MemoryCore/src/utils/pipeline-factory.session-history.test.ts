@@ -7,9 +7,10 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { MemoryGenerationLogStore } from "../core/memory-generation-log/store.js";
+import { SceneExtractor } from "../core/scene/scene-extractor.js";
 import { formatSceneBlock } from "../core/scene/scene-format.js";
 import { stripSceneNavigation } from "../core/scene/scene-navigation.js";
 import { StorageAdapter } from "../core/storage/adapter.js";
@@ -182,6 +183,36 @@ describe("L2 runs", () => {
       ["l2", "succeeded"],
       ["l2", "failed"],
     ]);
+  });
+
+  const failedRunLog = () => readLog(store.querySessionHistoryRuns(key("s1"))[0]!.log_key);
+  const abort = () => Object.assign(new Error("This operation was aborted"), { name: "AbortError" });
+
+  it.each([
+    ["a 503", "overloaded", () => Object.assign(new Error("Unavailable"), { statusCode: 503 })],
+    ["an abort before the deadline", "aborted", abort],
+    // The scene call has 5 minutes.
+    ["an abort at the deadline", "timeout", () => { vi.setSystemTime(Date.now() + 300_000); return abort(); }],
+  ])("writes the cause of a failed model call, for %s: %s", async (_name, kind, error) => {
+    memory("m1", "s1");
+    vi.useFakeTimers({ toFake: ["Date"] });
+
+    await expect(runL2({ run: async () => { throw error(); } })).rejects.toThrow("Scene extraction failed");
+
+    vi.useRealTimers();
+    expect(await failedRunLog()).toMatchObject({ error_code: "scene_extract_failed", error_kind: kind });
+  });
+
+  it("writes no cause for a run that failed outside the model call", async () => {
+    memory("m1", "s1");
+    const extract = vi.spyOn(SceneExtractor.prototype, "extract").mockRejectedValueOnce(new Error("socket hang up"));
+
+    await expect(runL2(writer({}))).rejects.toThrow("socket hang up");
+
+    extract.mockRestore();
+    const log = await failedRunLog();
+    expect(log).toMatchObject({ error_code: "exception" });
+    expect(log).not.toHaveProperty("error_kind");
   });
 
   it("succeeds when the session rows cannot be written", async () => {
