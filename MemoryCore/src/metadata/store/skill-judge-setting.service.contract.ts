@@ -1,5 +1,5 @@
 /**
- * The settings of the steps that call a model of a model source: the skill judge and the split. Backend independent: the sqlite
+ * The settings of the steps that call a model of a model source: the skill judge, the split and the grouping of problems. Backend independent: the sqlite
  * and mongodb test files each call it with their own store factory.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
@@ -20,11 +20,13 @@ const ANSWER = "PROVIDER-SAID-THIS";
 const RIGHT = {
   skill_judge: JSON.stringify({ goal: "yes", follow: "full", note: "Every step was done.", evidence: ["t1"] }),
   skill_split: JSON.stringify({ tasks: [{ label: "a", segments: ["t1-t6"], parent_task: "", status: "done", pattern: "execution", work_kind: "work" }] }),
+  skill_group: '{"same": "new"}',
 };
-/** What differs between the two settings: the route and the start model. */
+/** What differs between the settings: the route and the start model. */
 const SETTINGS = [
   { name: "skill_judge", path: "skill-judge", start: "claude-sonnet-5-6", stop: "judge" },
   { name: "skill_split", path: "skill-split", start: "claude-haiku-5-5", stop: "model" },
+  { name: "skill_group", path: "skill-group", start: "claude-sonnet-5-6", stop: "group" },
 ] as const;
 const LEVEL = "medium";
 const ANTHROPIC_LEVELS = ["default", "low", "medium", "high", "xhigh", "max"];
@@ -449,7 +451,7 @@ export function runSkillJudgeSettingContract(
 
     it("names the stop of its own provider, and reports no problem again once that stop has ended", async () => {
       await update(await source("api-a"));
-      const reason = name === "skill_judge" ? "auth status=401" : "model_call_failed status=401 provider=other step=split";
+      const reason = name === "skill_split" ? "model_call_failed status=401 provider=other step=split" : "auth status=401";
       let stop: { step: string; reason: string; since: number; nextAt: number } | undefined = { step: "s", reason, since: 0, nextAt: 0 };
       svc.setSkillAnalysisHooks({ stopOf: (m) => (m === stopKey ? stop : undefined) });
       expect((await get()).problem).toBe("auth");
@@ -459,7 +461,7 @@ export function runSkillJudgeSettingContract(
       expect((await get()).problem).toBeNull();
     });
 
-    it.runIf(name === "skill_judge").each([
+    it.runIf(name !== "skill_split").each([
       ["auth status=401", "auth"],
       ["quota_exhausted status=503", "quota"],
       ["rate_limit status=429", "rate_limit"],

@@ -84,6 +84,18 @@
           "allowed_scopes": ["global"]
         }
       ]
+    },
+    {
+      "module": "skill_group",
+      "description": "Skill problem grouping settings",
+      "params": [
+        {
+          "param_name": "setting",
+          "param_value": "{\"enabled\":true,\"source_group_id\":\"\",\"model\":\"claude-sonnet-5-6\",\"thinking\":\"medium\"}",
+          "description": "Source, model and thinking level that find which skill problems are the same",
+          "allowed_scopes": ["global"]
+        }
+      ]
     }
   ]
 }

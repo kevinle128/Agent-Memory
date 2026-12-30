@@ -1,6 +1,7 @@
 /**
- * Takes the waiting uses one at a time, on a timer of its own. It is never part of the capture drain: a slow or failing
- * call delays only the judge. A source that is stopped gets one short test call after its wait, and no use until it answers.
+ * Takes the waiting rows of a step one at a time, on a timer of its own. It is never part of the capture drain: a slow or
+ * failing call delays only that step. A source that is stopped gets one short test call after its wait, and no row until it
+ * answers.
  */
 
 import type { DeviceCaptureStore } from "../device-capture/store.js";
@@ -9,7 +10,7 @@ import { SkillSuggestionStore } from "../skill-suggestions/store.js";
 import type { SubscriptionFetch } from "../subscription-pool/providers/types.js";
 import { faultClass, stopReason } from "./judge.js";
 import { callSource, SourceCallError, type SourceCall } from "./source-call.js";
-import { JudgeStore, type UseRow } from "./store.js";
+import { JudgeStore, type JudgedBy, type UseRow } from "./store.js";
 
 const TICK_MS = 60_000;
 const TEST_TIMEOUT_MS = 45_000;
@@ -21,31 +22,48 @@ export interface JudgeRuntime {
   level: string;
 }
 
-export interface SkillJudgeOptions {
+/** The rows that wait for the call of a step. */
+export interface WorkerQueue<Row> {
+  /** Takes in the work that is new, at the start of each pass. */
+  takeOver?(now: number): void;
+  recover(now: number): void;
+  hasStopped(): boolean;
+  reopen(by: Omit<JudgedBy, "promptVersion">, now: number): void;
+  dueTeams(now: number): string[];
+  nextDue(teamIds: readonly string[], now: number): Row | undefined;
+}
+
+export interface SkillJudgeOptions<Row = UseRow> {
+  /** Without it, the queue of the judge. */
+  queue?: WorkerQueue<Row>;
+  /** The key of the stop of the step; without it, that of the judge. */
+  stop?: "judge" | "group";
   capture: DeviceCaptureStore;
   /** The switch of a team for the judge. */
   team: (teamId: string) => Promise<{ on: boolean; wasOn: (time: number) => boolean }>;
-  /** The state of the four models that the judge needs. */
+  /** The state of the models that a step needs. */
   models: () => Promise<Record<string, { state: string }>>;
   /** Null while the judge has no source that can be used. */
   runtime: () => Promise<JudgeRuntime | null>;
   /** Judges one use. `current` turns false once the worker stopped. It moves the row: judged, stopped or due later. */
-  judge: (use: UseRow, runtime: JudgeRuntime, current: () => boolean) => Promise<void>;
+  judge: (use: Row, runtime: JudgeRuntime, current: () => boolean) => Promise<void>;
   /** The fetch of the test call of a stopped source. */
   fetch?: SubscriptionFetch;
   now: () => number;
   log: { warn(message: string): void };
 }
 
-export class SkillJudgeWorker {
-  private readonly store: JudgeStore;
+export class SkillJudgeWorker<Row = UseRow> {
+  private readonly store: WorkerQueue<Row>;
+  private readonly key: "judge" | "group";
   private readonly sources: SkillSuggestionStore;
   private timer: ReturnType<typeof setInterval> | undefined;
   private busy = false;
   private stopped = false;
 
-  constructor(private readonly o: SkillJudgeOptions) {
-    this.store = new JudgeStore(o.capture.connection());
+  constructor(private readonly o: SkillJudgeOptions<Row>) {
+    this.store = o.queue ?? (new JudgeStore(o.capture.connection()) as unknown as WorkerQueue<Row>);
+    this.key = o.stop ?? "judge";
     this.sources = new SkillSuggestionStore(o.capture.connection());
   }
 
@@ -70,6 +88,7 @@ export class SkillJudgeWorker {
     if (this.busy) return;
     this.busy = true;
     try {
+      this.store.takeOver?.(this.o.now());
       await this.reopenStopped();
       /** The teams that this pass already warned of. */
       const unread = new Set<string>();
@@ -80,7 +99,7 @@ export class SkillJudgeWorker {
         await this.o.judge(next.use, next.runtime, () => !this.stopped);
       }
     } catch (e) {
-      this.o.log.warn(`skill-judge: the worker stopped a pass: ${failureReason(e)}`);
+      this.o.log.warn(`skill-${this.key}: the worker stopped a pass: ${failureReason(e)}`);
     } finally {
       this.busy = false;
     }
@@ -93,8 +112,8 @@ export class SkillJudgeWorker {
     if (runtime && !this.stopped) this.store.reopen({ sourceName: runtime.source.source_name, model: runtime.model, thinking: runtime.level }, this.o.now());
   }
 
-  /** The next use of a team that is on; none while one of the four models is missing or the source is stopped. */
-  private async next(unread: Set<string>): Promise<{ use: UseRow; runtime: JudgeRuntime } | undefined> {
+  /** The next row of a team that is on; none while a needed model is missing or the source is stopped. */
+  private async next(unread: Set<string>): Promise<{ use: Row; runtime: JudgeRuntime } | undefined> {
     const teams = this.store.dueTeams(this.o.now());
     if (teams.length === 0 || Object.values(await this.o.models()).some((m) => m.state === "missing")) return undefined;
     const on: string[] = [];
@@ -103,7 +122,7 @@ export class SkillJudgeWorker {
         if ((await this.o.team(teamId)).on) on.push(teamId);
       } catch (e) {
         // Left out of this look only: its rows stay as they are, and the other teams go on.
-        if (!unread.has(teamId)) this.o.log.warn(`skill-judge: the switch of a team cannot be read team=${teamId}: ${failureReason(e)}`);
+        if (!unread.has(teamId)) this.o.log.warn(`skill-${this.key}: the switch of a team cannot be read team=${teamId}: ${failureReason(e)}`);
         unread.add(teamId);
       }
     }
@@ -117,7 +136,7 @@ export class SkillJudgeWorker {
 
   /** False while the source is stopped. After its wait, one fixed question without session text decides. */
   private async sourceAnswers(runtime: JudgeRuntime): Promise<boolean> {
-    const stop = this.sources.stopOf("judge");
+    const stop = this.sources.stopOf(this.key);
     if (!stop) return true;
     if (stop.nextAt > this.o.now()) return false;
     let still: SourceCallError | undefined;
@@ -131,10 +150,10 @@ export class SkillJudgeWorker {
     if (this.stopped) return false;
     if (still) {
       // The stop names the fault of now, which can be another one than the one that stopped the source.
-      this.sources.stopProvider("judge", stop.step, stopReason(still), this.o.now(), this.o.now() + pause(still.waitMs), true, runtime.model);
+      this.sources.stopProvider(this.key, stop.step, stopReason(still), this.o.now(), this.o.now() + pause(still.waitMs), true, runtime.model);
       return false;
     }
-    this.sources.answered("judge", this.o.now());
+    this.sources.answered(this.key, this.o.now());
     return true;
   }
 }

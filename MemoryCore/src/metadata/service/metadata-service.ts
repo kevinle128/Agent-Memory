@@ -308,8 +308,8 @@ interface SkillModelStored {
   thinking: string;
 }
 
-/** The four models that the task analysis needs. */
-export type AnalysisModel = "model" | "jev" | "embedding" | "judge";
+/** The models that the task analysis needs. */
+export type AnalysisModel = "model" | "jev" | "embedding" | "judge" | "group";
 
 /** The state of one of them. */
 export interface AnalysisModelStatus {
@@ -4691,11 +4691,13 @@ export class MetadataService {
     const decision = await this.findDecisionRow();
     const embedding = (await this.store.listInstanceUpstreamGroups({ group_type: "embedding" }))[0];
     const judge = await this.skillModelReadiness("skill_judge");
+    const group = await this.skillModelReadiness("skill_group");
     return {
       model: status("model", split.state === "ready" ? split.model : undefined, split.state === "ready"),
       jev: status("jev", decision?.model_id, !!(decision?.enabled && decision.api_key)),
       embedding: status("embedding", embedding?.model_id, !!(embedding?.enabled && embedding.api_key)),
       judge: status("judge", judge.state === "ready" ? judge.model : undefined, judge.state === "ready"),
+      group: status("group", group.state === "ready" ? group.model : undefined, group.state === "ready"),
     };
   }
 
@@ -4704,7 +4706,7 @@ export class MetadataService {
     return this.toPublicTeamSkillAnalysis(teamId, await this.store.getTeamSkillAnalysis(teamId));
   }
 
-  /** "Off" is always allowed; "on" needs the config of each of the four models to be on. */
+  /** "Off" is always allowed; "on" needs the config of each needed model to be on. */
   async saveTeamSkillAnalysis(
     ctx: V3AuthContext,
     input: { team_id: string; enabled: boolean; expected_version?: number },

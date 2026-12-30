@@ -3,13 +3,14 @@ import { describe, expect, it } from "vitest";
 import { MetadataService } from "../metadata/service/metadata-service.js";
 import { SqliteMetadataStore } from "../metadata/store/sqlite-adapter.js";
 import { ask, type Model, type Provider } from "../skill-suggestions/model.js";
-import { running, scripted, splitByQuestion } from "../skill-suggestions/run-test-support.js";
+import { cleanups, running, scripted, splitByQuestion } from "../skill-suggestions/run-test-support.js";
 import { sourceRunner } from "../skill-suggestions/source-runner.js";
 import { SkillSuggestionStore } from "../skill-suggestions/store.js";
 import { DEFAULT_LLM_CALL_LOG_CONFIG } from "../core/report/llm-call-recorder.js";
 import type { SkillModelName } from "../metadata/types.js";
+import { groupProblem, startSkillGroup, type SkillGroupDeps } from "./group-problem.js";
 import { levelFor, SKILL_MODEL_STEPS } from "./model-steps.js";
-import { failed, judgement, judging, oneUse, reply } from "./test-support.js";
+import { RUNTIME, failed, judgement, judging, oneUse, reply, skillCall } from "./test-support.js";
 
 describe("the level of a test call", () => {
   it("is the level of the step when the source has it, else none", () => {
@@ -31,6 +32,9 @@ describe("the test of a step", () => {
     expect(split.system).toContain("Return only JSON.");
     expect(split.user).toContain("<history>");
     expect(split.user).toContain("[t6]");
+    const group = SKILL_MODEL_STEPS.skill_group.test();
+    expect(group.system).toContain('{"same": "new"}');
+    expect(group.user).toMatch(/^New problem:\nStep: .+\nProblem: .+\n\nKnown problems:\n1\. Step: .+\n   Problem: .+$/);
   });
 
   it.each([
@@ -45,6 +49,11 @@ describe("the test of a step", () => {
     ["skill_split", JSON.stringify({ tasks: [] }), false],
     ["skill_split", JSON.stringify({ tasks: [task([])] }), false],
     ["skill_split", JSON.stringify({ tasks: [task(["t99"])] }), false],
+    ["skill_group", '{"same": "new"}', true],
+    ["skill_group", '{"same": 1}', true],
+    ["skill_group", '{"same": 2}', false],
+    ["skill_group", "OK", false],
+    ["skill_group", "{}", false],
   ] as const)("of %s reads %s as %s", (name, text, right) => {
     expect(SKILL_MODEL_STEPS[name].test().isRight(text)).toBe(right);
   });
@@ -89,6 +98,14 @@ describe("the problem that a stop of a step shows", () => {
     ["judge_failed provider=jev step=judge", null],
   ])("of the decision or embedding provider for %s is %s", (reason, problem) => {
     expect(SKILL_MODEL_STEPS.skill_split.problem(reason)).toBe(problem);
+  });
+});
+
+describe("the step that groups problems", () => {
+  it("has the level, the stop and the words of a call of a model source", () => {
+    const { level, stop, problem } = SKILL_MODEL_STEPS.skill_group;
+    expect([level, stop]).toEqual(["medium", "group"]);
+    expect([problem("auth status=401"), problem("timeout"), problem("cut")]).toEqual(["auth", "unreachable", null]);
   });
 });
 
@@ -157,6 +174,33 @@ describe("a good save and a stopped source", () => {
     h.source.answering = (r) => reply(r, judgement());
     await h.pass();
     expect(h.rows()).toEqual([expect.objectContaining({ status: "judged", tries: 0 })]);
+  });
+
+  it("ends the stop of the grouping at once, and no waiting link gets a try", async () => {
+    const h = judging();
+    const problems = ["Lệnh build không còn", "Thiếu quyền ghi"];
+    h.source.answering = (r) => reply(r, judgement({ follow: "broken", problem: { step: "S1", text: problems.shift()! } }));
+    await h.turn("write the notes", [skillCall("c1", "notes")]);
+    await h.turn("explain the release", [skillCall("c2", "notes")]);
+    await h.due();
+    await h.pass(0);
+    const deps: SkillGroupDeps = { capture: h.store, team: async () => ({ on: true, wasOn: () => true }), resolver: async () => async () => ({ skill: { kind: "core" }, version: 1 }), fetch: h.source.fetch, now: () => h.clock.now, log: { info: () => {}, warn: () => {} } };
+    const runtime = { ...RUNTIME, model: "group-model" };
+    const worker = startSkillGroup(true, { ...deps, models: async () => ({}), runtime: async () => runtime, judge: groupProblem(deps) })!;
+    cleanups.push(() => worker.stop());
+    h.source.answering = () => failed(500);
+    await worker.runDue();
+    h.source.answering = () => failed(401);
+    h.clock.now += 60 * 60_000;
+    await worker.runDue();
+    const waiting = () => h.store.connection().prepare("SELECT status, tries, fault_at FROM skill_problem_links ORDER BY judgement_id").all()[1];
+    expect(h.search.stopOf("group")).toMatchObject({ reason: "auth status=401" });
+    const { save } = await saving(h.search, () => '{"same": "new"}');
+    expect((await save("skill_group")).problem).toBeNull();
+    expect(h.search.stopOf("group")).toBeUndefined();
+    h.source.answering = (r) => reply(r, '{"same": 1}');
+    await worker.runDue();
+    expect(waiting()).toMatchObject({ status: "grouped", tries: 0 });
   });
 
   it("ends the stop of the split at once, and a waiting session gets no try", async () => {

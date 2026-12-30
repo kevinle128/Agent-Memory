@@ -8,6 +8,7 @@ import type { SkillModelName } from "../metadata/types.js";
 import { jsonObject, providerOf } from "../skill-suggestions/model.js";
 import { checkSplit, historyLines, renderHistory, splitWindowPrompt } from "../skill-suggestions/split.js";
 import type { SessionItem } from "../skill-suggestions/worker.js";
+import { GROUP_PROMPT, groupInput, readGroupAnswer } from "./group.js";
 import { packet } from "./packet.js";
 import { parseAnswer } from "./parse.js";
 import { ACTIVE_PROMPT } from "./prompt.js";
@@ -15,7 +16,7 @@ import { ACTIVE_PROMPT } from "./prompt.js";
 export interface SkillModelStep {
   level: string;
   /** The key of the stop of the provider that the step calls. */
-  stop: "judge" | "model";
+  stop: "judge" | "model" | "group";
   /** The word on the card for the reason of a stop, or null when it names no fault. */
   problem: (reason: string) => string | null;
   test: () => { system: string; user: string; isRight: (answer: string) => boolean };
@@ -100,7 +101,19 @@ function splitTest() {
   };
 }
 
+function groupTest() {
+  return {
+    system: readFileSync(GROUP_PROMPT.file, "utf8"),
+    user: groupInput(
+      { step: "## Build the image", text: "The build command is not in the package file." },
+      [{ step: "## Build the image", text: "The script that builds the image is missing." }],
+    ),
+    isRight: (answer: string) => readGroupAnswer(answer, 1) !== undefined,
+  };
+}
+
 export const SKILL_MODEL_STEPS: Record<SkillModelName, SkillModelStep> = {
   skill_judge: { level: "medium", stop: "judge", problem: (reason) => CALL_PROBLEMS[reason.split(" ")[0]!] ?? null, test: judgeTest },
   skill_split: { level: "medium", stop: "model", problem: searchProblem, test: splitTest },
+  skill_group: { level: "medium", stop: "group", problem: (reason) => CALL_PROBLEMS[reason.split(" ")[0]!] ?? null, test: groupTest },
 };
