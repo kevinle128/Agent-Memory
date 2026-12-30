@@ -26,7 +26,7 @@ const RIGHT = {
 const SETTINGS = [
   { name: "skill_judge", path: "skill-judge", start: "claude-sonnet-5-6", stop: "judge" },
   { name: "skill_split", path: "skill-split", start: "claude-haiku-5-5", stop: "model" },
-  { name: "skill_group", path: "skill-group", start: "claude-sonnet-5-6", stop: "group" },
+  { name: "skill_group", path: "skill-group", start: "claude-haiku-5-5", stop: "group" },
 ] as const;
 const LEVEL = "medium";
 const ANTHROPIC_LEVELS = ["default", "low", "medium", "high", "xhigh", "max"];
