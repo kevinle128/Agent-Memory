@@ -2699,6 +2699,7 @@ export const zhCN = {
   'sessionHistory.judgement.item': '条目 {{key}}',
   'sessionHistory.judgement.model': '评判模型',
   'sessionHistory.judgement.lastModel': '最后一次尝试的模型',
+  'sessionHistory.judgement.source': '来源：{{source}}',
   'sessionHistory.judgement.level': '思考级别：{{level}}',
   'sessionHistory.judgement.act.admin': '需要管理员处理。',
   'sessionHistory.judgement.act.self': '系统会自行继续。',

@@ -107,6 +107,7 @@ export interface ReadRow {
   problemText: string | null;
   correction: string | null;
   evidence: string | null;
+  sourceName: string | null;
   model: string | null;
   thinking: string | null;
   promptVersion: string | null;
@@ -122,7 +123,7 @@ export type RowReader = (o: UseOwner, l: { deviceId: string; streamId: string; t
 export function rowReader(db: DatabaseSync): RowReader {
   if (!hasJudgeTable(db)) return () => undefined;
   const row = db.prepare(`SELECT j.status, j.reason, t.label AS taskLabel, j.goal, j.follow, j.note, j.problem_step AS problemStep, j.problem_text AS problemText,
-      j.correction, j.evidence, j.model, j.thinking, j.prompt_version AS promptVersion, j.judged_at AS judgedAt
+      j.correction, j.evidence, j.source_name AS sourceName, j.model, j.thinking, j.prompt_version AS promptVersion, j.judged_at AS judgedAt
     FROM main.${TABLE} j LEFT JOIN main.skill_suggestion_tasks t ON t.task_id = j.task_id
     WHERE j.user_id = ? AND j.session_id = ? AND j.team_id = ? AND j.device_id = ? AND j.stream_id = ? AND j.turn_id = ? AND j.item_key = ? AND j.replaced_at IS NULL`);
   return (o, l) => row.get(o.userId, o.sessionId, o.teamId, l.deviceId, l.streamId, l.turnId, l.itemKey) as unknown as ReadRow | undefined;

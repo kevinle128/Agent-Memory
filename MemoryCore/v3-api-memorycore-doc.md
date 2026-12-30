@@ -1209,6 +1209,7 @@ One model call for each use answers two questions: did the task get done (`goal`
 | `problem` | `null`, or `{ step: { id, line }, text }` when a step was broken |
 | `correction` | The item key of a message of the user that corrects the agent, or `null` |
 | `evidence` | `[{ item_key, message_id }]` |
+| `source_name` | The name of the model source, as it was at the time of the judgement: a renamed or deleted source keeps its old name here. `null` while `waiting`, and when no name is stored |
 | `model`, `thinking`, `prompt_version`, `judged_at` | Who judged, and when; `null` while `waiting` |
 
 #### The score of a skill

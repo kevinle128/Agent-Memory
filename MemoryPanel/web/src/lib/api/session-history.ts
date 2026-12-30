@@ -232,7 +232,8 @@ export interface SkillJudgement {
   note: string | null;
   problem: { step: { id: string; line: string }; text: string } | null;
   evidence: Array<{ item_key: string; message_id: string | null }>;
-  /** Of a waiting use null; of a stopped use those of the last try. */
+  /** Of a waiting use null; of a stopped use those of the last try. An older Core does not send `source_name`. */
+  source_name?: string | null;
   model: string | null;
   thinking: string | null;
   judged_at: string | null;

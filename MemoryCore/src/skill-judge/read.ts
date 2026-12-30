@@ -1,6 +1,6 @@
 /**
  * What the read routes give of the judgements: the answer of one use, and the counts over the uses that a caller may count.
- * The source of a judgement, its tokens and its digest are on no read route.
+ * Of the source of a judgement only its name goes out. Its tokens and its digest are on no read route.
  */
 
 import type { CitedItem, ReadRow } from "./store.js";
@@ -31,7 +31,8 @@ export function judgementOf(row: ReadRow, messageId: (item: CitedItem) => string
     problem: row.problemStep ? { step: JSON.parse(row.problemStep) as { id: string; line: string }, text: row.problemText } : null,
     correction: row.correction,
     evidence: (JSON.parse(row.evidence ?? "[]") as CitedItem[]).map((item) => ({ item_key: item.key, message_id: messageId(item) })),
-    // A waiting row holds the model of its last try, which answered nothing.
+    // A waiting row holds the source and the model of its last try, which answered nothing.
+    source_name: row.status === "waiting" ? null : row.sourceName || null,
     model: row.status === "waiting" ? null : row.model,
     thinking: row.status === "waiting" ? null : row.thinking,
     prompt_version: row.status === "waiting" ? null : row.promptVersion,
