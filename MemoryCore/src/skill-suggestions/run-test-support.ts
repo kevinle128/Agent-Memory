@@ -60,6 +60,7 @@ export function scripted(answers: Partial<Record<ModelStep, Answer>> = {}, model
       const summary = p.prompt.includes("database") ? OTHER_SUMMARY : SUMMARY;
       return JSON.stringify({ summary: p.prompt.includes("leaky") ? `${summary} See ZZ-42.` : summary });
     },
+    work_kind: (p) => JSON.stringify({ sentences: (JSON.parse(p.prompt) as { sentences: { n: number }[] }).sentences.map(({ n }) => ({ n, work_kind: KIND })) }),
     name: () => nameAnswer("fix-build"),
     test: () => "OK",
   };

@@ -11,7 +11,7 @@ import type { SourceCallError, SourceCallKind } from "../skill-judge/source-call
 import type { SkillSuggestionStore } from "./store.js";
 import type { DueSession } from "./worker.js";
 
-export type ModelStep = "split" | "summary" | "name" | "test";
+export type ModelStep = "split" | "work_kind" | "summary" | "name" | "test";
 /**
  * Where a call can fail: a step of the server model, or a call to another provider. `skill_judge` and `skill_group` are the
  * calls of the judge of skill uses and of the grouping of its problems, which no run of the search makes.
@@ -30,7 +30,7 @@ const TEST_TIMEOUT_MS = 45_000;
 
 /** The name of each model step in the call log and the traces: fixed, so that its cost and errors can be read apart. */
 export const STAGES: Record<ModelStep, string> = {
-  split: "skill-suggestion-split", summary: "skill-suggestion-summary", name: "skill-suggestion-name", test: "skill-suggestion-test",
+  split: "skill-suggestion-split", work_kind: "skill-suggestion-work-kind", summary: "skill-suggestion-summary", name: "skill-suggestion-name", test: "skill-suggestion-test",
 };
 
 /** Every call of a run goes through this, so that a stopped provider is not called. */

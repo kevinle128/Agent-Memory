@@ -2,7 +2,10 @@
 
 import { describe, expect, it } from "vitest";
 import type { LLMRunParams } from "../core/types.js";
+import { STAGES } from "./model.js";
 import { internalNames, productNames } from "./names.js";
+import { WORK_KIND_PROMPT } from "./prompts.js";
+import { captureTurn, running, scripted, splitByQuestion } from "./run-test-support.js";
 import { checkSplit, historyLines, renderHistory, runsOf, similarity, splitHistory } from "./split.js";
 import type { SessionItem } from "./worker.js";
 
@@ -107,5 +110,128 @@ describe("a long history", () => {
     expect(bodies[1]).not.toContain("[t800]");
     expect(split!.errors).toEqual([]);
     expect(split!.tasks.map((t) => [t.label, t.ids.length, runsOf(t.ids)])).toEqual([["fix the build", 801, [["t1", "t801"]]]]);
+  });
+});
+
+describe("an answer whose only errors are in work_kind sentences", () => {
+  const lines = historyLines([text("user_message", "one"), text("user_message", "two"), text("user_message", "three")]);
+  /** 36 words, and then a product name: each fails one check. */
+  const LONG = `${KIND}${" again".repeat(12)}`;
+  const NAMED = `${KIND} on GitHub`;
+  const FIXED = `${KIND} again`;
+  const TOO_LONG = "work_kind must contain 15-35 words, got 36";
+  const task = (label: string, id: string, work_kind: unknown, over: Record<string, unknown> = {}) => ({ label, segments: [id], parent_task: "", status: "done", pattern: "execution", work_kind, ...over });
+  const answer = (first: unknown, third: unknown) =>
+    JSON.stringify({ tasks: [task("alpha", "t1", first), task("bravo", "t2", KIND, { parent_task: "alpha", status: "ongoing" }), task("charlie", "t3", third, { pattern: "coordination" })] });
+  const sentences = (...list: [unknown, unknown][]) => JSON.stringify({ sentences: list.map(([n, work_kind]) => ({ n, work_kind })) });
+  const sent = (call: LLMRunParams) => JSON.parse(call.prompt) as unknown;
+
+  /** The model gives the answers in this order, the last one again and again. */
+  async function splitWith(...answers: string[]) {
+    const calls: LLMRunParams[] = [];
+    const run = async (p: LLMRunParams) => (calls.push(p), answers[calls.length - 1] ?? answers.at(-1)!);
+    const split = (await splitHistory({ llm: { run }, provider: "openai" }, lines, () => true))!;
+    return { split, calls, steps: calls.map((c) => c.taskId), codes: split.errors.map((e) => e.code), kinds: split.tasks.map((t) => t.workKind) };
+  }
+
+  it("asks only for the wrong sentences and keeps everything else of the answer", async () => {
+    const { split, calls, steps } = await splitWith(answer(LONG, NAMED), sentences([1, FIXED], [2, KIND]));
+    expect(steps).toEqual([STAGES.split, STAGES.work_kind]);
+    expect(calls[1]!.systemPrompt).toBe(WORK_KIND_PROMPT);
+    expect(calls[1]!.timeoutMs).toBe(290_000);
+    expect(sent(calls[1]!)).toEqual({
+      sentences: [
+        { n: 1, work_kind: LONG, errors: [TOO_LONG] },
+        { n: 2, work_kind: NAMED, errors: ["work_kind contains names: github"] },
+      ],
+    });
+    expect(split.errors).toEqual([]);
+    expect(split.tasks).toEqual([
+      { label: "alpha", ids: ["t1"], parent: "", status: "done", pattern: "execution", workKind: FIXED },
+      { label: "bravo", ids: ["t2"], parent: "alpha", status: "ongoing", pattern: "execution", workKind: KIND },
+      { label: "charlie", ids: ["t3"], parent: "", status: "done", pattern: "coordination", workKind: KIND },
+    ]);
+  });
+
+  it("asks the whole split again when a span is wrong too", async () => {
+    const wrong = JSON.stringify({ tasks: [task("alpha", "t9", LONG)] });
+    const { calls, steps, codes } = await splitWith(wrong, answer(KIND, KIND));
+    expect(steps).toEqual([STAGES.split, STAGES.split]);
+    expect(calls[1]!.systemPrompt).toContain(`Previous response errors to fix:\ntask 1: unknown span t9\ntask 1: ${TOO_LONG}`);
+    expect(codes).toEqual([]);
+  });
+
+  // The small call has no history, so it would have to invent what such a sentence lacks.
+  const SHORT = "Fix a bug: read logs, find cause, patch it, verify; most effort: the cause";
+
+  it.each([
+    ["empty", ""],
+    ["no text", 5],
+    ["of 14 words", SHORT],
+    ["without its two clauses", LONG.replace(/[:;]/g, "")],
+  ])("asks the whole split again when a wrong sentence is %s", async (_what, lacking) => {
+    for (const first of [answer(lacking, KIND), answer(LONG, lacking)]) {
+      const { steps, codes } = await splitWith(first, answer(KIND, KIND));
+      expect([steps, codes]).toEqual([[STAGES.split, STAGES.split], []]);
+    }
+  });
+
+  it("asks the small call for a sentence of 15 words", async () => {
+    const { steps } = await splitWith(answer(SHORT.replace("the cause", "GitHub the cause"), KIND), sentences([1, FIXED]));
+    expect(steps).toEqual([STAGES.split, STAGES.work_kind]);
+  });
+
+  it("asks the whole split again when a small answer makes a sentence too short", async () => {
+    const { calls, steps, codes } = await splitWith(answer(LONG, KIND), sentences([1, SHORT]), answer(KIND, KIND));
+    expect(steps).toEqual([STAGES.split, STAGES.work_kind, STAGES.split]);
+    expect(calls[2]!.systemPrompt).toContain("Previous response errors to fix:\ntask 1: work_kind must contain 15-35 words, got 14");
+    expect(codes).toEqual([]);
+  });
+
+  it("asks again with the sentence and the error of the last small answer, three calls in all", async () => {
+    const longer = `${LONG} still`;
+    const { calls, steps, codes } = await splitWith(answer(LONG, KIND), sentences([1, longer]), sentences([1, FIXED]));
+    expect(steps).toEqual([STAGES.split, STAGES.work_kind, STAGES.work_kind]);
+    expect(sent(calls[2]!)).toEqual({ sentences: [{ n: 1, work_kind: longer, errors: ["work_kind must contain 15-35 words, got 37"] }] });
+    expect(codes).toEqual([]);
+  });
+
+  it("keeps the best answer and its codes after the third try", async () => {
+    const { steps, codes, kinds } = await splitWith(answer(LONG, NAMED), sentences([1, FIXED], [2, NAMED]), sentences([1, NAMED]), sentences([1, KIND]));
+    expect(steps).toHaveLength(3);
+    expect(codes).toEqual(["work_kind_names"]);
+    expect(kinds).toEqual([FIXED, KIND, NAMED]);
+  });
+
+  it.each(["not json", "[]", JSON.stringify({ sentences: "none" })])("counts the small answer %s as a try and asks the small call again", async (unreadable) => {
+    const { calls, steps, codes } = await splitWith(answer(LONG, KIND), unreadable, sentences([1, FIXED]));
+    expect(steps).toEqual([STAGES.split, STAGES.work_kind, STAGES.work_kind]);
+    expect(calls[2]!.prompt).toBe(calls[1]!.prompt);
+    expect(codes).toEqual([]);
+    const never = await splitWith(answer(LONG, KIND), unreadable);
+    expect([never.steps.length, never.codes, never.kinds[0]]).toEqual([3, ["work_kind_words"], LONG]);
+  });
+
+  it("leaves a sentence that is missing as it was and ignores a number that was not sent", async () => {
+    const small = JSON.stringify({ sentences: [null, { n: 3, work_kind: "not asked for" }, { n: 2, work_kind: KIND }, { n: 1, work_kind: 5 }, { n: 1, work_kind: "" }] });
+    const { calls, steps, kinds, codes } = await splitWith(answer(LONG, NAMED), small, sentences([1, FIXED]));
+    expect(steps).toHaveLength(3);
+    expect(sent(calls[2]!)).toEqual({ sentences: [{ n: 1, work_kind: LONG, errors: [TOO_LONG] }] });
+    expect(kinds).toEqual([FIXED, KIND, KIND]);
+    expect(codes).toEqual([]);
+  });
+
+  it("lets the session wait without a try when the small call meets a quota", async () => {
+    const model = scripted({
+      split: (p) => splitByQuestion(p.prompt, { work_kind: LONG }),
+      work_kind: () => {
+        throw Object.assign(new Error("refused"), { statusCode: 429 });
+      },
+    });
+    const h = running(model);
+    captureTurn(h, "t1", ["alpha", "looked a1", "looked a2"]);
+    await h.due();
+    expect(h.state("sess-long")).toMatchObject({ status: "waiting", tries: 0, reason: "provider_quota kind=rate_limit status=429 provider=openai step=work_kind" });
+    expect([model.of("split").length, model.of("work_kind").length, h.rows("tasks").length]).toEqual([1, 1, 0]);
   });
 });
