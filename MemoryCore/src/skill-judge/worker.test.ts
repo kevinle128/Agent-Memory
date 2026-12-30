@@ -1,10 +1,10 @@
-/** Which waiting use the judge takes: of a team that is on, while each of the four models it needs is there. */
+/** Which waiting use the judge takes: of a team that is on, while each of the five models it needs is there. */
 import { describe, expect, it } from "vitest";
 import { RUNTIME, bodyText, judged, read } from "./test-support.js";
 import type { UseRow } from "./store.js";
 import { SkillJudgeWorker, startSkillJudge, type SkillJudgeOptions } from "./worker.js";
 
-const MODELS = ["model", "jev", "embedding", "judge"] as const;
+const MODELS = ["model", "pair", "embedding", "judge", "group"] as const;
 
 function gated(o: { judge?: (use: UseRow) => Promise<void> } = {}) {
   const h = judged();
@@ -89,7 +89,7 @@ describe("the waiting use that the judge takes", () => {
     const h = gated();
     await h.turn("write the notes", [read("c1", "notes")]);
     await h.due();
-    h.state.jev = "stopped";
+    h.state.pair = "stopped";
     h.state.embedding = "stopped";
     await h.judge.runDue();
     expect(h.keys()).toEqual([h.loadKey("c1")]);

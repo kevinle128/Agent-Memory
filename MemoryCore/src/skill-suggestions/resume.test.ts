@@ -228,7 +228,7 @@ describe("the fault rule", () => {
     await times(5, () => h.due());
     expect(h.state("sess-ag1")).toMatchObject({ status: "waiting", tries: 0, reason: expect.stringContaining(`provider=${name}`) });
     expect(calls()).toEqual(fault === "not configured" ? { own: 0, test: 0 } : { own: 1, test: 4 });
-    expect(stopped(h)).toEqual([kind]);
+    expect(stopped(h)).toEqual([kind === "jev" ? "pair" : kind]);
 
     set();
     await h.due();
@@ -435,7 +435,7 @@ describe("a stopped provider", () => {
     p.config = null;
     await times(3, () => h.due());
     expect(h.state("sess-ag2")).toMatchObject({ status: "waiting", reason });
-    expect(h.rows("providers").find((r) => r.provider === "jev")).toMatchObject({ reason });
+    expect(h.rows("providers").find((r) => r.provider === "pair")).toMatchObject({ reason });
     expect([p.judged.length, p.refused, p.tests.length]).toEqual([0, 1, 0]);
 
     // An admin saves the same config again. A new session is due before the next test of the provider.
@@ -538,7 +538,7 @@ describe("a stop of the time without a config", () => {
     p.config = config;
     p.fail = () => new Response("", { status: 429 });
     await h.due();
-    expect(stop(h, "jev").reason).toBe("provider_missing provider=jev step=judge");
+    expect(stop(h, "pair").reason).toBe("provider_missing provider=jev step=judge");
   });
 });
 

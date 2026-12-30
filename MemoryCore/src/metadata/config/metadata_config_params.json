@@ -86,6 +86,18 @@
       ]
     },
     {
+      "module": "skill_pair",
+      "description": "Skill pair question settings",
+      "params": [
+        {
+          "param_name": "setting",
+          "param_value": "{\"enabled\":true,\"source_group_id\":\"\",\"model\":\"claude-haiku-5-5\",\"thinking\":\"medium\"}",
+          "description": "Source, model and thinking level, or JEV, that answer if two tasks are the same kind of work and check the groups",
+          "allowed_scopes": ["global"]
+        }
+      ]
+    },
+    {
       "module": "skill_group",
       "description": "Skill problem grouping settings",
       "params": [

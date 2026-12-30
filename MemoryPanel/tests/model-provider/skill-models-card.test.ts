@@ -23,12 +23,18 @@ vi.mock('../../web/src/lib/api/skill-models', async (original) => ({
 }));
 
 const viewer = vi.hoisted(() => ({ admin: false }));
+const page = vi.hoisted(() => ({ reload: vi.fn(), cards: [] as { kind: string; onSaved?: () => void }[] }));
 vi.mock('../../web/src/stores/auth', () => ({ useAuthStore: () => ({ auth: { user: {}, isAdmin: viewer.admin } }) }));
 vi.mock('../../web/src/services', () => ({ isGlobalAdmin: () => viewer.admin }));
 vi.mock('../../web/src/pages/ModelProviderPage/use-provider-groups', () => ({
-  useProviderGroups: () => ({ groups: [], loading: false, error: null, takenNames: () => new Set(), reload: vi.fn() }),
+  useProviderGroups: () => ({ groups: [], loading: false, error: null, takenNames: () => new Set(), reload: page.reload }),
 }));
-vi.mock('../../web/src/pages/ModelProviderPage/components/ProviderCard', () => ({ ProviderCard: () => null }));
+vi.mock('../../web/src/pages/ModelProviderPage/components/ProviderCard', () => ({
+  ProviderCard: (props: { kind: string; onSaved?: () => void }) => {
+    page.cards.push(props);
+    return null;
+  },
+}));
 
 vi.hoisted(() => {
   const storage = { getItem: () => null, setItem: () => undefined, removeItem: () => undefined };
@@ -49,7 +55,7 @@ type Props = Partial<SkillModelsViewProps>;
 const view = (more: Props = {}) =>
   renderToStaticMarkup(
     createElement(SkillModelsView, {
-      settings: { 'skill-split': setting(), 'skill-judge': setting({ model: 'claude-sonnet-5-6' }), 'skill-group': setting() },
+      settings: { 'skill-split': setting(), 'skill-judge': setting({ model: 'claude-sonnet-5-6' }), 'skill-pair': setting(), 'skill-group': setting() },
       sources,
       drafts: {},
       failures: {},
@@ -64,7 +70,14 @@ const view = (more: Props = {}) =>
 
 /** The view with one state for the split row; the other rows have nothing to say. */
 const split = (value: ReturnType<typeof setting>, more: Props = {}) =>
-  view({ settings: { 'skill-split': value, 'skill-judge': setting(), 'skill-group': setting() }, ...more });
+  view({ settings: { 'skill-split': value, 'skill-judge': setting(), 'skill-pair': setting(), 'skill-group': setting() }, ...more });
+
+const onJev = setting({ source_group_id: 'jev', source_name: 'JEV', model: 'JEV', thinking: 'default' });
+/** The view with one state for the pair row. */
+const pair = (value: ReturnType<typeof setting>, more: Props = {}) =>
+  view({ settings: { 'skill-split': setting(), 'skill-judge': setting(), 'skill-pair': value, 'skill-group': setting() }, ...more });
+const selectOf = (html: string, step: string) =>
+  new RegExp(`<select[^>]*id="skill-model-${step}"[^>]*>[\\s\\S]*?</select>`).exec(html)![0];
 
 const choice = (source_group_id: string, model: string) => ({ source_group_id, model });
 const saveButton = (html: string) => /<button[^>]*>(?:(?!<\/button>).)*skillModels\.sav[\s\S]*?<\/button>/.exec(html)![0];
@@ -83,7 +96,15 @@ describe('who sees the card', () => {
   it('shows the card to a System Admin and reads each step once', () => {
     viewer.admin = true;
     expect(renderToStaticMarkup(createElement(ModelProviderPage))).toContain('skillModels.title');
-    expect(get.mock.calls).toEqual([['skill-split'], ['skill-judge'], ['skill-group']]);
+    expect(get.mock.calls).toEqual([['skill-split'], ['skill-judge'], ['skill-pair'], ['skill-group']]);
+  });
+
+  // A new read of the table is what makes the card read the settings of the steps again.
+  it('reads the page again after a save in the JEV card', () => {
+    viewer.admin = true;
+    page.cards.length = 0;
+    renderToStaticMarkup(createElement(ModelProviderPage));
+    expect(page.cards.find((card) => card.kind === 'decision')?.onSaved).toBe(page.reload);
   });
 });
 
@@ -92,7 +113,8 @@ describe('the card', () => {
     const html = view();
     expect(html.match(/<select/g)).toHaveLength(SKILL_STEPS.length);
     expect(html.indexOf('skillModels.step.skill-split.name')).toBeLessThan(html.indexOf('skillModels.step.skill-judge.name'));
-    expect(html.indexOf('skillModels.step.skill-judge.name')).toBeLessThan(html.indexOf('skillModels.step.skill-group.name'));
+    expect(html.indexOf('skillModels.step.skill-judge.name')).toBeLessThan(html.indexOf('skillModels.step.skill-pair.name'));
+    expect(html.indexOf('skillModels.step.skill-pair.name')).toBeLessThan(html.indexOf('skillModels.step.skill-group.name'));
     for (const step of SKILL_STEPS) {
       expect(html).toContain(`for="skill-model-${step}"`);
       expect(html).toContain(`id="skill-model-${step}"`);
@@ -100,7 +122,8 @@ describe('the card', () => {
     }
     expect(html).toContain('1. skillModels.step.skill-split.name');
     expect(html).toContain('2. skillModels.step.skill-judge.name');
-    expect(html).toContain('3. skillModels.step.skill-group.name');
+    expect(html).toContain('3. skillModels.step.skill-pair.name');
+    expect(html).toContain('4. skillModels.step.skill-group.name');
     expect(html).not.toContain('role="alert"');
   });
 
@@ -265,6 +288,58 @@ describe('the card', () => {
   });
 });
 
+describe('JEV as the model of the pair question', () => {
+  const entry = '<optgroup label="JEV">';
+
+  it('is one more group at the end of the list of the pair row, and of no other row', () => {
+    const html = view();
+    const list = selectOf(html, 'skill-pair');
+    expect(list).toMatch(/<optgroup label="JEV"><option value="[^"]*">JEV<\/option><\/optgroup><\/select>$/);
+    for (const step of ['skill-split', 'skill-judge', 'skill-group']) expect(selectOf(html, step)).not.toContain(entry);
+  });
+
+  it('is there with no source of the table too', () => {
+    expect(selectOf(view({ sources: [] }), 'skill-pair')).toContain(entry);
+  });
+
+  it('is shown as the saved choice, and can be saved over a model and back', () => {
+    const list = selectOf(pair(onJev), 'skill-pair');
+    expect(list).toMatch(/selected="">JEV<\/option>/);
+    expect(list).not.toContain('skillModels.gone');
+    expect(saveButton(pair(onJev))).toContain('disabled');
+    expect(saveButton(pair(onJev, { drafts: { 'skill-pair': choice('g-openai', 'gpt-example') } }))).not.toContain('disabled');
+    expect(saveButton(view({ drafts: { 'skill-pair': choice('jev', 'JEV') } }))).not.toContain('disabled');
+  });
+
+  it('says that JEV is not set up when Save is refused, and names the model still in use', () => {
+    const html = view({
+      drafts: { 'skill-pair': choice('jev', 'JEV') },
+      failures: { 'skill-pair': 'DECISION_PROVIDER_NOT_CONFIGURED: detail' },
+    });
+    expect(html).toContain('skillModels.notSavedUses|reason=skillModels.error.DECISION_PROVIDER_NOT_CONFIGURED;model=claude-haiku-5-5');
+  });
+
+  it.each(['source_missing', 'source_off', 'auth'])('names no model in use while the saved JEV has %s', (problem) => {
+    const html = pair(setting({ ...onJev, problem }), {
+      drafts: { 'skill-pair': choice('g-openai', 'gpt-example') },
+      failures: { 'skill-pair': 'SKILL_JUDGE_REJECTED: auth' },
+    });
+    expect(html).toContain('skillModels.notSaved|reason=skillModels.fail.auth');
+  });
+
+  it('names JEV as still in use while it works', () => {
+    const html = pair(onJev, {
+      drafts: { 'skill-pair': choice('g-openai', 'gpt-example') },
+      failures: { 'skill-pair': 'SKILL_JUDGE_REJECTED: auth' },
+    });
+    expect(html).toContain('skillModels.notSavedUses|reason=skillModels.fail.auth;model=JEV');
+  });
+
+  it('has the text for a limit that can be the credit or the number of calls', () => {
+    expect(pair(setting({ ...onJev, problem: 'limited' }))).toContain('skillModels.problem.limited|source=JEV;model=JEV');
+  });
+});
+
 describe('texts', () => {
   const en = enUS as Record<string, string>;
   const zh = zhCN as Record<string, string>;
@@ -272,9 +347,9 @@ describe('texts', () => {
   const used = [
     ...[...`${file('components/SkillModelsCard.tsx')}${file('lib/skill-models.ts')}`.matchAll(/'((?:skillModels|modelProvider|subscriptionPool)\.[\w.-]+)'/g)].map((m) => m[1]!),
     ...SKILL_STEPS.flatMap((s) => [`skillModels.step.${s}.name`, `skillModels.step.${s}.what`]),
-    ...['source_missing', 'source_off', 'model_missing', 'quota', 'auth', 'rate_limit', 'level_refused', 'not_found', 'unreachable', 'unknown'].map((p) => `skillModels.problem.${p}`),
+    ...['source_missing', 'source_off', 'model_missing', 'quota', 'auth', 'rate_limit', 'level_refused', 'not_found', 'unreachable', 'limited', 'unknown'].map((p) => `skillModels.problem.${p}`),
     ...['auth', 'quota_exhausted', 'rate_limit', 'timeout', 'level_refused', 'bad_request', 'bad_form', 'other'].map((k) => `skillModels.fail.${k}`),
-    ...['SOURCE_NOT_FOUND', 'SOURCE_DISABLED', 'SOURCE_MODEL_NOT_FOUND', 'other'].map((c) => `skillModels.error.${c}`),
+    ...['SOURCE_NOT_FOUND', 'SOURCE_DISABLED', 'SOURCE_MODEL_NOT_FOUND', 'DECISION_PROVIDER_NOT_CONFIGURED', 'other'].map((c) => `skillModels.error.${c}`),
   ];
 
   it.each([['en-US', en], ['zh-CN', zh]])('has every text in %s', (_name, texts) => {
@@ -309,6 +384,8 @@ describe('the agreed wording', () => {
     say(texts, 'step.skill-split.what'),
     say(texts, 'step.skill-judge.name'),
     say(texts, 'step.skill-judge.what'),
+    say(texts, 'step.skill-pair.name'),
+    say(texts, 'step.skill-pair.what'),
     say(texts, 'step.skill-group.name'),
     say(texts, 'step.skill-group.what'),
     say(texts, 'choose'),
@@ -318,6 +395,7 @@ describe('the agreed wording', () => {
     say(texts, 'gone', { model: 'M' }),
     say(texts, 'notSavedUses', { reason: say(texts, 'fail.auth'), model: 'M' }),
     say(texts, 'notSaved', { reason: say(texts, 'fail.auth') }),
+    say(texts, 'error.DECISION_PROVIDER_NOT_CONFIGURED'),
     say(texts, 'fail.bad_form'),
     say(texts, 'foot.note'),
     say(texts, 'foot.changed', { count: 2 }),
@@ -335,6 +413,8 @@ describe('the agreed wording', () => {
       'Splits a session, writes a summary of each task, names the groups.',
       'Judge a skill use',
       'Was the task done, and did the agent follow the skill.',
+      'Confirm repeated work',
+      'Are two tasks the same kind of work.',
       'Group equal problems of a skill',
       'Joins judgements that name the same problem.',
       'Choose a model',
@@ -344,6 +424,7 @@ describe('the agreed wording', () => {
       'M · no longer there',
       'The test call failed: the source refused the key. This step was not saved and still uses M.',
       'The test call failed: the source refused the key. This step was not saved.',
+      'JEV is not set up or is off. Set it up in the JEV card, then save again.',
       'This model does not answer in the form that this step needs. This step was not saved. Choose another model.',
       'Save makes one very short test call for each step that you changed.',
       'Changed steps, not saved: 2. Save makes one very short test call for each step that you changed.',
@@ -362,6 +443,8 @@ describe('the agreed wording', () => {
       '拆分会话、撰写任务摘要、为分组命名。',
       '评判技能使用',
       '任务是否完成，智能体是否遵循技能。',
+      '确认重复工作',
+      '两个任务是否属于同一类工作。',
       '合并技能的相同问题',
       '将指出同一问题的评判合并。',
       '选择模型',
@@ -371,6 +454,7 @@ describe('the agreed wording', () => {
       'M · 已不存在',
       '测试调用失败：来源拒绝了密钥。此步骤未保存，仍使用 M。',
       '测试调用失败：来源拒绝了密钥。此步骤未保存。',
+      'JEV 尚未设置或已停用。请在 JEV 卡片中完成设置，然后重新保存。',
       '该模型未按此步骤要求的格式回答。此步骤未保存，请选择其他模型。',
       '保存时，每个更改过的步骤会进行一次很短的测试调用。',
       '已更改 2 个步骤，尚未保存。保存时，每个更改过的步骤会进行一次很短的测试调用。',

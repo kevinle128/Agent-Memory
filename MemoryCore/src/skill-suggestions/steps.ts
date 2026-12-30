@@ -15,10 +15,10 @@ import { usesOfTasks } from "../skill-judge/uses.js";
 import type { CatalogEntry } from "./catalog.js";
 import { checkGroup } from "./check.js";
 import { embed, findSimilar, groupTask, judgeCandidates, namesSomething, PAIR_QUESTION, type Embedder } from "./compare.js";
-import { judgeWith, type Judge } from "./judge.js";
+import { judgeWith, textJudge, type Judge } from "./judge.js";
 import { ask, CallError, failureReason, providerGuard, WaitError, type Guard, type Model, type Provider } from "./model.js";
 import { childAgents } from "./parent-links.js";
-import { NAME_PROMPT, SUMMARY_PROMPT } from "./prompts.js";
+import { NAME_PROMPT, PAIR_PROMPT, SUMMARY_PROMPT } from "./prompts.js";
 import { historyLines, runsOf, splitHistory, splitPrompt, type Line, type Split } from "./split.js";
 import { SAME_KIND, type NewTask, type SkillSuggestionStore, type StepRecord, type Task } from "./store.js";
 import { summarizeTask } from "./summary.js";
@@ -34,7 +34,9 @@ const CHECK = 7;
 const SETTLED = new Set(["passed", "stopped", "failed"]);
 
 const version = (prompt: string) => createHash("sha256").update(prompt).digest("hex").slice(0, 12);
-const PAIR_VERSION = version(PAIR_QUESTION(0));
+/** What the version of a pair answer covers: the question, and the prompt that a text model answers it with. */
+const PAIR_TEXT = PAIR_QUESTION(0) + PAIR_PROMPT;
+const PAIR_VERSION = version(PAIR_TEXT);
 
 const key = (line: Line) => line.item.key;
 /** The item keys and the text of a history: a split is kept for this history only. */
@@ -46,7 +48,9 @@ export interface StepDeps {
   model: () => Model | Promise<Model>;
   /** Null while no embedding provider is configured and on. */
   embedding: () => Promise<Embedder | null>;
-  /** The decision provider: its settings, the audit of each answer, and the fetch it calls. */
+  /** What answers the pair question: JEV, or a model of a model source. Its setting is read for each call. */
+  pairModel: () => Model | "jev" | Promise<Model | "jev">;
+  /** JEV: its settings, the audit of each answer, and the fetch it calls. */
   decision: RunDecisionDeps;
   /** Null when the skills of the team cannot be read. */
   catalog: (teamId: string) => Promise<CatalogEntry[] | null>;
@@ -83,14 +87,17 @@ function linesOf(task: Task, lines: readonly Line[]): Line[] {
 }
 
 /** The models that the calls of now go to. A name that cannot be read is null: it counts as not changed. */
-export async function currentModels(deps: Pick<StepDeps, "model" | "embedding" | "decision">): Promise<Record<Provider, string | null>> {
+export async function currentModels(deps: Pick<StepDeps, "model" | "pairModel" | "embedding" | "decision">): Promise<Record<Provider, string | null>> {
   const name = async (read: () => Promise<string | undefined>) => read().then((n) => n || null, () => null);
   return {
     model: await name(async () => {
       const model = await deps.model();
       return model.choice ?? model.llm?.modelName;
     }),
-    jev: await name(async () => (await deps.decision.loadConfig())?.model),
+    pair: await name(async () => {
+      const chosen = await deps.pairModel();
+      return chosen === "jev" ? (await deps.decision.loadConfig())?.model : (chosen.choice ?? chosen.llm?.modelName);
+    }),
     embedding: await name(async () => (await deps.embedding())?.model),
   };
 }
@@ -112,7 +119,8 @@ class Run {
   private readonly kept = () => void this.deps.store.progress(this.session, this.teamId);
 
   constructor(private readonly deps: StepDeps, private readonly session: DueSession) {
-    const judge = judgeWith(deps.decision, (model) => (this.judgeModel = model));
+    const asked = (model: string) => void (this.judgeModel = model);
+    const jev = judgeWith(deps.decision, asked);
     // The model of a test call is not the model of a step.
     const ping = judgeWith(deps.decision, () => {});
     const guard = providerGuard({
@@ -122,7 +130,12 @@ class Run {
       now: deps.now,
       test: {
         model: async () => ask(await deps.model(), "test", { prompt: "answer OK", timeoutMs: 45_000 }),
-        jev: () => ping("skill-suggestion-test/v1", { text: "OK" }, [{ id: "test", instructions: "Is 2 greater than 1?", evidence: {} }]),
+        pair: async () => {
+          const chosen = await deps.pairModel();
+          return chosen === "jev"
+            ? ping("skill-suggestion-test/v1", { text: "OK" }, [{ id: "test", instructions: "Is 2 greater than 1?", evidence: {} }])
+            : ask(chosen, "test", { prompt: "answer OK", timeoutMs: 45_000 });
+        },
         embedding: () => embed(deps.embedding, ["ok"]),
       },
     });
@@ -134,7 +147,11 @@ class Run {
         return call();
       });
     };
-    this.judge = (...args) => this.guard("judge", () => judge(...args));
+    // One read of the choice for each call: its answers, their limit and the name of the model cannot be of two settings.
+    this.judge = (...args) => this.guard("judge", async () => {
+      const chosen = await deps.pairModel();
+      return chosen === "jev" ? jev(...args) : textJudge({ ...chosen, owner: this.owner() }, asked)(...args);
+    });
   }
 
   private async stillOn(): Promise<void> {
@@ -156,10 +173,15 @@ class Run {
     this.session.leaveOut(teamId, fault);
   }
 
+  /** Whose session and team the calls of now are for. */
+  private owner(): NonNullable<Model["owner"]> {
+    const { userId, sessionId } = this.session;
+    return { userId, sessionId, llmCall: { teamId: this.teamId } };
+  }
+
   /** The model for the calls of the team whose work the run does now. */
   async model(): Promise<Model> {
-    const { userId, sessionId } = this.session;
-    return { ...(await this.deps.model()), guard: this.guard, owner: { userId, sessionId, llmCall: { teamId: this.teamId } } };
+    return { ...(await this.deps.model()), guard: this.guard, owner: this.owner() };
   }
 
   record(status: StepRecord["status"], reason: string, model = "", prompt = ""): StepRecord {
@@ -216,10 +238,10 @@ class Run {
 
       // Asking and grouping look only at what has no answer yet, so a run that was cut off goes on where it stopped.
       step = JUDGE;
-      by = { model: "", prompt: PAIR_QUESTION(0) };
+      by = { model: "", prompt: PAIR_TEXT };
       // A step that waited is settled here, also when other sessions answered its pairs and checked its group meanwhile.
       if (![JUDGE, GROUP, CHECK].every(settled)) {
-        const pair = () => ({ ...this.record("passed", "", this.judgeModel), promptVersion: PAIR_VERSION });
+        const pair = (model = this.judgeModel) => ({ ...this.record("passed", "", model), promptVersion: PAIR_VERSION });
         await judgeCandidates(store, this.judge, ref(), pair, session.current, this.kept);
         if (!session.current()) return;
         // The step ends here even when no candidate is left to ask about.

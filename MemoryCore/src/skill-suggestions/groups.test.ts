@@ -74,7 +74,7 @@ describe("similar tasks and groups", () => {
     expect(h.model.of("name")).toHaveLength(1);
     const [first, second, third] = ["ag1", "ag2", "ag3"].map((a) => h.task(a));
     expect(first!.steps.get(4)!.data!.candidates!.map((c) => [c.taskId, c.score]).sort()).toEqual([[second!.taskId, 1], [third!.taskId, 1]].sort());
-    expect(first!.steps.get(7)!.data).toEqual({ guide: 0.9, fit: 0.9, skill: 0.9 });
+    expect(first!.steps.get(7)!.data).toEqual({ guide: 0.9, fit: 0.9, skill: 0.9, judge: "jev-test" });
     // Each step names the model that it asked, and the version of its prompt.
     for (const task of [first!, second!, third!]) {
       expect([4, 5, 7].map((n) => task.steps.get(n)!.model)).toEqual(["test-embed:2", "jev-test", "scripted-model"]);
@@ -89,7 +89,7 @@ describe("similar tasks and groups", () => {
     await sessions(h, ["ag1", "ag2"]);
     for (const [agent, other] of [["ag1", "ag2"], ["ag2", "ag1"]]) {
       expect(later(h.task(agent!))).toEqual([[4, "passed", ""], [5, "stopped", "no_same_task"]]);
-      expect(h.task(agent!).steps.get(5)!.data).toEqual({ answers: [{ taskId: h.task(other!).taskId, probability: 0.2 }] });
+      expect(h.task(agent!).steps.get(5)!.data).toEqual({ answers: [{ taskId: h.task(other!).taskId, probability: 0.2, model: "jev-test" }] });
     }
     expect(h.rows("groups")).toEqual([]);
     expect(p.audit).toMatchObject([{ feature: "skill_suggestion", status: "ok", choice: "", probability: 0.2 }]);

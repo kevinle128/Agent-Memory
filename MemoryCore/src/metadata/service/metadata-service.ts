@@ -163,6 +163,7 @@ import {
   EXTRACTION_GROUP_NAME,
   InstanceUpstreamWriteConflictError,
   SubscriptionAccountWriteConflictError,
+  JEV_CHOICE,
 } from "../types.js";
 import { formatListResult, paginateArray, resolvePagination, wrapPaginated, DEFAULT_PAGINATION } from "../pagination.js";
 import { generateId, ID_PREFIX, isGeneratedId } from "../utils/id-generator.js";
@@ -309,7 +310,7 @@ interface SkillModelStored {
 }
 
 /** The models that the task analysis needs. */
-export type AnalysisModel = "model" | "jev" | "embedding" | "judge" | "group";
+export type AnalysisModel = "model" | "pair" | "embedding" | "judge" | "group";
 
 /** The state of one of them. */
 export interface AnalysisModelStatus {
@@ -4688,13 +4689,18 @@ export class MetadataService {
       return { state: "stopped", configOn, stop: shown };
     };
     const split = await this.skillModelReadiness("skill_split");
-    const decision = await this.findDecisionRow();
+    // JEV is needed only while it is the chosen model of the pair question.
+    const pair = await this.usableSkillModel("skill_pair");
+    const jev = pair.stored.source_group_id === JEV_CHOICE;
+    const decision = jev ? await this.findDecisionRow() : undefined;
+    const pairOn = jev ? !!(decision?.enabled && decision.api_key) : !!pair.source;
+    const pairModel = jev ? decision?.model_id : pair.source ? pair.stored.model : undefined;
     const embedding = (await this.store.listInstanceUpstreamGroups({ group_type: "embedding" }))[0];
     const judge = await this.skillModelReadiness("skill_judge");
     const group = await this.skillModelReadiness("skill_group");
     return {
       model: status("model", split.state === "ready" ? split.model : undefined, split.state === "ready"),
-      jev: status("jev", decision?.model_id, !!(decision?.enabled && decision.api_key)),
+      pair: status("pair", pairModel, pairOn),
       embedding: status("embedding", embedding?.model_id, !!(embedding?.enabled && embedding.api_key)),
       judge: status("judge", judge.state === "ready" ? judge.model : undefined, judge.state === "ready"),
       group: status("group", group.state === "ready" ? group.model : undefined, group.state === "ready"),
@@ -4972,14 +4978,15 @@ export class MetadataService {
     const stored = await this.readSkillModel(name);
     const sources = await this.skillModelSources();
     const configured = stored.source_group_id !== "";
+    const jev = name === "skill_pair" && stored.source_group_id === JEV_CHOICE;
     const source = sources.get(stored.source_group_id);
     return {
       configured,
       source_group_id: stored.source_group_id,
-      source_name: source?.source_name ?? null,
+      source_name: jev ? "JEV" : (source?.source_name ?? null),
       model: stored.model,
       thinking: stored.thinking,
-      problem: configured ? MetadataService.skillModelProblem(source, stored.model) ?? this.skillModelStop(name) : null,
+      problem: jev ? await this.jevProblem() : configured ? MetadataService.skillModelProblem(source, stored.model) ?? this.skillModelStop(name) : null,
       levels: Object.fromEntries(
         [...sources.values()].filter((g) => MetadataService.sourceIsOn(g)).map((g) => [g.group_id, sourceLevels(g.source_formats)]),
       ),
@@ -4991,6 +4998,16 @@ export class MetadataService {
     const { stop, problem } = SKILL_MODEL_STEPS[name];
     const reason = this.skillAnalysisHooks.stopOf(stop)?.reason;
     return reason ? problem(reason) : null;
+  }
+
+  /** The word on the card while JEV is the choice: its address and key are those of its own card. */
+  private async jevProblem(): Promise<string | null> {
+    const row = await this.findDecisionRow();
+    if (!row) return "source_missing";
+    if (row.enabled && row.api_key) return this.skillModelStop("skill_pair");
+    // The card turns itself off after a refused key.
+    const reason = this.skillAnalysisHooks.stopOf(SKILL_MODEL_STEPS.skill_pair.stop)?.reason ?? "";
+    return /\bstatus=40[13]\b/.test(reason) ? "auth" : "source_off";
   }
 
   /** The stored setting and, when a call can be made with it, its source. */
@@ -5010,8 +5027,19 @@ export class MetadataService {
   /** What a call with the setting needs, or null when it cannot be made. The source holds the key: it goes to the call only. */
   async skillModelRuntime(name: SkillModelName): Promise<{ source: InstanceUpstreamConfigEntity; model: string; level: string } | null> {
     const { stored, source } = await this.usableSkillModel(name);
+    return source && MetadataService.sourceCall(stored, source);
+  }
+
+  /** The choice of the pair question, read once: JEV, what a call of a source needs, or null when no call can be made. */
+  async skillPairRuntime(): Promise<"jev" | { source: InstanceUpstreamConfigEntity; model: string; level: string } | null> {
+    const { stored, source } = await this.usableSkillModel("skill_pair");
+    if (stored.source_group_id === JEV_CHOICE) return "jev";
+    return source && MetadataService.sourceCall(stored, source);
+  }
+
+  private static sourceCall(stored: SkillModelStored, source: InstanceUpstreamConfigEntity) {
     // A level that the source lost is not sent.
-    return source && { source, model: stored.model, level: levelFor(sourceLevels(source.source_formats), stored.thinking) };
+    return { source, model: stored.model, level: levelFor(sourceLevels(source.source_formats), stored.thinking) };
   }
 
   private async requireSkillModelSource(chosen: { source_group_id: string; model: string }): Promise<InstanceUpstreamConfigEntity> {
@@ -5026,6 +5054,7 @@ export class MetadataService {
   /** Stores the choice only when one test call in the form of the step has an answer of this form. */
   async updateSkillModelSetting(name: SkillModelName, input: { source_group_id: string; model: string }): Promise<Record<string, unknown>> {
     const { source_group_id, model } = input;
+    if (name === "skill_pair" && source_group_id === JEV_CHOICE) return this.chooseJev();
     const source = await this.requireSkillModelSource(input);
     const step = SKILL_MODEL_STEPS[name];
     const { system, user, isRight } = step.test();
@@ -5050,14 +5079,42 @@ export class MetadataService {
     // The call takes time: the source can have changed meanwhile.
     await this.requireSkillModelSource(input);
     await this.writeSkillModel(name, { source_group_id, model, thinking });
-    // The test call had a good answer, so a stop of the setting of before is over.
+    this.endSkillStop(name);
+    return this.getSkillModelSetting(name);
+  }
+
+  /** Stores JEV as the choice only when its card is on with a key and one probe of it has an answer. */
+  private async chooseJev(): Promise<Record<string, unknown>> {
+    const usable = async () => {
+      const row = await this.findDecisionRow();
+      if (!row || !row.enabled || !row.api_key) {
+        throw new MetadataError("DECISION_PROVIDER_NOT_CONFIGURED", "the decision provider is not set up or is off");
+      }
+      return row;
+    };
+    const row = await usable();
     try {
-      this.skillAnalysisHooks.endStop(step.stop);
+      await this.probeDecisionProvider({ provider: row.name, endpoint: row.base_url, model: row.model_id, apiKey: row.api_key });
+    } catch (e) {
+      const reason = (e as Error).message;
+      const kind = /^http_40[13]$/.test(reason) ? "auth" : reason === "http_402" ? "quota_exhausted" : "other";
+      throw new MetadataError("SKILL_JUDGE_REJECTED", kind);
+    }
+    // The probe takes time: the card can have changed meanwhile.
+    await usable();
+    await this.writeSkillModel("skill_pair", { source_group_id: JEV_CHOICE, model: "JEV", thinking: "default" });
+    this.endSkillStop("skill_pair");
+    return this.getSkillModelSetting("skill_pair");
+  }
+
+  /** The test call of a save had a good answer, so a stop of the setting of before is over. */
+  private endSkillStop(name: SkillModelName): void {
+    try {
+      this.skillAnalysisHooks.endStop(SKILL_MODEL_STEPS[name].stop);
     } catch (e) {
       // The setting is stored: a failed save here would cost one more paid call, and the next good call ends the stop.
       console.warn(`[META] ${name}: saved, but the old stop was not ended: ${e instanceof Error ? e.name : "error"}`);
     }
-    return this.getSkillModelSetting(name);
   }
 
   // ── Decision provider (one row, group_type = 'decision') ─────────────

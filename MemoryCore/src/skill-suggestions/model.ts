@@ -11,17 +11,18 @@ import type { SourceCallError, SourceCallKind } from "../skill-judge/source-call
 import type { SkillSuggestionStore } from "./store.js";
 import type { DueSession } from "./worker.js";
 
-export type ModelStep = "split" | "work_kind" | "summary" | "name" | "test";
+export type ModelStep = "split" | "work_kind" | "summary" | "judge" | "name" | "test";
 /**
  * Where a call can fail: a step of the server model, or a call to another provider. `skill_judge` and `skill_group` are the
  * calls of the judge of skill uses and of the grouping of its problems, which no run of the search makes.
  */
-export type Step = ModelStep | "embed" | "judge" | "catalog" | "skill_judge" | "skill_group";
-export type Provider = "model" | "jev" | "embedding";
+export type Step = ModelStep | "embed" | "catalog" | "skill_judge" | "skill_group";
+/** `pair` is what answers the pair question, JEV or a model of a source: it stops apart from the model that splits. */
+export type Provider = "model" | "pair" | "embedding";
 
 /** The provider that a step calls, as the stops and the faults of sessions name it. */
 export function providerOf(step: string): Provider {
-  return step === "judge" ? "jev" : step === "embed" ? "embedding" : "model";
+  return step === "judge" ? "pair" : step === "embed" ? "embedding" : "model";
 }
 
 /** A session that waits for a provider is looked at again after this long, when the provider names no time. */
@@ -30,7 +31,7 @@ const TEST_TIMEOUT_MS = 45_000;
 
 /** The name of each model step in the call log and the traces: fixed, so that its cost and errors can be read apart. */
 export const STAGES: Record<ModelStep, string> = {
-  split: "skill-suggestion-split", work_kind: "skill-suggestion-work-kind", summary: "skill-suggestion-summary", name: "skill-suggestion-name", test: "skill-suggestion-test",
+  split: "skill-suggestion-split", work_kind: "skill-suggestion-work-kind", summary: "skill-suggestion-summary", judge: "skill-suggestion-pair", name: "skill-suggestion-name", test: "skill-suggestion-test",
 };
 
 /** Every call of a run goes through this, so that a stopped provider is not called. */

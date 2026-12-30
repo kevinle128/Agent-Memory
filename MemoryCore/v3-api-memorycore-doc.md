@@ -1625,6 +1625,20 @@ One setting for the whole instance: the model source and model with which the se
 
 A change of source, model or level gives each failed session of the search new tries. A new key of the source is used by the next call.
 
+### POST /v3/meta/skill-pair/*
+
+One setting for the whole instance: the model with which the search for repeated tasks answers whether two tasks are the same kind of work, and checks each group of tasks. The choice is a model of a source, or JEV: `source_group_id` `jev` with `model` `JEV`. JEV takes its address, key and real model from the decision provider (`/v3/meta/instance-upstream/decision/*`). `jev` is a source of this setting only. System Admin only (`403 permission_denied`). There is no switch for it: while no choice is saved, the search calls no model for the question. The paths, the fields of the answer, the test call and the errors are those of `skill-judge`, with these differences:
+
+| | `skill-pair` |
+|---|---|
+| Start values | `claude-haiku-5-5`, `medium`, no source |
+| Test call, model of a source | An invented pair of tasks; the answer must have one of the four words `clearly yes`, `rather yes`, `rather no`, `clearly no` |
+| Test call, JEV | The decision provider must exist, be on and have a key, else `400 DECISION_PROVIDER_NOT_CONFIGURED` and no call. Then one probe of the provider. A failed probe is `400 SKILL_JUDGE_REJECTED` with `auth` (401, 403), `quota_exhausted` (402) or `other` |
+| `get` of JEV | `source_name` `JEV`, `model` `JEV`, `thinking` `default`. `problem`: `source_missing` (no decision provider), `auth` (off after a refused key), `source_off` (off or no key), else the word for the stop |
+| `problem` of a stopped source | `rate_limit`, `quota`, `unreachable`, `auth`, `not_found`; with JEV also `limited` (a `429`) |
+
+A model of a source answers in four words, which count as 0.8, 0.6, 0.4 and 0.1, and a group passes its check from 0.6. JEV answers with a number, and a group passes from 0.7. A pair that has an answer is not asked again after a change of the choice. A change gives each failed session of the search new tries.
+
 ### POST /v3/meta/skill-group/*
 
 One setting for the whole instance: the model source and model that decide which problems of a skill are the same problem. For each judged use with a problem, of a team that is on, at most one call is made; the first problem of a skill needs none. System Admin only (`403 permission_denied`). There is no switch for it: while no source is saved, the problems wait and no model is called. The paths, the fields of the answer, the test call and the errors are those of `skill-judge`, with these differences:
@@ -1679,13 +1693,13 @@ View: `{ enabled, on_since, version, server_enabled, sessions, models }`. `on_si
 
 `sessions` is `{ done, waiting, failed }`, the sessions that the search has taken for the team, or `null` when the search does not run. `waiting` holds also the running sessions and those that the team is still owed from a time when it was off. `failed` sessions were not finished after their tries. A session that the search has not taken yet, or that was skipped for another reason, is in no number.
 
-`models` has the keys `model` (the model that splits, see `skill-split`), `jev`, `embedding`, `judge` and `group` (the model that groups problems, see `skill-group`), each `{ state, stop }`, where `stop` is `null` unless the state is `stopped`:
+`models` has the keys `model` (the model that splits, see `skill-split`), `pair` (the model of the pair question, see `skill-pair`), `embedding`, `judge` and `group` (the model that groups problems, see `skill-group`), each `{ state, stop }`, where `stop` is `null` unless the state is `stopped`:
 
 | `state` | Meaning |
 |---|---|
 | `ready` | Configured and on |
 | `stopped` | A call to it failed. `stop` has the `step`, the `model` (model name), the `reason` (a fixed code), `problem`, `since` (ISO time of the first fault of this stop) and `next_at` (ISO time of the next test). `problem` is `auth`, `quota`, `rate_limit`, `limited` (a `429` of the decision or embedding provider, which does not say whether the credit is used or the calls are limited), `unreachable`, `level_refused`, `not_found`, or `null` when the reason names no fault. A config that turned itself off after `401` or `403` is also `stopped` |
-| `missing` | No config, or turned off by an admin. `model`, `judge` and `group` are `missing` while no source is saved for them, or the source is off or does not offer the chosen model |
+| `missing` | No config, or turned off by an admin. `model`, `judge` and `group` are `missing` while no source is saved for them, or the source is off or does not offer the chosen model. `pair` is `missing` in the same cases; with JEV chosen, it is `missing` while the decision provider does not exist, was turned off by an admin or has no key (one that turned itself off after a refused key is `stopped`) |
 
 No answer holds a key, an address or the text of a provider error.
 

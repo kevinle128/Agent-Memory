@@ -133,6 +133,8 @@ export const META_ACTIONS = [
   'skill-split/update',
   'skill-group/get',
   'skill-group/update',
+  'skill-pair/get',
+  'skill-pair/update',
   // Which model sources each client uses. `list` is open to any signed-in user, `update` needs System Admin.
   'instance-upstream/client-sources/list',
   'instance-upstream/client-sources/update',

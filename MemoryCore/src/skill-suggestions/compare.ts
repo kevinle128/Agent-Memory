@@ -1,5 +1,5 @@
 /**
- * Finds the tasks of a team that come close to a task, asks the decision provider about each pair, and groups the confirmed
+ * Finds the tasks of a team that come close to a task, asks the chosen model of the pair question about each pair, and groups the confirmed
  * ones. The limits and the question were measured on captured sessions. Only `work_kind` and the summary of a task leave the
  * server.
  */
@@ -26,7 +26,7 @@ export interface Embedder {
   embed(texts: string[]): Promise<Float32Array[]>;
 }
 
-/** What a task tells the decision provider. */
+/** What a task tells the judge. */
 export const sides = (t: Pick<TaskRef, "workKind" | "summary">) => ({ short: t.workKind, detail: t.summary });
 
 /** True when a text of the task points at a machine, a person or a ticket: such a task is not sent anywhere. */
@@ -96,19 +96,22 @@ export async function findSimilar(
 
 type Pair = readonly [TaskRef, TaskRef];
 
+/** The record of the step for answers of this model. */
+type PairRecord = (model: string) => StepRecord;
+
 /** Asks about pairs, a few per call, and stores the answers of each call before the next one. */
 async function askPairs(
-  store: SkillSuggestionStore, judge: Judge, pairs: readonly Pair[], record: () => StepRecord, current: () => boolean, kept: () => void,
+  store: SkillSuggestionStore, judge: Judge, pairs: readonly Pair[], record: PairRecord, current: () => boolean, kept: () => void,
 ): Promise<void> {
   for (let i = 0; i < pairs.length && current(); i += PAIRS_PER_CALL) {
     const batch = pairs.slice(i, i + PAIRS_PER_CALL);
-    const probabilities = await judge(
+    const { probabilities, model } = await judge(
       "skill-suggestion-pair/v1",
       { pairs: batch.map(([a, b], index) => ({ index, task_a: sides(a), task_b: sides(b) })) },
       batch.map(([a, b], n) => ({ id: `pair_${n}`, instructions: PAIR_QUESTION(n), evidence: { task_id: a.taskId, other_task_id: b.taskId } })),
     );
     if (!current()) return;
-    store.recordAnswers(batch.map(([a, b], n) => ({ a: a.taskId, b: b.taskId, probability: probabilities[n]! })), record());
+    store.recordAnswers(batch.map(([a, b], n) => ({ a: a.taskId, b: b.taskId, probability: probabilities[n]! })), record(model));
     kept();
   }
 }
@@ -118,7 +121,7 @@ const answerOf = (store: SkillSuggestionStore, [a, b]: Pair): number | undefined
 
 /** Asks about each candidate of the task that has no answer yet. */
 export async function judgeCandidates(
-  store: SkillSuggestionStore, judge: Judge, task: TaskRef, record: () => StepRecord, current: () => boolean, kept: () => void,
+  store: SkillSuggestionStore, judge: Judge, task: TaskRef, record: PairRecord, current: () => boolean, kept: () => void,
 ): Promise<void> {
   const pairs = (store.step(task.taskId, 4)?.data.candidates ?? [])
     .flatMap((c) => store.ref(c.taskId) ?? [])
@@ -132,7 +135,7 @@ export async function judgeCandidates(
  * across the two groups is the same kind of work on average and none is far from it.
  */
 export async function groupTask(
-  store: SkillSuggestionStore, judge: Judge, task: TaskRef, record: () => StepRecord, current: () => boolean, at: () => number, kept: () => void,
+  store: SkillSuggestionStore, judge: Judge, task: TaskRef, record: PairRecord, current: () => boolean, at: () => number, kept: () => void,
 ): Promise<void> {
   const scores = new Map(store.step(task.taskId, 4)?.data.candidates?.map((c) => [c.taskId, c.score]));
   const yes = (store.step(task.taskId, 5)?.data.answers ?? [])

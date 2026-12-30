@@ -1122,17 +1122,23 @@ export class TdaiGateway {
     capture.startRetention();
     this.deviceCapture = capture;
     const suggestions = new SkillSuggestionStore(store.connection());
+    /** The model of a saved setting as the search calls it; without a setting, one that waits. */
+    const searchModel = (setting: Awaited<ReturnType<MetadataService["skillModelRuntime"]>>) => {
+      const callLog = { config: this.config.memory.llmCallLog, getStore: l0Store, getInstanceId: () => instanceId, logger: this.logger };
+      return {
+        llm: setting ? sourceRunner(setting, { info: (m) => this.logger.info(m) }, callLog, this.config.memory.llm.timeoutMs) : undefined,
+        provider: setting?.source.source_provider ?? "model",
+        choice: setting ? `${setting.source.group_id}:${setting.model}:${setting.level}` : undefined,
+      };
+    };
     const steps: StepDeps = {
       store: suggestions,
       // The model that an admin saved for this; the server model is never used here.
-      model: async () => {
-        const setting = await (await this.ensureMetadataService(instanceId)).skillModelRuntime("skill_split");
-        const callLog = { config: this.config.memory.llmCallLog, getStore: l0Store, getInstanceId: () => instanceId, logger: this.logger };
-        return {
-          llm: setting ? sourceRunner(setting, { info: (m) => this.logger.info(m) }, callLog, this.config.memory.llm.timeoutMs) : undefined,
-          provider: setting?.source.source_provider ?? "model",
-          choice: setting ? `${setting.source.group_id}:${setting.model}:${setting.level}` : undefined,
-        };
+      model: async () => searchModel(await (await this.ensureMetadataService(instanceId)).skillModelRuntime("skill_split")),
+      // The choice of the admin: JEV, or a model of a source, as for the split.
+      pairModel: async () => {
+        const chosen = await (await this.ensureMetadataService(instanceId)).skillPairRuntime();
+        return chosen === "jev" ? chosen : searchModel(chosen);
       },
       // Only the provider that an admin configured: the local fallback model of the factory is never used here.
       embedding: async () => {

@@ -28,7 +28,7 @@ const SECRET_BODY_ACTIONS = new Set([
 ]);
 
 // Core can make two test calls of up to 45 s each before it stores, so a shorter wait reports a stored setting as failed.
-const TEST_CALL_ACTIONS = new Set(['skill-judge/update', 'skill-split/update', 'skill-group/update']);
+const TEST_CALL_ACTIONS = new Set(['skill-judge/update', 'skill-split/update', 'skill-group/update', 'skill-pair/update']);
 const TEST_CALL_TIMEOUT_MS = 100_000;
 
 function sanitizeBody(action: string, body: Record<string, unknown>): Record<string, unknown> {

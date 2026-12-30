@@ -13,7 +13,7 @@ import type { DeviceCaptureStore } from "../device-capture/store.js";
 import { TdaiGateway } from "../gateway/server.js";
 import { GUIDE_QUESTION, SKILL_QUESTION, TASK_QUESTION } from "./check.js";
 import { PAIR_QUESTION } from "./compare.js";
-import { cleanups, nameAnswer, providers, records, running, scripted, splitByQuestion, SUMMARY, type Providers } from "./run-test-support.js";
+import { cleanups, nameAnswer, providers, records, running, scripted, splitByQuestion, SUMMARY, words, type Providers } from "./run-test-support.js";
 import type { Task } from "./store.js";
 import { setup, type ToolBlocks } from "./test-support.js";
 import type { SkillSuggestionWorker } from "./worker.js";
@@ -118,6 +118,8 @@ describe("the check of a group", () => {
 
   it.each<[string, string, number]>([
     ["too_general", "guide", 0.69],
+    // The limit of a text model is not the limit of JEV.
+    ["too_general", "guide", 0.6],
     ["fewer_than_3_sessions", "task_2", 0.49],
   ])("stops a group as %s and gives it no skill", async (reason, id, value) => {
     const h = await checked(["ag1", "ag2", "ag3"], only(id, value));
@@ -138,6 +140,139 @@ describe("the check of a group", () => {
     const h = await checked(["ag1", "ag2", "ag3"], answer, skill);
     expect(h.rows("groups")).toMatchObject([{ sessions: 3, title: "Sửa build lỗi", skill: null, skill_state: null }]);
     expect(stepOf(h.task("ag1"), 7)).toEqual([7, "passed", ""]);
+  });
+});
+
+describe("the choice of the model of the pair question", () => {
+  /** A choice of a text model of a source, with what it answers. */
+  function textChoice(answer: Parameters<typeof scripted>[0] = {}, modelName = "haiku-model") {
+    const model = scripted(answer, modelName);
+    return { model, choice: () => ({ llm: model.llm, provider: "anthropic", choice: `group-1:${modelName}:medium` }) };
+  }
+  const answersOf = (h: Running, agent: string) => h.task(agent).steps.get(5)!.data!.answers!;
+  const checkOf = (h: Running, agent: string) => h.task(agent).steps.get(7)!;
+  const stops = (h: Running) => h.rows("providers").filter((r) => r.next_at !== null).map((r) => [r.provider, r.reason]);
+
+  it("answers with a text model and no call to JEV, also without a JEV card", async () => {
+    const p = providers();
+    const pair = textChoice();
+    p.config = null;
+    p.pair = pair.choice;
+    const h = running(scripted(), p);
+    await sessions(h, ["ag1", "ag2", "ag3"]);
+
+    expect([p.judged, p.tests, p.audit, p.refused]).toEqual([[], [], [], 0]);
+    expect(pair.model.of("judge").length).toBeGreaterThanOrEqual(2);
+    expect(h.model.of("judge")).toEqual([]);
+    for (const agent of ["ag1", "ag2", "ag3"]) {
+      expect(stepOf(h.task(agent), 7)).toEqual([7, "passed", ""]);
+      expect(h.task(agent).steps.get(5)).toMatchObject({ model: "haiku-model" });
+      // A "rather yes" to the guide question holds the group.
+      expect(checkOf(h, agent).data).toMatchObject({ guide: 0.6, fit: 0.6, skill: 0.6, judge: "haiku-model" });
+      expect(answersOf(h, agent).map((a) => [a.probability, a.model])).toEqual([[0.6, "haiku-model"], [0.6, "haiku-model"]]);
+    }
+    expect(h.rows("groups")).toMatchObject([{ sessions: 3, skill: "fix-build", skill_state: "checked" }]);
+  });
+
+  it("stops a group as too general when a text model only rather doubts it", async () => {
+    const p = providers();
+    p.pair = textChoice({ judge: words((id) => (id === "guide" ? "rather no" : "rather yes")) }).choice;
+    const h = running(scripted(), p);
+    await sessions(h, ["ag1", "ag2", "ag3"]);
+    expect(stepOf(h.task("ag1"), 7)).toEqual([7, "stopped", "too_general"]);
+  });
+
+  it("asks a new choice only the pairs without an answer, and keeps the name of the model with each answer", async () => {
+    const p = providers();
+    const h = running(scripted(), p);
+    await sessions(h, ["ag1", "ag2"]);
+    expect(p.judged).toHaveLength(1);
+
+    const pair = textChoice();
+    p.pair = pair.choice;
+    await sessions(h, ["ag3"]);
+    expect(p.judged).toHaveLength(1);
+    const asked = pair.model.of("judge").flatMap((c) => (JSON.parse(c.prompt) as { questions: { id: string }[] }).questions.map((q) => q.id));
+    // The two pairs of the new task and the group of three.
+    expect(asked).toEqual(["pair_0", "pair_1", "guide", "task_0", "task_1", "task_2", "skill"]);
+    expect(answersOf(h, "ag1").map((a) => [a.taskId, a.probability, a.model])).toEqual([
+      [h.task("ag2").taskId, 0.9, "jev-test"], [h.task("ag3").taskId, 0.6, "haiku-model"],
+    ]);
+    expect(checkOf(h, "ag1").data).toMatchObject({ judge: "haiku-model" });
+  });
+
+  it.each<["jev" | "text"]>([["text"], ["jev"]])(
+    "takes the limit and the name of the model from the call that answered, when the choice changes during a call of %s",
+    async (first) => {
+      const p = providers();
+      const pair = textChoice({ judge: words((id) => ((id === "guide" && (p.pair = () => "jev"), "rather yes"))) });
+      if (first === "text") p.pair = pair.choice;
+      // JEV answers the guide question with a value that would hold a group of a text model.
+      p.answer = (id) => {
+        if (id === "guide") p.pair = pair.choice;
+        return id === "guide" ? 0.65 : 0.9;
+      };
+      const h = running(scripted(), p);
+      await sessions(h, ["ag1", "ag2", "ag3"]);
+      const [result, model] = first === "text" ? [[7, "passed", ""], "haiku-model"] : [[7, "stopped", "too_general"], "jev-test"];
+      expect(stepOf(h.task("ag1"), 7)).toEqual(result);
+      expect(checkOf(h, "ag1").data).toMatchObject({ judge: model });
+    },
+  );
+
+  it("gives a session that failed new tries after another choice", async () => {
+    const p = providers();
+    p.pair = textChoice({ judge: () => "no idea" }).choice;
+    const h = running(scripted(), p);
+    await sessions(h, ["ag1", "ag2"]);
+    expect(h.state("sess-ag2")).toMatchObject({ status: "failed", reason: "model_output_invalid provider=anthropic step=judge" });
+    expect(h.task("ag2").steps.get(5)).toMatchObject({ status: "failed", model: "haiku-model" });
+
+    p.pair = () => "jev";
+    await h.due();
+    expect(h.state("sess-ag2")).toMatchObject({ status: "done", tries: 0 });
+    expect(stepOf(h.task("ag2"), 5)).toEqual([5, "passed", ""]);
+  });
+
+  it("waits for a source that cannot be used, and never takes JEV for it", async () => {
+    const p = providers();
+    p.pair = () => ({ llm: undefined, provider: "model" });
+    const h = running(scripted(), p);
+    await sessions(h, ["ag1", "ag2"]);
+    expect(h.state("sess-ag2")).toMatchObject({ status: "waiting", tries: 0, reason: "model_not_configured provider=model step=judge" });
+    expect([p.judged, p.tests]).toEqual([[], []]);
+    p.pair = textChoice().choice;
+    await h.due();
+    expect(h.state("sess-ag2")).toMatchObject({ status: "done", tries: 0 });
+  });
+
+  it("stops the pair question and the split each for itself, and goes on by itself", async () => {
+    const refused = () => {
+      throw Object.assign(new Error(MARKER), { statusCode: 429 });
+    };
+    let pairDown = true;
+    let splitDown = false;
+    const p = providers();
+    const pair = textChoice({ judge: (params, nth) => (pairDown ? refused() : words("rather yes")(params, nth)), test: () => (pairDown ? refused() : "OK") });
+    p.config = null;
+    p.pair = pair.choice;
+    const h = running(scripted({ split: (params) => (splitDown ? refused() : splitByQuestion(params.prompt)), test: () => (splitDown ? refused() : "OK") }), p);
+    await sessions(h, ["ag1", "ag2"]);
+    // The split of the second session ran while the pair question was stopped.
+    expect(h.model.of("split")).toHaveLength(2);
+    expect(stops(h)).toEqual([["pair", "provider_quota kind=rate_limit status=429 provider=anthropic step=judge"]]);
+    expect(h.task("ag2").steps.get(5)).toMatchObject({ status: "waiting", model: "haiku-model" });
+
+    splitDown = true;
+    pairDown = false;
+    await h.turns([[JOB, 10]], "ag3");
+    await h.due();
+    // The stop of the split holds no pair question.
+    expect(stops(h)).toEqual([["model", "provider_quota kind=rate_limit status=429 provider=openai step=split"]]);
+    expect(stepOf(h.task("ag2"), 5)).toEqual([5, "passed", ""]);
+    expect(pair.model.of("test").length).toBeGreaterThan(0);
+    expect([p.judged, p.tests]).toEqual([[], []]);
+    expect(h.stored()).not.toContain(MARKER);
   });
 });
 
@@ -303,7 +438,8 @@ describe("on the gateway", () => {
       const prompt = body.messages[0]!.content;
       const split = /^\[t1\] /m.test(prompt);
       calls.push({ key: (init!.headers as Record<string, string>)["x-api-key"]!, model: body.model, split, timeoutMs: made.get(init!.signal!) });
-      const text = split ? splitByQuestion(prompt) : JSON.stringify({ summary: SUMMARY });
+      const pair = prompt.startsWith('{"state":');
+      const text = pair ? words("rather yes")({ prompt } as never, 1) : split ? splitByQuestion(prompt) : JSON.stringify({ summary: SUMMARY });
       return source.refuse?.() ?? new Response(JSON.stringify({ stop_reason: "end_turn", content: [{ type: "text", text }], usage: { input_tokens: 7, output_tokens: 3 } }));
     });
 
@@ -316,9 +452,12 @@ describe("on the gateway", () => {
     const core = new TdaiCore({ hostAdapter: new StandaloneHostAdapter({ dataDir: h.dir, llmConfig: llm, logger, platform: "gateway" }), config, instanceId: "instance-1" });
     const rows: unknown[] = [];
     (core as unknown as { vectorStore: unknown }).vectorStore = { insertLlmCall: async (row: unknown) => void rows.push(row) };
-    const set: { split: ReturnType<typeof setting> | null; embedding: object | null } = { split: null, embedding: null };
+    const set: { split: ReturnType<typeof setting> | null; embedding: object | null; pair: ReturnType<typeof setting> | "jev" | null } = {
+      split: null, embedding: null, pair: "jev",
+    };
     const metadata = {
       skillModelRuntime: async (name: string) => (name === "skill_split" ? set.split : null),
+      skillPairRuntime: async () => set.pair,
       getEmbeddingRuntimeConfig: async () => set.embedding,
       getDecisionProviderRuntime: async () => null,
       recordDecision: async () => {},
@@ -393,6 +532,20 @@ describe("on the gateway", () => {
     expect(g.served.chat).toBe(0);
     expect(g.db.prepare("SELECT DISTINCT model FROM skill_suggestion_steps WHERE step IN (1, 3) ORDER BY step").all()).toEqual([{ model: "model-a" }]);
     expect(g.lines.filter((line) => line.startsWith("[skill-suggestions] call=skill-suggestion-split model=model-a "))).toHaveLength(2);
+  });
+
+  it("asks the pair question of the source that an admin chose for it", async () => {
+    const g = await onGateway();
+    g.set.split = setting("model-a");
+    g.set.pair = setting("haiku-model", "source-key-pair");
+    g.set.embedding = { provider: "openai", baseUrl: g.baseUrl, apiKey: "test-key", model: "test-embed", dimensions: 2, version: 1 };
+    g.captured("sess-a");
+    g.captured("sess-b");
+    await g.due();
+    expect(g.states()).toMatchObject([{ status: "done" }, { status: "done" }]);
+    expect(g.calls.filter((c) => c.model === "haiku-model").map((c) => c.key)).toEqual(["source-key-pair"]);
+    expect(g.db.prepare("SELECT DISTINCT model FROM skill_suggestion_steps WHERE step = 5").all()).toEqual([{ model: "haiku-model" }]);
+    expect(g.lines.filter((line) => line.startsWith("[skill-suggestions] call=skill-suggestion-pair model=haiku-model "))).toHaveLength(1);
   });
 
   it("gives a failed session new tries after another choice of model, and takes a new key in the next run", async () => {

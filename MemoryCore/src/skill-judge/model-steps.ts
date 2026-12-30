@@ -5,7 +5,10 @@
 
 import { readFileSync } from "node:fs";
 import type { SkillModelName } from "../metadata/types.js";
-import { jsonObject, providerOf } from "../skill-suggestions/model.js";
+import { PAIR_QUESTION, sides } from "../skill-suggestions/compare.js";
+import { readWords, wordsInput } from "../skill-suggestions/judge.js";
+import { jsonObject } from "../skill-suggestions/model.js";
+import { PAIR_PROMPT } from "../skill-suggestions/prompts.js";
 import { checkSplit, historyLines, renderHistory, splitWindowPrompt } from "../skill-suggestions/split.js";
 import type { SessionItem } from "../skill-suggestions/worker.js";
 import { GROUP_PROMPT, groupInput, readGroupAnswer } from "./group.js";
@@ -16,7 +19,7 @@ import { ACTIVE_PROMPT } from "./prompt.js";
 export interface SkillModelStep {
   level: string;
   /** The key of the stop of the provider that the step calls. */
-  stop: "judge" | "model" | "group";
+  stop: "judge" | "model" | "pair" | "group";
   /** The word on the card for the reason of a stop, or null when it names no fault. */
   problem: (reason: string) => string | null;
   test: () => { system: string; user: string; isRight: (answer: string) => boolean };
@@ -46,8 +49,8 @@ export function searchProblem(reason: string): string | null {
   if (code === "provider_quota") {
     if (/ kind=rate_limit\b/.test(reason)) return "rate_limit";
     if (/ kind=paused\b/.test(reason)) return "unreachable";
-    // Only a call of the server model tells a rate limit from a used credit.
-    return status === "429" && providerOf(/ step=(\S+)/.exec(reason)?.[1] ?? "") !== "model" ? "limited" : "quota";
+    // A model of a source tells a rate limit from a used credit; JEV and the embedding provider do not.
+    return status === "429" && / provider=(jev|embedding) /.test(reason) ? "limited" : "quota";
   }
   if (["model_timeout", "test_timeout", "embedding_timeout", "fetch_failed"].includes(code) || /^http_5\d\d$/.test(code)) return "unreachable";
   if (code === "http_404") return "not_found";
@@ -101,6 +104,19 @@ function splitTest() {
   };
 }
 
+function pairTest() {
+  const tasks = [
+    { workKind: "Sort written notes: read them, order them by date and delete the empty ones; most effort: finding the dates", summary: "Sort the notes of a week by date." },
+    { workKind: "Tidy a reading list: read it, group it by subject and add headings; most effort: naming the headings", summary: "Add headings to a reading list." },
+  ] as const;
+  const ids = ["pair_0"];
+  return {
+    system: PAIR_PROMPT,
+    user: wordsInput({ pairs: [{ index: 0, task_a: sides(tasks[0]), task_b: sides(tasks[1]) }] }, [{ id: ids[0]!, instructions: PAIR_QUESTION(0) }]),
+    isRight: (answer: string) => readWords(answer, ids) !== undefined,
+  };
+}
+
 function groupTest() {
   return {
     system: readFileSync(GROUP_PROMPT.file, "utf8"),
@@ -115,5 +131,6 @@ function groupTest() {
 export const SKILL_MODEL_STEPS: Record<SkillModelName, SkillModelStep> = {
   skill_judge: { level: "medium", stop: "judge", problem: (reason) => CALL_PROBLEMS[reason.split(" ")[0]!] ?? null, test: judgeTest },
   skill_split: { level: "medium", stop: "model", problem: searchProblem, test: splitTest },
+  skill_pair: { level: "medium", stop: "pair", problem: searchProblem, test: pairTest },
   skill_group: { level: "medium", stop: "group", problem: (reason) => CALL_PROBLEMS[reason.split(" ")[0]!] ?? null, test: groupTest },
 };

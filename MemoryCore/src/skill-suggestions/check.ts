@@ -1,6 +1,6 @@
 /**
- * Names a group that enough sessions did, finds a skill that the team already has for it, and lets the decision provider check
- * the group, each of its tasks and the skill. The questions and limits were measured on captured sessions.
+ * Names a group that enough sessions did, finds a skill that the team already has for it, and lets the model of the pair
+ * question check the group, each of its tasks and the skill. The questions and limits were measured on captured sessions.
  */
 
 import { createHash } from "node:crypto";
@@ -12,8 +12,7 @@ import { internalNames } from "./names.js";
 import { NAME_PROMPT } from "./prompts.js";
 import { MIN_GROUP_SESSIONS, rootKey, type SkillSuggestionStore, type StepRecord, type TaskRef } from "./store.js";
 
-/** Owner limits of the check of a group. */
-export const GUIDE_MIN = 0.7;
+/** Owner limits of the check of a group. That of the guide question belongs to the kind of answer, see `judge.ts`. */
 export const FIT_MIN = 0.5;
 export const SKILL_MIN = 0.5;
 
@@ -74,7 +73,7 @@ export async function checkGroup(deps: CheckDeps, groupId: string, teamId: strin
   }
   // A name that is not in the catalog is no skill.
   const skill = entries.find((e) => e.name === name.skill);
-  // Only the name goes to the decision provider, and not one that points at a machine, a person or a ticket.
+  // Only the name goes to the judge, and not one that points at a machine, a person or a ticket.
   const sendable = !!skill && internalNames(skill.name).length === 0;
   const evidence = { group_id: groupId };
   const questions = [
@@ -82,14 +81,14 @@ export async function checkGroup(deps: CheckDeps, groupId: string, teamId: strin
     ...members.map((m, n) => ({ id: `task_${n}`, instructions: TASK_QUESTION(n), evidence: { ...evidence, task_id: m.taskId } })),
     ...(sendable ? [{ id: "skill", instructions: SKILL_QUESTION(skill.name), evidence }] : []),
   ];
-  const answers = await deps.judge("skill-suggestion-group/v1", { tasks: members.map((m, index) => ({ index, ...sides(m) })) }, questions);
+  const { probabilities: answers, model, guideMin } = await deps.judge("skill-suggestion-group/v1", { tasks: members.map((m, index) => ({ index, ...sides(m) })) }, questions);
   if (!current()) return;
 
   const guide = answers[0]!;
   const fits = answers.slice(1, members.length + 1);
   const skillAnswer = sendable ? answers[members.length + 1]! : undefined;
   const fitting = new Set(members.filter((_, n) => fits[n]! >= FIT_MIN).map(rootKey)).size;
-  const reasonOfGroup = guide < GUIDE_MIN ? "too_general" : fitting < MIN_GROUP_SESSIONS ? "fewer_than_3_sessions" : "";
+  const reasonOfGroup = guide < guideMin ? "too_general" : fitting < MIN_GROUP_SESSIONS ? "fewer_than_3_sessions" : "";
   // A skill of the team for a group that holds: confirmed, or found with a name that may not be sent.
   const found = !reasonOfGroup && skill && (skillAnswer === undefined || skillAnswer >= SKILL_MIN) ? skill : undefined;
   deps.store.recordCheck(
@@ -104,7 +103,7 @@ export async function checkGroup(deps: CheckDeps, groupId: string, teamId: strin
     },
     members.map((m, n) => {
       const reason = reasonOfGroup || (fits[n]! < FIT_MIN ? "not_same_kind" : "");
-      const data = { guide, fit: fits[n]!, ...(skillAnswer === undefined ? {} : { skill: skillAnswer }) };
+      const data = { guide, fit: fits[n]!, ...(skillAnswer === undefined ? {} : { skill: skillAnswer }), judge: model };
       return { taskId: m.taskId, record: { ...deps.record(reason ? "stopped" : "passed", reason), data } };
     }),
   );

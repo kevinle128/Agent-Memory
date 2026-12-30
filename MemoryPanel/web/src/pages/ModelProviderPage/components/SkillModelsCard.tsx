@@ -15,6 +15,7 @@ import {
   createSaver,
   isOffered,
   isOn,
+  JEV_CHOICE,
   rowNotice,
   savedChoice,
   saveRows,
@@ -60,9 +61,10 @@ export function SkillModelsView({
   const { t } = useTranslation();
   const ready = typeof settings === 'string' ? null : settings;
   const groups = choiceGroups(sources);
-  const groupNames = Object.fromEntries(
-    groups.map((g) => [g.source.group_id, g.source.source_name!]),
-  );
+  const groupNames = Object.fromEntries([
+    ...groups.map((g) => [g.source.group_id, g.source.source_name!]),
+    [JEV_CHOICE.source_group_id, JEV_CHOICE.model],
+  ]);
   const options = groups.flatMap(({ source, models }) =>
     models.map((model) => ({
       value: valueOf({ source_group_id: source.group_id, model }),
@@ -71,15 +73,22 @@ export function SkillModelsView({
     })),
   );
 
+  const jev = {
+    value: valueOf(JEV_CHOICE),
+    text: JEV_CHOICE.model,
+    groupKey: JEV_CHOICE.source_group_id,
+  };
+
   /** A shown choice that cannot be chosen any more stays in the list, so that the row does not look empty. */
-  function optionsWith(shown: SkillModelChoice | null) {
-    if (!shown || isOffered(sources, shown)) return options;
+  function optionsWith(step: SkillStep, shown: SkillModelChoice | null) {
+    const offered = step === 'skill-pair' ? [...options, jev] : options;
+    if (!shown || isOffered(sources, step, shown)) return offered;
     const source = sources.find((g) => g.group_id === shown.source_group_id);
     const text =
       source && !isOn(source)
         ? `${shown.model} · ${source.source_name} · ${t('modelProvider.source.off')}`
         : t('skillModels.gone', { model: shown.model });
-    return [{ value: valueOf(shown), text, disabled: true }, ...options];
+    return [{ value: valueOf(shown), text, disabled: true }, ...offered];
   }
 
   const changed = ready ? changedRows(ready, drafts, sources).length : 0;
@@ -115,7 +124,7 @@ export function SkillModelsView({
             {SKILL_STEPS.map((step, index) => {
               const setting = ready[step];
               const shown = drafts[step] ?? savedChoice(setting);
-              const notice = rowNotice(t, setting, drafts[step], failures[step], sources);
+              const notice = rowNotice(t, step, setting, drafts[step], failures[step], sources);
               const id = `skill-model-${step}`;
               // The Tea types do not name these, but the native select gets them.
               const field = {
@@ -137,7 +146,7 @@ export function SkillModelsView({
                     {...field}
                     placeholder={t('skillModels.choose')}
                     value={shown ? valueOf(shown) : ''}
-                    options={optionsWith(shown)}
+                    options={optionsWith(step, shown)}
                     groups={groupNames}
                     disabled={busy}
                     onChange={(value) => {

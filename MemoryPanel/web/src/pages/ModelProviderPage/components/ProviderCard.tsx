@@ -78,7 +78,13 @@ function saveConfig(
     : embeddingProviderApi.create({ ...base, dimensions, api_key: key });
 }
 
-export function ProviderCard({ kind, readOnly }: { kind: Kind; readOnly: boolean }) {
+interface ProviderCardProps {
+  kind: Kind;
+  readOnly: boolean;
+  onSaved?: () => void;
+}
+
+export function ProviderCard({ kind, readOnly, onSaved }: ProviderCardProps) {
   const { t } = useTranslation();
   const { name, icon, defaults } = KINDS[kind];
   const api = kind === 'decision' ? decisionProviderApi : embeddingProviderApi;
@@ -128,6 +134,7 @@ export function ProviderCard({ kind, readOnly }: { kind: Kind; readOnly: boolean
     setBusy(true);
     try {
       setConfig(await work());
+      onSaved?.();
       close();
       tea.notify.success(t(done));
     } catch (error) {

@@ -1,6 +1,6 @@
 /**
- * The settings of the steps that call a model of a model source: the skill judge, the split and the grouping of problems. Backend independent: the sqlite
- * and mongodb test files each call it with their own store factory.
+ * The settings of the steps that call a model of a model source: the skill judge, the split, the pair question and the grouping of
+ * problems. Backend independent: the sqlite and mongodb test files each call it with their own store factory.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type * as http from "node:http";
@@ -20,14 +20,21 @@ const ANSWER = "PROVIDER-SAID-THIS";
 const RIGHT = {
   skill_judge: JSON.stringify({ goal: "yes", follow: "full", note: "Every step was done.", evidence: ["t1"] }),
   skill_split: JSON.stringify({ tasks: [{ label: "a", segments: ["t1-t6"], parent_task: "", status: "done", pattern: "execution", work_kind: "work" }] }),
+  skill_pair: '{"pair_0": "rather yes"}',
   skill_group: '{"same": "new"}',
 };
 /** What differs between the settings: the route and the start model. */
 const SETTINGS = [
   { name: "skill_judge", path: "skill-judge", start: "claude-sonnet-5-6", stop: "judge" },
   { name: "skill_split", path: "skill-split", start: "claude-haiku-5-5", stop: "model" },
+  { name: "skill_pair", path: "skill-pair", start: "claude-haiku-5-5", stop: "pair" },
   { name: "skill_group", path: "skill-group", start: "claude-haiku-5-5", stop: "group" },
 ] as const;
+/** Their stops come from a run of the search, so their reasons have the words of the search. */
+const SEARCH_STEPS: Record<string, string> = {
+  skill_split: "model_call_failed status=401 provider=other step=split",
+  skill_pair: "model_call_failed status=401 provider=other step=judge",
+};
 const LEVEL = "medium";
 const ANTHROPIC_LEVELS = ["default", "low", "medium", "high", "xhigh", "max"];
 const OPENAI_LEVELS = ["default", "low", "medium", "high", "xhigh"];
@@ -54,12 +61,193 @@ function model(id: string, over: Partial<SourceModelEntry> = {}): SourceModelEnt
   return { id, display_name: id, enabled: true, available: true, first_seen_at: "2026-01-01T00:00:00.000Z", last_seen_at: "2026-01-01T00:00:00.000Z", ...over };
 }
 
+const JEV = { source_group_id: "jev", model: "JEV" };
+const DECISION_URL = `${BASE}/v1/systemone`;
+
+/** JEV as the choice of the pair question: it is no model source, its address and key stay in its own card. */
+function runJevChoiceContract(
+  backend: string,
+  makeStore: () => Promise<IMetadataStore>,
+  closeStore: (store: IMetadataStore) => Promise<void>,
+  logLines: () => string[],
+): void {
+  describe(`the JEV choice of the pair question: ${backend}`, () => {
+    let store: IMetadataStore;
+    let svc: MetadataService;
+    let key: string;
+    let probes: { url: string; model: string }[];
+    let probeReply: () => Response | Promise<Response>;
+    let sourceCalls: number;
+    let replies: string[];
+    let routerLogs: string[];
+    let ended: string[];
+    let stop: { step: string; reason: string; since: number; nextAt: number } | undefined;
+
+    const probeOk = () => Response.json({ model: "jev-test", answers: { probe: { type: "one_choice", choice: "ok" } } });
+
+    beforeEach(async () => {
+      store = await makeStore();
+      await store.init?.();
+      svc = new MetadataService(store, "default");
+      svc.setConfigParamService(new ConfigParamService(store, loadDefaultRegistry()));
+      probes = [];
+      probeReply = probeOk;
+      sourceCalls = 0;
+      replies = [];
+      routerLogs = [];
+      ended = [];
+      stop = undefined;
+      svc.setDecisionProviderFetcher((async (url: unknown, init?: RequestInit) => {
+        probes.push({ url: String(url), model: (JSON.parse(String(init?.body)) as { model: string }).model });
+        return probeReply();
+      }) as typeof fetch);
+      svc.setSubscriptionPoolHooks({
+        sourceFetch: async () => {
+          sourceCalls++;
+          return Response.json({});
+        },
+      });
+      svc.setSkillAnalysisHooks({ stopOf: (m) => (m === "pair" ? stop : undefined), endStop: (m) => void ended.push(m) });
+      const admin = await store.createUser({ auth_provider: "local", external_id: "admin", username: "admin", user_type: "system_admin" });
+      key = (await store.getDefaultUserKey(admin.user_id))!.key_value;
+    });
+
+    afterEach(async () => {
+      for (const line of [...replies, ...routerLogs, ...logLines()]) {
+        expect(line).not.toContain(KEY);
+        expect(line).not.toContain(ANSWER);
+      }
+      // The client of JEV logs its host, as for a save of its card; no answer holds it.
+      for (const line of replies) expect(line).not.toContain("api.example.test");
+      await closeStore(store);
+    });
+
+    async function post(path: string, body: unknown, at = "skill-pair"): Promise<Reply> {
+      let reply: Reply | undefined;
+      const log = (...args: unknown[]) => routerLogs.push(JSON.stringify(args));
+      await handleV3MetaRoute(
+        { headers: { "x-tdai-service-id": "default", "x-tdai-user-key": key } } as unknown as http.IncomingMessage,
+        {} as http.ServerResponse,
+        `/v3/meta/${at}/${path}`,
+        "POST",
+        async <T>() => body as T,
+        (_res, status, payload) => void (reply = { status, body: payload as Reply["body"] }),
+        { getMetadataService: () => svc, logger: { debug: log, info: log, warn: log, error: log }, getSupportedAgents: () => AGENTS },
+      );
+      replies.push(JSON.stringify(reply));
+      return reply!;
+    }
+
+    const choose = () => post("update", JEV);
+    const get = async () => (await post("get", {})).body.data;
+    const addJev = (over: Record<string, unknown> = {}) =>
+      store.createInstanceUpstreamGroup({
+        group_type: "decision", name: "jev", agents: [], enabled: true, mode: "custom_unified", base_url: DECISION_URL, api_key: KEY,
+        model_id: "jev-latest", ...over,
+      } as never);
+    const removeJev = async (group_id: string) => void (await store.deleteInstanceUpstreamGroup({ group_id }));
+    const storedValue = async () => (await store.getConfigParam("global", null, "skill_pair", "setting"))?.param_value;
+    const nothingStored = async () => expect(await storedValue()).toBeUndefined();
+
+    it("saves JEV with one probe and no call to a model source", async () => {
+      await addJev();
+      const res = await choose();
+      expect(res.status).toBe(200);
+      const saved = { configured: true, source_group_id: "jev", source_name: "JEV", model: "JEV", problem: null };
+      expect(res.body.data).toMatchObject(saved);
+      expect(await get()).toEqual(res.body.data);
+      expect(probes).toEqual([{ url: DECISION_URL, model: "jev-latest" }]);
+      expect(sourceCalls).toBe(0);
+      expect(JSON.parse((await storedValue())!)).toMatchObject({ source_group_id: "jev", model: "JEV" });
+      expect(await svc.skillPairRuntime()).toBe("jev");
+      expect(ended).toEqual(["pair"]);
+    });
+
+    it.each<[string, Record<string, unknown> | null]>([["no row", null], ["a row that is off", { enabled: false }], ["a row without a key", { api_key: "" }]])(
+      "refuses JEV with %s, without a call",
+      async (_case, over) => {
+        if (over) await addJev(over);
+        const res = await choose();
+        expect(res.body.message).toMatch(/^DECISION_PROVIDER_NOT_CONFIGURED: /);
+        expect(res.status).toBeGreaterThanOrEqual(400);
+        expect(probes).toEqual([]);
+        await nothingStored();
+      },
+    );
+
+    it.each([[401, "auth"], [403, "auth"], [402, "quota_exhausted"], [500, "other"], [429, "other"]] as const)(
+      "stores nothing when the probe ends with %s, and says only the kind",
+      async (status, kind) => {
+        await addJev();
+        probeReply = () => new Response(ANSWER, { status });
+        const res = await choose();
+        expect(res.body.message).toBe(`SKILL_JUDGE_REJECTED: ${kind}`);
+        expect(probes).toHaveLength(1);
+        expect(ended).toEqual([]);
+        await nothingStored();
+      },
+    );
+
+    it("refuses a row that was turned off while the probe ran", async () => {
+      const row = await addJev();
+      probeReply = async () => {
+        await store.toggleInstanceUpstreamGroup({ group_id: row.group_id, enabled: false });
+        return probeOk();
+      };
+      expect((await choose()).body.message).toMatch(/^DECISION_PROVIDER_NOT_CONFIGURED: /);
+      await nothingStored();
+    });
+
+    it.each(["skill-judge", "skill-split", "skill-group"])("is no choice of %s", async (path) => {
+      await addJev();
+      const res = await post("update", JEV, path);
+      expect(res.body.message).toMatch(/^SOURCE_NOT_FOUND: /);
+      expect(probes).toEqual([]);
+    });
+
+    it("stays the choice when the JEV card is removed and added again", async () => {
+      const row = await addJev();
+      await choose();
+      await removeJev(row.group_id);
+      expect(await get()).toMatchObject({ source_group_id: "jev", model: "JEV", problem: "source_missing" });
+      await addJev({ model_id: "jev-next" });
+      expect(await get()).toMatchObject({ source_group_id: "jev", model: "JEV", problem: null });
+      expect(await svc.skillPairRuntime()).toBe("jev");
+    });
+
+    it.each<[string, string | undefined, boolean, string]>([
+      ["is off", undefined, false, "source_off"],
+      ["has no key any more", undefined, true, "source_off"],
+      ["was turned off after a refused key", "provider_missing status=401 provider=jev step=judge", false, "auth"],
+    ])("reports a card that %s", async (_case, reason, keyless, problem) => {
+      const row = await addJev();
+      await choose();
+      if (keyless) await store.updateInstanceUpstreamGroup({ group_id: row.group_id, expected_group_type: "decision", api_key: "" } as never);
+      else await store.toggleInstanceUpstreamGroup({ group_id: row.group_id, enabled: false });
+      stop = reason ? { step: "judge", reason, since: 0, nextAt: 0 } : undefined;
+      expect((await get()).problem).toBe(problem);
+    });
+
+    it.each([
+      ["provider_quota status=429 provider=jev step=judge", "limited"],
+      ["provider_quota status=429 provider=other step=judge", "quota"],
+      ["http_503 status=503 provider=jev step=judge", "unreachable"],
+    ])("reports the stop %s as %s", async (reason, problem) => {
+      await addJev();
+      await choose();
+      stop = { step: "judge", reason, since: 0, nextAt: 0 };
+      expect((await get()).problem).toBe(problem);
+    });
+  });
+}
+
 export function runSkillJudgeSettingContract(
   backend: string,
   makeStore: () => Promise<IMetadataStore>,
   closeStore: (store: IMetadataStore) => Promise<void>,
   logLines: () => string[] = () => [],
 ): void {
+  runJevChoiceContract(backend, makeStore, closeStore, logLines);
   describe.each(SETTINGS)(`$name setting: ${backend}`, ({ name, path: route, start, stop: stopKey }) => {
     const DEFAULT = { configured: false, source_group_id: "", source_name: null, model: start, thinking: LEVEL, problem: null };
     const ok = (call: Call) => reply(call.url, RIGHT[name]);
@@ -451,7 +639,7 @@ export function runSkillJudgeSettingContract(
 
     it("names the stop of its own provider, and reports no problem again once that stop has ended", async () => {
       await update(await source("api-a"));
-      const reason = name === "skill_split" ? "model_call_failed status=401 provider=other step=split" : "auth status=401";
+      const reason = SEARCH_STEPS[name] ?? "auth status=401";
       let stop: { step: string; reason: string; since: number; nextAt: number } | undefined = { step: "s", reason, since: 0, nextAt: 0 };
       svc.setSkillAnalysisHooks({ stopOf: (m) => (m === stopKey ? stop : undefined) });
       expect((await get()).problem).toBe("auth");
@@ -461,7 +649,7 @@ export function runSkillJudgeSettingContract(
       expect((await get()).problem).toBeNull();
     });
 
-    it.runIf(name !== "skill_split").each([
+    it.runIf(!(name in SEARCH_STEPS)).each([
       ["auth status=401", "auth"],
       ["quota_exhausted status=503", "quota"],
       ["rate_limit status=429", "rate_limit"],

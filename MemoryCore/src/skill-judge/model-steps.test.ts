@@ -32,6 +32,12 @@ describe("the test of a step", () => {
     expect(split.system).toContain("Return only JSON.");
     expect(split.user).toContain("<history>");
     expect(split.user).toContain("[t6]");
+    const pair = SKILL_MODEL_STEPS.skill_pair.test();
+    expect(pair.system).toContain('"rather yes"');
+    expect(JSON.parse(pair.user)).toEqual({
+      state: { pairs: [{ index: 0, task_a: { short: expect.any(String), detail: expect.any(String) }, task_b: { short: expect.any(String), detail: expect.any(String) } }] },
+      questions: [{ id: "pair_0", instructions: expect.stringContaining("pair 0") }],
+    });
     const group = SKILL_MODEL_STEPS.skill_group.test();
     expect(group.system).toContain('{"same": "new"}');
     expect(group.user).toMatch(/^New problem:\nStep: .+\nProblem: .+\n\nKnown problems:\n1\. Step: .+\n   Problem: .+$/);
@@ -49,6 +55,12 @@ describe("the test of a step", () => {
     ["skill_split", JSON.stringify({ tasks: [] }), false],
     ["skill_split", JSON.stringify({ tasks: [task([])] }), false],
     ["skill_split", JSON.stringify({ tasks: [task(["t99"])] }), false],
+    ["skill_pair", '{"pair_0": "rather yes"}', true],
+    ["skill_pair", '```json\n{"pair_0": "clearly no"}\n```', true],
+    ["skill_pair", '{"pair_0": "yes"}', false],
+    ["skill_pair", '{"pair_1": "rather yes"}', false],
+    ["skill_pair", "OK", false],
+    ["skill_pair", "{}", false],
     ["skill_group", '{"same": "new"}', true],
     ["skill_group", '{"same": 1}', true],
     ["skill_group", '{"same": 2}', false],
