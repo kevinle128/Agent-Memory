@@ -118,6 +118,15 @@ describe("a fault of the source", () => {
     await expect(source(answer).call()).resolves.toBe("");
   });
 
+  it("names the small call of the work_kind sentences apart in the row and in the server log", async () => {
+    const good = source(() => new Response(reply(ANSWER)));
+    await good.call("work_kind");
+    expect(good.lines).toEqual([expect.stringMatching(/^\[skill-suggestions\] call=skill-suggestion-work-kind model=model-a /)]);
+    const bad = source(status(429, CREDIT));
+    await failure(bad.call("work_kind"));
+    expect(bad.rows).toEqual([expect.objectContaining({ stage: "skill-suggestion-work-kind" })]);
+  });
+
   it("writes one row for a failed call, with its owner, the status and the kind, and no text", async () => {
     const { llm, rows } = source(status(429, CREDIT));
     const owner = { userId: "user-a", sessionId: "sess-1", llmCall: { teamId: "team-1" } };

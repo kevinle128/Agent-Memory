@@ -2,7 +2,7 @@
 
 import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { SPLIT_PROMPT } from "./prompts.js";
+import { SPLIT_PROMPT, WORK_KIND_PROMPT } from "./prompts.js";
 import { captureTurn, running, scripted, splitByQuestion } from "./run-test-support.js";
 
 /** The text of a test can take the place of the skill; undefined leaves the skill of the code. */
@@ -32,6 +32,17 @@ async function run(model = scripted()) {
 }
 
 const version = (h: Awaited<ReturnType<typeof run>>["h"]) => h.tasks("team-1", "sess-long")[0]!.steps.get(1)!.promptVersion;
+
+describe("the prompts with the work_kind rules", () => {
+  // The version of a split comes from its prompt, so a changed byte pays for the stored windows again.
+  it("leave the split prompt as it was", () => {
+    expect([Buffer.byteLength(SPLIT_PROMPT), sha(SPLIT_PROMPT)]).toEqual([3451, "7d8a6f61cc1592de5f5b2acb865d3af49089f0d6d713473d80fa42edd9ec639a"]);
+  });
+
+  it("make the measured text of the small call", () => {
+    expect([Buffer.byteLength(WORK_KIND_PROMPT), sha(WORK_KIND_PROMPT)]).toEqual([1330, "eff61e9112fa8ebac0f473dcd6ce1b4b93c7b7b872ec9cfc3050dec706aa3b65"]);
+  });
+});
 
 describe("the split skill", () => {
   it("is the measured text", async () => {

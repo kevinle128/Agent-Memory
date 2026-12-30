@@ -6,7 +6,7 @@
 import { redactSecrets } from "../core/report/llm-error-classifier.js";
 import { ask, CallError, jsonObject, type Model } from "./model.js";
 import { productNames } from "./names.js";
-import { SPLIT_PROMPT, SPLIT_SKILL } from "./prompts.js";
+import { SPLIT_PROMPT, SPLIT_SKILL, WORK_KIND_PROMPT } from "./prompts.js";
 import type { SessionItem } from "./worker.js";
 
 const MAX_ITEMS = 800;
@@ -117,9 +117,12 @@ export interface Checked {
   covered: number;
 }
 
+const wordCount = (value: string) => value.match(/\S+/g)?.length ?? 0;
+const workKindOf = (task: Record<string, unknown>) => (typeof task.work_kind === "string" ? task.work_kind : "");
+
 function workKindErrors(value: string): CheckError[] {
   const errors: CheckError[] = [];
-  const words = value.match(/\S+/g)?.length ?? 0;
+  const words = wordCount(value);
   if (words < 15 || words > 35) errors.push({ code: "work_kind_words", text: `work_kind must contain 15-35 words, got ${words}` });
   if (/[ăâđêôơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ]/i.test(value)) errors.push({ code: "work_kind_not_english", text: "work_kind is not English" });
   if (/\b\d{2,}\b/.test(value)) errors.push({ code: "work_kind_number", text: "work_kind contains a number with two or more digits" });
@@ -177,7 +180,7 @@ export function checkSplit(lines: readonly Line[], answer: Record<string, unknow
     if (pattern !== "execution" && pattern !== "coordination") fail("pattern_invalid", "invalid pattern");
     const status = String(task.status);
     if (status !== "done" && status !== "ongoing") fail("status_invalid", "invalid status");
-    const workKind = typeof task.work_kind === "string" ? task.work_kind : "";
+    const workKind = workKindOf(task);
     for (const e of workKindErrors(workKind)) fail(e.code, e.text);
     tasks.push({ label: typeof task.label === "string" ? task.label : "", ids: own, parent, status, pattern, workKind });
   });
@@ -257,25 +260,66 @@ export const splitPrompt = (): string => (SPLIT_SKILL ? `${SPLIT_PROMPT}\n${SPLI
 export const splitWindowPrompt = (): string =>
   `${splitPrompt()}\n\nReturn only JSON. The history may be a window of a longer session. Assign only the item ids shown in this window.\n`;
 
-/** The best of up to three answers about one window. An answer that fails its checks is asked again with its errors. */
+/**
+ * The wrong sentences of an answer, when only they fail and a call without the history can correct them: a sentence that is
+ * too short or lacks a clause would have to be invented. Undefined when the whole split has to be asked again.
+ */
+function correctable(answer: Record<string, unknown>, errors: readonly CheckError[]) {
+  if (!errors.every((e) => e.code.startsWith("work_kind_"))) return undefined;
+  const wrong = (answer.tasks as Record<string, unknown>[]).flatMap((task) => {
+    const sentence = workKindOf(task);
+    const found = workKindErrors(sentence);
+    return found.length ? [{ task, sentence, found }] : [];
+  });
+  return wrong.every((w) => wordCount(w.sentence) >= 15 && w.found.every((e) => e.code !== "work_kind_form")) ? wrong : undefined;
+}
+
+/** Asks only for those sentences and puts the new ones into the answer. */
+async function correctSentences(model: Model, wrong: NonNullable<ReturnType<typeof correctable>>): Promise<void> {
+  const sentences = wrong.map((w, i) => ({ n: i + 1, work_kind: w.sentence, errors: w.found.map((e) => e.text) }));
+  const reply = await ask(model, "work_kind", { systemPrompt: WORK_KIND_PROMPT, prompt: JSON.stringify({ sentences }), timeoutMs: SPLIT_TIMEOUT_MS });
+  let rows: unknown;
+  try {
+    rows = jsonObject(reply).sentences;
+  } catch {
+    return;
+  }
+  // A sentence without a usable row stays as it was.
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const { n, work_kind } = (row ?? {}) as Record<string, unknown>;
+    const task = wrong[Number(n) - 1]?.task;
+    if (task && typeof work_kind === "string" && work_kind) task.work_kind = work_kind;
+  }
+}
+
+/** The best of up to three answers about one window. An answer that fails its checks is asked again: whole, or its sentences. */
 async function splitWindow(model: Model, lines: readonly Line[], body: string, current: () => boolean): Promise<Checked | null> {
   let best: Checked | undefined;
+  /** The latest answer that could be read, and what it fails. */
+  let latest: { reply: Record<string, unknown>; errors: CheckError[] } | undefined;
   let feedback: string[] = [];
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
     if (!current()) return null;
-    let prompt = splitWindowPrompt();
-    if (feedback.length) prompt += `Previous response errors to fix:\n${feedback.slice(0, 20).join("\n")}`;
-    const answer = await ask(model, "split", { systemPrompt: prompt, prompt: body, timeoutMs: SPLIT_TIMEOUT_MS });
     let reply: Record<string, unknown>;
-    try {
-      reply = jsonObject(answer);
-    } catch (e) {
-      feedback = [`model failure: ${(e as Error).name}: ${(e as Error).message}`];
-      continue;
+    const wrong = latest && correctable(latest.reply, latest.errors);
+    if (wrong) {
+      await correctSentences(model, wrong);
+      reply = latest!.reply;
+    } else {
+      let prompt = splitWindowPrompt();
+      if (feedback.length) prompt += `Previous response errors to fix:\n${feedback.slice(0, 20).join("\n")}`;
+      const answer = await ask(model, "split", { systemPrompt: prompt, prompt: body, timeoutMs: SPLIT_TIMEOUT_MS });
+      try {
+        reply = jsonObject(answer);
+      } catch (e) {
+        feedback = [`model failure: ${(e as Error).name}: ${(e as Error).message}`];
+        continue;
+      }
     }
     const checked = checkSplit(lines, reply);
     if (!best || better(checked, best)) best = checked;
     if (!checked.errors.length) break;
+    latest = { reply, errors: checked.errors };
     feedback = checked.errors.map((e) => e.text);
   }
   if (!best) throw Object.assign(new CallError("model_output_invalid", "split", model.provider), { final: true });
