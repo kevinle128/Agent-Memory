@@ -1344,5 +1344,5 @@ export interface ListDecisionRecordsQuery {
 // ── Models of the steps that call a model of a model source ──
 
 /** The stored names of the settings. A further step is one more entry here, with its default in `metadata_config_params.json`. */
-export const SKILL_MODEL_SETTINGS = ["skill_judge", "skill_split"] as const;
+export const SKILL_MODEL_SETTINGS = ["skill_judge", "skill_split", "skill_group"] as const;
 export type SkillModelName = (typeof SKILL_MODEL_SETTINGS)[number];

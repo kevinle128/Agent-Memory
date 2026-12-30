@@ -26,7 +26,7 @@ interface Person {
 // No known key prefix, so only the field name can hide it in a log.
 const SECRET = "Zq7vWm2Xk9RbJf4HqY8n";
 const ENDPOINT = "https://models.example/v1";
-const MODELS = ["model", "jev", "embedding", "judge"];
+const MODELS = ["model", "jev", "embedding", "judge", "group"];
 const ready = { state: "ready", stop: null };
 const missing = { state: "missing", stop: null };
 const noSessions = { done: 0, waiting: 0, failed: 0 };
@@ -98,6 +98,12 @@ describe("the task analysis switch of a team", () => {
       scope: "global", user_id: null, module: "skill_split", param_name: "setting", description: "d",
       param_value: JSON.stringify({ enabled: true, source_group_id: sourceGroupId, model: "split-model", thinking: "medium" }),
     });
+  /** The setting of the model that groups problems, on the same source. */
+  const groupSetting = (sourceGroupId: string) =>
+    store.upsertConfigParam({
+      scope: "global", user_id: null, module: "skill_group", param_name: "setting", description: "d",
+      param_value: JSON.stringify({ enabled: true, source_group_id: sourceGroupId, model: "split-model", thinking: "medium" }),
+    });
   async function addJudge(): Promise<string> {
     const seen = "2026-01-01T00:00:00.000Z";
     const source = await store.createInstanceUpstreamGroup({
@@ -107,6 +113,7 @@ describe("the task analysis switch of a team", () => {
     } as never);
     await judgeSetting(source.group_id);
     await splitSetting(source.group_id);
+    await groupSetting(source.group_id);
     return source.group_id;
   }
 
@@ -178,7 +185,7 @@ describe("the task analysis switch of a team", () => {
   it("shows a team that was never saved as off", async () => {
     expect(await get()).toEqual({
       enabled: false, on_since: null, version: null, server_enabled: true, sessions: noSessions,
-      models: { model: ready, jev: ready, embedding: ready, judge: ready },
+      models: { model: ready, jev: ready, embedding: ready, judge: ready, group: ready },
     });
     expect((await service.teamAnalysis(teamA)).on).toBe(false);
     expect(await store.getTeamSkillAnalysis(teamA)).toBeNull();
@@ -204,9 +211,10 @@ describe("the task analysis switch of a team", () => {
     await removeConfig("embedding");
     await judgeSetting("");
     await splitSetting("");
+    await groupSetting("");
     expect(await get()).toEqual({
       enabled: false, on_since: null, version: null, server_enabled: false, sessions: null,
-      models: { model: missing, jev: missing, embedding: missing, judge: missing },
+      models: { model: missing, jev: missing, embedding: missing, judge: missing, group: missing },
     });
     expect(await on()).toMatchObject(refused(MODELS));
     expect((await off()).body.data).toMatchObject({ enabled: false, version: 1 });
@@ -221,12 +229,30 @@ describe("the task analysis switch of a team", () => {
     ["embedding", async () => toggle("embedding", false)],
     ["judge", async () => judgeSetting("")],
     ["judge", async () => judgeSetting("no-such-source")],
+    ["group", async () => groupSetting("")],
+    ["group", async () => groupSetting("no-such-source")],
   ])("refuses on while %s is missing, and always allows off", async (name, take) => {
     await take();
     expect((await get()).models[name]).toEqual(missing);
     expect(await on()).toMatchObject(refused([name]));
     expect(await store.getTeamSkillAnalysis(teamA)).toBeNull();
     expect((await off()).status).toBe(200);
+  });
+
+  it("refuses on with the four other models alone, and takes it once the model that groups is there", async () => {
+    await groupSetting("");
+    expect((await get()).models).toMatchObject({ model: ready, jev: ready, embedding: ready, judge: ready, group: missing });
+    expect(await on()).toMatchObject(refused(["group"]));
+    await groupSetting(judgeSource);
+    expect((await on()).status).toBe(200);
+  });
+
+  it("shows the stop of the grouping under its own key", async () => {
+    stops.stopProvider("group", "skill_group", "quota_exhausted status=429", 1_000, 2_000);
+    expect((await get()).models.group).toEqual({ state: "stopped", stop: {
+      step: "skill_group", model: "split-model", reason: "quota_exhausted", problem: "quota", since: new Date(1_000).toISOString(), next_at: new Date(2_000).toISOString(),
+    } });
+    expect((await get()).models.judge).toEqual(ready);
   });
 
   it("keeps a team on when a model goes away, and refuses a new save of on", async () => {
@@ -330,9 +356,10 @@ describe("the task analysis switch of a team", () => {
     stops.stopProvider("embedding", "embed", "embedding_failed status=404 provider=embedding step=embed", 1_000, 2_000);
     stops.stopProvider("judge" as Provider, "skill_judge", "rate_limit status=429 provider=other step=skill_judge", 1_000, 2_000);
     stopJev(429);
+    stops.stopProvider("group", "skill_group", "level_refused status=400", 1_000, 2_000);
     const { models } = await get();
     expect(Object.fromEntries(Object.entries<any>(models).map(([name, m]) => [name, m.stop.problem]))).toEqual({
-      model: "quota", jev: "limited", embedding: "not_found", judge: "rate_limit",
+      model: "quota", jev: "limited", embedding: "not_found", judge: "rate_limit", group: "level_refused",
     });
   });
 

@@ -1624,6 +1624,17 @@ One setting for the whole instance: the model source and model with which the se
 
 A change of source, model or level gives each failed session of the search new tries. A new key of the source is used by the next call.
 
+### POST /v3/meta/skill-group/*
+
+One setting for the whole instance: the model source and model that decide which problems of a skill are the same problem. For each judged use with a problem, of a team that is on, at most one call is made; the first problem of a skill needs none. System Admin only (`403 permission_denied`). There is no switch for it: while no source is saved, the problems wait and no model is called. The paths, the fields of the answer, the test call and the errors are those of `skill-judge`, with these differences:
+
+| | `skill-group` |
+|---|---|
+| Start values | No source; the start model of `metadata_config_params.json`, `medium` |
+| Test call | An invented problem and a list of one |
+
+A problem that ended after 3 failed tries gets new tries when the source or the model changes. No route gives out the groups yet.
+
 ### POST /v3/meta/subscription-pool/*
 
 A Subscription Pool belongs to one team: one pool row (with `team_id`) per team and provider (`claude`, `codex`, `antigravity`), with its accounts. Every call except `settings/update` names the team (`team_id`, required). Rules:
@@ -1667,13 +1678,13 @@ View: `{ enabled, on_since, version, server_enabled, sessions, models }`. `on_si
 
 `sessions` is `{ done, waiting, failed }`, the sessions that the search has taken for the team, or `null` when the search does not run. `waiting` holds also the running sessions and those that the team is still owed from a time when it was off. `failed` sessions were not finished after their tries. A session that the search has not taken yet, or that was skipped for another reason, is in no number.
 
-`models` has the keys `model` (the model that splits, see `skill-split`), `jev`, `embedding` and `judge`, each `{ state, stop }`, where `stop` is `null` unless the state is `stopped`:
+`models` has the keys `model` (the model that splits, see `skill-split`), `jev`, `embedding`, `judge` and `group` (the model that groups problems, see `skill-group`), each `{ state, stop }`, where `stop` is `null` unless the state is `stopped`:
 
 | `state` | Meaning |
 |---|---|
 | `ready` | Configured and on |
 | `stopped` | A call to it failed. `stop` has the `step`, the `model` (model name), the `reason` (a fixed code), `problem`, `since` (ISO time of the first fault of this stop) and `next_at` (ISO time of the next test). `problem` is `auth`, `quota`, `rate_limit`, `limited` (a `429` of the decision or embedding provider, which does not say whether the credit is used or the calls are limited), `unreachable`, `level_refused`, `not_found`, or `null` when the reason names no fault. A config that turned itself off after `401` or `403` is also `stopped` |
-| `missing` | No config, or turned off by an admin. `model` and `judge` are `missing` while no source is saved for them, or the source is off or does not offer the chosen model |
+| `missing` | No config, or turned off by an admin. `model`, `judge` and `group` are `missing` while no source is saved for them, or the source is off or does not offer the chosen model |
 
 No answer holds a key, an address or the text of a provider error.
 

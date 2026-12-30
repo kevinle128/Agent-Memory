@@ -116,7 +116,7 @@ async function ifSupported<T>(read: () => T | Promise<T>, none: T): Promise<T> {
 }
 
 /** Finds the stored skill of each load of one team; each skill and version is read once in a request. */
-function resolver(core: SkillCore | undefined, teamId: string) {
+export function resolver(core: SkillCore | undefined, teamId: string) {
   const cache = new Map<string, Promise<unknown>>();
   const once = <T>(key: string, read: () => Promise<T>): Promise<T> => {
     let value = cache.get(key) as Promise<T> | undefined;

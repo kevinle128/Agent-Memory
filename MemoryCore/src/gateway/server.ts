@@ -89,6 +89,8 @@ import { currentModels, skillSuggestionSteps, type StepDeps } from "../skill-sug
 import { SkillSuggestionStore } from "../skill-suggestions/store.js";
 import type { SkillReader } from "../skill-suggestions/read.js";
 import { startSkillSuggestions, type SkillSuggestionWorker } from "../skill-suggestions/worker.js";
+import { groupProblem, startSkillGroup } from "../skill-judge/group-problem.js";
+import type { LinkRow } from "../skill-judge/group-store.js";
 import { skillJudge } from "../skill-judge/judge.js";
 import { startSkillJudge, type SkillJudgeWorker } from "../skill-judge/worker.js";
 import { answerRetiredCaptureRoute, DEVICE_HTTP_PREFIX, DeviceGateway, isRetiredCaptureRoute } from "../device-logins/gateway-glue.js";
@@ -146,7 +148,7 @@ import { makePersonaRegenerateRouteTable, type PersonaRegenerateDeps } from "./p
 import { makeLlmCallRouteTable } from "./llm-call-handlers.js";
 import { makeSessionHistoryRouteTable } from "./session-history-handlers.js";
 import type { SessionRawCallDeps } from "./session-history-raw-handlers.js";
-import { makeSkillLoadRouteTable } from "./skill-load-handlers.js";
+import { makeSkillLoadRouteTable, resolver } from "./skill-load-handlers.js";
 import { SYNCED_ORIGIN } from "../core/skill/types.js";
 import { makeSkillSyncRouteTable } from "./skill-sync-handlers.js";
 import { handleOffloadV2Route } from "../offload_server/router.js";
@@ -444,6 +446,7 @@ export class TdaiGateway {
   private deviceCaptureStore: DeviceCaptureStore | null = null;
   private skillSuggestions: SkillSuggestionWorker | null = null;
   private skillJudge: SkillJudgeWorker | null = null;
+  private skillGroup: SkillJudgeWorker<LinkRow> | null = null;
   /** What the session history routes read; set only while the search runs. */
   private skillReader: SkillReader | null = null;
   private analyticsChClientInstance: AnalyticsChClient | null | undefined = undefined; // undefined = not yet initialized
@@ -1182,6 +1185,25 @@ export class TdaiGateway {
       runtime: async () => (await this.ensureMetadataService(instanceId)).skillModelRuntime("skill_judge"),
       judge: skillJudge(judge),
     });
+    // The grouping reads the answers of the judge, so it runs only with it. Its own worker: a slow call holds only its step.
+    const group = {
+      capture: store,
+      team: steps.team,
+      resolver: async (teamId: string) => {
+        // The same skill core that a request of this instance gets.
+        const mode = this.storePool?.mode;
+        const core = mode === "tcvdb" || mode === "mongodb" ? await this.resolveSkillCoreForInstance(instanceId) : this.core.getSkillCore();
+        return resolver(core, teamId);
+      },
+      now: Date.now,
+      log: this.logger,
+    };
+    this.skillGroup = startSkillGroup(this.skillJudge !== null, {
+      ...group,
+      models: analysisModels,
+      runtime: async () => (await this.ensureMetadataService(instanceId)).skillModelRuntime("skill_group"),
+      judge: groupProblem(group),
+    });
     return capture;
   }
 
@@ -1352,8 +1374,10 @@ export class TdaiGateway {
     await worker("skill-suggestions", () => this.skillSuggestions?.stop());
     // A call in flight writes nothing after this: the next start counts it as one try.
     await worker("skill-judge", () => this.skillJudge?.stop());
+    await worker("skill-group", () => this.skillGroup?.stop());
     this.skillSuggestions = null;
     this.skillJudge = null;
+    this.skillGroup = null;
     this.skillReader = null;
     this.subscriptionPoolScheduler = null;
     this.webhookDeliveryWorker = null;
