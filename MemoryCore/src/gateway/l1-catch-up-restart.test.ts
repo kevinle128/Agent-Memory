@@ -102,6 +102,9 @@ const addMessage = (gateway: TdaiGateway, content: string, session = SESSION) =>
 const withoutWarmUp = (dir: string) =>
   writeFile(path.join(dir, "gateway.json"), JSON.stringify({ memory: { pipeline: { enableWarmup: false } } }));
 
+const extractionOff = (dir: string) =>
+  writeFile(path.join(dir, "gateway.json"), JSON.stringify({ memory: { pipeline: { enableWarmup: false }, extraction: { enabled: false } } }));
+
 /** An empty data folder, a local model and the environment of a Core that uses both. */
 async function prepare() {
   const dir = await mkdtemp(path.join(os.tmpdir(), "l1-catch-up-"));
@@ -177,6 +180,35 @@ describe("open extraction failure after a restart", () => {
     expect(model.mostRunning).toBe(1);
     const texts = (await memories()).items.map((item) => item.content).sort();
     expect(texts).toEqual(["The user owns a canoe.", "The user owns a kite."]);
+  });
+
+  it("does no extraction work when extraction is disabled", async () => {
+    const { dir, model } = await prepare();
+    const checkpointFile = path.join(dir, ".metadata", "checkpoint.json");
+    const first = await startCore(dir, model.baseUrl);
+    await addMessage(first, `I keep a blue kite named ${MARKER} in the shed.`);
+    await vi.waitFor(async () => {
+      const checkpoint = JSON.parse(await readFile(checkpointFile, "utf-8"));
+      expect(checkpoint.runner_states?.[SESSION]?.l1_failure).toBeTruthy();
+    }, { timeout: 30_000, interval: 100 });
+    // Keep a separate unread session and an existing memory whose scene timer has not run.
+    model.state.refusing = false;
+    for (let i = 0; i < 5; i++) await addMessage(first, `I keep a blue kite named ${MARKER} in the shed.`, "session-memory");
+    await vi.waitFor(async () => expect((await post(first, "/v2/atomic/query", OWNER)).data.total).toBe(1), { timeout: 10_000 });
+    await first.stop();
+
+    await extractionOff(dir);
+    model.state.refusing = false;
+    model.state.extractionCalls = 0;
+    const enqueue = vi.spyOn(LocalStateBackend.prototype, "enqueueTask");
+    cleanups.push(() => enqueue.mockRestore());
+    const { gateway } = await restart(dir, model.baseUrl);
+    await vi.advanceTimersByTimeAsync(60_000);
+    for (let i = 0; i < 5; i++) await addMessage(gateway, `I keep a canoe named ${LATER_MARKER} there.`, "session-unread");
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+
+    expect(model.state.extractionCalls).toBe(0);
+    expect(enqueue.mock.calls.filter(([task]) => ["L1", "L2", "L3", "flush"].includes(task.type))).toHaveLength(0);
   });
 });
 

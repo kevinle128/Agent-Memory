@@ -1704,20 +1704,22 @@ export class TdaiGateway {
       // Compose deps: V2RouterDeps fields + SkillRouterDeps fields. The
       // route table union of routeTable + makeSkillRouteTable() is what
       // tells the dispatcher which subset of fields each handler reads.
-      const personaDeps: Pick<PersonaRegenerateDeps, "runPersonaRegeneration" | "checkCreditAllowed"> = {
+      const personaDeps: PersonaRegenerateDeps = {
         checkCreditAllowed: async (instanceId) => {
           if (!this.quotaManager) return true;
           return (await this.quotaManager.checkCreditQuota(instanceId)).allowed;
         },
-        runPersonaRegeneration: async ({ instanceId, store, storage, context }) => {
+      };
+      if (this.config.memory.extraction.enabled) {
+        personaDeps.runPersonaRegeneration = async ({ instanceId, store, storage, context }) => {
           this.core.setInstanceId(instanceId);
           const { creditUsed } = await this.core.runL3WithStore(store, storage, context, this.buildCheckpointLock(instanceId));
           if (this.quotaManager) {
             const reportCredit = this.reportedCreditFor(creditUsed, "L3");
             if (reportCredit > 0) this.quotaManager.reportUsage(instanceId, 0, reportCredit, "L3").catch(() => {});
           }
-        },
-      };
+        };
+      }
       const rawCallDeps: SessionRawCallDeps = {
         getTeamLangfuse: async (instanceId, teamId) => (await this.ensureMetadataService(instanceId)).teamLangfuseConnection(teamId),
         getCaptureStore: () => this.deviceCaptureStore,
@@ -2248,6 +2250,10 @@ export class TdaiGateway {
       sendError(res, 400, "Missing required field: data");
       return;
     }
+    if (!this.config.memory.extraction.enabled) {
+      sendError(res, 503, "Memory extraction is off");
+      return;
+    }
 
     // Validate and normalize input (reuses seed CLI's validation layers 2-6)
     let input;
@@ -2571,21 +2577,27 @@ export class TdaiGateway {
     }
 
     // 1.5. Inject StatefulPipelineManager into Core (replaces legacy MemoryPipelineManager)
-    const { createStatefulPipelineManager } = await import("../utils/pipeline-factory.js");
     // Service mode: defaultInstanceId must NOT be "default"; all calls must provide explicit instanceId.
     // Standalone mode: uses configured instanceId or "default" as fallback.
     const instanceId = this.config.instanceId ?? (this.config.deployMode === "service" ? "__unset__" : "default");
-    const statefulManager = createStatefulPipelineManager(
-      this.config.memory,
-      this.stateBackend,
-      instanceId,
-      this.logger,
-    );
-    this.statefulPipelineManager = statefulManager;
-    // Attach to core — core.setStatefulPipelineManager will wire capture to use captureAtomic
-    if (typeof (this.core as any).setStatefulPipelineManager === "function") {
-      (this.core as any).setStatefulPipelineManager(statefulManager);
-      this.logger.info(`Core switched to StatefulPipelineManager (instance=${instanceId})`);
+    const extractionEnabled = this.config.memory.extraction.enabled;
+    let statefulManager: StatefulPipelineManager | null = null;
+    if (extractionEnabled) {
+      const { createStatefulPipelineManager } = await import("../utils/pipeline-factory.js");
+      statefulManager = createStatefulPipelineManager(
+        this.config.memory,
+        this.stateBackend,
+        instanceId,
+        this.logger,
+      );
+      this.statefulPipelineManager = statefulManager;
+      // Attach to core — core.setStatefulPipelineManager will wire capture to use captureAtomic
+      if (typeof (this.core as any).setStatefulPipelineManager === "function") {
+        (this.core as any).setStatefulPipelineManager(statefulManager);
+        this.logger.info(`Core switched to StatefulPipelineManager (instance=${instanceId})`);
+      }
+    } else {
+      this.logger.info("Memory extraction is off");
     }
 
     // 2. Start Timer Scanner (Scheme D: leaderless, scans sharded global ZSETs)
@@ -2612,10 +2624,12 @@ export class TdaiGateway {
       parkedClaimHeartbeatMs: this.config.worker.parkedClaimHeartbeatMs,
       lockRetryConcurrency: this.config.worker.lockRetryConcurrency,
       maxParkedTasks: this.config.worker.maxParkedTasks,
-      // L1 完成后推进 L2 timer（快路径：L1完成 → delay秒后触发L2）
-      onL1Complete: statefulManager.advanceL2TimerAfterL1.bind(statefulManager),
-      // L2 完成后设置 maxInterval 兜底 timer
-      onL2Complete: statefulManager.armL2MaxInterval.bind(statefulManager),
+      ...(statefulManager ? {
+        // L1 完成后推进 L2 timer（快路径：L1完成 → delay秒后触发L2）
+        onL1Complete: statefulManager.advanceL2TimerAfterL1.bind(statefulManager),
+        // L2 完成后设置 maxInterval 兜底 timer
+        onL2Complete: statefulManager.armL2MaxInterval.bind(statefulManager),
+      } : {}),
       // 与 skill worker 共享的节点级并发上限
       permitPool: this.workerPermitPool ?? undefined,
     }, this.logger);
@@ -2624,7 +2638,7 @@ export class TdaiGateway {
 
     // The retry timers of the local backend are gone after a restart. A remote backend keeps its timers.
     const { LocalStateBackend } = await import("../core/state/local-backend.js");
-    if (this.stateBackend instanceof LocalStateBackend) {
+    if (extractionEnabled && this.stateBackend instanceof LocalStateBackend) {
       const { L1CatchUp } = await import("../services/l1-catch-up.js");
       this.l1CatchUp = new L1CatchUp({
         backend: this.stateBackend,
@@ -3644,6 +3658,7 @@ export class TdaiGateway {
 
     return {
       async executeL1(task: TaskPayload, signal?: AbortSignal) {
+        if (!gateway.config.memory.extraction.enabled) return;
         const instanceId = typeof task.data?.instanceId === "string" ? task.data.instanceId : undefined;
         if (!instanceId) throw new Error(`L1 task ${task.id} missing instanceId`);
         const teamId = task.teamId ?? (typeof task.data?.teamId === "string" ? task.data.teamId : undefined);
@@ -3722,6 +3737,10 @@ export class TdaiGateway {
         }
       },
       async executeL2(task: TaskPayload, signal?: AbortSignal) {
+        if (!gateway.config.memory.extraction.enabled) {
+          (task as any)._l2Skipped = true;
+          return;
+        }
         const instanceId = typeof task.data?.instanceId === "string" ? task.data.instanceId : undefined;
         if (!instanceId) throw new Error(`L2 task ${task.id} missing instanceId`);
         const teamId = task.teamId ?? (typeof task.data?.teamId === "string" ? task.data.teamId : undefined);
@@ -3812,6 +3831,7 @@ export class TdaiGateway {
         }
       },
       async executeL3(task: TaskPayload, signal?: AbortSignal) {
+        if (!gateway.config.memory.extraction.enabled) return;
         const instanceId = typeof task.data?.instanceId === "string" ? task.data.instanceId : undefined;
         if (!instanceId) throw new Error(`L3 task ${task.id} missing instanceId`);
 
