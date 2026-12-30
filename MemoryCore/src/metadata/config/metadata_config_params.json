@@ -91,7 +91,7 @@
       "params": [
         {
           "param_name": "setting",
-          "param_value": "{\"enabled\":true,\"source_group_id\":\"\",\"model\":\"claude-sonnet-5-6\",\"thinking\":\"medium\"}",
+          "param_value": "{\"enabled\":true,\"source_group_id\":\"\",\"model\":\"claude-haiku-5-5\",\"thinking\":\"medium\"}",
           "description": "Source, model and thinking level that find which skill problems are the same",
           "allowed_scopes": ["global"]
         }

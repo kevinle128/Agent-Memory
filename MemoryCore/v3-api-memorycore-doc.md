@@ -1630,7 +1630,7 @@ One setting for the whole instance: the model source and model that decide which
 
 | | `skill-group` |
 |---|---|
-| Start values | No source; the start model of `metadata_config_params.json`, `medium` |
+| Start values | `claude-haiku-5-5`, `medium` |
 | Test call | An invented problem and a list of one |
 
 A problem that ended after 3 failed tries gets new tries when the source or the model changes. No route gives out the groups yet.
