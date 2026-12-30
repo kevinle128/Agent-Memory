@@ -18,6 +18,9 @@ memory:
   # Team work-memory prompts for L1-L3 (facts, tasks, methods, artifacts) instead of
   # personal-assistant prompts. L2/L3 are shared by every user of an agent in a team.
   promptMode: code
+  # Disable memory extraction to reduce model cost. L0 capture and memory recall stay available.
+  extraction:
+    enabled: false
   storeBackend: sqlite
   embedding:
     provider: none
