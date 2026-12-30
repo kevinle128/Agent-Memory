@@ -2742,6 +2742,7 @@ export const enUS = {
   'sessionHistory.judgement.item': 'Item {{key}}',
   'sessionHistory.judgement.model': 'Model that judged',
   'sessionHistory.judgement.lastModel': 'Model of the last try',
+  'sessionHistory.judgement.source': 'source: {{source}}',
   'sessionHistory.judgement.level': 'thinking level: {{level}}',
   'sessionHistory.judgement.act.admin': 'An admin must act.',
   'sessionHistory.judgement.act.self': 'It goes on by itself.',

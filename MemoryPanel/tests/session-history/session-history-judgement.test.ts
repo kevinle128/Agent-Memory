@@ -128,6 +128,25 @@ describe('a judged use', () => {
     expect(judgementItem(load({ judgement: waiting(null) }), 0, t)!.judgedBy).toBeUndefined();
   });
 
+  describe('the name of the source', () => {
+    const line = (j: SkillJudgement) => judgementItem(load({ judgement: j }), 0, t)!.judgedBy!.text;
+    const source = 'sessionHistory.judgement.source|source=example-source';
+    const level = 'sessionHistory.judgement.level|level=skillJudge.level.high';
+
+    it('stands between the model and the thinking level', () => {
+      expect(line(judgement({ source_name: 'example-source' }))).toBe(`example-model · ${source} · ${level}`);
+    });
+
+    it.each([null, undefined, ''])('is left out when it is %j', (source_name) => {
+      expect(line(judgement({ source_name }))).toBe(`example-model · ${level}`);
+    });
+
+    it('is also on the last try of a stopped use', () => {
+      const j = waiting('timeout', { status: 'stopped', source_name: 'example-source', model: 'example-model', thinking: 'high' });
+      expect(line(j)).toBe(`example-model · ${source} · ${level}`);
+    });
+  });
+
   it('shows a general text for a word it does not know, and never the word', () => {
     const general = (name: string) => `sessionHistory.judgement.${name}`;
     const odd: Array<[SkillJudgement, string[]]> = [
@@ -206,6 +225,12 @@ describe('the section of the skill tab', () => {
     );
   };
 
+  it('shows a source name with special characters as text', () => {
+    const html = markup([load({ judgement: judgement({ source_name: '<b>a</b> & "b"' }) })], rows());
+    expect(html).toContain('source=&lt;b&gt;a&lt;/b&gt; &amp; &quot;b&quot;');
+    expect(html).not.toContain('<b>a</b>');
+  });
+
   it('links the load and each evidence item for the owner of the agent', () => {
     const html = markup([load()], rows(() => {}));
     expect(html).toContain('chat-link');
@@ -248,7 +273,7 @@ describe('the texts', () => {
       'network', 'aborted', 'context_too_long', 'unknown', 'empty_reply', 'unparseable', 'bad_field', 'cut', 'refusal', 'core_stopped',
       'internal_error', 'team_switch_unread', 'other'].map((r) => `sessionHistory.judgement.reason.${r}`),
     ...['admin', 'self'].map((a) => `sessionHistory.judgement.act.${a}`),
-    ...['name', 'notYet', 'stoppedText', 'otherState', 'otherAnswer', 'opened', 'openedName', 'taskName', 'task', 'noTask', 'evidence', 'item', 'model', 'lastModel', 'level']
+    ...['name', 'notYet', 'stoppedText', 'otherState', 'otherAnswer', 'opened', 'openedName', 'taskName', 'task', 'noTask', 'evidence', 'item', 'model', 'lastModel', 'source', 'level']
       .map((k) => `sessionHistory.judgement.${k}`),
   ];
 

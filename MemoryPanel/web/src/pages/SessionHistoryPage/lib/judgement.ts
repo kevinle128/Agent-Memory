@@ -108,7 +108,13 @@ export function judgementItem(load: SkillLoad, index: number, t: Translate): Res
     },
   ];
   const rating = judgementRatingId(load);
-  const model = [j.model, j.thinking && t('sessionHistory.judgement.level', { level: levelText(t, j.thinking) })].filter(Boolean).join(' · ');
+  const model = [
+    j.model,
+    j.source_name && t('sessionHistory.judgement.source', { source: j.source_name }),
+    j.thinking && t('sessionHistory.judgement.level', { level: levelText(t, j.thinking) }),
+  ]
+    .filter(Boolean)
+    .join(' · ');
   const item: ResultItem = {
     id: `load:${index}:${j.judged_at ?? j.status}`,
     kind: 'skill',

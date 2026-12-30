@@ -407,6 +407,7 @@ interface JudgedRow {
   goal?: string | null;
   follow?: string | null;
   model?: string | null;
+  source?: string | null;
   note?: string | null;
   evidence?: unknown[];
   teamId?: string;
@@ -433,11 +434,12 @@ function judge(userId: string, sessionId: string, at: { deviceId: string; stream
   const judged = (row.status ?? "judged") === "judged";
   db.prepare(`INSERT INTO skill_use_judgements (team_id, user_id, session_id, device_id, stream_id, turn_id, item_key, task_id, digest, status, reason,
       goal, follow, note, evidence, source_name, model, thinking, prompt_version, judged_at, tokens_in, tokens_out, replaced_at, next_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'digest', ?, ?, ?, ?, ?, ?, 'Invented source', ?, 'medium', 'prompt-1', ?, 100, 10, ?, 0)`)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'digest', ?, ?, ?, ?, ?, ?, ?, ?, 'medium', 'prompt-1', ?, 100, 10, ?, 0)`)
     .run(
       row.teamId ?? "team-1", userId, sessionId, at.deviceId, at.streamId, at.turnId, itemKey, taskId, row.status ?? "judged", row.reason ?? "",
       row.goal === undefined ? (judged ? "yes" : null) : row.goal, row.follow === undefined ? (judged ? "full" : null) : row.follow,
       row.note === undefined ? (judged ? `note of ${userId}` : null) : row.note, row.evidence ? JSON.stringify(row.evidence) : null,
+      row.source === undefined ? "Invented source" : row.source,
       row.model === undefined ? "model-a" : row.model, judged ? T0 + 5000 : null, row.replaced ? T0 + 6000 : null,
     );
 }
@@ -475,11 +477,22 @@ describe("the judgement on a load", () => {
     expect(data.loads[0].judgement).toEqual({
       status: "judged", reason: null, task_label: "Release 0.12", goal: "no", follow: "broken", note: "note of ana",
       problem: { step: { id: "S4", line: "Build the image" }, text: "no such command" }, correction: "k-2",
-      evidence: [{ item_key: "k-1", message_id: null }], model: "model-a", thinking: "medium", prompt_version: "prompt-1", judged_at: new Date(T0 + 5000).toISOString(),
+      evidence: [{ item_key: "k-1", message_id: null }], source_name: "Invented source", model: "model-a", thinking: "medium", prompt_version: "prompt-1", judged_at: new Date(T0 + 5000).toISOString(),
     });
     expect(data.loads.map((l: any) => l.message_id)).toEqual([first(at, at.sessionId), first(at, at.sessionId)]);
     expect(data.loads[1]).not.toHaveProperty("judgement");
-    expect(JSON.stringify(data)).not.toMatch(/Invented source|tokens|digest/);
+    expect(JSON.stringify(data)).not.toMatch(/tokens|digest|base_url|api_key|source_id/);
+  });
+
+  it("gives the name of the source of a stopped use, and none of a waiting use or without a stored name", async () => {
+    const of = async (row: JudgedRow) => {
+      const at = use("ana", {}, row);
+      return (await session("admin", "ana", at.sessionId)).data.loads[0].judgement.source_name;
+    };
+    expect(await of({ status: "stopped", reason: "timeout" })).toBe("Invented source");
+    expect(await of({ status: "waiting" })).toBeNull();
+    expect(await of({ source: null })).toBeNull();
+    expect(await of({ source: "" })).toBeNull();
   });
 
   it("gives the first message of the turn of a cited item, whatever the order of the stored messages", async () => {
@@ -516,10 +529,10 @@ describe("the judgement on a load", () => {
   it("gives a member the notes of their own uses only", async () => {
     const { key, v1 } = await teamSkill();
     use("ana", { sha256: v1 });
-    use("ben", { sha256: v1 });
+    use("ben", { sha256: v1 }, { source: "Source of ben" });
     const mine = (await ofSkill("ana", key)).data;
-    expect(mine.loads.map((l: any) => l.judgement.note)).toEqual(["note of ana"]);
-    expect(JSON.stringify(mine)).not.toContain("note of ben");
+    expect(mine.loads.map((l: any) => [l.judgement.note, l.judgement.source_name])).toEqual([["note of ana", "Invented source"]]);
+    expect(JSON.stringify(mine)).not.toMatch(/note of ben|Source of ben/);
     expect(mine.score).toMatchObject({ full: 2 });
   });
 });
