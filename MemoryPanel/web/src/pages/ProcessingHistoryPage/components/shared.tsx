@@ -98,21 +98,25 @@ export function FeedbackBar(props: {
   const up = props.entries.filter((e) => e.rating === 'up').length;
   const down = props.entries.filter((e) => e.rating === 'down').length;
   const others = props.entries.filter((e) => e.user_id !== props.userId && e.note);
-  const click = (rating: FeedbackRating) => props.onSet(mine?.rating === rating ? null : rating, note);
+  const click = (rating: FeedbackRating) => {
+    if (!props.busy) props.onSet(mine?.rating === rating ? null : rating, note);
+  };
+  // Not `disabled`: the browser would move the keyboard focus to the page.
+  const ratingState = { 'aria-disabled': props.busy || undefined, className: props.busy ? 'is-disabled' : undefined };
 
   return (
     <div className="_ph-feedback">
       <div className="_ph-feedback-row">
         <Button
           type={mine?.rating === 'up' ? 'primary' : 'weak'}
-          disabled={props.busy}
+          {...ratingState}
           onClick={() => click('up')}
         >
           👍 {props.upLabel}
         </Button>
         <Button
           type={mine?.rating === 'down' ? 'primary' : 'weak'}
-          disabled={props.busy}
+          {...ratingState}
           onClick={() => click('down')}
         >
           👎 {props.downLabel}

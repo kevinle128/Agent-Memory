@@ -40,6 +40,7 @@ function unfinishedText(status: 'waiting' | 'failed', reason: string, provider: 
   if (status === 'failed') return t('sessionHistory.task.failed', { code: reason || '—' });
   if (reason === 'provider_quota' && provider) return t('sessionHistory.task.quota', { provider: providerName(provider, t) });
   if (reason === 'provider_missing' && provider) return t('sessionHistory.task.missing', { provider: providerName(provider, t) });
+  if (reason === 'team_switch_unread') return t('sessionHistory.task.teamUnread');
   return reason ? t('sessionHistory.task.retry', { code: reason }) : t('sessionHistory.task.waiting');
 }
 
@@ -173,6 +174,7 @@ function noTaskNote(skills: SkillSuggestions, firstTs: string | undefined, t: Tr
   if (!skills.tools.length) return t('sessionHistory.task.none.notCaptured');
   if (!run) return t('sessionHistory.task.none.notProcessed');
   if (run.status === 'done') return t('sessionHistory.task.none.done');
+  if (run.status === 'skipped' && run.reason === 'team_off') return t('sessionHistory.task.none.teamOff');
   if (run.status === 'skipped') return t('sessionHistory.task.none.skipped', { code: run.reason || '—' });
   if (run.status === 'failed') return unfinishedText('failed', run.reason, run.provider, t);
   return unfinishedText('waiting', run.reason, run.provider, t);
@@ -184,10 +186,11 @@ function earlierSplitNote(skills: SkillSuggestions, t: Translate): string {
   const at = tasks[0]?.steps.find((s) => s.step === 1)?.at;
   const time = at ? formatSaigon(Date.parse(at)) : '—';
   if (run?.status === 'failed') return t('sessionHistory.task.earlier.failed', { code: run.reason || '—', time });
-  const why =
-    run && (run.reason === 'provider_quota' || run.reason === 'provider_missing')
-      ? unfinishedText('waiting', run.reason, run.provider, t)
-      : '';
+  let why = '';
+  if (run?.reason === 'team_off') why = t('sessionHistory.task.earlier.teamOff');
+  else if (run && ['provider_quota', 'provider_missing', 'team_switch_unread'].includes(run.reason)) {
+    why = unfinishedText('waiting', run.reason, run.provider, t);
+  }
   return `${t('sessionHistory.task.earlier.waiting', { time })}${why && ` ${why}`}`;
 }
 

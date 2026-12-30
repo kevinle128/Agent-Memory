@@ -37,14 +37,19 @@ export function ResultRow({ item, rows, showKind }: { item: ResultItem; rows: Ro
   const open = rows.open.has(item.id);
   const mine = open ? rows.myRating(item) : null;
   const links = open ? rows.links(item) : [];
+  const busy = rows.ratingBusy(item);
 
   const rateButton = (rating: FeedbackRating, label: string) => (
     <Button
       type={mine === rating ? 'primary' : 'weak'}
       aria-pressed={mine === rating}
-      disabled={rows.ratingBusy(item)}
+      // Not `disabled`: the browser would move the keyboard focus to the page.
+      aria-disabled={busy || undefined}
+      className={busy ? 'is-disabled' : undefined}
       // A second click removes the rating.
-      onClick={() => rows.rate(item, mine === rating ? null : rating)}
+      onClick={() => {
+        if (!busy) rows.rate(item, mine === rating ? null : rating);
+      }}
     >
       {label}
     </Button>
