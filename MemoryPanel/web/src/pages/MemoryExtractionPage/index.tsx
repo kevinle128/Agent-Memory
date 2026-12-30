@@ -22,10 +22,13 @@ export function MemoryExtractionPage() {
   const saved = state.teamId === activeTeamId ? state.saved : null;
   if (!saved) return <div className="_me-page"><StatusTip status={state.loadFailed ? 'error' : 'loading'} errorText={t('memoryExtraction.loadFailed')} onRetry={() => void store.load(activeTeamId)} retryText={t('memoryExtraction.retry')} /></div>;
   const view = viewOf(state);
+  const statusText = view.status === 'some'
+    ? t(view.savedCount === 1 ? 'memoryExtraction.status.someOne' : 'memoryExtraction.status.someMany', { count: view.savedCount })
+    : t(`memoryExtraction.status.${view.status}`);
   return <main className="_me-page">
     <div className="_me-title"><h2>{t('memoryExtraction.title', { team: activeTeam?.name ?? '' })}</h2><p className="_me-mut">{t('memoryExtraction.sub')}</p></div>
-    <div className="_me-card"><section className="_me-sec"><div className="_me-row"><h3>{t('memoryExtraction.forWho')}</h3><span className={`_me-tag _is-${view.status}`}>{t(`memoryExtraction.status.${view.status}`)}</span></div>
-      <p className="_me-mut _me-small">{saved.mode === 'off' ? t('memoryExtraction.offLine') : t('memoryExtraction.onLine')}</p>
+    <div className="_me-card"><section className="_me-sec"><div className="_me-row"><h3>{t('memoryExtraction.forWho')}</h3><span className={`_me-tag _is-${view.status}`}>{statusText}</span></div>
+      <p className="_me-mut _me-small">{t(view.line)}</p>
       {view.serverOff && <div className="_me-box _is-warn">{t('memoryExtraction.serverOff')}</div>}
       <fieldset className="_me-options"><legend className="_me-small _me-mut">{t('memoryExtraction.choose')}</legend>{(['off', 'some', 'all'] as const).map((mode) => <label className="_me-option" key={mode}><input type="radio" checked={state.mode === mode} disabled={view.serverOff && mode !== 'off'} onChange={() => store.setMode(mode)} /><span><b>{t(`memoryExtraction.mode.${mode}`)}</b><span className="_me-mut _me-small">{t(`memoryExtraction.mode.${mode}Desc`)}</span></span></label>)}</fieldset>
       {state.mode === 'some' && <div className="_me-people"><header><input type="search" value={state.search} disabled={view.serverOff} onChange={(e) => store.setSearch(e.target.value)} placeholder={t('memoryExtraction.search')} /><span className="_me-small">{t('memoryExtraction.count', { selected: state.selected.length, total: state.members.length })}</span><button type="button" disabled={view.serverOff} onClick={() => store.clearUsers()}>{t('memoryExtraction.clear')}</button></header><ul>{view.visible.map((member) => <li key={member.user_id}><label><input type="checkbox" checked={state.selected.includes(member.user_id)} disabled={view.serverOff} onChange={(e) => store.toggleUser(member.user_id, e.target.checked)} />{member.username ?? member.user_id}<span className="_me-mut">{member.user_id}</span></label></li>)}</ul></div>}

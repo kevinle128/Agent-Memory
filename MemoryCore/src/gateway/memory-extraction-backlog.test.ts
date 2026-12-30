@@ -174,10 +174,19 @@ describe("memory extraction backlog filtering", () => {
     );
     await expect(t.runner({ sessionKey: "session" })).rejects.toMatchObject({ name: "L1ExtractionFailedError", reason: "exception" });
     expect(prompts).toEqual([]);
+    const checkpoint = new CheckpointManager(t.dir, { info() {}, warn() {}, error() {}, debug() {} });
+    const failed = checkpoint.getRunnerState(await checkpoint.read(), "session");
+    expect(failed.last_l1_cursor).toBe(0);
+    expect(failed.l1_replay_guard).toEqual([]);
+    expect(failed.l1_failure).toMatchObject({ group_key: "", failure_class: "transient", reason: "exception: metadata unavailable", det_attempts: 0, transient_streak: 1 });
     settingFails = false;
     await t.runner({ sessionKey: "session" });
     expect(prompts).toHaveLength(1);
     expect(prompts[0]).toContain("metadata enabled chat");
+    const recovered = checkpoint.getRunnerState(await checkpoint.read(), "session");
+    expect(recovered.last_l1_cursor).toBe(START);
+    expect(recovered.l1_replay_guard).toEqual([]);
+    expect(recovered.l1_failure).toBeNull();
   });
 
   it("keeps an off prefix out of a retry after the model fails", async () => {
@@ -197,11 +206,20 @@ describe("memory extraction backlog filtering", () => {
     expect(prompts).toHaveLength(1);
     expect(prompts[0]).toContain("failure enabled chat");
     expect(prompts[0]).not.toContain("failure off chat");
+    const checkpoint = new CheckpointManager(t.dir, { info() {}, warn() {}, error() {}, debug() {} });
+    const failed = checkpoint.getRunnerState(await checkpoint.read(), "session");
+    expect(failed.last_l1_cursor).toBe(START + 49);
+    expect(failed.l1_replay_guard).toEqual([]);
+    expect(failed.l1_failure).toMatchObject({ group_key: "failure-on", failure_class: "transient", reason: "llm_error: model unavailable", det_attempts: 0, transient_streak: 1 });
     modelFails = false;
     await t.runner({ sessionKey: "session" });
     expect(prompts).toHaveLength(2);
     expect(prompts[1]).toContain("failure enabled chat");
     expect(prompts[1]).not.toContain("failure off chat");
+    const recovered = checkpoint.getRunnerState(await checkpoint.read(), "session");
+    expect(recovered.last_l1_cursor).toBe(START + 50);
+    expect(recovered.l1_replay_guard).toEqual([]);
+    expect(recovered.l1_failure).toBeNull();
   });
 
   it("uses the new state at its boundary and keeps earlier chats of a former member", async () => {

@@ -68,5 +68,7 @@ export function viewOf(state: MemoryExtractionState) {
   const changed = !!state.saved && (state.mode !== state.saved.mode || state.mode === 'some' && [...state.selected].sort().join() !== [...savedUsers].sort().join());
   const visible = state.members.filter((m) => `${m.username ?? ''} ${m.user_id}`.toLowerCase().includes(state.search.toLowerCase()));
   const serverOff = !!state.saved && !state.saved.server_enabled;
-  return { changed, visible, empty: state.mode === 'some' && state.selected.length === 0, serverOff, status: serverOff || state.mode === 'off' ? 'off' as const : state.mode === 'all' ? 'all' as const : 'some' as const };
+  const savedMode = state.saved?.mode ?? 'off';
+  const status = serverOff || savedMode === 'off' ? 'off' as const : savedMode === 'all' ? 'all' as const : 'some' as const;
+  return { changed, visible, empty: state.mode === 'some' && state.selected.length === 0, serverOff, savedCount: state.saved?.user_ids.length ?? 0, status, line: status === 'off' ? 'memoryExtraction.offLine' as const : 'memoryExtraction.onLine' as const };
 }
