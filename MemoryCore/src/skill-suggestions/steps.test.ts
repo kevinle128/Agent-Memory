@@ -121,14 +121,14 @@ describe("the first three steps", () => {
     const h = running(model);
     await h.turns([["fix the failing build", 10]]);
     const waits = (step: string, ms: number) =>
-      expect(h.state("sess-ag1")).toMatchObject({ status: "waiting", tries: 0, reason: `provider_quota status=429 provider=openai step=${step}`, next_at: h.clock.now + ms });
+      expect(h.state("sess-ag1")).toMatchObject({ status: "waiting", tries: 0, reason: `provider_quota kind=rate_limit status=429 provider=openai step=${step}`, next_at: h.clock.now + ms });
     for (let i = 0; i < 6; i++) {
       await h.due();
       waits("split", 600_000);
     }
     await h.due();
     waits("summary", 900_000);
-    expect(records(h.tasks()[0]!)[2]).toEqual([3, "waiting", "provider_quota status=429 provider=openai step=summary"]);
+    expect(records(h.tasks()[0]!)[2]).toEqual([3, "waiting", "provider_quota kind=rate_limit status=429 provider=openai step=summary"]);
     await h.due();
     expect(h.state("sess-ag1")).toMatchObject({ status: "done", tries: 0, reason: "" });
     expect(records(h.tasks()[0]!)).toEqual([[1, "passed", ""], [2, "passed", ""], [3, "passed", ""], [4, "stopped", "no_similar_task"]]);

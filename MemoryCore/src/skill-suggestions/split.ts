@@ -253,13 +253,17 @@ function better(a: Checked, b: Checked): boolean {
 /** The split prompt with the split skill. An empty skill leaves the prompt, and so its version, as they are. */
 export const splitPrompt = (): string => (SPLIT_SKILL ? `${SPLIT_PROMPT}\n${SPLIT_SKILL}` : SPLIT_PROMPT);
 
+/** The system text of the first ask about one window. */
+export const splitWindowPrompt = (): string =>
+  `${splitPrompt()}\n\nReturn only JSON. The history may be a window of a longer session. Assign only the item ids shown in this window.\n`;
+
 /** The best of up to three answers about one window. An answer that fails its checks is asked again with its errors. */
 async function splitWindow(model: Model, lines: readonly Line[], body: string, current: () => boolean): Promise<Checked | null> {
   let best: Checked | undefined;
   let feedback: string[] = [];
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
     if (!current()) return null;
-    let prompt = `${splitPrompt()}\n\nReturn only JSON. The history may be a window of a longer session. Assign only the item ids shown in this window.\n`;
+    let prompt = splitWindowPrompt();
     if (feedback.length) prompt += `Previous response errors to fix:\n${feedback.slice(0, 20).join("\n")}`;
     const answer = await ask(model, "split", { systemPrompt: prompt, prompt: body, timeoutMs: SPLIT_TIMEOUT_MS });
     let reply: Record<string, unknown>;

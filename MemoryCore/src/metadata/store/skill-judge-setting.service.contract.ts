@@ -6,6 +6,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type * as http from "node:http";
 import type { IMetadataStore } from "./interface.js";
 import { MetadataService } from "../service/metadata-service.js";
+import { SKILL_MODEL_STEPS } from "../../skill-judge/model-steps.js";
 import { ConfigParamService } from "../service/config-param-service.js";
 import { loadDefaultRegistry } from "../config/param-registry.js";
 import { handleV3MetaRoute } from "../router/v3-meta-router.js";
@@ -15,11 +16,17 @@ const AGENTS: SupportedAgent[] = [{ agent_source: "claude-code", protocol: "anth
 const KEY = "sk-provider-secret-1234";
 const BASE = "https://api.example.test";
 const ANSWER = "PROVIDER-SAID-THIS";
-/** What differs between the two settings: the route, the default, and whether it has a switch of its own. */
+/** An answer that the test of each step accepts. */
+const RIGHT = {
+  skill_judge: JSON.stringify({ goal: "yes", follow: "full", note: "Every step was done.", evidence: ["t1"] }),
+  skill_split: JSON.stringify({ tasks: [{ label: "a", segments: ["t1-t6"], parent_task: "", status: "done", pattern: "execution", work_kind: "work" }] }),
+};
+/** What differs between the two settings: the route and the start model. */
 const SETTINGS = [
-  { name: "skill_judge", path: "skill-judge", on: false, level: "high", toggles: true },
-  { name: "skill_split", path: "skill-split", on: true, level: "medium", toggles: false },
+  { name: "skill_judge", path: "skill-judge", start: "claude-sonnet-5-6", stop: "judge" },
+  { name: "skill_split", path: "skill-split", start: "claude-haiku-5-5", stop: "model" },
 ] as const;
+const LEVEL = "medium";
 const ANTHROPIC_LEVELS = ["default", "low", "medium", "high", "xhigh", "max"];
 const OPENAI_LEVELS = ["default", "low", "medium", "high", "xhigh"];
 
@@ -34,7 +41,12 @@ interface Call {
   body: any;
 }
 
-const ok = (): Response => Response.json({ stop_reason: "end_turn", content: [{ type: "text", text: "OK" }] });
+/** A reply of the format that the address of the call asks for. */
+const reply = (url: string, text: string): Response => {
+  if (url.endsWith("/chat/completions")) return Response.json({ choices: [{ message: { content: text }, finish_reason: "stop" }] });
+  if (url.endsWith("/responses")) return Response.json({ status: "completed", output: [{ type: "message", content: [{ type: "output_text", text }] }] });
+  return Response.json({ stop_reason: "end_turn", content: [{ type: "text", text }] });
+};
 
 function model(id: string, over: Partial<SourceModelEntry> = {}): SourceModelEntry {
   return { id, display_name: id, enabled: true, available: true, first_seen_at: "2026-01-01T00:00:00.000Z", last_seen_at: "2026-01-01T00:00:00.000Z", ...over };
@@ -46,8 +58,9 @@ export function runSkillJudgeSettingContract(
   closeStore: (store: IMetadataStore) => Promise<void>,
   logLines: () => string[] = () => [],
 ): void {
-  describe.each(SETTINGS)(`$name setting: ${backend}`, ({ name, path: route, on, level, toggles }) => {
-    const DEFAULT = { configured: false, enabled: on, source_group_id: "", source_name: null, model: "claude-haiku-5-5", thinking: level, problem: null };
+  describe.each(SETTINGS)(`$name setting: ${backend}`, ({ name, path: route, start, stop: stopKey }) => {
+    const DEFAULT = { configured: false, source_group_id: "", source_name: null, model: start, thinking: LEVEL, problem: null };
+    const ok = (call: Call) => reply(call.url, RIGHT[name]);
     const [other] = SETTINGS.filter((s) => s.name !== name);
     let store: IMetadataStore;
     let svc: MetadataService;
@@ -118,9 +131,8 @@ export function runSkillJudgeSettingContract(
     }
 
     const get = async () => (await post("get", keys.admin, {})).body.data;
-    const toggle = (enabled: boolean) => post("toggle", keys.admin, { enabled });
     const update = (source_group_id: string, over: Record<string, string> = {}) =>
-      post("update", keys.admin, { source_group_id, model: "model-a", thinking: "high", ...over });
+      post("update", keys.admin, { source_group_id, model: "model-a", ...over });
 
     async function source(name: string, over: Record<string, unknown> = {}): Promise<string> {
       const row = await store.createInstanceUpstreamGroup({
@@ -146,12 +158,10 @@ export function runSkillJudgeSettingContract(
     const storedValue = async () => (await store.getConfigParam("global", null, name, "setting"))?.param_value;
     const storeValue = (param_value: string) =>
       store.upsertConfigParam({ scope: "global", user_id: null, module: name, param_name: "setting", param_value, description: "d" });
-    /** Puts the switch of a setting that has one on; a setting without one is on from the start. */
-    const switchOn = async () => void (toggles && (await toggle(true)));
 
     it("refuses no key, a member and a team admin on all its routes", async () => {
       const group = await source("api-a");
-      const routes = [["get", {}], ["update", { source_group_id: group, model: "model-a", thinking: "high" }], ...(toggles ? [["toggle", { enabled: true }] as const] : [])] as const;
+      const routes = [["get", {}], ["update", { source_group_id: group, model: "model-a" }]] as const;
       for (const [path, body] of routes) {
         expect((await post(path, null, body)).status).toBe(401);
         expect((await post(path, keys.member, body)).status).toBe(403);
@@ -163,7 +173,7 @@ export function runSkillJudgeSettingContract(
 
     it("answers the default while nothing was saved", async () => {
       expect(await get()).toEqual({ ...DEFAULT, levels: {} });
-      expect(await svc.skillModelReadiness(name)).toEqual({ state: "missing", model: "claude-haiku-5-5" });
+      expect(await svc.skillModelReadiness(name)).toEqual({ state: "missing", model: start });
       expect(await svc.skillModelRuntime(name)).toBeNull();
     });
 
@@ -171,39 +181,94 @@ export function runSkillJudgeSettingContract(
       await source("api-a");
       expect(await storedValue()).toBeUndefined();
       const registry = loadDefaultRegistry();
-      const start = () => new ConfigParamService(store, registry).initDefaults(registry);
-      await start();
-      expect(JSON.parse((await storedValue())!)).toEqual({ enabled: on, source_group_id: "", model: "claude-haiku-5-5", thinking: level });
+      const init = () => new ConfigParamService(store, registry).initDefaults(registry);
+      await init();
+      expect(JSON.parse((await storedValue())!)).toMatchObject({ source_group_id: "", model: start, thinking: LEVEL });
       await storeValue(JSON.stringify({ enabled: true, source_group_id: "g-1", model: "m", thinking: "low" }));
-      await start();
+      await init();
       expect(JSON.parse((await storedValue())!).source_group_id).toBe("g-1");
     });
 
-    it.each(["{", "null", "[]", '"text"', '{"enabled":"yes"}'])("treats the unreadable stored value %s as not configured", async (value) => {
-      await storeValue(value);
+    it("answers the start values while no source was saved, whatever the stored row holds, and leaves the row", async () => {
+      const row = name === "skill_judge"
+        ? '{"enabled":false,"source_group_id":"","model":"claude-haiku-5-5","thinking":"high"}'
+        : '{"enabled":true,"source_group_id":"","model":"claude-haiku-5-5","thinking":"medium"}';
+      await storeValue(row);
+      const registry = loadDefaultRegistry();
+      await new ConfigParamService(store, registry).initDefaults(registry);
+      expect(await storedValue()).toBe(row);
       expect(await get()).toEqual({ ...DEFAULT, levels: {} });
-      expect(await svc.skillModelReadiness(name)).toEqual({ state: "missing", model: "claude-haiku-5-5" });
-      if (toggles) expect((await toggle(true)).body.message).toContain("SKILL_JUDGE_NOT_CONFIGURED");
+      expect(await svc.skillModelReadiness(name)).toEqual({ state: "missing", model: start });
+      const group = await source("api-a");
+      expect((await update(group)).status).toBe(200);
+      expect(JSON.parse((await storedValue())!)).toEqual({ enabled: true, source_group_id: group, model: "model-a", thinking: LEVEL });
+      expect(await svc.skillModelReadiness(name)).toEqual({ state: "ready", model: "model-a" });
     });
 
-    it("saves with exactly one test call and leaves the switch as it is", async () => {
+    it.each(["{", "null", "[]", '"text"', '{"model":"m"}'])("treats the unreadable stored value %s as not configured", async (value) => {
+      await storeValue(value);
+      expect(await get()).toEqual({ ...DEFAULT, levels: {} });
+      expect(await svc.skillModelReadiness(name)).toEqual({ state: "missing", model: start });
+    });
+
+    it("saves with exactly one test call of the step, with no text of a session", async () => {
       const group = await source("api-a");
       const limit = vi.spyOn(AbortSignal, "timeout");
-      const res = await update(group, { thinking: "xhigh" });
+      const res = await update(group);
       expect(limit).toHaveBeenCalledWith(45_000);
       limit.mockRestore();
       expect(res.status).toBe(200);
       expect(res.body.data).toEqual({
-        configured: true, enabled: on, source_group_id: group, source_name: "api-a", model: "model-a", thinking: "xhigh",
+        configured: true, source_group_id: group, source_name: "api-a", model: "model-a", thinking: LEVEL,
         problem: null, levels: { [group]: ANTHROPIC_LEVELS },
       });
       expect(calls).toHaveLength(1);
       expect(calls[0]!.url).toBe(`${BASE}/v1/messages`);
-      expect(calls[0]!.body).toMatchObject({ model: "model-a", output_config: { effort: "xhigh" }, messages: [{ role: "user", content: "answer OK" }] });
+      const test = SKILL_MODEL_STEPS[name].test();
+      expect(calls[0]!.body).toMatchObject({ model: "model-a", output_config: { effort: LEVEL }, system: test.system, messages: [{ role: "user", content: test.user }] });
       expect(await get()).toEqual(res.body.data);
-      await switchOn();
-      expect((await update(group)).body.data.enabled).toBe(true);
+      expect(JSON.parse((await storedValue())!)).toEqual({ enabled: true, source_group_id: group, model: "model-a", thinking: LEVEL });
+    });
+
+    it.each(["anthropic-messages", "openai-chat", "openai-responses"])("asks a source of the format %s and saves its readable answer", async (format) => {
+      const group = await source("api-a", { source_formats: [format], source_models: [model("invented-model")] });
+      expect((await update(group, { model: "invented-model" })).body.data).toMatchObject({ model: "invented-model", thinking: LEVEL });
+      expect(calls).toHaveLength(1);
+    });
+
+    it.each(["OK", ANSWER, "{}", '{"tasks":[]}'])("refuses the answer %s and stores nothing", async (text) => {
+      const group = await source("api-a");
+      responder = (call) => reply(call.url, text);
+      const res = await update(group);
+      expect(res.status).toBe(400);
+      expect(res.body.message).toBe("SKILL_JUDGE_REJECTED: bad_form");
+      expect(calls).toHaveLength(1);
+      expect(await storedValue()).toBeUndefined();
+    });
+
+    const refused = () => new Response(`output_config.effort: ${ANSWER}`, { status: 400 });
+
+    it.each([
+      ["anthropic-messages", "output_config", "output_config.effort", { effort: LEVEL }],
+      ["openai-chat", "reasoning_effort", "reasoning_effort", LEVEL],
+      ["openai-responses", "reasoning", "reasoning.effort", { effort: LEVEL }],
+    ])("asks a source of the format %s once more without a level when it refuses the level, and stores default", async (format, field, named, sent) => {
+      const group = await source("api-a", { source_formats: [format] });
+      responder = (call) => (call.body[field] ? new Response(`${named}: ${ANSWER}`, { status: 400 }) : ok(call));
+      expect((await update(group)).body.data.thinking).toBe("default");
+      expect(calls.map((c) => c.body[field])).toEqual([sent, undefined]);
+      expect(JSON.parse((await storedValue())!).thinking).toBe("default");
+      expect(await svc.skillModelRuntime(name)).toMatchObject({ level: "default" });
+    });
+
+    it("stores nothing when the second call is refused too", async () => {
+      const group = await source("api-a");
+      responder = refused;
+      const res = await update(group);
+      expect(res.status).toBe(400);
+      expect(res.body.message).toMatch(/^SKILL_JUDGE_REJECTED: /);
       expect(calls).toHaveLength(2);
+      expect(await storedValue()).toBeUndefined();
     });
 
     it("accepts a custom source and sends a model id with a slash unchanged", async () => {
@@ -226,19 +291,18 @@ export function runSkillJudgeSettingContract(
       ["an unknown model", "SOURCE_MODEL_NOT_FOUND", 400, { model: "model-z" }, ""],
       ["a model that is not selected", "SOURCE_MODEL_NOT_FOUND", 400, { model: "model-off" }, ""],
       ["a model that is not available", "SOURCE_MODEL_NOT_FOUND", 400, { model: "model-gone" }, ""],
-      ["a level the format does not have", "SKILL_JUDGE_LEVEL_INVALID", 400, { thinking: "huge" }, ""],
     ])("stores nothing and makes no call for %s", async (_name, code, status, over: Record<string, any>, id) => {
-      const { model: asked, thinking, ...patch } = over;
+      const { model: asked, ...patch } = over;
       const group = await source("api-a", patch);
-      const res = await update(id || group, { ...(asked && { model: asked }), ...(thinking && { thinking }) });
+      const res = await update(id || group, { ...(asked && { model: asked }) });
       expect(res.status).toBe(status);
       expect(res.body.message).toMatch(new RegExp(`^${code}: `));
       expect(calls).toHaveLength(0);
       expect(await storedValue()).toBeUndefined();
     });
 
-    it.each(["source_group_id", "model", "thinking"])("refuses an update without %s and makes no call", async (field) => {
-      const body: Record<string, string> = { source_group_id: await source("api-a"), model: "model-a", thinking: "high" };
+    it.each(["source_group_id", "model"])("refuses an update without %s and makes no call", async (field) => {
+      const body: Record<string, string> = { source_group_id: await source("api-a"), model: "model-a" };
       delete body[field];
       expect((await post("update", keys.admin, body)).status).toBe(400);
       expect(calls).toHaveLength(0);
@@ -254,12 +318,6 @@ export function runSkillJudgeSettingContract(
       expect(calls).toHaveLength(0);
     });
 
-    it("refuses the level max for an OpenAI source", async () => {
-      const group = await source("api-a", { source_formats: ["openai-chat"] });
-      expect((await update(group, { thinking: "max" })).body.message).toContain("SKILL_JUDGE_LEVEL_INVALID");
-      expect(calls).toHaveLength(0);
-    });
-
     it("lists the levels of each source that is on by the format that is called", async () => {
       const anthropic = await source("api-a", { source_formats: ["openai-responses", "openai-chat", "anthropic-messages"] });
       const chat = await source("api-b", { source_formats: ["openai-responses", "openai-chat"] });
@@ -272,7 +330,6 @@ export function runSkillJudgeSettingContract(
       ["401", () => new Response(ANSWER, { status: 401 }), "auth"],
       ["a timeout", () => Promise.reject(new DOMException("aborted", "TimeoutError")), "timeout"],
       ["400", () => new Response(ANSWER, { status: 400 }), "bad_request"],
-      ["a level the source does not accept", () => new Response(`output_config.effort: ${ANSWER}`, { status: 400 }), "level_refused"],
       ["503 that says the credit is used up", () => new Response(`credit balance is too low ${ANSWER}`, { status: 503 }), "quota_exhausted"],
     ])("stores nothing when the test call ends with %s, and says only the kind", async (_name, reply, kind) => {
       const group = await source("api-a");
@@ -284,48 +341,27 @@ export function runSkillJudgeSettingContract(
       expect(await storedValue()).toBeUndefined();
     });
 
-    it.runIf(toggles)("refuses to turn on while no source was saved, and turns off without a call", async () => {
-      const res = await toggle(true);
-      expect(res.status).toBe(400);
-      expect(res.body.message).toMatch(/^SKILL_JUDGE_NOT_CONFIGURED: /);
-      expect((await toggle(false)).body.data).toEqual({ ...DEFAULT, levels: {} });
-      expect(calls).toHaveLength(0);
-    });
-
     /** Holds the test call of the next `update` until `release` is called. */
     function heldCall(): { started: Promise<void>; release: () => void } {
       let release!: () => void;
       let started!: () => void;
       const gate = new Promise<void>((r) => (release = r));
       const entered = new Promise<void>((r) => (started = r));
-      responder = async () => {
+      responder = async (call) => {
         started();
         await gate;
-        return ok();
+        return ok(call);
       };
       return { started: entered, release };
     }
 
-    it.runIf(toggles)("keeps a toggle that was saved while the test call ran", async () => {
-      const group = await source("api-a");
-      await update(group);
-      const held = heldCall();
-      const saving = update(group, { thinking: "low" });
-      await Promise.race([held.started, saving]);
-      await toggle(true);
-      held.release();
-      expect((await saving).body.data).toMatchObject({ enabled: true, thinking: "low" });
-      expect(await get()).toMatchObject({ enabled: true, thinking: "low" });
-    });
-
     it.each([
       ["turned off", "SOURCE_DISABLED", (id: string) => change(id, { source_enabled: false })],
       ["removed", "SOURCE_NOT_FOUND", (id: string) => store.deleteInstanceUpstreamGroup({ group_id: id })],
-      ["changed to a format without the level", "SKILL_JUDGE_LEVEL_INVALID", (id: string) => change(id, { source_formats: ["openai-chat"] })],
     ])("refuses a source that was %s while the test call ran", async (_name, code, act) => {
       const group = await source("api-a");
       const held = heldCall();
-      const saving = update(group, { thinking: "max" });
+      const saving = update(group);
       await Promise.race([held.started, saving]);
       await act(group);
       held.release();
@@ -336,8 +372,10 @@ export function runSkillJudgeSettingContract(
     it("reads a change at once", async () => {
       const group = await source("api-a");
       expect((await get()).configured).toBe(false);
-      await storeValue(JSON.stringify({ enabled: true, source_group_id: group, model: "model-a", thinking: "high" }));
-      expect((await get()).enabled).toBe(true);
+      await storeValue(JSON.stringify({ enabled: false, source_group_id: group, model: "model-a", thinking: "high" }));
+      expect(await get()).toMatchObject({ configured: true, model: "model-a", thinking: "high", problem: null });
+      // A stored switch of the past is not read.
+      expect(await svc.skillModelReadiness(name)).toEqual({ state: "ready", model: "model-a" });
     });
 
     it("cannot be changed on the user route", async () => {
@@ -358,7 +396,6 @@ export function runSkillJudgeSettingContract(
     ])("reports %s", async (_name, problem, act) => {
       const group = await source("api-a");
       await update(group);
-      await switchOn();
       await act(group);
       const setting = await get();
       expect(setting.problem).toBe(problem);
@@ -366,66 +403,63 @@ export function runSkillJudgeSettingContract(
       expect(await svc.skillModelReadiness(name)).toEqual({ state: problem ? "missing" : "ready", model: "model-a" });
       const runtime = await svc.skillModelRuntime(name);
       if (problem) expect(runtime).toBeNull();
-      else expect(runtime).toMatchObject({ source: { base_url: BASE, api_key: KEY, source_formats: ["anthropic-messages"] }, model: "model-a", level: "high" });
+      else expect(runtime).toMatchObject({ source: { base_url: BASE, api_key: KEY, source_formats: ["anthropic-messages"] }, model: "model-a", level: LEVEL });
       if (runtime) expect(Object.keys(runtime).sort()).toEqual(["level", "model", "source"]);
       expect(calls).toHaveLength(1);
     });
 
-    it("reports level_missing, and is not ready, when the source lost the saved level", async () => {
+    it("stays ready when the source lost the saved level, and the call sends none", async () => {
       const group = await source("api-a");
-      await update(group, { thinking: "max" });
-      await switchOn();
-      expect(await svc.skillModelReadiness(name)).toEqual({ state: "ready", model: "model-a" });
+      await storeValue(JSON.stringify({ enabled: true, source_group_id: group, model: "model-a", thinking: "max" }));
       await change(group, { source_formats: ["openai-chat"] });
-      expect((await get()).problem).toBe("level_missing");
-      expect(await svc.skillModelReadiness(name)).toEqual({ state: "missing", model: "model-a" });
-      expect(await svc.skillModelRuntime(name)).toBeNull();
-      expect(calls).toHaveLength(1);
+      expect((await get()).problem).toBeNull();
+      expect(await svc.skillModelReadiness(name)).toEqual({ state: "ready", model: "model-a" });
+      expect(await svc.skillModelRuntime(name)).toMatchObject({ level: "default" });
     });
 
-    it.each([
-      ["model_missing", { source_models: [] }],
-      ["source_off", { source_enabled: false }],
-    ])("reports %s before level_missing", async (problem, patch) => {
+    it("saves also when the old stop cannot be ended, warns once, and keeps the stop", async () => {
       const group = await source("api-a");
-      await update(group, { thinking: "max" });
-      await change(group, { source_formats: ["openai-chat"], ...patch });
-      expect((await get()).problem).toBe(problem);
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      svc.setSkillAnalysisHooks({
+        stopOf: (m) => (m === stopKey ? { step: "s", reason: "model_timeout provider=other step=split", nextAt: 0 } : undefined),
+        endStop: () => {
+          throw new Error(`database is locked ${KEY} ${BASE}`);
+        },
+      });
+      const res = await update(group);
+      expect(res.status).toBe(200);
+      expect(res.body.data).toMatchObject({ configured: true, source_group_id: group, model: "model-a" });
+      expect(JSON.parse((await storedValue())!)).toMatchObject({ source_group_id: group, model: "model-a" });
+      expect(calls).toHaveLength(1);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0])).not.toContain(KEY);
+      expect(String(warn.mock.calls[0])).not.toContain("api.example.test");
+      warn.mockRestore();
     });
 
-    it.runIf(toggles)("is missing while the card is off", async () => {
-      await update(await source("api-a"));
-      expect(await svc.skillModelReadiness(name)).toEqual({ state: "missing", model: "model-a" });
-      expect(await svc.skillModelRuntime(name)).toBeNull();
+    it("has no route that switches it off", async () => {
+      expect(await post("toggle", keys.admin, { enabled: false })).toBeUndefined();
     });
 
     it("leaves the other setting as it is", async () => {
-      await update(await source("api-a"), { thinking: "low" });
-      await switchOn();
-      expect((await post("get", keys.admin, {}, other!.path)).body.data).toMatchObject({
-        configured: false, enabled: other!.on, source_group_id: "", thinking: other!.level,
-      });
+      await update(await source("api-a"));
+      expect((await post("get", keys.admin, {}, other!.path)).body.data).toMatchObject({ configured: false, source_group_id: "", model: other!.start });
       expect(await svc.skillModelRuntime(other!.name)).toBeNull();
     });
 
-    it.runIf(!toggles)("stays on after the first and after a second save, and has no route to switch it off", async () => {
-      const group = await source("api-a");
-      for (const thinking of ["low", "high"]) {
-        await update(group, { thinking });
-        expect(JSON.parse((await storedValue())!)).toMatchObject({ enabled: true, thinking });
-        expect(await svc.skillModelReadiness(name)).toEqual({ state: "ready", model: "model-a" });
-      }
-      expect(await post("toggle", keys.admin, { enabled: false })).toBeUndefined();
-      expect(await svc.skillModelRuntime(name)).toMatchObject({ level: "high" });
-    });
-
-    it.runIf(!toggles)("does not name a stop on its card: the stops of this step hold other codes", async () => {
+    it("names the stop of its own provider, and reports no problem again once that stop has ended", async () => {
       await update(await source("api-a"));
-      svc.setSkillAnalysisHooks({ stopOf: () => ({ step: "split", reason: "timeout", nextAt: 0 }) });
+      const reason = name === "skill_judge" ? "auth status=401" : "model_call_failed status=401 provider=other step=split";
+      let stop: { step: string; reason: string; nextAt: number } | undefined = { step: "s", reason, nextAt: 0 };
+      svc.setSkillAnalysisHooks({ stopOf: (m) => (m === stopKey ? stop : undefined) });
+      expect((await get()).problem).toBe("auth");
+      // A stop is retried by itself: the step stays ready.
+      expect(await svc.skillModelRuntime(name)).not.toBeNull();
+      stop = undefined;
       expect((await get()).problem).toBeNull();
     });
 
-    it.runIf(toggles).each([
+    it.runIf(name === "skill_judge").each([
       ["auth status=401", "auth"],
       ["quota_exhausted status=503", "quota"],
       ["rate_limit status=429", "rate_limit"],
@@ -435,37 +469,22 @@ export function runSkillJudgeSettingContract(
       ["network", "unreachable"],
       ["level_refused status=400", "level_refused"],
       ["bad_request status=404", "not_found"],
-    ])("reports a source that stopped with %s as %s, and stays ready", async (reason, problem) => {
+    ])("reports a source that stopped with %s as %s", async (reason, problem) => {
       await update(await source("api-a"));
-      await toggle(true);
-      svc.setSkillAnalysisHooks({ stopOf: (model) => (model === "judge" ? { step: "skill_judge", reason, nextAt: 0 } : undefined) });
+      svc.setSkillAnalysisHooks({ stopOf: () => ({ step: "skill_judge", reason, nextAt: 0 }) });
       expect((await get()).problem).toBe(problem);
-      // A stop is retried by itself: the teams keep their switch and the judge stays configured.
-      expect(await svc.skillModelReadiness(name)).toEqual({ state: "ready", model: "model-a" });
-      expect(await svc.skillModelRuntime(name)).not.toBeNull();
     });
 
-    it.runIf(toggles).each([
+    it.each([
       ["source_missing", (id: string) => store.deleteInstanceUpstreamGroup({ group_id: id })],
       ["source_off", (id: string) => change(id, { source_enabled: false })],
       ["model_missing", (id: string) => change(id, { source_models: [] })],
-      ["level_missing", (id: string) => change(id, { source_formats: ["openai-chat"] })],
     ])("reports %s of the setting before the stop of the source", async (problem, act) => {
       const group = await source("api-a");
-      await update(group, { thinking: "max" });
-      svc.setSkillAnalysisHooks({ stopOf: () => ({ step: "skill_judge", reason: "timeout", nextAt: 0 }) });
+      await update(group);
+      svc.setSkillAnalysisHooks({ stopOf: () => ({ step: "s", reason: "timeout", nextAt: 0 }) });
       await act(group);
       expect((await get()).problem).toBe(problem);
-    });
-
-    it.runIf(toggles)("reports no problem again once the stop of the source has ended, without a save", async () => {
-      await update(await source("api-a"));
-      let stop: { step: string; reason: string; nextAt: number } | undefined = { step: "skill_judge", reason: "auth status=401", nextAt: 0 };
-      svc.setSkillAnalysisHooks({ stopOf: () => stop });
-      expect((await get()).problem).toBe("auth");
-      stop = undefined;
-      expect((await get()).problem).toBeNull();
-      expect(calls).toHaveLength(1);
     });
   });
 }

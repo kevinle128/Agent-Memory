@@ -660,6 +660,7 @@ export class TdaiGateway {
       rawSvc.setSkillAnalysisHooks({
         serverEnabled: this.config.memory.skillSuggestions.enabled,
         stopOf: (model) => (instanceId === (this.config.instanceId ?? "default") ? this.skillReader?.store.stopOf(model as Provider) : undefined),
+        endStop: (model) => void (instanceId === (this.config.instanceId ?? "default") && this.skillReader?.store.endStop(model as Provider)),
       });
 
       // 归档 Agent 时连带清掉它的 chat_memory 内容（L0–L3 + 向量 + 文件）。

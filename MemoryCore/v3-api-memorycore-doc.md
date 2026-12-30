@@ -1595,33 +1595,32 @@ InstanceUpstreamConfig v2 的 §6.D 接口：Proxy 拉该实例全量组配置�
 
 ### POST /v3/meta/skill-judge/*
 
-One setting for the whole instance: the model source, model and thinking level that judge skill uses, and a switch. System Admin only (`403 permission_denied`). Nothing judges yet. All three calls answer with the same object:
+One setting for the whole instance: the model source and model that judge skill uses. System Admin only (`403 permission_denied`). There is no switch for it. Both calls answer with the same object:
 
 | Field | Meaning |
 |---|---|
-| `configured` | `false` until a source was saved once; then `model` and `thinking` are the defaults (`claude-haiku-5-5`, `high`) |
-| `enabled` | The switch |
+| `configured` | `false` until a source was saved once. While it is `false`, `model` and `thinking` are the start values of the step (`claude-sonnet-5-6`, `medium`); after a save they are the saved ones |
 | `source_group_id`, `source_name` | `""` and `null` while not configured; `source_name` is `null` when the source is gone |
-| `model`, `thinking` | The saved model id (sent to the source unchanged) and level |
-| `problem` | Why the saved model cannot judge now, or `null`. First the setting: the first of `source_missing`, `source_off`, `model_missing` and `level_missing` (the source no longer has the saved level) that holds. Else, while the judge has stopped its source, the word for the fault: `auth` (key refused), `quota` (no credit or quota), `rate_limit`, `unreachable` (time limit, network, server error or overload), `level_refused` (the source does not accept this level for this model), `not_found` (404). A stopped source changes this field only; the judge tests it again by itself and the word goes when it answers |
+| `model`, `thinking` | The saved model id (sent to the source unchanged) and level. `default` means that no level is sent |
+| `problem` | Why the saved model cannot judge now, or `null`. First the setting: the first of `source_missing`, `source_off` and `model_missing` that holds. Else, while the judge has stopped its source, the word for the fault: `auth` (key refused), `quota` (no credit or quota), `rate_limit`, `unreachable` (time limit, network, server error or overload), `level_refused` (the source does not accept this level for this model), `not_found` (404). A stopped source changes this field only; the judge tests it again by itself and the word goes when it answers |
 | `levels` | The levels of each API source that is on, by group id. The format is the first of `anthropic-messages`, `openai-chat`, `openai-responses` that the source has. Anthropic: `default, low, medium, high, xhigh, max`; OpenAI: `default, low, medium, high, xhigh` |
 
 | Path | Body | Result |
 |---|---|---|
 | `get` | `{}` | The setting. No provider call |
-| `update` | `source_group_id`, `model`, `thinking` (all required) | Makes one test call with a 45 s limit, then stores. `enabled` does not change; a failed call stores nothing |
-| `toggle` | `enabled` | Sets the switch. No provider call |
+| `update` | `source_group_id`, `model` (both required) | Makes one test call with a 45 s limit, then stores. Core takes the level of the step (`medium`) when the source has it, else it sends none. When the source refuses the level, one more call goes without it. The test call holds a fixed, invented input in the form of the step, and the setting is stored only when the answer has this form. A failed call stores nothing. A good save ends a stop of the source of this step at once |
 
-A source is an API source of the Model Provider page; a subscription pool and a `custom_passthrough` group are not. A source that the judge uses can still be turned off or deleted. Errors: `404 SOURCE_NOT_FOUND`, `409 SOURCE_DISABLED`, `400 SOURCE_MODEL_NOT_FOUND` (not in the list, not selected or not available), `400 SKILL_JUDGE_LEVEL_INVALID`, `400 SKILL_JUDGE_REJECTED` (the test call failed; the text is only its kind, such as `auth`, `timeout`, `quota_exhausted` or `level_refused` (the source does not accept this level for this model)), `400 SKILL_JUDGE_NOT_CONFIGURED` (`toggle` on without a saved source).
+A source is an API source of the Model Provider page; a subscription pool and a `custom_passthrough` group are not. A source that the judge uses can still be turned off or deleted. When the source no longer has the saved level, a call sends none. Errors: `404 SOURCE_NOT_FOUND`, `409 SOURCE_DISABLED`, `400 SOURCE_MODEL_NOT_FOUND` (not in the list, not selected or not available), `400 SKILL_JUDGE_REJECTED` (the test call failed; the text is only its kind, such as `auth`, `timeout`, `quota_exhausted` or `level_refused`, or `bad_form` when the answer does not have the form of the step).
 
 ### POST /v3/meta/skill-split/*
 
-One setting for the whole instance: the model source, model and thinking level with which the search for repeated tasks splits a session into tasks, summarises each task and names each group. System Admin only (`403 permission_denied`). There is no switch for it. The server model is not used in its place: while no source is saved, the search waits and calls no model. The paths, the fields of the answer, the test call and the errors are those of `skill-judge`, with these differences:
+One setting for the whole instance: the model source and model with which the search for repeated tasks splits a session into tasks, summarises each task and names each group. System Admin only (`403 permission_denied`). There is no switch for it. The server model is not used in its place: while no source is saved, the search waits and calls no model. The paths, the fields of the answer, the test call and the errors are those of `skill-judge`, with these differences:
 
 | | `skill-split` |
 |---|---|
-| Paths | `get`, `update`. There is no `toggle` |
-| Defaults | `claude-haiku-5-5`, `medium`; `enabled` is always `true` |
+| Start values | `claude-haiku-5-5`, `medium` |
+| Test call | Only the form of the split is tested; an answer that fails a check of a split is accepted |
+| `problem` of a stopped source | `rate_limit`, `quota` (used-up quota or payment), `unreachable` (also while the model is paused), `auth`, `not_found` |
 
 A change of source, model or level gives each failed session of the search new tries. A new key of the source is used by the next call.
 
@@ -1672,7 +1671,7 @@ View: `{ enabled, on_since, version, server_enabled, models }`. `on_since` is th
 |---|---|
 | `ready` | Configured and on |
 | `stopped` | A call to it failed. `stop` has the `step`, the `model` (model name), the `reason` (a fixed code) and `next_at` (ISO time of the next test). A config that turned itself off after `401` or `403` is also `stopped` |
-| `missing` | No config, or turned off by an admin. `model` is `missing` while no source is saved for it, or the source is off or does not offer the chosen model and level. `judge` is `missing` while the skill judge is off or its source does not offer the chosen model and level |
+| `missing` | No config, or turned off by an admin. `model` and `judge` are `missing` while no source is saved for them, or the source is off or does not offer the chosen model |
 
 No answer holds a key, an address or the text of a provider error.
 

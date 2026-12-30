@@ -86,12 +86,12 @@ describe("the task analysis switch of a team", () => {
     await store.deleteInstanceUpstreamGroup({ group_id: row.group_id });
   };
   /** The setting of the judge as its page stores it, with a source that offers the model and level. */
-  const judgeSetting = (enabled: boolean, sourceGroupId: string) =>
+  const judgeSetting = (sourceGroupId: string) =>
     store.upsertConfigParam({
       scope: "global", user_id: null, module: "skill_judge", param_name: "setting", description: "d",
-      param_value: JSON.stringify({ enabled, source_group_id: sourceGroupId, model: "judge-model", thinking: "high" }),
+      param_value: JSON.stringify({ enabled: true, source_group_id: sourceGroupId, model: "judge-model", thinking: "medium" }),
     });
-  /** The setting of the model that splits, on the same source. It has no switch: it is missing while it has no source. */
+  /** The setting of the model that splits, on the same source. */
   const splitSetting = (sourceGroupId: string) =>
     store.upsertConfigParam({
       scope: "global", user_id: null, module: "skill_split", param_name: "setting", description: "d",
@@ -104,7 +104,7 @@ describe("the task analysis switch of a team", () => {
       source_name: "api-a", source_provider: "deepseek", source_formats: ["anthropic-messages"], source_agents: [], source_enabled: true,
       source_models: ["judge-model", "split-model"].map((id) => ({ id, display_name: id, enabled: true, available: true, first_seen_at: seen, last_seen_at: seen })),
     } as never);
-    await judgeSetting(true, source.group_id);
+    await judgeSetting(source.group_id);
     await splitSetting(source.group_id);
     return source.group_id;
   }
@@ -197,7 +197,7 @@ describe("the task analysis switch of a team", () => {
     service = new MetadataService(store);
     await removeConfig("decision");
     await removeConfig("embedding");
-    await judgeSetting(false, judgeSource);
+    await judgeSetting("");
     await splitSetting("");
     expect(await get()).toEqual({
       enabled: false, on_since: null, version: null, server_enabled: false,
@@ -214,8 +214,8 @@ describe("the task analysis switch of a team", () => {
     ["jev", async () => toggle("decision", false)],
     ["embedding", async () => removeConfig("embedding")],
     ["embedding", async () => toggle("embedding", false)],
-    ["judge", async () => judgeSetting(false, judgeSource)],
-    ["judge", async () => judgeSetting(true, "no-such-source")],
+    ["judge", async () => judgeSetting("")],
+    ["judge", async () => judgeSetting("no-such-source")],
   ])("refuses on while %s is missing, and always allows off", async (name, take) => {
     await take();
     expect((await get()).models[name]).toEqual(missing);

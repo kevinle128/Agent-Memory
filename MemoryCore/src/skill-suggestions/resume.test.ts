@@ -490,7 +490,7 @@ describe("a stop of the time without a config", () => {
 
   it("takes the fault of the first call that is made, and keeps its start and its step", async () => {
     const { h, first } = await configured(() => refused(429));
-    const reason = "provider_quota status=429 provider=openai step=split";
+    const reason = "provider_quota kind=rate_limit status=429 provider=openai step=split";
     expect(stop(h, "model")).toMatchObject({ reason, step: "split", since: first.since, next_at: h.clock.now + 10 * MINUTE });
     expect(h.state("sess-ag1")).toMatchObject({ status: "waiting", tries: 0, reason });
   });
@@ -523,7 +523,7 @@ describe("a stop of the time without a config", () => {
     await h.due();
     status = 500;
     await h.due();
-    expect(stop(h, "model").reason).toBe("provider_quota status=429 provider=openai step=split");
+    expect(stop(h, "model").reason).toBe("provider_quota kind=rate_limit status=429 provider=openai step=split");
   });
 
   it("keeps the reason of the decision provider, which can mean more than no config", async () => {
@@ -878,10 +878,10 @@ describe("a named wait never sets the class", () => {
   it.each<[string, Record<string, unknown>, string]>([
     ["a 503 about credit with a header", { statusCode: 503, responseHeaders: HEADER, responseBody: body(CREDIT) }, "model_call_failed status=503"],
     ["a 503 about credit with a reset in its body", { statusCode: 503, responseBody: body(`${CREDIT} (reset after 2s)`) }, "model_call_failed status=503"],
-    ["a 429 with a header", { statusCode: 429, responseHeaders: HEADER }, "provider_quota status=429"],
-    ["a 429 with a reset in its body", { statusCode: 429, responseBody: body("Slow down (reset after 2s)") }, "provider_quota status=429"],
+    ["a 429 with a header", { statusCode: 429, responseHeaders: HEADER }, "provider_quota kind=rate_limit status=429"],
+    ["a 429 with a reset in its body", { statusCode: 429, responseBody: body("Slow down (reset after 2s)") }, "provider_quota kind=rate_limit status=429"],
     ["a refused key with a header", { statusCode: 401, responseHeaders: HEADER }, "model_call_failed status=401"],
-    ["a paused provider", { name: "ProviderPausedError", retryAfterMs: 2_000 }, "provider_quota"],
+    ["a paused provider", { name: "ProviderPausedError", retryAfterMs: 2_000 }, "provider_quota kind=paused"],
   ])("never costs a try for %s, and is tested when it says", async (_name, fields, reason) => {
     const { h, calls } = await always(fields);
     await times(9, () => h.due());
