@@ -94,7 +94,7 @@ describe("memory extraction disabled", () => {
   });
 
   it("returns the same existing memory with extraction off", async () => {
-    const { dir, model } = await prepare({});
+    const { dir, model } = await prepare({ memory: { pipeline: { enableWarmup: false } } });
     const enabled = await start(dir, model.baseUrl);
     for (let i = 0; i < 5; i++) expect((await add(enabled, "Zephyrine is in the shed.")).status).toBe(200);
     await vi.waitFor(async () => {
