@@ -21,6 +21,7 @@ import { ProcessingHistoryPage } from '@/pages/ProcessingHistoryPage';
 import { SessionHistoryPage } from '@/pages/SessionHistoryPage';
 import { LangfusePage } from '@/pages/LangfusePage';
 import { SessionAnalysisPage } from '@/pages/SessionAnalysisPage';
+import { MemoryExtractionPage } from '@/pages/MemoryExtractionPage';
 import { extensionRouteObjects } from '@/extensions/ExtensionRoute';
 
 export const routes: RouteObject[] = [
@@ -37,6 +38,7 @@ export const routes: RouteObject[] = [
       { path: 'analytics', element: <AnalyticsPage /> },
       { path: 'langfuse', element: <LangfusePage /> },
       { path: 'session-analysis', element: <SessionAnalysisPage /> },
+      { path: 'memory-extraction', element: <MemoryExtractionPage /> },
       { path: 'team/members', element: <MembersPage /> },
       { path: 'team/agents', element: <AgentsPage /> },
       { path: 'team/api-keys', element: <ApiKeysPage /> },

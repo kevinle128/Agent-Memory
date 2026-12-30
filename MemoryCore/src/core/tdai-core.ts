@@ -1088,6 +1088,7 @@ export class TdaiCore {
      * standalone 单进程不需要传（进程内 withFileLock 已足够）。
      */
     checkpointLock?: import("../utils/checkpoint.js").CheckpointLockOptions,
+    isMessageOn?: (teamId: string | undefined, userId: string, time: number) => boolean | Promise<boolean>,
   ): Promise<{ storedCount: number; creditUsed: number; hasMore: boolean; hasFullBacklog: boolean; profileScopes: string[] }> {
     const useStandaloneRunner = this.cfg.llm.enabled || this.hostAdapter.hostType !== "openclaw";
     const openclawConfig = (!useStandaloneRunner && this.hostAdapter.hostType === "openclaw")
@@ -1125,6 +1126,7 @@ export class TdaiCore {
       llmRunner,
       storage: storage ?? this.getStorage(),
       checkpointLock,
+      isMessageOn,
     });
     const result = await runner({ sessionKey, msg: [], bg_msg: [] });
 

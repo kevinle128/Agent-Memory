@@ -1056,6 +1056,47 @@ export function nextAnalysisPeriods(periods: AnalysisPeriod[], enabled: boolean,
   return enabled ? [...periods, { from: now, to: null }] : [...periods.slice(0, -1), { from: periods.at(-1)!.from, to: now }];
 }
 
+// ── Memory extraction switch of a team ──
+
+export type TeamMemoryExtractionMode = "off" | "some" | "all";
+
+export interface MemoryExtractionPeriod {
+  from: number;
+  to: number | null;
+  users: string[] | null;
+}
+
+export interface TeamMemoryExtractionEntity {
+  team_id: string;
+  mode: TeamMemoryExtractionMode;
+  user_ids: string[];
+  periods: MemoryExtractionPeriod[];
+  version: number;
+  updated_at: string;
+}
+
+export type UpsertTeamMemoryExtractionInput = {
+  team_id: string;
+  mode: TeamMemoryExtractionMode;
+  user_ids: string[];
+  expected_version?: number;
+};
+
+export function nextMemoryExtractionPeriods(
+  periods: MemoryExtractionPeriod[],
+  mode: TeamMemoryExtractionMode,
+  userIds: string[],
+  now: number,
+): MemoryExtractionPeriod[] {
+  const current = periods.at(-1);
+  const currentMode = current?.to === null ? (current.users === null ? "all" : current.users.length ? "some" : "off") : "off";
+  const same = currentMode === mode && (mode !== "some" ||
+    [...(current?.users ?? [])].sort().join("\0") === [...userIds].sort().join("\0"));
+  if (same) return periods;
+  const closed = current?.to === null ? [...periods.slice(0, -1), { ...current, to: now }] : periods;
+  return mode === "off" ? closed : [...closed, { from: now, to: null, users: mode === "all" ? null : [...userIds] }];
+}
+
 export class InstanceUpstreamWriteConflictError extends Error {
   constructor(
     public readonly reason: "agents_overlap" | "name_duplicate" | "group_not_found" | "group_type_mismatch" | "version_mismatch" | "default_already_exists" | "extraction_already_exists" | "embedding_already_exists" | "decision_already_exists" | "source_name_duplicate" | "team_required",

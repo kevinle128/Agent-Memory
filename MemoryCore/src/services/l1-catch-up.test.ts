@@ -71,8 +71,9 @@ async function setup(failures: Record<string, ReturnType<typeof failure>>, rows 
   cleanups.push(() => backend.destroy());
   const enqueue = vi.spyOn(backend, "enqueueTask");
   const permits = new WorkerPermitPool(capacity);
-  const newLoop = (sessionFilter = new SessionFilter()) => new L1CatchUp({
+  const newLoop = (sessionFilter = new SessionFilter(), wasTeamExtractionOnAt?: (teamId: string, userId: string, at: number) => Promise<boolean>) => new L1CatchUp({
     backend, pool: permits, instanceId: "inst-a", resolveStorage: async () => storage, resolveStore: async () => store,
+    wasTeamExtractionOnAt,
     sessionFilter, logger: quietLogger,
   });
   /** Sessions of the tasks that the loop enqueued, in order. */
@@ -484,6 +485,17 @@ describe("L1CatchUp with a provider that refuses", () => {
 });
 
 describe("L1CatchUp with the L1 runner", () => {
+  it("does not enqueue a lost scene whose newest memory predates the switch", async () => {
+    const t = await setup({});
+    t.store.listSessionsWithoutSceneRun = async () => ({
+      sessions: [{ teamId: "team-a", userId: "user-a", agentId: "agent-a", sessionId: "old-scene", newestMemoryAt: 1_000, failedLogKeys: [] }],
+      goodRunTimes: [],
+    });
+    const loop = t.newLoop(new SessionFilter(), async () => false);
+    await loop.tick();
+    expect(t.started()).toEqual([]);
+  });
+
   it("tries a deterministic failure of 2 attempts, which then goes to quarantine", async () => {
     const t = await setup({ "s-1": failure(2 * HOUR, 0, "no_json", 2) });
     startL1Worker(t, { run: async () => "no JSON here" });
@@ -528,7 +540,7 @@ function lostScenes(
 ) {
   const scan = vi.fn<NonNullable<IMemoryStore["listSessionsWithoutSceneRun"]>>(async () => ({
     sessions: sessions.map(([sessionId, failedLogKeys = [], userId = "user-a", agentId = "agent-a"]) =>
-      ({ teamId: "team-a", userId, agentId, sessionId, failedLogKeys })),
+      ({ teamId: "team-a", userId, agentId, sessionId, newestMemoryAt: 1_000, failedLogKeys })),
     goodRunTimes,
   }));
   t.store.listSessionsWithoutSceneRun = scan;

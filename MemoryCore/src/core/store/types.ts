@@ -285,7 +285,7 @@ export interface L0WaitingSession {
 /** The sessions that need a scene run, and what the loop needs to count their failures. */
 export interface SessionsWithoutSceneRun {
   /** Oldest newest-memory first. `failedLogKeys`: logs of the failed scene runs after the last good one, newest first. */
-  sessions: Array<SessionKey & { failedLogKeys: string[] }>;
+  sessions: Array<SessionKey & { failedLogKeys: string[]; newestMemoryAt: number }>;
   /** End times (epoch ms) of the good scene runs that the read saw, of all sessions. */
   goodRunTimes: number[];
 }

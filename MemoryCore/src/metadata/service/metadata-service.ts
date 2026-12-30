@@ -112,6 +112,9 @@ import type {
   TeamLangfuseEntity,
   UpsertTeamLangfuseInput,
   TeamSkillAnalysisEntity,
+  TeamMemoryExtractionEntity,
+  TeamMemoryExtractionMode,
+  UpsertTeamMemoryExtractionInput,
   SkillModelName,
   InstanceUpstreamConfigFilter,
   CreateInstanceUpstreamGroupInput,
@@ -332,6 +335,10 @@ export interface SkillAnalysisHooks {
   sessionsOf: (teamId: string) => TeamSessions | null;
 }
 
+export interface MemoryExtractionHooks {
+  serverEnabled: boolean;
+}
+
 /** Time limit of one decision provider call (probe and run-time). */
 const DECISION_PROVIDER_TIMEOUT_MS = 45_000;
 
@@ -486,6 +493,7 @@ export class MetadataService {
     endStop: () => {},
     sessionsOf: () => null,
   };
+  private memoryExtractionHooks: MemoryExtractionHooks = { serverEnabled: false };
 
   constructor(
     private readonly store: IMetadataStore,
@@ -519,6 +527,10 @@ export class MetadataService {
 
   setSkillAnalysisHooks(hooks: Partial<SkillAnalysisHooks>): void {
     this.skillAnalysisHooks = { ...this.skillAnalysisHooks, ...hooks };
+  }
+
+  setMemoryExtractionHooks(hooks: Partial<MemoryExtractionHooks>): void {
+    this.memoryExtractionHooks = { ...this.memoryExtractionHooks, ...hooks };
   }
 
   // ── UserSessionDefault (v3.3) ──
@@ -4668,6 +4680,51 @@ export class MetadataService {
     return {
       on: row?.enabled ?? false,
       wasOn: (time) => !!row?.periods.some((p) => time >= p.from && (p.to === null || time < p.to)),
+    };
+  }
+
+  async teamMemoryExtraction(teamId: string, userId?: string): Promise<{ on: boolean; teamOn: boolean; wasOn: (time: number, user?: string) => boolean }> {
+    const row = await this.store.getTeamMemoryExtraction(teamId);
+    return {
+      on: row?.mode === "all" || (row?.mode === "some" && !!userId && row.user_ids.includes(userId)),
+      teamOn: row?.mode === "all" || row?.mode === "some",
+      wasOn: (time, user = userId) => !!row?.periods.some((p) => time >= p.from && (p.to === null || time < p.to) && (p.users === null || (!!user && p.users.includes(user)))),
+    };
+  }
+
+  async getTeamMemoryExtraction(ctx: V3AuthContext, teamId: string): Promise<Record<string, unknown>> {
+    await this.assertTeamSettingsAdmin(ctx, teamId);
+    return this.toPublicTeamMemoryExtraction(await this.store.getTeamMemoryExtraction(teamId));
+  }
+
+  async saveTeamMemoryExtraction(
+    ctx: V3AuthContext,
+    input: UpsertTeamMemoryExtractionInput,
+  ): Promise<Record<string, unknown>> {
+    await this.assertTeamSettingsAdmin(ctx, input.team_id);
+    const ids = [...new Set(input.user_ids)];
+    if (input.mode === "some" && ids.length === 0) throw new MetadataError("invalid_input", "some mode needs at least one member");
+    if (input.mode !== "some" && ids.length > 0) throw new MetadataError("invalid_input", "user_ids are only valid in some mode");
+    for (const id of ids) {
+      const member = await this.store.getTeamMember(input.team_id, id);
+      if (!member || member.status !== "active") throw new MetadataError("member_not_found", `member not found: ${input.team_id}/${id}`);
+    }
+    let row: TeamMemoryExtractionEntity;
+    try {
+      row = await this.store.upsertTeamMemoryExtraction({ ...input, user_ids: ids });
+    } catch (e) {
+      throw this.translateUpstreamConflict(e);
+    }
+    return this.toPublicTeamMemoryExtraction(row);
+  }
+
+  private toPublicTeamMemoryExtraction(row: TeamMemoryExtractionEntity | null): Record<string, unknown> {
+    return {
+      mode: row?.mode ?? "off",
+      user_ids: row?.user_ids ?? [],
+      on_since: !row || row.mode === "off" ? null : new Date(row.periods.at(-1)!.from).toISOString(),
+      version: row?.version ?? null,
+      server_enabled: this.memoryExtractionHooks.serverEnabled,
     };
   }
 

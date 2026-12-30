@@ -3222,7 +3222,7 @@ export class VectorStore implements IMemoryStore {
         if (before?.layer === "l2" && before.status === "succeeded") goodRunTimes.push(before.time_ms);
       }
       if (isDue) {
-        due.push({ at, session: { teamId: memory.team_id, userId, agentId, sessionId, failedLogKeys: failedLogKeys.reverse() } });
+        due.push({ at, session: { teamId: memory.team_id, userId, agentId, sessionId, newestMemoryAt: at, failedLogKeys: failedLogKeys.reverse() } });
       }
       await turn();
       next = nextSession.get(userId, agentId, sessionId) as Session | undefined;

@@ -1106,6 +1106,39 @@ export function runMetadataStoreContract(
       });
     });
 
+    describe("team memory extraction switch", () => {
+      const save = (teamId: string, mode: "off" | "some" | "all", user_ids: string[] = [], expected_version?: number) =>
+        store.upsertTeamMemoryExtraction({ team_id: teamId, mode, user_ids, expected_version });
+
+      it("defaults to off and stores the selected members in periods", async () => {
+        expect(await store.getTeamMemoryExtraction("t1")).toBeNull();
+        const row = await save("t1", "some", ["u1"]);
+        expect(row).toMatchObject({ team_id: "t1", mode: "some", user_ids: ["u1"], version: 1 });
+        expect(row.periods[0]).toMatchObject({ users: ["u1"], to: null });
+      });
+
+      it("keeps an unchanged save and closes periods on mode or member changes", async () => {
+        const first = await save("t1", "all");
+        const same = await save("t1", "all");
+        expect(same.periods).toEqual(first.periods);
+        const some = await save("t1", "some", ["u1"]);
+        expect(some.periods).toHaveLength(2);
+        expect(some.periods[0]!.to).toBeGreaterThanOrEqual(some.periods[0]!.from);
+        const off = await save("t1", "off");
+        expect(off.periods.at(-1)!.to).toBeGreaterThanOrEqual(off.periods.at(-1)!.from);
+      });
+
+      it("rejects a stale version and removes rows with their team", async () => {
+        const row = await save("t1", "all");
+        await expect((async () => save("t1", "off", [], row.version - 1))()).rejects.toMatchObject({ reason: "version_mismatch" });
+        const owner = await store.createUser(uniqueUserInput());
+        const team = await store.createTeam(teamInput(owner.user_id));
+        await save(team.team_id, "all");
+        await store.deleteTeams([team.team_id]);
+        expect(await store.getTeamMemoryExtraction(team.team_id)).toBeNull();
+      });
+    });
+
     // ── InstanceUpstreamConfig (v2 模型组) ─────────────────────────────────
 
     describe("InstanceUpstreamConfig v2 (model groups)", () => {

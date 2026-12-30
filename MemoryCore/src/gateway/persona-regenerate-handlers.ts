@@ -26,6 +26,7 @@ interface Warnable {
 }
 
 export interface PersonaRegenerateDeps {
+  isTeamExtractionOn?: (instanceId: string, teamId: string, userId: string) => Promise<boolean>;
   getStore?: () => IMemoryStore | undefined;
   getStorage?: () => StorageAdapter | undefined;
   logger?: Warnable;
@@ -97,6 +98,7 @@ async function handleRegenerate(body: unknown, auth: V2AuthContext, requestId: s
   if (!parsed.success) return errorEnvelope(400, formatZodErr(parsed.error), requestId);
   const q = parsed.data;
   const deps = rawDeps as PersonaRegenerateDeps;
+  if (deps.isTeamExtractionOn && !(await deps.isTeamExtractionOn(auth.serviceId, q.team_id, q.user_id))) return errorEnvelope(503, "Memory extraction is off for this team", requestId);
   const store = deps.getStore?.();
   const storage = deps.getStorage?.();
   if (!store || !storage || !deps.runPersonaRegeneration) return errorEnvelope(503, "Persona regeneration is not available", requestId);

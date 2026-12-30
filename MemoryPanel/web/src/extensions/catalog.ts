@@ -27,6 +27,8 @@ export function coreVisible(id: string, ctx: MenuVisibilityContext): boolean {
     case 'langfuse':
     case 'session_analysis':
       return ctx.historyVisible;
+    case 'memory_extraction':
+      return ctx.userRole === 'admin';
     case 'analytics':
       return ctx.userRole === 'admin' && ctx.analyticsVisible;
     default:

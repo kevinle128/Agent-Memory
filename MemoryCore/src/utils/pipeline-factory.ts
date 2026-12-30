@@ -491,6 +491,8 @@ export function createL1Runner(opts: {
    * service 模式下必须提供，否则同 instance 的多节点并发会丢失 L1 游标。
    */
   checkpointLock?: import("./checkpoint.js").CheckpointLockOptions;
+  /** Gateway policy for whether a message may be read for extraction. */
+  isMessageOn?: (teamId: string | undefined, userId: string, time: number) => boolean | Promise<boolean>;
 }): (params: { sessionKey: string }) => Promise<{
   processedCount: number;
   storedCount: number;
@@ -500,7 +502,7 @@ export function createL1Runner(opts: {
   hasFullBacklog: boolean;
   profileScopes: string[];
 }> {
-  const { pluginDataDir, cfg, openclawConfig, vectorStore, embeddingService, logger, getInstanceId, llmRunner, storage, checkpointLock } = opts;
+  const { pluginDataDir, cfg, openclawConfig, vectorStore, embeddingService, logger, getInstanceId, llmRunner, storage, checkpointLock, isMessageOn } = opts;
   const config = openclawConfig as Record<string, unknown> | undefined;
 
   return async ({ sessionKey }) => {
@@ -528,7 +530,7 @@ export function createL1Runner(opts: {
       const pendingScopesBefore = runnerState.l1_pending_profile_scopes ?? [];
       // Guarded rows still use space in the query page. Extend the page so
       // the usual look-ahead window stays available after the guard filter.
-      const queryLimit = L1_BATCH_QUERY + replayGuard.size;
+      let queryLimit = L1_BATCH_QUERY + replayGuard.size;
 
       logger.info(
         `${TAG} [l1] Session ${sessionKey}: l1_cursor=${runnerState.last_l1_cursor || "(start)"}`,
@@ -541,17 +543,18 @@ export function createL1Runner(opts: {
       // rows only as a signal to detect backlog. See the file-level comment on
       // L1_BATCH_PROCESS / L1_BATCH_QUERY.
       type FlatMessage = ConversationMessage & { sessionId: string; teamId?: string; taskId?: string; userId: string; agentId: string; recordedAtMs: number };
-      let flat: FlatMessage[] = [];
-      let queriedCount = 0;
-
-      if (vectorStore && !vectorStore.isDegraded()) {
-        const l1Cursor = runnerState.last_l1_cursor > 0
-          ? runnerState.last_l1_cursor
-          : undefined;
-        const dbGroups = await vectorStore.queryL0GroupedBySessionId(sessionKey, l1Cursor, queryLimit);
+      const vectorUsable = !!vectorStore && !vectorStore.isDegraded();
+      const readVectorPage = async (afterCursor: number, limit: number): Promise<FlatMessage[]> => {
+        if (!vectorStore || vectorStore.isDegraded()) return [];
+        const page: FlatMessage[] = [];
+        const dbGroups = await vectorStore.queryL0GroupedBySessionId(
+          sessionKey,
+          afterCursor > 0 ? afterCursor : undefined,
+          limit,
+        );
         for (const g of dbGroups) {
           for (const m of g.messages) {
-            flat.push({
+            page.push({
               id: m.id,
               role: m.role as "user" | "assistant",
               content: m.content,
@@ -567,6 +570,13 @@ export function createL1Runner(opts: {
             });
           }
         }
+        return page;
+      };
+      let flat: FlatMessage[] = [];
+      let queriedCount = 0;
+
+      if (vectorUsable) {
+        flat = await readVectorPage(runnerState.last_l1_cursor, queryLimit);
         queriedCount = flat.length;
         logger.debug?.(`${TAG} [l1] L0 data source: VectorStore DB, fetched ${queriedCount} rows (limit=${queryLimit})`);
       } else {
@@ -604,6 +614,66 @@ export function createL1Runner(opts: {
         flat.sort((a, b) => (a.recordedAtMs - b.recordedAtMs) || (a.timestamp - b.timestamp));
         flat = flat.slice(0, queryLimit);
         queriedCount = flat.length;
+      }
+
+      // Skip a complete prefix of off-period rows before the normal bounded
+      // run. A full page cannot certify its final millisecond, so move only
+      // to the greatest earlier millisecond and query that boundary again.
+      if (isMessageOn && vectorUsable && flat.length > 0) {
+        let scanCursor = runnerState.last_l1_cursor;
+        let scanLimit = queryLimit;
+        let pageLimit = queryLimit;
+        let scannedOffRows = false;
+        while (flat.length > 0) {
+          const on = await Promise.all(flat.map((m) => isMessageOn(
+            m.teamId,
+            m.userId,
+            Number.isFinite(m.timestamp) ? m.timestamp : m.recordedAtMs,
+          )));
+          if (on.some(Boolean)) break;
+          scannedOffRows = true;
+          const lastMs = Math.max(...flat.map((m) => m.recordedAtMs));
+          if (flat.length < scanLimit) {
+            scanCursor = lastMs;
+            await checkpoint.markL1ExtractionComplete(sessionKey, 0, scanCursor, undefined, {
+              replayGuard: [],
+              failure: null,
+            });
+            runnerState.last_l1_cursor = scanCursor;
+            runnerState.l1_replay_guard = [];
+            runnerState.l1_failure = null;
+            logger.debug?.(`${TAG} [l1] Skipped off-period prefix through ${scanCursor}`);
+            return { processedCount: 0, storedCount: 0, hasMore: false, hasFullBacklog: false, profileScopes: [] };
+          }
+
+          const earlier = flat
+            .map((m) => m.recordedAtMs)
+            .filter((ms) => ms < lastMs);
+          if (earlier.length === 0) {
+            scanLimit += L1_BATCH_QUERY;
+          } else {
+            scanCursor = Math.max(...earlier);
+            scanLimit = queryLimit;
+          }
+          flat = await readVectorPage(scanCursor, scanLimit);
+          pageLimit = scanLimit;
+        }
+
+        if (scannedOffRows && flat.length === 0) {
+          // An empty boundary read is a failed query, so keep the guard and failure open.
+          return { processedCount: 0, storedCount: 0, hasMore: false, hasFullBacklog: false, profileScopes: [] };
+        }
+        if (scannedOffRows) {
+          // Persist this prefix before extraction so a later model failure
+          // cannot make the off-period rows visible again.
+          await checkpoint.markL1ExtractionComplete(sessionKey, 0, scanCursor || undefined, undefined, {
+            replayGuard: [...replayGuard],
+          });
+          runnerState.last_l1_cursor = Math.max(runnerState.last_l1_cursor, scanCursor);
+          stateForErrors = runnerState;
+        }
+        queriedCount = flat.length;
+        queryLimit = pageLimit;
       }
 
       const rawQueryCount = flat.length;
@@ -676,6 +746,21 @@ export function createL1Runner(opts: {
             `${TAG} [l1] Replay guard filtered ${before - flat.length} already-processed message(s)`,
           );
         }
+        queriedCount = flat.length;
+      }
+
+      // Messages that were off when they were written are complete for this
+      // run. Keep their ids in the guard until the cursor crosses them.
+      if (isMessageOn && flat.length > 0) {
+        const on = await Promise.all(flat.map((m) => isMessageOn(
+          m.teamId,
+          m.userId,
+          Number.isFinite(m.timestamp) ? m.timestamp : m.recordedAtMs,
+        )));
+        for (let i = 0; i < flat.length; i++) {
+          if (!on[i]) replayGuard.add(flat[i]!.id);
+        }
+        flat = flat.filter((_m, i) => on[i]);
         queriedCount = flat.length;
       }
 

@@ -57,6 +57,8 @@ import type {
   UpsertTeamLangfuseInput,
   TeamSkillAnalysisEntity,
   UpsertTeamSkillAnalysisInput,
+  TeamMemoryExtractionEntity,
+  UpsertTeamMemoryExtractionInput,
   TaskSessionEntity,
   WebhookOutboxRow,
   ClaimedOutboxRow,
@@ -114,6 +116,7 @@ import {
   EMBEDDING_GROUP_NAME,
   InstanceUpstreamWriteConflictError,
   nextAnalysisPeriods,
+  nextMemoryExtractionPeriods,
   SINGLETON_EXISTS_REASON,
   SubscriptionAccountWriteConflictError,
 } from "../types.js";
@@ -337,6 +340,7 @@ export class MongoMetadataStore implements IMetadataStore {
 
       // ── meta_team_skill_analysis ──
       this.ensureIndex("meta_team_skill_analysis", { team_id: 1 }, { unique: true }),
+      this.ensureIndex("meta_team_memory_extraction", { team_id: 1 }, { unique: true }),
 
       // ── meta_webhook_outbox ──
       this.ensureIndex("meta_webhook_outbox", { id: 1 }, { unique: true }),
@@ -1157,6 +1161,7 @@ export class MongoMetadataStore implements IMetadataStore {
         await this.col("meta_webhooks").deleteMany({ team_id: { $in: ids } } as Document, { session });
         await this.col("meta_team_langfuse").deleteMany({ team_id: { $in: ids } } as Document, { session });
         await this.col("meta_team_skill_analysis").deleteMany({ team_id: { $in: ids } } as Document, { session });
+        await this.col("meta_team_memory_extraction").deleteMany({ team_id: { $in: ids } } as Document, { session });
         await this.col("meta_task_session_binds").deleteMany({ team_id: { $in: ids } } as Document, { session });
         await this.col("meta_task_sessions").deleteMany({ team_id: { $in: ids } } as Document, { session });
         await this.col("meta_assets").deleteMany({ team_id: { $in: ids } } as Document, { session });
@@ -1710,6 +1715,30 @@ export class MongoMetadataStore implements IMetadataStore {
     const table = this.col("meta_team_skill_analysis");
     try {
       // The version in the filter refuses a write that another one passed; the unique index refuses a second first row.
+      if (!current) await table.insertOne({ ...row } as Document);
+      else if ((await table.replaceOne({ team_id: input.team_id, version: current.version } as Document, { ...row } as Document)).matchedCount === 0) throw conflict();
+    } catch (err) {
+      if (isDuplicateOnFields(err, ["team_id"])) throw conflict();
+      throw err;
+    }
+    return row;
+  }
+
+  async getTeamMemoryExtraction(teamId: string): Promise<TeamMemoryExtractionEntity | null> {
+    return await this.col("meta_team_memory_extraction").findOne({ team_id: teamId } as Document, PROJECT_NO_ID) as TeamMemoryExtractionEntity | null;
+  }
+
+  async upsertTeamMemoryExtraction(input: UpsertTeamMemoryExtractionInput): Promise<TeamMemoryExtractionEntity> {
+    const conflict = () => new InstanceUpstreamWriteConflictError("version_mismatch", "the memory extraction switch was changed by someone else");
+    const current = await this.getTeamMemoryExtraction(input.team_id);
+    if (input.expected_version !== undefined && input.expected_version !== current?.version) throw conflict();
+    const row: TeamMemoryExtractionEntity = {
+      team_id: input.team_id, mode: input.mode, user_ids: input.user_ids,
+      periods: nextMemoryExtractionPeriods(current?.periods ?? [], input.mode, input.user_ids, Date.now()),
+      version: (current?.version ?? 0) + 1, updated_at: nowIso(),
+    };
+    const table = this.col("meta_team_memory_extraction");
+    try {
       if (!current) await table.insertOne({ ...row } as Document);
       else if ((await table.replaceOne({ team_id: input.team_id, version: current.version } as Document, { ...row } as Document)).matchedCount === 0) throw conflict();
     } catch (err) {

@@ -666,6 +666,7 @@ export class TdaiGateway {
         endStop: (model) => void (instanceId === (this.config.instanceId ?? "default") && this.skillReader?.store.endStop(model as Provider)),
         sessionsOf: (teamId) => (instanceId === (this.config.instanceId ?? "default") ? this.skillReader?.store.teamSessions(teamId) : undefined) ?? null,
       });
+      rawSvc.setMemoryExtractionHooks({ serverEnabled: this.config.memory.extraction.enabled });
 
       // 归档 Agent 时连带清掉它的 chat_memory 内容（L0–L3 + 向量 + 文件）。
       // metadata 层拿不到 IMemoryStore / StorageAdapter，所以这里把清理能力
@@ -1107,7 +1108,9 @@ export class TdaiGateway {
       resolveIdentity: (userId, taskTeamId) => identity.resolve(userId, taskTeamId),
       checkTask: (claim) => identity.checkTask(claim),
       provisioner,
-      afterL0: async ({ sessionId, teamId, agentId, rounds, key }) => {
+      afterL0: async ({ sessionId, teamId, agentId, userId, rounds, key }) => {
+        const extraction = await (await this.ensureMetadataService(instanceId)).teamMemoryExtraction(teamId, userId);
+        if (!extraction.on) return;
         await this.statefulPipelineManager?.notifyConversation(sessionId, [], instanceId, rounds, teamId, agentId, { idempotencyKey: key });
       },
       now: Date.now,
@@ -1651,7 +1654,9 @@ export class TdaiGateway {
             rounds: number,
             teamId?: string,
             agentId?: string,
+            userId?: string,
           ) => {
+            if (!teamId || !userId || !(await (await this.ensureMetadataService(instanceId)).teamMemoryExtraction(teamId, userId)).on) return;
             await pipelineManager.notifyConversation(sessionId, [], instanceId, rounds, teamId, agentId);
           };
         }
@@ -1705,6 +1710,7 @@ export class TdaiGateway {
       // route table union of routeTable + makeSkillRouteTable() is what
       // tells the dispatcher which subset of fields each handler reads.
       const personaDeps: PersonaRegenerateDeps = {
+        isTeamExtractionOn: async (instanceId, teamId) => (await (await this.ensureMetadataService(instanceId)).teamMemoryExtraction(teamId)).teamOn,
         checkCreditAllowed: async (instanceId) => {
           if (!this.quotaManager) return true;
           return (await this.quotaManager.checkCreditQuota(instanceId)).allowed;
@@ -2646,6 +2652,10 @@ export class TdaiGateway {
         instanceId,
         resolveStorage: () => this.resolveStorageForInstance(instanceId),
         resolveStore: () => this.resolveMemoryStoreForInstance(instanceId),
+        isTeamExtractionOnNow: async (teamId) =>
+          (await (await this.ensureMetadataService(instanceId)).teamMemoryExtraction(teamId)).teamOn,
+        wasTeamExtractionOnAt: async (teamId, userId, newestMemoryAt) =>
+          (await (await this.ensureMetadataService(instanceId)).teamMemoryExtraction(teamId)).wasOn(newestMemoryAt, userId),
         sessionFilter: new SessionFilter(this.config.memory.capture.excludeAgents),
         logger: this.logger,
       });
@@ -3692,12 +3702,22 @@ export class TdaiGateway {
         core.setInstanceId(instanceId);
         const { store, embedding } = await resolveStore(task);
         const storage = await resolveStorage(task);
+        const teamExtractionStates = new Map<string, Promise<Awaited<ReturnType<MetadataService["teamMemoryExtraction"]>>>>();
         const result = await core.runL1WithStore(
           task.sessionId,
           store,
           embedding,
           storage ?? undefined,
           resolveCheckpointLock(instanceId),
+          async (messageTeamId, messageUserId, time) => {
+            if (!messageTeamId || !messageUserId) return false;
+            let state = teamExtractionStates.get(messageTeamId);
+            if (!state) {
+              state = gateway.ensureMetadataService(instanceId).then((svc) => svc.teamMemoryExtraction(messageTeamId));
+              teamExtractionStates.set(messageTeamId, state);
+            }
+            return (await state).wasOn(time, messageUserId);
+          },
         );
 
         (task as any)._l2ProfileScopes = result.profileScopes;
@@ -3745,6 +3765,8 @@ export class TdaiGateway {
         if (!instanceId) throw new Error(`L2 task ${task.id} missing instanceId`);
         const teamId = task.teamId ?? (typeof task.data?.teamId === "string" ? task.data.teamId : undefined);
         const agentId = task.agentId ?? (typeof task.data?.agentId === "string" ? task.data.agentId : undefined);
+        const extraction = teamId ? await (await gateway.ensureMetadataService(instanceId)).teamMemoryExtraction(teamId) : { teamOn: false };
+        if (!extraction.teamOn) { (task as any)._l2Skipped = true; return; }
 
         if (signal?.aborted) throw signal.reason ?? new Error("executeL2: aborted before start");
 
@@ -3834,6 +3856,8 @@ export class TdaiGateway {
         if (!gateway.config.memory.extraction.enabled) return;
         const instanceId = typeof task.data?.instanceId === "string" ? task.data.instanceId : undefined;
         if (!instanceId) throw new Error(`L3 task ${task.id} missing instanceId`);
+        const teamId = task.teamId ?? (typeof task.data?.teamId === "string" ? task.data.teamId : undefined);
+        if (!teamId || !(await (await gateway.ensureMetadataService(instanceId)).teamMemoryExtraction(teamId)).teamOn) return;
 
         if (signal?.aborted) throw signal.reason ?? new Error("executeL3: aborted before start");
 

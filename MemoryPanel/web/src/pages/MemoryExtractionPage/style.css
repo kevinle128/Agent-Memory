@@ -1,0 +1,31 @@
+._me-page { padding: 4px 0 24px; max-width: 880px; }
+._me-page h2, ._me-page h3, ._me-page p, ._me-page ul { margin: 0; }
+._me-title { margin-bottom: 16px; }
+._me-title h2 { font-size: 20px; }
+._me-mut { color: rgba(0,0,0,.6); }
+._me-small { font-size: 13px; }
+._me-card { border: 1px solid #dce4eb; border-radius: 10px; background: #fff; }
+._me-sec { padding: 20px; border-top: 1px solid #e7ebf0; }
+._me-sec:first-child { border-top: 0; }
+._me-row, ._me-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+._me-tag { padding: 2px 10px; border-radius: 12px; font-size: 12px; font-weight: 600; background: #eef0f3; }
+._me-tag._is-some, ._me-tag._is-all { background: #e3f6ea; color: #087443; }
+._me-options { display: flex; flex-direction: column; gap: 10px; margin-top: 14px; border: 0; padding: 0; }
+._me-option { display: flex; gap: 12px; padding: 14px 16px; border: 1px solid #dce4eb; border-radius: 8px; cursor: pointer; }
+._me-option:has(input:checked) { border-color: #0052d9; background: #f5f8ff; }
+._me-option input { margin-top: 4px; accent-color: #0052d9; }
+._me-option span span { display: block; }
+._me-people { margin-top: 16px; border: 1px solid #dce4eb; border-radius: 8px; }
+._me-people header { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; padding: 10px 14px; border-bottom: 1px solid #e7ebf0; }
+._me-people header input { flex: 1; min-width: 180px; height: 32px; padding: 0 10px; border: 1px solid #cfd5de; }
+._me-people button { border: 0; background: none; color: #0052d9; cursor: pointer; }
+._me-people ul { max-height: 290px; overflow: auto; list-style: none; padding: 0; }
+._me-people li + li { border-top: 1px solid #f0f2f5; }
+._me-people li label { display: flex; gap: 12px; align-items: center; padding: 9px 14px; cursor: pointer; }
+._me-people li label:hover { background: #fafbfc; }
+._me-people li label span { margin-left: auto; font-size: 12px; }
+._me-box { margin-top: 14px; padding: 10px 14px; border-radius: 8px; background: #fff5df; color: #8a5200; }
+._me-box._is-info { background: #f0f4fa; color: rgba(0,0,0,.75); }
+._me-box._is-bad { background: #fef2f2; color: #991b1b; }
+._me-primary { height: 32px; padding: 0 24px; border: 0; background: #0052d9; color: #fff; cursor: pointer; }
+._me-primary:disabled { background: #d5dbe5; color: #5b6675; cursor: default; }
