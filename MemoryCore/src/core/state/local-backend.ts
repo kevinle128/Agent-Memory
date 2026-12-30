@@ -265,6 +265,11 @@ export class LocalStateBackend implements IStateBackend {
     return this.taskQueue.map(({ task }) => ({ ...task }));
   }
 
+  /** Each task that is queued or has no ACK yet: it runs, is parked, or waits for a permit or a retry. */
+  openTasks(): TaskPayload[] {
+    return [...this.taskQueue, ...this.pendingTasks.values()].map(({ task }) => task);
+  }
+
   private deliverTask(queued: QueuedTask, ownerId: string): TaskPayload {
     const pending: PendingTask = { ...queued, ownerId, claimedAt: Date.now() };
     this.pendingTasks.set(queued.msgId, pending);
