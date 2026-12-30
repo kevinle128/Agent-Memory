@@ -30,6 +30,8 @@ import { WorkerPermitPool } from "./worker-permit-pool.js";
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
+/** The worker, the model stub and the files run in real time, so a busy machine needs more than the default of 1 s. */
+const WAIT = { timeout: 10_000 };
 const quietLogger = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} };
 
 const cleanups: Array<() => unknown> = [];
@@ -107,8 +109,8 @@ function otherTask(sessionId = "busy-session"): TaskPayload {
   };
 }
 
-const idle = (backend: LocalStateBackend) => vi.waitFor(() => expect(backend.getSnapshot()).toMatchObject({ queue: 0, pending: 0 }));
-const taken = (backend: LocalStateBackend) => vi.waitFor(() => expect(backend.getSnapshot()).toMatchObject({ queue: 0, pending: 1 }));
+const idle = (backend: LocalStateBackend) => vi.waitFor(() => expect(backend.getSnapshot()).toMatchObject({ queue: 0, pending: 0 }), WAIT);
+const taken = (backend: LocalStateBackend) => vi.waitFor(() => expect(backend.getSnapshot()).toMatchObject({ queue: 0, pending: 1 }), WAIT);
 
 describe("L1CatchUp when Core has other work", () => {
   async function expectNoStartThenStart(t: Awaited<ReturnType<typeof setup>>, becomeIdle: () => unknown) {
@@ -143,7 +145,7 @@ describe("L1CatchUp when Core has other work", () => {
     await t.backend.acquireLock(lock, "another-owner", HOUR);
     const worker = startWorker(t.backend, async () => {}, { permitPool: t.permits });
     await t.backend.enqueueTask(otherTask());
-    await vi.waitFor(() => expect(worker.getMetrics().parkedTasks).toBe(1));
+    await vi.waitFor(() => expect(worker.getMetrics().parkedTasks).toBe(1), WAIT);
     await t.loop.tick();
     expect(t.started()).toEqual(["s-1"]);
   });
@@ -365,7 +367,7 @@ describe("L1CatchUp with sessions that waited at the start", () => {
     const timers = [vi.spyOn(t.backend, "setTimer"), vi.spyOn(t.backend, "setTimerIfEarlier")];
 
     await t.loop.tick();
-    await vi.waitFor(async () => expect((await storedFailure(t, "s-wait")).reason).toBe("llm_error: status=400"));
+    await vi.waitFor(async () => expect((await storedFailure(t, "s-wait")).reason).toBe("llm_error: status=400"), WAIT);
     await idle(t.backend);
     await t.loop.tick();
     expect(t.started()).toEqual(["s-wait"]);
@@ -426,7 +428,7 @@ describe("L1CatchUp with a provider that refuses", () => {
     startL1Worker(t, model.llmRunner);
 
     await t.loop.tick();
-    await vi.waitFor(async () => expect((await storedFailure(t, "s-first")).reason).toBe("llm_error: status=402"));
+    await vi.waitFor(async () => expect((await storedFailure(t, "s-first")).reason).toBe("llm_error: status=402"), WAIT);
     await idle(t.backend);
     await t.loop.tick();
     expect(t.started()).toEqual(["s-first"]);
@@ -440,7 +442,7 @@ describe("L1CatchUp with a provider that refuses", () => {
     advanceClock(15 * 60_000);
     await t.loop.tick();
     expect(t.started()).toEqual(["s-first", "s-second"]);
-    await vi.waitFor(async () => expect(await storedFailure(t, "s-second")).toBeNull());
+    await vi.waitFor(async () => expect(await storedFailure(t, "s-second")).toBeNull(), WAIT);
   });
 
   it("starts one session between two pauses for a 503 with a short reset, and waits after a pause with a parked topic task", async () => {
@@ -472,7 +474,7 @@ describe("L1CatchUp with a provider that refuses", () => {
 
     // A topic task that fails during the pause stays parked; the wait after the limit holds the loop after the pause.
     await t.backend.enqueueTask({ ...otherTask(), id: "L2-topic", type: "L2" });
-    await vi.waitFor(() => expect(worker.getMetrics().parkedTasks).toBe(1));
+    await vi.waitFor(() => expect(worker.getMetrics().parkedTasks).toBe(1), WAIT);
     advanceClock(61_000);
     expect(maxProviderPauseRemainingMs()).toBe(0);
     expect(worker.getMetrics().parkedTasks).toBe(1);
@@ -490,7 +492,7 @@ describe("L1CatchUp with the L1 runner", () => {
       const state = JSON.parse((await t.storage.readFile(StoragePaths.checkpoint))!).runner_states["s-1"];
       expect(state.l1_failure).toBeNull();
       expect(state.l1_quarantine).toHaveLength(1);
-    });
+    }, WAIT);
   });
 });
 
@@ -503,7 +505,7 @@ describe("L1CatchUp timer", () => {
     await vi.advanceTimersByTimeAsync(59_999);
     expect(snapshot).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
-    await vi.waitFor(() => expect(t.started()).toEqual(["s-1"]));
+    await vi.waitFor(() => expect(t.started()).toEqual(["s-1"]), WAIT);
     t.loop.stop();
     snapshot.mockClear();
     await vi.advanceTimersByTimeAsync(180_000);
@@ -601,7 +603,7 @@ describe("L1CatchUp with sessions that have no scene run", () => {
     let runs = 0;
     const worker = startWorker(t.backend, async () => {}, {}, async () => { runs++; });
     await t.loop.tick();
-    await vi.waitFor(() => expect(worker.getMetrics().parkedTasks).toBe(1));
+    await vi.waitFor(() => expect(worker.getMetrics().parkedTasks).toBe(1), WAIT);
     expect(runs).toBe(0);
   });
 
