@@ -26,9 +26,9 @@ export function coreVisible(id: string, ctx: MenuVisibilityContext): boolean {
     case 'processing_history':
     case 'langfuse':
     case 'session_analysis':
-      return ctx.historyVisible;
+    // Team admins (team owners included) and system admins, as the page itself allows.
     case 'memory_extraction':
-      return ctx.userRole === 'admin';
+      return ctx.historyVisible;
     case 'analytics':
       return ctx.userRole === 'admin' && ctx.analyticsVisible;
     default:

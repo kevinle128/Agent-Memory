@@ -95,6 +95,12 @@ describe('web page catalog', () => {
     expect(organization('reviewer')).not.toContain('ext.demo.pending');
   });
 
+  it('shows Memory extraction to a team owner whose team role reads as member', () => {
+    const ctx: MenuVisibilityContext = { userRole: 'member', isSystemAdmin: false, historyVisible: true, analyticsVisible: false };
+    const observability = menuGroups(buildCatalog(fixturePages, [], []), ctx, groupOrder).find((g) => g.group === 'observability')?.ids;
+    expect(observability).toContain('memory_extraction');
+  });
+
   it('shows a page for everyone when it is open to all', () => {
     const open = { id: 'demo', pages: [{ ...DEMO.pages[0]!, visibleTo: 'all' as const }] };
     const catalog = buildCatalog(fixturePages, [open], ['demo']);
