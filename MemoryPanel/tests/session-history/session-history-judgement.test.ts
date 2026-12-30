@@ -96,6 +96,12 @@ describe('a judged use', () => {
     expect(judgementItem(l, 0, t)!.steps.filter((s) => s.text.includes('sessionHistory.judgement.reason.no_skill_text'))).toHaveLength(2);
   });
 
+  it('says that a use waits because the server could not read if the team is on, and goes on by itself', () => {
+    const text = judgementItem(load({ judgement: waiting('team_switch_unread') }), 0, t)!.steps.at(-1)!.text;
+    expect(text).toContain('sessionHistory.judgement.reason.team_switch_unread');
+    expect(text).toContain('sessionHistory.judgement.act.self');
+  });
+
   it.each(['waiting', 'stopped'])('shows a %s use with its reason and no answer', (status) => {
     const item = judgementItem(load({ judgement: waiting('timeout', { status }) }), 0, t)!;
     expect(item.answers).toBeUndefined();
@@ -240,7 +246,7 @@ describe('the texts', () => {
     ...['no_skill_text', 'other_load_no_text', 'no_load_line', 'no_evidence', 'task_changed', 'langfuse_unreachable', 'langfuse_keys_refused',
       'langfuse_not_connected', 'auth', 'quota_exhausted', 'rate_limit', 'level_refused', 'bad_request', 'timeout', 'server_error', 'overloaded',
       'network', 'aborted', 'context_too_long', 'unknown', 'empty_reply', 'unparseable', 'bad_field', 'cut', 'refusal', 'core_stopped',
-      'internal_error', 'other'].map((r) => `sessionHistory.judgement.reason.${r}`),
+      'internal_error', 'team_switch_unread', 'other'].map((r) => `sessionHistory.judgement.reason.${r}`),
     ...['admin', 'self'].map((a) => `sessionHistory.judgement.act.${a}`),
     ...['name', 'notYet', 'stoppedText', 'otherState', 'otherAnswer', 'opened', 'openedName', 'taskName', 'task', 'noTask', 'evidence', 'item', 'model', 'lastModel', 'level']
       .map((k) => `sessionHistory.judgement.${k}`),

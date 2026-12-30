@@ -1,0 +1,132 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+  changedRows,
+  choiceGroups,
+  createSaver,
+  SKILL_STEPS,
+  saveRows,
+} from '../../web/src/pages/ModelProviderPage/lib/skill-models';
+import { setting, sources, unset } from './skill-models-fixture';
+
+const choice = (source_group_id: string, model: string) => ({ source_group_id, model });
+const settings = { 'skill-split': setting(), 'skill-judge': setting({ model: 'claude-sonnet-5-6' }) };
+
+describe('rows', () => {
+  it('has the split and then the judge', () => {
+    expect([...SKILL_STEPS]).toEqual(['skill-split', 'skill-judge']);
+  });
+});
+
+describe('choices', () => {
+  it('groups the selected and available models of the sources that are on', () => {
+    expect(choiceGroups(sources).map((g) => [g.source.group_id, g.models])).toEqual([
+      ['g-anthropic', ['claude-haiku-5-5', 'claude-sonnet-5-6']],
+      ['g-openai', ['gpt-example', 'claude-sonnet-5-6']],
+    ]);
+  });
+});
+
+describe('changed rows', () => {
+  it('has only the rows with another choice than the saved one', () => {
+    const drafts = {
+      'skill-split': choice('g-anthropic', 'claude-haiku-5-5'),
+      'skill-judge': choice('g-openai', 'claude-sonnet-5-6'),
+    };
+    expect(changedRows(settings, drafts, sources)).toEqual([{ step: 'skill-judge', choice: drafts['skill-judge'] }]);
+  });
+
+  it('counts the first choice of a step with no saved model', () => {
+    const drafts = { 'skill-split': choice('g-anthropic', 'claude-sonnet-5-6') };
+    expect(changedRows({ ...settings, 'skill-split': unset() }, drafts, sources)).toHaveLength(1);
+  });
+
+  it('does not send a choice that is gone meanwhile', () => {
+    expect(changedRows(settings, { 'skill-split': choice('g-off', 'off-model') }, sources)).toEqual([]);
+  });
+});
+
+describe('save', () => {
+  const rows = [
+    { step: 'skill-split' as const, choice: choice('g-openai', 'gpt-example') },
+    { step: 'skill-judge' as const, choice: choice('g-openai', 'claude-sonnet-5-6') },
+  ];
+
+  it('sends one update for each row at the same time, and keeps good and bad apart', async () => {
+    const answer = setting({ source_group_id: 'g-openai', model: 'gpt-example' });
+    const waiting: (() => void)[] = [];
+    const update = vi.fn(
+      (step: string) =>
+        new Promise<typeof answer>((resolve, reject) => {
+          waiting.push(() => (step === 'skill-split' ? resolve(answer) : reject(new Error('SKILL_JUDGE_REJECTED: auth'))));
+        }),
+    );
+    const get = vi.fn();
+    const result = saveRows(rows, update, get);
+    expect(update.mock.calls).toEqual(rows.map((r) => [r.step, r.choice]));
+    waiting.forEach((finish) => finish());
+    expect(await result).toEqual({
+      saved: { 'skill-split': answer },
+      failures: { 'skill-judge': 'SKILL_JUDGE_REJECTED: auth' },
+    });
+  });
+
+  describe('a fault after which the result is not known', () => {
+    const [row] = rows;
+    const stored = setting({ source_group_id: 'g-openai', model: 'gpt-example' });
+    const lost = async () => {
+      throw new Error('timeout');
+    };
+
+    it('counts the row as saved when Core holds the choice', async () => {
+      const get = vi.fn(async () => stored);
+      expect(await saveRows([row!], lost, get)).toEqual({ saved: { 'skill-split': stored }, failures: {} });
+      expect(get.mock.calls).toEqual([['skill-split']]);
+    });
+
+    it.each([
+      ['another model', setting()],
+      ['no model', unset('gpt-example')],
+    ])('keeps the failure when Core holds %s', async (_name, value) => {
+      expect(await saveRows([row!], lost, async () => value)).toEqual({ saved: {}, failures: { 'skill-split': 'timeout' } });
+    });
+
+    it('keeps the failure of the save when the setting cannot be read either', async () => {
+      const get = vi.fn(async () => {
+        throw new Error('still down');
+      });
+      expect(await saveRows([row!], lost, get)).toEqual({ saved: {}, failures: { 'skill-split': 'timeout' } });
+    });
+
+    it.each(['SKILL_JUDGE_REJECTED: timeout', 'SOURCE_NOT_FOUND: gone', 'SOURCE_DISABLED: off', 'SOURCE_MODEL_NOT_FOUND: no'])(
+      'does not read again after the refusal %s, which is certain',
+      async (message) => {
+        const get = vi.fn(async () => stored);
+        const refused = async () => {
+          throw new Error(message);
+        };
+        expect(await saveRows([row!], refused, get)).toEqual({ saved: {}, failures: { 'skill-split': message } });
+        expect(get).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  it('sends nothing for a second click', async () => {
+    const update = vi.fn(async () => setting());
+    const hooks = { busy: vi.fn(), saved: vi.fn(), failed: vi.fn() };
+    const save = createSaver();
+    const first = save(() => saveRows(rows, update, vi.fn()), hooks);
+    await save(() => saveRows(rows, update, vi.fn()), hooks);
+    await first;
+    expect(update).toHaveBeenCalledTimes(2);
+    expect(hooks.saved).toHaveBeenCalledTimes(1);
+  });
+
+  it('can save again after a write that ended with a fault', async () => {
+    const hooks = { busy: vi.fn(), saved: vi.fn(), failed: vi.fn() };
+    const save = createSaver();
+    await save(() => Promise.reject(new Error('no')), hooks);
+    await save(() => Promise.resolve('ok'), hooks);
+    expect(hooks.failed).toHaveBeenCalledTimes(1);
+    expect(hooks.saved).toHaveBeenCalledWith('ok');
+  });
+});

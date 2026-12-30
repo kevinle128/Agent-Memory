@@ -1,5 +1,5 @@
 import type { ProviderGroup, SourceModel } from '../../web/src/lib/api/model-providers';
-import type { SkillJudgeSetting } from '../../web/src/lib/api/skill-judge';
+import type { SkillModelSetting } from '../../web/src/lib/api/skill-models';
 
 const model = (id: string, more: Partial<SourceModel> = {}) =>
   ({ id, display_name: id, enabled: true, available: true, ...more }) as SourceModel;
@@ -25,21 +25,20 @@ export const sources: ProviderGroup[] = [
       model('claude-withdrawn', { available: false }),
     ],
   }),
-  source('g-openai', { source_models: [model('gpt-example')] }),
+  source('g-openai', { source_models: [model('gpt-example'), model('claude-sonnet-5-6')] }),
   source('g-off', { source_enabled: false, source_models: [model('off-model')] }),
+  source('g-empty', { source_models: [model('never-ticked', { enabled: false })] }),
 ];
 
-export const setting = (more: Partial<SkillJudgeSetting> = {}): SkillJudgeSetting => ({
+export const setting = (more: Partial<SkillModelSetting> = {}): SkillModelSetting => ({
   configured: true,
-  enabled: true,
   source_group_id: 'g-anthropic',
   source_name: 'g-anthropic-source',
   model: 'claude-haiku-5-5',
-  thinking: 'high',
+  thinking: 'medium',
   problem: null,
-  levels: {
-    'g-anthropic': ['default', 'low', 'medium', 'high', 'xhigh', 'max'],
-    'g-openai': ['default', 'low', 'medium', 'high', 'xhigh'],
-  },
   ...more,
 });
+
+export const unset = (model = 'claude-sonnet-5-6') =>
+  setting({ configured: false, source_group_id: '', source_name: null, model });
