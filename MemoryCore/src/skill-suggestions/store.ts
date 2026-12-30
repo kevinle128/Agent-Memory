@@ -27,6 +27,12 @@ export const SAME_KIND = 0.5;
 /** A session is failed after this many tries at the same step. */
 export const MAX_TRIES = 3;
 
+export interface TeamSessions {
+  done: number;
+  waiting: number;
+  failed: number;
+}
+
 export interface SessionRow {
   userId: string;
   sessionId: string;
@@ -359,6 +365,27 @@ export class SkillSuggestionStore {
       .run(now, teamId);
   }
 
+  /** The sessions that the search has taken for a team, by how they stand for it. */
+  teamSessions(teamId: string): TeamSessions {
+    // A session has one state for all its teams: after a skip for a team that is off, only what a team is owed tells them apart.
+    // A run opens no work row for a team that is off, so such a session is only in what the team is owed.
+    const rows = this.db
+      .prepare(`SELECT CASE
+          WHEN s.status IN ('done', 'failed') THEN s.status
+          WHEN s.status IN ('waiting', 'running') THEN 'waiting'
+          WHEN s.reason = 'team_off' THEN CASE WHEN EXISTS (SELECT 1 FROM skill_suggestion_owed o
+            WHERE o.user_id = t.user_id AND o.session_id = t.session_id AND o.team_id = t.team_id) THEN 'waiting' ELSE 'done' END
+        END AS state, COUNT(*) AS n
+        FROM (SELECT user_id, session_id, team_id FROM skill_suggestion_work WHERE team_id = ?
+          UNION SELECT user_id, session_id, team_id FROM skill_suggestion_owed WHERE team_id = ?) t
+        JOIN skill_suggestion_sessions s ON s.user_id = t.user_id AND s.session_id = t.session_id
+        GROUP BY state`)
+      .all(teamId, teamId) as { state: keyof TeamSessions | null; n: number }[];
+    const counts: TeamSessions = { done: 0, waiting: 0, failed: 0 };
+    for (const row of rows) if (row.state) counts[row.state] = Number(row.n);
+    return counts;
+  }
+
   skip(s: SessionRow, reason: string): void {
     this.settle(s, "status = 'skipped', reason = ?", reason);
   }
@@ -457,11 +484,11 @@ export class SkillSuggestionStore {
 
   // ── Stopped providers ──
 
-  stopOf(provider: Provider | "judge"): { step: Step; reason: string; nextAt: number } | undefined {
-    const r = this.db.prepare("SELECT step, reason, next_at FROM skill_suggestion_providers WHERE provider = ? AND next_at IS NOT NULL").get(provider) as
-      | { step: Step; reason: string; next_at: number }
+  stopOf(provider: Provider | "judge"): { step: Step; reason: string; since: number; nextAt: number } | undefined {
+    const r = this.db.prepare("SELECT step, reason, since, next_at FROM skill_suggestion_providers WHERE provider = ? AND next_at IS NOT NULL").get(provider) as
+      | { step: Step; reason: string; since: number; next_at: number }
       | undefined;
-    return r && { step: r.step, reason: r.reason, nextAt: Number(r.next_at) };
+    return r && { step: r.step, reason: r.reason, since: Number(r.since), nextAt: Number(r.next_at) };
   }
 
   /** A stop that is already there keeps its step, its start and, unless `newReason`, its reason, and gets the new time of its next test. */

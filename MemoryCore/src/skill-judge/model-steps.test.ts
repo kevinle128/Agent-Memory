@@ -67,6 +67,29 @@ describe("the problem that a stop of a step shows", () => {
   ])("of the split for %s is %s", (reason, problem) => {
     expect(SKILL_MODEL_STEPS.skill_split.problem(reason)).toBe(problem);
   });
+
+  it.each([
+    ["provider_missing status=401 provider=jev step=judge", "auth"],
+    ["provider_missing status=403 provider=embedding step=embed", "auth"],
+    ["provider_missing provider=embedding step=embed", null],
+    ["provider_missing provider=jev step=judge", null],
+    ["http_404 provider=jev step=judge", "not_found"],
+    ["embedding_failed status=404 provider=embedding step=embed", "not_found"],
+    ["http_500 provider=jev step=judge", "unreachable"],
+    ["http_503 provider=jev step=judge", "unreachable"],
+    ["fetch_failed provider=jev step=judge", "unreachable"],
+    ["embedding_timeout provider=embedding step=embed", "unreachable"],
+    ["embedding_failed status=500 provider=embedding step=embed", "unreachable"],
+    ["embedding_failed provider=embedding step=embed", "unreachable"],
+    ["provider_quota status=402 provider=jev step=judge", "quota"],
+    ["provider_quota status=402 provider=embedding step=embed", "quota"],
+    // The decision and embedding providers do not say which of the two a 429 is.
+    ["provider_quota status=429 provider=jev step=judge", "limited"],
+    ["provider_quota status=429 provider=embedding step=embed", "limited"],
+    ["judge_failed provider=jev step=judge", null],
+  ])("of the decision or embedding provider for %s is %s", (reason, problem) => {
+    expect(SKILL_MODEL_STEPS.skill_split.problem(reason)).toBe(problem);
+  });
 });
 
 describe("from a failed call of the split to the word on the card", () => {

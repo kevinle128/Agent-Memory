@@ -176,8 +176,9 @@ import {
 } from "../../core/decision/registry.js";
 import { getParamDef, loadDefaultRegistry } from "../config/param-registry.js";
 import { callSource, sourceLevels, type SourceCallError } from "../../skill-judge/source-call.js";
-import { levelFor, SKILL_MODEL_STEPS } from "../../skill-judge/model-steps.js";
+import { levelFor, searchProblem, SKILL_MODEL_STEPS } from "../../skill-judge/model-steps.js";
 import { sawNoCall } from "../../skill-suggestions/model.js";
+import type { TeamSessions } from "../../skill-suggestions/store.js";
 import { decisionFailureReason, type DecisionRuntimeConfig } from "../../core/decision/decision-runner.js";
 
 /** `team_id` of every group that is not a team pool. */
@@ -316,15 +317,18 @@ export interface AnalysisModelStatus {
   state: "ready" | "stopped" | "missing";
   /** False while the config is off or absent: "on" is refused then, also for a `stopped` model. */
   configOn: boolean;
-  stop: { step: string; model: string; reason: string; next_at: string } | null;
+  /** `problem`: the word for the fault, null when the reason names none. `since`: the first fault of this stop. */
+  stop: { step: string; model: string; reason: string; problem: string | null; since: string; next_at: string } | null;
 }
 
 /** Wiring of the task analysis, set by the gateway. */
 export interface SkillAnalysisHooks {
   /** `memory.skillSuggestions.enabled`. */
   serverEnabled: boolean;
-  stopOf: (model: AnalysisModel) => { step: string; reason: string; nextAt: number } | undefined;
+  stopOf: (model: AnalysisModel) => { step: string; reason: string; since: number; nextAt: number } | undefined;
   endStop: (model: AnalysisModel) => void;
+  /** The sessions of a team by state, or null while the search does not run. */
+  sessionsOf: (teamId: string) => TeamSessions | null;
 }
 
 /** Time limit of one decision provider call (probe and run-time). */
@@ -479,6 +483,7 @@ export class MetadataService {
     serverEnabled: false,
     stopOf: () => undefined,
     endStop: () => {},
+    sessionsOf: () => null,
   };
 
   constructor(
@@ -4668,13 +4673,18 @@ export class MetadataService {
   async skillAnalysisModels(): Promise<Record<AnalysisModel, AnalysisModelStatus>> {
     const { stopOf } = this.skillAnalysisHooks;
     // `model` is undefined when there is no config at all.
-    const status = (model: string | undefined, configOn: boolean, stop: ReturnType<typeof stopOf>): AnalysisModelStatus => {
+    const status = (name: AnalysisModel, model: string | undefined, configOn: boolean): AnalysisModelStatus => {
+      const stop = stopOf(name);
       // A config that turned itself off after a refused key still exists, and its stop keeps the status.
       if (model === undefined || (!configOn && !(stop && /\bstatus=40[13]\b/.test(stop.reason)))) return { state: "missing", configOn, stop: null };
       // A stop that says only that nothing was configured saw no call: with a config that is on, nothing has failed.
       if (!stop || (configOn && sawNoCall(stop.reason))) return { state: "ready", configOn, stop: null };
       // A stored reason is a fixed code, then the status, the provider and the step. Only the code is shown.
-      const shown = { step: stop.step, model, reason: stop.reason.split(" ")[0]!, next_at: new Date(stop.nextAt).toISOString() };
+      const problem = Object.values(SKILL_MODEL_STEPS).find((s) => s.stop === name)?.problem ?? searchProblem;
+      const shown = {
+        step: stop.step, model, reason: stop.reason.split(" ")[0]!, problem: problem(stop.reason),
+        since: new Date(stop.since).toISOString(), next_at: new Date(stop.nextAt).toISOString(),
+      };
       return { state: "stopped", configOn, stop: shown };
     };
     const split = await this.skillModelReadiness("skill_split");
@@ -4682,16 +4692,16 @@ export class MetadataService {
     const embedding = (await this.store.listInstanceUpstreamGroups({ group_type: "embedding" }))[0];
     const judge = await this.skillModelReadiness("skill_judge");
     return {
-      model: status(split.state === "ready" ? split.model : undefined, split.state === "ready", stopOf("model")),
-      jev: status(decision?.model_id, !!(decision?.enabled && decision.api_key), stopOf("jev")),
-      embedding: status(embedding?.model_id, !!(embedding?.enabled && embedding.api_key), stopOf("embedding")),
-      judge: status(judge.state === "ready" ? judge.model : undefined, judge.state === "ready", stopOf("judge")),
+      model: status("model", split.state === "ready" ? split.model : undefined, split.state === "ready"),
+      jev: status("jev", decision?.model_id, !!(decision?.enabled && decision.api_key)),
+      embedding: status("embedding", embedding?.model_id, !!(embedding?.enabled && embedding.api_key)),
+      judge: status("judge", judge.state === "ready" ? judge.model : undefined, judge.state === "ready"),
     };
   }
 
   async getTeamSkillAnalysis(ctx: V3AuthContext, teamId: string): Promise<Record<string, unknown>> {
     await this.assertTeamSettingsAdmin(ctx, teamId);
-    return this.toPublicTeamSkillAnalysis(await this.store.getTeamSkillAnalysis(teamId));
+    return this.toPublicTeamSkillAnalysis(teamId, await this.store.getTeamSkillAnalysis(teamId));
   }
 
   /** "Off" is always allowed; "on" needs the config of each of the four models to be on. */
@@ -4712,16 +4722,17 @@ export class MetadataService {
     } catch (e) {
       throw this.translateUpstreamConflict(e);
     }
-    return this.toPublicTeamSkillAnalysis(row);
+    return this.toPublicTeamSkillAnalysis(input.team_id, row);
   }
 
-  private async toPublicTeamSkillAnalysis(row: TeamSkillAnalysisEntity | null): Promise<Record<string, unknown>> {
+  private async toPublicTeamSkillAnalysis(teamId: string, row: TeamSkillAnalysisEntity | null): Promise<Record<string, unknown>> {
     const models = Object.entries(await this.skillAnalysisModels()).map(([name, { state, stop }]) => [name, { state, stop }]);
     return {
       enabled: row?.enabled ?? false,
       on_since: row?.enabled ? new Date(row.periods.at(-1)!.from).toISOString() : null,
       version: row?.version ?? null,
       server_enabled: this.skillAnalysisHooks.serverEnabled,
+      sessions: this.skillAnalysisHooks.sessionsOf(teamId),
       models: Object.fromEntries(models),
     };
   }

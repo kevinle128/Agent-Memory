@@ -141,6 +141,9 @@ export const META_ACTIONS = [
   'team-langfuse/get',
   'team-langfuse/test',
   'team-langfuse/save',
+  // The switch of one team for the analysis of its sessions: a team admin or System Admin. Core enforces the role.
+  'team-skill-analysis/get',
+  'team-skill-analysis/save',
 ] as const;
 
 export type MetaAction = (typeof META_ACTIONS)[number];

@@ -421,7 +421,7 @@ export function runSkillJudgeSettingContract(
       const group = await source("api-a");
       const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
       svc.setSkillAnalysisHooks({
-        stopOf: (m) => (m === stopKey ? { step: "s", reason: "model_timeout provider=other step=split", nextAt: 0 } : undefined),
+        stopOf: (m) => (m === stopKey ? { step: "s", reason: "model_timeout provider=other step=split", since: 0, nextAt: 0 } : undefined),
         endStop: () => {
           throw new Error(`database is locked ${KEY} ${BASE}`);
         },
@@ -450,7 +450,7 @@ export function runSkillJudgeSettingContract(
     it("names the stop of its own provider, and reports no problem again once that stop has ended", async () => {
       await update(await source("api-a"));
       const reason = name === "skill_judge" ? "auth status=401" : "model_call_failed status=401 provider=other step=split";
-      let stop: { step: string; reason: string; nextAt: number } | undefined = { step: "s", reason, nextAt: 0 };
+      let stop: { step: string; reason: string; since: number; nextAt: number } | undefined = { step: "s", reason, since: 0, nextAt: 0 };
       svc.setSkillAnalysisHooks({ stopOf: (m) => (m === stopKey ? stop : undefined) });
       expect((await get()).problem).toBe("auth");
       // A stop is retried by itself: the step stays ready.
@@ -471,7 +471,7 @@ export function runSkillJudgeSettingContract(
       ["bad_request status=404", "not_found"],
     ])("reports a source that stopped with %s as %s", async (reason, problem) => {
       await update(await source("api-a"));
-      svc.setSkillAnalysisHooks({ stopOf: () => ({ step: "skill_judge", reason, nextAt: 0 }) });
+      svc.setSkillAnalysisHooks({ stopOf: () => ({ step: "skill_judge", reason, since: 0, nextAt: 0 }) });
       expect((await get()).problem).toBe(problem);
     });
 
@@ -482,7 +482,7 @@ export function runSkillJudgeSettingContract(
     ])("reports %s of the setting before the stop of the source", async (problem, act) => {
       const group = await source("api-a");
       await update(group);
-      svc.setSkillAnalysisHooks({ stopOf: () => ({ step: "s", reason: "timeout", nextAt: 0 }) });
+      svc.setSkillAnalysisHooks({ stopOf: () => ({ step: "s", reason: "timeout", since: 0, nextAt: 0 }) });
       await act(group);
       expect((await get()).problem).toBe(problem);
     });
