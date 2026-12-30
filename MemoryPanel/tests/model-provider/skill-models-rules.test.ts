@@ -12,12 +12,13 @@ const choice = (source_group_id: string, model: string) => ({ source_group_id, m
 const settings = {
   'skill-split': setting(),
   'skill-judge': setting({ model: 'claude-sonnet-5-6' }),
+  'skill-pair': setting(),
   'skill-group': setting(),
 };
 
 describe('rows', () => {
-  it('has the split, the judge and then the grouping', () => {
-    expect([...SKILL_STEPS]).toEqual(['skill-split', 'skill-judge', 'skill-group']);
+  it('has the split, the judge, the pair question and then the grouping', () => {
+    expect([...SKILL_STEPS]).toEqual(['skill-split', 'skill-judge', 'skill-pair', 'skill-group']);
   });
 });
 
@@ -42,6 +43,13 @@ describe('changed rows', () => {
   it('counts the first choice of a step with no saved model', () => {
     const drafts = { 'skill-split': choice('g-anthropic', 'claude-sonnet-5-6') };
     expect(changedRows({ ...settings, 'skill-split': unset() }, drafts, sources)).toHaveLength(1);
+  });
+
+  it('takes JEV, which is no source of the table, for the pair question only', () => {
+    const jev = choice('jev', 'JEV');
+    expect(changedRows(settings, { 'skill-split': jev, 'skill-judge': jev, 'skill-pair': jev, 'skill-group': jev }, sources)).toEqual([
+      { step: 'skill-pair', choice: jev },
+    ]);
   });
 
   it('does not send a choice that is gone meanwhile', () => {
@@ -101,7 +109,7 @@ describe('save', () => {
       expect(await saveRows([row!], lost, get)).toEqual({ saved: {}, failures: { 'skill-split': 'timeout' } });
     });
 
-    it.each(['SKILL_JUDGE_REJECTED: timeout', 'SOURCE_NOT_FOUND: gone', 'SOURCE_DISABLED: off', 'SOURCE_MODEL_NOT_FOUND: no'])(
+    it.each(['SKILL_JUDGE_REJECTED: timeout', 'SOURCE_NOT_FOUND: gone', 'SOURCE_DISABLED: off', 'SOURCE_MODEL_NOT_FOUND: no', 'DECISION_PROVIDER_NOT_CONFIGURED: off'])(
       'does not read again after the refusal %s, which is certain',
       async (message) => {
         const get = vi.fn(async () => stored);

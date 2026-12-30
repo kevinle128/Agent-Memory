@@ -83,7 +83,7 @@ describe("the task analysis switch on a started gateway", () => {
     expect(await read(false)).toMatchObject({
       enabled: false, server_enabled: false, sessions: null,
       // The server has a model of its own, and it does not count.
-      models: { model: { state: "missing", stop: null }, jev: { state: "missing" }, embedding: { state: "missing" }, judge: { state: "missing" }, group: { state: "missing" } },
+      models: { model: { state: "missing", stop: null }, pair: { state: "missing" }, embedding: { state: "missing" }, judge: { state: "missing" }, group: { state: "missing" } },
     });
   }, 60_000);
 

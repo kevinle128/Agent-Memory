@@ -65,11 +65,13 @@ export interface StepData {
   /** The tasks that came close to this one, with their scores. */
   candidates?: { taskId: string; score: number }[];
   /** Each answer about a pair of this task and another, the "no" answers too. */
-  answers?: { taskId: string; probability: number }[];
+  answers?: { taskId: string; probability: number; model?: string }[];
   /** The answers about the group of this task and the task itself. */
   guide?: number;
   fit?: number;
   skill?: number;
+  /** The model that gave `guide`, `fit` and `skill`; the model of the record of this step named the group. */
+  judge?: string;
   /** The paid name of the group, until its check is written. */
   name?: GroupName & { digest: string };
 }
@@ -754,7 +756,7 @@ export class SkillSuggestionStore {
       for (const { a, b, probability } of pairs) {
         for (const [taskId, other] of [[a, b], [b, a]] as const) {
           const have = this.step(taskId, 5);
-          const answers = [...(have?.data.answers ?? []).filter((x) => x.taskId !== other), { taskId: other, probability }];
+          const answers = [...(have?.data.answers ?? []).filter((x) => x.taskId !== other), { taskId: other, probability, model: record.model }];
           const yes = answers.some((x) => x.probability >= SAME_KIND);
           const status = have?.status === "waiting" ? "waiting" : yes ? "passed" : "stopped";
           this.writeStep(taskId, 5, { ...record, status, reason: status === "stopped" ? "no_same_task" : "", data: { answers } });

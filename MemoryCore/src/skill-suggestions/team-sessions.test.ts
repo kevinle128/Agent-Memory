@@ -77,12 +77,12 @@ describe("the sessions of a team by state", () => {
   });
 
   it("gives the start of a stop, and keeps it at a second fault", () => {
-    store.stopProvider("jev", "judge", "fetch_failed provider=jev step=judge", 1_000, 2_000);
-    store.stopProvider("jev", "judge", "http_500 provider=jev step=judge", 3_000, 4_000);
-    expect(store.stopOf("jev")).toMatchObject({ since: 1_000, nextAt: 4_000 });
-    store.answered("jev", 5_000);
-    store.stopProvider("jev", "judge", "fetch_failed provider=jev step=judge", 6_000, 7_000);
-    expect(store.stopOf("jev")).toMatchObject({ since: 6_000 });
+    store.stopProvider("pair", "judge", "fetch_failed provider=jev step=judge", 1_000, 2_000);
+    store.stopProvider("pair", "judge", "http_500 provider=jev step=judge", 3_000, 4_000);
+    expect(store.stopOf("pair")).toMatchObject({ since: 1_000, nextAt: 4_000 });
+    store.answered("pair", 5_000);
+    store.stopProvider("pair", "judge", "fetch_failed provider=jev step=judge", 6_000, 7_000);
+    expect(store.stopOf("pair")).toMatchObject({ since: 6_000 });
   });
 });
 

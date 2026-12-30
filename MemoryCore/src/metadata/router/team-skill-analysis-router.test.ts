@@ -26,7 +26,7 @@ interface Person {
 // No known key prefix, so only the field name can hide it in a log.
 const SECRET = "Zq7vWm2Xk9RbJf4HqY8n";
 const ENDPOINT = "https://models.example/v1";
-const MODELS = ["model", "jev", "embedding", "judge", "group"];
+const MODELS = ["model", "pair", "embedding", "judge", "group"];
 const ready = { state: "ready", stop: null };
 const missing = { state: "missing", stop: null };
 const noSessions = { done: 0, waiting: 0, failed: 0 };
@@ -104,6 +104,12 @@ describe("the task analysis switch of a team", () => {
       scope: "global", user_id: null, module: "skill_group", param_name: "setting", description: "d",
       param_value: JSON.stringify({ enabled: true, source_group_id: sourceGroupId, model: "split-model", thinking: "medium" }),
     });
+  /** The choice of the model of the pair question: JEV, a model of a source, or none. */
+  const pairSetting = (sourceGroupId: string) =>
+    store.upsertConfigParam({
+      scope: "global", user_id: null, module: "skill_pair", param_name: "setting", description: "d",
+      param_value: JSON.stringify({ enabled: true, source_group_id: sourceGroupId, model: sourceGroupId === "jev" ? "JEV" : "split-model", thinking: "medium" }),
+    });
   async function addJudge(): Promise<string> {
     const seen = "2026-01-01T00:00:00.000Z";
     const source = await store.createInstanceUpstreamGroup({
@@ -114,12 +120,14 @@ describe("the task analysis switch of a team", () => {
     await judgeSetting(source.group_id);
     await splitSetting(source.group_id);
     await groupSetting(source.group_id);
+    // JEV, unless a test chooses another model.
+    await pairSetting("jev");
     return source.group_id;
   }
 
   /** As the search stores it after a failed call. */
   const stopJev = (status: number, code = "provider_quota") =>
-    stops.stopProvider("jev", "judge", `${code} status=${status} provider=jev step=judge`, 1_000, 2_000);
+    stops.stopProvider("pair" as Provider, "judge", `${code} status=${status} provider=jev step=judge`, 1_000, 2_000);
   const jevStop = (reason: string, problem: string | null) => ({
     step: "judge", model: "decision-model", reason, problem, since: new Date(1_000).toISOString(), next_at: new Date(2_000).toISOString(),
   });
@@ -185,7 +193,7 @@ describe("the task analysis switch of a team", () => {
   it("shows a team that was never saved as off", async () => {
     expect(await get()).toEqual({
       enabled: false, on_since: null, version: null, server_enabled: true, sessions: noSessions,
-      models: { model: ready, jev: ready, embedding: ready, judge: ready, group: ready },
+      models: { model: ready, pair: ready, embedding: ready, judge: ready, group: ready },
     });
     expect((await service.teamAnalysis(teamA)).on).toBe(false);
     expect(await store.getTeamSkillAnalysis(teamA)).toBeNull();
@@ -212,9 +220,10 @@ describe("the task analysis switch of a team", () => {
     await judgeSetting("");
     await splitSetting("");
     await groupSetting("");
+    await pairSetting("");
     expect(await get()).toEqual({
       enabled: false, on_since: null, version: null, server_enabled: false, sessions: null,
-      models: { model: missing, jev: missing, embedding: missing, judge: missing, group: missing },
+      models: { model: missing, pair: missing, embedding: missing, judge: missing, group: missing },
     });
     expect(await on()).toMatchObject(refused(MODELS));
     expect((await off()).body.data).toMatchObject({ enabled: false, version: 1 });
@@ -223,8 +232,10 @@ describe("the task analysis switch of a team", () => {
   it.each([
     ["model", async () => splitSetting("")],
     ["model", async () => splitSetting("no-such-source")],
-    ["jev", async () => removeConfig("decision")],
-    ["jev", async () => toggle("decision", false)],
+    ["pair", async () => removeConfig("decision")],
+    ["pair", async () => toggle("decision", false)],
+    ["pair", async () => pairSetting("")],
+    ["pair", async () => pairSetting("no-such-source")],
     ["embedding", async () => removeConfig("embedding")],
     ["embedding", async () => toggle("embedding", false)],
     ["judge", async () => judgeSetting("")],
@@ -239,9 +250,24 @@ describe("the task analysis switch of a team", () => {
     expect((await off()).status).toBe(200);
   });
 
+  it("needs no JEV card while a model of a source answers the pair question", async () => {
+    await pairSetting(judgeSource);
+    await removeConfig("decision");
+    expect((await get()).models.pair).toEqual(ready);
+    expect((await on()).status).toBe(200);
+  });
+
+  it("shows the stop of a model of a source for the pair question", async () => {
+    await pairSetting(judgeSource);
+    stops.stopProvider("pair" as Provider, "judge", "provider_quota kind=rate_limit status=429 provider=other step=judge", 1_000, 2_000);
+    expect((await get()).models.pair).toEqual({ state: "stopped", stop: {
+      step: "judge", model: "split-model", reason: "provider_quota", problem: "rate_limit", since: new Date(1_000).toISOString(), next_at: new Date(2_000).toISOString(),
+    } });
+  });
+
   it("refuses on with the four other models alone, and takes it once the model that groups is there", async () => {
     await groupSetting("");
-    expect((await get()).models).toMatchObject({ model: ready, jev: ready, embedding: ready, judge: ready, group: missing });
+    expect((await get()).models).toMatchObject({ model: ready, pair: ready, embedding: ready, judge: ready, group: missing });
     expect(await on()).toMatchObject(refused(["group"]));
     await groupSetting(judgeSource);
     expect((await on()).status).toBe(200);
@@ -258,22 +284,22 @@ describe("the task analysis switch of a team", () => {
   it("keeps a team on when a model goes away, and refuses a new save of on", async () => {
     await on();
     await toggle("decision", false);
-    expect(await get()).toMatchObject({ enabled: true, models: { jev: missing } });
+    expect(await get()).toMatchObject({ enabled: true, models: { pair: missing } });
     expect((await service.teamAnalysis(teamA)).on).toBe(true);
-    expect(await on()).toMatchObject(refused(["jev"]));
+    expect(await on()).toMatchObject(refused(["pair"]));
     expect((await off()).body.data).toMatchObject({ enabled: false });
   });
 
   it("lets a team switch on over a stop, shows it, and shows it no more after the first good call", async () => {
     stopJev(429);
-    expect((await get()).models.jev).toEqual({ state: "stopped", stop: jevStop("provider_quota", "limited") });
+    expect((await get()).models.pair).toEqual({ state: "stopped", stop: jevStop("provider_quota", "limited") });
     expect((await on()).status).toBe(200);
     const guard = providerGuard({
       store: stops, session: { userId: "u", sessionId: "s", current: () => true }, teamId: () => teamA,
-      test: { model: async () => {}, jev: async () => {}, embedding: async () => {} }, now: () => 3_000,
+      test: { model: async () => {}, pair: async () => {}, embedding: async () => {} }, now: () => 3_000,
     });
     await guard("judge", async () => 1);
-    expect((await get()).models.jev).toEqual(ready);
+    expect((await get()).models.pair).toEqual(ready);
   });
 
   it.each([401, 403])("shows a config that turned itself off after %i as stopped, and refuses on", async (status) => {
@@ -282,19 +308,19 @@ describe("the task analysis switch of a team", () => {
     stops.stopProvider("embedding", "embed", `provider_missing status=${status} provider=embedding step=embed`, 1_000, 2_000);
     await service.disableEmbeddingIfVersion((await service.getEmbeddingRuntimeConfig())!.version);
     expect((await get()).models).toMatchObject({
-      jev: { state: "stopped", stop: jevStop("provider_missing", "auth") },
+      pair: { state: "stopped", stop: jevStop("provider_missing", "auth") },
       embedding: { state: "stopped", stop: { step: "embed", model: "embedding-model", reason: "provider_missing" } },
     });
-    expect(await on()).toMatchObject(refused(["jev", "embedding"]));
+    expect(await on()).toMatchObject(refused(["pair", "embedding"]));
     // Removed is not turned off: the stop is old then.
     await removeConfig("decision");
-    expect((await get()).models.jev).toEqual(missing);
+    expect((await get()).models.pair).toEqual(missing);
   });
 
   it("shows a config that an admin turned off after another fault as missing", async () => {
     stopJev(429);
     await toggle("decision", false);
-    expect((await get()).models.jev).toEqual(missing);
+    expect((await get()).models.pair).toEqual(missing);
   });
 
   it("shows the stop that the judge stored under its own key", async () => {
@@ -313,13 +339,15 @@ describe("the task analysis switch of a team", () => {
   it.each([
     ["model", "split", "model_not_configured provider=model step=split"],
     ["embedding", "embed", "provider_missing provider=embedding step=embed"],
+    ["pair", "judge", "model_not_configured provider=model step=judge"],
   ] as const)("shows %s as ready once its config is there, while the stop of the time without it is stored", async (name, step, reason) => {
     stops.stopProvider(name as Provider, step, reason, 1_000, 2_000);
-    if (name === "model") await splitSetting("");
+    const setting = name === "model" ? splitSetting : name === "pair" ? pairSetting : undefined;
+    if (setting) await setting("");
     else await removeConfig("embedding");
     expect((await get()).models[name]).toEqual(missing);
 
-    if (name === "model") await splitSetting(judgeSource);
+    if (setting) await setting(judgeSource);
     else await addConfig("embedding");
     expect((await get()).models[name]).toEqual(ready);
     expect((await on()).status).toBe(200);
@@ -329,9 +357,9 @@ describe("the task analysis switch of a team", () => {
 
   it.each([
     ["model", "split", "provider_quota status=429 provider=other step=split"],
-    ["jev", "judge", "provider_missing status=401 provider=jev step=judge"],
+    ["pair", "judge", "provider_missing status=401 provider=jev step=judge"],
     // The decision provider gives this code also for a config that it cannot use.
-    ["jev", "judge", "provider_missing provider=jev step=judge"],
+    ["pair", "judge", "provider_missing provider=jev step=judge"],
     ["embedding", "embed", "provider_missing status=403 provider=embedding step=embed"],
     ["embedding", "embed", "embedding_failed status=500 provider=embedding step=embed"],
   ] as const)("keeps %s stopped at the step %s for: %s", async (name, step, reason) => {
@@ -359,7 +387,7 @@ describe("the task analysis switch of a team", () => {
     stops.stopProvider("group", "skill_group", "level_refused status=400", 1_000, 2_000);
     const { models } = await get();
     expect(Object.fromEntries(Object.entries<any>(models).map(([name, m]) => [name, m.stop.problem]))).toEqual({
-      model: "quota", jev: "limited", embedding: "not_found", judge: "rate_limit", group: "level_refused",
+      model: "quota", pair: "limited", embedding: "not_found", judge: "rate_limit", group: "level_refused",
     });
   });
 

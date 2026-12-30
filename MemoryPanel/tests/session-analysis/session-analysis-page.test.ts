@@ -24,7 +24,7 @@ const stopped = (problem: string | null) => ({
   },
 });
 
-const models = { model: ready, jev: ready, embedding: ready, judge: ready };
+const models = { model: ready, pair: ready, embedding: ready, judge: ready };
 const sessions = { done: 3, waiting: 1, failed: 1 };
 const off: TeamSkillAnalysis = {
   enabled: false,
@@ -92,7 +92,7 @@ describe('the switch of the session analysis of a team', () => {
 
   it.each([
     ['WRITE_CONFLICT: version differs', 'conflict'],
-    ['SKILL_ANALYSIS_MODEL_MISSING: these models are not configured or are off: jev', 'modelMissing'],
+    ['SKILL_ANALYSIS_MODEL_MISSING: these models are not configured or are off: pair', 'modelMissing'],
     ['internal error', 'other'],
   ])('reads the stored row again after "%s" and keeps the old one meanwhile', async (message, error) => {
     const { api, store } = setup(on);
@@ -174,19 +174,19 @@ const quiet = { server: false, missing: [], stopped: [] };
 describe('what the page shows', () => {
   it.each<[string, TeamSkillAnalysis, ReturnType<typeof seen>]>([
     ['off and ready', off, { ...quiet, status: 'off', disabled: false }],
-    ['off with a missing model', { ...off, models: { ...models, jev: missing } }, { ...quiet, status: 'off', disabled: true, missing: ['jev'] }],
-    ['off with a stopped model', { ...off, models: { ...models, jev: stopped('auth') } }, { ...quiet, status: 'off', disabled: false }],
+    ['off with a missing model', { ...off, models: { ...models, pair: missing } }, { ...quiet, status: 'off', disabled: true, missing: ['pair'] }],
+    ['off with a stopped model', { ...off, models: { ...models, pair: stopped('auth') } }, { ...quiet, status: 'off', disabled: false }],
     ['on and ready', on, { ...quiet, status: 'running', disabled: false }],
     ['on with a missing model', { ...on, models: { ...models, judge: missing } }, { ...quiet, status: 'paused', disabled: false, missing: ['judge'] }],
-    ['on with a stopped model', { ...on, models: { ...models, jev: stopped('quota') } }, { ...quiet, status: 'paused', disabled: false, stopped: ['jev'] }],
+    ['on with a stopped model', { ...on, models: { ...models, pair: stopped('quota') } }, { ...quiet, status: 'paused', disabled: false, stopped: ['pair'] }],
     [
       'on with a missing and a stopped model',
-      { ...on, models: { ...models, model: missing, jev: stopped('quota') } },
-      { ...quiet, status: 'paused', disabled: false, missing: ['model'], stopped: ['jev'] },
+      { ...on, models: { ...models, model: missing, pair: stopped('quota') } },
+      { ...quiet, status: 'paused', disabled: false, missing: ['model'], stopped: ['pair'] },
     ],
     [
       'the main switch off over all others: a team that is on can still turn off',
-      { ...on, server_enabled: false, sessions: null, models: { ...models, model: missing, jev: stopped('quota') } },
+      { ...on, server_enabled: false, sessions: null, models: { ...models, model: missing, pair: stopped('quota') } },
       { status: 'off', disabled: false, server: true, missing: [], stopped: [] },
     ],
     [
@@ -205,21 +205,27 @@ describe('what the page shows', () => {
   });
 
   it('lists the models in the order of the steps, whatever the order of the answer', () => {
-    expect(keys(viewOf({ ...off, models: { embedding: ready, group: ready, jev: ready, judge: ready, model: ready } }).rows)).toEqual([
+    expect(keys(viewOf({ ...off, models: { embedding: ready, group: ready, pair: ready, judge: ready, model: ready } }).rows)).toEqual([
       'model',
       'judge',
-      'jev',
+      'pair',
       'group',
       'embedding',
     ]);
     // A row follows the answer: a model that the answer does not have is not shown.
-    expect(keys(viewOf({ ...off, models: { jev: ready } }).rows)).toEqual(['jev']);
+    expect(keys(viewOf({ ...off, models: { pair: ready } }).rows)).toEqual(['pair']);
   });
 
   it('takes the names of the model that splits and of the judge from the card that chooses them', () => {
     const [split, judge] = viewOf(off).rows;
     expect([split!.name, split!.what]).toEqual(['skillModels.step.skill-split.name', 'skillModels.step.skill-split.what']);
     expect([judge!.name, judge!.what]).toEqual(['skillModels.step.skill-judge.name', 'skillModels.step.skill-judge.what']);
+  });
+
+  it('names the model of the pair question as its card does, and not as JEV', () => {
+    const row = viewOf(off).rows.find((r) => r.key === 'pair')!;
+    expect([row.name, row.what]).toEqual(['skillModels.step.skill-pair.name', 'skillModels.step.skill-pair.what']);
+    for (const bundle of [en, zh]) expect(Object.keys(bundle).filter((k) => k.startsWith('sessionAnalysis.model.jev'))).toEqual([]);
   });
 
   it.each([
@@ -247,14 +253,14 @@ describe('what the page shows', () => {
   });
 
   it.each(['auth', 'quota', 'rate_limit', 'limited', 'unreachable', 'level_refused', 'not_found'])('has a word and a sentence for %s', (problem) => {
-    const [row] = viewOf({ ...on, models: { jev: stopped(problem) } }).rows;
+    const [row] = viewOf({ ...on, models: { pair: stopped(problem) } }).rows;
     expect(row!.tag).toEqual({ tone: 'bad', key: `sessionAnalysis.tag.${problem}` });
     expect(row!.problem).toBe(`sessionAnalysis.problem.${problem}`);
     for (const bundle of [en, zh]) expect([bundle[row!.tag.key], bundle[row!.problem!]]).toEqual([expect.any(String), expect.any(String)]);
   });
 
   it.each([null, 'a_word_of_a_later_server'])('says only that the model cannot be used for %s', (problem) => {
-    const [row] = viewOf({ ...on, models: { jev: stopped(problem) } }).rows;
+    const [row] = viewOf({ ...on, models: { pair: stopped(problem) } }).rows;
     expect(row!.tag.key).toBe('sessionAnalysis.tag.stopped');
     expect(row!.problem).toBe('sessionAnalysis.problem.stopped');
     expect(en[row!.problem!]).toBe('This model cannot be used now.');

@@ -222,6 +222,17 @@ describe('what the skill tab says above the tasks', () => {
     }
   });
 
+  // A model of a source or JEV can answer the pair question, so no sentence names the one of them.
+  it.each([
+    ['English', enUS, ['Confirm repeated work', '{{yes}} of {{asked}} pairs are the same kind of work. Values: {{values}}.', 'so it was not sent to the checking model.']],
+    ['Chinese', zhCN, ['确认重复工作', '{{asked}} 对中有 {{yes}} 对属于同一类工作。值：{{values}}。', '因此未发送给核对模型。']],
+  ])('names no model as the one that checks, in %s', (_name, texts, [step, judged, notChecked]) => {
+    const all = texts as Record<string, string>;
+    expect(all['sessionHistory.step.skill.judge']).toBe(step);
+    expect(all['sessionHistory.task.judge']).toBe(judged);
+    expect(all['sessionHistory.task.skillNotChecked']!.endsWith(notChecked!)).toBe(true);
+  });
+
   it('says that Antigravity calls are counted too low, for its sessions only', () => {
     expect(notes({ tools: ['agy'] })).toContain('sessionHistory.task.antigravityNote');
     expect(notes({})).not.toContain('sessionHistory.task.antigravityNote');

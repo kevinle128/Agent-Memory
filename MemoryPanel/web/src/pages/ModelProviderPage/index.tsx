@@ -115,7 +115,8 @@ function ModelProviderContent() {
         </Alert>
       )}
       <div className="_memory-pc-grid">
-        {!readOnly && <ProviderCard kind="decision" readOnly={readOnly} />}
+        {/* The step of the pair question can use this card, so its settings are read again after a change. */}
+        {!readOnly && <ProviderCard kind="decision" readOnly={readOnly} onSaved={reload} />}
         <ProviderCard kind="embedding" readOnly={readOnly} />
         {!readOnly && <SkillModelsCard groups={groups} loading={loading} />}
       </div>

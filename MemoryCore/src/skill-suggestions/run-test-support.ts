@@ -1,6 +1,7 @@
 /**
  * A capture setup whose search runs the real steps: the server model answers from a script, the embedder reads a topic from the
- * text, the decision provider is the real JEV client with a scripted server, and the catalog is a list.
+ * text, the decision provider is the real JEV client with a scripted server, and the catalog is a list. The pair question goes to
+ * JEV unless a test chooses a text model.
  */
 
 import { afterEach } from "vitest";
@@ -9,7 +10,7 @@ import type { LLMRunParams, LLMRunner } from "../core/types.js";
 import type { DecisionRecord } from "../metadata/types.js";
 import type { CatalogEntry } from "./catalog.js";
 import type { Embedder } from "./compare.js";
-import { STAGES, type ModelStep } from "./model.js";
+import { STAGES, type Model, type ModelStep } from "./model.js";
 import { currentModels, skillSuggestionSteps, type StepDeps } from "./steps.js";
 import { SkillSuggestionStore, type Task } from "./store.js";
 import { T0, USER, batch, mark, setup, toolLoop, type ToolBlocks } from "./test-support.js";
@@ -51,6 +52,12 @@ export const nameAnswer = (skill: string) => JSON.stringify({ groups: [{ id: 0, 
 
 type Answer = (params: LLMRunParams, nth: number) => string | Promise<string>;
 
+/** The answer of a text model that gives this word, or the word of each id, to every question of a call. */
+export const words = (word: string | ((id: string) => string)): Answer => (p) =>
+  JSON.stringify(Object.fromEntries(
+    (JSON.parse(p.prompt) as { questions: { id: string }[] }).questions.map(({ id }) => [id, typeof word === "string" ? word : word(id)]),
+  ));
+
 export function scripted(answers: Partial<Record<ModelStep, Answer>> = {}, modelName = "scripted-model") {
   const calls: LLMRunParams[] = [];
   const of = (step: ModelStep) => calls.filter((c) => c.taskId === STAGES[step]);
@@ -62,6 +69,7 @@ export function scripted(answers: Partial<Record<ModelStep, Answer>> = {}, model
     },
     work_kind: (p) => JSON.stringify({ sentences: (JSON.parse(p.prompt) as { sentences: { n: number }[] }).sentences.map(({ n }) => ({ n, work_kind: KIND })) }),
     name: () => nameAnswer("fix-build"),
+    judge: words("rather yes"),
     test: () => "OK",
   };
   const llm: LLMRunner = {
@@ -102,6 +110,8 @@ export interface Providers {
   fetcher: typeof fetch;
   catalog: (teamId: string) => Promise<CatalogEntry[] | null>;
   team: StepDeps["team"];
+  /** The chosen model of the pair question, read for each call: JEV, or a model of a source. */
+  pair: () => Model | "jev";
 }
 
 /** The embedding provider, the decision provider and the skill catalog, each replaceable by a test. */
@@ -144,6 +154,7 @@ export function providers(): Providers {
     }) as typeof fetch,
     catalog: async () => [{ name: "fix-build", description: "Fix a failing build from its logs.", byName: false }],
     team: async () => ({ on: true, wasOn: () => true }),
+    pair: () => "jev",
   };
   return p;
 }
@@ -155,6 +166,7 @@ export function running(model = scripted(), p = providers(), install?: Parameter
     const deps = (): StepDeps => ({
       store: db(),
       model: () => ({ llm: next.llm, provider: "openai" }),
+      pairModel: () => p.pair(),
       embedding: () => p.embedding(),
       decision: { loadConfig: async () => p.config, recordAudit: (r) => p.record(r), fetcher: p.fetcher },
       catalog: (teamId) => p.catalog(teamId),

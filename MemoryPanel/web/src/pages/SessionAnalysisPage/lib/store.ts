@@ -72,7 +72,7 @@ export function createSessionAnalysisStore(api: SessionAnalysisApi) {
 const MODEL_TEXTS: Record<string, { name: string; what: string }> = {
   model: { name: 'skillModels.step.skill-split.name', what: 'skillModels.step.skill-split.what' },
   judge: { name: 'skillModels.step.skill-judge.name', what: 'skillModels.step.skill-judge.what' },
-  jev: { name: 'sessionAnalysis.model.jev.name', what: 'sessionAnalysis.model.jev.what' },
+  pair: { name: 'skillModels.step.skill-pair.name', what: 'skillModels.step.skill-pair.what' },
   group: { name: 'skillModels.step.skill-group.name', what: 'skillModels.step.skill-group.what' },
   embedding: { name: 'sessionAnalysis.model.embedding.name', what: 'sessionAnalysis.model.embedding.what' },
 };

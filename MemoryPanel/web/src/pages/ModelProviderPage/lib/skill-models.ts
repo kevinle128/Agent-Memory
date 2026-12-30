@@ -3,9 +3,15 @@ import type { ProviderGroup } from '@/lib/api/model-providers';
 import type { SkillModelChoice, SkillModelSetting } from '@/lib/api/skill-models';
 
 /** One row of the card for each entry, named by the action prefix of its setting. */
-export const SKILL_STEPS = ['skill-split', 'skill-judge', 'skill-group'] as const;
+export const SKILL_STEPS = ['skill-split', 'skill-judge', 'skill-pair', 'skill-group'] as const;
 export type SkillStep = (typeof SKILL_STEPS)[number];
 export type PerStep<T> = Partial<Record<SkillStep, T>>;
+
+/** The one choice that is no model of a source; Core takes it for the pair question only. */
+export const JEV_CHOICE: SkillModelChoice = { source_group_id: 'jev', model: 'JEV' };
+
+const isJev = (step: SkillStep, choice: SkillModelChoice) =>
+  step === 'skill-pair' && choice.source_group_id === JEV_CHOICE.source_group_id;
 
 const PROBLEMS = [
   'source_missing',
@@ -17,6 +23,7 @@ const PROBLEMS = [
   'level_refused',
   'not_found',
   'unreachable',
+  'limited',
 ];
 const REFUSED_KINDS = [
   'auth',
@@ -27,7 +34,12 @@ const REFUSED_KINDS = [
   'bad_request',
   'bad_form',
 ];
-const ERROR_CODES = ['SOURCE_NOT_FOUND', 'SOURCE_DISABLED', 'SOURCE_MODEL_NOT_FOUND'];
+const ERROR_CODES = [
+  'SOURCE_NOT_FOUND',
+  'SOURCE_DISABLED',
+  'SOURCE_MODEL_NOT_FOUND',
+  'DECISION_PROVIDER_NOT_CONFIGURED',
+];
 
 type Translate = (key: string, options?: Record<string, unknown>) => string;
 
@@ -48,9 +60,16 @@ export function choiceGroups(sources: readonly ProviderGroup[]) {
     .filter((group) => group.models.length > 0);
 }
 
-export function isOffered(sources: readonly ProviderGroup[], choice: SkillModelChoice): boolean {
-  return choiceGroups(sources).some(
-    (g) => g.source.group_id === choice.source_group_id && g.models.includes(choice.model),
+export function isOffered(
+  sources: readonly ProviderGroup[],
+  step: SkillStep,
+  choice: SkillModelChoice,
+): boolean {
+  return (
+    isJev(step, choice) ||
+    choiceGroups(sources).some(
+      (g) => g.source.group_id === choice.source_group_id && g.models.includes(choice.model),
+    )
   );
 }
 
@@ -82,7 +101,7 @@ export function changedRows(
 ): SaveRow[] {
   return SKILL_STEPS.flatMap((step) => {
     const choice = drafts[step];
-    return choice && isChanged(settings[step], choice) && isOffered(sources, choice)
+    return choice && isChanged(settings[step], choice) && isOffered(sources, step, choice)
       ? [{ step, choice }]
       : [];
   });
@@ -171,6 +190,7 @@ export function standingFailure(
 
 export function rowNotice(
   t: Translate,
+  step: SkillStep,
   setting: SkillModelSetting,
   draft: SkillModelChoice | undefined,
   failure: string | undefined,
@@ -179,10 +199,13 @@ export function rowNotice(
   const saved = savedChoice(setting);
   const standing = standingFailure(setting, draft, failure);
   if (standing !== undefined) {
-    return {
-      tone: 'err',
-      text: failureText(t, standing, saved && isOffered(sources, saved) ? saved.model : null),
-    };
+    // JEV is always in the list, so only its problem tells that no call goes to it.
+    const down =
+      saved &&
+      isJev(step, saved) &&
+      ['source_missing', 'source_off', 'auth'].includes(setting.problem ?? '');
+    const inUse = saved && !down && isOffered(sources, step, saved) ? saved.model : null;
+    return { tone: 'err', text: failureText(t, standing, inUse) };
   }
   if (isChanged(setting, draft)) return null;
   if (!saved) return { tone: 'warn', text: t('skillModels.none', { model: setting.model }) };
