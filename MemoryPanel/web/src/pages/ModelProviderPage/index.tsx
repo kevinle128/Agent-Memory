@@ -22,8 +22,8 @@ import { ProviderTable } from './components/ProviderTable';
 import { AddProviderModal } from './components/AddProviderModal';
 import { DeleteGroupDialog } from './components/DeleteGroupDialog';
 import { ProviderCard } from './components/ProviderCard';
-import { SkillJudgeCard } from './components/SkillJudgeCard';
-import { apiSources } from './lib/skill-judge';
+import { SkillModelsCard } from './components/SkillModelsCard';
+import { apiSources } from './lib/skill-models';
 import './style.css';
 
 export function ModelProviderPage() {
@@ -117,7 +117,7 @@ function ModelProviderContent() {
       <div className="_memory-pc-grid">
         {!readOnly && <ProviderCard kind="decision" readOnly={readOnly} />}
         <ProviderCard kind="embedding" readOnly={readOnly} />
-        {!readOnly && <SkillJudgeCard groups={groups} loading={loading} />}
+        {!readOnly && <SkillModelsCard groups={groups} loading={loading} />}
       </div>
       {error && groups.length === 0 ? (
         <Card>
