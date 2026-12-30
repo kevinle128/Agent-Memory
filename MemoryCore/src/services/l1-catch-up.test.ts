@@ -574,6 +574,15 @@ describe("L1CatchUp with sessions that have no scene run", () => {
     expect(scan).toHaveBeenCalledTimes(1);
   });
 
+  it("does not start a scene run of an excluded agent or of a built-in rule", async () => {
+    const t = await setup({});
+    lostScenes(t, [["agent:bench-judge-1:main"], ["temp:slug"], ["agent:kite:main"]]);
+    const loop = t.newLoop(new SessionFilter(["bench-judge-*"]));
+    await loop.tick();
+    await nextTick(t, loop);
+    expect(t.started()).toEqual([sceneKey("agent:kite:main")]);
+  });
+
   it("makes the task of a scene timer: same key, team, agent and instance", async () => {
     const t = await setup({});
     lostScenes(t, [["s-1"]]);

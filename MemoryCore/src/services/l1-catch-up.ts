@@ -181,7 +181,11 @@ export class L1CatchUp {
       this.waiting.shift();
     }
 
-    this.sceneless ??= await store?.listSessionsWithoutSceneRun?.();
+    if (!this.sceneless) {
+      // All entries of a scene key share its session id, so the filter keeps or drops them together.
+      const list = await store?.listSessionsWithoutSceneRun?.();
+      this.sceneless = list && { ...list, sessions: list.sessions.filter(({ sessionId }) => !sessionFilter.shouldSkip(sessionId)) };
+    }
     while (this.sceneless) {
       // The first entry whose agent is free; an entry of a busy agent stays in the list.
       const entry = this.sceneless.sessions.find((other) => !this.hasSceneTask(buildProfileL2Key(other)));
