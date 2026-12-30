@@ -77,6 +77,10 @@ export interface LlmCallHints {
   annotate?: (reply: string) => { errorKind?: "unparseable" | "empty_reply"; errorMessage?: string; verdict?: unknown } | undefined;
   /** Called with the record id after the record was stored. */
   onRecorded?: (id: string) => void;
+  /** Sessions whose text the call holds besides its own, for the kept input: a deletion of one of them reaches the record. */
+  sessions?: import("./report/llm-call-types.js").ModelCallSession[];
+  /** Told by the runner what it sent and what the source counted, for this call only. */
+  sent?: (call: import("./report/llm-call-types.js").ModelCallSent) => void;
 }
 
 export interface LLMRunParams {

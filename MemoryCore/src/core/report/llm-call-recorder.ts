@@ -14,6 +14,8 @@ import {
   truncateUtf8,
   type LlmCallRecord,
   type LlmCallStore,
+  type ModelCallRecord,
+  type ModelCallSent,
 } from "./llm-call-types.js";
 
 export interface LlmCallLogConfig {
@@ -25,6 +27,8 @@ export interface LlmCallLogConfig {
   bodyExcerptBytes: number;
   /** Records older than this are deleted. */
   retentionDays: number;
+  /** Stages whose input and answer are kept in an own file, for later tests. Empty by default. */
+  keepTextStages: string[];
 }
 
 export const DEFAULT_LLM_CALL_LOG_CONFIG: LlmCallLogConfig = {
@@ -32,6 +36,7 @@ export const DEFAULT_LLM_CALL_LOG_CONFIG: LlmCallLogConfig = {
   recordSuccessStages: [],
   bodyExcerptBytes: 1_024,
   retentionDays: 30,
+  keepTextStages: [],
 };
 
 const STORE_TIMEOUT_MS = 3_000;
@@ -45,6 +50,63 @@ export interface LlmCallRecorderOptions {
   getStore: () => LlmCallStore | undefined | Promise<LlmCallStore | undefined>;
   getInstanceId: () => string | undefined;
   logger?: Pick<Logger, "warn" | "debug">;
+}
+
+/** The stages that name every session whose text they hold. Only they are kept, so that each deletion reaches the record. */
+const STAGES_THAT_CAN_BE_KEPT = new Set([
+  "skill-suggestion-split", "skill-suggestion-work-kind", "skill-suggestion-summary", "skill-suggestion-pair", "skill-suggestion-name",
+  "skill_judge", "skill_group", "memory.l1-extract",
+]);
+
+/** Said once at the start for each name of the setting that is not kept. */
+export function warnUnknownModelCallStages(config: LlmCallLogConfig, logger: Pick<Logger, "warn">): void {
+  for (const stage of config.keepTextStages) {
+    if (!STAGES_THAT_CAN_BE_KEPT.has(stage)) logger.warn(`[llm-call-log] keepTextStages: no calls are kept for the stage "${stage}"`);
+  }
+}
+
+export const wantsModelCall = (config: LlmCallLogConfig, stage: string): boolean =>
+  config.enabled && STAGES_THAT_CAN_BE_KEPT.has(stage) && config.keepTextStages.includes(stage);
+
+const callsNotWritten = new Set<Promise<void>>();
+const toldNoModelCalls = new WeakSet<object>();
+
+/** It returns at once: the store is asked after the caller has its answer, so that no fault of it reaches the caller. */
+export function keepModelCall(opts: Pick<LlmCallRecorderOptions, "config" | "getStore" | "logger">, call: ModelCallRecord): void {
+  if (!wantsModelCall(opts.config, call.stage) || !call.answer.trim()) return;
+  const work = new Promise<void>((go) => setImmediate(go))
+    .then(async () => {
+      const store = await opts.getStore();
+      if (!store?.keepModelCall) {
+        const who = store ?? opts.config;
+        if (!toldNoModelCalls.has(who)) {
+          toldNoModelCalls.add(who);
+          opts.logger?.warn("[llm-call-log] the store cannot keep model calls; nothing of them is kept");
+        }
+        return;
+      }
+      await store.keepModelCall(call);
+    })
+    // The message of an error can quote the text of the call: only its code is said.
+    .catch((e: { code?: string; errstr?: string; name?: string } | undefined) => {
+      opts.logger?.warn(`[llm-call-log] a model call was not kept stage=${call.stage} code=${e?.code ?? e?.name}${e?.errstr ? ` (${e.errstr})` : ""}`);
+    })
+    .catch(() => {});
+  callsNotWritten.add(work);
+  void work.then(() => callsNotWritten.delete(work));
+}
+
+/** Ends when each call given to `keepModelCall` so far is written or has failed. */
+export async function modelCallsWritten(): Promise<void> {
+  await Promise.all(callsNotWritten);
+}
+
+/** For the stop: waits at most `ms` and returns how many calls are still not written. */
+export async function waitForModelCalls(ms: number): Promise<number> {
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([modelCallsWritten(), new Promise<void>((r) => (timer = setTimeout(r, ms)))]);
+  clearTimeout(timer);
+  return callsNotWritten.size;
 }
 
 function tagValue(tags: string[] | undefined, prefix: string): string {
@@ -77,9 +139,13 @@ export class LlmCallRecordingRunner implements LLMRunner {
   async run(params: LLMRunParams): Promise<string> {
     if (!this.opts.config.enabled) return this.inner.run(params);
     const startedMs = Date.now();
+    const keeps = wantsModelCall(this.opts.config, params.traceName ?? "");
+    const sent: ModelCallSent = {};
+    // A copy for this call: calls run at the same time, and one set of hints can serve all calls of a run.
+    const given = keeps ? { ...params, llmCall: { ...params.llmCall, sent: (s: ModelCallSent) => void Object.assign(sent, s) } } : params;
     let text: string;
     try {
-      text = await this.inner.run(params);
+      text = await this.inner.run(given);
     } catch (err) {
       // Skipped calls during a provider pause never hit the provider.
       if (err instanceof Error && err.name === "ProviderPausedError") throw err;
@@ -100,6 +166,16 @@ export class LlmCallRecordingRunner implements LLMRunner {
     }
     try {
       const hints = params.llmCall;
+      if (keeps) {
+        const userId = params.userId ?? "";
+        keepModelCall(this.opts, {
+          ...sent,
+          createdAtMs: startedMs, durationMs: Date.now() - startedMs, stage: params.traceName!, model: this.inner.modelName ?? "",
+          teamId: hints?.teamId ?? tagValue(params.tags, "team:"), userId,
+          system: params.systemPrompt ?? "", prompt: params.prompt, answer: text,
+          sessions: [{ userId, sessionId: params.sessionId ?? "" }, ...(hints?.sessions ?? [])],
+        });
+      }
       let annotation: ReturnType<NonNullable<LlmCallHints["annotate"]>>;
       try {
         annotation = hints?.annotate?.(text);

@@ -288,6 +288,7 @@ export async function extractL1Memories(params: {
       promptMode: options.promptMode,
       memoryPrompt: options.memoryPrompt,
       traceContext: { teamId, userId, agentId, sessionId },
+      sessionKey,
       llmRunner: options.llmRunner,
     });
     scenes = outcome.scenes;
@@ -684,8 +685,10 @@ async function callLlmExtraction(params: {
   llmRunner?: LLMRunner;
   /** langfuse 上报身份四元组（team/user/agent/session）。 */
   traceContext?: TraceContext;
+  /** The other name of the session: a deletion by either name removes its messages, so it removes a kept call too. */
+  sessionKey: string;
 }): Promise<ParseExtractionOutcome> {
-  const { newMessages, backgroundMessages, previousSceneName, config, logger, model, promptMode = "chat", memoryPrompt, llmRunner, traceContext } = params;
+  const { newMessages, backgroundMessages, previousSceneName, config, logger, model, promptMode = "chat", memoryPrompt, llmRunner, traceContext, sessionKey } = params;
 
   const systemPrompt = composeMemorySystemPrompt(getExtractMemoriesSystemPrompt(promptMode), memoryPrompt);
   const userPrompt = formatExtractionPrompt({
@@ -713,6 +716,7 @@ async function callLlmExtraction(params: {
       taskId: "l1-extraction",
       timeoutMs: L1_LLM_TIMEOUT_MS,
       ...traceParams,
+      llmCall: { sessions: [{ userId: traceContext?.userId ?? "", sessionId: sessionKey }] },
     });
   } else {
     // Fallback: create CleanContextRunner (OpenClaw path)

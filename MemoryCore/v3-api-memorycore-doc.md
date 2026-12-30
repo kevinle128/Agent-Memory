@@ -1071,6 +1071,12 @@ An L1 log can have `decisions`, one entry for each memory that the run extracted
 
 **错误**：`400`、`503`。
 
+### 保留调用的输入与回答（`model-calls.db`）
+
+> 与 `llm_calls` 分开，默认关闭。`memory.llmCallLog.keepTextStages` 列出的环节，在调用返回非空文本后，把脱敏后的 system、user 文本与回答写入记忆库旁的 `model-calls.db`（仅 SQLite），供换模型后用同一输入做测试。上面“不会存 prompt 原文”指的是 `llm_calls`。
+> 没有读取接口。`/conversation/delete`（带 session id）、`/v3/meta/team/delete`、`/v3/meta/user/delete` 会同时删除相关记录；记录删不掉时请求失败，团队或用户不会被移除。磁盘剩余低于 20 GB 时停止记录，`/health` 的 `services.modelCalls` 为 `off` | `on` | `stopped_low_disk`。
+> 可接受的环节名、记录内容与限制见 [README 的 Kept model calls](README.md#kept-model-calls)。
+
 ### persona 作用域 judge 与 L3 生成日志
 
 > user-global persona 写入前由 LLM judge 检查是否含项目专属内容。**每次检查只调用 judge 一次**，调用经 LLM-Call 日志记录（成功与失败都写）。

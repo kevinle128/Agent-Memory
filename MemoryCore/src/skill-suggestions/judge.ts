@@ -5,6 +5,7 @@
  */
 
 import { runDecision, type RunDecisionDeps } from "../core/decision/decision-runner.js";
+import type { ModelCallSession } from "../core/report/llm-call-types.js";
 import { parseRetryAfterMs, redactSecrets } from "../core/report/llm-error-classifier.js";
 import { ask, CallError, DownError, jsonObject, WaitError, type Model } from "./model.js";
 import { PAIR_PROMPT } from "./prompts.js";
@@ -31,7 +32,8 @@ export interface Judged {
   guideMin: number;
 }
 
-export type Judge = (questionVersion: string, state: Record<string, unknown>, questions: Question[]) => Promise<Judged>;
+/** `sessions`: those whose text `state` holds, for the kept record of a text model. */
+export type Judge = (questionVersion: string, state: Record<string, unknown>, questions: Question[], sessions?: ModelCallSession[]) => Promise<Judged>;
 
 /** Reasons that say the provider cannot be used until an admin changes its settings. */
 const UNUSABLE = new Set(["invalid_config", "unsupported_question", "http_401", "http_403"]);
@@ -89,13 +91,13 @@ export function readWords(answer: string, ids: readonly string[]): number[] | un
 
 /** `model` has no guard of its own: the caller guards the whole call, all its tries. */
 export function textJudge(model: Model, asked: (model: string) => void): Judge {
-  return async (_questionVersion, state, questions) => {
+  return async (_questionVersion, state, questions, sessions) => {
     const name = model.llm?.modelName ?? "";
     if (name) asked(name);
     const prompt = wordsInput(state, questions);
     const ids = questions.map((q) => q.id);
     for (let i = 0; i < WORD_TRIES; i++) {
-      const probabilities = readWords(await ask(model, "judge", { systemPrompt: PAIR_PROMPT, prompt }), ids);
+      const probabilities = readWords(await ask(model, "judge", { systemPrompt: PAIR_PROMPT, prompt, sessions }), ids);
       if (probabilities) return { probabilities, model: name, guideMin: WORD_GUIDE_MIN };
     }
     throw Object.assign(new CallError("model_output_invalid", "judge", model.provider), { final: true });

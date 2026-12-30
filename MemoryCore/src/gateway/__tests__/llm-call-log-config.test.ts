@@ -8,12 +8,12 @@ import { loadGatewayConfig } from "../config.js";
 
 describe("llmCallLog config", () => {
   it("is on by default with a 30 day retention and no extra success stages", () => {
-    expect(parseConfig({}).llmCallLog).toEqual({ enabled: true, recordSuccessStages: [], bodyExcerptBytes: 1024, retentionDays: 30 });
+    expect(parseConfig({}).llmCallLog).toEqual({ enabled: true, recordSuccessStages: [], keepTextStages: [], bodyExcerptBytes: 1024, retentionDays: 30 });
   });
 
   it("reads the block and bounds its numbers", () => {
     expect(parseConfig({ llmCallLog: { enabled: false, recordSuccessStages: ["scene-extraction"], bodyExcerptBytes: 99999, retentionDays: 0 } }).llmCallLog)
-      .toEqual({ enabled: false, recordSuccessStages: ["scene-extraction"], bodyExcerptBytes: 8192, retentionDays: 1 });
+      .toEqual({ enabled: false, recordSuccessStages: ["scene-extraction"], keepTextStages: [], bodyExcerptBytes: 8192, retentionDays: 1 });
   });
 });
 

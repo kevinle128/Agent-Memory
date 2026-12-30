@@ -18,7 +18,7 @@ export function sourceRunner(
 ): LLMRunner {
   const runner: LLMRunner = {
     modelName: setting.model,
-    async run({ systemPrompt = "", prompt, taskId, timeoutMs = configuredTimeoutMs }) {
+    async run({ systemPrompt = "", prompt, taskId, timeoutMs = configuredTimeoutMs, llmCall }) {
       const from = Date.now();
       const paid = (tokens: SourceTokens, kind = "") => {
         const counts = Object.entries(tokens).map(([name, count]) => ` tokens_${name}=${count}`).join("");
@@ -28,6 +28,7 @@ export function sourceRunner(
         const call = { ...setting, system: systemPrompt, user: prompt, timeoutMs, maxOutputTokens: MAX_OUTPUT_TOKENS };
         const { text, tokens } = await callSource(call, fetchImpl);
         paid(tokens);
+        llmCall?.sent?.({ maxOutputTokens: MAX_OUTPUT_TOKENS, thinking: setting.level, tokensIn: tokens.in, tokensOut: tokens.out, tokensThinking: tokens.thinking });
         return text;
       } catch (e) {
         if (!(e instanceof SourceCallError)) throw e;

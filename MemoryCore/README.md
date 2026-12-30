@@ -259,6 +259,36 @@ The sessions that device capture receives are in `metadata.history.db`, next to 
   - `metadata.history.db` while the switch is `off`: stop Core first. The copy holds a lock that blocks the writes of Core. While a write waits, Core does no other work, and after 5 seconds the write fails.
 - Do not copy a file with `cp` while Core runs. A part of the data of `sessions.db` is in the `-wal` file beside it, and a copy of `metadata.history.db` that is made during a write can be torn.
 
+### Kept model calls
+
+Core can keep the input and the answer of model calls, so that you can give the same input to a different model later. This is off by default. To turn it on, list the stages to keep:
+
+```yaml
+memory:
+  llmCallLog:
+    keepTextStages:
+      - skill-suggestion-split      # split of a session, and the repair of one sentence
+      - skill-suggestion-work-kind
+      - skill-suggestion-summary
+      - skill-suggestion-pair       # pair question and group check, when a model and not JEV answers them
+      - skill-suggestion-name       # name of a group
+      - skill_judge                 # judge of a skill use
+      - skill_group                 # groups of equal problems
+      - memory.l1-extract           # extraction of memories
+```
+
+Only these names are accepted. For each other name, Core writes one warning at start and keeps nothing: the other stages cannot yet name all the sessions whose text they send, so a deletion could not reach their records. `memory.llmCallLog.enabled: false` turns this off too.
+
+- **What a record holds:** stage, model, time, duration, output limit, thinking level and tokens (when the source reports them), team, user, each session whose text the input holds, the system text, the user text and the answer. Only a call that returned a text gets a record.
+- **Secrets:** Core masks keys, passwords and tokens before it writes. Message ids and hashes of 40 or 64 hex characters stay, so a key of that form with no name beside it stays too. The mask is a filter, not a proof. It does not mask personal data.
+- **File:** `model-calls.db`, beside the database of the memories. Only the SQLite store keeps records. There is no route or page that reads the file, no deletion by age and no backup. Each person with access to the server or a copy can read all of it.
+- **Disk:** below 20 GB of free space, Core keeps no more records and writes one warning. It goes on when there is space again. `/health` shows `services.modelCalls`: `off`, `on` or `stopped_low_disk`. In service mode this is the state of the store of Core, not of each instance.
+- **Faults:** a record that cannot be written gives one warning without text. The call is not changed and there is no second try. A stop of Core waits for at most 1 second for the records that are not written yet. A killed process loses them. A write that takes more than 50 ms gives one log line with the stage, the time and the number of characters, without text or ids.
+- **Deletion:** `/conversation/delete` with session ids deletes each record that names one of these sessions for this user (and for this team, when the request has one). A request without a user deletes for every user. `/v3/meta/team/delete` deletes the records of the team. `/v3/meta/user/delete` deletes the records of the user and those that name one of their sessions. No later record of a deleted session, team or user is kept; for a session this is for the user, in each team. A deletion does not need the list of stages or the switch. A request fails when the records cannot be deleted, and then a team or a user is not removed; send the request again. After a removal of a team or a user that failed, Core reads in the background, once a minute until it can, whether each one is still there: the calls of one that is there are kept again, and the rest of the records of one that is gone is deleted. After a failed deletion of a session, no call of that session may be kept. A deletion that a stop of Core left open is finished in the background after the next start.
+- **Not deleted:** a deletion of single messages, "clear the memory of an agent", and the older routes that only archive a team or deactivate a user delete no record. SQLite uses the free space again but does not overwrite it at once.
+- **Not recorded:** Core as a plugin inside OpenClaw without its own model setting uses the model runner of that program.
+- **After a change back to an older image**, a deletion does not reach the file. Remove `model-calls.db` and its `-wal` and `-shm` files by hand.
+
 ## Project layout
 
 ```text

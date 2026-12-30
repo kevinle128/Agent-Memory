@@ -113,9 +113,15 @@ describe("the list of the known problems", () => {
   it("gives the text of the oldest use of a group, and of the next one when that is replaced", async () => {
     const [first, second, third] = [use({ problem: "first" }), use({ problem: "second" }), use({ problem: "third" })];
     group([first, first], [second, first], [third, first]);
-    expect(await known()).toEqual([{ groupId: first, step: "## Build", text: "first" }]);
+    expect(await known()).toEqual([{ groupId: first, step: "## Build", text: "first" , userId: "ana", sessionId: expect.stringMatching(/^sess-/) }]);
     replace(first);
-    expect(await known()).toEqual([{ groupId: first, step: "## Build", text: "second" }]);
+    expect(await known()).toEqual([{ groupId: first, step: "## Build", text: "second" , userId: "ana", sessionId: expect.stringMatching(/^sess-/) }]);
+  });
+
+  it("names the user and the session of the use whose text it gives", async () => {
+    const [first, second] = [use({ problem: "first", user: "bo", session: "sess-first" }), use({ problem: "second", user: "cy", session: "sess-second" })];
+    group([first, first], [second, first]);
+    expect(await known()).toMatchObject([{ text: "first", userId: "bo", sessionId: "sess-first" }]);
   });
 
   it("orders the groups by their newest link, and by the higher group for one time", async () => {
@@ -159,8 +165,8 @@ describe("the list of the known problems", () => {
     const a = use({ name: "one:alpha", sha: "a", problem: "Lệnh build không còn" });
     const b = use({ name: "two:alpha", sha: "b", problem: other, line: "## Other" });
     group([a, a], [b, b]);
-    expect(await known(ALPHA)).toEqual([{ groupId: a, step: "## Build", text: "Lệnh build không còn" }]);
-    expect(await known(BETA)).toEqual([{ groupId: b, step: "## Other", text: other }]);
+    expect(await known(ALPHA)).toEqual([{ groupId: a, step: "## Build", text: "Lệnh build không còn" , userId: "ana", sessionId: expect.stringMatching(/^sess-/) }]);
+    expect(await known(BETA)).toEqual([{ groupId: b, step: "## Other", text: other , userId: "ana", sessionId: expect.stringMatching(/^sess-/) }]);
   });
 
   it("holds the text of its own skill for a group that two unknown skills got", async () => {
@@ -170,7 +176,7 @@ describe("the list of the known problems", () => {
     group([ofB, ofB], [ofA, ofB]);
     expect(await texts(UNKNOWN)).toEqual(["of B"]);
     skills = { a: ALPHA };
-    expect(await known(ALPHA)).toEqual([{ groupId: ofB, step: "## Build", text: "of A" }]);
+    expect(await known(ALPHA)).toEqual([{ groupId: ofB, step: "## Build", text: "of A" , userId: "ana", sessionId: expect.stringMatching(/^sess-/) }]);
     expect(await texts(UNKNOWN)).toEqual(["of B"]);
   });
 

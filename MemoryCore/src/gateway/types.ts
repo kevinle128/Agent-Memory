@@ -28,6 +28,7 @@ export interface HealthResponse {
     timerScanner: unknown;
     pipelineWorker: unknown;
     stateBackend: string;
+    modelCalls: "off" | "on" | "stopped_low_disk";
   };
 }
 

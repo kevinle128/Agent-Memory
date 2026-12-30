@@ -6,6 +6,7 @@
 
 import { classifyLlmError, QUOTA_TEXT, REFUSED_KEY_TEXT, type LlmErrorKind } from "../core/report/llm-error-classifier.js";
 import { MAX_PROVIDER_PAUSE_MS, providerErrorStatus, providerResetAfterMs } from "../core/report/provider-pause.js";
+import type { ModelCallSession } from "../core/report/llm-call-types.js";
 import type { LLMRunParams, LLMRunner } from "../core/types.js";
 import type { SourceCallError, SourceCallKind } from "../skill-judge/source-call.js";
 import type { SkillSuggestionStore } from "./store.js";
@@ -125,11 +126,16 @@ function marked(error: CallError, mark: string): CallError {
 }
 
 /** One text answer of the model. No tool is offered: the history it reads is data, not an instruction. */
-export async function ask(model: Model, step: ModelStep, params: Pick<LLMRunParams, "systemPrompt" | "prompt" | "timeoutMs">): Promise<string> {
+export async function ask(
+  model: Model, step: ModelStep,
+  /** `sessions`: those whose text the call holds besides the owner's. */
+  { sessions, ...params }: Pick<LLMRunParams, "systemPrompt" | "prompt" | "timeoutMs"> & { sessions?: ModelCallSession[] },
+): Promise<string> {
   const call = async () => {
     if (!model.llm) throw new WaitError("model_not_configured", step, model.provider);
     try {
-      return await model.llm.run({ ...params, ...model.owner, taskId: STAGES[step], traceName: STAGES[step], enableTools: false });
+      const llmCall = sessions ? { ...model.owner?.llmCall, sessions } : model.owner?.llmCall;
+      return await model.llm.run({ ...params, ...model.owner, ...(llmCall && { llmCall }), taskId: STAGES[step], traceName: STAGES[step], enableTools: false });
     } catch (e) {
       const source = sourceError(e);
       if (source && UNREADABLE.has(source.kind)) return "";

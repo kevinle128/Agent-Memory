@@ -109,6 +109,7 @@ export interface TaskRef {
   taskId: string;
   teamId: string;
   userId: string;
+  sessionId: string;
   /** The session at the top of the parent chain: tasks of one root are one piece of work. */
   root: string;
   workKind: string;
@@ -138,10 +139,10 @@ export const rootKey = (t: Pick<TaskRef, "userId" | "root">): string => JSON.str
  * A task counts under the root of its session, and the root comes from the parent links of the team of the task only: one
  * session can be a helper for one team and not for another.
  */
-const TASK_REF = `SELECT t.task_id, t.team_id, t.user_id, t.root_session AS root, t.work_kind, t.summary`;
+const TASK_REF = `SELECT t.task_id, t.team_id, t.user_id, t.session_id, t.root_session AS root, t.work_kind, t.summary`;
 
 const toRef = (r: Record<string, unknown>): TaskRef => ({
-  taskId: String(r.task_id), teamId: String(r.team_id), userId: String(r.user_id), root: String(r.root),
+  taskId: String(r.task_id), teamId: String(r.team_id), userId: String(r.user_id), sessionId: String(r.session_id), root: String(r.root),
   workKind: String(r.work_kind), summary: String(r.summary ?? ""),
 });
 

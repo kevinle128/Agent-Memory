@@ -4,6 +4,7 @@
  * server.
  */
 
+import type { ModelCallSession } from "../core/report/llm-call-types.js";
 import { callError, CallError, WaitError } from "./model.js";
 import type { Judge } from "./judge.js";
 import { internalNames } from "./names.js";
@@ -28,6 +29,10 @@ export interface Embedder {
 
 /** What a task tells the judge. */
 export const sides = (t: Pick<TaskRef, "workKind" | "summary">) => ({ short: t.workKind, detail: t.summary });
+
+/** Whose text the tasks of a call hold: a task of a helper session counts under its root, so a deletion of either one reaches it. */
+export const sessionsOf = (tasks: readonly TaskRef[]): ModelCallSession[] =>
+  tasks.flatMap((t) => [t.sessionId, t.root].map((sessionId) => ({ userId: t.userId, sessionId })));
 
 /** True when a text of the task points at a machine, a person or a ticket: such a task is not sent anywhere. */
 export const namesSomething = (task: Pick<Task, "workKind" | "summary">): boolean =>
@@ -109,6 +114,7 @@ async function askPairs(
       "skill-suggestion-pair/v1",
       { pairs: batch.map(([a, b], index) => ({ index, task_a: sides(a), task_b: sides(b) })) },
       batch.map(([a, b], n) => ({ id: `pair_${n}`, instructions: PAIR_QUESTION(n), evidence: { task_id: a.taskId, other_task_id: b.taskId } })),
+      sessionsOf(batch.flat()),
     );
     if (!current()) return;
     store.recordAnswers(batch.map(([a, b], n) => ({ a: a.taskId, b: b.taskId, probability: probabilities[n]! })), record(model));
