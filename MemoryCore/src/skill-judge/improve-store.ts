@@ -84,6 +84,29 @@ const REPLACED = `EXISTS (SELECT 1 FROM ${JUDGEMENTS} j WHERE j.id = judgement_i
 /** Changes with each answer that another row of a skill got. */
 const STAMP = `SELECT COUNT(*) || ':' || TOTAL(o.at) FROM ${TABLE} o WHERE o.skill_id = ? AND o.uses IS NOT NULL AND o.judgement_id != ?`;
 const marks = (ids: readonly unknown[]) => ids.map(() => "?").join(", ");
+/** Two judgements `u` and `s` of the same load: a use that is judged again is the same use. */
+const SAME_USE = `s.user_id = u.user_id AND s.session_id = u.session_id AND s.team_id = u.team_id AND s.device_id = u.device_id
+  AND s.stream_id = u.stream_id AND s.turn_id = u.turn_id AND s.item_key = u.item_key`;
+
+/** A judged use with what names its load, as a list of suggestions shows it. */
+export interface LiveUse {
+  id: number;
+  teamId: string;
+  userId: string;
+  sessionId: string;
+  deviceId: string;
+  streamId: string;
+  turnId: string;
+  itemKey: string;
+  taskLabel: string;
+  goal: string | null;
+  follow: string | null;
+  problemStep: string | null;
+  problemText: string | null;
+  note: string;
+  correction: string | null;
+  groupId: number | null;
+}
 
 export class ImproveStore {
   /** Held in memory only: a start of Core reads all rows again, and the key of a row lets none count twice. */
@@ -229,12 +252,30 @@ export class ImproveStore {
   sameUses(ids: readonly number[], seen: readonly number[]): Set<number> {
     if (!ids.length || !seen.length) return new Set();
     const rows = this.db
-      .prepare(`SELECT DISTINCT u.id FROM ${JUDGEMENTS} u JOIN ${JUDGEMENTS} s ON s.id IN (${marks(seen)})
-          AND s.user_id = u.user_id AND s.session_id = u.session_id AND s.team_id = u.team_id AND s.device_id = u.device_id
-          AND s.stream_id = u.stream_id AND s.turn_id = u.turn_id AND s.item_key = u.item_key
+      .prepare(`SELECT DISTINCT u.id FROM ${JUDGEMENTS} u JOIN ${JUDGEMENTS} s ON s.id IN (${marks(seen)}) AND ${SAME_USE}
         WHERE u.id IN (${marks(ids)})`)
       .all(...seen, ...ids) as { id: number }[];
     return new Set(rows.map((r) => r.id));
+  }
+
+  /** The ids of the uses that the answer behind a suggestion of a skill names; none without the table. */
+  namedBy(skillId: string, proposalId: string): number[] {
+    if (!this.db.prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?").get(TABLE)) return [];
+    const row = this.db.prepare(`SELECT uses FROM ${TABLE} WHERE skill_id = ? AND uses IS NOT NULL AND proposal_id = ?`).get(skillId, proposalId) as { uses: string } | undefined;
+    return row ? (JSON.parse(row.uses) as SeenUses).named : [];
+  }
+
+  /** The judgements as they are now of the uses of `ids`, which can be of judgements that were replaced since. */
+  liveUses(ids: readonly number[]): LiveUse[] {
+    if (!ids.length) return [];
+    return this.db
+      .prepare(`SELECT DISTINCT u.id, u.team_id AS teamId, u.user_id AS userId, u.session_id AS sessionId, u.device_id AS deviceId,
+          u.stream_id AS streamId, u.turn_id AS turnId, u.item_key AS itemKey, COALESCE(t.label, '') AS taskLabel, u.goal, u.follow,
+          u.problem_step AS problemStep, u.problem_text AS problemText, COALESCE(u.note, '') AS note, u.correction, l.group_id AS groupId
+        FROM ${JUDGEMENTS} s JOIN ${JUDGEMENTS} u ON ${SAME_USE} AND u.replaced_at IS NULL
+          LEFT JOIN skill_suggestion_tasks t ON t.task_id = u.task_id LEFT JOIN ${LINKS} l ON l.judgement_id = u.id
+        WHERE s.id IN (${marks(ids)})`)
+      .all(...ids) as unknown as LiveUse[];
   }
 
   /** The live judgements of these uses. */

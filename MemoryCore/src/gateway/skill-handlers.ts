@@ -1085,18 +1085,46 @@ async function handleProposalDecision(
       obsLogger.info(event, { req_id: requestId, code: 40401, dur_ms: Date.now() - t0, proposal_id, reason: "not_found" });
       return errorEnvelope(40401, "SKILL_PROPOSAL_NOT_FOUND: proposal not found", requestId);
     }
-    const gate = await proposalGate(proposal.team_id, { user_id, agent_id }, auth, deps);
-    if (!(await gate.allows(proposal))) {
-      obsLogger.warn(event, { req_id: requestId, code: 40301, dur_ms: Date.now() - t0, proposal_id, reason: "forbidden" });
-      return errorEnvelope(40301, "SKILL_NOT_OWNER: user may not decide on this proposal", requestId);
+    const synced = (await pre.core.syncedCopyTeam(proposal.skill_id)) !== null;
+    // The user of the key when it rejects a suggestion for a private copy: only the owner does, and `user_id` is a claim.
+    let owner: string | undefined;
+    if (synced && decision === "reject") {
+      // The request passed the read rule of the copy, so it has a key that Core accepts.
+      const caller = await resolveCatalogUser((body as { user_key: string }).user_key, auth, deps, requestId);
+      if (!caller.ok) return caller.envelope;
+      const asset = await caller.meta.getAssetById(proposal.skill_id);
+      if (asset?.visibility !== "team") {
+        if (asset?.owner_user_id !== caller.userId) {
+          obsLogger.warn(event, { req_id: requestId, code: 40301, dur_ms: Date.now() - t0, proposal_id, reason: "forbidden" });
+          return errorEnvelope(40301, "SKILL_NOT_OWNER: only the owner of this copy rejects its suggestion", requestId);
+        }
+        if (!reason?.trim()) return errorEnvelope(40001, "SKILL_CHANGE_INVALID: a rejection of this suggestion needs a reason", requestId);
+        owner = caller.userId;
+      }
+    }
+    if (!owner) {
+      const gate = await proposalGate(proposal.team_id, { user_id, agent_id }, auth, deps);
+      if (!(await gate.allows(proposal))) {
+        obsLogger.warn(event, { req_id: requestId, code: 40301, dur_ms: Date.now() - t0, proposal_id, reason: "forbidden" });
+        return errorEnvelope(40301, "SKILL_NOT_OWNER: user may not decide on this proposal", requestId);
+      }
     }
 
     if (decision === "reject") {
-      const rejected = await pre.core.rejectProposal({ proposal_id, team_id, user_id, reason });
+      const rejected = await pre.core.rejectProposal({ proposal_id, team_id, user_id: owner ?? user_id, reason });
       obsLogger.info(event, { req_id: requestId, code: 0, dur_ms: Date.now() - t0, proposal_id, skill_id: rejected.skill_id });
       return successEnvelope({ proposal: toProposalView(rejected) }, requestId);
     }
 
+    // The service refuses the write to a synced copy after its claim, so a suggestion that could be applied is refused
+    // before it. One for an older version keeps the answer of a stale one.
+    if (synced && proposal.status === "pending") {
+      const [head] = (await pre.core.listVersions({ skill_id: proposal.skill_id, team_id, pagination: { limit: 1 } })).items;
+      if (head?.version === proposal.base_version) {
+        obsLogger.info(event, { req_id: requestId, code: 40001, dur_ms: Date.now() - t0, proposal_id, reason: "synced_copy" });
+        return errorEnvelope(40001, "SKILL_CHANGE_INVALID: a synced copy changes only from the machine of its owner; the suggestion closes when the machine sends this text", requestId);
+      }
+    }
     // Approving creates a version, so it counts against the quota like an update.
     if (deps.quotaManager) {
       const check = await deps.quotaManager.checkMemoryQuota(auth.serviceId, 1);

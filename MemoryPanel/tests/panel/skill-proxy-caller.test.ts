@@ -89,6 +89,26 @@ describe('skill proxy user of a proposal request', () => {
   );
 });
 
+describe('the list of skill suggestions', () => {
+  const body = { team_id: 'A', owner_user_id: 'mia' };
+
+  it('reaches Core with the key of the header, also when the body names the key of another person', async () => {
+    const res = await send('improvements/list', key('mia'), { ...body, user_key: key('ann') });
+
+    expect(res.status).toBe(200);
+    expect(skillCalls).toHaveBeenCalledWith('improvements/list', { ...body, user_key: key('mia') }, expect.anything());
+  });
+
+  // A key that Core does not accept gets 401, which the sign-in check below covers for each action.
+  it('is refused without a key in the header, also when the body names one', async () => {
+    const res = await send('improvements/list', null, { ...body, user_key: key('mia') });
+
+    expect(res.status).toBe(400);
+    expect(res.body.message).toBe('MISSING_USER_KEY');
+    expect(skillCalls).not.toHaveBeenCalled();
+  });
+});
+
 describe('actions that the Panel no longer serves', () => {
   it.each(['promote', 'settings', 'export', 'extract', 'delete', 'update', 'files/write', 'files/remove', 'patch', 'search', 'listing'])(
     'answers 404 on %s before any check or Core call',

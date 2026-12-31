@@ -658,6 +658,14 @@ describe("the worker", () => {
       "SELECT judgement_id FROM skill_improvements WHERE status = 'waiting' AND next_at <= 0",
     ].map((sql) => (a.db().prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as { detail: string }[]).map((r) => r.detail).join(" "));
     for (const plan of plans) expect(plan).toMatch(/USING (COVERING )?INDEX skill_/);
+
+    // The read of the list of suggestions, as the store prepares it. A scan of an index would also name the index.
+    const prepare = vi.spyOn(a.db(), "prepare");
+    new ImproveStore(a.db()).namedBy(a.copy, "p");
+    const named = prepare.mock.calls.at(-1)![0];
+    prepare.mockRestore();
+    const plan = (a.db().prepare(`EXPLAIN QUERY PLAN ${named}`).all() as { detail: string }[]).map((r) => r.detail).join(" ");
+    expect(plan).toMatch(/SEARCH skill_improvements USING INDEX skill_improvements_calls/);
   });
 });
 

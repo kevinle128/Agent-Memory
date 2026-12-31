@@ -219,7 +219,8 @@ export function resolver(core: SkillCore | undefined, teamId: string, ownerOf: S
     return [...new Set([...given, ...[head.name, ...folderNames].map(shortName)])];
   }
 
-  return Object.assign(resolve, { namesOf });
+  // With the versions that the finder reads, so that a caller does not read them again.
+  return Object.assign(resolve, { namesOf, versionsOf: (skillId: string) => versionsOf(core!, skillId) });
 }
 
 function row({ turn, load }: StoredSkillLoad, found: Resolved) {
@@ -248,7 +249,7 @@ function row({ turn, load }: StoredSkillLoad, found: Resolved) {
  * The message that shows a turn: its first one. Null when that one is not stored. The ids of a turn are compared as a set,
  * so their order does not matter.
  */
-function messageId(store: DeviceCaptureStore, t: { deviceId: string; streamId: string; turnId: string }, sessionId: string): string | null {
+export function messageId(store: DeviceCaptureStore, t: { deviceId: string; streamId: string; turnId: string }, sessionId: string): string | null {
   const id = l0Id(t.deviceId, t.streamId, sessionId, t.turnId, 0);
   return store.l0IdsOfTurn(t).includes(id) ? id : null;
 }

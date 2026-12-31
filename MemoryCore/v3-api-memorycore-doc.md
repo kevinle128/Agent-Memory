@@ -607,9 +607,13 @@ The shared copy of a third-party plugin skill (see `/v3/skill/sync/stop`) is not
 
 **错误**：`40901`(提案已 `stale`：head 已不是 `base_version`，不应用，`data` 带 `current_version` 和 `proposal`)、`40902`(提案已决定)、`40401`、`40301`、`4291`。
 
+A `pending` suggestion for the present version of a synced copy answers `40001` and stays `pending`: the copy changes only from the machine of its owner.
+
 ### POST /v3/skill/proposals/reject
 
 拒绝 `pending` 或 `stale` 提案。请求体同 approve。**响应** `data`：`{ proposal }`。**错误**：`40902`、`40401`、`40301`。
+
+For a private synced copy only its owner rejects, proved by `user_key` (`user_id` is not enough): anybody else gets `40301`, and an empty `reason` gets `40001`. A team admin does not reject such a suggestion.
 
 ### POST /v3/skill/files/write
 
@@ -752,6 +756,23 @@ There are three kinds of item:
 - A stopped copy: `skill_id` and `stopped` are set, `name` and `version` are null. It is given once, with the folders of this person that are bound to it, also when there are none.
 - A folder with no copy: `skill_id`, `name`, `version` and `stopped` are null, with one folder. The folder was never synced, or its copy is gone with no stop record (removed by `/v3/skill/delete`, or stopped and then allowed). With no `reason`, it waits for its next send.
 
+### POST /v3/skill/improvements/list
+
+The waiting suggestions of the system for the private synced copies of one person, newest first.
+
+**Body:** `user_key`, `team_id`, `owner_user_id`. For that person while a member of the team, or for an admin of the team while the owner is a current member, else 40301 `SKILL_SYNC_READ_REFUSED`.
+
+**`data`:** `{ items }`. Only suggestions whose base is the present version of the copy. Each item: `proposal_id`, `skill_id`, `name`, `base_version`, `can_decide` (true for the owner only), `old_content`, `new_content` (both the whole `SKILL.md`), `reason`, `kind` (`outdated_command`, `missing_step`, `wrong_order`, `unclear_text`), `created_at_ms`, and:
+
+- `numbers`: `{ sessions, uses, judged }` of the problem on this version; 1 session and 1 use for a single correction by the user.
+- `uses`: the uses that the suggestion names, newest first: `at_ms`, `tool`, `task`, `goal` (`yes`, `no`, `unknown`), `follow` (`full`, `broken`, `not_used`, `unknown`), `corrected`, `step`, `problem`, `note`, `message_id` (`step`, `problem` and `message_id` can be null). A use whose session was deleted is left out.
+- `good_uses`: at most 3 uses that followed the whole skill: `at_ms`, `tool`, `task`.
+- `protected_fields`: which of `allowed-tools`, `disallowed-tools`, `permissionMode`, `hooks`, `mcpServers`, `shell`, `model` the change touches.
+
+Without the capture store or its tables of the judged uses, the items come with zero numbers and no uses.
+
+The owner takes a suggestion by writing `new_content` to `SKILL.md` on the machine. When `/v3/skill/sync/send` or `/v3/skill/sync/merge` then makes a version with exactly this text from `base_version`, the suggestion becomes `approved` with the sender and the new version. Every other new version makes it `stale`.
+
 ### POST /v3/skill/sync/stop, POST /v3/skill/sync/allow
 
 **Body:** `user_key`, `team_id`, `skill_id`. For an admin of the team only, else 40301 `SKILL_SYNC_ADMIN_REQUIRED`. `stop` removes the content of the copy (versions, files, search rows, proposals) and keeps the stop record and the recorded uses. `allow` removes the stop record; its `data` is `{ folders }`.
@@ -788,7 +809,7 @@ The new version has `change_source` `machine_sync` and the summary `Merged v<a> 
 
 **A lost answer:** the same push again answers 40901 `SKILL_SYNC_HEAD_MOVED`. The client then reads `/v3/skill/versions`: the push arrived when a version with a number above `expected_head_version` has the pushed `folder_hash`.
 
-The content of a synced copy changes only through its owner: from a machine through `/v3/skill/sync/send`, or with a merge through `/v3/skill/sync/merge`. For every caller that the read rule below lets see the copy, `update`, `patch`, `rollback`, `files/write` and `files/remove` on a synced copy answer `40001`. `update`, `patch`, `files/write` and `files/remove` do so for every `change_source`, also `extracted`, and make no proposal. `proposals/approve` answers `40001` to a caller that the read rule lets see the proposals of the copy. A proposal on a synced copy can still be made inside Core; a refused approve leaves it `pending`.
+The content of a synced copy changes only through its owner: from a machine through `/v3/skill/sync/send`, or with a merge through `/v3/skill/sync/merge`. For every caller that the read rule below lets see the copy, `update`, `patch`, `rollback`, `files/write` and `files/remove` on a synced copy answer `40001`. `update`, `patch`, `files/write` and `files/remove` do so for every `change_source`, also `extracted`, and make no proposal. `proposals/approve` answers `40001` to a caller that the read rule lets see the proposals of the copy. A proposal on a synced copy can still be made inside Core; a refused approve leaves it `pending`. See `/v3/skill/improvements/list` for how such a suggestion is taken.
 
 **Read rule of a synced copy.** Every skill route that takes a `skill_id` or a `proposal_id` answers a synced copy only when the body has a `user_key` of its owner or of a current admin of its team; every current member of the team is also answered for a third-party copy. The routes are `get`, `versions`, `versions/diff`, `files/read`, `export`, `update`, `patch`, `delete`, `rollback`, `mark-template`, `files/write`, `files/remove`, `proposals/approve` and `proposals/reject`. Any other request, also with no `user_key` or with a system admin who is not an admin of the team, gets the answer of an unknown id. `user_id` in the body gives no access. The proposals of a third-party copy (`proposals/list`, `approve`, `reject`) are for the current admins of the team only; the member who sent the copy first gets the answer of an unknown id too. `proposals/list` leaves out the proposals of a copy that is closed to the key, with or without `skill_id` and `user_id`; `total` does not count them. The extraction skill tools answer `SKILL_NOT_FOUND` for every synced copy. A skill that is no synced copy is answered as before; its request needs no `user_key`.
 

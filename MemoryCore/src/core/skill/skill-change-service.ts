@@ -326,14 +326,24 @@ export class SkillChangeService {
     return repaired;
   }
 
-  /** Mark pending proposals of a skill as stale, except those based on `keepBaseVersion`. */
-  private async staleSiblings(skillId: string, teamId: string, keepBaseVersion?: number): Promise<void> {
+  /**
+   * Mark pending proposals of a skill as stale, except those based on `keepBaseVersion`. With `sent`, the version that a
+   * machine wrote, a proposal that was made for the version before it with exactly this text becomes approved.
+   */
+  private async staleSiblings(
+    skillId: string,
+    teamId: string,
+    keepBaseVersion?: number,
+    sent?: { baseVersion: number; content: string; by: string; version: number },
+  ): Promise<void> {
     const { items } = await this.proposals.listProposals({ team_id: teamId, skill_id: skillId, status: ["pending"], limit: 1000 });
     for (const p of items) {
       if (keepBaseVersion !== undefined && p.base_version === keepBaseVersion) continue;
-      await this.proposals.transitionProposal(p.proposal_id, ["pending"], {
-        status: "stale", decided_at_ms: this.now(), decided_by: "", result_version: 0,
-      });
+      const taken = sent !== undefined && p.base_version === sent.baseVersion && p.proposed_content === sent.content;
+      // In one move with its version: an approval without one is repaired to stale.
+      await this.proposals.transitionProposal(p.proposal_id, ["pending"], taken
+        ? { status: "approved", decided_at_ms: this.now(), decided_by: sent.by, result_version: sent.version }
+        : { status: "stale", decided_at_ms: this.now(), decided_by: "", result_version: 0 });
     }
   }
 
@@ -707,8 +717,12 @@ export class SkillChangeService {
       .catch(() => { /* fire-and-forget */ });
     // The head moved: pending proposals written against an older head can no longer apply.
     if (skill.version !== head.version) {
-      await this.staleSiblings(skill.skill_id, skill.team_id, skill.version).catch((err) => {
-        this.logger?.warn(`${TAG} could not mark sibling proposals stale: ${err instanceof Error ? err.message : String(err)}`);
+      // The machine of the owner can have written a suggested text: then its send is the approval.
+      const sent = change.source === SYNCED_ORIGIN
+        ? { baseVersion: head.version, content: skill.content, by: p.approved_by, version: skill.version }
+        : undefined;
+      await this.staleSiblings(skill.skill_id, skill.team_id, skill.version, sent).catch((err) => {
+        this.logger?.warn(`${TAG} could not close sibling proposals: ${err instanceof Error ? err.message : String(err)}`);
       });
     }
     return skill;

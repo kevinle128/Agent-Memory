@@ -57,6 +57,7 @@ const RULES: Record<SkillAction, Rule> = {
   'usage/list': 'open',
   'sync/send': 'open',
   'sync/list': 'open',
+  'improvements/list': 'open',
   'sync/stop': 'open',
   'sync/allow': 'open',
   'sync/merge': 'open',

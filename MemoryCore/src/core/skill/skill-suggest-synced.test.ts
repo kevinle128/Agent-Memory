@@ -1,5 +1,5 @@
 /** A suggestion for a synced copy waits for a person in each mode of Core, and the write routes keep their refusal. */
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { improveInput, readImproveAnswer } from "../../skill-judge/improve.js";
 import { createSkillHarness, IDS, PROJECT_A, skillMd, type SkillHarness } from "./__contract__/skill-core-harness.js";
@@ -13,9 +13,8 @@ const NAME = "private-notes";
 let h: SkillHarness | undefined;
 afterEach(() => h?.dispose());
 
-/** A synced copy, made through the same entry that the sync route uses. */
-async function syncCopy(body = "1. Run `make build`."): Promise<string> {
-  const content = skillMd(NAME, body);
+/** One send of the folder, through the same entry that the sync route uses. */
+async function sendFolder(content: string): Promise<string> {
   const result = await h!.core.receiveSyncedSkill({
     user_id: OWNER, team_id: TEAM, machine_id: "machine-a", harness: "cursor", root_kind: "cursor_user", relative_path: `${NAME}/SKILL.md`,
     folder_hash: teamCatalogContentHash([{ path: "SKILL.md", bytes: Buffer.from(content), is_executable: false }]),
@@ -23,6 +22,8 @@ async function syncCopy(body = "1. Run `make build`."): Promise<string> {
   }, { ownerOf: async () => OWNER, listOf: async () => [] });
   return result.skill_id!;
 }
+
+const syncCopy = (body = "1. Run `make build`.") => sendFolder(skillMd(NAME, body));
 
 const suggestion = (skillId: string, over: object = {}) => ({
   skill_id: skillId, team_id: TEAM, base_version: 1, content: skillMd(NAME, "1. Run `make all`."),
@@ -126,5 +127,96 @@ describe("a suggestion for a synced copy", () => {
     await write;
     await refused;
     expect(await proposals()).toEqual([]);
+  });
+});
+
+describe("a new version from the machine", () => {
+  const SUGGESTED = skillMd(NAME, "1. Run `make all`.");
+
+  /** A copy with one waiting suggestion. */
+  async function waiting() {
+    h = createSkillHarness({ mode: "chat" });
+    const copy = await syncCopy();
+    const { proposal_id } = await h.core.suggestForSyncedCopy(suggestion(copy));
+    return { copy, proposal_id };
+  }
+  const decisions = async () => (await proposals()).map((p) => ({ status: p.status, by: p.decided_by, version: p.result_version }));
+
+  // The machine wrote the suggested text, or its owner made the same edit by hand: Core cannot tell, and need not.
+  it("approves the suggestion whose text it has, with the user of the send and the new version", async () => {
+    const { copy } = await waiting();
+
+    await sendFolder(SUGGESTED);
+
+    expect((await head(copy)).version).toBe(2);
+    expect(await decisions()).toEqual([{ status: "approved", by: OWNER, version: 2 }]);
+  });
+
+  it("approves it also when the owner writes that text with a merge of two machines", async () => {
+    const { copy } = await waiting();
+    const files = [{ path: "SKILL.md", content: SUGGESTED, encoding: "utf-8" as const }];
+
+    await h!.core.mergeSyncedSkill({
+      team_id: TEAM, user_id: OWNER, skill_id: copy, expected_head_version: 1, merged_from: [1, 1], base_version: null,
+      folder_hash: teamCatalogContentHash([{ path: "SKILL.md", bytes: Buffer.from(SUGGESTED), is_executable: false }]), files,
+    }, { ownerOf: async () => OWNER, listOf: async () => [] });
+
+    expect(await decisions()).toEqual([{ status: "approved", by: OWNER, version: 2 }]);
+  });
+
+  it("makes the suggestion stale when its text is another one", async () => {
+    await waiting();
+
+    await sendFolder(skillMd(NAME, "1. Run `make dist`."));
+
+    expect(await decisions()).toEqual([{ status: "stale", by: "", version: 0 }]);
+  });
+
+  it("leaves the suggestion waiting while the send fails, and closes it with the later send", async () => {
+    await waiting();
+
+    await h!.core.reportUnsyncedSkill({
+      user_id: OWNER, team_id: TEAM, machine_id: "machine-a", harness: "cursor", root_kind: "cursor_user", relative_path: `${NAME}/SKILL.md`,
+      reason_code: "too_large", reason_path: null,
+    });
+    expect(await decisions()).toEqual([{ status: "pending", by: "", version: 0 }]);
+
+    await sendFolder(SUGGESTED);
+    expect(await decisions()).toEqual([{ status: "approved", by: OWNER, version: 2 }]);
+  });
+
+  it("makes one version and closes once for two sends at the same time", async () => {
+    const { copy } = await waiting();
+    const transition = vi.spyOn(h!.store, "transitionProposal");
+
+    await Promise.all([sendFolder(SUGGESTED), sendFolder(SUGGESTED)]);
+
+    expect((await head(copy)).version).toBe(2);
+    expect(transition).toHaveBeenCalledTimes(1);
+    expect(await decisions()).toEqual([{ status: "approved", by: OWNER, version: 2 }]);
+  });
+
+  it("makes a suggestion stale that a stop of Core left on an old version", async () => {
+    const { copy } = await waiting();
+    vi.spyOn(h!.store, "transitionProposal").mockRejectedValueOnce(new Error("stopped"));
+    await sendFolder(SUGGESTED);
+    expect(await decisions()).toEqual([{ status: "pending", by: "", version: 0 }]);
+
+    await sendFolder(skillMd(NAME, "1. Run `make dist`."));
+
+    expect((await head(copy)).version).toBe(3);
+    expect(await decisions()).toEqual([{ status: "stale", by: "", version: 0 }]);
+  });
+
+  it("does not approve the suggestion of an ordinary skill that a person edits to the same text", async () => {
+    h = createSkillHarness({ mode: "code" });
+    const made = await h.core.create({ ...IDS, name: NAME, content: skillMd(NAME) });
+    const change = { ...IDS, skill_id: made.skill_id, expected_version: 1, content: SUGGESTED };
+    await expect(h.core.update({ ...change, change_source: "extracted", change_reason: "a fix", change_summary: ["a fix"] }))
+      .rejects.toMatchObject({ name: "SkillApprovalRequiredError" });
+
+    await h.core.update(change);
+
+    expect(await decisions()).toEqual([{ status: "stale", by: "", version: 0 }]);
   });
 });
