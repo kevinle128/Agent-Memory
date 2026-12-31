@@ -10,8 +10,15 @@ vi.mock('../../web/node_modules/react-i18next', async (original) => (await impor
 
 const HAIKU = 'claude-haiku-5-5';
 const SONNET = 'claude-sonnet-5-6';
+const OPUS = 'claude-opus-5-6';
 const BUTTON = 'Use the suggested set';
-const STEP_NAMES = ['skill-split', 'skill-judge', 'skill-pair', 'skill-group'];
+const SUGGESTED: Record<string, string> = {
+  'skill-split': HAIKU,
+  'skill-judge': SONNET,
+  'skill-pair': HAIKU,
+  'skill-group': HAIKU,
+  'skill-author': OPUS,
+};
 
 const source = (group_id: string, ...ids: string[]) =>
   ({
@@ -23,14 +30,11 @@ const source = (group_id: string, ...ids: string[]) =>
     source_models: ids.map((id) => ({ id, display_name: id, enabled: true, available: true })),
   }) as ProviderGroup;
 
-const unsetAll = () => Object.fromEntries(STEP_NAMES.map((step) => [step, unset(step === 'skill-judge' ? SONNET : HAIKU)]));
+const unsetAll = () => Object.fromEntries(Object.entries(SUGGESTED).map(([step, model]) => [step, unset(model)]));
 const choice = (source_group_id: string, model: string) => ({ source_group_id, model });
-const all = (group: string, haiku: string, sonnet: string) => ({
-  'skill-split': choice(group, haiku),
-  'skill-judge': choice(group, sonnet),
-  'skill-pair': choice(group, haiku),
-  'skill-group': choice(group, haiku),
-});
+/** The suggested model of each step at one source, with `prefix` in front of its id. */
+const all = (group: string, prefix = '') =>
+  Object.fromEntries(Object.entries(SUGGESTED).map(([step, model]) => [step, choice(group, prefix + model)]));
 
 async function page(sources: ProviderGroup[], settings = unsetAll(), systemAdmin = true) {
   const s = setup(undefined, settings);
@@ -52,22 +56,23 @@ afterEach(async () => {
 
 describe('a suggested model that a source names with a prefix', () => {
   it('is offered: the button is there, the drafts and the save hold the full id, and the marks are right', async () => {
-    const s = await page([source('g-router', `anthropic/${HAIKU}`, `anthropic/${SONNET}`)]);
+    const s = await page([source('g-router', `anthropic/${HAIKU}`, `anthropic/${SONNET}`, `anthropic/${OPUS}`)]);
     expect(html(s)).toContain(BUTTON);
     expect(marked(s, 'skill-split')).toEqual([`anthropic/${HAIKU} · g-router-source`]);
     expect(marked(s, 'skill-judge')).toEqual([`anthropic/${SONNET} · g-router-source`]);
+    expect(marked(s, 'skill-author')).toEqual([`anthropic/${OPUS} · g-router-source`]);
     press(s);
-    const wanted = all('g-router', `anthropic/${HAIKU}`, `anthropic/${SONNET}`);
+    const wanted = all('g-router', 'anthropic/');
     expect(s.store.getState().drafts).toEqual(wanted);
     await s.store.save();
     expect(Object.fromEntries(s.api.update.mock.calls)).toEqual(wanted);
   });
 
   it('gives way to the exact id of the same source, which alone is marked', async () => {
-    const s = await page([source('g-both', `anthropic/${HAIKU}`, HAIKU, `anthropic/${SONNET}`, SONNET)]);
+    const s = await page([source('g-both', `anthropic/${HAIKU}`, HAIKU, `anthropic/${SONNET}`, SONNET, `anthropic/${OPUS}`, OPUS)]);
     expect(marked(s, 'skill-split')).toEqual([`${HAIKU} · g-both-source`]);
     press(s);
-    expect(s.store.getState().drafts).toEqual(all('g-both', HAIKU, SONNET));
+    expect(s.store.getState().drafts).toEqual(all('g-both'));
   });
 
   it('is the first one in the list of the source when several ids fit', async () => {
@@ -98,17 +103,14 @@ describe('a suggested model that a source names with a prefix', () => {
     const s = await page([source('g-near', `x-${HAIKU}`, `anthropic/${HAIKU}:batch`, `anthropic/x-${HAIKU}`)]);
     expect(html(s)).not.toContain(BUTTON);
     expect(marked(s, 'skill-split')).toEqual([]);
-    expect(html(s)).toContain(line(`${HAIKU}, ${SONNET}`));
+    expect(html(s)).toContain(line(`${HAIKU}, ${SONNET}, ${OPUS}`));
   });
 
   it('gives no draft and no line when a step shows it already', async () => {
     const settings = Object.fromEntries(
-      STEP_NAMES.map((step) => [
-        step,
-        setting({ source_group_id: 'g-router', model: `anthropic/${step === 'skill-judge' ? SONNET : HAIKU}` }),
-      ]),
+      Object.entries(SUGGESTED).map(([step, model]) => [step, setting({ source_group_id: 'g-router', model: `anthropic/${model}` })]),
     );
-    const s = await page([source('g-router', `anthropic/${HAIKU}`, `anthropic/${SONNET}`)], settings);
+    const s = await page([source('g-router', `anthropic/${HAIKU}`, `anthropic/${SONNET}`, `anthropic/${OPUS}`)], settings);
     expect(html(s)).not.toContain(BUTTON);
     expect(html(s)).not.toContain('No source offers');
   });
@@ -116,8 +118,8 @@ describe('a suggested model that a source names with a prefix', () => {
 
 describe('a suggested model that no source offers', () => {
   it.each([
-    ['en-US', line(`${HAIKU}, ${SONNET}`), enUS],
-    ['zh-CN', `没有来源提供建议的模型：${HAIKU}, ${SONNET}。`, zhCN],
+    ['en-US', line(`${HAIKU}, ${SONNET}, ${OPUS}`), enUS],
+    ['zh-CN', `没有来源提供建议的模型：${HAIKU}, ${SONNET}, ${OPUS}。`, zhCN],
   ])('is named once in one line at the place of the button, in %s', async (lang, text, texts) => {
     await i18n.changeLanguage(lang);
     const s = await page([source('g-other', 'gpt-example')]);
@@ -138,6 +140,6 @@ describe('a suggested model that no source offers', () => {
     expect(html(s)).not.toContain('No source offers');
     press(s);
     expect(Object.keys(s.store.getState().drafts)).toEqual(['skill-split', 'skill-pair', 'skill-group']);
-    expect(html(s)).toContain(line(SONNET));
+    expect(html(s)).toContain(line(`${SONNET}, ${OPUS}`));
   });
 });
