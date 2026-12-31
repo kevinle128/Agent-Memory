@@ -12,11 +12,8 @@
  */
 
 import { hash } from "node:crypto";
-import { promisify } from "node:util";
-import { gunzip, gunzipSync, gzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 import type { CaptureRow } from "./store.js";
-
-const gunzipAsync = promisify(gunzip);
 
 /** Bytes of the conversation text (place and length), or bytes that belong to one call only. */
 export type Range = [at: number, length: number] | string;
@@ -511,27 +508,16 @@ export function readConversationRow(body: Uint8Array): ConversationRow {
   return { ...(JSON.parse(inner.toString("utf8", 4, end)) as Omit<ConversationRow, "head">), head: inner.subarray(end) };
 }
 
-/** What a row in this form needs of its conversation: the ranges of the call and the text of the pieces that they touch. */
+/** What a row in this form needs of its conversation: the ranges of the call, and the text up to where they reach. */
 export interface StoredRequest {
   ranges: Range[];
   sha256: string;
-  /** In the order of their places; `packed` is the gzip of the piece. */
-  pieces: { at: number; packed: Uint8Array }[];
+  text: Buffer;
 }
 
-/** The row as it was. Throws when a piece is gone or the request does not come back. */
-export async function openConversationRow(stored: ConversationRow, request: StoredRequest): Promise<CaptureRow> {
-  const pieces = await Promise.all(request.pieces.map(async ({ at, packed }) => ({ at, data: await gunzipAsync(packed) })));
-  const copy = (at: number, length: number): Buffer => {
-    const parts: Buffer[] = [];
-    for (const piece of pieces) {
-      const from = Math.max(at, piece.at);
-      const to = Math.min(at + length, piece.at + piece.data.length);
-      if (from < to) parts.push(piece.data.subarray(from - piece.at, to - piece.at));
-    }
-    return Buffer.concat(parts);
-  };
-  const body = rebuild(request.ranges, copy);
+/** The row as it was. Throws when the request does not come back, as for a text that lacks a piece. */
+export function openConversationRow(stored: ConversationRow, request: StoredRequest): CaptureRow {
+  const body = rebuild(request.ranges, (at, length) => request.text.subarray(at, at + length));
   if (hash("sha256", body, "hex") !== request.sha256) throw new Error("a stored row does not match its conversation");
   return { ...stored.row, raw: Buffer.concat([stored.head, body]).toString("base64") };
 }

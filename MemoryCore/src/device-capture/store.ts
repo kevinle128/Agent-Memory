@@ -327,10 +327,22 @@ export interface ConversationCall {
   form: { row: CaptureRow; head: Buffer; requestBytes: number } | null;
 }
 
+/** What one read of rows keeps of a conversation, so that each piece is unzipped once for all the rows that touch it. */
+interface KeptConversation {
+  /** The number of its first piece. A conversation that was built again has another one, and its places begin anew. */
+  first: number;
+  text: Buffer;
+  /** The last piece that was read, and the place up to which the pieces read so far reach. */
+  last: number;
+  end: number;
+  /** Pieces that were read and are not unzipped yet. */
+  pending: { at: number; length: number; text: Uint8Array }[];
+  unzipped: Promise<void>;
+}
+/** Shared by the reads of one turn; it holds no more than the text of the conversations that they touch. */
+export type KeptConversations = Map<string, KeptConversation>;
 /** A stored body with what it needs to be opened. */
-type ReadRow = ReadBody & { src: string; request?: { stored: ConversationRow; parts: StoredRequest } };
-/** What the rows of one step share of a conversation: the places of its pieces and the text of those that a row touched. */
-type KeptConversations = Map<string, { list: { n: number; at: number; length: number }[]; text: Map<number, Uint8Array> }>;
+type ReadRow = ReadBody & { src: string; request?: { stored: ConversationRow; ranges: CallRange[]; sha256: string; conversation: KeptConversation } };
 
 /** The stored bytes of a turn that one step of a read takes. */
 const READ_STEP_BYTES = 4 * 1024 * 1024;
@@ -2036,9 +2048,8 @@ export class DeviceCaptureStore {
    * The next listed rows that fit a step, each with its stored body. A row over the size of a step is a step of its own.
    * Null when one of them is gone. A step always takes at least one row.
    */
-  private stepOf(t: TurnRecord, listed: ListedRow[], next: number, bodyOf: Map<string, StatementSync>): ReadRow[] | null {
+  private stepOf(t: TurnRecord, listed: ListedRow[], next: number, bodyOf: Map<string, StatementSync>, kept: KeptConversations): ReadRow[] | null {
     const bodies: ReadRow[] = [];
-    const kept: KeptConversations = new Map();
     const started = performance.now();
     for (let size = 0; next < listed.length; next++) {
       const { src, seq, bytes } = listed[next]!;
@@ -2066,7 +2077,7 @@ export class DeviceCaptureStore {
     };
   }
 
-  /** The ranges of the call that a row names, and the pieces of its conversation that they touch. */
+  /** The ranges of the call that a row names. The pieces that they reach and no row before did are read with it. */
   private storedRequest(src: string, body: Uint8Array, kept: KeptConversations): NonNullable<ReadRow["request"]> {
     const stored = readConversationRow(body);
     const table = `${src}.device_capture_conversation_pieces`;
@@ -2074,48 +2085,64 @@ export class DeviceCaptureStore {
     if (!call) throw new Error("the call of a stored row is missing");
     const ranges = JSON.parse(gunzipSync(call.ranges).toString("utf8")) as CallRange[];
     const key = `${src}\u0000${stored.conversation}`;
+    const { n: first } = this.db.prepare(`SELECT n FROM ${table} WHERE conversation = ? ORDER BY n LIMIT 1`).get(stored.conversation) as { n: number };
     let conversation = kept.get(key);
-    // These columns stand before the text, so no text is read for them.
-    if (!conversation) kept.set(key, (conversation = { list: this.db.prepare(`SELECT n, at, length FROM ${table} WHERE conversation = ? ORDER BY n`).all(stored.conversation) as { n: number; at: number; length: number }[], text: new Map() }));
-    const { list, text } = conversation;
-    const textOf = this.db.prepare(`SELECT text FROM ${table} WHERE conversation = ? AND n = ?`);
-    const touched = new Set<number>();
-    for (const range of ranges) {
-      if (typeof range === "string") continue;
-      const [at, length] = range;
-      // The places grow with the number of the piece, so the first piece of a range is found by halving.
-      let lo = 0;
-      for (let hi = list.length; lo < hi; ) {
-        const mid = (lo + hi) >> 1;
-        if (list[mid]!.at + list[mid]!.length <= at) lo = mid + 1;
-        else hi = mid;
-      }
-      for (; lo < list.length && list[lo]!.at < at + length; lo++) if (list[lo]!.length > 0) touched.add(lo);
+    if (conversation?.first !== first) {
+      // These columns stand before the text, so no text is read for them.
+      const whole = this.db.prepare(`SELECT at + length AS size FROM ${table} WHERE conversation = ? ORDER BY n DESC LIMIT 1`).get(stored.conversation) as { size: number };
+      kept.set(key, (conversation = { first, text: Buffer.alloc(Number(whole.size)), last: 0, end: 0, pending: [], unzipped: Promise.resolve() }));
     }
-    const pieces = [...touched].sort((x, y) => x - y).map((i) => {
-      const { n, at } = list[i]!;
-      let packed = text.get(n);
-      if (!packed) text.set(n, (packed = (textOf.get(stored.conversation, n) as { text: Uint8Array }).text));
-      return { at, packed };
-    });
-    return { stored, parts: { ranges, sha256: call.sha256, pieces } };
+    const need = ranges.reduce((to, r) => (typeof r === "string" ? to : Math.max(to, r[0] + r[1])), 0);
+    if (need > conversation.end) {
+      // The places grow with the number of the piece, so the missing ones follow the last one that was read.
+      const more = this.db.prepare(`SELECT n, at, length, text FROM ${table} WHERE conversation = ? AND n > ? AND at < ? ORDER BY n`).all(stored.conversation, conversation.last, need) as { n: number; at: number; length: number; text: Uint8Array }[];
+      for (const piece of more) {
+        conversation.pending.push(piece);
+        conversation.last = piece.n;
+        conversation.end = piece.at + piece.length;
+      }
+    }
+    return { stored, ranges, sha256: call.sha256, conversation };
   }
 
-  private open(b: ReadRow): Promise<CaptureRow> {
-    if (b.request) return openConversationRow(b.request.stored, b.request.parts);
+  /** Unzips what was read of a conversation, a group at a time: thousands that end together hold the loop for seconds. */
+  private unzip(c: KeptConversation): Promise<void> {
+    return (c.unzipped = c.unzipped.then(async () => {
+      for (let at = 0; at < c.pending.length; at += UNPACK_ROWS) {
+        const group = c.pending.slice(at, at + UNPACK_ROWS);
+        const data = await Promise.all(group.map((p) => (p.length > 0 ? gunzipAsync(p.text) : undefined)));
+        const end = group.at(-1)!.at + group.at(-1)!.length;
+        // Only a conversation that grew while it is read needs more room than it had.
+        if (end > c.text.length) {
+          const larger = Buffer.alloc(Math.max(end, 2 * c.text.length));
+          c.text.copy(larger);
+          c.text = larger;
+        }
+        group.forEach((p, i) => data[i]?.copy(c.text, p.at, 0, p.length));
+      }
+      c.pending = [];
+    }));
+  }
+
+  private async open(b: ReadRow): Promise<CaptureRow> {
+    if (b.request) {
+      const { stored, ranges, sha256, conversation } = b.request;
+      await this.unzip(conversation);
+      return openConversationRow(stored, { ranges, sha256, text: conversation.text });
+    }
     return b.pieces ? openPieces(b) : openRow((b.src === "main") === this.sessions, b.body as Buffer);
   }
 
   /**
    * The listed rows, one at a time, for a caller that keeps none of them. The stored bodies are read in steps, and no more of
    * them are unpacked at once than a step holds unpacked (see `unpackedSize`). Throws
-   * `RowsGone` at a listed row that is gone.
+   * `RowsGone` at a listed row that is gone. A caller that reads one turn in several calls gives each the same `kept`.
    */
-  async *readRows(t: TurnRecord, listed: ListedRow[]): AsyncGenerator<CaptureRow, void, void> {
+  async *readRows(t: TurnRecord, listed: ListedRow[], kept: KeptConversations = new Map()): AsyncGenerator<CaptureRow, void, void> {
     const bodyOf = new Map<string, StatementSync>();
     for (let next = 0; next < listed.length; ) {
       if (next > 0) await new Promise<void>((r) => setImmediate(r));
-      const bodies = this.stepOf(t, listed, next, bodyOf);
+      const bodies = this.stepOf(t, listed, next, bodyOf, kept);
       if (!bodies) throw new RowsGone();
       next += bodies.length;
       for (let at = 0; at < bodies.length; ) {
@@ -2790,11 +2817,12 @@ export class DeviceCaptureStore {
     const row = "device_id = ? AND stream_id = ? AND seq = ?";
     const held = this.files().map((f) => this.db.prepare(`SELECT 1 FROM ${f}.device_capture_rows WHERE ${row}`));
     if (!calls.every((c) => held.some((q) => q.get(...at(c))))) return false;
+    const kept: KeptConversations = new Map();
     for (const c of calls) {
       // Only a row of the write file is ever stored as ranges. A stop between two rows leaves rows that are read all the same.
       const old = this.db.prepare(`SELECT body FROM main.device_capture_rows WHERE ${row}`).get(...at(c)) as { body: Uint8Array } | undefined;
       if (!old || !isConversationRow(old.body)) continue;
-      const plain = await this.pack(await this.open(this.read("main", old.body)));
+      const plain = await this.pack(await this.open(this.read("main", old.body, kept)));
       this.tx(() => {
         const pieced = "pieces" in plain ? plain : null;
         this.db.prepare(`UPDATE main.device_capture_rows SET body = ? WHERE ${row}`).run(pieced ? pieced.body : (plain as Buffer), ...at(c));
