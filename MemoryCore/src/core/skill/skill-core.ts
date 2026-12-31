@@ -1073,6 +1073,11 @@ export class SkillCore {
     return asSkillSyncStore(this.store)?.getSyncFolder(key) ?? null;
   }
 
+  /** The folders of all persons, or of one, that feed a synced copy now. */
+  findSyncFolders(filter: { team_id: string; skill_id: string; user_id?: string }): SyncFolder[] {
+    return asSkillSyncStore(this.store)?.findSyncFolders(filter) ?? [];
+  }
+
   /** Rows for this user only. Hidden rows (present=0) are not returned. */
   listLocalSkillInventory(input: ListLocalSkillInventoryInput): LocalSkillInventoryRow[] {
     const store = asLocalSkillInventoryStore(this.store);

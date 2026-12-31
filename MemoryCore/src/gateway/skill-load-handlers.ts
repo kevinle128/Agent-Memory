@@ -188,7 +188,7 @@ export function resolver(core: SkillCore | undefined, teamId: string, ownerOf: S
     return { skill: copy ? { kind: "core", skill_id: copy } : { kind: "local", ...folder }, version: sha ?? "unknown" };
   }
 
-  return async function resolve(stored: StoredSkillLoad): Promise<Resolved> {
+  async function resolve(stored: StoredSkillLoad): Promise<Resolved> {
     const unknown: Resolved = { skill: { kind: "unknown" }, version: "unknown" };
     const { load } = stored;
     if (!core) return unknown;
@@ -200,7 +200,26 @@ export function resolver(core: SkillCore | undefined, teamId: string, ownerOf: S
       if (byText.length > 0) return only(byText) ?? unknown;
     }
     return (load.path ? await localSkill(core, stored) : undefined) ?? unknown;
-  };
+  }
+
+  /**
+   * The short names under which the loads of a skill can be stored. A synced copy is named from its front matter, and a
+   * load is stored under the name of its folder, which can differ. `resolve` still decides which skill each load is.
+   */
+  async function namesOf(skill: object, name: string): Promise<string[]> {
+    const { kind, skill_id: skillId } = skill as { kind?: string; skill_id?: string };
+    const given = [shortName(name)];
+    if (!core || kind !== "core" || !skillId) return given;
+    const head = (await versionsOf(core, skillId)).items[0];
+    if (head?.origin !== SYNCED_ORIGIN) return given;
+    const owner = await once(`owner:${skillId}`, () => ownerOf(skillId));
+    if (!owner) return given;
+    const folders = core.findSyncFolders({ team_id: teamId, skill_id: skillId, user_id: owner }).filter((f) => !f.marketplace);
+    const folderNames = folders.map((f) => folderOf(f.relative_path.endsWith("/SKILL.md") ? f.relative_path : `${f.relative_path}/SKILL.md`));
+    return [...new Set([...given, ...[head.name, ...folderNames].map(shortName)])];
+  }
+
+  return Object.assign(resolve, { namesOf });
 }
 
 function row({ turn, load }: StoredSkillLoad, found: Resolved) {
@@ -344,7 +363,7 @@ async function handleSkill(body: unknown, auth: V2AuthContext, requestId: string
 
   const resolve = resolver(core, team_id, skillOwnerLookup(meta));
   const want = JSON.stringify(skill, Object.keys(skill).sort());
-  const named = await inParts(store.skillLoadsByName(team_id, shortName(name)), async (stored) => ({ stored, match: await resolve(stored) }));
+  const named = await inParts(store.skillLoadsByName(team_id, ...(await resolve.namesOf(skill, name))), async (stored) => ({ stored, match: await resolve(stored) }));
   const all = named.filter((l) => JSON.stringify(l.match.skill, Object.keys(skill).sort()) === want);
   const own = isAdmin ? all : all.filter((l) => l.stored.turn.userId === userId);
   const counted = isAdmin || teamSkill ? all : own;

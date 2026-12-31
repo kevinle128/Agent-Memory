@@ -243,7 +243,7 @@ export interface SkillJudgement {
 export interface SkillLoad {
   /** `unknown` when no stored skill could be told apart for this load. */
   skill: { kind: 'core' | 'team_plugin' | 'local' | 'unknown' };
-  /** Version of the stored skill, the file hash of a local skill, or "unknown". */
+  /** Version of the stored skill, the file hash of a local skill or of a synced copy loaded from its folder, or "unknown". */
   version: number | string;
   name: string;
   how: 'body' | 'skill_call' | 'read';

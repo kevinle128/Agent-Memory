@@ -2474,11 +2474,11 @@ export class DeviceCaptureStore {
   }
 
   /** The loads in one team of the skills that have this name, whatever their plugin; oldest first. */
-  skillLoadsByName(teamId: string, name: string): StoredSkillLoad[] {
+  skillLoadsByName(teamId: string, ...names: string[]): StoredSkillLoad[] {
     return this.selectSkillLoads(
       (turns, loads) => `${loads} CROSS JOIN ${turns} ON ${SKILL_LOAD_TURN}
-        WHERE ${SHORT_SKILL_NAME} = ? AND t.team_id = ?`,
-      [name, teamId],
+        WHERE ${SHORT_SKILL_NAME} IN (${names.map(() => "?").join(", ")}) AND t.team_id = ?`,
+      [...names, teamId],
     );
   }
 

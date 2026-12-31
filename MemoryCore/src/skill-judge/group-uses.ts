@@ -15,8 +15,10 @@ const LOADS_PER_PART = 100;
 /** The values of `follow` that the score counts. */
 const SCORED = new Set(["full", "broken", "not_used"]);
 
-/** Finds the stored skill and version of a load, as the read routes of skill loads do. */
-export type Resolve = (stored: StoredSkillLoad) => Promise<{ skill: { kind: string }; version: number | string }>;
+/** Finds the stored skill and version of a load, as the read routes of skill loads do, and the names its loads have. */
+export type Resolve = ((stored: StoredSkillLoad) => Promise<{ skill: { kind: string }; version: number | string }>) & {
+  namesOf?: (skill: object, name: string) => Promise<string[]>;
+};
 
 export interface SkillReads {
   capture: Pick<DeviceCaptureStore, "connection" | "skillLoadsByName">;
@@ -48,7 +50,8 @@ async function usesOfSkill({ capture, resolve }: SkillReads, teamId: string, nam
   const keys = Object.keys(skill).sort();
   const want = JSON.stringify(skill, keys);
   const out: SkillUse[] = [];
-  for (const [i, stored] of capture.skillLoadsByName(teamId, name).entries()) {
+  const names = (await resolve.namesOf?.(skill, name)) ?? [name];
+  for (const [i, stored] of capture.skillLoadsByName(teamId, ...names).entries()) {
     if (i % LOADS_PER_PART === LOADS_PER_PART - 1) await new Promise((done) => setImmediate(done));
     const { turn, load } = stored;
     if (load.edited) continue;
