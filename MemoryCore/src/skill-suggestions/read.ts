@@ -13,7 +13,7 @@ import { countsFor, itemsByTeam } from "./worker.js";
 export interface SkillReader {
   capture: DeviceCaptureStore;
   store: SkillSuggestionStore;
-  team: (teamId: string) => Promise<{ wasOn: (time: number) => boolean }>;
+  team: (teamId: string, userId: string) => Promise<{ wasOn: (time: number) => boolean }>;
 }
 
 /** The code of a stored reason and the provider it names. The place in our own code that a reason can hold stays here. */
@@ -33,7 +33,7 @@ export async function readSkillSuggestions(
   const span = turns.length ? store.turnSpan(userId, sessionId, teamId) : undefined;
   let run: { status: SessionStatus; reason: string; covered: boolean } | undefined;
   if (span) {
-    const own = await team(teamId);
+    const own = await team(teamId, userId);
     if (tasks.length) {
       const [found] = await itemsByTeam(capture, turns, () => false, span.first, async () => own);
       historyLines(found?.items ?? []).forEach((line, i) => places.set(line.item.key, i + 1));

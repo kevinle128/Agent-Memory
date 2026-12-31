@@ -9,14 +9,14 @@ import { judging, read as readSkill, skillCall } from "../skill-judge/test-suppo
 import { readSkillSuggestions, type SkillReader } from "./read.js";
 import { captureTurn, providers, running, scripted, splitByQuestion, type JevBody } from "./run-test-support.js";
 import { SkillSuggestionStore } from "./store.js";
-import { IDLE_MS, T0, USER, parentLinkCases } from "./test-support.js";
+import { IDLE_MS, OTHER_USER, T0, USER, parentLinkCases } from "./test-support.js";
 import { itemsByTeam, startSkillSuggestions } from "./worker.js";
 
 const MINUTE = 60_000;
 const JOB = "fix the failing build";
 const OTHER = "rename every customer column";
 
-/** A switch for each team, on from the start, with the times it was on. */
+/** A switch for each team, on from the start, with the times it was on. The key `<team> <user>` is the switch of one person. */
 function switches(now: () => number) {
   const periods = new Map<string, { from: number; to: number | null }[]>();
   const of = (team: string) => periods.get(team) ?? periods.set(team, [{ from: 0, to: null }]).get(team)!;
@@ -33,10 +33,11 @@ function switches(now: () => number) {
       const last = of(team).at(-1);
       if (last && last.to === null) last.to = at;
     },
-    team: async (team: string) => {
+    team: async (team: string, userId: string) => {
       asked.push(team);
       if (unread.has(team)) throw new Error("no answer for the word secret");
-      return { on: of(team).at(-1)?.to === null, wasOn: wasOn(team) };
+      const key = periods.has(`${team} ${userId}`) ? `${team} ${userId}` : team;
+      return { on: of(key).at(-1)?.to === null, wasOn: wasOn(key) };
     },
   };
 }
@@ -707,5 +708,88 @@ describe("the skill uses of a session", () => {
     await h.due();
     expect(h.uses()).toEqual([]);
     expect(h.model.calls).toEqual([]);
+  });
+});
+
+describe("one person of a team", () => {
+  const B = `team-1 ${OTHER_USER.userId}`;
+  const NOTES = "write release notes";
+
+  it("keeps the owed session of a person who is off as it is while the session of another runs, and runs it once they are on", async () => {
+    const h = started();
+    await h.turns([[JOB, 10]], "ag1", OTHER_USER);
+    h.sw.off(B);
+    await h.due();
+    expect(h.state("sess-ag1")).toMatchObject({ status: "skipped", reason: "team_off" });
+    await h.turns([[NOTES, 10]], "ag2");
+    await h.due();
+    expect(h.state("sess-ag2")).toMatchObject({ status: "done" });
+    const waiting = h.state("sess-ag1");
+    for (let i = 0; i < 3; i++) await h.due();
+    expect(h.state("sess-ag1")).toEqual(waiting);
+    h.sw.on(B);
+    await h.worker.runDue();
+    expect(h.state("sess-ag1")).toMatchObject({ status: "done", reason: "" });
+    expect(h.owed()).toEqual([]);
+  });
+
+  it("asks no further call once the person is taken out during their run, and keeps the paid split for later", async () => {
+    let h!: Running;
+    const model = scripted({
+      split: (p: LLMRunParams) => {
+        h.sw.off(B);
+        return splitByQuestion(p.prompt);
+      },
+    });
+    h = started(model);
+    await h.turns([[JOB, 10]], "ag1", OTHER_USER);
+    await h.due();
+    expect(h.model.calls).toHaveLength(1);
+    expect(h.p.embedded).toEqual([]);
+    expect(h.state("sess-ag1")).toMatchObject({ status: "skipped", reason: "team_off", tries: 0 });
+    h.sw.on(B);
+    await h.worker.runDue();
+    expect(h.model.of("split")).toHaveLength(1);
+    expect(h.state("sess-ag1")).toMatchObject({ status: "done", reason: "" });
+  });
+
+  it.each([["off", false], ["on", true]])("makes no call for their session, and no test call of a stopped provider: the person is %s", async (state, calls) => {
+    for (const stopped of [false, true]) {
+      const h = started(scripted({ test: () => "OK" }));
+      await h.turns([[JOB, 10]], "ag1", OTHER_USER);
+      if (state === "off") h.sw.off(B);
+      if (stopped) new SkillSuggestionStore(h.store.connection()).stopProvider("model", "split", "provider_quota status=429 provider=openai step=split", 0, 0);
+      await h.due();
+      expect(h.model.of("test").length).toBe(stopped && calls ? 1 : 0);
+      expect(h.model.calls.length > 0 || h.p.embedded.length > 0 || h.p.judged.length > 0).toBe(calls);
+    }
+  });
+
+  it("never analyses a session of theirs that began before they were on, also with new turns", async () => {
+    const h = started();
+    h.sw.never(B);
+    h.sw.on(B, T0 + 1000);
+    await h.turns([[JOB, 10]], "ag1", OTHER_USER);
+    await h.turns([[NOTES, 10]], "ag2");
+    await h.due();
+    await h.turns([[OTHER, 10]], "ag1", OTHER_USER);
+    await h.due();
+    const prompts = h.model.calls.map((c) => c.prompt).join();
+    expect(prompts).toContain(NOTES);
+    expect(prompts).not.toContain(JOB);
+    expect(prompts).not.toContain(OTHER);
+  });
+
+  it("keeps their results readable after they are taken out, and says team_off for a session from a time they were not on", async () => {
+    const h = started();
+    const mine = `team-1 ${USER.userId}`;
+    await h.turns([[JOB, 10]]);
+    await h.due();
+    h.sw.off(mine);
+    const kept = await h.view();
+    expect(kept.tasks.map((t) => t.label)).toEqual([JOB]);
+    expect(kept.run).toMatchObject({ status: "done" });
+    h.sw.never(mine);
+    expect((await h.view()).run).toMatchObject({ status: "skipped", reason: "team_off" });
   });
 });

@@ -1,6 +1,7 @@
 /** Which waiting use the judge takes: of a team that is on, while each of the five models it needs is there. */
 import { describe, expect, it } from "vitest";
-import { RUNTIME, bodyText, judged, read } from "./test-support.js";
+import { OTHER_USER } from "../skill-suggestions/test-support.js";
+import { RUNTIME, bodyText, judged, judging, read, skillCall } from "./test-support.js";
 import type { UseRow } from "./store.js";
 import { SkillJudgeWorker, startSkillJudge, type SkillJudgeOptions } from "./worker.js";
 
@@ -13,7 +14,7 @@ function gated(o: { judge?: (use: UseRow) => Promise<void> } = {}) {
   const logs: string[] = [];
   const options: SkillJudgeOptions = {
     capture: h.store,
-    team: async (teamId) => ({ on: h.team.on && h.team.ids.has(teamId), wasOn: h.team.wasOn }),
+    team: async (teamId, userId) => ({ on: h.team.on && h.team.ids.has(teamId) && !h.team.out.has(userId), wasOn: h.team.wasOn }),
     models: async () => Object.fromEntries(MODELS.map((m) => [m, { state: state[m] }])),
     runtime: async () => RUNTIME,
     judge: async (use) => {
@@ -72,6 +73,34 @@ describe("the waiting use that the judge takes", () => {
     expect(h.uses().map((r) => r.status).sort()).toEqual(["judged", "waiting"]);
   });
 
+  it("takes the use of a person who is on past an older one of a person who is off, and that one once they are on", async () => {
+    const h = gated();
+    await h.turn("write the notes", [read("c1", "notes")], { who: OTHER_USER });
+    await h.due();
+    await h.turn("another job", [read("c2", "notes")]);
+    await h.due();
+    h.team.out.add(OTHER_USER.userId);
+    await h.judge.runDue();
+    expect(h.taken.map((u) => u.userId)).toEqual(["user-a"]);
+    expect(h.uses().find((r) => r.user_id === OTHER_USER.userId)).toMatchObject({ status: "waiting", tries: 0 });
+    h.team.out.clear();
+    await h.judge.runDue();
+    expect(h.taken.map((u) => u.userId)).toEqual(["user-a", OTHER_USER.userId]);
+  });
+
+  it.each([["off", 0], ["on", 1]])("makes no call for a use of a person who is off, and no test call of a stopped source: the person is %s", async (state, calls) => {
+    for (const stopped of [false, true]) {
+      const h = judging();
+      await h.turn("write the notes", [skillCall("c1", "notes")], { who: OTHER_USER });
+      await h.due();
+      if (state === "off") h.team.out.add(OTHER_USER.userId);
+      if (stopped) h.search.stopProvider("judge", "skill_judge", "rate_limit status=429 provider=other step=skill_judge", 0, 0);
+      await h.pass();
+      expect(h.source.requests.filter((r) => r.test)).toHaveLength(stopped ? calls : 0);
+      expect(h.source.asked()).toHaveLength(calls);
+    }
+  });
+
   it.each(MODELS)("keeps a use while the model %s is missing, and takes it when the model is back", async (model) => {
     const h = gated();
     h.state[model] = "missing";
@@ -104,9 +133,9 @@ describe("the waiting use that the judge takes", () => {
     await h.due();
     const real = h.options.team;
     let broken = true;
-    h.options.team = async (teamId) => {
+    h.options.team = async (teamId, userId) => {
       if (broken && teamId === "team-2") throw new TypeError("a read that fails");
-      return real(teamId);
+      return real(teamId, userId);
     };
     await h.judge.runDue();
     expect(h.taken.map((u) => u.teamId)).toEqual(["team-1", "team-1"]);

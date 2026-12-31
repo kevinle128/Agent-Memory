@@ -1688,16 +1688,18 @@ Generic group routes (`instance-upstream/groups/create|update|toggle|delete`) an
 
 ### POST /v3/meta/team-skill-analysis/get, /v3/meta/team-skill-analysis/save
 
-The switch of a team for the analysis of its sessions (the search for repeated tasks). An admin of the team or a System Admin only, else `403 permission_denied`. A team that was never saved is off, and nothing switches a team on by itself.
+The switch of a team for the analysis of its sessions: the split into tasks, the search for repeated tasks, the judge of skill uses and the grouping of problems. An admin of the team or a System Admin only, else `403 permission_denied`. A team that was never saved is off, and nothing switches a team on by itself.
+
+`mode` is `off`, `some` (the members in `user_ids`) or `all` (the whole team, also members who join later). No model is called for a session of a person who is not on. A session is analysed only if it began while the switch was on for its team and its author. A person who is taken out keeps their results, and their waiting work goes on after they are switched on again.
 
 | Path | Body | Result |
 |---|---|---|
 | `get` | `team_id` | The view below |
-| `save` | `team_id`, `enabled`, `expected_version?` | The view after the save |
+| `save` | `team_id`, `mode`, `user_ids`, `expected_version?` | The view after the save |
 
-View: `{ enabled, on_since, version, server_enabled, sessions, models }`. `on_since` is the ISO time of the last switch-on, `null` while off. `version` is `null` for a team that was never saved. `server_enabled` is the main switch of the server, `memory.skillSuggestions.enabled`: it is not one of the models and `save` does not check it.
+View: `{ mode, user_ids, on_since, version, server_enabled, sessions, models }`. `on_since` is the ISO time of the last change of the mode or the members while on, `null` while off. `version` is `null` for a team that was never saved. `server_enabled` is the main switch of the server, `memory.skillSuggestions.enabled`: it is not one of the models and `save` does not check it.
 
-`sessions` is `{ done, waiting, failed }`, the sessions that the search has taken for the team, or `null` when the search does not run. `waiting` holds also the running sessions and those that the team is still owed from a time when it was off. `failed` sessions were not finished after their tries. A session that the search has not taken yet, or that was skipped for another reason, is in no number.
+`sessions` is `{ done, waiting, failed }`, the sessions that the search has taken for the team (in mode `some`, those of the members in `user_ids`), or `null` when the search does not run. `waiting` holds also the running sessions and those that the team is still owed from a time when it was off. `failed` sessions were not finished after their tries. A session that the search has not taken yet, or that was skipped for another reason, is in no number.
 
 `models` has the keys `model` (the model that splits, see `skill-split`), `pair` (the model of the pair question, see `skill-pair`), `embedding`, `judge` and `group` (the model that groups problems, see `skill-group`), each `{ state, stop }`, where `stop` is `null` unless the state is `stopped`:
 
@@ -1709,7 +1711,7 @@ View: `{ enabled, on_since, version, server_enabled, sessions, models }`. `on_si
 
 No answer holds a key, an address or the text of a provider error.
 
-`save` with `enabled: true` answers `409 SKILL_ANALYSIS_MODEL_MISSING` with `data.models` (the names) while a model is `missing`, or while its config turned itself off. A `stopped` model whose config is on does not refuse it. `enabled: false` is always allowed. A save on another `expected_version` answers `409 WRITE_CONFLICT`. `team/delete` removes the switch with the team.
+`some` needs one or more `user_ids`, and `off` and `all` take none, else `400 invalid_input`. A user ID that is not an active member of the team answers `404 member_not_found`. A save that switches on a person who is not on now (`all` over `off` or `some`, or a new ID in `some`) answers `409 SKILL_ANALYSIS_MODEL_MISSING` with `data.models` (the names) while a model is `missing`, or while its config turned itself off. A `stopped` model whose config is on does not refuse it. A save that switches nobody on is not refused for a missing model. A save on another `expected_version` answers `409 WRITE_CONFLICT`. `team/delete` removes the switch with the team.
 
 ### POST /v3/internal/meta/subscription-pool/accounts/list
 

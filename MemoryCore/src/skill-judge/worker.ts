@@ -10,7 +10,7 @@ import { SkillSuggestionStore } from "../skill-suggestions/store.js";
 import type { SubscriptionFetch } from "../subscription-pool/providers/types.js";
 import { faultClass, stopReason } from "./judge.js";
 import { callSource, SourceCallError, type SourceCall } from "./source-call.js";
-import { JudgeStore, type JudgedBy, type UseRow } from "./store.js";
+import { JudgeStore, type JudgedBy, type UseRow, type Member } from "./store.js";
 
 const TICK_MS = 60_000;
 const TEST_TIMEOUT_MS = 45_000;
@@ -29,8 +29,8 @@ export interface WorkerQueue<Row> {
   recover(now: number): void;
   hasStopped(): boolean;
   reopen(by: Omit<JudgedBy, "promptVersion">, now: number): void;
-  dueTeams(now: number): string[];
-  nextDue(teamIds: readonly string[], now: number): Row | undefined;
+  dueMembers(now: number): Member[];
+  nextDue(members: readonly Member[], now: number): Row | undefined;
 }
 
 export interface SkillJudgeOptions<Row = UseRow> {
@@ -39,8 +39,8 @@ export interface SkillJudgeOptions<Row = UseRow> {
   /** The key of the stop of the step; without it, that of the judge. */
   stop?: "judge" | "group";
   capture: DeviceCaptureStore;
-  /** The switch of a team for the judge. */
-  team: (teamId: string) => Promise<{ on: boolean; wasOn: (time: number) => boolean }>;
+  /** The switch of a team for one person. */
+  team: (teamId: string, userId: string) => Promise<{ on: boolean; wasOn: (time: number) => boolean }>;
   /** The state of the models that a step needs. */
   models: () => Promise<Record<string, { state: string }>>;
   /** Null while the judge has no source that can be used. */
@@ -112,21 +112,22 @@ export class SkillJudgeWorker<Row = UseRow> {
     if (runtime && !this.stopped) this.store.reopen({ sourceName: runtime.source.source_name, model: runtime.model, thinking: runtime.level }, this.o.now());
   }
 
-  /** The next row of a team that is on; none while a needed model is missing or the source is stopped. */
+  /** The next row of a person who is on; none while a needed model is missing or the source is stopped. */
   private async next(unread: Set<string>): Promise<{ use: Row; runtime: JudgeRuntime } | undefined> {
-    const teams = this.store.dueTeams(this.o.now());
-    if (teams.length === 0 || Object.values(await this.o.models()).some((m) => m.state === "missing")) return undefined;
-    const on: string[] = [];
-    for (const teamId of teams) {
+    const members = this.store.dueMembers(this.o.now());
+    if (members.length === 0 || Object.values(await this.o.models()).some((m) => m.state === "missing")) return undefined;
+    const on: Member[] = [];
+    for (const member of members) {
+      const { teamId } = member;
       try {
-        if ((await this.o.team(teamId)).on) on.push(teamId);
+        if ((await this.o.team(teamId, member.userId)).on) on.push(member);
       } catch (e) {
         // Left out of this look only: its rows stay as they are, and the other teams go on.
         if (!unread.has(teamId)) this.o.log.warn(`skill-${this.key}: the switch of a team cannot be read team=${teamId}: ${failureReason(e)}`);
         unread.add(teamId);
       }
     }
-    // Without a use of a team that is on there is nothing to test the source for.
+    // Without a use of a person who is on there is nothing to test the source for.
     if (on.length === 0) return undefined;
     const runtime = await this.o.runtime();
     if (!runtime || this.stopped || !(await this.sourceAnswers(runtime)) || this.stopped) return undefined;

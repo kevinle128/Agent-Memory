@@ -28,8 +28,8 @@ import {
   EXTRACTION_GROUP_NAME,
   EMBEDDING_GROUP_NAME,
   InstanceUpstreamWriteConflictError,
-  nextAnalysisPeriods,
-  nextMemoryExtractionPeriods,
+  nextSwitchPeriods,
+  readTeamSkillAnalysis,
   SINGLETON_EXISTS_REASON,
   SubscriptionAccountWriteConflictError,
 } from "../types.js";
@@ -2163,7 +2163,7 @@ export class SqliteMetadataStore implements IMetadataStore {
   getTeamSkillAnalysis(teamId: string): TeamSkillAnalysisEntity | null {
     const row = this.get<Record<string, unknown>>("SELECT * FROM meta_team_skill_analysis WHERE team_id = ?", teamId);
     return row
-      ? { ...(row as unknown as TeamSkillAnalysisEntity), enabled: !!row.enabled, periods: JSON.parse(String(row.periods)), version: Number(row.version) }
+      ? readTeamSkillAnalysis({ ...(row as unknown as TeamSkillAnalysisEntity), periods: JSON.parse(String(row.periods)), version: Number(row.version) })
       : null;
   }
 
@@ -2175,7 +2175,8 @@ export class SqliteMetadataStore implements IMetadataStore {
       }
       this.run(
         "INSERT OR REPLACE INTO meta_team_skill_analysis (team_id, enabled, periods, version, updated_at) VALUES (?,?,?,?,?)",
-        input.team_id, input.enabled ? 1 : 0, JSON.stringify(nextAnalysisPeriods(current?.periods ?? [], input.enabled, Date.now())),
+        // An earlier version reads `enabled` and does not know members, so only the whole team is on for it.
+        input.team_id, input.mode === "all" ? 1 : 0, JSON.stringify(nextSwitchPeriods(current?.periods ?? [], input.mode, input.user_ids, Date.now())),
         (current?.version ?? 0) + 1, nowIso(),
       );
       return this.getTeamSkillAnalysis(input.team_id)!;
@@ -2195,7 +2196,7 @@ export class SqliteMetadataStore implements IMetadataStore {
       if (input.expected_version !== undefined && input.expected_version !== current?.version) {
         throw new InstanceUpstreamWriteConflictError("version_mismatch", "the memory extraction switch was changed by someone else");
       }
-      const periods = nextMemoryExtractionPeriods(current?.periods ?? [], input.mode, input.user_ids, Date.now());
+      const periods = nextSwitchPeriods(current?.periods ?? [], input.mode, input.user_ids, Date.now());
       this.run(
         "INSERT OR REPLACE INTO meta_team_memory_extraction (team_id, mode, user_ids, periods, version, updated_at) VALUES (?,?,?,?,?,?)",
         input.team_id, input.mode, JSON.stringify(input.user_ids), JSON.stringify(periods), (current?.version ?? 0) + 1, nowIso(),

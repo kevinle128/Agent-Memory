@@ -6,6 +6,8 @@
 import type { DatabaseSync } from "node:sqlite";
 import { MAX_TRIES } from "../skill-suggestions/store.js";
 
+import { memberParams, ofMembers, type Member } from "./store.js";
+
 const TABLE = "skill_problem_links";
 const JUDGEMENTS = "skill_use_judgements";
 
@@ -86,18 +88,17 @@ export class GroupStore {
     this.newest = Math.max(this.newest, seen.at ?? 0);
   }
 
-  /** The teams that have a link that is due. */
-  dueTeams(now: number): string[] {
-    return (this.db.prepare(`SELECT DISTINCT j.team_id AS teamId FROM ${LINKED} WHERE ${DUE}`).all(now) as { teamId: string }[]).map((r) => r.teamId);
+  /** The persons that have a link that is due. */
+  dueMembers(now: number): Member[] {
+    return this.db.prepare(`SELECT DISTINCT j.team_id AS teamId, j.user_id AS userId FROM ${LINKED} WHERE ${DUE}`).all(now) as unknown as Member[];
   }
 
-  /** The link of these teams that has been due the longest. */
-  nextDue(teamIds: readonly string[], now: number): LinkRow | undefined {
-    if (teamIds.length === 0) return undefined;
-    const marks = teamIds.map(() => "?").join(", ");
+  /** The link of these persons that has been due the longest. */
+  nextDue(members: readonly Member[], now: number): LinkRow | undefined {
+    if (members.length === 0) return undefined;
     return this.db
-      .prepare(`SELECT ${LINK_ROW} FROM ${LINKED} WHERE ${DUE} AND j.team_id IN (${marks}) ORDER BY l.next_at, l.judgement_id LIMIT 1`)
-      .get(now, ...teamIds) as unknown as LinkRow | undefined;
+      .prepare(`SELECT ${LINK_ROW} FROM ${LINKED} WHERE ${DUE} AND ${ofMembers("j.team_id, j.user_id", members.length)} ORDER BY l.next_at, l.judgement_id LIMIT 1`)
+      .get(now, ...memberParams(members)) as unknown as LinkRow | undefined;
   }
 
   /** The link as it is now; undefined once it does not wait or its use is judged again. */

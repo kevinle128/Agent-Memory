@@ -7,6 +7,7 @@ import { groupProblem, startSkillGroup, type SkillGroupDeps } from "./group-prob
 import { GroupStore, type LinkRow } from "./group-store.js";
 import type { Resolve } from "./group-uses.js";
 import { GROUP_PROMPT } from "./group.js";
+import { OTHER_USER } from "../skill-suggestions/test-support.js";
 import { RUNTIME, failed, judgement, judging, noNetwork, reply, skillCall, timedOut, type Answering, type SourceRequest } from "./test-support.js";
 import { SkillJudgeWorker, type JudgeRuntime, type SkillJudgeOptions } from "./worker.js";
 
@@ -36,7 +37,7 @@ function grouping(o: { model?: string } = {}) {
   const logs: string[] = [];
   const deps = (): SkillGroupDeps => ({
     capture: h.store,
-    team: (teamId) => (g.team ?? (async (id) => ({ on: h.team.on && h.team.ids.has(id), wasOn: h.team.wasOn })))(teamId),
+    team: (teamId, userId) => (g.team ?? (async (id, user) => ({ on: h.team.on && h.team.ids.has(id) && !h.team.out.has(user), wasOn: h.team.wasOn })))(teamId, userId),
     resolver: async () => g.resolve,
     fetch: h.source.fetch,
     now: () => h.clock.now,
@@ -59,10 +60,10 @@ function grouping(o: { model?: string } = {}) {
    * One judged use of the skill for each problem text, one call for each test: a later split of the session replaces the
    * earlier uses. The uses from `held` on wait for a later run of the judge.
    */
-  const judge = async (problems: string[], held = problems.length) => {
+  const judge = async (problems: string[], held = problems.length, who?: typeof OTHER_USER) => {
     texts.push(...problems);
     // Questions that differ only in a digit would be one task.
-    for (const [i] of problems.entries()) await h.turn(`${String.fromCharCode(97 + i).repeat(4)} work`, [skillCall(`c${i + 1}`, "notes")]);
+    for (const [i] of problems.entries()) await h.turn(`${String.fromCharCode(97 + i).repeat(4)} work`, [skillCall(`c${i + 1}`, "notes")], { who });
     await h.due();
     h.store.connection().prepare("UPDATE skill_use_judgements SET next_at = ? WHERE id > ?").run(h.clock.now + 30 * MINUTE, held);
     await h.judge.runDue();
@@ -438,8 +439,8 @@ describe("the query plans of the queue", () => {
     store.hasStopped();
     store.recover(1);
     store.reopen({ sourceName: "a", model: "b" }, 1);
-    store.dueTeams(1);
-    store.nextDue(["team-1"], 1);
+    store.dueMembers(1);
+    store.nextDue([{ teamId: "team-1", userId: "user-a" }], 1);
     store.read(1);
     store.note(1, { sourceName: "a", model: "b" });
     store.claim(1, { sourceName: "a", model: "b", promptVersion: "c" }, 1);
@@ -478,5 +479,38 @@ describe("the kept input of a call of the grouping", () => {
     await h.pass();
     expect(h.kept).toHaveLength(1);
     expect(h.asked()).toHaveLength(2);
+  });
+});
+
+describe("the link of a person who is off", () => {
+  const statuses = (h: ReturnType<typeof grouping>) => h.links().map((l) => [l.status, l.tries]);
+
+  it("is left alone while the link of a person who is on is taken, and is taken once they are on", async () => {
+    const h = grouping();
+    await h.judgeUses(["The step S2 fails for B."], 99, OTHER_USER);
+    await h.judgeUses(["The step S2 fails for A."], 99);
+    h.team.out.add(OTHER_USER.userId);
+    await h.pass();
+    expect(statuses(h)).toEqual([["waiting", 0], ["grouped", 0]]);
+    expect(h.links()[0]).toMatchObject({ reason: "", asked_at: null, next_at: h.clock.now });
+    h.team.out.clear();
+    await h.pass();
+    expect(statuses(h)).toEqual([["grouped", 0], ["grouped", 0]]);
+  });
+
+  it.each([["off", 0], ["on", 1]])("makes no call and no test call of a stopped source: the person is %s", async (state, calls) => {
+    for (const stopped of [false, true]) {
+      const h = grouping();
+      await h.judgeUses(["The step S2 fails for A."], 99);
+      await h.pass();
+      await h.judgeUses(["The step S2 fails for B."], 99, OTHER_USER);
+      if (state === "off") h.team.out.add(OTHER_USER.userId);
+      if (stopped) h.search.stopProvider("group", "skill_group", "rate_limit status=429 provider=other step=skill_group", 0, 0);
+      const before = h.source.requests.length;
+      await h.pass();
+      const made = h.source.requests.slice(before);
+      expect(made.filter((r) => r.test)).toHaveLength(stopped ? calls : 0);
+      expect(made.filter(isGroup)).toHaveLength(calls);
+    }
   });
 });

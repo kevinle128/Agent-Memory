@@ -4,7 +4,7 @@ import { turnSpans } from "../device-capture/langfuse-trace.js";
 import { fakeLangfuse, sendJson } from "../device-capture/test-support.js";
 import { cleanups, providers, running, scripted, splitByQuestion } from "../skill-suggestions/run-test-support.js";
 import { SkillSuggestionStore } from "../skill-suggestions/store.js";
-import { T0, batch, claudeCall, mark, userText, type setup } from "../skill-suggestions/test-support.js";
+import { T0, batch, claudeCall, mark, userText, type setup, USER } from "../skill-suggestions/test-support.js";
 import { skillJudge } from "./judge.js";
 import { SkillJudgeWorker, type JudgeRuntime, type SkillJudgeOptions } from "./worker.js";
 
@@ -32,18 +32,22 @@ export const oneTask = (body: string) => {
 type Row = Record<string, unknown>;
 
 export function judged(o: { setup?: Parameters<typeof setup>[0] } = {}) {
-  const team = { on: true, wasOn: (_time: number) => true, ids: new Set(["team-1"]) };
+  /** `out`: the persons who are not on. */
+  const team = { on: true, wasOn: (_time: number) => true, ids: new Set(["team-1"]), out: new Set<string>() };
   const split = { answer: (body: string) => splitByQuestion(body) };
   const p = providers();
-  p.team = async (teamId) => ({ on: team.on && team.ids.has(teamId), wasOn: team.wasOn });
+  p.team = async (teamId, userId) => ({ on: team.on && team.ids.has(teamId) && !team.out.has(userId), wasOn: team.wasOn });
   // The sessions file holds the skill loads; a capture without it gets no table of the judge.
   const h = running(scripted({ split: (params) => split.answer(params.prompt) }), p, o.setup ?? { sessionsFile: true });
   h.store.enableSkillLoads(T0 - 1000);
 
-  let seq = 1;
+  /** The next row of each device. */
+  const seqs = new Map<string, number>();
   /** One turn of one question; gives its id. `slash` is the body that the question carries, as a slash command does; `at` is the time of its rows, `endedAt` the end of the turn. */
-  const turn = async (question: string, steps: Step[] = [], more: { slash?: string; at?: number; endedAt?: number; task?: string; stream?: string } = {}) => {
+  const turn = async (question: string, steps: Step[] = [], more: { slash?: string; at?: number; endedAt?: number; task?: string; stream?: string; who?: typeof USER } = {}) => {
     const at = more.at ?? T0;
+    const device = (more.who ?? USER).deviceId;
+    let seq = seqs.get(device) ?? 1;
     const first = more.slash ? { role: "user", content: [{ type: "text", text: question }, { type: "text", text: more.slash }] } : userText(question);
     const messages: unknown[] = [first];
     const rows = [];
@@ -57,8 +61,8 @@ export function judged(o: { setup?: Parameters<typeof setup>[0] } = {}) {
     }
     const end = seq + rows.length - 1;
     const turnId = `t-${seq}`;
-    await h.ingest(batch(`b-${seq}`, seq, end, rows, [mark(turnId, "ag1", end, { ended_at: more.endedAt ?? T0 + seq * 100, ...(more.task ? { task_id: more.task } : {}) })], more.stream));
-    seq = end + 1;
+    await h.ingest(batch(`b-${seq}`, seq, end, rows, [mark(turnId, "ag1", end, { ended_at: more.endedAt ?? T0 + seq * 100, ...(more.task ? { task_id: more.task } : {}) })], more.stream), more.who);
+    seqs.set(device, end + 1);
     return turnId;
   };
 
@@ -144,7 +148,7 @@ export function judging() {
   /** `rowsGone`: teams or turns whose capture rows are deleted. `broken`: teams for which a read of Core throws. */
   const config = { runtime: RUNTIME as JudgeRuntime | null, missing: false, rowsGone: new Set<string>(), broken: new Set<string>(), langfuse: new Map<string, LangfuseConnection>() };
   const logs: string[] = [];
-  const team = async (teamId: string) => ({ on: h.team.on && h.team.ids.has(teamId), wasOn: h.team.wasOn });
+  const team = async (teamId: string, userId: string) => ({ on: h.team.on && h.team.ids.has(teamId) && !h.team.out.has(userId), wasOn: h.team.wasOn });
   const search = new SkillSuggestionStore(h.store.connection());
   const options = (): SkillJudgeOptions => {
     const deps = {

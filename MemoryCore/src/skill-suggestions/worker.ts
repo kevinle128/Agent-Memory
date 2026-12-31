@@ -66,8 +66,8 @@ export function modelCalls(items: readonly SessionItem[]): number {
 export interface SkillSuggestionOptions {
   capture: DeviceCaptureStore;
   run: (session: DueSession) => Promise<void>;
-  /** The switch of a team: `on` now, and whether it was on at a time. */
-  team: (teamId: string) => Promise<{ on: boolean; wasOn: (time: number) => boolean }>;
+  /** The switch of a team for one person: `on` now, and whether it was on at a time. */
+  team: (teamId: string, userId: string) => Promise<{ on: boolean; wasOn: (time: number) => boolean }>;
   /** The state of the four models that the search needs. */
   analysisModels: () => Promise<Record<string, { state: string }>>;
   /** The model of each provider now; a failed session gets new tries when one changes. */
@@ -130,15 +130,15 @@ export class SkillSuggestionWorker {
     return Object.values(await this.o.analysisModels()).some((m) => m.state === "missing");
   }
 
-  /** Makes the sessions due that still owe a split to a team which is on again. */
+  /** Makes the sessions due that still owe a split to a team which is on again for their person. */
   private async reopenOwed(): Promise<void> {
-    for (const teamId of this.store.owedTeams()) {
+    for (const owed of this.store.owedTeams()) {
       try {
-        const { on } = await this.o.team(teamId);
+        const { on } = await this.o.team(owed.teamId, owed.userId);
         if (this.stopped) return;
-        if (on) this.store.reopenOwed(teamId, this.o.now());
+        if (on) this.store.reopenOwed(owed, this.o.now());
       } catch (e) {
-        this.warnUnread(teamId, e);
+        this.warnUnread(owed.teamId, e);
       }
     }
   }
@@ -170,7 +170,7 @@ export class SkillSuggestionWorker {
       const on = new Map<string, { wasOn: (time: number) => boolean }>();
       for (const teamId of new Set(turns.flatMap((t) => t.teamId || []))) {
         try {
-          const team = await this.o.team(teamId);
+          const team = await this.o.team(teamId, row.userId);
           if (team.on) on.set(teamId, team);
           // A team that is off is owed a split only for turns that count.
           else if (turns.some((t) => t.teamId === teamId && countsFor(team.wasOn, first, t.endedAt))) leaveOut(teamId);

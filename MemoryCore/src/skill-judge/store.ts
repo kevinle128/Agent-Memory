@@ -176,22 +176,35 @@ const DUE = "status = 'waiting' AND replaced_at IS NULL AND asked_at IS NULL AND
 /** Only a row that still waits takes a change: a new split can replace it at any time. */
 const WAITS = "id = ? AND status = 'waiting' AND replaced_at IS NULL";
 
+/** A person in one team: what the switch is asked for. */
+export interface Member {
+  teamId: string;
+  userId: string;
+}
+
+/**
+ * Matches the rows of these persons. A JSON array cannot give one value for two different pairs, and as one value it is an
+ * ordinary `IN` list to the query planner. The parameters are the two ids of each person in turn.
+ */
+export const ofMembers = (columns: string, count: number): string =>
+  `json_array(${columns}) IN (${Array(count).fill("json_array(?, ?)").join(", ")})`;
+export const memberParams = (members: readonly Member[]): string[] => members.flatMap((m) => [m.teamId, m.userId]);
+
 /** The queue of the judge: the rows that wait, and what became of each. */
 export class JudgeStore {
   constructor(private readonly db: DatabaseSync) {}
 
-  /** The teams that have a row that is due. */
-  dueTeams(now: number): string[] {
-    return (this.db.prepare(`SELECT DISTINCT team_id FROM ${TABLE} WHERE ${DUE}`).all(now) as { team_id: string }[]).map((r) => r.team_id);
+  /** The persons that have a row that is due. */
+  dueMembers(now: number): Member[] {
+    return this.db.prepare(`SELECT DISTINCT team_id AS teamId, user_id AS userId FROM ${TABLE} WHERE ${DUE}`).all(now) as unknown as Member[];
   }
 
-  /** The row of these teams that has been due the longest. */
-  nextDue(teamIds: readonly string[], now: number): UseRow | undefined {
-    if (teamIds.length === 0) return undefined;
-    const marks = teamIds.map(() => "?").join(", ");
+  /** The row of these persons that has been due the longest. */
+  nextDue(members: readonly Member[], now: number): UseRow | undefined {
+    if (members.length === 0) return undefined;
     return this.db
-      .prepare(`SELECT ${USE_ROW} FROM ${TABLE} WHERE ${DUE} AND team_id IN (${marks}) ORDER BY next_at, id LIMIT 1`)
-      .get(now, ...teamIds) as unknown as UseRow | undefined;
+      .prepare(`SELECT ${USE_ROW} FROM ${TABLE} WHERE ${DUE} AND ${ofMembers("team_id, user_id", members.length)} ORDER BY next_at, id LIMIT 1`)
+      .get(now, ...memberParams(members)) as unknown as UseRow | undefined;
   }
 
   /** The task that holds the use of a row now; null once the row is replaced. */

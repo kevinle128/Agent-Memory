@@ -55,7 +55,7 @@ export interface StepDeps {
   /** Null when the skills of the team cannot be read. */
   catalog: (teamId: string) => Promise<CatalogEntry[] | null>;
   /** The switch of a team for the judge: `on` now, and whether it was on at a time. */
-  team: (teamId: string) => Promise<{ on: boolean; wasOn: (time: number) => boolean }>;
+  team: (teamId: string, userId: string) => Promise<{ on: boolean; wasOn: (time: number) => boolean }>;
   /** The stored skill loads of one session of one team. */
   loads: (userId: string, teamId: string, sessionId: string) => StoredSkillLoad[];
   now: () => number;
@@ -159,7 +159,7 @@ class Run {
     let on = false;
     let fault: unknown;
     try {
-      on = (await this.deps.team(teamId)).on;
+      on = (await this.deps.team(teamId, this.session.userId)).on;
     } catch (e) {
       fault = e;
     }
@@ -307,7 +307,7 @@ export function skillSuggestionSteps(deps: StepDeps): (session: DueSession) => P
       }
     }
     // Each switch for itself: the split of a team that is off or cannot be read is not stored, and its answers stay.
-    const switches = await Promise.all(splits.map(({ teamId }) => deps.team(teamId).catch((e: unknown) => void run.leave(teamId, e))));
+    const switches = await Promise.all(splits.map(({ teamId }) => deps.team(teamId, userId).catch((e: unknown) => void run.leave(teamId, e))));
     if (!session.current()) return;
     // No await from here to the write: the rows that are read are the ones that are replaced.
     const judged = splits.flatMap((split, i) => {

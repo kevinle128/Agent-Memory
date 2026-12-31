@@ -66,8 +66,9 @@ describe("the task analysis switch of a team", () => {
   }
 
   const get = async (who: Person = admin, teamId = teamA) => (await call("get", who, { team_id: teamId })).body.data;
-  const on = (who: Person = admin, over: Record<string, unknown> = {}) => call("save", who, { team_id: teamA, enabled: true, ...over });
-  const off = (who: Person = admin, over: Record<string, unknown> = {}) => call("save", who, { team_id: teamA, enabled: false, ...over });
+  const on = (who: Person = admin, over: Record<string, unknown> = {}) => call("save", who, { team_id: teamA, mode: "all", user_ids: [], ...over });
+  const off = (who: Person = admin, over: Record<string, unknown> = {}) => call("save", who, { team_id: teamA, mode: "off", user_ids: [], ...over });
+  const some = (userIds: string[], who: Person = admin) => call("save", who, { team_id: teamA, mode: "some", user_ids: userIds });
   const refused = (names: string[]) => ({
     status: 409,
     body: { code: 409, message: expect.stringMatching(/^SKILL_ANALYSIS_MODEL_MISSING: /), data: { models: names } },
@@ -136,7 +137,7 @@ describe("the task analysis switch of a team", () => {
     service.setSkillAnalysisHooks({
       serverEnabled: true,
       stopOf: (model) => stops.stopOf(model as Provider),
-      sessionsOf: (teamId) => stops.teamSessions(teamId),
+      sessionsOf: (teamId, userIds) => stops.teamSessions(teamId, userIds),
       ...over,
     });
   }
@@ -192,18 +193,32 @@ describe("the task analysis switch of a team", () => {
 
   it("shows a team that was never saved as off", async () => {
     expect(await get()).toEqual({
-      enabled: false, on_since: null, version: null, server_enabled: true, sessions: noSessions,
+      mode: "off", user_ids: [], on_since: null, version: null, server_enabled: true, sessions: noSessions,
       models: { model: ready, pair: ready, embedding: ready, judge: ready, group: ready },
     });
-    expect((await service.teamAnalysis(teamA)).on).toBe(false);
+    expect((await service.teamAnalysis(teamA, admin.userId)).on).toBe(false);
     expect(await store.getTeamSkillAnalysis(teamA)).toBeNull();
   });
 
   it("switches on and off for the team admin and the system admin", async () => {
     const saved = (await on()).body.data;
-    expect(saved).toMatchObject({ enabled: true, on_since: expect.any(String), version: 1 });
+    expect(saved).toMatchObject({ mode: "all", user_ids: [], on_since: expect.any(String), version: 1 });
     expect(await get(root)).toEqual(saved);
-    expect((await off(root, { expected_version: 1 })).body.data).toMatchObject({ enabled: false, on_since: null, version: 2 });
+    expect((await some([member.userId, member.userId], root)).body.data).toMatchObject({ mode: "some", user_ids: [member.userId], on_since: expect.any(String), version: 2 });
+    expect((await off(root, { expected_version: 2 })).body.data).toMatchObject({ mode: "off", user_ids: [], on_since: null, version: 3 });
+  });
+
+  it("refuses a member list that does not fit the mode, and keeps the row", async () => {
+    await some([member.userId]);
+    const row = await store.getTeamSkillAnalysis(teamA);
+    const invalid = { status: 400, body: { message: expect.stringMatching(/^invalid_input: /) } };
+    expect(await some([])).toMatchObject(invalid);
+    expect(await on(admin, { user_ids: [member.userId] })).toMatchObject(invalid);
+    expect(await off(admin, { user_ids: [member.userId] })).toMatchObject(invalid);
+    for (const userId of [otherAdmin.userId, "usr-none"]) {
+      expect(await some([member.userId, userId])).toMatchObject({ status: 404, body: { message: expect.stringMatching(/^member_not_found: /) } });
+    }
+    expect(await store.getTeamSkillAnalysis(teamA)).toEqual(row);
   });
 
   it.each([true, false])("says that the search of the server is %s", async (serverEnabled) => {
@@ -222,11 +237,11 @@ describe("the task analysis switch of a team", () => {
     await groupSetting("");
     await pairSetting("");
     expect(await get()).toEqual({
-      enabled: false, on_since: null, version: null, server_enabled: false, sessions: null,
+      mode: "off", user_ids: [], on_since: null, version: null, server_enabled: false, sessions: null,
       models: { model: missing, pair: missing, embedding: missing, judge: missing, group: missing },
     });
     expect(await on()).toMatchObject(refused(MODELS));
-    expect((await off()).body.data).toMatchObject({ enabled: false, version: 1 });
+    expect((await off()).body.data).toMatchObject({ mode: "off", version: 1 });
   });
 
   it.each([
@@ -246,6 +261,7 @@ describe("the task analysis switch of a team", () => {
     await take();
     expect((await get()).models[name]).toEqual(missing);
     expect(await on()).toMatchObject(refused([name]));
+    expect(await some([member.userId])).toMatchObject(refused([name]));
     expect(await store.getTeamSkillAnalysis(teamA)).toBeNull();
     expect((await off()).status).toBe(200);
   });
@@ -281,13 +297,37 @@ describe("the task analysis switch of a team", () => {
     expect((await get()).models.judge).toEqual(ready);
   });
 
-  it("keeps a team on when a model goes away, and refuses a new save of on", async () => {
+  it("keeps a team on when a model goes away, and refuses only a save that switches a person on", async () => {
+    const [a, b] = [admin.userId, member.userId];
+    const stored = () => store.getTeamSkillAnalysis(teamA);
+    const refusedAndKept = async (save: () => Promise<Reply>) => {
+      const row = await stored();
+      expect(await save()).toMatchObject(refused(["pair"]));
+      expect(await stored()).toEqual(row);
+    };
     await on();
     await toggle("decision", false);
-    expect(await get()).toMatchObject({ enabled: true, models: { pair: missing } });
-    expect((await service.teamAnalysis(teamA)).on).toBe(true);
-    expect(await on()).toMatchObject(refused(["pair"]));
-    expect((await off()).body.data).toMatchObject({ enabled: false });
+    expect(await get()).toMatchObject({ mode: "all", models: { pair: missing } });
+    expect((await service.teamAnalysis(teamA, b)).on).toBe(true);
+    // Each of these switches nobody on.
+    expect((await on()).status).toBe(200);
+    expect((await some([a, b])).status).toBe(200);
+    expect((await some([a, b])).status).toBe(200);
+    expect((await some([a])).status).toBe(200);
+    await refusedAndKept(() => some([a, b]));
+    await refusedAndKept(() => on());
+    expect((await off()).body.data).toMatchObject({ mode: "off" });
+    await refusedAndKept(() => some([a]));
+  });
+
+  it("does not take the old list of an admin over the switch-off of another while a model is missing", async () => {
+    const list = [admin.userId, member.userId];
+    await some(list);
+    await off(root);
+    await toggle("decision", false);
+    const reply = await call("save", admin, { team_id: teamA, mode: "some", user_ids: list, expected_version: 1 });
+    expect(reply.status).toBe(409);
+    expect(await store.getTeamSkillAnalysis(teamA)).toMatchObject({ mode: "off", version: 2 });
   });
 
   it("lets a team switch on over a stop, shows it, and shows it no more after the first good call", async () => {
@@ -401,29 +441,57 @@ describe("the task analysis switch of a team", () => {
     expect((await on()).body.data.sessions).toEqual(one);
   });
 
+  it("counts the sessions of the chosen members only, and of everyone for the whole team", async () => {
+    for (const person of [admin, member]) {
+      stops.noteTurns([{ userId: person.userId, sessionId: `s-${person.userId}`, agentKey: "a", endedAt: 1_000 }], 1_000, 0);
+      const row = stops.takeDue(2_000)!;
+      stops.openWork(row, teamA, "digest", "version", false);
+      stops.finish(row);
+    }
+    expect((await some([member.userId])).body.data.sessions).toEqual({ ...noSessions, done: 1 });
+    expect((await on()).body.data.sessions).toEqual({ ...noSessions, done: 2 });
+  });
+
   it("refuses a save on an earlier version", async () => {
     await on();
     await off(admin, { expected_version: 1 });
     expect(await on(admin, { expected_version: 1 })).toMatchObject({ status: 409, body: { message: expect.stringMatching(/^WRITE_CONFLICT: /) } });
-    expect(await store.getTeamSkillAnalysis(teamA)).toMatchObject({ enabled: false, version: 2 });
+    expect(await store.getTeamSkillAnalysis(teamA)).toMatchObject({ mode: "off", version: 2 });
   });
 
-  it("gives the worker the time spans the switch was on", async () => {
-    const wasOn = async (time: number) => (await service.teamAnalysis(teamA)).wasOn(time);
-    expect(await wasOn(1_000)).toBe(false);
+  it("answers for each person whether the switch was on for them, now and at a time", async () => {
+    const [a, b] = [admin.userId, member.userId];
+    const later = await makeUser("later");
+    const people = { a, b, later: later.userId };
+    const answers = async (time: number) => {
+      const out: string[] = [];
+      for (const [name, userId] of Object.entries(people)) if ((await service.teamAnalysis(teamA, userId)).wasOn(time)) out.push(name);
+      return out.join();
+    };
+    const now = async () => {
+      const out: string[] = [];
+      for (const [name, userId] of Object.entries(people)) if ((await service.teamAnalysis(teamA, userId)).on) out.push(name);
+      return out.join();
+    };
+    expect(await answers(1_000)).toBe("");
     vi.useFakeTimers({ toFake: ["Date"] });
-    for (const [time, turn] of [[1_000, on], [2_000, off], [3_000, on]] as const) {
+    const steps: [number, () => Promise<Reply>, string][] = [
+      [1_000, () => some([a]), "a"],
+      [2_000, () => some([a, b]), "a,b"],
+      [3_000, () => some([b]), "b"],
+      [4_000, () => on(), "a,b,later"],
+      [5_000, () => off(), ""],
+    ];
+    for (const [time, save, expected] of steps) {
       vi.setSystemTime(time);
-      await turn();
+      expect((await save()).status).toBe(200);
+      expect(await now(), String(time)).toBe(expected);
     }
-    expect((await service.teamAnalysis(teamA)).on).toBe(true);
-    for (const [time, expected] of [[999, false], [1_000, true], [1_999, true], [2_000, false], [2_999, false], [3_000, true], [9_000, true]] as const) {
-      expect(await wasOn(time), String(time)).toBe(expected);
-    }
-    expect((await get()).on_since).toBe(new Date(3_000).toISOString());
-    vi.setSystemTime(4_000);
-    await off();
-    expect((await service.teamAnalysis(teamA)).on).toBe(false);
-    expect([await wasOn(3_999), await wasOn(4_000)]).toEqual([true, false]);
+    // A member who joins the team after the switch-off: the past periods of the whole team hold them too.
+    await store.addTeamMember({ team_id: teamA, user_id: later.userId, role: "member" });
+    const spans: [number, string][] = [
+      [999, ""], [1_000, "a"], [1_999, "a"], [2_000, "a,b"], [2_999, "a,b"], [3_000, "b"], [3_999, "b"], [4_000, "a,b,later"], [4_999, "a,b,later"], [5_000, ""],
+    ];
+    for (const [time, expected] of spans) expect(await answers(time), String(time)).toBe(expected);
   });
 });

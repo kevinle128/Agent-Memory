@@ -115,8 +115,8 @@ import {
   DEFAULT_GROUP_NAME,
   EMBEDDING_GROUP_NAME,
   InstanceUpstreamWriteConflictError,
-  nextAnalysisPeriods,
-  nextMemoryExtractionPeriods,
+  nextSwitchPeriods,
+  readTeamSkillAnalysis,
   SINGLETON_EXISTS_REASON,
   SubscriptionAccountWriteConflictError,
 } from "../types.js";
@@ -1701,15 +1701,17 @@ export class MongoMetadataStore implements IMetadataStore {
   // Task analysis switch of a team
   // ============================================================
   async getTeamSkillAnalysis(teamId: string): Promise<TeamSkillAnalysisEntity | null> {
-    return await this.col("meta_team_skill_analysis").findOne({ team_id: teamId } as Document, PROJECT_NO_ID) as TeamSkillAnalysisEntity | null;
+    const row = await this.col("meta_team_skill_analysis").findOne({ team_id: teamId } as Document, PROJECT_NO_ID) as TeamSkillAnalysisEntity | null;
+    return row && readTeamSkillAnalysis(row);
   }
 
   async upsertTeamSkillAnalysis(input: UpsertTeamSkillAnalysisInput): Promise<TeamSkillAnalysisEntity> {
     const conflict = () => new InstanceUpstreamWriteConflictError("version_mismatch", "the task analysis switch was changed by someone else");
     const current = await this.getTeamSkillAnalysis(input.team_id);
     if (input.expected_version !== undefined && input.expected_version !== current?.version) throw conflict();
-    const row: TeamSkillAnalysisEntity = {
-      team_id: input.team_id, enabled: input.enabled, periods: nextAnalysisPeriods(current?.periods ?? [], input.enabled, Date.now()),
+    const row = {
+      // An earlier version reads `enabled` and does not know members, so only the whole team is on for it.
+      team_id: input.team_id, enabled: input.mode === "all", periods: nextSwitchPeriods(current?.periods ?? [], input.mode, input.user_ids, Date.now()),
       version: (current?.version ?? 0) + 1, updated_at: nowIso(),
     };
     const table = this.col("meta_team_skill_analysis");
@@ -1721,7 +1723,7 @@ export class MongoMetadataStore implements IMetadataStore {
       if (isDuplicateOnFields(err, ["team_id"])) throw conflict();
       throw err;
     }
-    return row;
+    return readTeamSkillAnalysis(row);
   }
 
   async getTeamMemoryExtraction(teamId: string): Promise<TeamMemoryExtractionEntity | null> {
@@ -1734,7 +1736,7 @@ export class MongoMetadataStore implements IMetadataStore {
     if (input.expected_version !== undefined && input.expected_version !== current?.version) throw conflict();
     const row: TeamMemoryExtractionEntity = {
       team_id: input.team_id, mode: input.mode, user_ids: input.user_ids,
-      periods: nextMemoryExtractionPeriods(current?.periods ?? [], input.mode, input.user_ids, Date.now()),
+      periods: nextSwitchPeriods(current?.periods ?? [], input.mode, input.user_ids, Date.now()),
       version: (current?.version ?? 0) + 1, updated_at: nowIso(),
     };
     const table = this.col("meta_team_memory_extraction");

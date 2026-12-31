@@ -113,8 +113,10 @@ import type {
   TeamLangfuseEntity,
   UpsertTeamLangfuseInput,
   TeamSkillAnalysisEntity,
+  UpsertTeamSkillAnalysisInput,
   TeamMemoryExtractionEntity,
-  TeamMemoryExtractionMode,
+  TeamSwitchMode,
+  SwitchPeriod,
   UpsertTeamMemoryExtractionInput,
   SkillModelName,
   InstanceUpstreamConfigFilter,
@@ -333,7 +335,7 @@ export interface SkillAnalysisHooks {
   stopOf: (model: AnalysisModel) => { step: string; reason: string; since: number; nextAt: number } | undefined;
   endStop: (model: AnalysisModel) => void;
   /** The sessions of a team by state, or null while the search does not run. */
-  sessionsOf: (teamId: string) => TeamSessions | null;
+  sessionsOf: (teamId: string, userIds?: string[]) => TeamSessions | null;
 }
 
 export interface MemoryExtractionHooks {
@@ -447,6 +449,14 @@ export const DEFAULT_METADATA_QUOTA_LIMITS: MetadataQuotaLimits = {
   maxUsersPerInstance: 500,
   maxTeamsPerInstance: 100,
 };
+
+/** "On" for this person now: the whole team, or a chosen member. */
+const switchedOn = (row: { mode: TeamSwitchMode; user_ids: string[] } | null, userId?: string): boolean =>
+  row?.mode === "all" || (row?.mode === "some" && !!userId && row.user_ids.includes(userId));
+
+/** A period holds its start and not its end, and only the persons it was on for. */
+const periodHolds = (p: SwitchPeriod, time: number, userId?: string): boolean =>
+  time >= p.from && (p.to === null || time < p.to) && (p.users === null || (!!userId && p.users.includes(userId)));
 
 /** Lock key that serializes the lookup-or-create of the pool group of one team and provider. */
 function poolGroupLockKey(teamId: string, provider: SubscriptionProvider): string {
@@ -4710,22 +4720,34 @@ export class MetadataService {
 
   // ── Task analysis switch of a team ─────────────────────────────────
 
-  /** The switch of a team for the search and the judge: `on` now, and whether it was on at a time (epoch ms). */
-  async teamAnalysis(teamId: string): Promise<{ on: boolean; wasOn: (time: number) => boolean }> {
+  /** The switch of a team for one person, for the search and the judge: `on` now, and whether it was on at a time (epoch ms). */
+  async teamAnalysis(teamId: string, userId: string): Promise<{ on: boolean; wasOn: (time: number) => boolean }> {
     const row = await this.store.getTeamSkillAnalysis(teamId);
     return {
-      on: row?.enabled ?? false,
-      wasOn: (time) => !!row?.periods.some((p) => time >= p.from && (p.to === null || time < p.to)),
+      on: switchedOn(row, userId),
+      wasOn: (time) => !!row?.periods.some((p) => periodHolds(p, time, userId)),
     };
   }
 
   async teamMemoryExtraction(teamId: string, userId?: string): Promise<{ on: boolean; teamOn: boolean; wasOn: (time: number, user?: string) => boolean }> {
     const row = await this.store.getTeamMemoryExtraction(teamId);
     return {
-      on: row?.mode === "all" || (row?.mode === "some" && !!userId && row.user_ids.includes(userId)),
+      on: switchedOn(row, userId),
       teamOn: row?.mode === "all" || row?.mode === "some",
-      wasOn: (time, user = userId) => !!row?.periods.some((p) => time >= p.from && (p.to === null || time < p.to) && (p.users === null || (!!user && p.users.includes(user)))),
+      wasOn: (time, user = userId) => !!row?.periods.some((p) => periodHolds(p, time, user)),
     };
+  }
+
+  /** The members of a save of a team switch, each once. */
+  private async switchMembers({ team_id, mode, user_ids }: { team_id: string; mode: TeamSwitchMode; user_ids: string[] }): Promise<string[]> {
+    const ids = [...new Set(user_ids)];
+    if (mode === "some" && ids.length === 0) throw new MetadataError("invalid_input", "some mode needs at least one member");
+    if (mode !== "some" && ids.length > 0) throw new MetadataError("invalid_input", "user_ids are only valid in some mode");
+    for (const id of ids) {
+      const member = await this.store.getTeamMember(team_id, id);
+      if (!member || member.status !== "active") throw new MetadataError("member_not_found", `member not found: ${team_id}/${id}`);
+    }
+    return ids;
   }
 
   async getTeamMemoryExtraction(ctx: V3AuthContext, teamId: string): Promise<Record<string, unknown>> {
@@ -4738,13 +4760,7 @@ export class MetadataService {
     input: UpsertTeamMemoryExtractionInput,
   ): Promise<Record<string, unknown>> {
     await this.assertTeamSettingsAdmin(ctx, input.team_id);
-    const ids = [...new Set(input.user_ids)];
-    if (input.mode === "some" && ids.length === 0) throw new MetadataError("invalid_input", "some mode needs at least one member");
-    if (input.mode !== "some" && ids.length > 0) throw new MetadataError("invalid_input", "user_ids are only valid in some mode");
-    for (const id of ids) {
-      const member = await this.store.getTeamMember(input.team_id, id);
-      if (!member || member.status !== "active") throw new MetadataError("member_not_found", `member not found: ${input.team_id}/${id}`);
-    }
+    const ids = await this.switchMembers(input);
     let row: TeamMemoryExtractionEntity;
     try {
       row = await this.store.upsertTeamMemoryExtraction({ ...input, user_ids: ids });
@@ -4805,13 +4821,16 @@ export class MetadataService {
     return this.toPublicTeamSkillAnalysis(teamId, await this.store.getTeamSkillAnalysis(teamId));
   }
 
-  /** "Off" is always allowed; "on" needs the config of each needed model to be on. */
+  /** A save that switches a person on needs the config of each needed model to be on; any other save is always allowed. */
   async saveTeamSkillAnalysis(
     ctx: V3AuthContext,
-    input: { team_id: string; enabled: boolean; expected_version?: number },
+    input: UpsertTeamSkillAnalysisInput,
   ): Promise<Record<string, unknown>> {
     await this.assertTeamSettingsAdmin(ctx, input.team_id);
-    if (input.enabled) {
+    const ids = await this.switchMembers(input);
+    const stored = await this.store.getTeamSkillAnalysis(input.team_id);
+    const switchesOn = input.mode === "all" ? stored?.mode !== "all" : ids.some((id) => !switchedOn(stored, id));
+    if (switchesOn) {
       const off = Object.entries(await this.skillAnalysisModels()).filter(([, m]) => !m.configOn).map(([name]) => name);
       if (off.length) {
         throw new MetadataError("SKILL_ANALYSIS_MODEL_MISSING", `these models are not configured or are off: ${off.join(", ")}`, { models: off });
@@ -4819,7 +4838,7 @@ export class MetadataService {
     }
     let row: TeamSkillAnalysisEntity;
     try {
-      row = await this.store.upsertTeamSkillAnalysis(input);
+      row = await this.store.upsertTeamSkillAnalysis({ ...input, user_ids: ids });
     } catch (e) {
       throw this.translateUpstreamConflict(e);
     }
@@ -4829,11 +4848,12 @@ export class MetadataService {
   private async toPublicTeamSkillAnalysis(teamId: string, row: TeamSkillAnalysisEntity | null): Promise<Record<string, unknown>> {
     const models = Object.entries(await this.skillAnalysisModels()).map(([name, { state, stop }]) => [name, { state, stop }]);
     return {
-      enabled: row?.enabled ?? false,
-      on_since: row?.enabled ? new Date(row.periods.at(-1)!.from).toISOString() : null,
+      mode: row?.mode ?? "off",
+      user_ids: row?.user_ids ?? [],
+      on_since: !row || row.mode === "off" ? null : new Date(row.periods.at(-1)!.from).toISOString(),
       version: row?.version ?? null,
       server_enabled: this.skillAnalysisHooks.serverEnabled,
-      sessions: this.skillAnalysisHooks.sessionsOf(teamId),
+      sessions: this.skillAnalysisHooks.sessionsOf(teamId, row?.mode === "some" ? row.user_ids : undefined),
       models: Object.fromEntries(models),
     };
   }

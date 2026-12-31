@@ -5,6 +5,8 @@
  */
 import { metaPost } from './base';
 
+export type SkillAnalysisMode = 'off' | 'some' | 'all';
+
 export interface ModelStop {
   /** The word for the fault; null when Core names none. */
   problem: string | null;
@@ -18,7 +20,9 @@ export interface AnalysisModel {
 }
 
 export interface TeamSkillAnalysis {
-  enabled: boolean;
+  mode: SkillAnalysisMode;
+  /** The members who are on in mode `some`. */
+  user_ids: string[];
   on_since: string | null;
   /** Null for a team that was never saved. */
   version: number | null;
@@ -32,7 +36,8 @@ export interface TeamSkillAnalysis {
 
 export interface SaveBody {
   team_id: string;
-  enabled: boolean;
+  mode: SkillAnalysisMode;
+  user_ids: string[];
   expected_version?: number;
 }
 
