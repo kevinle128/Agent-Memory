@@ -75,8 +75,12 @@ export function SessionAnalysisView({ state, actions }: { state: SessionAnalysis
             <h3>{t('sessionAnalysis.models.title')}</h3>
             <p className="_sa-mut _sa-small">{t('sessionAnalysis.models.sub')}</p>
           </div>
-          {view.canSuggest && (
+          {view.canSuggest ? (
             <Button disabled={state.saving} onClick={() => actions.useSuggested()}>{t('sessionAnalysis.models.useSuggested')}</Button>
+          ) : (
+            view.unoffered.length > 0 && (
+              <p className="_sa-mut _sa-small">{t('sessionAnalysis.models.unoffered', { names: view.unoffered.join(', ') })}</p>
+            )
           )}
         </div>
         {state.systemAdmin && !settings && (

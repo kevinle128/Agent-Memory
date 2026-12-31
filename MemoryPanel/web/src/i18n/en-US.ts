@@ -3018,6 +3018,7 @@ export const enUS = {
   'sessionAnalysis.problem.level_refusedStep': 'The model does not accept the thinking level of this step. A System Admin chooses another model on this page, or checks the address on the <l>{{page}}</l> page.',
   'sessionAnalysis.problem.not_foundStep': 'The model was not found. A System Admin chooses another model on this page, or checks the address on the <l>{{page}}</l> page.',
   'sessionAnalysis.models.useSuggested': 'Use the suggested set',
+  'sessionAnalysis.models.unoffered': 'No source offers the suggested models: {{names}}.',
   'sessionAnalysis.models.suggested': '(suggested)',
   'sessionAnalysis.models.askAdmin': 'A model is missing, so it cannot be turned on yet. Ask a System Admin to choose it on this page.',
   'sessionAnalysis.models.adminOnly': 'Only a System Admin can change the models.',
