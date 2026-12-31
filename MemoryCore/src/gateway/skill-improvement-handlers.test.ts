@@ -367,7 +367,7 @@ describe("the list of suggestions", () => {
     await suggested();
     const byName = vi.spyOn(store, "skillLoadsByName");
     const versions = vi.spyOn(h.core, "listVersions");
-    const sessionReads = [vi.spyOn(store, "sessionTurns"), vi.spyOn(store, "firstSessionTurnEnd"), vi.spyOn(store, "skillLoadsOfSession")];
+    const sessionReads = [vi.spyOn(store, "sessionTurns"), vi.spyOn(store, "skillLoadsOfSession")];
 
     expect((await list("an")).items![0].uses).toHaveLength(3);
 

@@ -133,20 +133,6 @@ describe("on a capture database of realistic size", () => {
     for (const sql of captureReads) expect(r.sql.get(sql)!.ms / r.sql.get(sql)!.runs).toBeLessThan(QUERY_TIMEOUT_MS);
   });
 
-  it("looks up the first turn of a session by walking all earlier turns of its user, with the user index", () => {
-    // The longest walk: a new session has no earlier turn, so the lookup reads the heavy user's whole history.
-    const times: number[] = [];
-    for (let i = 0; i < 5; i++) {
-      const t = performance.now();
-      expect(store.firstSessionTurnEnd("heavy", "new", START + 1000)).toBeNull();
-      times.push(performance.now() - t);
-    }
-    const sql = "SELECT ended_at FROM device_capture_turns INDEXED BY device_capture_turns_user_ended WHERE user_id = ? AND ended_at < ? AND session_id = ? ORDER BY ended_at LIMIT 1";
-    console.log(`\n== first turn of a new session, ${HEAVY_TURNS} earlier turns of its user: first ${times[0]!.toFixed(1)} ms, median ${[...times].sort((a, b) => a - b)[2]!.toFixed(1)} ms\n      plan: ${plan(sql).join(" | ")}`);
-    for (const step of plan(sql)) expect(step.startsWith("SEARCH device_capture_turns USING ")).toBe(true);
-    expect(Math.max(...times)).toBeLessThan(QUERY_TIMEOUT_MS);
-  });
-
   it("skips an old session after one look at its earlier turns", async () => {
     store.onTurnsChanged!([{ userId: "heavy", sessionId: "old-799", agentKey: "ag-old-799", endedAt: START + 5000 }]);
     clock.now = START + 8 * 3_600_000;

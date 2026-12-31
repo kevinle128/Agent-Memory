@@ -61,7 +61,6 @@ async function lists(h: Rig) {
     turnsOf: [0, 2, 4, 6].map((offset) => plain(store.turnsOf(user, 2, offset, { scope: READ_ALL }))),
     sessionTurns: await Promise.all(["session-1", "session-2"].map(async (s) => plain(await store.sessionTurns(user, s, 0, Number.MAX_SAFE_INTEGER)))),
     teamSessionTurns: ["session-1", "session-2"].map((s) => plain(store.teamSessionTurns(user, "team-1", s))),
-    firstEnd: ["session-1", "session-2"].map((s) => store.firstSessionTurnEnd(user, s, Number.MAX_SAFE_INTEGER)),
     teams: store.teamIdsOf(user),
     oldest: service.oldestTurnAt(user, READ_ALL),
     slice: service.gitBlobSlice(user, READ_ALL, { turnId: "t1", sha256: blobRef.sha256, offset: 6, length: 9 }),

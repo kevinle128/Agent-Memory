@@ -119,13 +119,13 @@ describe("stored skill loads", () => {
     expect(h.store.skillLoadsStartedAt()).toBe(T0);
   });
 
-  it("are not written for a session that began before the start, also when a turn of it is built again", async () => {
+  it("are not written for a turn that ended before the start, also when it is built again", async () => {
     const h = setup(T0 + 2000);
     await h.send({ turn: "t1", agent: "ag1", rows: readTurn("alpha"), endedAt: T0 + 1000 });
     await h.send({ turn: "t2", agent: "ag1", rows: readTurn("beta"), endedAt: T0 + 3000 });
     await h.send({ turn: "t3", agent: "ag2", rows: readTurn("gamma"), endedAt: T0 + 3000 });
-    await h.rebuild("t2");
-    expect(h.loads("ag1")).toEqual([]);
+    await h.rebuild("t1");
+    expect(names(h.loads("ag1"))).toEqual(["beta"]);
     expect(names(h.loads("ag2"))).toEqual(["gamma"]);
   });
 
@@ -237,7 +237,6 @@ describe("stored skill loads", () => {
     };
     expect(planOf(() => h.store.skillLoadsByName("team-1", "alpha"))).toContain("USING INDEX device_capture_skill_loads_name");
     expect(planOf(() => h.store.skillLoadsOfSession("user-a", "team-1", "sess-ag1"))).toMatch(/USING INDEX device_capture_turns_user_team \(user_id=\? AND team_id=\?/);
-    expect(planOf(() => h.store.firstSessionTurnEnd("user-a", "sess-ag1", T0))).toContain("device_capture_turns_user_ended (user_id=? AND ended_at<?)");
   });
 
   it("are not written, and no load table is made, while the sessions file is off", async () => {
@@ -301,13 +300,13 @@ describe("stored skill loads", () => {
     expect(h.loads().map((l) => [l.turn.turnId, l.load.name])).toEqual([["t1", "alpha"], ["t2", "beta"]]);
   });
 
-  it("are not written for a session that began before the start in the other capture file", async () => {
+  it("are written only for the turns after the start of a session that began in the other capture file", async () => {
     const h = setup(null, false);
     await h.send({ turn: "t1", agent: "ag1", rows: readTurn("alpha"), endedAt: T0 + 1000 });
     h.restart(true, T0 + 2000);
     await h.send({ turn: "t2", agent: "ag1", rows: readTurn("beta"), endedAt: T0 + 3000 });
     await h.send({ turn: "t3", agent: "ag2", rows: readTurn("gamma"), endedAt: T0 + 3000 });
-    expect(h.loads("ag1")).toEqual([]);
+    expect(names(h.loads("ag1"))).toEqual(["beta"]);
     expect(names(h.loads("ag2"))).toEqual(["gamma"]);
   });
 
