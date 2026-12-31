@@ -16,6 +16,7 @@ memory:
       - skill-suggestion-name
       - skill_judge
       - skill_group
+      - skill_author
   # LLM call log: every failed LLM call of every stage (and every scope-judge call) is
   # stored with its error kind, HTTP status, provider error code and a redacted body excerpt.
   # One switch for all of it; the environment variable TDAI_LLM_CALL_LOG_ENABLED overrides it.
