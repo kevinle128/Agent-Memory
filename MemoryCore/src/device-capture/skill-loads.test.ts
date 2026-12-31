@@ -753,3 +753,141 @@ describe("the own part of a shell output", () => {
     expect(part(`${skill("paint")}Shell cwd was reset to /work\n`, "paint", ["paint"], "Bash")).toBe(skill("paint"));
   });
 });
+
+describe("the hash of a skill that a shell command printed", () => {
+  const file = (name: string, body = `# ${name}\n- step of ${name}`) => `---\nname: ${name}\ndescription: Invented.\n---\n${body}\n`;
+  const [P, G, K] = ["x/paint/SKILL.md", "x/glaze/SKILL.md", "x/kiln/SKILL.md"];
+  const [A, B, C] = [file("paint"), file("glaze"), file("kiln")];
+  const count = (path: string) => `12 ${path}\n`;
+  const claudeHashes = (command: string, output: string) => bashLoads(bashCall(command, output)).map((l) => l.sha256);
+  const codexHashes = (args: unknown, output: string) =>
+    detectSkillLoads("codex", [{ id: "s2.0", type: "tool_call", ts: T, call_id: "k", name: "exec", args, status: "ok", result: output }]).map((l) => l.sha256);
+  const literal = (cmd: string) => JSON.stringify(cmd);
+  const inConst = (cmd: string) => `const r = await tools.exec_command({cmd:${literal(cmd)}, workdir:"/w", max_output_tokens: 9000}); text(r.output);\n`;
+  const inText = (cmd: string) => `text((await tools.exec_command({cmd: ${literal(cmd)}})).output)`;
+
+  const LOOP_WC = `for f in ${P} ${G}; do wc -c "$f"; cat "$f"; done`;
+  const LOOP_ECHO = `for f in ${P} ${G}\ndo\n  echo "== $f"\n  cat "$f"\ndone`;
+  const withCounts = count(P) + A + count(G) + B;
+  const withMarks = `== ${P}\n${A}== ${G}\n${B}`;
+
+  it.each([
+    ["two skills in one cat", `cat ${P} ${G}`, A + B, [A, B]],
+    ["three skills in one cat", `cat ${P} ${G} ${K}`, A + B + C, [A, B, C]],
+    ["two cats", `cat ${P} && cat ${G}`, A + B, [A, B]],
+    ["a loop with `wc`", LOOP_WC, withCounts, [A, B]],
+    ["a loop with `echo`", LOOP_ECHO, withMarks, [A, B]],
+    ["a loop with `printf`", `for f in ${P} ${G}; do printf '\\n== %s ==\\n' "\${f}"; cat "\${f}"; done`, `\n== ${P} ==\n${A}\n== ${G} ==\n${B}`, [A, B]],
+    ["a header that names the next path", `cat ${P}; echo "== ${G}"; cat ${G}`, `${A}== ${G}\n${B}`, [A, B]],
+    ["words that print nothing", `cd /w && n=1; cat ${P} ${G}; true`, A + B, [A, B]],
+    ["`wc` before one cat", `wc -c ${P}; cat ${P}`, count(P) + A, [A]],
+  ])("is the hash of each file: %s", (_, command, output, files) => {
+    const hashes = files.map(skillTextSha);
+    expect(claudeHashes(command, output)).toEqual(hashes);
+    expect(codexHashes(inConst(command), output)).toEqual(hashes);
+    expect(codexHashes(inText(command), output)).toEqual(hashes);
+  });
+
+  it("puts back the line break that the Claude tool drops from the end of the output", () => {
+    expect(claudeHashes(`cat ${P} ${G}`, (A + B).slice(0, -1))).toEqual([A, B].map(skillTextSha));
+  });
+
+  it("is the hash of one file in the `const` form of the `exec` tool", () => {
+    expect(codexHashes(inConst(`cat ${P}`), A)).toEqual([skillTextSha(A)]);
+  });
+
+  it.each([
+    ["a body line of a number, a tab and a text", file("paint", "1\tstep")],
+    ["a front matter name that is not the folder name", file("brush")],
+  ])("stays the hash of the whole output for one plain cat: %s", (_, text) => {
+    expect(claudeHashes(`cat ${P}`, text)).toEqual([skillTextSha(text)]);
+  });
+
+  const both = `cat ${P} ${G}`;
+  const loop = (body: string) => `for f in ${P} ${G}; do ${body}; done`;
+
+  it.each([
+    ["a partial read in the same call", `cat ${P}; head -n 100 ${G}`, A + B],
+    ["an earlier other command", `git status; ${both}`, A + B],
+    ["a later `git status`", `${both}; git status`, `${A}${B}On branch main\n`],
+    ["a later `tail`", `${both}; tail -n 100 notes.md`, `${A}${B}a note\n`],
+    ["a later `python`", `${both}; python3 build.py`, `${A}${B}built\n`],
+    ["another file before", `cat notes.md; ${both}`, `a note\n${A}${B}`],
+    ["another file as an argument", `cat ${P} other.md ${G}`, `${A}a note\n${B}`],
+    ["a pipe", `${both} | cat`, A + B],
+    ["an option of `cat`", `cat -n ${P} ${G}`, A + B],
+    ["a redirect", `${both} 2>/dev/null`, A + B],
+    ["`||`", `cat ${P} || cat ${G}`, A + B],
+    ["a command substitution", `echo "$(date)"; ${both}`, `today\n${A}${B}`],
+    ["backticks", `echo "\`date\`"; ${both}`, `today\n${A}${B}`],
+    ["`cd -`, which prints the folder", `cat ${P}; cd -; cat ${G}`, `${A}/w\n${B}`],
+    ["a command behind an assignment", `cat ${P}; n=1 env; cat ${G}`, `${A}n=1\n${B}`],
+    ["a header that goes into another command", `echo git status | sh; ${both}`, A + B],
+    ["a loop over another file", `${both}; for f in notes.md; do cat "$f"; done`, `${A}${B}a note\n`],
+    ["a quote that is open", `echo 'x; ${both}`, A + B],
+    ["a header with `name:`", `echo "name: paint"; ${both}`, `name: paint\n${A}${B}`],
+    ["a header that names no path", `cat ${P}; echo ---; cat ${G}`, `${A}---\n${B}`],
+    ["a header that names the file before", `cat ${P}; wc -c ${P}; cat ${G}`, A + count(P) + B],
+    ["a count of two files between", `cat ${P}; wc -c ${G} ${P}; cat ${G}`, `${A}${count(G)}${count(P)}24 total\n${B}`],
+    ["a header in a loop that names nothing", loop(`echo ---; cat "$f"`), `---\n${A}---\n${B}`],
+    ["a header with a variable in single quotes", loop(`echo '== $f'; cat "$f"`), `== $f\n${A}== $f\n${B}`],
+    ["a header with a longer variable name", loop(`echo "== $fx"; cat "$f"`), `== \n${A}== \n${B}`],
+    ["a header with no line break", loop(`echo -n "== $f "; cat "$f"`), `== ${P} ${A}== ${G} ${B}`],
+    ["a `printf` with no line break", loop(`printf '== %s ' "$f"; cat "$f"`), `== ${P} ${A}== ${G} ${B}`],
+    ["a `printf` with a line that names no path", loop(`printf '== %s\\ntext\\n' "$f"; cat "$f"`), `== ${P}\ntext\n${A}== ${G}\ntext\n${B}`],
+    ["a header at the end", `${both}; echo done`, `${A}${B}done\n`],
+    ["a variable after its loop", `for f in ${P} ${G}; do true; done; cat ${P} "$f"`, A + B],
+    ["a loop variable that got another value", loop(`f=notes.md; cat ${P} "$f" ${G}`), A + B],
+    ["a variable that is no loop variable", `f=${P}; cat "$f" ${G}`, A + B],
+    ["a path of a source folder, which is no load", `cat ${G} skills/paint/SKILL.md`, B + A],
+    ["an error line behind the files", both, `${A}${B}zsh:1: command not found: wc\n`],
+    ["a body line of a number and a tab", `cat ${P}; echo "== ${G}"; cat ${G}`, `${file("paint", "1\tstep")}== ${G}\n${B}`],
+    ["a mark of a cut in a body", `cat ${P}; echo "== ${G}"; cat ${G}`, `${file("paint", "see …5 tokens truncated… here")}== ${G}\n${B}`],
+    ["a line above the first front matter", both, `<!-- note -->\n${A}${B}`],
+    ["another front matter name and an example of the right one", `wc -c ${P}; cat ${P}`, count(P) + file("brush", A)],
+    ["one file that `cat` printed two times", `cat ${P}; cat ${P}`, A + A],
+    ["one file that is two times an argument", `cat ${P} ${P}`, A + A],
+    ["one file that a loop names two times", `for f in ${P} ${P}; do cat "$f"; done`, A + A],
+    ["one file that the body of a loop prints again", loop(`cat "$f"; cat ${K}`), A + C + B + C],
+    ["one of two files printed two times", `cat ${P}; cat ${P}; cat ${G}`, A + A + B],
+    ["a file with no name printed two times", `cat ${P}; cat ${P}`, "---\ndescription: Invented.\n---\n".repeat(2)],
+    ["a second file with another name", both, A + file("other")],
+    ["a last line that names the next file, which is taken off as a header", both, file("paint", `Next, read ${G}`) + B],
+    ["two folders of one name and one front matter", `cat ${P} y/paint/SKILL.md`, A],
+  ])("is null for every load: %s", (_, command, output) => {
+    const hashes = claudeHashes(command, output);
+    expect(hashes.length).toBeGreaterThan(0);
+    expect(hashes.filter((h) => h !== null)).toEqual([]);
+  });
+
+  const cat = literal(both);
+  it.each([
+    ["two `cmd` strings", `const r = await tools.exec_command({cmd:${cat}, cmd:"true"}); text(r.output);`],
+    ["two calls", `${inConst(both)}${inConst("true")}`],
+    ["other JavaScript after the call", `${inConst(both)}await tools.other({});`],
+    ["other JavaScript before the call", `notify("x");\n${inConst(both)}`],
+    ["the output of another variable", `const r = await tools.exec_command({cmd:${cat}}); text(s.output);`],
+    ["a call that is no literal", `const r = await tools.exec_command({cmd:${cat}, workdir: dir()}); text(r.output);`],
+    // The shell gets `echo "a"; git status; echo "b"`, and a reader of the text alone sees one quoted word.
+    ["an escape that is not read", `const r = await tools.exec_command({cmd:'echo "a\\x22; git status; echo \\x22b"; ${both}'}); text(r.output);`],
+  ])("is null for the JavaScript of the `exec` tool with %s", (_, js) => {
+    const hashes = codexHashes(js, A + B);
+    expect(hashes.length).toBeGreaterThan(0);
+    expect(hashes.filter((h) => h !== null)).toEqual([]);
+  });
+
+  it("is null when Codex cut the output", () => {
+    expect(codexHashes({ cmd: both }, `${A}${B}Total output lines: 900\n`)).toEqual([null, null]);
+  });
+
+  it.each([
+    ["a command", `cat ${P} ${"a".repeat(200_000)}`],
+    ["quoted words", `cat ${P} ${'"a" '.repeat(50_000)}; (`],
+    ["an object", `const r = await tools.exec_command({cmd:"cat ${P}"${" ".repeat(200_000)}x`],
+    ["many keys", `const r = await tools.exec_command({cmd:"cat ${P}", ${"a:1,".repeat(50_000)}x`],
+  ])("reads %s of 200,000 characters fast", (_, args) => {
+    const from = performance.now();
+    expect(codexHashes(args, "a ".repeat(100_000))).toEqual([null]);
+    expect(performance.now() - from).toBeLessThan(1000);
+  });
+});

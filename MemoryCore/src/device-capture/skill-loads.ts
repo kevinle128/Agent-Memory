@@ -147,15 +147,17 @@ const ASSIGNMENT = new RegExp(`${COMMAND_START}(?:\\$(\\w+)\\s*=\\s*(?!\\s)|(\\w
 const CODEX_CUT = /Warning: truncated output|tokens truncated|Total output lines/;
 const CLAUDE_CUT = /^<persisted-output>|\[\d+ (characters|lines) truncated\]/;
 
+const JS_STRING = String.raw`"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'`;
 /** The `cmd` string of the JavaScript text of the `exec` tool, as it is written there. */
-const CMD_STRING = /\bcmd\s*:\s*("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')/g;
+const CMD_STRING = new RegExp(String.raw`\bcmd\s*:\s*(${JS_STRING})`, "g");
+/** One level of the JavaScript escapes is taken off in one pass, so `\\` of a Windows path is one `\` and no escape. */
+const unescaped = (text: string) => text.replace(/\\(\\|n|["'])/g, (_, c: string) => (c === "n" ? "\n" : c));
 
 /** The command of a shell call: the `cmd` or `command` of the arguments, or the JavaScript text of the `exec` tool. */
 function commandText(args: unknown): string {
   if (typeof args === "string") {
-    // The command ends where its string ends: a quote of the command and the quote that closes the string are two. Then
-    // one level of the JavaScript escapes is taken off in one pass, so `\\` of a Windows path is one `\` and no escape.
-    return args.replace(CMD_STRING, "$&\n").replace(/\\(\\|n|["'])/g, (_, c: string) => (c === "n" ? "\n" : c));
+    // The command ends where its string ends: a quote of the command and the quote that closes the string are two.
+    return unescaped(args.replace(CMD_STRING, "$&\n"));
   }
   const a = asRecord(args);
   const cmd = a.cmd ?? a.command;
@@ -416,6 +418,163 @@ function frontMatterName(output: string): string {
   return NO_NAME.test(name) ? "" : name;
 }
 
+// ── the hashes of a call that printed only skill files and headers ───────────────────────────────
+
+// A hash of other text would be kept as a version that does not exist, so every doubt gives no hash.
+
+const JS_PROPERTY = String.raw`"?\w+"?\s*:\s*(?:${JS_STRING}|\d+|true|false)`;
+const JS_OBJECT = String.raw`\{(\s*${JS_PROPERTY}(?:\s*,\s*${JS_PROPERTY})*(?:\s*,)?\s*)\}`;
+/** The JavaScript of the `exec` tool that runs one command and gives back only what it printed. */
+const ONE_CALL = new RegExp(
+  String.raw`^\s*(?:const (\w+) = await tools\.exec_command\(${JS_OBJECT}\);?\s*text\(\1\.output\)|text\(\(await tools\.exec_command\(${JS_OBJECT}\)\)\.output\))\s*;?\s*$`,
+);
+
+/** The command that a call ran, or undefined when the arguments do not fix it. */
+function certainCommand(args: unknown): string | undefined {
+  if (typeof args !== "string") return commandText(args);
+  const call = ONE_CALL.exec(args);
+  if (!call) return undefined;
+  const properties = [...(call[2] ?? call[3]!).matchAll(new RegExp(String.raw`"?(\w+)"?\s*:\s*(${JS_STRING}|\w+)`, "g"))];
+  const [cmd, second] = properties.filter((p) => p[1] === "cmd");
+  if (!cmd || second || !/^["']/.test(cmd[2]!)) return undefined;
+  const written = cmd[2]!.slice(1, -1);
+  // Another escape would stay in the text as it is written, and the command that ran is then not known.
+  return written.replace(/\\[\\n"']/g, "").includes("\\") ? undefined : unescaped(written);
+}
+
+/** A space, an end of a command, or a part of a word. A command with anything else has no reading here. */
+const SHELL_TOKEN = /([ \t]+)|(;|&&|\n)|'[^'\n]*'|"(?:\\.|[^"\\\n])*"|[^ \t\n'"\\;&|<>()`#]+/y;
+
+/** The words of each command, as written, or null. */
+function simpleCommands(text: string): string[][] | null {
+  const commands: string[][] = [[]];
+  let word = "";
+  const endWord = () => {
+    if (word) commands.at(-1)!.push(word);
+    word = "";
+  };
+  SHELL_TOKEN.lastIndex = 0;
+  while (SHELL_TOKEN.lastIndex < text.length) {
+    const token = SHELL_TOKEN.exec(text);
+    if (!token) return null;
+    if (token[1] || token[2]) endWord();
+    else word += token[0];
+    if (token[2]) commands.push([]);
+  }
+  endWord();
+  return commands;
+}
+
+const unquoted = (word: string) => word.replace(/["']/g, "");
+/** The variable that a word is, or "". In single quotes it is no variable. */
+const variableOf = (word: string) => {
+  const m = /^("?)\$(?:(\w+)|\{(\w+)\})\1$/.exec(word);
+  return m?.[2] ?? m?.[3] ?? "";
+};
+const isSkillPath = (word: string) => !word.startsWith("-") && expandBraces(unquoted(word)).every(isSkillFile);
+
+/**
+ * True when each line that a header prints names the file that the next `cat` prints first. `ownSkillText` takes off
+ * only such a line; every other line would stay at the end of the skill before it.
+ */
+function namesNext([program, ...args]: string[], next: string): boolean {
+  const variable = variableOf(next);
+  if (program === "wc") {
+    const [file, second] = args.filter((a) => !/^-[clmw]+$/.test(a));
+    return !!file && !second && (variable ? variableOf(file) === variable : !variableOf(file) && unquoted(file) === unquoted(next));
+  }
+  // What the shell gives the program: in single quotes a `$` stays a `$`, which names no variable.
+  const given = args.map((a) => a.replace(/'([^']*)'|"((?:\\.|[^"\\])*)"/g, (_, single?: string, double?: string) => single?.replaceAll("$", "\0") ?? double!));
+  let text: string;
+  if (program === "echo") {
+    if (args[0]?.startsWith("-") || given.join(" ").includes("\\")) return false;
+    text = given.join(" ");
+  } else {
+    const [format = "", value = "", more] = given[0] === "--" ? given.slice(1) : given;
+    const places = format.split("%s").length - 1;
+    if (more !== undefined || format.startsWith("-") && given[0] !== "--" || !format.endsWith("\\n") || places > 1 || (places === 1) !== !!value) return false;
+    if (value.includes("\\") || /%|\\/.test(format.replaceAll("%s", "").replaceAll("\\n", ""))) return false;
+    text = format.replace("%s", () => value).replaceAll("\\n", "\n");
+  }
+  const named = variable ? new RegExp(String.raw`\$(?:${variable}(?!\w)|\{${variable}\})`) : null;
+  const lines = text.split("\n").filter((l) => l.trim());
+  return lines.length > 0 && lines.every((l) => (named ? named.test(l) : !next.includes("{") && l.includes(unquoted(next))));
+}
+
+/**
+ * Null when the command can print anything else than SKILL.md files and headers. Otherwise, where a header can stand.
+ * The list of what a command can be is closed: an unknown one gives null.
+ */
+function skillPrintsOnly(command: string): { headerFirst: boolean; headerBetween: boolean } | null {
+  const commands = /\$\(|`/.test(command) ? null : simpleCommands(command);
+  if (!commands) return null;
+  // The variables of the loops around the present command, and those of them whose list holds only SKILL.md paths.
+  const loops: string[] = [];
+  const skillVariables = new Set<string>();
+  // The headers that can stand between two files and wait for the `cat` that they must name.
+  let between: string[][] = [];
+  let printed = false;
+  let headerFirst = false;
+  let headerBetween = false;
+  let lastIsFile = false;
+  for (const written of commands) {
+    const words = written[0] === "do" ? written.slice(1) : written;
+    const [name, ...args] = words;
+    if (name === undefined || (name === "true" && !args.length)) continue;
+    if (name === "for" && /^\w+$/.test(args[0] ?? "") && args[1] === "in") {
+      loops.push(args[0]!);
+      if (args.slice(2).every(isSkillPath)) skillVariables.add(args[0]!);
+      else skillVariables.delete(args[0]!);
+    } else if (name === "done" && !args.length) skillVariables.delete(loops.pop() ?? "");
+    else if (/^\w+=/.test(name) && !args.length) skillVariables.delete(name.slice(0, name.indexOf("=")));
+    // `cd -` prints the folder.
+    else if (name === "cd" && args.length <= 1 && !args[0]?.startsWith("-")) continue;
+    else if (name === "cat" && args.length && args.every((a) => skillVariables.has(variableOf(a)) || isSkillPath(a))) {
+      if (!between.every((header) => namesNext(header, args[0]!))) return null;
+      between = [];
+      printed = true;
+      lastIsFile = true;
+    } else if (name === "wc" || name === "echo" || name === "printf") {
+      // A header with `name:` could be taken for the front matter of a skill.
+      if (name !== "wc" && words.some((w) => w.includes("name:"))) return null;
+      if (printed || loops.length) {
+        between.push(words);
+        headerBetween = true;
+      }
+      if (!printed) headerFirst = true;
+      lastIsFile = false;
+    } else return null;
+  }
+  return lastIsFile ? { headerFirst, headerBetween } : null;
+}
+
+/** The hash of each load of one call, or null when one of them is not certain. */
+function printedHashes(c: ToolCallItem, output: string, loads: readonly { name: string }[]): string[] | null {
+  const command = certainCommand(c.args);
+  const prints = command === undefined ? null : skillPrintsOnly(command);
+  if (!prints) return null;
+  // `ownSkillText` takes off a number with a tab, and cuts a text at the words of a cut.
+  if (/^ *\d+\t/m.test(output) || CUT_MARK.test(output)) return null;
+  const lines = output.split("\n");
+  if (lines.some((l) => READ_ERROR.test(l))) return null;
+  // Without a header, a line above the first front matter is of the first file.
+  if (!prints.headerFirst && !output.startsWith("---")) return null;
+  const fronts = frontMatters(lines);
+  const names = loads.map((l) => l.name);
+  if (names.length === 1 && !(fronts[0] && sameName(fronts[0].name, names[0]!))) return null;
+  const texts: string[] = [];
+  for (const name of names) {
+    // A second one is an example or a second print. With none, `ownSkillText` gives "".
+    if (fronts.filter((f) => sameName(f.name, name)).length > 1) return null;
+    const text = ownSkillText(c.name, c.result ?? "", { name }, names);
+    if (!fileSha(text)) return null;
+    texts.push(text);
+  }
+  // With no header between two files, a line that `ownSkillText` took off is of a file, such as one that names the next.
+  if (!prints.headerBetween && !output.endsWith(texts.join(""))) return null;
+  return texts.map(skillTextSha);
+}
+
 /** The loads of the shell calls that print a SKILL.md. `printedText` takes off what the tool adds to the output. */
 function shellLoads(items: TimelineItem[], tools: readonly string[], printedText: (result: string) => string, cut: RegExp, noLoad?: typeof isClaudeWorkRead): Found[] {
   const out: Found[] = [];
@@ -435,10 +594,14 @@ function shellLoads(items: TimelineItem[], tools: readonly string[], printedText
         const name = !NO_NAME.test(folder) ? folder : printed.size === 1 ? frontMatterName(output) : "";
         return name ? [{ path, partial, name }] : [];
       });
+    const plain = isWholeFile(c.args);
+    // A path that is printed and is no load has its text in the output too.
+    const hashes = !plain && !truncated && read.length === printed.size ? printedHashes(c, output, read) : null;
     read.forEach(({ path, partial, name }, i) => {
-      const whole = !partial && !truncated && read.length === 1 && isWholeFile(c.args);
+      const whole = plain && !partial && !truncated && read.length === 1;
+      const sha256 = whole ? fileSha(output) : hashes?.[i] ?? null;
       // One call that prints two skills is two loads; the key stays unique in the turn.
-      out.push({ itemKey: i === 0 ? c.id : `${c.id}#${i + 1}`, callId: c.call_id, how: "read", name, path, partial: partial || truncated, sha256: whole ? fileSha(output) : null, ts: c.ts });
+      out.push({ itemKey: i === 0 ? c.id : `${c.id}#${i + 1}`, callId: c.call_id, how: "read", name, path, partial: partial || truncated, sha256, ts: c.ts });
     });
   }
   return out;

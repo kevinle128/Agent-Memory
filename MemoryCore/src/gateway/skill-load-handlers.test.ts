@@ -8,7 +8,7 @@ import { createSkillHarness, skillMd, type SkillHarness } from "../core/skill/__
 import { SkillResourceStore } from "../core/skill/skill-resource-store.js";
 import { teamCatalogContentHash, teamCatalogFileKey } from "../core/skill/team-catalog.js";
 import { DeviceCaptureService, l0Id } from "../device-capture/service.js";
-import { skillBodyText, skillTextSha, type SkillLoad } from "../device-capture/skill-loads.js";
+import { detectSkillLoads, skillBodyText, skillTextSha, type SkillLoad } from "../device-capture/skill-loads.js";
 import { DeviceCaptureStore } from "../device-capture/store.js";
 import { httpRequest, httpResponse } from "../device-capture/test-support.js";
 import { deviceIdOf } from "../device-logins/identity.js";
@@ -875,6 +875,14 @@ describe("a load whose folder the inventory does not list", () => {
   it("is the synced copy of a relative path that a Codex read gives", async () => {
     const skillId = await sync("ana", alpha("Mine."), codex);
     expect(await key([readLoad(alpha("Mine."), { path: ".agents/skills/alpha/SKILL.md" })], { tool: "codex" })).toEqual(copyOf(skillId, alpha("Mine.")));
+  });
+
+  it("gives each of two private copies that one Codex call printed its own version", async () => {
+    const [mine, other] = [alpha("Mine."), skillMd("beta", "Also mine.")];
+    const first = await sync("ana", mine, codex);
+    const second = await sync("ana", other, { ...codex, relative_path: "beta/SKILL.md" });
+    const loads = detectSkillLoads("codex", [{ id: "s2.0", type: "tool_call", ts: T0 + 1000, call_id: "k", name: "exec_command", args: { cmd: "cat .agents/skills/alpha/SKILL.md .agents/skills/beta/SKILL.md" }, status: "ok", result: mine + other }]);
+    expect(await key(loads, { tool: "codex" })).toEqual([...copyOf(first, mine), ...copyOf(second, other)]);
   });
 
   it("is the copy of another folder of the same name and text, as a link gives", async () => {
