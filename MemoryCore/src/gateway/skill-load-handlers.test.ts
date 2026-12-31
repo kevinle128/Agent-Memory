@@ -14,7 +14,7 @@ import { httpRequest, httpResponse } from "../device-capture/test-support.js";
 import { deviceIdOf } from "../device-logins/identity.js";
 import { SkillSuggestionStore } from "../skill-suggestions/store.js";
 import { createGroupTable, GroupStore } from "../skill-judge/group-store.js";
-import { problemCounts } from "../skill-judge/group-uses.js";
+import { knownProblems, problemCounts } from "../skill-judge/group-uses.js";
 import { makeSkillLoadRouteTable, resolver } from "./skill-load-handlers.js";
 
 const AUTH = { serviceId: "default", apiKey: "key" };
@@ -940,5 +940,82 @@ describe("the folders of one synced copy", () => {
     threeSessions();
     groupByTool(true);
     expect((await counted(copyKey(ids.claude))).map((r) => [r.sessions, r.uses, r.judged])).toEqual([[2, 2, 3], [1, 1, 3]]);
+  });
+});
+
+describe("the folder names of a synced copy", () => {
+  const codex = { harness: "codex" as const, root_kind: "codex_agents_user" };
+  const front = (name: string) => skillMd(name, "Same.");
+  const claudePath = (folder: string) => `/home/u1/.claude/skills/${folder}/SKILL.md`;
+  const codexPath = (folder: string) => `/home/u1/.agents/skills/${folder}/SKILL.md`;
+  const claudeLoad = (folder: string) => bodyLoad("Same.", { name: folder, path: claudePath(folder) });
+  const codexLoad = (folder: string, content = front("alpha")) => readLoad(content, { name: folder, path: codexPath(folder) });
+  const total = async (skillId: string) => {
+    const { data } = await ofSkill("admin", copyKey(skillId));
+    return [data.total, data.loads.map((l: any) => l.name)];
+  };
+  const reads = () => ({ capture: store, resolve: resolver(h.core, "team-1", ownerOf) });
+
+  /** A Claude and a Codex folder of one user with these folder names and one text; returns the id of their copy. */
+  async function folders(claude: string, other: string, content = front("alpha"), userId = "ana") {
+    const a = { relative_path: `${claude}/SKILL.md` };
+    const b = { ...codex, relative_path: `${other}/SKILL.md` };
+    const skillId = await sync(userId, content, a);
+    expect(await sync(userId, content, b)).toBe(skillId);
+    inventory(userId, [{ ...a, content }, { ...b, content }]);
+    return skillId;
+  }
+
+  it("gives the loads of two folders with different names, each one time", async () => {
+    const skillId = await folders("alpha", "beta");
+    turn("ana", [claudeLoad("alpha")]);
+    turn("ana", [codexLoad("beta")], { tool: "codex" });
+    expect(await total(skillId)).toEqual([2, ["alpha", "beta"]]);
+  });
+
+  it("gives the loads of a folder whose name has a prefix that the front matter does not have", async () => {
+    const skillId = await sync("ana", front("alpha"), { relative_path: "x-alpha/SKILL.md" });
+    listed("ana", front("alpha"), { relative_path: "x-alpha/SKILL.md" });
+    turn("ana", [claudeLoad("x-alpha")]);
+    expect(await total(skillId)).toEqual([1, ["x-alpha"]]);
+  });
+
+  it("counts a problem of folders with different names together, and knows its groups from each of them", async () => {
+    const skillId = await folders("alpha", "beta");
+    for (const n of [1, 2]) use("ana", claudeLoad("alpha"), {}, { sessionId: `c${n}` });
+    use("ana", codexLoad("beta"), {}, { sessionId: "x1", tool: "codex" });
+    groupByTool();
+    expect((await problemCounts(reads(), "team-1", "alpha", copyKey(skillId))).map((r) => [r.sessions, r.uses])).toEqual([[3, 3]]);
+    store.connection().prepare("DELETE FROM skill_problem_links").run();
+    groupByTool(true);
+    for (const name of ["alpha", "beta"]) expect((await knownProblems(reads(), "team-1", name, copyKey(skillId))).map((p) => p.sessionId).sort()).toEqual(["c1", "x1"]);
+  });
+
+  it("gives the loads of both folders when the front matter name has a prefix and a colon", async () => {
+    const skillId = await folders("alpha", "x-alpha", front("x:alpha"));
+    turn("ana", [claudeLoad("alpha")]);
+    turn("ana", [codexLoad("x-alpha", front("x:alpha"))], { tool: "codex" });
+    expect(await total(skillId)).toEqual([2, ["alpha", "x-alpha"]]);
+  });
+
+  it("leaves out a folder of the same name that feeds another copy, and the folders of another person", async () => {
+    const skillId = await sync("ana", front("alpha"), { relative_path: "x-alpha/SKILL.md" });
+    const otherCopy = await sync("ana", skillMd("alpha", "Other."), { ...codex, relative_path: "x-alpha/SKILL.md" });
+    expect(otherCopy).not.toBe(skillId);
+    inventory("ana", [{ relative_path: "x-alpha/SKILL.md", content: front("alpha") }, { ...codex, relative_path: "x-alpha/SKILL.md", content: skillMd("alpha", "Other.") }]);
+    await sync("ben", front("alpha"), { relative_path: "x-alpha/SKILL.md" });
+    listed("ben", front("alpha"), { relative_path: "x-alpha/SKILL.md" });
+    turn("ana", [claudeLoad("x-alpha")]);
+    turn("ana", [readLoad(skillMd("alpha", "Other."), { name: "x-alpha", path: codexPath("x-alpha") })], { tool: "codex" });
+    turn("ben", [claudeLoad("x-alpha")]);
+    const { data } = await ofSkill("admin", copyKey(skillId));
+    expect(data.loads.map((l: any) => [l.user_id, l.harness])).toEqual([["ana", "claude"]]);
+  });
+
+  it("takes no folder name from another person", async () => {
+    const origin = { root_kind: "claude_project", git_remote: "git@example.com:invented/repo.git", repo_path: ".claude/skills/alpha" };
+    const skillId = await sync("ana", front("alpha"), { ...origin, relative_path: "ws-000000000001/alpha/SKILL.md" });
+    expect(await sync("ben", front("alpha"), { ...origin, relative_path: "ws-000000000002/theirs/SKILL.md" })).toBe(skillId);
+    expect(await resolver(h.core, "team-1", ownerOf).namesOf(copyKey(skillId), "alpha")).toEqual(["alpha"]);
   });
 });
