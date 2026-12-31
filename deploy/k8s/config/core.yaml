@@ -39,6 +39,9 @@ memory:
   # Stores which skills each captured turn loaded. No model call. Needs CAPTURE_SESSIONS_FILE=on.
   skillLoads:
     enabled: true
+  # The server is ready, but every team stays off until an admin switches the session analysis on for people.
+  skillSuggestions:
+    enabled: true
 skill:
   enabled: true
   routing:

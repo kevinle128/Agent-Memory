@@ -17,6 +17,7 @@ import {
   SKILL_STEPS,
   standingFailure,
   suggestedDrafts,
+  unofferedModels,
   type PerStep,
   type SkillStep,
 } from './skill-models';
@@ -255,6 +256,7 @@ export function viewOf(state: SessionAnalysisState) {
     changedModels,
     canSave: !!saved && !state.saving && dirty && !nobody && !blocked,
     canSuggest: !!settings && Object.keys(suggestedDrafts(settings, drafts, apiSources(state.sources))).length > 0,
+    unoffered: settings ? unofferedModels(settings, drafts, apiSources(state.sources)) : [],
     since: on ? saved!.on_since : null,
     sessions: saved && saved.mode !== 'off' ? saved.sessions : null,
     footer: footerOf(state, { dirty, empty: nobody, blocked, refused, models: changedModels.length }),
