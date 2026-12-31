@@ -336,6 +336,8 @@ type KeptConversations = Map<string, { list: { n: number; at: number; length: nu
 const READ_STEP_BYTES = 4 * 1024 * 1024;
 /** Small rows unpacked at once by a read that keeps none: each one takes memory of its own, and more are not faster. */
 const UNPACK_ROWS = 64;
+/** A step also yields after this time so other requests can run on a busy event loop. */
+const READ_STEP_MS = 50;
 /** The size of a gzip body unpacked, from its last four bytes. */
 const unpackedSize = (gz: Uint8Array) => new DataView(gz.buffer, gz.byteOffset, gz.byteLength).getUint32(gz.byteLength - 4, true);
 
@@ -2031,14 +2033,16 @@ export class DeviceCaptureStore {
   }
 
   /**
-   * The next listed rows that fit a step, each with its stored body; a row over the size of a step is a step of its own.
-   * Null when one of them is gone.
+   * The next listed rows that fit a step, each with its stored body. A row over the size of a step is a step of its own.
+   * Null when one of them is gone. A step always takes at least one row.
    */
   private stepOf(t: TurnRecord, listed: ListedRow[], next: number, bodyOf: Map<string, StatementSync>): ReadRow[] | null {
     const bodies: ReadRow[] = [];
     const kept: KeptConversations = new Map();
-    for (let size = 0; next < listed.length && (bodies.length === 0 || size + listed[next]!.bytes <= READ_STEP_BYTES); next++) {
+    const started = performance.now();
+    for (let size = 0; next < listed.length; next++) {
       const { src, seq, bytes } = listed[next]!;
+      if (bodies.length > 0 && (size + bytes > READ_STEP_BYTES || bodies.length >= UNPACK_ROWS || performance.now() - started >= READ_STEP_MS)) break;
       let get = bodyOf.get(src);
       if (!get) bodyOf.set(src, (get = this.db.prepare(`SELECT body FROM ${src}.device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq = ?`)));
       const row = get.get(t.deviceId, t.streamId, seq) as { body: Buffer } | undefined;
@@ -2118,7 +2122,7 @@ export class DeviceCaptureStore {
         let end = at + 1;
         for (let size = unpackedSize(bodies[at]!.body); end < bodies.length; end++) {
           size += unpackedSize(bodies[end]!.body);
-          if (size > READ_STEP_BYTES || end - at >= UNPACK_ROWS) break;
+          if (size > READ_STEP_BYTES) break;
         }
         yield* await Promise.all(bodies.slice(at, end).map((b) => this.open(b)));
         at = end;
@@ -2128,21 +2132,19 @@ export class DeviceCaptureStore {
 
   /**
    * The rows that `list` names, in its order. `list` gives for each row `src`, the database that holds it (a fixed text of the
-   * statement, never a value from outside), `seq` and the stored size. The bodies are then read by primary key in steps, and other
-   * work of the process runs between two steps. A listed row that is gone means a turn was deleted meanwhile: the read begins
-   * again, so a part of a turn is never returned.
+   * statement, never a value from outside), `seq` and the stored size. The bodies are then read by `readRows`, and other work
+   * of the process runs between steps. A listed row that is gone means a turn was deleted meanwhile: the read begins again,
+   * so a part of a turn is never returned.
    */
   private async readInSteps(t: TurnRecord, list: () => ListedRow[]): Promise<CaptureRow[]> {
     read: for (;;) {
       const listed = list();
-      const bodyOf = new Map<string, StatementSync>();
       const rows: CaptureRow[] = [];
-      for (let next = 0; next < listed.length; ) {
-        if (next > 0) await new Promise<void>((r) => setImmediate(r));
-        const bodies = this.stepOf(t, listed, next, bodyOf);
-        if (!bodies) continue read;
-        next += bodies.length;
-        for (const row of await Promise.all(bodies.map((b) => this.open(b)))) rows.push(row);
+      try {
+        for await (const row of this.readRows(t, listed)) rows.push(row);
+      } catch (error) {
+        if (error instanceof RowsGone) continue read;
+        throw error;
       }
       return rows;
     }
