@@ -149,3 +149,6 @@ deploy/compose/core-langfuse.env
 # Server-only Google OAuth app of AntiGravity for MemoryCore
 deploy/compose/core-antigravity.env
 MemoryCore/scripts/bench-skill-judge/private/
+
+# Exported user conversations and session reports
+.ax/
