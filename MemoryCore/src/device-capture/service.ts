@@ -24,7 +24,7 @@ import type { IdentityResult, TaskClaim } from "./identity.js";
 import type { Provisioner } from "./default-agent.js";
 import { readScope, viewerScope, type ReadAccessDeps, type ReadScope, type Viewer, type ViewerDeps, type ViewerScope } from "./read-access.js";
 import { DEFAULT_TASK_SENTINEL } from "../metadata/types.js";
-import { CopyPending, DeviceCaptureStore, type TurnKey, type ConversationKey, type ListedRow, GitBlobMissing, RowsGone, LANGFUSE_MAX_TRIES, mapGitBlobs, type CaptureRow, type CaptureTurnMark, type GapRecord, type GitBlob, type GitBlobChunk, type GitBlobRef, type GitMark, type LostMark, type PartsRef, type StreamRef, type TurnRecord, type SessionSummary, type TurnPosition } from "./store.js";
+import { CopyPending, DeviceCaptureStore, type TurnKey, type ConversationKey, type KeptConversations, type ListedRow, GitBlobMissing, RowsGone, LANGFUSE_MAX_TRIES, mapGitBlobs, type CaptureRow, type CaptureTurnMark, type GapRecord, type GitBlob, type GitBlobChunk, type GitBlobRef, type GitMark, type LostMark, type PartsRef, type StreamRef, type TurnRecord, type SessionSummary, type TurnPosition } from "./store.js";
 
 export type { CaptureRow, CaptureTurnMark, LostMark, PartsRef } from "./store.js";
 
@@ -1662,16 +1662,18 @@ export class DeviceCaptureService {
   private async exchangesForTurn(turn: TurnRecord): Promise<AsyncIterable<CaptureRow>[]> {
     const { store } = this.d;
     const turnRows = store.listRowsOfTurn(turn, turn.startSeq);
+    // Each exchange is a read of its own, and all of them are one read of the turn.
+    const kept: KeptConversations = new Map();
     const sockets: string[] = [];
     for (const frames of groupByExchange(turnRows.filter((r) => r.kind === "ws-frame"))) {
-      for await (const r of store.readRows(turn, frames)) {
+      for await (const r of store.readRows(turn, frames, kept)) {
         if (r.undecoded || !isCompressedFrame(r)) continue;
         sockets.push(r.ex!);
         break;
       }
     }
     const earlier = store.listRowsOfExchanges(turn, sockets, turn.startSeq);
-    return groupByExchange([...earlier, ...turnRows]).map((group) => store.readRows(turn, framesLast(group)));
+    return groupByExchange([...earlier, ...turnRows]).map((group) => store.readRows(turn, framesLast(group), kept));
   }
 
   /** True when the turn's L0 is written; the reason when it cannot be now; false when it is left for the next pass (reopened meanwhile). */

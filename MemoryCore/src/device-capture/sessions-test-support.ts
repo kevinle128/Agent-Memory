@@ -171,12 +171,12 @@ export function rig(folder?: string) {
     },
 
     /** A row whose request is ranges, read with every piece of its conversation and not with the ones the ranges touch. */
-    conversationRow(file: string, body: Uint8Array): Promise<CaptureRow> {
+    conversationRow(file: string, body: Uint8Array): CaptureRow {
       const stored = readConversationRow(body);
       const table = "device_capture_conversation_pieces";
       const call = h.query<{ ranges: Uint8Array; sha256: string }>(file, `SELECT ranges, sha256 FROM ${table} WHERE conversation = ? AND n = ?`, stored.conversation, stored.n)[0]!;
-      const pieces = h.query<{ at: number; text: Uint8Array }>(file, `SELECT at, text FROM ${table} WHERE conversation = ? AND length > 0 ORDER BY n`, stored.conversation).map((p) => ({ at: Number(p.at), packed: p.text }));
-      return openConversationRow(stored, { ranges: JSON.parse(gunzipSync(call.ranges).toString("utf8")) as Range[], sha256: call.sha256, pieces });
+      const pieces = h.query<{ text: Uint8Array }>(file, `SELECT text FROM ${table} WHERE conversation = ? AND length > 0 ORDER BY n`, stored.conversation);
+      return openConversationRow(stored, { ranges: JSON.parse(gunzipSync(call.ranges).toString("utf8")) as Range[], sha256: call.sha256, text: Buffer.concat(pieces.map((p) => gunzipSync(p.text))) });
     },
 
     /** The newest copy of every turn of both files, without the revision, which a move raises. */
