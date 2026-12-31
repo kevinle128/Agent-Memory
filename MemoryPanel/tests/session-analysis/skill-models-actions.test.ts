@@ -13,7 +13,7 @@ async function timeoutOf(action: string, configured = 15_000): Promise<number> {
 
 describe('panel actions of the step models', () => {
   it.each([
-    'skill-judge/get', 'skill-judge/update', 'skill-split/get', 'skill-split/update', 'skill-group/get', 'skill-group/update', 'skill-pair/get', 'skill-pair/update',
+    'skill-judge/get', 'skill-judge/update', 'skill-split/get', 'skill-split/update', 'skill-group/get', 'skill-group/update', 'skill-pair/get', 'skill-pair/update', 'skill-author/get', 'skill-author/update',
   ])(
     'allows %s through the meta proxy',
     (action) => {
@@ -21,11 +21,11 @@ describe('panel actions of the step models', () => {
     },
   );
 
-  it.each(['skill-judge/toggle', 'skill-split/toggle', 'skill-group/toggle', 'skill-pair/toggle'])('has no %s', (action) => {
+  it.each(['skill-judge/toggle', 'skill-split/toggle', 'skill-group/toggle', 'skill-pair/toggle', 'skill-author/toggle'])('has no %s', (action) => {
     expect(ALLOWED_PANEL_ACTIONS.has(action as never)).toBe(false);
   });
 
-  it.each(['skill-judge/update', 'skill-split/update', 'skill-group/update', 'skill-pair/update'])('waits 100 s for %s, which can make two test calls of 45 s', async (action) => {
+  it.each(['skill-judge/update', 'skill-split/update', 'skill-group/update', 'skill-pair/update', 'skill-author/update'])('waits 100 s for %s, which can make two test calls of 45 s', async (action) => {
     expect(await timeoutOf(action)).toBe(100_000);
   });
 
@@ -33,7 +33,7 @@ describe('panel actions of the step models', () => {
     expect(await timeoutOf('skill-split/update', 120_000)).toBe(120_000);
   });
 
-  it.each(['skill-judge/get', 'skill-split/get', 'skill-group/get', 'skill-pair/get', 'instance-upstream/decision/update'])(
+  it.each(['skill-judge/get', 'skill-split/get', 'skill-group/get', 'skill-pair/get', 'skill-author/get', 'instance-upstream/decision/update'])(
     'keeps the configured wait for %s',
     async (action) => {
       expect(await timeoutOf(action)).toBe(15_000);

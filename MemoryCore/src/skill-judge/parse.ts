@@ -26,7 +26,7 @@ export interface Answer {
 
 export type Parsed = { answer: Answer } | { error: "unparseable" | "bad_field" };
 
-function findObject(raw: string): Record<string, unknown> | null {
+export function findObject(raw: string): Record<string, unknown> | null {
   for (const text of [raw, raw.slice(raw.indexOf("{"), raw.lastIndexOf("}") + 1)]) {
     try {
       return jsonObject(text);

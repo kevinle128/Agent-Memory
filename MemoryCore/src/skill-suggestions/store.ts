@@ -487,7 +487,7 @@ export class SkillSuggestionStore {
 
   // ── Stopped providers ──
 
-  stopOf(provider: Provider | "judge" | "group"): { step: Step; reason: string; since: number; nextAt: number } | undefined {
+  stopOf(provider: Provider | "judge" | "group" | "author"): { step: Step; reason: string; since: number; nextAt: number } | undefined {
     const r = this.db.prepare("SELECT step, reason, since, next_at FROM skill_suggestion_providers WHERE provider = ? AND next_at IS NOT NULL").get(provider) as
       | { step: Step; reason: string; since: number; next_at: number }
       | undefined;
@@ -495,7 +495,7 @@ export class SkillSuggestionStore {
   }
 
   /** A stop that is already there keeps its step, its start and, unless `newReason`, its reason, and gets the new time of its next test. */
-  stopProvider(provider: Provider | "judge" | "group", step: Step, reason: string, at: number, nextAt: number, newReason = false, model?: string): void {
+  stopProvider(provider: Provider | "judge" | "group" | "author", step: Step, reason: string, at: number, nextAt: number, newReason = false, model?: string): void {
     this.db
       .prepare(`INSERT INTO skill_suggestion_providers (provider, step, reason, since, next_at, model) VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT (provider) DO UPDATE SET model = COALESCE(excluded.model, model), step = CASE WHEN next_at IS NULL THEN excluded.step ELSE step END,
@@ -505,7 +505,7 @@ export class SkillSuggestionStore {
   }
 
   /** A good answer of a provider: it ends its stop. */
-  answered(provider: Provider | "judge" | "group", at: number): void {
+  answered(provider: Provider | "judge" | "group" | "author", at: number): void {
     this.db
       .prepare(`INSERT INTO skill_suggestion_providers (provider, ok_at) VALUES (?, ?)
         ON CONFLICT (provider) DO UPDATE SET ok_at = excluded.ok_at, step = NULL, reason = NULL, since = NULL, next_at = NULL`)
@@ -513,12 +513,12 @@ export class SkillSuggestionStore {
   }
 
   /** Ends a stop without a good answer of a call: `ok_at` stays, so that no waiting fault becomes a try. */
-  endStop(provider: Provider | "judge" | "group"): void {
+  endStop(provider: Provider | "judge" | "group" | "author"): void {
     this.db.prepare("UPDATE skill_suggestion_providers SET step = NULL, reason = NULL, since = NULL, next_at = NULL WHERE provider = ?").run(provider);
   }
 
   /** The time of the last good answer of a provider. */
-  answeredAt(provider: Provider | "judge" | "group"): number | null {
+  answeredAt(provider: Provider | "judge" | "group" | "author"): number | null {
     const r = this.db.prepare("SELECT ok_at FROM skill_suggestion_providers WHERE provider = ?").get(provider) as { ok_at: number | null } | undefined;
     return r?.ok_at ?? null;
   }

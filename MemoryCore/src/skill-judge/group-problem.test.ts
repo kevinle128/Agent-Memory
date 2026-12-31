@@ -8,7 +8,7 @@ import { GroupStore, type LinkRow } from "./group-store.js";
 import type { Resolve } from "./group-uses.js";
 import { GROUP_PROMPT } from "./group.js";
 import { OTHER_USER } from "../skill-suggestions/test-support.js";
-import { RUNTIME, failed, judgement, judging, noNetwork, reply, skillCall, timedOut, type Answering, type SourceRequest } from "./test-support.js";
+import { RUNTIME, type Answering, failed, judgement, judging, noNetwork, oneName, reply, skillCall, type SourceRequest, timedOut } from "./test-support.js";
 import { SkillJudgeWorker, type JudgeRuntime, type SkillJudgeOptions } from "./worker.js";
 
 const MINUTE = 60_000;
@@ -27,7 +27,7 @@ function grouping(o: { model?: string } = {}) {
     answer: ((r) => reply(r, '{"same": "new"}')) as Answering,
     runtime: { ...RUNTIME, model: o.model ?? "group-model" } as JudgeRuntime | null,
     missing: false,
-    resolve: (async () => ({ skill: SKILL, version: 1 })) as Resolve,
+    resolve: oneName(async () => ({ skill: SKILL, version: 1 })),
     team: undefined as SkillGroupDeps["team"] | undefined,
   };
   h.source.answering = (r) => {
@@ -145,7 +145,7 @@ describe("the step", () => {
 
   it.each([
     ["the load of the use is not there", "task_changed", (h: Harness) => h.db().exec("UPDATE skill_use_judgements SET item_key = 'gone' WHERE id = 2")],
-    ["the skill store cannot be read", "skills_unread", (h: Harness) => (h.g.resolve = async () => Promise.reject(new TypeError("Thiếu quyền ghi")))],
+    ["the skill store cannot be read", "skills_unread", (h: Harness) => (h.g.resolve = oneName(async () => Promise.reject(new TypeError("Thiếu quyền ghi"))))],
     ["the team is off directly before the call", "", (h: Harness) => {
       let reads = 0;
       h.g.team = async () => ({ on: ++reads === 1, wasOn: () => true });
@@ -406,7 +406,7 @@ describe("a fault of the call", () => {
 describe("the start of the grouping", () => {
   const made = (h: ReturnType<typeof judging>) => h.store.connection().prepare("SELECT name FROM sqlite_master WHERE name LIKE 'skill_problem_links%' OR name = 'skill_use_judgements_problem'").all();
   const options = (h: ReturnType<typeof judging>, logs: string[]) => {
-    const deps: SkillGroupDeps = { capture: h.store, team: async () => ({ on: true, wasOn: () => true }), resolver: async () => async () => ({ skill: SKILL, version: 1 }), now: () => 0, log: { info: () => {}, warn: (m) => logs.push(m) } };
+    const deps: SkillGroupDeps = { capture: h.store, team: async () => ({ on: true, wasOn: () => true }), resolver: async () => oneName(async () => ({ skill: SKILL, version: 1 })), now: () => 0, log: { info: () => {}, warn: (m) => logs.push(m) } };
     return { ...deps, models: async () => ({}), runtime: async () => null, judge: groupProblem(deps) };
   };
 

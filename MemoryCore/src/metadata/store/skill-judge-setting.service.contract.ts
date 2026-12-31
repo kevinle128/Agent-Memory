@@ -22,6 +22,7 @@ const RIGHT = {
   skill_split: JSON.stringify({ tasks: [{ label: "a", segments: ["t1-t6"], parent_task: "", status: "done", pattern: "execution", work_kind: "work" }] }),
   skill_pair: '{"pair_0": "rather yes"}',
   skill_group: '{"same": "new"}',
+  skill_author: JSON.stringify({ result: "none", reason: "Không có nguyên nhân chung." }),
 };
 /** What differs between the settings: the route and the start model. */
 const SETTINGS = [
@@ -29,6 +30,7 @@ const SETTINGS = [
   { name: "skill_split", path: "skill-split", start: "claude-haiku-5-5", stop: "model" },
   { name: "skill_pair", path: "skill-pair", start: "claude-haiku-5-5", stop: "pair" },
   { name: "skill_group", path: "skill-group", start: "claude-haiku-5-5", stop: "group" },
+  { name: "skill_author", path: "skill-author", start: "claude-opus-5-6", stop: "author" },
 ] as const;
 /** Their stops come from a run of the search, so their reasons have the words of the search. */
 const SEARCH_STEPS: Record<string, string> = {

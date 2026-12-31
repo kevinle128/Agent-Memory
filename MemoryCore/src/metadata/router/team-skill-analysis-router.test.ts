@@ -26,7 +26,7 @@ interface Person {
 // No known key prefix, so only the field name can hide it in a log.
 const SECRET = "Zq7vWm2Xk9RbJf4HqY8n";
 const ENDPOINT = "https://models.example/v1";
-const MODELS = ["model", "pair", "embedding", "judge", "group"];
+const MODELS = ["model", "pair", "embedding", "judge", "group", "author"];
 const ready = { state: "ready", stop: null };
 const missing = { state: "missing", stop: null };
 const noSessions = { done: 0, waiting: 0, failed: 0 };
@@ -105,6 +105,12 @@ describe("the task analysis switch of a team", () => {
       scope: "global", user_id: null, module: "skill_group", param_name: "setting", description: "d",
       param_value: JSON.stringify({ enabled: true, source_group_id: sourceGroupId, model: "split-model", thinking: "medium" }),
     });
+  /** The setting of the model that writes suggestions, on the same source. */
+  const authorSetting = (sourceGroupId: string) =>
+    store.upsertConfigParam({
+      scope: "global", user_id: null, module: "skill_author", param_name: "setting", description: "d",
+      param_value: JSON.stringify({ enabled: true, source_group_id: sourceGroupId, model: "split-model", thinking: "medium" }),
+    });
   /** The choice of the model of the pair question: JEV, a model of a source, or none. */
   const pairSetting = (sourceGroupId: string) =>
     store.upsertConfigParam({
@@ -121,6 +127,7 @@ describe("the task analysis switch of a team", () => {
     await judgeSetting(source.group_id);
     await splitSetting(source.group_id);
     await groupSetting(source.group_id);
+    await authorSetting(source.group_id);
     // JEV, unless a test chooses another model.
     await pairSetting("jev");
     return source.group_id;
@@ -194,7 +201,7 @@ describe("the task analysis switch of a team", () => {
   it("shows a team that was never saved as off", async () => {
     expect(await get()).toEqual({
       mode: "off", user_ids: [], on_since: null, version: null, server_enabled: true, sessions: noSessions,
-      models: { model: ready, pair: ready, embedding: ready, judge: ready, group: ready },
+      models: { model: ready, pair: ready, embedding: ready, judge: ready, group: ready, author: ready },
     });
     expect((await service.teamAnalysis(teamA, admin.userId)).on).toBe(false);
     expect(await store.getTeamSkillAnalysis(teamA)).toBeNull();
@@ -235,10 +242,11 @@ describe("the task analysis switch of a team", () => {
     await judgeSetting("");
     await splitSetting("");
     await groupSetting("");
+    await authorSetting("");
     await pairSetting("");
     expect(await get()).toEqual({
       mode: "off", user_ids: [], on_since: null, version: null, server_enabled: false, sessions: null,
-      models: { model: missing, pair: missing, embedding: missing, judge: missing, group: missing },
+      models: { model: missing, pair: missing, embedding: missing, judge: missing, group: missing, author: missing },
     });
     expect(await on()).toMatchObject(refused(MODELS));
     expect((await off()).body.data).toMatchObject({ mode: "off", version: 1 });
@@ -257,6 +265,8 @@ describe("the task analysis switch of a team", () => {
     ["judge", async () => judgeSetting("no-such-source")],
     ["group", async () => groupSetting("")],
     ["group", async () => groupSetting("no-such-source")],
+    ["author", async () => authorSetting("")],
+    ["author", async () => authorSetting("no-such-source")],
   ])("refuses on while %s is missing, and always allows off", async (name, take) => {
     await take();
     expect((await get()).models[name]).toEqual(missing);
@@ -281,7 +291,7 @@ describe("the task analysis switch of a team", () => {
     } });
   });
 
-  it("refuses on with the four other models alone, and takes it once the model that groups is there", async () => {
+  it("refuses on with the other models alone, and takes it once the model that groups is there", async () => {
     await groupSetting("");
     expect((await get()).models).toMatchObject({ model: ready, pair: ready, embedding: ready, judge: ready, group: missing });
     expect(await on()).toMatchObject(refused(["group"]));
@@ -425,9 +435,10 @@ describe("the task analysis switch of a team", () => {
     stops.stopProvider("judge" as Provider, "skill_judge", "rate_limit status=429 provider=other step=skill_judge", 1_000, 2_000);
     stopJev(429);
     stops.stopProvider("group", "skill_group", "level_refused status=400", 1_000, 2_000);
+    stops.stopProvider("author", "skill_author", "timeout", 1_000, 2_000);
     const { models } = await get();
     expect(Object.fromEntries(Object.entries<any>(models).map(([name, m]) => [name, m.stop.problem]))).toEqual({
-      model: "quota", pair: "limited", embedding: "not_found", judge: "rate_limit", group: "level_refused",
+      model: "quota", pair: "limited", embedding: "not_found", judge: "rate_limit", group: "level_refused", author: "unreachable",
     });
   });
 

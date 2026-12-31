@@ -9,7 +9,7 @@ import {
   saveRows,
   suggestedDrafts,
 } from '../../web/src/pages/SessionAnalysisPage/lib/skill-models';
-import { setting, sources, unset } from './skill-models-fixture';
+import { model, setting, source, sources, unset } from './skill-models-fixture';
 
 const choice = (source_group_id: string, model: string) => ({ source_group_id, model });
 const settings = {
@@ -17,11 +17,12 @@ const settings = {
   'skill-judge': setting({ model: 'claude-sonnet-5-6' }),
   'skill-pair': setting(),
   'skill-group': setting(),
+  'skill-author': setting({ model: 'claude-opus-5-6' }),
 };
 
 describe('rows', () => {
-  it('has the split, the judge, the pair question and then the grouping', () => {
-    expect(SKILL_STEPS.map((entry) => [entry.step, entry.model])).toEqual([['skill-split', 'model'], ['skill-judge', 'judge'], ['skill-pair', 'pair'], ['skill-group', 'group']]);
+  it('has the split, the judge, the pair question, the grouping and then the suggestions', () => {
+    expect(SKILL_STEPS.map((entry) => [entry.step, entry.model])).toEqual([['skill-split', 'model'], ['skill-judge', 'judge'], ['skill-pair', 'pair'], ['skill-group', 'group'], ['skill-author', 'author']]);
   });
 });
 
@@ -142,7 +143,7 @@ describe('save', () => {
 });
 
 describe('the suggested set', () => {
-  const empty = { 'skill-split': unset(), 'skill-judge': unset(), 'skill-pair': unset(), 'skill-group': unset() };
+  const empty = { 'skill-split': unset(), 'skill-judge': unset(), 'skill-pair': unset(), 'skill-group': unset(), 'skill-author': unset() };
 
   it('fills each empty step with the suggested model of the first source that offers it', () => {
     expect(suggestedDrafts(empty, {}, sources)).toEqual({
@@ -151,6 +152,11 @@ describe('the suggested set', () => {
       'skill-pair': choice('g-anthropic', 'claude-haiku-5-5'),
       'skill-group': choice('g-anthropic', 'claude-haiku-5-5'),
     });
+  });
+
+  it('fills the suggestions with their model, when a source offers it', () => {
+    const withOpus = [...sources, source('g-opus', { source_models: [model('claude-opus-5-6')] })];
+    expect(suggestedDrafts(empty, {}, withOpus)['skill-author']).toEqual(choice('g-opus', 'claude-opus-5-6'));
   });
 
   it('changes nothing where each step shows the suggested model', () => {

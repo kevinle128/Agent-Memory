@@ -55,7 +55,7 @@ export interface LlmCallRecorderOptions {
 /** The stages that name every session whose text they hold. Only they are kept, so that each deletion reaches the record. */
 const STAGES_THAT_CAN_BE_KEPT = new Set([
   "skill-suggestion-split", "skill-suggestion-work-kind", "skill-suggestion-summary", "skill-suggestion-pair", "skill-suggestion-name",
-  "skill_judge", "skill_group", "memory.l1-extract",
+  "skill_judge", "skill_group", "skill_author", "memory.l1-extract",
 ]);
 
 /** Said once at the start for each name of the setting that is not kept. */

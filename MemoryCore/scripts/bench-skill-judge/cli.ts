@@ -12,6 +12,7 @@ import { buildPage } from "./page.js";
 import { buildResult, type CaseInfo, type SelectionCost } from "./result.js";
 import { searchOwn } from "./own.js";
 import { buildOwnPackets } from "./own-packets.js";
+import type { ImproveCase } from "./improve.js";
 import { shortlist } from "./shortlist.js";
 import { firstSort } from "./sort.js";
 import { buildPackets } from "./packet.js";
@@ -23,6 +24,7 @@ const USAGE = `usage:
   packets   --cases <inventory or case file> --data <folder> --tasks <folder> --out <folder> [--ids <id,...>]
   run       --model <id> --route gateway|claude-code|jev --run <n> --out <folder> [--base-url <url>, for gateway and jev] [--cases <folder>] [--prompt <file>, for gateway and claude-code] [--effort <level>] [--max-tokens <n>] [--timeout <seconds>] [--parallel 1|2] [--pause <seconds>, with --parallel 1 [--rest <seconds>] [--slow-pause <seconds>]] [--again-timeouts] [--budget-tokens <n> --budget-files <glob>]
   compare   --a <run file> --b <run file> --out <file>
+  improve   --cases <file> --model <id> --base-url <url> --budget-usd <n> --out <file> [--effort <level>]
   own       --transcripts <projects folder> --team <sessions folder> --out <folder> --exclude-ids <id,...> --exclude-cwd <path,...> --gitleaks <program> [--after <n>] [--tasks <label folder> --cases <case file>]
   border    --out <folder of an own search> --model <id> --ledger <file> --cap <n>
   shortlist --out <folder of an own search> [--cap <n>]
@@ -84,6 +86,7 @@ const { positionals, values } = parseArgs({
     "again-timeouts": { type: "boolean" },
     "budget-tokens": text,
     "budget-files": text,
+    "budget-usd": text,
     a: text,
     b: text,
     key: text,
@@ -192,6 +195,16 @@ const commands: Record<string, () => void | Promise<void>> = {
   },
   packets() {
     print(buildPackets({ data: need("data"), tasks: need("tasks"), rows: readJson(need("cases")), ids: values.ids?.split(","), out: need("out") }));
+  },
+  async improve() {
+    const limitUSD = Number(need("budget-usd"));
+    if (!(limitUSD > 0)) throw new SafeError("--budget-usd is a number above 0");
+    const cases = readJson<ImproveCase[]>(need("cases"));
+    // Loaded here only: it brings the call code of the product, which no other command needs.
+    const { runImprove } = await import("./improve.js");
+    const made = await runImprove({ ...gatewayOptions(), cases, model: need("model"), limitUSD, effort: values.effort, out: need("out") });
+    // Counts only: the answers stay in the file.
+    print({ cases: cases.length, answered: Object.keys(made.cases).length, costUSD: made.costUSD, stopped: made.stopped });
   },
   async run() {
     const route = need("route") as Route;

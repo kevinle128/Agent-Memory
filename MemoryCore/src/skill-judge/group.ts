@@ -15,7 +15,7 @@ export interface Problem {
 }
 
 // A line break in a field would let its text look like an entry of the list. U+0085 is a break that \s does not hold.
-const oneLine = (value: string) => value.replace(/[\s\u0085]+/g, " ").trim();
+export const oneLine = (value: string) => value.replace(/[\s\u0085]+/g, " ").trim();
 
 /** The known problems get the numbers 1 to n in the given order. */
 export function groupInput(problem: Problem, known: Problem[]): string {

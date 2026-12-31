@@ -763,6 +763,38 @@ export class SkillCore {
     }
   }
 
+  /** A suggestion of the system for a synced copy, which the write routes refuse: it only waits for a person. */
+  async suggestForSyncedCopy(input: {
+    skill_id: string;
+    team_id: string;
+    base_version: number;
+    content: string;
+    reason: string;
+    kind: string;
+  }): Promise<SkillChangeProposal> {
+    // In line with the writes of the machine: one between the read of the head and the insert would leave it waiting on an old version.
+    return this.serializeCatalogWrite(async () => {
+      const head = await this.requireHead(input.skill_id, input.team_id);
+      // Every other skill can take a change of the system at once.
+      if (head.origin !== SYNCED_ORIGIN) throw new SkillCoreError("SKILL_CHANGE_INVALID", "a suggestion of this kind is for a synced copy only");
+      assertVersionFreshWrap(head, input.base_version);
+      const file = this.parseAndValidate(input.content);
+      if (file.frontmatter.name !== head.name) throw new SkillCoreError("SKILL_CHANGE_INVALID", "a suggestion cannot rename the skill");
+      const result = await this.changes.submit({
+        kind: "update",
+        skill_id: head.skill_id,
+        actor: { team_id: head.team_id, agent_id: head.owner_agent_id },
+        head,
+        mutation: { content: input.content, name: head.name, description: file.frontmatter.description },
+        source: "extracted",
+        reason: input.reason,
+        summary: [input.kind],
+      });
+      if (result.outcome !== "pending_approval") throw new SkillCoreError("SKILL_CHANGE_INVALID", "the suggestion changes nothing");
+      return result.proposal;
+    });
+  }
+
   async rejectProposal(input: DecideProposalInput): Promise<SkillChangeProposal> {
     try {
       return await this.changes.rejectProposal({

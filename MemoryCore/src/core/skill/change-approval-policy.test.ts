@@ -33,4 +33,10 @@ describe("DefaultChangeApprovalPolicy", () => {
   it("applies a new skill: it replaces nothing", () => {
     expect(policy.decide({ kind: "create", source: "extracted" }, null, "code")).toBe("apply");
   });
+
+  it.each(["chat", "code"] as const)("asks for approval when the system changes a synced copy, in %s mode", (mode) => {
+    const copy = { scope: "global", origin: "machine_sync" } as Skill;
+    expect(policy.decide({ kind: "update", source: "extracted" }, copy, mode)).toBe("require_approval");
+    expect(policy.decide({ kind: "update", source: "machine_sync" }, copy, mode)).toBe("apply");
+  });
 });

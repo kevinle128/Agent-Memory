@@ -35,6 +35,7 @@ export const steps = (): Record<string, SkillModelSetting> => ({
   'skill-judge': setting({ model: 'claude-sonnet-5-6' }),
   'skill-pair': setting(),
   'skill-group': setting(),
+  'skill-author': setting({ model: 'claude-opus-5-6' }),
 });
 
 export const refusal = (message: string) => Object.assign(new Error(message), { rawMessage: message });

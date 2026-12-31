@@ -438,6 +438,19 @@ describe('the rendered page', () => {
     expect(text(s)).toContain(end);
   });
 
+  it.each([
+    ['en-US', 'Write suggestions for a skill'],
+    ['zh-CN', '为技能撰写修改建议'],
+  ])('names the missing model of the suggestions, which "on" needs, in %s', async (lang, name) => {
+    await i18n.changeLanguage(lang);
+    const s = await loaded({ row: { ...off, models: { ...models, author: missing } }, settings: { ...steps(), 'skill-author': unset() } });
+    expect(html(s)).toContain(`<b>${name}</b>`);
+    s.store.setMode('all');
+    expect(canSave(s)).toBe(false);
+    s.store.choose('skill-author', gpt);
+    expect(canSave(s)).toBe(true);
+  });
+
   it('names in the box of a team that is off only the models that would still be missing after this Save', async () => {
     const s = await loaded({ row: { ...off, models: { ...models, model: missing, judge: missing } }, settings: { ...steps(), 'skill-split': unset(), 'skill-judge': unset() } });
     s.store.choose('skill-split', gpt);
@@ -507,12 +520,13 @@ describe('the rendered page', () => {
 
 describe('the models in the view', () => {
   it('lists the steps in the order of the list, then the embedding model, then a model that the page does not know', async () => {
-    const s = await loaded({ row: { ...off, models: { extra: ready, embedding: ready, group: ready, pair: ready, judge: ready, model: ready } } });
+    const s = await loaded({ row: { ...off, models: { extra: ready, embedding: ready, author: ready, group: ready, pair: ready, judge: ready, model: ready } } });
     expect(view(s).models.map((r) => [r.key, r.name])).toEqual([
       ['model', 'skillModels.step.skill-split.name'],
       ['judge', 'skillModels.step.skill-judge.name'],
       ['pair', 'skillModels.step.skill-pair.name'],
       ['group', 'skillModels.step.skill-group.name'],
+      ['author', 'skillModels.step.skill-author.name'],
       ['embedding', 'sessionAnalysis.model.embedding.name'],
       ['extra', 'sessionAnalysis.model.other.name'],
     ]);
@@ -534,13 +548,13 @@ describe('the models in the view', () => {
 });
 
 describe('a new step', () => {
-  it('is one entry of the list: a fifth row and read, and it counts for a missing model', async () => {
+  it('is one entry of the list: a sixth row and read, and it counts for a missing model', async () => {
     SKILL_STEPS.push({ step: 'skill-new', model: 'new', suggested: 'claude-haiku-5-5' });
     try {
       const s = setup({ ...off, models: { ...models, new: missing } }, { ...steps(), 'skill-new': unset() });
       await s.store.load('A', true);
-      expect(s.api.setting).toHaveBeenCalledTimes(5);
-      expect(selects(s)).toBe(5);
+      expect(s.api.setting).toHaveBeenCalledTimes(6);
+      expect(selects(s)).toBe(6);
       expect(html(s)).toContain('id="skill-model-skill-new"');
       s.store.setMode('all');
       expect(canSave(s)).toBe(false);

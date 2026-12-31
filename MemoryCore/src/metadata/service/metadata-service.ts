@@ -316,7 +316,7 @@ interface SkillModelStored {
 }
 
 /** The models that the task analysis needs. */
-export type AnalysisModel = "model" | "pair" | "embedding" | "judge" | "group";
+export type AnalysisModel = "model" | "pair" | "embedding" | "judge" | "group" | "author";
 
 /** The state of one of them. */
 export interface AnalysisModelStatus {
@@ -4807,12 +4807,14 @@ export class MetadataService {
     const embedding = (await this.store.listInstanceUpstreamGroups({ group_type: "embedding" }))[0];
     const judge = await this.skillModelReadiness("skill_judge");
     const group = await this.skillModelReadiness("skill_group");
+    const author = await this.skillModelReadiness("skill_author");
     return {
       model: status("model", split.state === "ready" ? split.model : undefined, split.state === "ready"),
       pair: status("pair", pairModel, pairOn),
       embedding: status("embedding", embedding?.model_id, !!(embedding?.enabled && embedding.api_key)),
       judge: status("judge", judge.state === "ready" ? judge.model : undefined, judge.state === "ready"),
       group: status("group", group.state === "ready" ? group.model : undefined, group.state === "ready"),
+      author: status("author", author.state === "ready" ? author.model : undefined, author.state === "ready"),
     };
   }
 
