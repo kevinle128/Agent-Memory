@@ -9,9 +9,12 @@
 import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import { brotliDecompress } from "node:zlib";
+import { YIELD_BYTES } from "./row-pieces.js";
 import type { CaptureRow } from "./store.js";
 
 const brotliAsync = promisify(brotliDecompress);
+const BASE64_SLICE_BYTES = YIELD_BYTES - (YIELD_BYTES % 3);
+const pause = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 export interface RowPack {
   /** The row with an empty `raw`. */
@@ -24,6 +27,14 @@ export interface RowPack {
 }
 
 const isInt = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+
+function jsonParts(row: CaptureRow): [string, string] {
+  const fields = Object.entries(row).map(([key, value]) => `${JSON.stringify(key)}:${JSON.stringify(value)}`);
+  const raw = Object.keys(row).indexOf("raw");
+  const before = raw < 0 ? fields : fields.slice(0, raw);
+  const after = raw < 0 ? [] : fields.slice(raw + 1);
+  return [`{${before.join(",")}${before.length ? "," : ""}${JSON.stringify("raw")}:\"`, `\"${after.length ? `,${after.join(",")}` : ""}}`];
+}
 
 /** The bytes the ops copy, or null when the pack is not well formed. */
 export function copiedBytes(p: RowPack): number | null {
@@ -52,7 +63,18 @@ export async function unpackRow(p: RowPack, digest: string, base: Buffer | undef
   }
   out.push(data.subarray(from));
   const raw = Buffer.concat(out);
-  const row = { ...p.row, raw: raw.toString("base64") };
-  if (createHash("sha256").update(JSON.stringify(row)).digest("hex") !== digest) return null;
+  const [before, after] = jsonParts(p.row);
+  const hash = createHash("sha256").update(before);
+  const encoded: string[] = [];
+  for (let at = 0; at < raw.length; at += BASE64_SLICE_BYTES) {
+    const end = Math.min(raw.length, at + BASE64_SLICE_BYTES);
+    const part = raw.subarray(at, end).toString("base64");
+    encoded.push(part);
+    hash.update(part);
+    if (end - at === BASE64_SLICE_BYTES) await pause();
+  }
+  hash.update(after);
+  if (hash.digest("hex") !== digest) return null;
+  const row = { ...p.row, raw: encoded.join("") };
   return { row: { ...row, d: digest }, raw };
 }

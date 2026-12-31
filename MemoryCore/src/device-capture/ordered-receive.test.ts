@@ -452,6 +452,30 @@ describe.each([
       h.store.putPart({ deviceId: "dev-a", streamId: "s1", seq, uploadId: upload, idx, sha256, total, data: "x", now: T0 });
     const refBatch = (seq: number, ref: { upload_id: string; sha256: string; size: number; total: number }) => ({ batch_id: `r${seq}`, stream_id: "s1", from_seq: seq, to_seq: seq, rows: [{ seq, parts: ref }], turns: [] });
 
+    it("refuses an ahead row upload before buffering it, then stores it when the stream reaches it", async () => {
+      const h = start();
+      const text = JSON.stringify({ seq: 4, t: T0, kind: "open", agent: "ag1" });
+      const ref = { upload_id: "ahead", sha256: sha(text), size: Buffer.byteLength(text), total: 1 };
+      expect(await send(h, refBatch(4, ref))).toMatchObject({ status: 409, code: "parts_missing" });
+      expect(h.store.pieceState("dev-a", "s1").count).toBe(0);
+      expect(await sendPart(h, { stream_id: "s1", seq: 4, upload_id: ref.upload_id, sha256: ref.sha256, total: 1, index: 0, data: text })).toMatchObject({ status: 200 });
+      expect(await send(h, refBatch(4, ref))).toMatchObject({ status: 202, data: { buffered: 1 } });
+      expect(h.store.pieceState("dev-a", "s1").count).toBe(1);
+      await send(h, E(1));
+      expect(rowSeqs(h)).toEqual([1, 2, 3, 4]);
+    });
+
+    it("refuses an ahead row upload with a wrong hash before buffering it", async () => {
+      const h = start();
+      const text = JSON.stringify({ seq: 3, t: T0, kind: "open", agent: "ag1" });
+      const other = text.replace('"open"', '"req "');
+      const ref = { upload_id: "ahead-bad", sha256: sha(text), size: Buffer.byteLength(text), total: 1 };
+      expect(Buffer.byteLength(other)).toBe(ref.size);
+      await sendPart(h, { stream_id: "s1", seq: 3, upload_id: ref.upload_id, sha256: ref.sha256, total: 1, index: 0, data: other });
+      await expect(h.service.receiveFrame(DEV, h.frame(1, refBatch(3, ref)), CALLER)).resolves.toMatchObject({ status: 409, code: "parts_missing", data: { restart: true } });
+      expect(h.store.pieceState("dev-a", "s1").count).toBe(0);
+    });
+
     it("the answer lists the exact missing indexes, including the last ones of the largest cut", async () => {
       const h = start();
       const total = 6146;

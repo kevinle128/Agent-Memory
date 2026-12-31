@@ -6,6 +6,7 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DeviceCaptureService, type CaptureBatch, type CaptureRow, type CaptureTurnMark, type L0Sink } from "./service.js";
 import { DeviceCaptureStore, captureDbPath, type TurnRecord } from "./store.js";
+import { YIELD_BYTES } from "./row-pieces.js";
 import type { LangfuseSender } from "./langfuse-export.js";
 import { RECALL, claudeSse, httpRequest, httpResponse, sse, wsFramesShared, oneTeam } from "./test-support.js";
 import { resolveCaptureBodyLimits } from "../utils/env-config.js";
@@ -934,9 +935,21 @@ describe("values that go up as staged parts", () => {
     db.close();
     return n;
   };
+  const stagedUploads = (h: ReturnType<typeof setup>) => {
+    const db = new DatabaseSync(h.file, { readOnly: true });
+    const rows = (db.prepare("SELECT DISTINCT upload_id AS upload FROM device_capture_parts ORDER BY upload_id").all() as { upload: string }[]).map((r) => r.upload);
+    db.close();
+    return rows;
+  };
   const storedBodies = (h: ReturnType<typeof setup>) => {
     const db = new DatabaseSync(h.file, { readOnly: true });
     const rows = (db.prepare("SELECT body FROM device_capture_rows ORDER BY seq").all() as { body: Uint8Array }[]).map((r) => gunzipSync(r.body).toString("utf8"));
+    db.close();
+    return rows;
+  };
+  const storedInjected = (h: ReturnType<typeof setup>) => {
+    const db = new DatabaseSync(h.file, { readOnly: true });
+    const rows = (db.prepare("SELECT injected FROM device_capture_turns ORDER BY turn_id").all() as { injected: string }[]).map((r) => r.injected);
     db.close();
     return rows;
   };
@@ -951,6 +964,57 @@ describe("values that go up as staged parts", () => {
     await h.service.ingest(A, batch("b1", 1, 1, [rowRef(1, ref)]));
     expect(storedBodies(h)).toEqual([text]);
     expect(h.logs.some((l) => l.includes("stored batch") && l.includes("parts=1"))).toBe(true);
+    expect(staged(h)).toBe(0);
+  }, 60_000);
+
+  it("gives the event loop turns while checking a large staged mark", async () => {
+    const h = setup();
+    const text = "x".repeat(6 * 1024 * 1024);
+    const ref = stage(h, 0, text);
+    let ticks = 0;
+    let running = true;
+    const next = () => {
+      ticks++;
+      if (running) setImmediate(next);
+    };
+    setImmediate(next);
+    try {
+      await h.replyOnly(A, batch("large-mark", 1, 0, [], [mark("large", "ag1", 0, { injected: { parts: ref } })]));
+    } finally {
+      running = false;
+    }
+    expect(ticks).toBeGreaterThanOrEqual(Math.floor(Buffer.byteLength(text) / YIELD_BYTES));
+  }, 60_000);
+
+  it("keeps a part resent during a rebuild pause unchanged", async () => {
+    const h = setup();
+    const text = "x".repeat(6 * 1024 * 1024);
+    const parts = cut(text, 256 * 1024);
+    const ref = stage(h, 0, text);
+    let hashing = false;
+    let resentDuringHashing = false;
+    let resend!: Promise<void>;
+    const originalPartsOf = h.store.partsOf.bind(h.store);
+    vi.spyOn(h.store, "partsOf").mockImplementation((...args) => {
+      const result = originalPartsOf(...args);
+      const parts = [...result];
+      resend = new Promise<void>((resolve) => setImmediate(() => {
+        resentDuringHashing = hashing;
+        h.service.ingestPart(A, { stream_id: "s1", seq: 0, upload_id: ref.upload_id, sha256: ref.sha256, total: ref.total, index: 0, data: parts[0]! });
+        resolve();
+      }));
+      return Object.assign(parts, {
+        [Symbol.iterator]: function* () {
+          hashing = true;
+          for (let i = 0; i < parts.length; i++) yield parts[i]!;
+          hashing = false;
+        },
+      });
+    });
+    await h.replyOnly(A, batch("resent-mark", 1, 0, [], [mark("resent", "ag1", 0, { injected: { parts: ref } })]));
+    await resend;
+    expect(resentDuringHashing).toBe(true);
+    expect(storedInjected(h)).toEqual([text]);
     expect(staged(h)).toBe(0);
   }, 60_000);
 
@@ -995,8 +1059,10 @@ describe("values that go up as staged parts", () => {
     const text = JSON.stringify(bigRow(1, 600_000));
     const ref = stage(h, 1, text.slice(0, 100) + (text[100] === "A" ? "B" : "A") + text.slice(101));
     ref.sha256 = sha(text);
+    const good = stage(h, 1, text, { upload: "good-upload" });
     expect(await code(h.service.ingest(A, batch("b1", 1, 1, [rowRef(1, ref)])))).toBe("parts_missing");
-    expect(staged(h)).toBe(0);
+    expect(staged(h)).toBe(good.total);
+    expect(stagedUploads(h)).toEqual(["good-upload"]);
     expect(h.store.throughSeq(A.deviceId, "s1")).toBeNull();
   });
 
