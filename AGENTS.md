@@ -51,3 +51,5 @@ Before you build or test a package, read that package's `README.md` and run its 
 - [MemoryProxy](MemoryProxy/README.md)
 - [MemoryPanel](MemoryPanel/README.md)
 - [MemoryKnowledge](MemoryKnowledge/README.md)
+
+Before you create a function or a class, search for one that exists already, and reuse it.
