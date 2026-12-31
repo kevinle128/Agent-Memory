@@ -247,8 +247,8 @@ export class Conversation {
     if (text.length === 0) return c;
     // The text was just put together: other work runs before it is copied.
     await pause();
-    // One copy, with room for what a request adds; the closing "]}" stands behind the text until then.
-    c.buffer = Buffer.allocUnsafe(text.length + YIELD_BYTES);
+    // One copy, with room only for the closing "]}" behind the text: `put` grows the buffer when a request adds to it.
+    c.buffer = Buffer.allocUnsafe(text.length + CLOSE.length);
     text.copy(c.buffer);
     CLOSE.copy(c.buffer, text.length);
     c.length = text.length;
