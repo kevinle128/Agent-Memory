@@ -1,6 +1,7 @@
 /**
  * ProviderTable — API-key model sources: source, provider, base URL, formats, selected models,
- * status and delete. People who cannot edit get no status switch and no delete button.
+ * status, edit and delete. A failed read of the model list shows on its row. People who cannot edit get no
+ * status switch and no edit or delete button.
  */
 import { useTranslation } from 'react-i18next';
 import { Button, Switch, Tag } from 'tea-component';
@@ -12,6 +13,7 @@ interface Props {
   readOnly: boolean;
   busyIds: ReadonlySet<string>;
   onModels: (group: ProviderGroup) => void;
+  onEdit: (group: ProviderGroup) => void;
   onDelete: (group: ProviderGroup) => void;
   onToggle: (group: ProviderGroup, on: boolean) => void;
 }
@@ -21,7 +23,7 @@ export function sourceIsOn(group: ProviderGroup): boolean {
   return group.enabled && group.source_enabled;
 }
 
-export function ProviderTable({ groups, readOnly, busyIds, onModels, onDelete, onToggle }: Props) {
+export function ProviderTable({ groups, readOnly, busyIds, onModels, onEdit, onDelete, onToggle }: Props) {
   const { t } = useTranslation();
   return (
     <div className="_memory-ms-table-wrap" style={{ maxWidth: 'none' }}>
@@ -59,6 +61,11 @@ export function ProviderTable({ groups, readOnly, busyIds, onModels, onDelete, o
                     {t('selectedModels.button')}{' '}
                     <span className="_memory-ms-weak">{countEnabled(g.source_models)}/{countAvailable(g.source_models)}</span>
                   </Button>
+                  {g.source_models_error && (
+                    <div className="_memory-ms-msg _memory-ms-msg--err _memory-mp-row-error">
+                      {t('modelProvider.form.lastError')} {g.source_models_error}
+                    </div>
+                  )}
                 </td>
                 <td>
                   <div className="_memory-mp-tags">
@@ -67,8 +74,11 @@ export function ProviderTable({ groups, readOnly, busyIds, onModels, onDelete, o
                   </div>
                 </td>
                 {!readOnly && (
-                  <td>
-                    <Button type="error" disabled={busy} onClick={() => onDelete(g)}>{t('modelProvider.delete')}</Button>
+                  <td style={{ whiteSpace: 'nowrap' }}>
+                    <div className="_memory-mp-actions">
+                      <Button disabled={busy} onClick={() => onEdit(g)}>{t('providerCard.edit')}</Button>
+                      <Button type="error" disabled={busy} onClick={() => onDelete(g)}>{t('modelProvider.delete')}</Button>
+                    </div>
                   </td>
                 )}
               </tr>

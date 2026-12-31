@@ -4,7 +4,9 @@ Agent-Memory supports web configuration for an embedding provider.
 
 OpenAI is the first provider.
 
-The configuration is disabled until an administrator saves a valid HTTPS endpoint, API key, model and positive vector dimension.
+The configuration is disabled until an administrator saves a valid HTTP or HTTPS endpoint, API key, model and positive vector dimension.
+
+The endpoint must not name the server itself (for example `localhost` or `127.0.0.1`), and must not have credentials, a query or a fragment. An address of a private network is accepted. With `http`, the API key and the texts travel without encryption.
 
 Saving a configuration sends one probe request before enabling it.
 

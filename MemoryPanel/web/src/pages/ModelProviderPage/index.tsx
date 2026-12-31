@@ -2,7 +2,7 @@
  * ModelProviderPage — API-key model sources (custom upstream groups).
  *
  * Everyone signed in can read the sources (the read action has no key field). Only a System Admin
- * can add, turn off, delete or pick models; the kernel checks the role on every write. Which
+ * can add, edit, turn off, delete or pick models; the kernel checks the role on every write. Which
  * clients use a source is chosen on the API Key page. Subscription sources live on the
  * Subscription Pool page.
  */
@@ -19,7 +19,7 @@ import { SelectedModelsModal } from '@/components/model-source/SelectedModelsMod
 import { SourceInUseModal, type InUseAction } from '@/components/model-source/SourceInUseModal';
 import { useProviderGroups } from './use-provider-groups';
 import { ProviderTable } from './components/ProviderTable';
-import { AddProviderModal } from './components/AddProviderModal';
+import { ProviderFormModal } from './components/ProviderFormModal';
 import { DeleteGroupDialog } from './components/DeleteGroupDialog';
 import { ProviderCard } from './components/ProviderCard';
 import { apiSources } from '@/lib/model-source';
@@ -38,7 +38,8 @@ function ModelProviderContent() {
   const { groups, loading, error, takenNames, reload } = useProviderGroups();
   const sources = apiSources(groups);
   const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(new Set());
-  const [adding, setAdding] = useState(false);
+  // The edited source as it was when the form opened: a later reload must not give the typed values a newer version.
+  const [form, setForm] = useState<{ group?: ProviderGroup } | null>(null);
   const [deleting, setDeleting] = useState<ProviderGroup | null>(null);
   const [deletingBusy, setDeletingBusy] = useState(false);
   const [modelsOf, setModelsOf] = useState<string | null>(null);
@@ -135,7 +136,7 @@ function ModelProviderContent() {
             subtitle={t('modelProvider.list.subtitle')}
             operation={
               !readOnly && (
-                <Button type="primary" onClick={() => setAdding(true)}>
+                <Button type="primary" onClick={() => setForm({})}>
                   {t('modelProvider.add')}
                 </Button>
               )
@@ -149,6 +150,7 @@ function ModelProviderContent() {
                 readOnly={readOnly}
                 busyIds={busyIds}
                 onModels={(g) => setModelsOf(g.group_id)}
+                onEdit={(g) => setForm({ group: g })}
                 onDelete={setDeleting}
                 onToggle={(g, on) => void toggle(g, on)}
               />
@@ -157,13 +159,18 @@ function ModelProviderContent() {
         </Card>
       )}
 
-      {!readOnly && adding && (
-        <AddProviderModal
-          takenNames={takenNames()}
-          onClose={() => setAdding(false)}
-          onCreated={async () => {
-            setAdding(false);
+      {!readOnly && form && (
+        <ProviderFormModal
+          group={form.group}
+          takenNames={takenNames(form.group?.group_id)}
+          onClose={() => setForm(null)}
+          onSaved={async () => {
+            setForm(null);
             await reload();
+          }}
+          onStale={() => {
+            setForm(null);
+            void reload();
           }}
         />
       )}

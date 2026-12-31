@@ -151,6 +151,7 @@ import {
   fetchApiSourceModels,
   fetchPoolSourceModels,
   mergeSourceModels,
+  parseFetchableBaseUrl,
 } from "../../subscription-pool/model-catalog.js";
 import {
   nextRetryDelayMs,
@@ -5007,9 +5008,14 @@ export class MetadataService {
       throw new MetadataError("EMBEDDING_PROVIDER_UNSUPPORTED", "only the openai embedding provider is available");
     }
     let url: URL;
-    try { url = new URL(input.endpoint); } catch { throw new MetadataError("EMBEDDING_ENDPOINT_INVALID", "endpoint must be a valid HTTPS URL"); }
-    if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) {
-      throw new MetadataError("EMBEDDING_ENDPOINT_INVALID", "endpoint must be HTTPS without credentials, query or fragment");
+    try {
+      url = parseFetchableBaseUrl(input.endpoint);
+    } catch (e) {
+      // The shared rule names its field base_url; here the field is the endpoint.
+      throw new MetadataError("EMBEDDING_ENDPOINT_INVALID", (e as ModelCatalogError).message.replace(/^base_url/, "endpoint"));
+    }
+    if (url.username || url.password || url.search || url.hash) {
+      throw new MetadataError("EMBEDDING_ENDPOINT_INVALID", "endpoint must not have credentials, a query or a fragment");
     }
     if (!input.model.trim()) throw new MetadataError("EMBEDDING_MODEL_EMPTY", "model is required");
     if (!input.api_key.trim()) throw new MetadataError("EMBEDDING_API_KEY_EMPTY", "api_key is required");
