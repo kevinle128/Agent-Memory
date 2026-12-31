@@ -24,11 +24,12 @@ afterEach(() => {
 });
 
 /** A message of `sessionKey` that was recorded `at` ms after the epoch. */
-const put = (sessionKey: string, at: number, teamId = "team-a", agentId = "agent-a") =>
+const putAs = (id: string, sessionKey: string, at: number, teamId = "team-a", agentId = "agent-a") =>
   store.upsertL0({
-    id: `${sessionKey}-${at}`, sessionKey, sessionId: "s", teamId, agentId, userId: "user-a",
+    id, sessionKey, sessionId: "s", teamId, agentId, userId: "user-a",
     role: "user", messageText: "I keep a kite in the shed.", recordedAt: new Date(at).toISOString(), timestamp: at,
   }, undefined);
+const put = (sessionKey: string, at: number, teamId = "team-a", agentId = "agent-a") => putAs(`${sessionKey}-${at}`, sessionKey, at, teamId, agentId);
 
 const unread = () => 0;
 
@@ -74,12 +75,14 @@ describe("listL0SessionsWaiting", () => {
     const sql = prepare.mock.calls.map(([text]) => text);
     prepare.mockRestore();
 
-    expect(sql).toHaveLength(2);
-    for (const text of sql) {
+    const keySql = sql.filter((text) => text.includes("session_key >= ''") || text.includes("session_key > ?"));
+    expect(keySql).toHaveLength(2);
+    for (const text of keySql) {
       expect(text).toContain("LIMIT 1");
       const plan = db.prepare(`EXPLAIN QUERY PLAN ${text}`).all(...(text.includes("?") ? [""] : [])) as Array<{ detail: string }>;
       expect(plan.map((row) => row.detail)).toEqual([expect.stringMatching(/^SEARCH .*COVERING INDEX idx_l0_session/)]);
     }
+    expect(sql.find((text) => text.includes("rowid > ?"))).toContain("LIMIT 20");
   });
 
   it("lists a session with an empty key and each other session once", async () => {
@@ -91,16 +94,73 @@ describe("listL0SessionsWaiting", () => {
     expect((await store.listL0SessionsWaiting(unread)).map((s) => s.sessionKey)).toEqual(["b", "", "a"]);
   });
 
-  it("gives other work a turn after 100 sessions", async () => {
-    for (let i = 0; i < 150; i++) put(`s-${i}`, 1_000 + i);
+  it("gives other work a turn after 50 ms of session reads", async () => {
+    for (let i = 0; i < 10; i++) put(`s-${i}`, 1_000 + i);
+    let clock = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => clock);
     let read = 0;
     let readAtTurn: number | undefined;
     setImmediate(() => { readAtTurn = read; });
 
-    const list = await store.listL0SessionsWaiting(() => { read++; return 0; });
+    const list = await store.listL0SessionsWaiting(() => { read++; clock += 20; return 0; });
+    await new Promise<void>((resolve) => setImmediate(resolve));
 
-    expect(readAtTurn).toBe(100);
-    expect(list).toHaveLength(150);
+    expect(readAtTurn).toBeLessThanOrEqual(3);
+    expect(read).toBe(10);
+    expect(list).toHaveLength(10);
+  });
+
+  it("gives other work a turn while one session has many messages", async () => {
+    for (let i = 0; i < 1_000; i++) put("long", 1_000 + i);
+    put("other", 10_000);
+    let clock = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => clock);
+    const db = store.getRawDb();
+    const prepare = db.prepare.bind(db);
+    let pages = 0;
+    let pagesAtTurn: number | undefined;
+    db.prepare = ((sql: string) => {
+      const statement = prepare(sql);
+      if (sql.includes("rowid > ?")) {
+        const all = statement.all.bind(statement);
+        statement.all = ((...args: never[]) => {
+          pages += 1;
+          clock += 20;
+          return all(...args);
+        }) as typeof statement.all;
+      }
+      return statement;
+    }) as typeof db.prepare;
+    setImmediate(() => { pagesAtTurn = pages; });
+
+    const list = await store.listL0SessionsWaiting(unread);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    expect(pagesAtTurn).toBeGreaterThan(0);
+    expect(pagesAtTurn).toBeLessThan(pages);
+    expect(pages).toBe(52);
+    expect(list.map((s) => s.sessionKey)).toEqual(["long", "other"]);
+  });
+
+  it("keeps the present list and first unread message", async () => {
+    for (let i = 0; i < 25; i++) put("paged", 5_000 - i);
+    put("paged", 1_000);
+    put("", 2_000);
+    putAs("tie-1", "ties", 3_000, "team-low", "agent-low");
+    putAs("tie-2", "ties", 3_000, "team-high", "agent-high");
+    putAs("rewrite", "rewritten", 4_000);
+    putAs("rewrite", "rewritten", 6_000);
+    const cursors: Record<string, number> = { paged: 4_000, rewritten: 5_000 };
+    const db = store.getRawDb();
+    const sessionKeys = db.prepare("SELECT session_key FROM l0_conversations GROUP BY session_key").all() as Array<{ session_key: string }>;
+    const expected = sessionKeys.flatMap(({ session_key }) => {
+      const after = cursors[session_key] ?? 0;
+      const row = db.prepare(`SELECT team_id, agent_id, recorded_at FROM l0_conversations WHERE session_key = ? AND recorded_at > ? ORDER BY recorded_at ASC, rowid ASC LIMIT 1`).get(session_key, new Date(after).toISOString()) as { team_id: string; agent_id: string; recorded_at: string } | undefined;
+      return row ? [{ recordedAt: row.recorded_at, session: { sessionKey: session_key, teamId: row.team_id || undefined, agentId: row.agent_id || "" } }] : [];
+    }).sort((a, b) => a.recordedAt.localeCompare(b.recordedAt)).map(({ session }) => session);
+
+    expect(await store.listL0SessionsWaiting((key) => cursors[key] ?? 0)).toEqual(expected);
+    expect(expected).toHaveLength(4);
   });
 
   it("throws when a read fails", async () => {
