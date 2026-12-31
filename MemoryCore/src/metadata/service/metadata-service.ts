@@ -47,6 +47,7 @@ import {
   suggestSourceName,
   type SourceInput,
 } from "./model-source-rules.js";
+import type { modelCallEraser } from "../../core/report/model-call-store.js";
 import type { V3AuthContext } from "../router/auth.js";
 import { DEFAULT_INSTANCE_ID, DEFAULT_AUTH_PROVIDER } from "../constants.js";
 import {
@@ -452,6 +453,8 @@ function poolGroupLockKey(teamId: string, provider: SubscriptionProvider): strin
   return `pool-group:${teamId}:${provider}`;
 }
 
+type ModelCallEraser = ReturnType<typeof modelCallEraser>;
+
 export class MetadataService {
   private readonly quota: MetadataQuotaLimits;
   private readonly memorySystemUser?: MemorySystemUserConfig;
@@ -483,6 +486,7 @@ export class MetadataService {
 
   /** 由 gateway 注入的 chat_memory 内容清理器；未注入时归档只删资产不清内容。 */
   private _chatMemoryContentCleaner?: ChatMemoryContentCleaner;
+  private _modelCallEraser?: ModelCallEraser;
   /** In-flight Panel logins. A Core restart drops them. The verifier never leaves this process. */
   private readonly subscriptionOAuthPending = new Map<string, PendingSubscriptionOAuth & { teamId: string; userId: string }>();
   private subscriptionPoolHooks: SubscriptionPoolHooks = { adapterFor: subscriptionAdapterFor };
@@ -577,6 +581,21 @@ export class MetadataService {
    */
   setChatMemoryContentCleaner(cleaner: ChatMemoryContentCleaner): void {
     this._chatMemoryContentCleaner = cleaner;
+  }
+
+  /** Removes the kept model calls of teams or users before the store removes them. */
+  setModelCallEraser(eraser: ModelCallEraser): void {
+    this._modelCallEraser = eraser;
+  }
+
+  /** Only ids that exist are marked. The returned function takes the ids that the store removed. */
+  private async removingModelCalls(
+    kind: "team" | "user", ids: string[], find: (id: string) => Promise<unknown>,
+  ): Promise<(removed: string[]) => void> {
+    if (!this._modelCallEraser) return () => {};
+    const known: string[] = [];
+    for (const id of ids) if (await find(id)) known.push(id);
+    return known.length > 0 ? this._modelCallEraser(kind, known) : () => {};
   }
 
   /** memory 静态 key 仅用于 auth/verify body，不可作 Header 鉴权。 */
@@ -885,7 +904,15 @@ export class MetadataService {
   }
 
   async deleteUsers(userIds: string[]): Promise<BatchDeleteResult> {
-    return this.store.deleteUsers(userIds);
+    const finish = await this.removingModelCalls("user", userIds, (id) => this.getUserById(id));
+    let removed: string[] = [];
+    try {
+      const result = await this.store.deleteUsers(userIds);
+      removed = result.deleted_ids;
+      return result;
+    } finally {
+      finish(removed);
+    }
   }
 
   async listUsersForCaller(
@@ -1279,7 +1306,16 @@ export class MetadataService {
   }
 
   async deleteTeams(teamIds: string[]): Promise<BatchDeleteResult> {
-    const { deleted_pool_account_ids, ...result } = await this.store.deleteTeams(teamIds);
+    const finish = await this.removingModelCalls("team", teamIds, (id) => this.getTeamById(id));
+    let removed: string[] = [];
+    let outcome;
+    try {
+      outcome = await this.store.deleteTeams(teamIds);
+      removed = outcome.deleted_ids;
+    } finally {
+      finish(removed);
+    }
+    const { deleted_pool_account_ids, ...result } = outcome;
     // The store removed the pool accounts of the teams. Their timers and their open logins must go too.
     for (const [state, pending] of this.subscriptionOAuthPending) {
       if (teamIds.includes(pending.teamId)) this.subscriptionOAuthPending.delete(state);

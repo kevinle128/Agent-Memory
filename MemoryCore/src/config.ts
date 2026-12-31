@@ -610,6 +610,7 @@ export function parseConfig(raw: Record<string, unknown> | undefined): MemoryTda
   const llmCallLog: LlmCallLogConfig = {
     enabled: bool(callLogGroup, "enabled") ?? true,
     recordSuccessStages: strArray(callLogGroup, "recordSuccessStages") ?? [],
+    keepTextStages: strArray(callLogGroup, "keepTextStages") ?? [],
     bodyExcerptBytes: Math.max(0, Math.min(num(callLogGroup, "bodyExcerptBytes") ?? 1024, 8192)),
     retentionDays: Math.max(1, num(callLogGroup, "retentionDays") ?? 30),
   };

@@ -4,6 +4,7 @@
  */
 
 import { readFileSync } from "node:fs";
+import type { ModelCallRecord } from "../core/report/llm-call-types.js";
 import type { LangfuseConnection } from "../device-capture/langfuse-client.js";
 import type { CaptureRow, DeviceCaptureStore, TurnRecord } from "../device-capture/store.js";
 import { failureReason, pause } from "../skill-suggestions/model.js";
@@ -46,6 +47,8 @@ export interface SkillJudgeDeps {
   fetch?: SubscriptionFetch;
   now: () => number;
   log: { warn(message: string): void };
+  /** Takes the input and the answer of a call that got one. It returns at once and does not throw. */
+  keep?: (call: ModelCallRecord) => void;
 }
 
 type Switch = Awaited<ReturnType<SkillJudgeDeps["team"]>>;
@@ -155,12 +158,21 @@ export function skillJudge(deps: SkillJudgeDeps): (use: UseRow, runtime: JudgeRu
     // The second mask of the packet, directly before it leaves the machine.
     const user = mask(made.text);
     let out: SourceAnswer | SourceCallError;
+    const started = now();
     // The one call for a use: the texts, the limit, the answer or fault, the model, the team, the user and the session are here.
     try {
       out = await callSource({ source, model, level, system, user, maxOutputTokens: MAX_OUTPUT_TOKENS }, deps.fetch);
     } catch (e) {
       if (!(e instanceof SourceCallError)) throw e;
       out = e;
+    }
+    if (!(out instanceof SourceCallError)) {
+      deps.keep?.({
+        createdAtMs: started, durationMs: now() - started, stage: "skill_judge", model, teamId: use.teamId, userId: use.userId,
+        system, prompt: user, answer: out.text, maxOutputTokens: MAX_OUTPUT_TOKENS, thinking: level,
+        tokensIn: out.tokens.in, tokensOut: out.tokens.out, tokensThinking: out.tokens.thinking,
+        sessions: [{ userId: use.userId, sessionId: use.sessionId }],
+      });
     }
     // After a stop nothing is written: the next start counts the call as one try.
     if (!current()) return;

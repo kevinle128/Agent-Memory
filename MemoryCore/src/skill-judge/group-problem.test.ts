@@ -1,5 +1,7 @@
 /** The step that puts each judged problem into its group: when it calls, what a fault does, and what starts it. */
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import type { ModelCallRecord } from "../core/report/llm-call-types.js";
 import { cleanups } from "../skill-suggestions/run-test-support.js";
 import { groupProblem, startSkillGroup, type SkillGroupDeps } from "./group-problem.js";
 import { GroupStore, type LinkRow } from "./group-store.js";
@@ -39,7 +41,9 @@ function grouping(o: { model?: string } = {}) {
     fetch: h.source.fetch,
     now: () => h.clock.now,
     log: { info: (m) => logs.push(m), warn: (m) => logs.push(m) },
+    keep: (call) => kept.push(call),
   });
+  const kept: ModelCallRecord[] = [];
   const options = (): Omit<SkillJudgeOptions<LinkRow>, "queue" | "stop"> => {
     const d = deps();
     return { ...d, models: async () => ({ group: { state: g.missing ? "missing" : "ready" } }), runtime: async () => g.runtime, judge: groupProblem(d) };
@@ -72,7 +76,7 @@ function grouping(o: { model?: string } = {}) {
   const asked = () => h.source.requests.filter(isGroup);
   const tests = () => h.source.requests.filter((r) => r.test);
   const stopOf = (key: "judge" | "group") => h.search.stopOf(key);
-  return { ...h, g, logs, deps, options, judgeOptions: h.options, start, worker, judgeUses: judge, pass, db, links, asked, tests, stopOf };
+  return { ...h, g, kept, logs, deps, options, judgeOptions: h.options, start, worker, judgeUses: judge, pass, db, links, asked, tests, stopOf };
 }
 
 type Harness = ReturnType<typeof grouping>;
@@ -448,5 +452,31 @@ describe("the query plans of the queue", () => {
       const plan = (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...new Array((sql.match(/\?/g) ?? []).length).fill(1)) as { detail: string }[]).map((r) => r.detail);
       expect(plan.filter((p) => /^SCAN (?!.*USING)/.test(p)), sql).toEqual([]);
     }
+  });
+});
+
+describe("the kept input of a call of the grouping", () => {
+  it("is what the source got and what it answered, with the team, the user and the session", async () => {
+    const h = await oneToAsk(grouping());
+    await firstGrouped(h);
+    await h.pass(0);
+    const [sent] = h.asked();
+    expect(h.kept).toMatchObject([{
+      stage: "skill_group", model: "group-model", teamId: "team-1", userId: "user-a", answer: '{"same": "new"}', thinking: "medium",
+      maxOutputTokens: 2_000, tokensIn: 100, tokensOut: 10, prompt: sent!.user, system: readFileSync(GROUP_PROMPT.file, "utf8"),
+    }]);
+    expect(h.kept[0]!.sessions[0]).toEqual({ userId: "user-a", sessionId: "sess-ag1" });
+  });
+
+  it("is kept for an answer that cannot be read, and not for one that is cut", async () => {
+    const h = await oneToAsk(grouping());
+    h.g.answer = (r) => reply(r, "no JSON here");
+    await firstGrouped(h);
+    await h.pass(0);
+    expect(h.kept.map((c) => c.answer)).toEqual(["no JSON here"]);
+    h.g.answer = (r) => reply(r, "half", { stop: "cut" });
+    await h.pass();
+    expect(h.kept).toHaveLength(1);
+    expect(h.asked()).toHaveLength(2);
   });
 });

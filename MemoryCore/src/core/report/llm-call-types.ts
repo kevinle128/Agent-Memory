@@ -96,6 +96,53 @@ export interface LlmCallStatsGroup {
   example_id: string;
 }
 
+/** One session whose text a model call holds. */
+export interface ModelCallSession {
+  userId: string;
+  sessionId: string;
+}
+
+/** What a runner says of one call, when it knows it. */
+export interface ModelCallSent {
+  maxOutputTokens?: number;
+  thinking?: string;
+  /** What the source reported; a count that it did not report is not there. */
+  tokensIn?: number;
+  tokensOut?: number;
+  tokensThinking?: number;
+}
+
+/** One model call that got an answer, kept so that another model can answer the same input. */
+export interface ModelCallRecord extends ModelCallSent {
+  createdAtMs: number;
+  durationMs: number;
+  /** Trace name of the call, or the name of the step for a call without one. */
+  stage: string;
+  model: string;
+  teamId: string;
+  userId: string;
+  system: string;
+  prompt: string;
+  answer: string;
+  /** All sessions whose text the input holds, so that the deletion of one of them reaches the record. */
+  sessions: ModelCallSession[];
+}
+
+export type ModelCallOwner = "team" | "user";
+export type ModelCallDeletion = "session" | ModelCallOwner;
+/** `userId` and `teamId` narrow a session deletion; `create` makes the file when a mark needs one. */
+export interface ModelCallDeletionOptions {
+  userId?: string;
+  teamId?: string;
+  create: boolean;
+}
+export interface ModelCallMark {
+  kind: ModelCallDeletion;
+  id: string;
+  /** The user of a session mark; empty for every user. */
+  userId: string;
+}
+
 /** Optional store capability; a backend without it does not keep the log. */
 export interface LlmCallStore {
   insertLlmCall?(record: LlmCallRecord): Promise<void> | void;
@@ -105,6 +152,16 @@ export interface LlmCallStore {
   statsLlmCalls?(filter: LlmCallStatsFilter): Promise<LlmCallStatsGroup[]> | LlmCallStatsGroup[];
   /** Delete records created before the cut-off time. Returns how many were deleted. */
   pruneLlmCalls?(olderThanMs: number): Promise<number> | number;
+  /** Keep the input and the answer of one call. */
+  keepModelCall?(record: ModelCallRecord): Promise<void> | void;
+  /** Removes the records that name what is deleted; a mark keeps later ones away. */
+  deleteModelCalls?(kind: ModelCallDeletion, ids: string[], options: ModelCallDeletionOptions): Promise<void>;
+  /** Closes the marks of a removal of teams or users: they stay for the removed ids and go for the kept ones. */
+  endModelCallDeletion?(kind: ModelCallOwner, removed: string[], kept: string[], open?: string[]): void;
+  /** Marks whose deletion did not reach its end, except those of a deletion that runs now. */
+  openModelCallMarks?(): ModelCallMark[];
+  /** Whether calls are kept now: not on a nearly full disk. */
+  modelCallState?(): "on" | "stopped_low_disk";
 }
 
 /** Cut text to a byte budget without splitting a UTF-8 character. */

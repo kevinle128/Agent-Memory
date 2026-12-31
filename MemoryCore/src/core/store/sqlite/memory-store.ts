@@ -69,6 +69,7 @@ import type { SessionsWithoutSceneRun } from "../types.js";
 import { DEFAULT_ISOLATION_ID, L0_SESSION_PREVIEW_CHARS, rowMatchesIsolation } from "../types.js";
 import { buildIsolationWhere } from "../isolation.js";
 import { SKILLS_DDL, SKILL_FTS_DDL } from "../../skill/skill-store-ddl.js";
+import { ModelCallFile, MODEL_CALLS_FILE } from "../../report/model-call-store.js";
 import type { Logger } from "../../types.js";
 import type {
   MemoryPromptListFilter,
@@ -89,6 +90,11 @@ import {
 import type {
   LlmCallListFilter,
   LlmCallRecord,
+  ModelCallDeletion,
+  ModelCallDeletionOptions,
+  ModelCallMark,
+  ModelCallOwner,
+  ModelCallRecord,
   LlmCallStatsFilter,
   LlmCallStatsGroup,
 } from "../../report/llm-call-types.js";
@@ -416,6 +422,7 @@ export class VectorStore implements IMemoryStore {
   constructor(dbPath: string, dimensions: number, logger?: Logger) {
     this.dimensions = dimensions;
     this.logger = logger;
+    this.modelCalls = new ModelCallFile(dbPath === ":memory:" ? dbPath : path.join(path.dirname(dbPath), MODEL_CALLS_FILE), logger);
 
     // Ensure parent directory exists (for non-default instance paths)
     const dbDir = path.dirname(dbPath);
@@ -4307,6 +4314,28 @@ export class VectorStore implements IMemoryStore {
   // LLM call log
   // ─────────────────────────────────────────────────────────
 
+  private readonly modelCalls: ModelCallFile;
+
+  keepModelCall(record: ModelCallRecord): void {
+    this.modelCalls.keep(record);
+  }
+
+  deleteModelCalls(kind: ModelCallDeletion, ids: string[], options: ModelCallDeletionOptions): Promise<void> {
+    return this.modelCalls.delete(kind, ids, options);
+  }
+
+  endModelCallDeletion(kind: ModelCallOwner, removed: string[], kept: string[], open?: string[]): void {
+    this.modelCalls.end(kind, removed, kept, open);
+  }
+
+  modelCallState(): "on" | "stopped_low_disk" {
+    return this.modelCalls.state();
+  }
+
+  openModelCallMarks(): ModelCallMark[] {
+    return this.modelCalls.openMarks();
+  }
+
   insertLlmCall(r: LlmCallRecord): void {
     this.db.prepare(`
       INSERT INTO llm_calls
@@ -4617,6 +4646,7 @@ export class VectorStore implements IMemoryStore {
     this.closed = true;
     // Every write checks this: one that comes after the close is skipped instead of reaching the closed file.
     this.degraded = true;
+    this.modelCalls.close();
     try {
       this.db.close();
     } catch (err) {

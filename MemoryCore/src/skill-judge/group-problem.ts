@@ -4,6 +4,7 @@
  */
 
 import { readFileSync } from "node:fs";
+import type { ModelCallRecord } from "../core/report/llm-call-types.js";
 import type { DeviceCaptureStore } from "../device-capture/store.js";
 import { failureReason, pause } from "../skill-suggestions/model.js";
 import { MAX_TRIES, SkillSuggestionStore } from "../skill-suggestions/store.js";
@@ -31,6 +32,8 @@ export interface SkillGroupDeps {
   fetch?: SubscriptionFetch;
   now: () => number;
   log: { info(message: string): void; warn(message: string): void };
+  /** Takes the input and the answer of a call that got one. It returns at once and does not throw. */
+  keep?: (call: ModelCallRecord) => void;
 }
 
 export function groupProblem(deps: SkillGroupDeps): (link: LinkRow, runtime: JudgeRuntime, current: () => boolean) => Promise<void> {
@@ -78,13 +81,22 @@ export function groupProblem(deps: SkillGroupDeps): (link: LinkRow, runtime: Jud
     const by = { sourceName: source.source_name, model, promptVersion: GROUP_PROMPT.version };
     if (!links.claim(link.id, by, now())) return;
     const system = readFileSync(GROUP_PROMPT.file, "utf8");
+    const user = groupInput(problem, known);
     const started = now();
     let out: SourceAnswer | SourceCallError;
     try {
-      out = await callSource({ source, model, level, system, user: groupInput(problem, known), maxOutputTokens: MAX_OUTPUT_TOKENS }, deps.fetch);
+      out = await callSource({ source, model, level, system, user, maxOutputTokens: MAX_OUTPUT_TOKENS }, deps.fetch);
     } catch (e) {
       if (!(e instanceof SourceCallError)) throw e;
       out = e;
+    }
+    if (!(out instanceof SourceCallError)) {
+      deps.keep?.({
+        createdAtMs: started, durationMs: now() - started, stage: "skill_group", model, teamId: link.teamId, userId: link.userId,
+        system, prompt: user, answer: out.text, maxOutputTokens: MAX_OUTPUT_TOKENS, thinking: level,
+        tokensIn: out.tokens.in, tokensOut: out.tokens.out, tokensThinking: out.tokens.thinking,
+        sessions: [link, ...known].map(({ userId, sessionId }) => ({ userId, sessionId })),
+      });
     }
     // A cut answer is a fault with counts: it is paid for.
     const counts = Object.entries(out.tokens ?? {}).map(([name, count]) => ` tokens_${name}=${count}`).join("");

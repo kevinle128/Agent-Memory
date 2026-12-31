@@ -56,6 +56,9 @@ import type {
   GatewayErrorResponse,
 } from "./types.js";
 import type { Logger } from "../core/types.js";
+import { keepModelCall, waitForModelCalls, wantsModelCall, warnUnknownModelCallStages } from "../core/report/llm-call-recorder.js";
+import { modelCallEraser, settleModelCallMarks } from "../core/report/model-call-store.js";
+import type { ModelCallRecord } from "../core/report/llm-call-types.js";
 import { InstanceConfigProvider } from "../core/instance-config-provider.js";
 import type { VdbConfig, MongoConfig } from "../core/instance-config-provider.js";
 import { wrapWithTrace } from "../core/report/trace-middleware.js";
@@ -465,6 +468,8 @@ export class TdaiGateway {
   private readonly activeResponses = new Set<http.ServerResponse>();
   /** Set when a stop closes the stores: nothing opens a store after that. */
   private storesClosed = false;
+  /** Finish the removals that a stop or a fault left open: one for each served instance, and one for each failed removal. */
+  private readonly modelCallPasses = new Map<string | symbol, { stop: () => void }>();
   private readonly metadataServiceByInstance = new Map<string, MetadataService>();
 
   // ── Skill conversation-add (§21): per-instance handler cache ──
@@ -682,14 +687,42 @@ export class TdaiGateway {
         });
       });
 
+      // A tcvdb or MongoDB store keeps no model calls.
+      if (this.storePool?.mode !== "tcvdb" && this.storePool?.mode !== "mongodb") {
+        rawSvc.setModelCallEraser(modelCallEraser({
+          getStore: () => this.resolveMemoryStoreForInstance(instanceId),
+          create: this.config.memory.llmCallLog.keepTextStages.length > 0,
+          logger: this.logger,
+          settle: () => this.settleModelCalls(instanceId, Symbol()),
+        }));
+      }
+
       svc = wrapApiServiceForTrace(rawSvc);
       this.metadataServiceByInstance.set(instanceId, svc);
+      this.settleModelCalls(instanceId);
       // An instance gets its pool timers when Core first serves it. Detached: the startup pass
       // calls the provider and must not delay this request.
       void this.subscriptionPoolScheduler?.registerInstance(instanceId);
       this.webhookDeliveryWorker?.registerInstance(instanceId);
     }
     return svc;
+  }
+
+  /** Runs in the background and holds back nothing. */
+  private settleModelCalls(instanceId: string, key: string | symbol = instanceId): void {
+    if (this.stopPromise || this.modelCallPasses.has(key)) return;
+    if (this.storePool?.mode === "tcvdb" || this.storePool?.mode === "mongodb") return;
+    const pass = settleModelCallMarks({
+      getStore: () => this.resolveMemoryStoreForInstance(instanceId),
+      exists: async (kind, id) => {
+        const service = await this.ensureMetadataService(instanceId);
+        return !!(await (kind === "team" ? service.getTeamById(id) : service.getUserById(id)));
+      },
+      logger: this.logger,
+    });
+    this.modelCallPasses.set(key, pass);
+    // The pass of the start stays, so that an instance gets only one; each failed removal would add to the map for ever.
+    if (key !== instanceId) void pass.done.then(() => this.modelCallPasses.delete(key));
   }
 
   /**
@@ -936,6 +969,9 @@ export class TdaiGateway {
     this.startSubscriptionPoolForLocalInstance();
     await this.startDeviceLoginsIfEnabled();
     step("device-logins");
+
+    warnUnknownModelCallStages(this.config.memory.llmCallLog, this.logger);
+    if (this.config.deployMode !== "service" || this.config.instanceId) this.settleModelCalls(this.config.instanceId ?? "default");
   }
 
   private createServer(): void {
@@ -1125,9 +1161,10 @@ export class TdaiGateway {
     capture.startRetention();
     this.deviceCapture = capture;
     const suggestions = new SkillSuggestionStore(store.connection());
+    const callLog = { config: this.config.memory.llmCallLog, getStore: l0Store, getInstanceId: () => instanceId, logger: this.logger };
+    const keep = (call: ModelCallRecord) => keepModelCall(callLog, call);
     /** The model of a saved setting as the search calls it; without a setting, one that waits. */
     const searchModel = (setting: Awaited<ReturnType<MetadataService["skillModelRuntime"]>>) => {
-      const callLog = { config: this.config.memory.llmCallLog, getStore: l0Store, getInstanceId: () => instanceId, logger: this.logger };
       return {
         llm: setting ? sourceRunner(setting, { info: (m) => this.logger.info(m) }, callLog, this.config.memory.llm.timeoutMs) : undefined,
         provider: setting?.source.source_provider ?? "model",
@@ -1187,6 +1224,7 @@ export class TdaiGateway {
       rowsForTurn: (turn: Parameters<typeof capture.rowsForTurn>[0]) => capture.rowsForTurn(turn),
       now: Date.now,
       log: this.logger,
+      keep,
     };
     this.skillJudge = startSkillJudge(this.skillSuggestions !== null, {
       ...judge,
@@ -1206,6 +1244,7 @@ export class TdaiGateway {
       },
       now: Date.now,
       log: this.logger,
+      keep,
     };
     this.skillGroup = startSkillGroup(this.skillJudge !== null, {
       ...group,
@@ -1339,6 +1378,7 @@ export class TdaiGateway {
       this.logger.warn(`stop cut=${name} ms=${Math.round(performance.now() - from)}`);
     };
 
+    for (const pass of this.modelCallPasses.values()) pass.stop();
     for (const res of this.activeResponses) if (!res.headersSent) res.shouldKeepAlive = false;
     // No one will open the data for what is held.
     this.waitingRoom.refuseAll();
@@ -1393,6 +1433,10 @@ export class TdaiGateway {
     this.skillWorkerPool = null;
     this.conversationAddByInstance.clear();
     step("workers");
+
+    // A record is written after its answer went back, so the stores stay open for those that are left.
+    const unwritten = await waitForModelCalls(Math.max(0, Math.min(STOP_WORKER_MS, deadline - performance.now())));
+    if (unwritten > 0) this.logger.warn(`stop cut=model-calls left=${unwritten}`);
 
     // What was cut may still wake up: from here on its writes are refused, so its progress does not move and it runs again.
     if (cut) {
@@ -1598,6 +1642,7 @@ export class TdaiGateway {
         // 并绑定到 agent。首次写入触发 create + bind；后续同 (team, agent) 走
         // MetadataService 的进程内 LRU 短路。
         getMetadataService: (instanceId) => this.ensureMetadataService(instanceId),
+        keepsModelCalls: this.config.memory.llmCallLog.keepTextStages.length > 0,
       };
 
       // Skill module deps — composed alongside V2RouterDeps so v2-router.ts
@@ -2102,6 +2147,16 @@ export class TdaiGateway {
     }
   }
 
+  private modelCallState(): "off" | "on" | "stopped_low_disk" {
+    const config = this.config.memory.llmCallLog;
+    if (!config.keepTextStages.some((stage) => wantsModelCall(config, stage))) return "off";
+    try {
+      return this.core.getVectorStore()?.modelCallState?.() ?? "off";
+    } catch {
+      return "off"; // The free space could not be read, so nothing is kept either.
+    }
+  }
+
   private handleHealth(res: http.ServerResponse): void {
     const response: HealthResponse = {
       status: this.core.getVectorStore() ? "ok" : "degraded",
@@ -2120,6 +2175,7 @@ export class TdaiGateway {
         timerScanner: this.timerScanner?.getMetrics() ?? null,
         pipelineWorker: this.pipelineWorker?.getMetrics() ?? null,
         stateBackend: this.stateBackend ? "connected" : "none",
+        modelCalls: this.modelCallState(),
       },
     };
     sendJson(res, 200, response);

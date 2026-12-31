@@ -99,6 +99,7 @@ import {
   type AgentData,
   type TaskData,
 } from "./v2-schemas.js";
+import { DEFAULT_ISOLATION_ID } from "../core/store/types.js";
 import { stripSceneNavigation } from "../core/scene/scene-navigation.js";
 import { buildProfileIsolationScope, buildProfileStableId, DEFAULT_PROFILE_SCOPE } from "../core/profile/profile-scope.js";
 
@@ -235,6 +236,8 @@ export interface V2RouterDeps {
   /** Get the default StorageAdapter (standalone fallback). */
   getStorage: () => StorageAdapter | undefined;
   logger: Logger;
+  /** A list of stages to keep is set, so a deletion makes its mark even before the first record. */
+  keepsModelCalls?: boolean;
 
   /**
    * Deploy mode of the gateway. Controls behaviors that diverge between
@@ -1093,6 +1096,14 @@ async function handleConversationDelete(body: unknown, auth: V2AuthContext, requ
   // message_ids 与 session_ids 可同时给出；两条路径都跑，用 id 集合去重避免
   // 同一条消息被session 路径重复计数。
   const deletedRecordIds = new Set<string>();
+
+  // Before the messages: the mark must be there before anything goes. A request without a user means every user.
+  if (session_ids.length > 0) {
+    const named = iso?.userId !== DEFAULT_ISOLATION_ID && iso?.userId !== deps.isolationConfig?.legacyPlaceholder;
+    await store.deleteModelCalls?.("session", session_ids, {
+      userId: named ? iso?.userId : undefined, teamId: iso?.teamId, create: deps.keepsModelCalls === true,
+    });
+  }
 
   for (const id of message_ids) {
     const ok = await store.deleteL0(id, scope);

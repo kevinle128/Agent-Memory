@@ -60,8 +60,8 @@ async function usesOfSkill({ capture, resolve }: SkillReads, teamId: string, nam
   return out;
 }
 
-/** The known problems of a skill for the input of a call: one text for each group, that of its oldest use. */
-export async function knownProblems(reads: SkillReads, teamId: string, name: string, skill: object): Promise<(Problem & { groupId: number })[]> {
+/** The known problems of a skill for the input of a call: one text for each group, that of its oldest use, with whose session it is. */
+export async function knownProblems(reads: SkillReads, teamId: string, name: string, skill: object): Promise<(Problem & { groupId: number; userId: string; sessionId: string })[]> {
   const uses = await usesOfSkill(reads, teamId, name, skill, (row) => row.groupId !== null && row.problemText !== null);
   const groups = new Map<number, { first: SkillUse; newest: number }>();
   for (const use of uses) {
@@ -72,7 +72,7 @@ export async function knownProblems(reads: SkillReads, teamId: string, name: str
   return [...groups]
     .sort(([a, x], [b, y]) => y.newest - x.newest || b - a)
     .slice(0, MAX_GROUPS)
-    .map(([groupId, { first }]) => ({ groupId, step: (JSON.parse(first.problemStep!) as { line: string }).line, text: first.problemText! }));
+    .map(([groupId, { first }]) => ({ groupId, step: (JSON.parse(first.problemStep!) as { line: string }).line, text: first.problemText!, userId: first.userId, sessionId: first.sessionId }));
 }
 
 /** For each group and known version of a stored skill: how many sessions and uses had the problem, of how many judged uses. */

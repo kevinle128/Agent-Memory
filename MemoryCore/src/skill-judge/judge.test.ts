@@ -1,5 +1,8 @@
 /** What the judge stores for a use, when it calls, and when a use waits. */
 import { describe, expect, it } from "vitest";
+import { DEFAULT_LLM_CALL_LOG_CONFIG, keepModelCall, modelCallsWritten } from "../core/report/llm-call-recorder.js";
+import type { ModelCallRecord } from "../core/report/llm-call-types.js";
+import { skillJudge, type SkillJudgeDeps } from "./judge.js";
 import { ACTIVE_PROMPT } from "./prompt.js";
 import { bodyText, failed, judgement, judging, oneTask, oneUse, read, reply, skillCall, teamLangfuse, RUNTIME, type Answering } from "./test-support.js";
 import { SkillJudgeWorker } from "./worker.js";
@@ -365,4 +368,59 @@ it("does not send a use while the source refuses it for the text of its quota", 
   await h.pass(0);
   await h.pass(MINUTE);
   expect(h.source.requests).toHaveLength(1);
+});
+
+describe("the kept input of a call of the judge", () => {
+  /** The judge of this capture with a place that takes what it keeps. */
+  async function kept(answering: Answering) {
+    const h = judging();
+    h.source.answering = answering;
+    const calls: ModelCallRecord[] = [];
+    const worker = new SkillJudgeWorker({ ...h.options(), judge: skillJudge({ ...(h.options() as unknown as SkillJudgeDeps), keep: (call) => calls.push(call) }) });
+    await oneUse(h);
+    h.clock.now += 60 * MINUTE;
+    await worker.runDue();
+    return { h, calls };
+  }
+
+  it("is what the source got and what it answered, with the team, the user and the session", async () => {
+    const answer = judgement();
+    const { h, calls } = await kept((r) => reply(r, r.test ? "OK" : answer));
+    const [sent] = h.source.asked();
+    expect(calls).toMatchObject([{
+      stage: "skill_judge", model: "model-a", teamId: "team-1", userId: "user-a", answer, thinking: "medium", maxOutputTokens: 16_000,
+      tokensIn: 100, tokensOut: 10, sessions: [{ userId: "user-a", sessionId: "sess-ag1" }],
+    }]);
+    expect(calls[0]!.system).toBe(readFileSync(ACTIVE_PROMPT.file, "utf8"));
+    expect(calls[0]!.prompt).toBe(sent!.user);
+  });
+
+  it("is kept also for an answer that the step cannot read", async () => {
+    const { calls, h } = await kept((r) => reply(r, "no JSON here"));
+    expect(h.rows()[0]!.status).not.toBe("judged");
+    expect(calls.map((c) => c.answer)).toEqual(["no JSON here"]);
+  });
+
+  it("leaves the row of the use as it is without it, when the store of the kept calls throws", async () => {
+    const h = judging();
+    const config = { ...DEFAULT_LLM_CALL_LOG_CONFIG, keepTextStages: ["skill_judge"] };
+    const callLog = { config, getStore: () => { throw new Error("broken"); }, getInstanceId: () => "inst-1", logger: { warn: () => {} } };
+    const worker = new SkillJudgeWorker({ ...h.options(), judge: skillJudge({ ...(h.options() as unknown as SkillJudgeDeps), keep: (call) => keepModelCall(callLog, call) }) });
+    await oneUse(h);
+    h.clock.now += 60 * MINUTE;
+    await worker.runDue();
+    await modelCallsWritten();
+    expect(h.rows()[0]).toMatchObject({ status: "judged", tries: 0, reason: "" });
+  });
+
+  it.each([
+    ["is cut", (r: Parameters<Answering>[0]) => reply(r, "half", { stop: "cut" })],
+    ["is refused", (r: Parameters<Answering>[0]) => reply(r, "no", { stop: "refusal" })],
+    ["is empty", (r: Parameters<Answering>[0]) => reply(r, "")],
+    ["cannot be parsed", () => new Response("<html>")],
+  ] as [string, Answering][])("is not kept when the reply %s", async (_name, answering) => {
+    const { calls, h } = await kept(answering);
+    expect(h.source.asked()).toHaveLength(1);
+    expect(calls).toEqual([]);
+  });
 });

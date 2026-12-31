@@ -6,6 +6,16 @@ server:
 data:
   baseDir: /data/tdai-memory
 memory:
+  # Kept with secrets masked, to test other models later: "Kept model calls" in MemoryCore/README.md.
+  llmCallLog:
+    keepTextStages:
+      - skill-suggestion-split
+      - skill-suggestion-work-kind
+      - skill-suggestion-summary
+      - skill-suggestion-pair
+      - skill-suggestion-name
+      - skill_judge
+      - skill_group
   # LLM call log: every failed LLM call of every stage (and every scope-judge call) is
   # stored with its error kind, HTTP status, provider error code and a redacted body excerpt.
   # One switch for all of it; the environment variable TDAI_LLM_CALL_LOG_ENABLED overrides it.

@@ -448,6 +448,10 @@ export class StandaloneLLMRunner implements LLMRunner {
       }
 
       settleProviderCall(this.config.baseUrl, this.model, { ok: true });
+      params.llmCall?.sent?.({
+        maxOutputTokens: maxTokens, tokensIn: usage?.inputTokens, tokensOut: usage?.outputTokens,
+        tokensThinking: usage?.outputTokenDetails?.reasoningTokens,
+      });
 
       // Metric
       if (params.instanceId) {

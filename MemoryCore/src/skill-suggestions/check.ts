@@ -5,7 +5,7 @@
 
 import { createHash } from "node:crypto";
 import type { CatalogEntry } from "./catalog.js";
-import { sides } from "./compare.js";
+import { sessionsOf, sides } from "./compare.js";
 import type { Judge } from "./judge.js";
 import { ask, CallError, jsonObject, WaitError, type Model } from "./model.js";
 import { internalNames } from "./names.js";
@@ -42,8 +42,9 @@ export interface GroupName {
 }
 
 async function nameGroup(model: Model, listing: string, members: readonly TaskRef[]): Promise<GroupName> {
-  const groups = JSON.stringify([{ id: 0, tasks: members.slice(0, 5).map((m) => m.summary) }]);
-  const answer = await ask(model, "name", { systemPrompt: NAME_PROMPT, prompt: `<catalog>\n${listing}\n</catalog>\n<groups>\n${groups}\n</groups>` });
+  const shown = members.slice(0, 5);
+  const groups = JSON.stringify([{ id: 0, tasks: shown.map((m) => m.summary) }]);
+  const answer = await ask(model, "name", { systemPrompt: NAME_PROMPT, prompt: `<catalog>\n${listing}\n</catalog>\n<groups>\n${groups}\n</groups>`, sessions: sessionsOf(shown) });
   let row: Record<string, unknown> | undefined;
   try {
     row = (jsonObject(answer).groups as Record<string, unknown>[] | undefined)?.[0];
@@ -81,7 +82,7 @@ export async function checkGroup(deps: CheckDeps, groupId: string, teamId: strin
     ...members.map((m, n) => ({ id: `task_${n}`, instructions: TASK_QUESTION(n), evidence: { ...evidence, task_id: m.taskId } })),
     ...(sendable ? [{ id: "skill", instructions: SKILL_QUESTION(skill.name), evidence }] : []),
   ];
-  const { probabilities: answers, model, guideMin } = await deps.judge("skill-suggestion-group/v1", { tasks: members.map((m, index) => ({ index, ...sides(m) })) }, questions);
+  const { probabilities: answers, model, guideMin } = await deps.judge("skill-suggestion-group/v1", { tasks: members.map((m, index) => ({ index, ...sides(m) })) }, questions, sessionsOf(members));
   if (!current()) return;
 
   const guide = answers[0]!;

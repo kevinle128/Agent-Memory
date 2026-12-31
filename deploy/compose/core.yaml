@@ -15,6 +15,7 @@ memory:
   #   retentionDays: 30
   #   bodyExcerptBytes: 1024
   #   recordSuccessStages: []     # stages whose successful calls are stored too
+  #   keepTextStages: []          # stages whose input and answer are kept; see MemoryCore/README.md
   # Team work-memory prompts for L1-L3 (facts, tasks, methods, artifacts) instead of
   # personal-assistant prompts. L2/L3 are shared by every user of an agent in a team.
   promptMode: code
