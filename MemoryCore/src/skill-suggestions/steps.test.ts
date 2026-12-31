@@ -50,6 +50,18 @@ describe("the first three steps", () => {
     expect(step(summarized!, 3).promptVersion).not.toBe(step(summarized!, 1).promptVersion);
   });
 
+  it("does not split a done session again when the text of its lines changes", async () => {
+    const h = running();
+    await h.turns([["what changed?", 1]]);
+    await h.due();
+    // A digest of another form of the lines, as a Core that wrote the lines differently left it.
+    h.store.connection().prepare("UPDATE skill_suggestion_work SET digest = 'other form'").run();
+    h.clock.now += 24 * 60 * 60_000;
+    await h.due();
+    expect(h.model.of("split")).toHaveLength(1);
+    expect(h.state("sess-ag1")).toMatchObject({ status: "done" });
+  });
+
   it("asks again with the errors of a split that fails its checks, and keeps the best answer", async () => {
     const model = scripted({ split: (p, nth) => splitByQuestion(p.prompt, { work_kind: nth < 3 ? "too short" : "Fix: it; most effort: it" }) });
     const h = running(model);

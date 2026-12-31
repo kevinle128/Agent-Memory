@@ -1,7 +1,7 @@
 /**
  * The judgements of skill uses, in a table of their own in the capture database, on the connection of the capture store.
  * A row is one state of one use: the load that shows it, the task that holds it, and the digest of that task. A replaced row
- * is history: nothing reads its answer again. No method awaits and none opens a transaction.
+ * is history: nothing reads its answer again. No method awaits. Only `judgeAgain` opens a transaction.
  */
 
 import type { DatabaseSync } from "node:sqlite";
@@ -85,6 +85,31 @@ export function storeUses(db: DatabaseSync, owner: UseOwner, uses: readonly (New
     if (on) add.run(owner.teamId, owner.userId, owner.sessionId, use.deviceId, use.streamId, use.turnId, use.itemKey, use.taskId, use.digest, at);
   }
   for (const gone of rows.values()) replace.run(at, gone.id);
+}
+
+/** The version whose judgements read the text of other skills and saw no command of a Codex session. */
+export const FAULTY_VERSION = "6d16cc915bd3";
+
+/** Each live judgement of the faulty version becomes history, and a new row of the same use waits for the judge. */
+function judgeAgain(db: DatabaseSync, at: number): void {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const old = db.prepare(`SELECT id, task_id FROM ${TABLE} WHERE status = 'judged' AND replaced_at IS NULL AND prompt_version = ?`).all(FAULTY_VERSION) as { id: number; task_id: string | null }[];
+    // The new row is added while the old one still names the task, and after the old one left the index of the live rows.
+    const replace = db.prepare(`UPDATE ${TABLE} SET replaced_at = ? WHERE id = ?`);
+    const add = db.prepare(`INSERT INTO ${TABLE} (team_id, user_id, session_id, ${LOAD}, task_id, digest, next_at)
+      SELECT team_id, user_id, session_id, ${LOAD}, task_id, digest, ? FROM ${TABLE} WHERE id = ?`);
+    const leave = db.prepare(`UPDATE ${TABLE} SET task_id = NULL WHERE id = ?`);
+    for (const row of old) {
+      replace.run(at, row.id);
+      if (row.task_id !== null) add.run(at, row.id);
+      leave.run(row.id);
+    }
+    db.exec("COMMIT");
+  } catch (e) {
+    db.exec("ROLLBACK");
+    throw e;
+  }
 }
 
 /** A cited item of an answer as it is stored: its key, and the turn that holds it. */
@@ -213,8 +238,9 @@ export class JudgeStore {
     return r?.task_id ?? null;
   }
 
-  /** A row that a stop of Core left in a call counts one try. */
+  /** The work of a start: the old judgements wait again, and a row that a stop of Core left in a call counts one try. */
   recover(now: number): void {
+    judgeAgain(this.db, now);
     const rows = this.db.prepare(`SELECT ${USE_ROW} FROM ${TABLE} WHERE status = 'waiting' AND replaced_at IS NULL AND asked_at IS NOT NULL`).all() as unknown as UseRow[];
     for (const row of rows) this.tried(row, "core_stopped", now);
   }

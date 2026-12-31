@@ -37,7 +37,11 @@ const CONTEXT_BLOCKS = [
 const DELEGATE_TOOLS = new Set(["create_agent", "send_agent_prompt", "mcp__paseo__create_agent", "mcp__paseo__send_agent_prompt"]);
 const SUBAGENT_TOOLS = new Set(["Agent", "SendMessage", "Task", "TaskCreate", "TaskUpdate"]);
 /** The argument of a tool call that says what it does. The last is the command of Antigravity. */
-const ARG_KEYS = ["title", "description", "command", "file_path", "pattern", "skill", "prompt", "message", "query", "CommandLine"];
+const ARG_KEYS = ["title", "description", "command", "cmd", "file_path", "pattern", "skill", "prompt", "message", "query", "CommandLine"];
+/** How the JavaScript of the Codex `exec` tool starts before the name of the tool that it calls. */
+const SCRIPT_START = /^\s*(?:(?:const|let|var)\s+\w+\s*=\s*|text\(\(?)?(?:await\s+)?tools\./;
+/** A flag whose name says that its value is a secret, and that value, also in quotes or in the escaped quotes of a script. */
+const SECRET_FLAG = /((?<![\w-])--?[\w-]*(?:password|passwd|passphrase|token|secret|api-key|access-key)[\w-]*(?:=|\s+))(?!--)(\\"[^"\\]*\\"|\\'[^'\\]*\\'|"[^"]*"|'[^']*'|[^\s"'`;|&)}\]]+)/gi;
 
 export function short(value: unknown, limit: number): string {
   const text = (typeof value === "string" ? value : value ? JSON.stringify(value) : "").replace(/\s+/g, " ").trim();
@@ -46,19 +50,26 @@ export function short(value: unknown, limit: number): string {
   return chars.length <= limit ? text : `${chars.slice(0, limit).join("")}…(+${chars.length - limit})`;
 }
 
+/** Secrets go before the cut: half a secret fits no pattern. */
+function shortArg(value: unknown): string {
+  const text = typeof value === "string" ? value : value ? JSON.stringify(value) : "";
+  return short(redactSecrets(text.replace(SECRET_FLAG, "$1[redacted]")), 180);
+}
+
 function argSummary(args: unknown): string {
   let raw: unknown = args ?? {};
   if (typeof raw === "string") {
     try {
       raw = JSON.parse(raw) as unknown;
     } catch {
-      raw = { text: raw };
+      // Arguments that are a plain text are a script or a patch: the text says what the call does.
+      return shortArg((raw as string).replace(SCRIPT_START, ""));
     }
   }
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return short(raw, 180);
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return shortArg(raw);
   const fields = raw as Record<string, unknown>;
   const key = ARG_KEYS.find((k) => fields[k]);
-  return key ? short(fields[key], 180) : "";
+  return key ? shortArg(fields[key]) : "";
 }
 
 /** The messages, reasoning and tool calls of a history, in order. An item with no text of its own is left out. */

@@ -66,6 +66,9 @@ export function skillBodyText(part: string): string {
 
 type Found = Omit<SkillLoad, "edited">;
 
+/** True when `called` names the skill of `folder`. A plugin skill is called as `plugin:skill`; its folder is `skill`, and some are named `plugin-skill`. */
+const sameName = (called: string, folder: string) => called === folder || called.split(":").at(-1) === folder || called.replaceAll(":", "-") === folder;
+
 const SKILL_FILE = /(^|[\\/])SKILL\.md$/;
 const isSkillFile = (p: string) => SKILL_FILE.test(p) && !/[*?]/.test(p);
 const folderOf = (skillFile: string) => skillFile.split(/[\\/]+/).at(-2) ?? "";
@@ -101,9 +104,7 @@ function claudeLoads(items: TimelineItem[], bodies: SkillBodyPart[]): Found[] {
     if (!dir) continue;
     const path = `${dir}/SKILL.md`;
     const name = folderOf(path);
-    // A plugin skill is called as `plugin:skill`; its folder is `skill`, and some are named `plugin-skill`.
-    const sameName = (called: string) => called === name || called.split(":").at(-1) === name || called.replaceAll(":", "-") === name;
-    const call = skillCalls.findLast((c) => !linked.has(c) && part.resultIds.includes(c.call_id) && sameName(str(asRecord(c.args).skill)));
+    const call = skillCalls.findLast((c) => !linked.has(c) && part.resultIds.includes(c.call_id) && sameName(str(asRecord(c.args).skill), name));
     let itemKey = call?.id;
     if (call) linked.add(call);
     else {
@@ -325,6 +326,80 @@ function isWholeFile(args: unknown): boolean {
   return /^\s*cat\s+("[^"]*"|'[^']*'|[^\s;|&<>'"]+)\s*$/.test(command ?? "");
 }
 
+// ── the own text of one skill in a shell output ──────────────────────────────────────────────────
+
+/** `nl` and `cat -n` number the lines; the numbers are not part of the file. */
+const withoutLineNumbers = (output: string) => output.replace(/^ *\d+\t/gm, "");
+
+/** The value of a front matter `name:` line, without its quotes. */
+const nameValue = (written: string) => written.trim().replace(/^(["'])(.*)\1$/, "$2").trim();
+
+interface FrontMatter {
+  /** The line of its opening `---`, and the column there: the last line of the file before can stand in front of it. */
+  line: number;
+  column: number;
+  name: string;
+}
+
+function frontMatters(lines: readonly string[]): FrontMatter[] {
+  const found: FrontMatter[] = [];
+  let open: { line: number; column: number; name?: string } | undefined;
+  lines.forEach((raw, line) => {
+    const text = raw.trimEnd();
+    // The `---` that closes one can open the next: a rule and a `name:` line in a skill look like a front matter.
+    if (text === "---" && open?.name !== undefined) found.push({ line: open.line, column: open.column, name: open.name });
+    if (text.endsWith("---")) open = { line, column: text.length - 3 };
+    else if (open && open.name === undefined) {
+      const value = /^name[ \t]*:(.*)$/.exec(text)?.[1];
+      if (value !== undefined) open.name = nameValue(value);
+    }
+  });
+  return found;
+}
+
+const CUT_MARK = /…\s*\d+ tokens truncated\s*…|\[\d+ (?:characters|lines) truncated\]/;
+/** What a shell or a print program writes when it printed no file. */
+const READ_ERROR = /^[^\s:]+:.*(?:not found|no such file or directory|permission denied|is a directory|no matches found)\b/i;
+
+/**
+ * The text of one skill in the output of a shell call, not trimmed, or "". It takes off itself the header that the tool
+ * adds and the line numbers. `names` holds the names of all loads of the same call, the load among them. When several
+ * skills were read and the part of this one is not clear, it gives "" and does not guess.
+ *
+ * shortcut: the output of a later command stays behind the last skill.
+ * shortcut: when the text of one skill is lost and another skill shows an example with its name, the example is taken for it.
+ */
+export function ownSkillText(tool: string, result: string, load: Pick<SkillLoad, "name">, names: readonly string[]): string {
+  const output = withoutLineNumbers(tool === "Bash" ? claudeOutputText(result) : codexOutputText(result));
+  const lines = output.split("\n");
+  const fronts = frontMatters(lines);
+  const own = fronts.find((f) => sameName(f.name, load.name));
+
+  if (names.length <= 1) {
+    const first = own ?? fronts[0];
+    if (first) return [lines[first.line]!.slice(first.column), ...lines.slice(first.line + 1)].join("\n");
+    return lines.every((l) => !l.trim() || READ_ERROR.test(l)) ? "" : output;
+  }
+
+  // One of two front matters that fit a name can be an example inside another skill: nothing in the output says which.
+  const unclear = new Set(names).size < names.length || names.some((n) => fronts.filter((f) => sameName(f.name, n)).length > 1);
+  if (unclear || !own) return "";
+  const next = fronts.find((f) => f.line > own.line && names.some((n) => sameName(f.name, n)));
+  const part = lines.slice(own.line, next?.line);
+  // What stands before the next opening `---` is of this file: its last line, or the line break that ends it.
+  if (next) part.push(lines[next.line]!.slice(0, next.column));
+  part[0] = part[0]!.slice(own.column);
+  const whole = part.join("\n");
+  const cut = CUT_MARK.exec(whole);
+  if (cut) return whole.slice(0, cut.index);
+  if (!next) return whole;
+  // The lines that announce the next file are not of this one: `===== x/skill/SKILL.md`, or the count of `wc -c`.
+  const folder = `${names.find((n) => sameName(next.name, n))}/SKILL.md`;
+  let end = part.length;
+  while (end > 0 && (!part[end - 1]!.trim() || part[end - 1]!.includes(folder))) end--;
+  return end === part.length ? whole : `${part.slice(0, end).join("\n")}\n`;
+}
+
 /** A folder or a front matter value that names no skill: nothing, a drive, a YAML block sign, or a variable. */
 const NO_NAME = /^(\.{0,2}|~|[A-Za-z]:|[|>].*)$|\$|%\w+%/;
 
@@ -333,12 +408,11 @@ const NO_NAME = /^(\.{0,2}|~|[A-Za-z]:|[|>].*)$|\$|%\w+%/;
  * of the front matter of a second file, so the output then names no skill.
  */
 function frontMatterName(output: string): string {
-  // The line numbers of `nl` or `cat -n` are not part of the file.
-  const text = output.replace(/^ *\d+\t/gm, "");
+  const text = withoutLineNumbers(output);
   const front = /^---\r?\n([\s\S]*?)\n---\r?(\n|$)/.exec(text)?.[1];
   if (!front || text.match(/^name[ \t]*:/gm)?.length !== 1) return "";
   const value = /^name[ \t]*:(.*)$/m.exec(front)?.[1]?.trim() ?? "";
-  const name = value.replace(/^(["'])(.*)\1$/, "$2").trim();
+  const name = nameValue(value);
   return NO_NAME.test(name) ? "" : name;
 }
 

@@ -4,11 +4,13 @@ import { DEFAULT_LLM_CALL_LOG_CONFIG, keepModelCall, modelCallsWritten } from ".
 import type { ModelCallRecord } from "../core/report/llm-call-types.js";
 import { skillJudge, type SkillJudgeDeps } from "./judge.js";
 import { ACTIVE_PROMPT } from "./prompt.js";
+import { FAULTY_VERSION } from "./store.js";
 import { bodyText, failed, judgement, judging, oneTask, oneUse, read, reply, skillCall, teamLangfuse, RUNTIME, type Answering } from "./test-support.js";
 import { SkillJudgeWorker } from "./worker.js";
 import { readFileSync } from "node:fs";
 
 const MINUTE = 60_000;
+const T0 = Date.parse("2026-01-01T00:00:00Z");
 
 /** A source that holds its answer until the test lets it go. */
 function held(answer: Answering) {
@@ -445,5 +447,66 @@ describe("the kept input of a call of the judge", () => {
     const { calls, h } = await kept(answering);
     expect(h.source.asked()).toHaveLength(1);
     expect(calls).toEqual([]);
+  });
+});
+
+describe("the judgements of the faulty version at a start", () => {
+  /** Five uses: two judged by the faulty version, one judged by a later one, one waiting and one stopped. */
+  async function mixed() {
+    const h = judging();
+    await h.turn("write the notes", ["c1", "c2", "c3", "c4", "c5"].map((id, i) => skillCall(id, `skill-${i}`)));
+    await h.due();
+    const set = h.store.connection().prepare("UPDATE skill_use_judgements SET status = ?, prompt_version = ?, goal = ?, note = ?, judged_at = ? WHERE id = ?");
+    const [a, b, c, , e] = h.rows().map((r) => r.id as number);
+    set.run("judged", FAULTY_VERSION, "yes", "old a", T0, a!);
+    set.run("judged", FAULTY_VERSION, "no", "old b", T0, b!);
+    set.run("judged", "a1b2c3d4e5f6", "yes", "new c", T0, c!);
+    set.run("stopped", FAULTY_VERSION, null, null, null, e!);
+    return h;
+  }
+  const restart = (h: ReturnType<typeof judging>) => new SkillJudgeWorker(h.options()).recover();
+
+  it("replaces each of them with one waiting row for the same load, and keeps every answer", async () => {
+    const h = await mixed();
+    const before = h.rows();
+    restart(h);
+    const after = h.rows();
+    expect(after).toHaveLength(7);
+    for (const old of before.slice(0, 2)) {
+      expect(after.find((r) => r.id === old.id)).toEqual({ ...old, replaced_at: h.clock.now, task_id: null });
+      const next = after.filter((r) => r.item_key === old.item_key && r.replaced_at == null);
+      expect(next).toEqual([expect.objectContaining({ status: "waiting", tries: 0, next_at: h.clock.now, task_id: old.task_id, digest: old.digest, prompt_version: null, note: null })]);
+      for (const column of ["team_id", "user_id", "session_id", "device_id", "stream_id", "turn_id"]) expect(next[0]![column]).toBe(old[column]);
+    }
+    expect(after.filter((r) => before.slice(2).some((old) => old.id === r.id))).toEqual(before.slice(2));
+  });
+
+  it("changes nothing at a second start", async () => {
+    const h = await mixed();
+    restart(h);
+    const once = h.rows();
+    h.clock.now += MINUTE;
+    restart(h);
+    expect(h.rows()).toEqual(once);
+  });
+
+  it("leaves all rows as they were when a new row cannot be stored", async () => {
+    const h = await mixed();
+    const before = h.rows();
+    h.store.connection().exec("CREATE TRIGGER no_new_row BEFORE INSERT ON skill_use_judgements BEGIN SELECT RAISE(ABORT, 'no new row'); END");
+    expect(() => restart(h)).toThrow("no new row");
+    expect(h.rows()).toEqual(before);
+  });
+
+  it("judges the new row, which gets the version of now", async () => {
+    const h = judging();
+    await oneUse(h);
+    h.store.connection().prepare("UPDATE skill_use_judgements SET status = 'judged', prompt_version = ?, goal = 'no'").run(FAULTY_VERSION);
+    restart(h);
+    await h.pass();
+    expect(h.rows()).toEqual([
+      expect.objectContaining({ prompt_version: FAULTY_VERSION, replaced_at: expect.any(Number) }),
+      expect.objectContaining({ status: "judged", prompt_version: ACTIVE_PROMPT.version, goal: "yes", replaced_at: null }),
+    ]);
   });
 });
