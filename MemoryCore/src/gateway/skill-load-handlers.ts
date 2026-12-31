@@ -71,7 +71,7 @@ const skillSchema = z
 type SkillKey = z.infer<typeof skillSchema>["skill"] | { kind: "unknown" };
 interface Resolved {
   skill: SkillKey;
-  /** The Core or catalog version, the file hash of a local skill, or "unknown". */
+  /** The Core or catalog version, the file hash of a local skill and of a synced copy loaded from its folder, or "unknown". */
   version: number | string;
 }
 
@@ -150,18 +150,23 @@ export function resolver(core: SkillCore | undefined, teamId: string, ownerOf: S
     return [...found].map(([item_id, equal]) => ({ skill: { kind: "team_plugin", item_id, path }, version: only(equal) ?? "unknown" }));
   }
 
-  /** The file hash of the version with the loaded text, in the user's own synced copy of this folder. */
-  async function syncedFileSha(c: SkillCore, key: Parameters<SkillCore["getSyncFolder"]>[0], sha: string, how: string): Promise<string | undefined> {
+  /** The user's own synced copy that this folder feeds. All folders that feed it are one skill. */
+  async function ownCopy(c: SkillCore, key: Parameters<SkillCore["getSyncFolder"]>[0]): Promise<string | undefined> {
     const folder = await once(`folder:${JSON.stringify(key)}`, async () => c.getSyncFolder(key));
     // A marketplace folder feeds a copy that other users share.
     if (!folder?.skill_id || folder.marketplace) return undefined;
     const skillId = folder.skill_id;
     // The owner is the one of the asset: a version row holds its last writer.
     if ((await once(`owner:${skillId}`, () => ownerOf(skillId))) !== key.user_id) return undefined;
+    // A folder can also be linked to a Core skill that is no copy of it.
+    return (await versionsOf(c, skillId)).items[0]?.origin === SYNCED_ORIGIN ? skillId : undefined;
+  }
+
+  /** The file hash of the version of a synced copy with the loaded text. */
+  async function syncedFileSha(c: SkillCore, skillId: string, sha: string, how: string): Promise<string | undefined> {
     const { items, total } = await versionsOf(c, skillId);
     // A version that was not read can have the same body in another file.
     if (how === "body" && total > items.length) return undefined;
-    // A folder can also be linked to a Core skill that is no copy of it.
     const equal = items.filter((v) => v.origin === SYNCED_ORIGIN && hashAsLoaded(v.content, how) === sha);
     return only([...new Set(equal.map((v) => skillTextSha(v.content)))]);
   }
@@ -172,16 +177,15 @@ export function resolver(core: SkillCore | undefined, teamId: string, ownerOf: S
     // The inventory names a machine by its install id; a captured turn names the device that Core makes from it.
     const row = only(rows.filter((r) => deviceIdOf(turn.userId, r.machine_id) === turn.deviceId && isInventoryFile(path, r)));
     if (!row) return undefined;
-    const skill: SkillKey = { kind: "local", user_id: turn.userId, machine_id: row.machine_id, harness: row.harness, root_kind: row.root_kind, relative_path: row.relative_path };
+    const folder = { user_id: turn.userId, machine_id: row.machine_id, harness: row.harness, root_kind: row.root_kind, relative_path: row.relative_path };
+    const copy = await ownCopy(c, { team_id: teamId, ...folder });
     // A complete read by Codex or Antigravity is the version also when the inventory, which holds only the latest file of
     // each folder, lists another hash. Any other load has this hash when the two are equal, else the synced copy is asked.
     // A partial read has no hash.
     let sha = load.how === "read" && (turn.tool !== "claude" || load.sha256 === row.content_hash.toLowerCase()) ? load.sha256 : null;
-    if (!sha && load.sha256) {
-      const key = { team_id: teamId, user_id: turn.userId, machine_id: row.machine_id, harness: row.harness, root_kind: row.root_kind, relative_path: row.relative_path };
-      sha = (await syncedFileSha(c, key, load.sha256, load.how)) ?? null;
-    }
-    return { skill, version: sha ?? "unknown" };
+    if (!sha && copy && load.sha256) sha = (await syncedFileSha(c, copy, load.sha256, load.how)) ?? null;
+    // A copy keeps the file hash: two of its versions can hold one SKILL.md, and a load does not say which it was.
+    return { skill: copy ? { kind: "core", skill_id: copy } : { kind: "local", ...folder }, version: sha ?? "unknown" };
   }
 
   return async function resolve(stored: StoredSkillLoad): Promise<Resolved> {
