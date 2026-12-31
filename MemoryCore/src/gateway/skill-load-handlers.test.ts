@@ -612,6 +612,7 @@ const BODIES = ["First.", "Second.", "Third."] as const;
 
 interface Folder {
   team_id?: string;
+  harness?: "claude" | "codex" | "agy";
   root_kind?: string;
   relative_path?: string;
   marketplace?: string;
@@ -620,7 +621,7 @@ interface Folder {
 }
 
 const folderKey = (userId: string, o: Folder = {}) => ({
-  user_id: userId, team_id: o.team_id ?? "team-1", machine_id: "machine-a", harness: "claude",
+  user_id: userId, team_id: o.team_id ?? "team-1", machine_id: "machine-a", harness: o.harness ?? "claude",
   root_kind: o.root_kind ?? "claude_user", relative_path: o.relative_path ?? "alpha/SKILL.md",
 });
 
@@ -637,9 +638,10 @@ async function sync(userId: string, content: string, o: Folder & { notes?: strin
   return skill_id!;
 }
 
-/** The inventory of the machine, which holds only the latest file of the folder. */
-const listed = (userId: string, content: string, o: Folder & { harness?: "claude" | "codex" | "agy" } = {}) =>
-  h.core.replaceLocalSkillInventory({ user_id: userId, machine_id: "machine-a", items: [{ harness: o.harness ?? "claude", source: "user", name: "alpha", root_kind: o.root_kind ?? "claude_user", relative_path: o.relative_path ?? "alpha/SKILL.md", content_hash: skillTextSha(content) }] });
+/** The inventory of the machine, which holds only the latest file of each folder. */
+const inventory = (userId: string, folders: Array<Folder & { content: string }>) =>
+  h.core.replaceLocalSkillInventory({ user_id: userId, machine_id: "machine-a", items: folders.map((o) => ({ harness: o.harness ?? "claude", source: "user" as const, name: "alpha", root_kind: o.root_kind ?? "claude_user", relative_path: o.relative_path ?? "alpha/SKILL.md", content_hash: skillTextSha(o.content) })) });
+const listed = (userId: string, content: string, o: Folder = {}) => inventory(userId, [{ ...o, content }]);
 
 /** A folder that was synced three times; the inventory lists the last file. */
 async function threeVersions() {
@@ -652,45 +654,47 @@ async function threeVersions() {
 const bodyLoad = (text: string, over: Partial<SkillLoad> = {}) => load({ sha256: skillTextSha(text), ...over });
 const readLoad = (content: string, over: Partial<SkillLoad> = {}) => load({ how: "read", sha256: skillTextSha(content), ...over });
 const mineKey = (userId = "ana") => ({ kind: "local", user_id: userId, machine_id: "machine-a", harness: "claude", root_kind: "claude_user", relative_path: "alpha/SKILL.md" });
+const copyKey = (skillId: string) => ({ kind: "core", skill_id: skillId });
 const found = async (loads: SkillLoad[], o: Parameters<typeof turn>[2] = {}, userId = "ana") =>
   (await session("admin", userId, turn(userId, loads, o))).data.loads.map((l: any) => [l.skill.kind, l.version]);
 
-describe("the version of a local skill from its synced copy", () => {
+describe("a local skill with a synced copy", () => {
   const second = skillTextSha(alpha(BODIES[1]));
 
-  it("gives a body load the file hash of the synced version whose body it is", async () => {
-    await threeVersions();
+  it("gives a body load the copy, and the file hash of the synced version whose body it is", async () => {
+    const skillId = await threeVersions();
     const s = turn("ana", [bodyLoad(BODIES[1])]);
-    expect((await session("admin", "ana", s)).data.loads.map((l: any) => [l.skill, l.version])).toEqual([[mineKey(), second]]);
-    expect((await ofSkill("ana", mineKey())).data.loads.map((l: any) => l.version)).toEqual([second]);
+    expect((await session("admin", "ana", s)).data.loads.map((l: any) => [l.skill, l.version])).toEqual([[copyKey(skillId), second]]);
+    expect((await ofSkill("ana", copyKey(skillId))).data.loads.map((l: any) => l.version)).toEqual([second]);
+    expect((await ofSkill("ana", mineKey())).data.loads).toEqual([]);
   });
 
   it("gives a slash command with arguments the same version", async () => {
     await threeVersions();
     const sent = skillBodyText(`Base directory for this skill: /home/u1/.claude/skills/alpha\n\n${BODIES[1]}\n\nARGUMENTS: now`);
-    expect(await found([bodyLoad(sent)])).toEqual([["local", second]]);
+    expect(await found([bodyLoad(sent)])).toEqual([["core", second]]);
   });
 
   it("gives a complete Claude read the same version after the file changed", async () => {
     await threeVersions();
-    expect(await found([readLoad(alpha(BODIES[1]))])).toEqual([["local", second]]);
+    expect(await found([readLoad(alpha(BODIES[1]))])).toEqual([["core", second]]);
   });
 
   it("keeps the hash of a complete Codex or Antigravity read as its version", async () => {
     await threeVersions();
     const older = "not a synced text";
-    for (const tool of ["codex", "agy"]) expect(await found([readLoad(older)], { tool })).toEqual([["local", skillTextSha(older)]]);
+    for (const tool of ["codex", "agy"]) expect(await found([readLoad(older)], { tool })).toEqual([["core", skillTextSha(older)]]);
   });
 
   it("gives a partial read and a skill call no version", async () => {
     await threeVersions();
-    expect(await found([load({ how: "read", partial: true }), load({ itemKey: "s2.0", how: "skill_call", callId: "c1" })])).toEqual([["local", "unknown"], ["local", "unknown"]]);
+    expect(await found([load({ how: "read", partial: true }), load({ itemKey: "s2.0", how: "skill_call", callId: "c1" })])).toEqual([["core", "unknown"], ["core", "unknown"]]);
   });
 
   it("gives a text of no version, or with a filled placeholder, no version", async () => {
     await threeVersions();
     await sync("ana", alpha("Release $ARGUMENTS."));
-    expect(await found([bodyLoad("Never synced."), bodyLoad("Release today.", { itemKey: "s2.0" })])).toEqual([["local", "unknown"], ["local", "unknown"]]);
+    expect(await found([bodyLoad("Never synced."), bodyLoad("Release today.", { itemKey: "s2.0" })])).toEqual([["core", "unknown"], ["core", "unknown"]]);
   });
 
   it("gives a body that two files share no version, and a read its file hash", async () => {
@@ -698,7 +702,7 @@ describe("the version of a local skill from its synced copy", () => {
     await sync("ana", before);
     await sync("ana", after);
     listed("ana", "latest");
-    expect(await found([bodyLoad("Same."), readLoad(before, { itemKey: "s2.0" })])).toEqual([["local", "unknown"], ["local", skillTextSha(before)]]);
+    expect(await found([bodyLoad("Same."), readLoad(before, { itemKey: "s2.0" })])).toEqual([["core", "unknown"], ["core", skillTextSha(before)]]);
   });
 
   it("gives a body no version from a copy with more versions than are read, and a read its file hash", async () => {
@@ -708,7 +712,7 @@ describe("the version of a local skill from its synced copy", () => {
       const { items } = await list(input);
       return { items: Array.from({ length: 1000 }, (_, i) => items[i % items.length]!), total: 1001 };
     });
-    expect(await found([bodyLoad(BODIES[1]), readLoad(alpha(BODIES[1]), { itemKey: "s2.0" })])).toEqual([["local", "unknown"], ["local", skillTextSha(alpha(BODIES[1]))]]);
+    expect(await found([bodyLoad(BODIES[1]), readLoad(alpha(BODIES[1]), { itemKey: "s2.0" })])).toEqual([["core", "unknown"], ["core", skillTextSha(alpha(BODIES[1]))]]);
     vi.restoreAllMocks();
   });
 
@@ -716,7 +720,7 @@ describe("the version of a local skill from its synced copy", () => {
     await sync("ana", alpha("Same."), { notes: "one" });
     await sync("ana", alpha("Same."), { notes: "two" });
     listed("ana", alpha("Same."));
-    expect(await found([bodyLoad("Same.")])).toEqual([["local", skillTextSha(alpha("Same."))]]);
+    expect(await found([bodyLoad("Same.")])).toEqual([["core", skillTextSha(alpha("Same."))]]);
   });
 
   it("gives no version for a folder with no sync row or a row without a skill", async () => {
@@ -767,7 +771,7 @@ describe("the version of a local skill from its synced copy", () => {
     for (const userId of ["ana", "ben"]) listed(userId, "latest", origin);
     const use = (userId: string) => found([bodyLoad("Shared.", { path: `${workspace}/.claude/skills/alpha/SKILL.md` })], {}, userId);
 
-    expect(await use("ana")).toEqual([["local", skillTextSha(alpha("Shared."))]]);
+    expect(await use("ana")).toEqual([["core", skillTextSha(alpha("Shared."))]]);
     expect(await use("ben")).toEqual([["local", "unknown"]]);
     h.db.prepare("UPDATE skills SET user_id='ben' WHERE skill_id=?").run(skillId);
     expect(await use("ben")).toEqual([["local", "unknown"]]);
@@ -777,7 +781,7 @@ describe("the version of a local skill from its synced copy", () => {
     await sync("ana", alpha("One."));
     await sync("ana", alpha("Two."), { team_id: "team-2" });
     listed("ana", "latest");
-    expect(await found([bodyLoad("One."), bodyLoad("Two.", { itemKey: "s2.0" })])).toEqual([["local", skillTextSha(alpha("One."))], ["local", "unknown"]]);
+    expect(await found([bodyLoad("One."), bodyLoad("Two.", { itemKey: "s2.0" })])).toEqual([["core", skillTextSha(alpha("One."))], ["core", "unknown"]]);
     const resolve = resolver(h.core, "team-2", ownerOf);
     turn("ana", [bodyLoad("Two.")], { teamId: "team-2" });
     const [stored] = store.skillLoadsByName("team-2", "alpha");
@@ -791,23 +795,18 @@ describe("the version of a local skill from its synced copy", () => {
   });
 
   it("counts the sessions of a problem for the version of body loads", async () => {
-    await threeVersions();
+    const skillId = await threeVersions();
     for (const n of [1, 2, 3]) use("ana", bodyLoad(BODIES[1]), {}, { sessionId: `p${n}` });
-    store.connection().prepare("UPDATE skill_use_judgements SET problem_step = ?, problem_text = 'no such command'").run(JSON.stringify({ id: "S4", line: "## Build" }));
-    createGroupTable(store.connection());
-    const groups = new GroupStore(store.connection());
-    groups.takeOver(T0);
-    const ids = (store.connection().prepare("SELECT id FROM skill_use_judgements ORDER BY id").all() as { id: number }[]).map((r) => r.id);
-    for (const id of ids) groups.group(id, ids[0]!, { sourceName: "Invented source", model: "model-a", promptVersion: "p1" }, T0);
+    groupByTool();
 
-    const rows = await problemCounts({ capture: store, resolve: resolver(h.core, "team-1", ownerOf) }, "team-1", "alpha", mineKey());
+    const rows = await problemCounts({ capture: store, resolve: resolver(h.core, "team-1", ownerOf) }, "team-1", "alpha", copyKey(skillId));
     expect(rows.map((r) => [r.version, r.sessions])).toEqual([[second, 3]]);
   });
 
   it("gives a load stored before the sync its version, without a write", async () => {
     listed("ana", "latest");
     const s = turn("ana", [bodyLoad(BODIES[1])]);
-    expect((await session("admin", "ana", s)).data.loads[0].version).toBe("unknown");
+    expect((await session("admin", "ana", s)).data.loads[0]).toMatchObject({ skill: mineKey(), version: "unknown" });
     await threeVersions();
     const writes = () => [store.connection(), h.db].map((db) => (db.prepare("SELECT total_changes() AS n").get() as { n: number }).n);
     const before = writes();
@@ -840,5 +839,106 @@ describe("the version of a local skill from its synced copy", () => {
     const resolve = resolver(h.core, "team-1", async () => { throw new Error("metadata is down"); });
     turn("ana", [bodyLoad(BODIES[1])]);
     await expect(resolve(store.skillLoadsByName("team-1", "alpha")[0]!)).rejects.toThrow("metadata is down");
+  });
+});
+
+/** One problem on every judged use; the uses of each tool form their own group, as before two folders were one skill. */
+function groupByTool(apart = false) {
+  const db = store.connection();
+  db.prepare("UPDATE skill_use_judgements SET problem_step = ?, problem_text = 'no such command'").run(JSON.stringify({ id: "S4", line: "## Build" }));
+  createGroupTable(db);
+  const groups = new GroupStore(db);
+  groups.takeOver(T0);
+  const rows = db.prepare("SELECT j.id, t.tool FROM skill_use_judgements j JOIN device_capture_turns t ON t.turn_id = j.turn_id AND t.user_id = j.user_id ORDER BY j.id").all() as { id: number; tool: string }[];
+  const first = new Map<string, number>();
+  for (const { id, tool } of rows) {
+    const key = apart ? tool : "all";
+    if (!first.has(key)) first.set(key, id);
+    groups.group(id, first.get(key)!, { sourceName: "Invented source", model: "model-a", promptVersion: "p1" }, T0);
+  }
+}
+
+describe("the folders of one synced copy", () => {
+  const codex = { harness: "codex" as const, root_kind: "codex_agents_user" };
+  const codexPath = "/home/u1/.agents/skills/alpha/SKILL.md";
+  const codexRead = (content: string, over: Partial<SkillLoad> = {}) => readLoad(content, { path: codexPath, ...over });
+  const counted = (skill: { kind: string }) => problemCounts({ capture: store, resolve: resolver(h.core, "team-1", ownerOf) }, "team-1", "alpha", skill);
+
+  /** A Claude folder and a Codex folder of Ana with these texts, both synced and listed. */
+  async function twoFolders(claudeText = alpha("Same."), codexText = claudeText) {
+    const claude = await sync("ana", claudeText);
+    const other = await sync("ana", codexText, codex);
+    inventory("ana", [{ content: claudeText }, { ...codex, content: codexText }]);
+    return { claude, codex: other };
+  }
+  /** Two Claude sessions and one Codex session that loaded the skill and had the problem. */
+  function threeSessions() {
+    for (const n of [1, 2]) use("ana", bodyLoad("Same.", { path: "/home/u1/.claude/skills/alpha/SKILL.md" }), {}, { sessionId: `c${n}` });
+    use("ana", codexRead(alpha("Same.")), {}, { sessionId: "x1", tool: "codex" });
+  }
+
+  it("count one problem in 2 Claude sessions and 1 Codex session as 3 sessions of one skill", async () => {
+    const ids = await twoFolders();
+    expect(ids.codex).toBe(ids.claude);
+    threeSessions();
+    groupByTool();
+    expect((await counted(copyKey(ids.claude))).map((r) => [r.version, r.sessions])).toEqual([[skillTextSha(alpha("Same.")), 3]]);
+    expect((await ofSkill("ana", copyKey(ids.claude))).data.total).toBe(3);
+  });
+
+  it("stay one skill with two versions after the text of one folder changed", async () => {
+    const ids = await twoFolders();
+    expect(await sync("ana", alpha("Changed."))).toBe(ids.claude);
+    inventory("ana", [{ content: alpha("Changed.") }, { ...codex, content: alpha("Same.") }]);
+    use("ana", bodyLoad("Changed."), {}, { sessionId: "c1" });
+    use("ana", codexRead(alpha("Same.")), {}, { sessionId: "x1", tool: "codex" });
+    groupByTool();
+    expect((await counted(copyKey(ids.claude))).map((r) => [r.version, r.sessions]).sort()).toEqual([[skillTextSha(alpha("Changed.")), 1], [skillTextSha(alpha("Same.")), 1]].sort());
+  });
+
+  it("are two skills when their texts differ from the start", async () => {
+    const ids = await twoFolders(alpha("One."), alpha("Two."));
+    expect(ids.codex).not.toBe(ids.claude);
+    const s = turn("ana", [bodyLoad("One."), codexRead(alpha("Two."), { itemKey: "s2.0" })], { tool: "codex" });
+    expect((await session("admin", "ana", s)).data.loads.map((l: any) => l.skill)).toEqual([copyKey(ids.claude), copyKey(ids.codex)]);
+  });
+
+  it("have one version for two versions of the copy with the same SKILL.md, after another file and after a merge", async () => {
+    const skillId = await sync("ana", alpha("Same."), { notes: "one" });
+    await sync("ana", alpha("Same."), { notes: "two" });
+    const files = [{ path: "SKILL.md", content: alpha("Same.") }, { path: "notes.md", content: "merged" }];
+    const merged = await h.core.mergeSyncedSkill({
+      team_id: "team-1", user_id: "ana", skill_id: skillId, expected_head_version: 2, merged_from: [1, 2], base_version: null,
+      folder_hash: teamCatalogContentHash(files.map((f) => ({ path: f.path, bytes: Buffer.from(f.content), is_executable: false }))),
+      files: files.map((f) => ({ ...f, encoding: "utf-8" as const })),
+    }, { ownerOf, listOf: async () => [{ skill_id: skillId, visibility: "private" }] });
+    expect(merged.version).toBe(3);
+    listed("ana", alpha("Same."));
+    expect(await found([bodyLoad("Same.")])).toEqual([["core", skillTextSha(alpha("Same."))]]);
+  });
+
+  it("of two persons with the same skill and text are two skills", async () => {
+    const mine = await sync("ana", alpha("Same."));
+    const theirs = await sync("ben", alpha("Same."));
+    expect(theirs).not.toBe(mine);
+    for (const [userId, id] of [["ana", mine], ["ben", theirs]] as const) {
+      listed(userId, alpha("Same."));
+      const s = turn(userId, [bodyLoad("Same.")]);
+      expect((await session("admin", userId, s)).data.loads[0].skill).toEqual(copyKey(id));
+    }
+  });
+
+  it("give the copy to its owner and the team admins only", async () => {
+    const ids = await twoFolders();
+    threeSessions();
+    expect((await ofSkill("ben", copyKey(ids.claude))).code).toBe(403);
+    for (const who of ["ana", "admin"]) expect((await ofSkill(who, copyKey(ids.claude))).data.total).toBe(3);
+  });
+
+  it("keep the uses of groups that were made apart for the two folders", async () => {
+    const ids = await twoFolders();
+    threeSessions();
+    groupByTool(true);
+    expect((await counted(copyKey(ids.claude))).map((r) => [r.sessions, r.uses, r.judged])).toEqual([[2, 2, 3], [1, 1, 3]]);
   });
 });
