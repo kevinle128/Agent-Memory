@@ -15,7 +15,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function storedTurn(count: number): { h: Rig; turn: TurnRecord } {
+function storedTurn(count: number): { h: Rig; turn: TurnRecord; expected: CaptureRow[] } {
   const h = rig();
   rigs.push(h);
   h.open(false);
@@ -42,10 +42,10 @@ function storedTurn(count: number): { h: Rig; turn: TurnRecord } {
     ordered: true,
   });
   const turn = h.store.turnOfKey({ deviceId: DEV.deviceId, streamId: STREAM, turnId: "turn-1", agentKey: AGENT } as never)!;
-  return { h, turn };
+  return { h, turn, expected: rows };
 }
 
-async function readBodyCounts(h: Rig, turn: TurnRecord, beforeBody?: () => void): Promise<number[]> {
+async function readBodyCounts(h: Rig, turn: TurnRecord, beforeBody?: () => void): Promise<{ counts: number[]; rows: CaptureRow[] }> {
   const db = h.store.connection();
   const prepare = db.prepare.bind(db);
   let round = 0;
@@ -70,32 +70,37 @@ async function readBodyCounts(h: Rig, turn: TurnRecord, beforeBody?: () => void)
     }
     return statement;
   }) as typeof db.prepare;
+  let rows: CaptureRow[];
   try {
-    await h.store.rowsOfTurn(turn, turn.startSeq);
+    rows = await h.store.rowsOfTurn(turn, turn.startSeq);
   } finally {
     running = false;
   }
-  return counts.filter((count) => count > 0);
+  return { counts: counts.filter((count) => count > 0), rows };
 }
 
 describe("small steps for turn reads", () => {
   it("reads no more than 64 row bodies between event-loop turns", async () => {
-    const { h, turn } = storedTurn(ROWS);
-    const counts = await readBodyCounts(h, turn);
+    const { h, turn, expected } = storedTurn(ROWS);
+    const { counts, rows } = await readBodyCounts(h, turn);
 
     expect(Math.max(...counts)).toBeLessThanOrEqual(MAX_ROWS_PER_STEP);
+    expect(counts.reduce((sum, count) => sum + count, 0)).toBe(ROWS);
+    expect(rows).toEqual(expected);
   });
 
   it("ends a step after 50 ms even when it has fewer than 64 rows", async () => {
-    const { h, turn } = storedTurn(100);
+    const { h, turn, expected } = storedTurn(100);
     let now = 0;
     vi.spyOn(performance, "now").mockImplementation(() => now);
-    const counts = await readBodyCounts(h, turn, () => {
+    const { counts, rows } = await readBodyCounts(h, turn, () => {
       now += 1;
     });
 
     expect(Math.max(...counts)).toBeLessThanOrEqual(STEP_MS);
     expect(counts.every((count) => count > 0)).toBe(true);
+    expect(counts.reduce((sum, count) => sum + count, 0)).toBe(100);
+    expect(rows).toEqual(expected);
   });
 
   it("keeps unpacked row bodies within one step", async () => {

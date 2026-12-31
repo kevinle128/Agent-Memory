@@ -79,8 +79,10 @@ export function skillJudge(deps: SkillJudgeDeps): (use: UseRow, runtime: JudgeRu
     const span = search.turnSpan(use.userId, use.sessionId, use.teamId);
     const task = search.tasks(use.teamId, use.userId, use.sessionId).find((t) => t.taskId === use.taskId);
     if (!span || !task) return undefined;
-    const first = capture.firstSessionTurnEnd(use.userId, use.sessionId, span.first) ?? span.first;
-    const turns = capture.sessionTurns(use.userId, use.sessionId, first, span.last).filter((t) => t.teamId === use.teamId);
+    const first = (await capture.firstSessionTurnEndAsync(use.userId, use.sessionId, span.first)) ?? span.first;
+    if (!current()) return undefined;
+    const turns = (await capture.sessionTurns(use.userId, use.sessionId, first, span.last)).filter((t) => t.teamId === use.teamId);
+    if (!current()) return undefined;
     const [found] = await itemsByTeam(capture, turns, () => !current(), first, async () => team);
     const items = found?.items ?? [];
     // Read after the items: a turn that arrived while they were read makes the session wait for a split.

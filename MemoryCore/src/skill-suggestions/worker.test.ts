@@ -111,6 +111,45 @@ describe("the switch", () => {
 });
 
 describe("finding work", () => {
+  it("leaves a run untouched when a turn arrives between its two turn reads", async () => {
+    const h = running();
+    await h.ingest(oneTurn("t1", "ag1", 1));
+    vi.spyOn(h.store, "firstSessionTurnEndAsync").mockImplementation(async (_user, _session, before) => {
+      queueMicrotask(() => h.store.onTurnsChanged?.([{ userId: USER.userId, sessionId: "sess-ag1", agentKey: "ag1", endedAt: T0 + 2_000 }], h.clock.now));
+      return before;
+    });
+    await idle(h);
+    expect(h.state("sess-ag1")).toMatchObject({ status: "waiting", first_turn_end: T0 + 1_000, last_turn_end: T0 + 2_000, covered_turn_end: null });
+    expect(h.runs).toHaveLength(0);
+  });
+
+  it("leaves a run running without a write when Core stops between its two turn reads", async () => {
+    const h = running();
+    await h.ingest(oneTurn("t1", "ag1", 1));
+    const sessionRead = vi.spyOn(h.store, "sessionTurns").mockResolvedValue([]);
+    vi.spyOn(h.store, "firstSessionTurnEndAsync").mockImplementation(async (_user, _session, before) => {
+      queueMicrotask(() => h.worker.stop());
+      return before;
+    });
+    await idle(h);
+    expect(sessionRead).not.toHaveBeenCalled();
+    expect(h.state("sess-ag1")).toMatchObject({ status: "running", first_turn_end: T0 + 1_000, last_turn_end: T0 + 1_000, covered_turn_end: null });
+    expect(h.runs).toHaveLength(0);
+  });
+
+  it("leaves a run running without a write when Core stops after the second turn read", async () => {
+    const h = running();
+    await h.ingest(oneTurn("t1", "ag1", 1));
+    const sessionRead = vi.spyOn(h.store, "sessionTurns").mockImplementation(async () => {
+      queueMicrotask(() => h.worker.stop());
+      return [];
+    });
+    await idle(h);
+    expect(sessionRead).toHaveBeenCalledOnce();
+    expect(h.state("sess-ag1")).toMatchObject({ status: "running", first_turn_end: T0 + 1_000, last_turn_end: T0 + 1_000, covered_turn_end: null });
+    expect(h.runs).toHaveLength(0);
+  });
+
   it("runs a session once, after it has been idle", async () => {
     const h = running();
     await h.ingest(oneTurn("t1", "ag1", 1));

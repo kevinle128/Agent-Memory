@@ -100,9 +100,10 @@ describe("the statements on the history file", () => {
     await h.drain();
     await h.read();
     h.store.turnsOf(DEV.userId, 10, 0, { scope: READ_ALL });
-    h.store.sessionTurns(DEV.userId, "session-1", 0, T0 * 2);
+    await h.store.sessionTurns(DEV.userId, "session-1", 0, T0 * 2);
     h.store.teamSessionTurns(DEV.userId, "team-1", "session-1");
     h.store.firstSessionTurnEnd(DEV.userId, "session-1", T0 * 2);
+    await h.store.firstSessionTurnEndAsync(DEV.userId, "session-1", T0 * 2);
     h.store.teamIdsOf(DEV.userId);
     h.store.oldestTurnAt(DEV.userId, READ_ALL);
     h.store.gitBlobSlice("0".repeat(64), 0, 10);
