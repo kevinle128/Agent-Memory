@@ -50,11 +50,12 @@ interface LiveRow {
   turn_id: string;
   item_key: string;
   digest: string;
+  task_id: string | null;
 }
 
 function liveRows(db: DatabaseSync, o: UseOwner): Map<string, LiveRow> {
   const rows = db
-    .prepare(`SELECT id, ${LOAD}, digest FROM main.${TABLE} WHERE user_id = ? AND session_id = ? AND team_id = ? AND replaced_at IS NULL`)
+    .prepare(`SELECT id, ${LOAD}, digest, task_id FROM main.${TABLE} WHERE user_id = ? AND session_id = ? AND team_id = ? AND replaced_at IS NULL`)
     .all(o.userId, o.sessionId, o.teamId) as unknown as LiveRow[];
   return new Map(rows.map((r) => [loadId({ deviceId: r.device_id, streamId: r.stream_id, turnId: r.turn_id, itemKey: r.item_key }), r]));
 }
@@ -63,14 +64,20 @@ function liveRows(db: DatabaseSync, o: UseOwner): Map<string, LiveRow> {
 export const rowedLoads = (db: DatabaseSync, o: UseOwner): Set<string> => new Set(hasJudgeTable(db) ? liveRows(db, o).keys() : []);
 
 /**
- * Puts the uses of a new split in the place of the rows of the earlier one. The same content keeps its row. New content of
- * a team that is on gets a new row; a team that is off gets none, and its row stays for a split while it is on.
+ * Puts the uses of the tasks `ids` in the place of their rows; rows of other tasks stay as they are. The same content keeps
+ * its row. New content of a team that is on gets a new row; a team that is off gets none, and its row stays for a split while
+ * it is on. `renamed`: tasks that have a new id now.
  */
-export function storeUses(db: DatabaseSync, owner: UseOwner, uses: readonly (NewUse & { taskId: string })[], on: boolean, at: number): void {
+export function storeUses(
+  db: DatabaseSync, owner: UseOwner, { ids, renamed }: { ids: readonly string[]; renamed: readonly (readonly [string, string])[] },
+  uses: readonly (NewUse & { taskId: string })[], on: boolean, at: number,
+): void {
   if (!hasJudgeTable(db)) return;
+  const rename = db.prepare(`UPDATE ${TABLE} SET task_id = ? WHERE task_id = ? AND replaced_at IS NULL`);
+  for (const [was, now] of renamed) rename.run(now, was);
   const rows = liveRows(db, owner);
   const move = db.prepare(`UPDATE ${TABLE} SET task_id = ? WHERE id = ?`);
-  // The task of a replaced row is deleted with the earlier split.
+  // A replaced row names no task: nothing reads it again.
   const replace = db.prepare(`UPDATE ${TABLE} SET replaced_at = ?, task_id = NULL WHERE id = ?`);
   const add = db.prepare(`INSERT INTO ${TABLE} (team_id, user_id, session_id, ${LOAD}, task_id, digest, next_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   for (const use of uses) {
@@ -84,7 +91,8 @@ export function storeUses(db: DatabaseSync, owner: UseOwner, uses: readonly (New
     if (row) replace.run(at, row.id);
     if (on) add.run(owner.teamId, owner.userId, owner.sessionId, use.deviceId, use.streamId, use.turnId, use.itemKey, use.taskId, use.digest, at);
   }
-  for (const gone of rows.values()) replace.run(at, gone.id);
+  const judged = new Set(ids);
+  for (const gone of rows.values()) if (gone.task_id && judged.has(gone.task_id)) replace.run(at, gone.id);
 }
 
 /** The version whose judgements read the text of other skills and saw no command of a Codex session. */
@@ -196,8 +204,12 @@ export interface Judgement {
 const RETRY_BACKOFF_MS = 2 * 60_000;
 const USE_ROW = `id, team_id AS teamId, user_id AS userId, session_id AS sessionId, device_id AS deviceId, stream_id AS streamId,
   turn_id AS turnId, item_key AS itemKey, task_id AS taskId, digest, tries, reason, fault_at AS faultAt`;
-/** A row that a call holds is not due: `asked_at` is set before the call and cleared after it. */
-const DUE = "status = 'waiting' AND replaced_at IS NULL AND asked_at IS NULL AND next_at <= ?";
+/**
+ * A row that a call holds is not due: `asked_at` is set before the call and cleared after it. A task that is not finished is
+ * not judged.
+ */
+const DUE = `status = 'waiting' AND replaced_at IS NULL AND asked_at IS NULL AND next_at <= ?
+  AND NOT EXISTS (SELECT 1 FROM skill_suggestion_tasks t WHERE t.task_id = ${TABLE}.task_id AND t.status <> 'done')`;
 /** Only a row that still waits takes a change: a new split can replace it at any time. */
 const WAITS = "id = ? AND status = 'waiting' AND replaced_at IS NULL";
 

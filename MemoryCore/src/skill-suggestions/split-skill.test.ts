@@ -1,8 +1,11 @@
-/** The split skill stands after the split prompt in what is sent, and both make the version that kept answers belong to. */
+/**
+ * The split skill and the rules of the known tasks stand after the split prompt in what is sent, and all three make the version
+ * that kept answers belong to.
+ */
 
 import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { SPLIT_PROMPT, WORK_KIND_PROMPT } from "./prompts.js";
+import { SPLIT_KNOWN, SPLIT_PROMPT, WORK_KIND_PROMPT } from "./prompts.js";
 import { captureTurn, running, scripted, splitByQuestion } from "./run-test-support.js";
 
 /** The text of a test can take the place of the skill; undefined leaves the skill of the code. */
@@ -50,19 +53,19 @@ describe("the split skill", () => {
     expect([Buffer.byteLength(SPLIT_SKILL), sha(SPLIT_SKILL)]).toEqual([2721, "cc044966698f1915870fea8889c6cb364a33f798669aa807a4c87cb2b762d391"]);
   });
 
-  it("is sent after the split prompt and one line break, and before the closing sentence", async () => {
+  it("is sent after the split prompt and one line break, and before the rules of the known tasks", async () => {
     const { h, model } = await run();
     const { SPLIT_SKILL } = await vi.importActual<typeof import("./prompts.js")>("./prompts.js");
-    expect(model.of("split")[0]!.systemPrompt).toBe(`${SPLIT_PROMPT}\n${SPLIT_SKILL}${ONLY_JSON}`);
+    expect(model.of("split")[0]!.systemPrompt).toBe(`${SPLIT_PROMPT}\n${SPLIT_SKILL}\n${SPLIT_KNOWN}${ONLY_JSON}`);
     expect(model.of("split")[0]!.timeoutMs).toBe(290_000);
-    expect(version(h)).toBe(sha(`${SPLIT_PROMPT}\n${SPLIT_SKILL}`).slice(0, 12));
+    expect(version(h)).toBe(sha(`${SPLIT_PROMPT}\n${SPLIT_SKILL}\n${SPLIT_KNOWN}`).slice(0, 12));
   });
 
-  it("leaves the prompt and the version as they were when it is empty", async () => {
+  it("leaves no empty place in the prompt and the version when it is empty", async () => {
     skill.text = "";
     const { h, model } = await run();
-    expect(model.of("split")[0]!.systemPrompt).toBe(`${SPLIT_PROMPT}${ONLY_JSON}`);
-    expect(version(h)).toBe(sha(SPLIT_PROMPT).slice(0, 12));
+    expect(model.of("split")[0]!.systemPrompt).toBe(`${SPLIT_PROMPT}\n${SPLIT_KNOWN}${ONLY_JSON}`);
+    expect(version(h)).toBe(sha(`${SPLIT_PROMPT}\n${SPLIT_KNOWN}`).slice(0, 12));
   });
 
   it("asks the windows that are not stored yet again after its text changed", async () => {
@@ -75,12 +78,13 @@ describe("the split skill", () => {
       },
     });
     const h = running(model);
-    captureTurn(h, "t1", Array.from({ length: 900 }, (_, i) => (i === 0 ? "alpha job" : i === 800 ? "bravo work" : "looked")));
+    captureTurn(h, "t1", Array.from({ length: 900 }, (_, i) => (i === 0 ? "alpha job" : i === 500 ? "bravo work" : "looked")));
     await h.due();
     quota = false;
     skill.text = "# Split rules\n\n- two\n";
     await h.due();
-    expect(model.of("split").map((c) => c.prompt.includes("alpha job"))).toEqual([true, false, true, false]);
+    // The second window knows the task of the first one, so only the history line tells the windows apart.
+    expect(model.of("split").map((c) => c.prompt.includes("USER: alpha job"))).toEqual([true, false, true, false]);
   });
 
   it("does not split a stored session again after its text changed", async () => {

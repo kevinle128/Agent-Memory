@@ -98,7 +98,7 @@ describe("the task analysis switch on a started gateway", () => {
     stops.stopProvider("model", "split", "provider_quota status=429 provider=openai step=split", 1_000, 2_000);
     const data = await read(true, (gateway, teamId) => {
       stops.noteTurns([{ userId: "u", sessionId: "s", agentKey: "a", endedAt: 1_000 }], 1_000, 0);
-      stops.openWork(stops.takeDue(2_000)!, teamId, "digest", "version", false);
+      stops.openWork(stops.takeDue(2_000)!, teamId, "digest", "version");
       (gateway as unknown as { skillReader: { store: SkillSuggestionStore } }).skillReader = { store: stops };
     }, true);
     db.close();

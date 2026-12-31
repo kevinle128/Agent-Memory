@@ -134,6 +134,8 @@ export interface SkillTask {
   task_id: string;
   label: string;
   work_kind: string;
+  /** An older Core does not send it: a missing value means `done`. */
+  status?: 'done' | 'ongoing' | 'abandoned';
   model_calls: number | null;
   summary: string | null;
   /** First and last item of each run of the task in the captured history. */

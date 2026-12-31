@@ -11,7 +11,7 @@ import { quotaWaitMs, type ModelStep } from "./model.js";
 import { cleanups, KIND, records, running, scripted, splitByQuestion, SUMMARY, type SplitTaskReply } from "./run-test-support.js";
 import type { Task } from "./store.js";
 import { batch, mark, setup, toolLoop, T0 } from "./test-support.js";
-import type { SkillSuggestionWorker } from "./worker.js";
+import { MIN_MODEL_CALLS, type SkillSuggestionWorker } from "./worker.js";
 
 /** A text that must reach no log, record or state row. */
 const MARKER = "MARKER-7f3a";
@@ -193,7 +193,7 @@ describe("the first three steps", () => {
     expect([parent!.parentTaskId, child!.parentTaskId]).toEqual([null, parent!.taskId]);
   });
 
-  it("splits a session that goes on again, and replaces its tasks once the new split is there", async () => {
+  it("splits only the new turn of a session that goes on, and keeps its tasks", async () => {
     let during: string[] = [];
     let h!: ReturnType<typeof running>;
     const model = scripted({
@@ -210,12 +210,13 @@ describe("the first three steps", () => {
     await h.due();
     expect(during).toEqual(["first job"]);
     expect(h.tasks().map((t) => t.label)).toEqual(["first job", "second job"]);
-    expect(h.tasks().map((t) => t.taskId)).not.toContain(before[0]);
+    expect(h.tasks().map((t) => t.taskId)).toContain(before[0]);
+    expect(model.of("split")[1]!.prompt).not.toContain("USER: first job");
     expect(h.store.connection().prepare("SELECT COUNT(*) AS n FROM skill_suggestion_tasks").get()).toEqual({ n: 2 });
     expect(h.store.connection().prepare("SELECT COUNT(*) AS n FROM skill_suggestion_steps").get()).toEqual({ n: 4 });
   });
 
-  it("spends and writes no more once a new turn arrived during the run", async () => {
+  it("finishes the run that a new turn arrives in, and reads that turn in the next one", async () => {
     let h!: ReturnType<typeof running>;
     const model = scripted({
       split: async (p, nth) => {
@@ -226,8 +227,8 @@ describe("the first three steps", () => {
     h = running(model);
     await h.turns([["first job", 10]]);
     await h.due();
-    expect(model.calls).toHaveLength(1);
-    expect(h.tasks()).toEqual([]);
+    expect(model.of("split")).toHaveLength(1);
+    expect(h.tasks().map((t) => t.label)).toEqual(["first job"]);
     expect(h.state("sess-ag1")).toMatchObject({ status: "waiting", tries: 0 });
     await h.due();
     expect(h.tasks().map((t) => t.label)).toEqual(["first job", "second job"]);
@@ -302,12 +303,13 @@ describe("on the gateway", () => {
     db.prepare(
       "INSERT INTO device_capture_turns (device_id, stream_id, turn_id, user_id, session_id, tool, end_seq, ended_at, complete, l0_done, timeline_done, resolved, team_id) VALUES ('dev-a', 's1', 't1', 'user-a', 'sess-a', 'claude', 1, ?, 1, 1, 1, 1, 'team-1')",
     ).run(endedAt);
-    db.prepare("INSERT INTO device_capture_items (device_id, stream_id, turn_id, idx, item) VALUES ('dev-a', 's1', 't1', 0, ?)").run(
-      JSON.stringify({ id: "s1.0", ts: endedAt, type: "user_message", text: "fix the failing build" }),
-    );
+    const item = db.prepare("INSERT INTO device_capture_items (device_id, stream_id, turn_id, idx, item) VALUES ('dev-a', 's1', 't1', ?, ?)");
+    item.run(0, JSON.stringify({ id: "s1.0", ts: endedAt, type: "user_message", text: "fix the failing build" }));
+    // Enough model calls that the turn is split while its session is not at rest.
+    for (let i = 1; i <= MIN_MODEL_CALLS; i++) item.run(i, JSON.stringify({ id: `s${i + 1}.0`, ts: endedAt, type: "assistant_message", text: "looked" }));
     gateway.deviceCaptureStore.onTurnsChanged!([{ userId: "user-a", sessionId: "sess-a", agentKey: null, endedAt }]);
-    // The pause before a split is 3 hours, whatever the idle time of the memory pipeline is.
-    expect((db.prepare("SELECT next_at FROM skill_suggestion_sessions").get() as { next_at: number }).next_at).toBeGreaterThanOrEqual(endedAt + 3 * 60 * 60_000);
+    // The first run is one hour after the first turn ended, whatever the idle time of the memory pipeline is.
+    expect((db.prepare("SELECT next_at FROM skill_suggestion_sessions").get() as { next_at: number }).next_at).toBe(endedAt + 60 * 60_000);
     db.exec("UPDATE skill_suggestion_sessions SET next_at = 0");
     await gateway.skillSuggestions.runDue();
 

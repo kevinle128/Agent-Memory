@@ -2463,24 +2463,6 @@ export class DeviceCaptureStore {
     return (this.db.prepare(`${q.sql} ORDER BY ended_at, stream_id, end_seq`).all(...q.args) as Record<string, unknown>[]).map((r) => this.turnOf(r));
   }
 
-  async firstSessionTurnEndAsync(userId: string, sessionId: string, before: number): Promise<number | null> {
-    const from = Number.MIN_SAFE_INTEGER;
-    const to = before - 1;
-    if (from > to) return null;
-    const q = this.turnSelect(
-      "user_id = ? AND ended_at >= ? AND ended_at <= ? AND session_id = ?",
-      [userId, from, to, sessionId],
-      { columns: "ended_at", index: "device_capture_turns_user_ended" },
-    );
-    const read = this.db.prepare(`${q.sql} ORDER BY ended_at LIMIT 1`);
-    for await (const window of this.sessionTurnWindows(userId, from, to)) {
-      const args = this.files().flatMap(() => [userId, window.from, window.to, sessionId]);
-      const row = read.get(...args) as { ended_at: number } | undefined;
-      if (row) return Number(row.ended_at);
-    }
-    return null;
-  }
-
   /** The items of a turn in order. */
   itemsOf(t: Pick<TurnRecord, "deviceId" | "streamId" | "turnId">): TimelineItem[] {
     return (this.db.prepare(`SELECT item FROM ${this.fileOfTurn(t)}.device_capture_items WHERE device_id = ? AND stream_id = ? AND turn_id = ? ORDER BY idx`).all(t.deviceId, t.streamId, t.turnId) as { item: string }[]).map((r) => JSON.parse(r.item) as TimelineItem);

@@ -25,10 +25,11 @@ export const read = (id: string, skill: string, more: Record<string, unknown> = 
 export const edit = (id: string, skill: string): Step => ({ id, name: "Edit", input: { file_path: skillFile(skill), old_string: "a", new_string: "b" } });
 export const skillCall = (id: string, skill: string): Step => ({ id, name: "Skill", input: { skill }, body: bodyText(skill) });
 
-/** One task for the whole history: it goes on with each new turn. */
+/** One finished task for the whole session: each new part goes on with the task that is known. */
 export const oneTask = (body: string) => {
   const ids = [...body.matchAll(/^\[(t\d+)\]/gm)].map((m) => m[1]);
-  return JSON.stringify({ tasks: [{ label: "all", segments: [`${ids[0]}-${ids.at(-1)}`], parent_task: "", status: "ongoing", pattern: "execution", work_kind: "work" }] });
+  const continues = /^\[(k\d+)\] /m.exec(body)?.[1] ?? "";
+  return JSON.stringify({ tasks: [{ label: "all", segments: [`${ids[0]}-${ids.at(-1)}`], parent_task: "", status: "done", pattern: "execution", work_kind: "work", continues }] });
 };
 
 type Row = Record<string, unknown>;
@@ -36,7 +37,7 @@ type Row = Record<string, unknown>;
 export function judged(o: { setup?: Parameters<typeof setup>[0] } = {}) {
   /** `out`: the persons who are not on. */
   const team = { on: true, wasOn: (_time: number) => true, ids: new Set(["team-1"]), out: new Set<string>() };
-  const split = { answer: (body: string) => splitByQuestion(body) };
+  const split = { answer: (body: string): string | Promise<string> => splitByQuestion(body) };
   const p = providers();
   p.team = async (teamId, userId) => ({ on: team.on && team.ids.has(teamId) && !team.out.has(userId), wasOn: team.wasOn });
   // The sessions file holds the skill loads; a capture without it gets no table of the judge.

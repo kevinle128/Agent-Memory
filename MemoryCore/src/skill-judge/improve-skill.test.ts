@@ -167,26 +167,30 @@ async function authoring(o: { name?: string; body?: string; content?: string; mo
 }
 
 describe("when the step calls", () => {
-  it("keeps the split range when a turn arrives between the session reads", async () => {
+  it("goes on when a turn arrives while the turns of a session are read", async () => {
     const a = await authoring();
     for (let i = 0; i < 3; i++) await a.use({ problem: BUILD });
     new ImproveStore(a.db()).takeOver(a.clock.now);
-    vi.spyOn(a.store, "firstSessionTurnEndAsync").mockImplementation(async (_user, _session, before) => {
-      queueMicrotask(() => a.store.onTurnsChanged?.([{ userId: "user-a", sessionId: "sess-ag1", agentKey: "ag1", endedAt: T0 + 100_000 }], a.clock.now));
-      return before;
+    const read = a.store.sessionTurns.bind(a.store);
+    vi.spyOn(a.store, "sessionTurns").mockImplementation(async (...args) => {
+      const turns = await read(...args);
+      a.store.onTurnsChanged?.([{ userId: "user-a", sessionId: "sess-ag1", agentKey: "ag1", endedAt: T0 + 100_000 }]);
+      return turns;
     });
     await a.pass();
     expect(a.calls()).toHaveLength(1);
     expect(a.rows()[0]).toMatchObject({ status: "done" });
   });
 
-  it("leaves the improvement row unchanged when Core stops between the session reads", async () => {
+  it("leaves the improvement row unchanged when Core stops while the turns are read", async () => {
     const a = await authoring();
     for (let i = 0; i < 3; i++) await a.use({ problem: BUILD });
     new ImproveStore(a.db()).takeOver(a.clock.now);
-    vi.spyOn(a.store, "firstSessionTurnEndAsync").mockImplementation(async (_user, _session, before) => {
-      queueMicrotask(() => a.worker.stop());
-      return before;
+    const read = a.store.sessionTurns.bind(a.store);
+    vi.spyOn(a.store, "sessionTurns").mockImplementation(async (...args) => {
+      const turns = await read(...args);
+      a.worker.stop();
+      return turns;
     });
     await a.pass();
     expect(a.rows()[0]).toMatchObject({ status: "waiting", asked_at: null, reason: "", uses: null, proposal_id: null });

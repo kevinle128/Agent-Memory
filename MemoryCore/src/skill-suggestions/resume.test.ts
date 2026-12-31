@@ -3,8 +3,10 @@
  * provider that is down is asked with one small call only.
  */
 
+import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { captureTurn, nameAnswer, providers, running, scripted, splitByQuestion, SUMMARY, type JevBody } from "./run-test-support.js";
+import { captureTurn, KIND, nameAnswer, providers, running, scripted, splitByQuestion, SUMMARY, type JevBody } from "./run-test-support.js";
+import { splitPrompt } from "./split.js";
 import { IDLE_MS, T0 } from "./test-support.js";
 
 /** A text that must reach no log, record or state row. */
@@ -28,10 +30,11 @@ const refused = (statusCode: number, retryAfter?: string): never => {
 const stopped = (h: Running) => h.rows("providers").filter((r) => r.next_at != null).map((r) => r.provider);
 const faults = (h: Running) => h.rows("work").filter((r) => r.fault_at != null).map((r) => r.fault_reason);
 
-/** A history that the split reads in three windows of 800 lines, each with its own question. */
+/** A history that the split reads in three windows of 500 lines, each with its own question. */
 const PARTS = ["alpha job", "bravo work", "charlie task"];
-const threeWindows = () => Array.from({ length: 1700 }, (_, i) => (i % 800 === 0 ? PARTS[i / 800]! : "looked"));
-const windowsAsked = (model: Script) => model.of("split").map((c) => PARTS.findIndex((part) => c.prompt.includes(part)));
+const threeWindows = () => Array.from({ length: 1100 }, (_, i) => (i % 500 === 0 ? PARTS[i / 500]! : "looked"));
+/** By the history line: a later window also lists the tasks of the earlier ones. */
+const windowsAsked = (model: Script) => model.of("split").map((c) => PARTS.findIndex((part) => c.prompt.includes(`USER: ${part}`)));
 
 describe("unfinished work", () => {
   /** The third window of the first run meets a used-up quota. */
@@ -45,6 +48,23 @@ describe("unfinished work", () => {
     return { h, model };
   }
 
+  it("asks all windows again when the kept answer is of a window of 800 lines", async () => {
+    const { h, model } = await cutAtThird();
+    // The earlier version of Core kept its answers under the version of the prompt alone.
+    const promptOnly = createHash("sha256").update(splitPrompt()).digest("hex").slice(0, 12);
+    const ids = Array.from({ length: 800 }, (_, i) => `t${i + 1}`);
+    const window = { tasks: [{ label: "kept answer", ids, parent: "", status: "done", pattern: "execution", workKind: KIND, continues: "" }], errors: [], covered: 800 };
+    h.store.connection().prepare("UPDATE skill_suggestion_work SET answers = ?").run(JSON.stringify({ version: promptOnly, windows: [window] }));
+
+    await h.due();
+
+    expect(windowsAsked(model).slice(3)).toEqual([0, 1, 2]);
+    const tasks = h.tasks("team-1", "sess-long");
+    expect(tasks.map((t) => t.label)).toEqual(PARTS);
+    // The record of a step still names the prompt alone.
+    expect(tasks[0]!.steps.get(1)).toMatchObject({ promptVersion: promptOnly });
+  });
+
   it("asks only for the windows that are not finished", async () => {
     const { h, model } = await cutAtThird();
     await h.due();
@@ -54,11 +74,16 @@ describe("unfinished work", () => {
     expect(h.rows("work")).toMatchObject([{ stored: 1, answers: null }]);
   });
 
-  it("splits again when a turn arrived in between", async () => {
+  it("finishes the part that was cut off before it reads a turn that arrived in between", async () => {
     const { h, model } = await cutAtThird();
     captureTurn(h, "t2", ["one more thing"], { endedAt: h.clock.now });
     await h.due();
-    expect(windowsAsked(model).slice(3)).toEqual([0, 1, 2]);
+    expect(windowsAsked(model).slice(3)).toEqual([2]);
+    await h.due();
+    expect(model.of("split")).toHaveLength(5);
+    expect(model.of("split").at(-1)!.prompt).toContain("USER: one more thing");
+    expect(model.of("split").at(-1)!.prompt).not.toContain("USER: alpha job");
+    expect(h.state("sess-long")).toMatchObject({ status: "done" });
   });
 
   it("splits again when a turn was built again with other item keys", async () => {
@@ -598,17 +623,28 @@ describe("the tries of a session", () => {
     expect(h.state("sess-ag1")).toMatchObject({ status: "waiting", tries: 1, reason: expect.stringContaining("provider=embedding") });
   });
 
-  it("clears them and the old fault for a new turn", async () => {
-    const h = running(scripted({ split: (p, nth) => (nth === 1 ? timedOut() : splitByQuestion(p.prompt)) }));
+  it("clears them and the old fault when a failed session gets a new turn", async () => {
+    const h = running(scripted({ split: (p, nth) => (nth <= 3 ? refused(400) : splitByQuestion(p.prompt)) }));
     await h.turns([[JOB, 1]]);
-    await h.due();
-    expect(faults(h)).toHaveLength(1);
+    await times(3, () => h.due());
+    expect(h.state("sess-ag1")).toMatchObject({ status: "failed", tries: 3 });
     await h.turns([["second job", 1]]);
     expect(faults(h)).toEqual([]);
     expect(h.state("sess-ag1")).toMatchObject({ status: "waiting", tries: 0, reason: "" });
   });
 
-  it("writes no fault for a run that a new turn made stale", async () => {
+  it("keeps them for a new turn of a session that still waits", async () => {
+    const h = running(scripted({ split: (p, nth) => (nth === 1 ? timedOut() : splitByQuestion(p.prompt)) }));
+    await h.turns([[JOB, 1]]);
+    await h.due();
+    expect(faults(h)).toHaveLength(1);
+    const before = h.state("sess-ag1")!;
+    await h.turns([["second job", 1]]);
+    expect(faults(h)).toHaveLength(1);
+    expect(h.state("sess-ag1")).toMatchObject({ status: "waiting", tries: before.tries, reason: before.reason, next_at: before.next_at });
+  });
+
+  it("writes the fault of a run that a new turn did not stop", async () => {
     let h!: Running;
     const model = scripted({
       split: async (p, nth) => {
@@ -620,8 +656,8 @@ describe("the tries of a session", () => {
     h = running(model);
     await h.turns([[JOB, 1]]);
     await h.due();
-    expect(faults(h)).toEqual([]);
-    expect(h.state("sess-ag1")).toMatchObject({ status: "waiting", tries: 0, reason: "" });
+    expect(faults(h)).toHaveLength(1);
+    expect(h.state("sess-ag1")).toMatchObject({ status: "waiting", tries: 0, reason: expect.stringContaining("step=split") });
   });
 
   it("keeps the fault of one team when another team of the session stores a result", async () => {
@@ -640,7 +676,11 @@ describe("the tries of a session", () => {
     await h.due();
     expect(h.state("sess-ag1")).toMatchObject({ status: "waiting", tries: 1 });
 
+    // A turn of the other team clears nothing: the row still waits.
     await h.turns([["second job", 1, "team-2/b"]]);
+    expect(teamsWithFault()).toEqual(["team-1"]);
+    down = false;
+    await h.due();
     expect(teamsWithFault()).toEqual([]);
   });
 

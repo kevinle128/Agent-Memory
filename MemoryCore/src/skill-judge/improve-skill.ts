@@ -92,11 +92,11 @@ export function improveSkill(deps: SkillImproveDeps): (row: ImproveRow, runtime:
           const span = search.turnSpan(row.userId, use.sessionId, row.teamId);
           let items: SessionItem[] = [];
           if (span) {
-            const first = (await capture.firstSessionTurnEndAsync(row.userId, use.sessionId, span.first)) ?? span.first;
+            // From the start of the search: a turn that no run was told of can still be cited.
+            const since = search.firstStartedAt() ?? 0;
+            const turns = (await capture.sessionTurns(row.userId, use.sessionId, since, span.last)).filter((t) => t.teamId === row.teamId);
             if (!current()) return new Map();
-            const turns = (await capture.sessionTurns(row.userId, use.sessionId, first, span.last)).filter((t) => t.teamId === row.teamId);
-            if (!current()) return new Map();
-            items = (await itemsByTeam(capture, turns, () => !current(), first, async () => team))[0]?.items ?? [];
+            items = (await itemsByTeam(capture, turns, () => !current(), since, async () => team))[0]?.items ?? [];
           }
           texts.set(use.sessionId, (of = new Map(historyLines(items.map((i) => ({ ...i, id: i.key }) as SessionItem)).map((l) => [l.item.id, l.text]))));
         }

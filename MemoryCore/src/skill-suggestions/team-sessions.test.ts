@@ -21,7 +21,7 @@ describe("the sessions of a team by state", () => {
   function session(sessionId: string, teamIds: string[], end: (row: SessionRow) => void = () => {}): void {
     store.noteTurns([{ userId: "u", sessionId, agentKey: "a", endedAt: 1_000 }], 1_000, 0);
     const row = store.takeDue(2_000)!;
-    for (const teamId of teamIds) store.openWork(row, teamId, "digest", "version", false);
+    for (const teamId of teamIds) store.openWork(row, teamId, "digest", "version");
     end(row);
   }
 

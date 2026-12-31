@@ -14,6 +14,7 @@ import { SessionList } from '../../web/src/pages/SessionHistoryPage/components/S
 import type { RowContext } from '../../web/src/pages/SessionHistoryPage/components/ResultRow';
 import { skillNotes, taskResults } from '../../web/src/pages/SessionHistoryPage/lib/task-results';
 import { enUS } from '../../web/src/i18n/en-US';
+import { formatSaigon } from '../../web/src/lib/skill-scope';
 import { zhCN } from '../../web/src/i18n/zh-CN';
 import type { SessionState } from '../../web/src/pages/SessionHistoryPage/lib/stores';
 import type { SessionDetail, SessionMemory, SkillStep, SkillSuggestions, SkillTask } from '../../web/src/lib/api/session-history';
@@ -92,6 +93,12 @@ describe('the result of a task', () => {
       'ok',
     ],
     ['no skill yet', task(step(7), { group: group() }), 'sessionHistory.task.tag.recommend', 'ok'],
+    ['a finished task', task(step(7), { group: group(), status: 'done' }), 'sessionHistory.task.tag.recommend', 'ok'],
+    ['an ongoing task', task(step(1), { status: 'ongoing' }), 'sessionHistory.task.tag.inProgress', 'wait'],
+    ['an ongoing task with all steps passed', task(step(7), { group: group(), status: 'ongoing' }), 'sessionHistory.task.tag.inProgress', 'wait'],
+    ['an abandoned task', task(step(1), { status: 'abandoned' }), 'sessionHistory.task.tag.abandoned', ''],
+    ['an abandoned task with a failed step', task(step(1, 'failed', 'model_timeout'), { status: 'abandoned' }), 'sessionHistory.tag.failed', 'bad'],
+    ['a task from a Core that sends no state', task(step(7), { group: group() }), 'sessionHistory.task.tag.recommend', 'ok'],
     ['a run between two steps', task(step(3)), 'sessionHistory.task.tag.inProgress', 'wait'],
     ['a waiting step', task(step(4, 'waiting', 'provider_quota')), 'sessionHistory.task.tag.inProgress', 'wait'],
     ['a failed step', task(step(4, 'failed', 'embedding_failed')), 'sessionHistory.tag.failed', 'bad'],
@@ -182,6 +189,24 @@ describe('what the skill tab says above the tasks', () => {
     expect(notes({ tasks })).toEqual(['sessionHistory.task.helperNote']);
   });
 
+  it('gives the newest split time of all the tasks', () => {
+    const at = (iso: string) => task(step(1, 'passed', '', { at: iso }));
+    const tasks = [at('2026-12-20T03:00:00.000Z'), at('2026-12-23T03:00:00.000Z'), at('2026-12-21T03:00:00.000Z')];
+    for (const status of ['waiting', 'failed'] as const) {
+      const [note] = notes({ tasks, run: { status, reason: '', covered: false } });
+      expect(note).toContain(`time=${formatSaigon(Date.parse('2026-12-23T03:00:00.000Z'))}`);
+    }
+  });
+
+  const OLD = '2026-11-30T00:00:00.000Z';
+  it.each([
+    ['a run that waits', { status: 'waiting', reason: '', covered: false }, 'sessionHistory.task.waiting'],
+    ['a run that runs', { status: 'running', reason: '', covered: false }, 'sessionHistory.task.waiting'],
+    ['a run before the start', { status: 'skipped', reason: 'before_start', covered: false }, 'sessionHistory.task.none.before|'],
+  ] as const)('an older session with no task: %s', (_name, run, note) => {
+    expect(notes({ run }, OLD)[0]).toContain(note);
+  });
+
   const off = { status: 'skipped', reason: 'team_off', covered: false } as const;
   const unread = { status: 'waiting', reason: 'team_switch_unread', covered: false } as const;
   const earlier = [task(step(7), { group: group() })];
@@ -217,7 +242,7 @@ describe('what the skill tab says above the tasks', () => {
     ['English', enUS],
     ['Chinese', zhCN],
   ])('has the texts of these reasons in %s', (_name, texts) => {
-    for (const key of ['none.teamOff', 'earlier.teamOff', 'teamUnread']) {
+    for (const key of ['none.teamOff', 'earlier.teamOff', 'teamUnread', 'tag.abandoned']) {
       expect((texts as Record<string, string>)[`sessionHistory.task.${key}`]).toBeTruthy();
     }
   });

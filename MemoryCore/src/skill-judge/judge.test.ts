@@ -2,9 +2,11 @@
 import { describe, expect, it, vi } from "vitest";
 import { DEFAULT_LLM_CALL_LOG_CONFIG, keepModelCall, modelCallsWritten } from "../core/report/llm-call-recorder.js";
 import type { ModelCallRecord } from "../core/report/llm-call-types.js";
+import { readSkillSuggestions } from "../skill-suggestions/read.js";
+import { splitByQuestion } from "../skill-suggestions/run-test-support.js";
 import { skillJudge, type SkillJudgeDeps } from "./judge.js";
 import { ACTIVE_PROMPT } from "./prompt.js";
-import { FAULTY_VERSION } from "./store.js";
+import { FAULTY_VERSION, rowReader } from "./store.js";
 import { bodyText, failed, judgement, judging, oneTask, oneUse, read, reply, skillCall, teamLangfuse, RUNTIME, type Answering } from "./test-support.js";
 import { SkillJudgeWorker } from "./worker.js";
 import { readFileSync } from "node:fs";
@@ -22,24 +24,28 @@ function held(answer: Answering) {
 }
 
 describe("a judged use", () => {
-  it("waits for a new split when a turn arrives between the session reads", async () => {
+  it("judges the task as it is now when a turn arrives while its turns are read", async () => {
     const h = judging();
     await oneUse(h);
     h.store.connection().prepare("UPDATE skill_use_judgements SET digest = 'stale'").run();
-    vi.spyOn(h.store, "firstSessionTurnEndAsync").mockImplementation(async (_user, _session, before) => {
-      queueMicrotask(() => h.store.connection().prepare("UPDATE skill_suggestion_sessions SET covered_turn_end = NULL, status = 'waiting'").run());
-      return before;
+    const read = h.store.sessionTurns.bind(h.store);
+    vi.spyOn(h.store, "sessionTurns").mockImplementation(async (...args) => {
+      const turns = await read(...args);
+      h.store.connection().prepare("UPDATE skill_suggestion_sessions SET covered_turn_end = NULL, status = 'waiting'").run();
+      return turns;
     });
     await h.pass(0);
-    expect(h.rows()).toEqual([expect.objectContaining({ status: "waiting", reason: "task_changed", asked_at: null })]);
+    expect(h.rows()).toEqual([expect.objectContaining({ status: "judged" })]);
   });
 
-  it("leaves the use waiting without a write when Core stops between the session reads", async () => {
+  it("leaves the use waiting without a write when Core stops while the turns are read", async () => {
     const h = judging();
     await oneUse(h);
-    vi.spyOn(h.store, "firstSessionTurnEndAsync").mockImplementation(async (_user, _session, before) => {
-      queueMicrotask(() => h.judge.stop());
-      return before;
+    const read = h.store.sessionTurns.bind(h.store);
+    vi.spyOn(h.store, "sessionTurns").mockImplementation(async (...args) => {
+      const turns = await read(...args);
+      h.judge.stop();
+      return turns;
     });
     await h.pass(0);
     expect(h.rows()).toEqual([expect.objectContaining({ status: "waiting", asked_at: null, goal: null, reason: "" })]);
@@ -183,7 +189,7 @@ describe("a judged use", () => {
     expect(h.rows()).toEqual([expect.objectContaining({ status: "waiting", goal: null, asked_at: null, tries: 0, reason: "task_changed", tokens_in: 100 })]);
   });
 
-  it("is stored when a new split of the same content comes during the call", async () => {
+  it("is stored when a split of a new turn comes during the call", async () => {
     const h = judging();
     const call = held((r) => reply(r, judgement()));
     h.source.answering = call.answering;
@@ -193,7 +199,8 @@ describe("a judged use", () => {
     const before = h.rows()[0]!.task_id;
     await h.turn("another job");
     await h.due();
-    expect(h.rows()[0]!.task_id).not.toBe(before);
+    expect(h.tasks()).toHaveLength(2);
+    expect(h.rows()[0]!.task_id).toBe(before);
     call.release();
     await running;
     expect(h.rows()).toEqual([expect.objectContaining({ status: "judged" })]);
@@ -253,13 +260,12 @@ describe("the content of a task", () => {
     onceJudged(h);
   });
 
-  it("waits while a new turn of the session is not split yet", async () => {
+  it("is judged while a new turn of the session is not split yet", async () => {
     const h = await changed(async (h) => {
       rev(h);
       await h.turn("and more", [read("c9", "pages")]);
     });
-    expect(h.source.requests).toEqual([]);
-    expect(h.rows()).toEqual([expect.objectContaining({ status: "waiting", tries: 0, reason: "task_changed", next_at: h.clock.now + 10 * MINUTE })]);
+    onceJudged(h);
   });
 });
 
@@ -498,6 +504,22 @@ describe("the judgements of the faulty version at a start", () => {
     expect(h.rows()).toEqual(before);
   });
 
+  it("does not judge the new row of a task that is not finished", async () => {
+    const h = judging();
+    await oneUse(h);
+    // A database from before: a task that is still open could have a judged use.
+    const db = h.store.connection();
+    db.prepare("UPDATE skill_use_judgements SET status = 'judged', prompt_version = ?").run(FAULTY_VERSION);
+    db.prepare("UPDATE skill_suggestion_tasks SET status = 'ongoing'").run();
+    restart(h);
+    await h.pass();
+    expect(h.source.asked()).toEqual([]);
+    expect(h.live()).toEqual([expect.objectContaining({ status: "waiting", prompt_version: null })]);
+    db.prepare("UPDATE skill_suggestion_tasks SET status = 'done'").run();
+    await h.pass();
+    expect(h.live()).toEqual([expect.objectContaining({ status: "judged", prompt_version: ACTIVE_PROMPT.version })]);
+  });
+
   it("judges the new row, which gets the version of now", async () => {
     const h = judging();
     await oneUse(h);
@@ -508,5 +530,155 @@ describe("the judgements of the faulty version at a start", () => {
       expect.objectContaining({ prompt_version: FAULTY_VERSION, replaced_at: expect.any(Number) }),
       expect.objectContaining({ status: "judged", prompt_version: ACTIVE_PROMPT.version, goal: "yes", replaced_at: null }),
     ]);
+  });
+});
+
+describe("the judge while a session runs", () => {
+  const rev = (h: ReturnType<typeof judging>, turnId: string) => h.store.connection().prepare("UPDATE device_capture_turns SET rev = rev + 1 WHERE turn_id = ?").run(turnId);
+  const sent = (h: ReturnType<typeof judging>) => h.source.asked().map((r) => r.user);
+  const page = async (h: ReturnType<typeof judging>) =>
+    (await readSkillSuggestions({ capture: h.store, store: h.search, team: async () => ({ wasOn: h.team.wasOn }) }, "user-a", "team-1", "sess-ag1")).tasks;
+
+  it("judges a finished task while its session has turns that no split read", async () => {
+    const h = judging();
+    await oneUse(h);
+    await h.turn("another job");
+    rev(h, "t-1");
+
+    await h.pass(0);
+
+    expect(h.rows()).toEqual([expect.objectContaining({ status: "judged" })]);
+  });
+
+  it("leaves the digest of a task that did not change as the split wrote it", async () => {
+    const h = judging();
+    await oneUse(h);
+    await h.turn("another job");
+    await h.due();
+    const split = h.rows()[0]!.digest;
+
+    await h.pass(0);
+
+    expect(h.rows()).toEqual([expect.objectContaining({ status: "judged", digest: split })]);
+  });
+
+  it("reads no turn outside the span of the task, and takes no skill body of a later one", async () => {
+    const h = judging();
+    await h.turn("another job");
+    const own = await h.turn("write the notes", [skillCall("c1", "notes")]);
+    await h.turn("run it", [], { slash: bodyText("pages") });
+    await h.due();
+    h.store.connection().prepare("UPDATE skill_use_judgements SET status = 'judged' WHERE task_id <> ?").run(h.taskOf("write the notes"));
+    const items = vi.spyOn(h.store, "itemsOf");
+
+    await h.pass(0);
+
+    expect([...new Set(items.mock.calls.map(([turn]) => turn.turnId))]).toEqual([own]);
+    expect(sent(h)).toEqual([expect.stringContaining('<skill name="notes">')]);
+    expect(sent(h)[0]).not.toContain("# pages");
+  });
+
+  it("gives an open task its state, abandoned after 3 days without a new line, and judges it once when it is finished", async () => {
+    const h = judging();
+    const say = (status: string, continues = "k1") => (h.split.answer = (body) => splitByQuestion(body, { status, ...(body.includes("[k1] ") ? { continues } : {}) }));
+    const DAY = 24 * 60 * MINUTE;
+    say("ongoing");
+    const last = h.clock.now;
+    await h.turn("write the notes", [skillCall("c1", "notes")], { endedAt: last });
+    await h.due();
+    const today = vi.spyOn(Date, "now");
+
+    today.mockReturnValue(last + 3 * DAY - MINUTE);
+    expect((await page(h)).map((t) => t.status)).toEqual(["ongoing"]);
+    today.mockReturnValue(last + 3 * DAY + MINUTE);
+    expect((await page(h)).map((t) => t.status)).toEqual(["abandoned"]);
+    await h.pass();
+    expect(h.source.asked()).toEqual([]);
+
+    h.clock.now = last + 4 * DAY;
+    today.mockImplementation(() => h.clock.now);
+    await h.turn("and more", [], { endedAt: h.clock.now });
+    await h.due();
+    expect((await page(h)).map((t) => t.status)).toEqual(["ongoing"]);
+
+    say("done");
+    await h.turn("finish it", [], { endedAt: h.clock.now });
+    await h.due();
+    expect((await page(h)).map((t) => t.status)).toEqual(["done"]);
+    await h.pass();
+    await h.pass();
+    expect(h.source.asked()).toHaveLength(1);
+  });
+
+  it("shows no turn of a time when the team was off", async () => {
+    const h = judging();
+    const off = h.clock.now + 5_000_000;
+    h.team.wasOn = (time) => time !== off;
+    h.split.answer = oneTask;
+    await h.turn("write the notes", [], { endedAt: off - 1 });
+    await h.turn("said while off", [], { endedAt: off });
+    await h.turn("and the rest", [], { endedAt: off + 1 });
+    h.clock.now = off + 1;
+    await h.due();
+
+    // Two lines of each counting turn, and none of the other: the places go on without a gap.
+    expect((await page(h)).map((t) => t.items)).toEqual([[[1, 4]]]);
+  });
+
+  it("keeps the label of its task on the page after later parts", async () => {
+    const h = judging();
+    await oneUse(h);
+    await h.pass(0);
+    const [row] = h.rows();
+    const shown = () =>
+      rowReader(h.store.connection())(
+        { userId: "user-a", sessionId: "sess-ag1", teamId: "team-1" },
+        { deviceId: "dev-a", streamId: "s1", turnId: "t-1", itemKey: String(row!.item_key) },
+      );
+
+    await h.turn("another job");
+    await h.due();
+
+    expect(shown()).toMatchObject({ status: "judged", taskLabel: "write the notes" });
+  });
+
+  /** The tasks of the earlier version have no time of their first and last turn. */
+  const forgetTimes = (h: ReturnType<typeof judging>) => h.store.connection().prepare("UPDATE skill_suggestion_tasks SET first_at = NULL, last_at = NULL").run();
+
+  it("judges a finished task of the earlier version, which has no times, on all its turns", async () => {
+    const h = judging();
+    h.split.answer = oneTask;
+    await h.turn("write the notes");
+    await h.turn("use them now", [skillCall("c1", "notes")]);
+    await h.turn("check the result");
+    await h.due();
+    forgetTimes(h);
+
+    await h.pass(0);
+
+    expect(h.rows()).toEqual([expect.objectContaining({ status: "judged" })]);
+    expect(sent(h)).toEqual([expect.stringContaining("write the notes")]);
+    expect(sent(h)[0]).toContain("use them now");
+    expect(sent(h)[0]).toContain("check the result");
+  });
+
+  it("shows an open task of the earlier version as ongoing until the session had no turn for 3 days", async () => {
+    const h = judging();
+    h.split.answer = (body) => splitByQuestion(body, { status: "ongoing" });
+    const DAY = 24 * 60 * MINUTE;
+    const first = h.clock.now;
+    await h.turn("write the notes", [], { endedAt: first });
+    await h.due();
+    h.clock.now = first + 2 * DAY;
+    await h.turn("another job", [], { endedAt: h.clock.now });
+    await h.due();
+    forgetTimes(h);
+    const last = first + 2 * DAY;
+    const today = vi.spyOn(Date, "now");
+
+    today.mockReturnValue(last + 3 * DAY - MINUTE);
+    expect((await page(h)).map((t) => t.status)).toEqual(["ongoing", "ongoing"]);
+    today.mockReturnValue(last + 3 * DAY + MINUTE);
+    expect((await page(h)).map((t) => t.status)).toEqual(["abandoned", "abandoned"]);
   });
 });

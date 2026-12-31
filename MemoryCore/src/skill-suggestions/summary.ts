@@ -16,7 +16,7 @@ export interface Summary {
 }
 
 function taskText(lines: readonly Line[]): string {
-  const text = lines.map((l) => `${l.role}: ${short(l.text, l.role === "USER" || l.role === "ASSISTANT" ? 1500 : 300)}`).join("\n");
+  const text = lines.map((l) => `${l.role}: ${short(l.text, l.role === "USER" || l.role === "AGENT" || l.role === "ASSISTANT" ? 1500 : 300)}`).join("\n");
   if (text.length <= MAX_TASK_CHARS) return text;
   return `${text.slice(0, MAX_TASK_CHARS / 2)}\n…\n${text.slice(-MAX_TASK_CHARS / 2)}`;
 }

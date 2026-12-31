@@ -22,7 +22,7 @@ const tables = (h: ReturnType<typeof setup>) =>
   (h.store.connection().prepare("SELECT name FROM main.sqlite_master WHERE type = 'table' AND name LIKE 'skill_suggestion_%'").all() as { name: string }[]).map((t) => t.name);
 
 describe("the search over two capture files", () => {
-  it("keeps its start time after the switch and reads the whole session from both files", async () => {
+  it("keeps its start time after the switch and splits only the turns that it is told of then", async () => {
     const before = setup();
     const worker = before.start();
     await before.ingest(oneTurn("t1", "ag1", 1, {}, "first question"));
@@ -49,7 +49,7 @@ describe("the search over two capture files", () => {
     h.clock.now += IDLE_MS;
     await next.runDue();
     const items = h.runs.flatMap((s) => s.teams.flatMap((t) => t.items.filter((i) => i.type === "user_message").map((i) => i.text)));
-    expect(items).toEqual(["first question", "second question"]);
+    expect(items).toEqual(["second question"]);
     const read = await readSkillSuggestions({ capture: h.store, store: own, team: async () => ({ wasOn: () => true }) }, USER.userId, "team-1", "sess-ag1");
     expect(read.tasks).toEqual([]);
     expect([own.groupOf("old-task"), own.group("old-group")]).toEqual([undefined, undefined]);

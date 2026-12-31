@@ -1174,8 +1174,8 @@ A document that no longer exists has `record_id` only. L0 messages come from `co
 |---|---|
 | `started_at` | When skill suggestions were first turned on |
 | `tools` | The recorder tools of the captured turns of this session and team; empty when there is no such turn |
-| `run` | `status` (`waiting`, `running`, `done`, `failed`, `skipped`), `reason`, `provider?` and `covered` (the tasks come from all turns of the session). `null` when no run is due or was made |
-| `tasks` | `task_id`, `label`, `work_kind`, `model_calls`, `summary`, `items` (first and last captured item of each run of the task, from 1), `steps` and `group` |
+| `run` | `status` (`waiting`, `running`, `done`, `failed`, `skipped`), `reason`, `provider?` and `covered` (the tasks come from all turns of the session; false while the session has turns that are not split yet). `null` when no run is due or was made |
+| `tasks` | `task_id`, `label`, `work_kind`, `status` (`done`; `ongoing`; `abandoned`: not finished, and no new line for 3 days), `model_calls`, `summary`, `items` (first and last captured item of each run of the task, from 1), `steps` and `group` |
 | `tasks[].steps` | `step` (1 split, 2 size, 3 summary, 4 similar tasks, 5 check of the pairs, 6 group, 7 skill), `status` (`passed`, `stopped`, `waiting`, `failed`), `reason`, `provider?`, `at`, `model`, `prompt_version`, and `scores`, `probabilities`, `guide`, `fit` or `skill` where the step has them |
 | `tasks[].group` | The group as it is now: `sessions`, `title`, `reason`, `skill`, `skill_state` (`checked`, `not_checked`), `skill_reason`, `skill_by_name`. `null` when the task is in no group |
 

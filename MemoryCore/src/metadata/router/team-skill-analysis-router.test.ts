@@ -445,7 +445,7 @@ describe("the task analysis switch of a team", () => {
   it("counts the sessions of the team, in get and in save", async () => {
     stops.noteTurns([{ userId: "u", sessionId: "s", agentKey: "a", endedAt: 1_000 }], 1_000, 0);
     const row = stops.takeDue(2_000)!;
-    stops.openWork(row, teamA, "digest", "version", false);
+    stops.openWork(row, teamA, "digest", "version");
     stops.finish(row);
     const one = { done: 1, waiting: 0, failed: 0 };
     expect((await get()).sessions).toEqual(one);
@@ -456,7 +456,7 @@ describe("the task analysis switch of a team", () => {
     for (const person of [admin, member]) {
       stops.noteTurns([{ userId: person.userId, sessionId: `s-${person.userId}`, agentKey: "a", endedAt: 1_000 }], 1_000, 0);
       const row = stops.takeDue(2_000)!;
-      stops.openWork(row, teamA, "digest", "version", false);
+      stops.openWork(row, teamA, "digest", "version");
       stops.finish(row);
     }
     expect((await some([member.userId])).body.data.sessions).toEqual({ ...noSessions, done: 1 });

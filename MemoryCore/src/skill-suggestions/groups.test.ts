@@ -53,10 +53,11 @@ const lettered = (answers: Record<string, number>, fail: () => Response | undefi
   return { h, turn: (agent: string, letter: string) => h.turns([[`${JOB} variant ${letter}`, 10]], agent) };
 };
 
-/** A split of the whole history into one task. */
+/** A split that puts all new lines into the task that is known, and names it as database work. */
 const oneTask = (body: string) => {
   const ids = [...body.matchAll(/^\[(t\d+)\] /gm)].map((m) => m[1]!);
-  return JSON.stringify({ tasks: [{ label: "one job", segments: [`${ids[0]}-${ids.at(-1)}`], parent_task: "", status: "done", pattern: "execution", work_kind: "Tune a slow database query of a service: read the plan, change the index and measure again; most effort: finding the scan in a large plan" }] });
+  const continues = /^\[(k\d+)\] /m.exec(body)?.[1] ?? "";
+  return JSON.stringify({ tasks: [{ label: "one job", segments: [`${ids[0]}-${ids.at(-1)}`], parent_task: "", status: "done", pattern: "execution", work_kind: "Tune a slow database query of a service: read the plan, change the index and measure again; most effort: finding the scan in a large plan", continues }] });
 };
 
 describe("similar tasks and groups", () => {
@@ -202,14 +203,14 @@ describe("similar tasks and groups", () => {
     expect(askedPairs(h)).toEqual([[h.task("ag3").taskId, h.task("ag1").taskId]]);
   });
 
-  it("replaces the tasks of a session that goes on, in its group too", async () => {
-    const h = running();
+  it("gives a task that the person goes on with a new id, in its group too", async () => {
+    const h = running(scripted({ split: (p, nth) => splitByQuestion(p.prompt, nth === 4 ? { continues: "k1" } : {}) }));
     await sessions(h, ["ag1", "ag2", "ag3"]);
     const before = h.task("ag3").taskId;
     await h.turns([["and what changed?", 1]], "ag3");
     await h.due();
     const ids = h.rows("tasks").map((r) => r.task_id);
-    expect(ids).toHaveLength(4);
+    expect(ids).toHaveLength(3);
     expect(ids).not.toContain(before);
     const members = h.rows("group_members").map((r) => r.task_id);
     expect(members.sort()).toEqual(["ag1", "ag2", "ag3"].map((a) => h.task(a).taskId).sort());
