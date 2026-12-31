@@ -2561,6 +2561,8 @@ export const enUS = {
   'history.skills.noToolCalls': 'Not recorded for this proposal (proposals made before this feature have none).',
   'history.skills.diff': 'SKILL.md diff against v{{base}}',
   'history.skills.decision': 'Decision',
+  'history.skills.decideInHub': 'Decide in the Skill Hub',
+  'history.skills.decideInHubNote': 'Only the owner decides, on the machine that has the skill.',
   'history.skills.decidedLine': '{{status}} by {{name}} at {{time}}',
   'history.skills.noReason': 'No reason given.',
   'history.skills.notDecided': 'Not decided yet.',

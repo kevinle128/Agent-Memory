@@ -4,6 +4,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { obsLogger } from "../core/report/obs-logger.js";
 import { createSkillHarness, skillMd, type SkillHarness } from "../core/skill/__contract__/skill-core-harness.js";
 import { SKILL_COPY_MAX_FILES } from "../core/skill/skill-copy.js";
 import type { SkillVersioning } from "../core/skill/skill-versioning.js";
@@ -1432,6 +1433,61 @@ describe("the proposals of a copy in the list", () => {
       expect(await listed(userKey, over)).toEqual([ordinary]);
       expect(await listed(userKey, { ...over, skill_id: copy })).toEqual([]);
     }
+  });
+
+  // Only the owner of a personal copy decides, in the Skill Hub: a page shows no decision buttons for such a row.
+  it.each([["the owner", "an"], ["a team admin", "lead-1"]])(
+    "marks each row of a personal copy and no other row, for %s, with one read of each skill",
+    async (_who, userKey) => {
+      const { copy, ordinary } = await proposals();
+      const [older] = (await h.core.listProposals({ team_id: T1, skill_id: copy })).items;
+      expect((await ask(handleProposalReject, "an", { proposal_id: older!.proposal_id, reason: "no" })).code).toBe(0);
+      await proposeInCore(copy);
+      const market = { marketplace: "official", plugin: "tools", skill_path: "skills/shared" };
+      const shared = (await send("an", pack("Shared.", {}, "shared"), folder("shared", "machine-b"), market)).skill_id!;
+      await proposeInCore(shared);
+      const reads = vi.spyOn(h.core, "syncedCopyTeam");
+
+      const res = await ask(handleProposalsList, userKey, {});
+
+      const items = (res.data as { items: Array<{ skill_id: string; decide_in_skill_hub?: boolean }> }).items;
+      const marks = (skillId: string) => items.filter((p) => p.skill_id === skillId).map((p) => ("decide_in_skill_hub" in p ? p.decide_in_skill_hub : "none"));
+      expect(marks(copy)).toEqual([true, true]);
+      expect(marks(ordinary)).toEqual(["none"]);
+      // The proposals of a shared copy are for the team admins only.
+      expect(marks(shared)).toEqual(userKey === "lead-1" ? ["none"] : []);
+      expect(reads.mock.calls.map(([skillId]) => skillId).sort()).toEqual([copy, ordinary, shared].sort());
+    },
+  );
+
+  // The mark is a hint for the page, so a read of an asset that fails takes only the mark away.
+  it("answers a team admin with every row and no mark when the asset of a copy cannot be read", async () => {
+    const { copy, ordinary } = await proposals();
+    const warn = vi.spyOn(obsLogger, "warn");
+    vi.spyOn(assets, "get").mockImplementation(() => {
+      throw new Error("metadata is down");
+    });
+
+    const res = await ask(handleProposalsList, "lead-1", { user_id: "lead-1" });
+
+    expect(res.code).toBe(0);
+    const items = (res.data as { items: Array<{ skill_id: string }> }).items;
+    expect(items.map((p) => p.skill_id).sort()).toEqual([copy, ordinary].sort());
+    expect(items.filter((p) => "decide_in_skill_hub" in p)).toEqual([]);
+    expect(warn).toHaveBeenCalledWith("skill.privateCopies.failed", { skill_id: copy, error: "metadata is down" });
+    warn.mockRestore();
+  });
+
+  it("marks a copy with no asset row, whose suggestion a team admin can neither reject nor approve", async () => {
+    const skill_id = await personalCopy();
+    const proposal_id = await proposeInCore(skill_id);
+    assets.delete(skill_id);
+    const by = { user_id: "lead-1" };
+
+    expect((await ask(handleProposalsList, "lead-1", by)).data).toMatchObject({ items: [{ proposal_id, decide_in_skill_hub: true }], total: 1 });
+    expect((await ask(handleProposalReject, "lead-1", { ...by, proposal_id, reason: "no" })).code).toBe(40301);
+    expect((await ask(handleProposalApprove, "lead-1", { ...by, proposal_id })).code).toBe(40001);
+    expect((await h.core.listProposals({ team_id: T1, skill_id })).items.map((p) => p.status)).toEqual(["pending"]);
   });
 
   it("counts and pages only the rows that it answers", async () => {

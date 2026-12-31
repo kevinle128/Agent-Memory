@@ -2518,6 +2518,8 @@ export const zhCN = {
   'history.skills.noToolCalls': '此建议未记录工具调用（本功能上线前的建议没有记录）。',
   'history.skills.diff': 'SKILL.md 与 v{{base}} 的差异',
   'history.skills.decision': '决定',
+  'history.skills.decideInHub': '请在 Skill Hub 中决定',
+  'history.skills.decideInHubNote': '只有所有者可以决定，并且需在装有该技能的电脑上操作。',
   'history.skills.decidedLine': '{{name}} 于 {{time}} {{status}}',
   'history.skills.noReason': '未填写原因。',
   'history.skills.notDecided': '尚未决定。',

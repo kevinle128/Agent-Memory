@@ -305,7 +305,7 @@ export function formatZodErr(err: ZodError): string {
  * is not looked at.
  */
 async function isCopyClosedTo(
-  core: SkillCore,
+  core: Pick<SkillCore, "syncedCopyTeam">,
   skillId: string,
   body: unknown,
   auth: V2AuthContext,
@@ -924,11 +924,20 @@ export async function handleProposalsList(body: unknown, auth: V2AuthContext, re
   const pre = await precheck(proposalsListRequestSchema, body, auth, deps, requestId, true);
   if (!pre.ok) { obsLogger.warn("skill.handleProposalsList.done", { req_id: requestId, code: pre.envelope.code, dur_ms: Date.now() - t0, reason: "precheck" }); return pre.envelope; }
   try {
+    // Each skill is read once: whether it is a synced copy serves the read rule and the mark of the rows.
+    const teams = new Map<string, Promise<string | null>>();
+    const copies: Pick<SkillCore, "syncedCopyTeam"> = {
+      syncedCopyTeam: (skillId) => {
+        let team = teams.get(skillId);
+        if (!team) teams.set(skillId, (team = pre.core.syncedCopyTeam(skillId)));
+        return team;
+      },
+    };
     const open = new Map<string, Promise<boolean>>();
     const isOpen = (p: SkillChangeProposal) => {
       let verdict = open.get(p.skill_id);
       if (!verdict) {
-        verdict = isCopyClosedTo(pre.core, p.skill_id, body, auth, deps, requestId, true).then((closed) => !closed);
+        verdict = isCopyClosedTo(copies, p.skill_id, body, auth, deps, requestId, true).then((closed) => !closed);
         open.set(p.skill_id, verdict);
       }
       return verdict;
@@ -939,11 +948,14 @@ export async function handleProposalsList(body: unknown, auth: V2AuthContext, re
       : undefined;
     const r = await listDecidableProposals(pre.core, pre.data, isOpen, gate);
     const owners = await proposalOwners(r.items, auth, deps);
+    const inHub = await privateCopies(copies, r.items, auth, deps);
     obsLogger.info("skill.handleProposalsList.done", { req_id: requestId, code: 0, dur_ms: Date.now() - t0, items: r.items.length, total: r.total });
-    return successEnvelope(
-      { items: r.items.map((p) => ({ ...toProposalView(p), ...owners.get(p.owner_agent_id) })), total: r.total },
-      requestId,
-    );
+    const items = r.items.map((p) => ({
+      ...toProposalView(p),
+      ...owners.get(p.owner_agent_id),
+      ...(inHub.has(p.skill_id) && { decide_in_skill_hub: true }),
+    }));
+    return successEnvelope({ items, total: r.total }, requestId);
   } catch (e) {
     obsLogger.error("skill.handleProposalsList.done", { req_id: requestId, dur_ms: Date.now() - t0 }, e instanceof Error ? e : undefined);
     return mapCoreError(e, requestId);
@@ -1033,6 +1045,28 @@ async function proposalOwners(
     obsLogger.warn("skill.proposalOwners.failed", { error: e instanceof Error ? e.message : String(e) });
   }
   return owners;
+}
+
+/** The skills of these proposals that are private synced copies: only their owner decides on them, in the Skill Hub. */
+async function privateCopies(
+  copies: Pick<SkillCore, "syncedCopyTeam">,
+  proposals: SkillChangeProposal[],
+  auth: V2AuthContext,
+  deps: SkillRouterDeps,
+): Promise<Set<string>> {
+  const found = new Set<string>();
+  for (const skillId of new Set(proposals.map((p) => p.skill_id))) {
+    if ((await copies.syncedCopyTeam(skillId)) === null) continue;
+    try {
+      // A listed copy passed the read rule, which needs the metadata service.
+      const asset = await (await deps.getMetadataService!(auth.serviceId)).getAssetById(skillId);
+      if (asset?.visibility !== "team") found.add(skillId);
+    } catch (e) {
+      // The mark is a hint for the page: without it the list still answers.
+      obsLogger.warn("skill.privateCopies.failed", { skill_id: skillId, error: e instanceof Error ? e.message : String(e) });
+    }
+  }
+  return found;
 }
 
 /** Page size used to read every matching proposal before the gate filters them. */

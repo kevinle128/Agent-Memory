@@ -22,6 +22,7 @@ import { DiffStats, DiffView } from '@/components/skill-diff/DiffView';
 import { ImprovementList } from '@/components/skill-diff/ImprovementList';
 import '@/components/skill-diff/skill-scope.css';
 import { useFeedback } from '../hooks/useFeedback';
+import { ProposalDecision } from './ProposalDecision';
 import { DetailSection, FeedbackBar, Pill, SessionLink, shortId, useErrorText, type Tone } from './shared';
 
 const PAGE_SIZE = 50;
@@ -272,28 +273,13 @@ export function SkillSuggestionsTab(props: {
               ) : (
                 <div className="_ph-mut">{t('history.skills.notDecided')}</div>
               )}
-              {(selected.status === 'pending' || selected.status === 'stale') && (
-                <div className="_ph-decide">
-                  <textarea
-                    className="_ph-textarea"
-                    rows={2}
-                    maxLength={1000}
-                    placeholder={t('history.skills.reasonPlaceholder')}
-                    value={reason}
-                    onChange={(e) => setReason(e.target.value)}
-                  />
-                  <div className="_ph-feedback-row">
-                    {selected.status === 'pending' && (
-                      <Button type="primary" loading={deciding} onClick={() => void decide(selected, 'approve')}>
-                        {t('skillScope.proposals.approve')}
-                      </Button>
-                    )}
-                    <Button disabled={deciding} onClick={() => void decide(selected, 'reject')}>
-                      {t('history.skills.rejectWithReason')}
-                    </Button>
-                  </div>
-                </div>
-              )}
+              <ProposalDecision
+                proposal={selected}
+                reason={reason}
+                busy={deciding}
+                onReason={setReason}
+                onDecide={(decision) => void decide(selected, decision)}
+              />
             </DetailSection>
 
             <DetailSection title={t('history.feedback.title')}>

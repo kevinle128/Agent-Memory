@@ -194,6 +194,8 @@ export interface SkillProposal {
   tool_calls?: SkillProposalToolCall[];
   /** Why the person approved or rejected. Empty when no reason was given. */
   decision_reason?: string;
+  /** Set for a private synced copy: only its owner decides, in the Skill Hub. */
+  decide_in_skill_hub?: boolean;
 }
 
 export interface SkillProposalToolCall {
