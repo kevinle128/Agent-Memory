@@ -62,6 +62,57 @@ describe("embedding provider routes", () => {
     expect((await call("/v3/meta/instance-upstream/embedding/get", {})).body.data.configured).toBe(false);
   });
 
+  const create = (endpoint: string) => call("/v3/meta/instance-upstream/embedding/create", {
+    provider: "openai", endpoint, model: "m", api_key: "secret-key", dimensions: 3,
+  });
+  const read = async () => (await call("/v3/meta/instance-upstream/embedding/get", {})).body.data;
+
+  it("takes an http address of a private network and stores it as typed", async () => {
+    expect((await create("http://10.0.0.5:8080/v1")).status).toBe(200);
+    expect((await read()).endpoint).toBe("http://10.0.0.5:8080/v1");
+  });
+
+  it.each([
+    "http://localhost:8080/v1",
+    "https://localhost/v1",
+    "http://127.0.0.1:8080/v1",
+    "https://127.0.0.1/v1",
+    "ftp://10.0.0.5/v1",
+    "http://user:pass@10.0.0.5/v1",
+    "http://10.0.0.5/v1?tenant=a",
+    "http://10.0.0.5/v1#part",
+  ])("refuses %s without a probe", async (endpoint) => {
+    const res = await create(endpoint);
+    expect(res.status).toBe(400);
+    expect(res.body.message).toMatch(/^EMBEDDING_ENDPOINT_INVALID: endpoint /);
+    expect(fetch).not.toHaveBeenCalled();
+    expect((await read()).configured).toBe(false);
+  });
+
+  it("probes a new address with the stored key and keeps the key", async () => {
+    await create("https://api.openai.com/v1");
+    vi.mocked(fetch).mockClear();
+    const res = await call("/v3/meta/instance-upstream/embedding/update", { endpoint: "http://10.0.0.5:8080/v1" });
+    expect(res.status).toBe(200);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const [url, init] = vi.mocked(fetch).mock.calls[0]!;
+    expect(String(url)).toBe("http://10.0.0.5:8080/v1/embeddings");
+    expect(new Headers(init!.headers).get("authorization")).toBe("Bearer secret-key");
+    expect(await service.getEmbeddingRuntimeConfig()).toMatchObject({ baseUrl: "http://10.0.0.5:8080/v1", apiKey: "secret-key" });
+  });
+
+  it("changes nothing when the probe of a new address fails", async () => {
+    await create("https://api.openai.com/v1");
+    const before = await read();
+    vi.mocked(fetch).mockClear();
+    vi.mocked(fetch).mockImplementation(async () => new Response("no", { status: 400 }));
+    const res = await call("/v3/meta/instance-upstream/embedding/update", { endpoint: "http://10.0.0.5:8080/v1" });
+    expect(res.body.message).toMatch(/^EMBEDDING_PROVIDER_REJECTED/);
+    expect(String(vi.mocked(fetch).mock.calls[0]![0])).toBe("http://10.0.0.5:8080/v1/embeddings");
+    expect(await read()).toEqual(before);
+    expect(before).toMatchObject({ enabled: true, endpoint: "https://api.openai.com/v1" });
+  });
+
   it("disables only the matching version after runtime auth failure", async () => {
     await call("/v3/meta/instance-upstream/embedding/create", {
       provider: "openai", endpoint: "https://api.openai.com/v1", model: "m", api_key: "secret-key", dimensions: 3,

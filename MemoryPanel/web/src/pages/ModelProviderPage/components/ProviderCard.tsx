@@ -290,7 +290,7 @@ export function ProviderCard({ kind, readOnly, onSaved }: ProviderCardProps) {
             <Form.Item
               label={t('providerCard.endpoint')}
               required
-              extra={t('providerCard.endpointHelp')}
+              extra={t(kind === 'embedding' ? 'providerCard.embedding.endpointHelp' : 'providerCard.endpointHelp')}
             >
               <Input
                 size="full"

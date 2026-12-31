@@ -1,13 +1,13 @@
 /**
- * AddProviderModal — creates an API-key model source: provider, base URL, key, formats and the
- * source name. The name is proposed by Core and editable until the first save, because it is part
- * of every model id that clients send. Clients are chosen on the API Key page, not here.
+ * ProviderFormModal — creates or edits an API-key model source: provider, base URL, key, formats
+ * and the source name. The name is proposed by Core and editable until the first save, because it
+ * is part of every model id that clients send. Clients are chosen on the API Key page, not here.
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button, Checkbox, Input, Modal, Select } from 'tea-component';
 import { tea } from '@/lib/tea-bridge';
-import { modelProvidersApi, type SourceFormat } from '@/lib/api/model-providers';
+import { modelProvidersApi, type ProviderGroup, type SourceFormat } from '@/lib/api/model-providers';
 import {
   PROVIDER_PRESETS,
   SOURCE_FORMATS,
@@ -15,15 +15,19 @@ import {
   toggleInList,
   validateSourceName,
 } from '@/lib/model-source';
-import { sourceErrorMessage } from '@/lib/source-error';
+import { sourceErrorCode, sourceErrorMessage, STALE_SOURCE_CODES } from '@/lib/source-error';
 import { SourceNameField } from '@/components/model-source/SourceNameField';
 
 interface Props {
+  /** The source to edit, as it was when the form opened. Left out to add one. */
+  group?: ProviderGroup;
   /** Source names that other groups and the pools already hold. */
   takenNames: ReadonlySet<string>;
   onClose: () => void;
-  /** Called after the source is created and the first model read ran. */
-  onCreated: (sourceName: string) => Promise<void>;
+  /** Called after the source is saved and its model read ran. */
+  onSaved: () => Promise<void>;
+  /** Called when the source changed or disappeared after the form opened. */
+  onStale: () => void;
 }
 
 function Row({ label, children }: { label: string; children: React.ReactNode }) {
@@ -35,20 +39,23 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
   );
 }
 
-export function AddProviderModal({ takenNames, onClose, onCreated }: Props) {
+export function ProviderFormModal({ group, takenNames, onClose, onSaved, onStale }: Props) {
   const { t } = useTranslation();
   const first = PROVIDER_PRESETS[0]!;
-  const [slug, setSlug] = useState(first.slug);
-  const [baseUrl, setBaseUrl] = useState(first.baseUrl);
+  // A stored provider without a preset shows as "other" and is sent only when the person picks another one.
+  const storedSlug = group ? presetOf(group.source_provider || 'custom').slug : first.slug;
+  const [slug, setSlug] = useState(storedSlug);
+  const [baseUrl, setBaseUrl] = useState(group?.base_url ?? first.baseUrl);
   const [apiKey, setApiKey] = useState('');
-  const [formats, setFormats] = useState<SourceFormat[]>([first.format]);
-  const [sourceName, setSourceName] = useState('');
+  const [formats, setFormats] = useState<SourceFormat[]>(group?.source_formats ?? [first.format]);
+  const [sourceName, setSourceName] = useState(group?.source_name ?? '');
   const [suggestion, setSuggestion] = useState('');
   const [saving, setSaving] = useState(false);
   const suggestionRef = useRef('');
 
   // Propose a source name for the provider. An untouched name follows the proposal.
   useEffect(() => {
+    if (group) return;
     let live = true;
     modelProvidersApi.suggestSourceName('api', slug).then(
       (name) => {
@@ -64,9 +71,11 @@ export function AddProviderModal({ takenNames, onClose, onCreated }: Props) {
     return () => {
       live = false;
     };
-  }, [slug]);
+  }, [group, slug]);
 
   function onProviderChange(next: string) {
+    // Picking the shown entry again must not replace the address with the preset one.
+    if (next === slug) return;
     const preset = presetOf(next);
     setSlug(next);
     setBaseUrl(preset.baseUrl);
@@ -74,38 +83,58 @@ export function AddProviderModal({ takenNames, onClose, onCreated }: Props) {
   }
 
   const problem = useMemo(() => validateSourceName(sourceName, takenNames), [sourceName, takenNames]);
-  const missing = !baseUrl.trim() || !apiKey.trim() || formats.length === 0 || problem !== null;
+  // An edit keeps the stored key and name, so neither one is asked for.
+  const missing = !baseUrl.trim() || formats.length === 0 || (!group && (!apiKey.trim() || problem !== null));
 
   async function save() {
     if (missing || saving) return;
     setSaving(true);
     try {
-      const group = await modelProvidersApi.create({
-        // The group needs its own unique name; the source name is unique by construction.
-        name: sourceName,
-        agents: [],
-        mode: 'custom_unified',
-        base_url: baseUrl.trim(),
-        api_key: apiKey.trim(),
-        source_name: sourceName,
-        source_provider: slug,
-        source_formats: formats,
-        source_enabled: true,
-      });
-      // First read of the model list. A failed read is stored on the group, not thrown.
-      await modelProvidersApi.refresh(group.group_id).catch(() => undefined);
-      tea.notify.success(t('modelProvider.toast.created', { name: sourceName }));
-      await onCreated(sourceName);
+      const saved = group ? await update(group) : await create();
+      // A failed read of the model list is stored on the group, not thrown.
+      await modelProvidersApi.refresh(saved.group_id).catch(() => undefined);
+      tea.notify.success(t(group ? 'modelProvider.toast.updated' : 'modelProvider.toast.created', { name: sourceName }));
+      await onSaved();
     } catch (e) {
       const message = sourceErrorMessage(e);
       if (message) tea.notify.error(message);
       else tea.notify.error(e);
-      setSaving(false);
+      const code = sourceErrorCode(e);
+      if (group && code && STALE_SOURCE_CODES.has(code)) onStale();
+      else setSaving(false);
     }
   }
 
+  function create() {
+    return modelProvidersApi.create({
+      // The group needs its own unique name; the source name is unique by construction.
+      name: sourceName,
+      agents: [],
+      mode: 'custom_unified',
+      base_url: baseUrl.trim(),
+      api_key: apiKey.trim(),
+      source_name: sourceName,
+      source_provider: slug,
+      source_formats: formats,
+      source_enabled: true,
+    });
+  }
+
+  function update(stored: ProviderGroup) {
+    const key = apiKey.trim();
+    return modelProvidersApi.update({
+      group_id: stored.group_id,
+      expected_version: stored.version,
+      base_url: baseUrl.trim(),
+      source_formats: formats,
+      // No property keeps the stored key; Core clears it on an empty string.
+      ...(key ? { api_key: key } : {}),
+      ...(slug !== storedSlug ? { source_provider: slug } : {}),
+    });
+  }
+
   return (
-    <Modal visible size="l" caption={t('modelProvider.add.title')} onClose={onClose} disableEscape={saving}>
+    <Modal visible size="l" caption={t(group ? 'modelProvider.edit.title' : 'modelProvider.add.title')} onClose={onClose} disableEscape={saving}>
       <Modal.Body>
         <div className="_memory-mp-form">
           <Row label={t('modelProvider.form.provider')}>
@@ -128,7 +157,7 @@ export function AddProviderModal({ takenNames, onClose, onCreated }: Props) {
           </Row>
           <Row label={t('modelProvider.form.apiKey')}>
             <Input.Password value={apiKey} onChange={setApiKey} size="l" autoComplete="off" placeholder="sk-••••" />
-            <div className="_memory-ms-help">{t('modelProvider.form.keyHelp')}</div>
+            <div className="_memory-ms-help">{t(group ? 'providerCard.keyKeep' : 'modelProvider.form.keyHelp')}</div>
           </Row>
           <Row label={t('modelProvider.form.formats')}>
             <div className="_memory-mp-tags" style={{ gap: 16 }}>
@@ -144,7 +173,7 @@ export function AddProviderModal({ takenNames, onClose, onCreated }: Props) {
             <SourceNameField
               value={sourceName}
               onChange={setSourceName}
-              saved={false}
+              saved={!!group}
               taken={takenNames}
               suggestion={suggestion}
               exampleModel=""

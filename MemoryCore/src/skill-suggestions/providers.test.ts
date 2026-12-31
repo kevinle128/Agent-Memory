@@ -534,6 +534,23 @@ describe("on the gateway", () => {
     expect(g.lines.filter((line) => line.startsWith("[skill-suggestions] call=skill-suggestion-split model=model-a "))).toHaveLength(2);
   });
 
+  it("keeps the vector of a finished task when the embedding provider gets another address", async () => {
+    const g = await onGateway();
+    g.set.split = setting("model-a");
+    const embedding = { provider: "openai", baseUrl: g.baseUrl, apiKey: "test-key", model: "test-embed", dimensions: 2, version: 1 };
+    g.set.embedding = embedding;
+    g.captured("sess-a");
+    await g.due();
+    expect(g.served.embeddings).toBe(1);
+
+    g.set.embedding = { ...embedding, baseUrl: `${g.baseUrl}/moved`, version: 2 };
+    g.captured("sess-b");
+    await g.due();
+    // One call for the new task only, and the old vector still compares with the new one.
+    expect(g.served.embeddings).toBe(2);
+    expect(g.db.prepare("SELECT reason FROM skill_suggestion_sessions WHERE session_id = 'sess-b'").get()).toEqual({ reason: "provider_missing provider=jev step=judge" });
+  });
+
   it("asks the pair question of the source that an admin chose for it", async () => {
     const g = await onGateway();
     g.set.split = setting("model-a");

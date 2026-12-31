@@ -3,6 +3,8 @@
 ._memory-mp-body { display: flex; flex-direction: column; gap: 16px; }
 ._memory-mp-body > .tea-card { width: 100%; margin-left: 0; margin-right: 0; }
 ._memory-mp-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+._memory-mp-actions { display: flex; gap: 8px; }
+._memory-mp-row-error { max-width: 260px; white-space: normal; overflow-wrap: anywhere; }
 
 ._memory-mp-form { display: grid; grid-template-columns: 160px minmax(0, 1fr); gap: 16px 20px; align-items: start; }
 ._memory-mp-label { padding-top: 6px; color: rgba(0, 0, 0, 0.7); font-size: 13px; }
