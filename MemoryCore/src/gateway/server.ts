@@ -125,7 +125,7 @@ import {
 } from "../api-trace/index.js";
 import { readApiTraceEnabled } from "../utils/env-config.js";
 import { readMongoEnvConfig } from "../utils/env-config.js";
-import { makeSkillRouteTable } from "./skill-handlers.js";
+import { makeSkillRouteTable, skillOwnerLookup } from "./skill-handlers.js";
 import { handleV3AnalyticsRoute, createAnalyticsChClientAsync } from "./analytics/index.js";
 import type { AnalyticsChClient } from "./analytics/index.js";
 import type { SkillRouterDeps as SkillRouterDeps } from "./skill-handlers.js";
@@ -1240,7 +1240,7 @@ export class TdaiGateway {
         // The same skill core that a request of this instance gets.
         const mode = this.storePool?.mode;
         const core = mode === "tcvdb" || mode === "mongodb" ? await this.resolveSkillCoreForInstance(instanceId) : this.core.getSkillCore();
-        return resolver(core, teamId);
+        return resolver(core, teamId, skillOwnerLookup(await this.ensureMetadataService(instanceId)));
       },
       now: Date.now,
       log: this.logger,

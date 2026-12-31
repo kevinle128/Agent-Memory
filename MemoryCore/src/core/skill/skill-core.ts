@@ -63,6 +63,8 @@ import {
   receiveSyncedFolder,
   type SkillOwnerLookup,
   type SyncedCopyAssets,
+  type SyncFolder,
+  type SyncFolderKey,
   reportUnsyncedFolder,
   SkillSyncError,
   type ReceiveSyncedSkillInput,
@@ -1064,6 +1066,11 @@ export class SkillCore {
     const store = asLocalSkillInventoryStore(this.store);
     if (!store) throw new Error("LOCAL_SKILL_INVENTORY_UNSUPPORTED");
     return store.replaceLocalSkillInventory(input);
+  }
+
+  /** The sync row of one folder, or null when there is none or the store keeps no synced copies. */
+  getSyncFolder(key: SyncFolderKey): SyncFolder | null {
+    return asSkillSyncStore(this.store)?.getSyncFolder(key) ?? null;
   }
 
   /** Rows for this user only. Hidden rows (present=0) are not returned. */
