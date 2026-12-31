@@ -1,0 +1,265 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`one conversation per session: the setting off > leaves the schema as it was, sessions file off 1`] = `
+[
+  "CREATE INDEX device_capture_gaps_state ON device_capture_gaps (device_id, stream_id, state, from_seq)",
+  "CREATE INDEX device_capture_git_blob_chunks_off ON device_capture_git_blob_chunks (sha256, off)",
+  "CREATE INDEX device_capture_git_blob_refs_sha ON device_capture_git_blob_refs (sha256)",
+  "CREATE INDEX device_capture_l1_outbox_unsent ON device_capture_l1_outbox (device_id, stream_id) WHERE sent = 0",
+  "CREATE INDEX device_capture_parts_received ON device_capture_parts (received_at)",
+  "CREATE INDEX device_capture_parts_upload ON device_capture_parts (device_id, stream_id, upload_id)",
+  "CREATE INDEX device_capture_rows_ex ON device_capture_rows (device_id, stream_id, ex, seq) WHERE ex IS NOT NULL",
+  "CREATE INDEX device_capture_rows_key ON device_capture_rows (device_id, stream_id, agent_key, pid, seq)",
+  "CREATE INDEX device_capture_rows_t ON device_capture_rows (t)",
+  "CREATE INDEX device_capture_turns_agent_end ON device_capture_turns (device_id, stream_id, agent_key, end_seq) WHERE agent_key IS NOT NULL",
+  "CREATE INDEX device_capture_turns_ended ON device_capture_turns (ended_at)",
+  "CREATE INDEX device_capture_turns_pending_l0 ON device_capture_turns (ended_at) WHERE complete = 1 AND l0_done = 0",
+  "CREATE INDEX device_capture_turns_pending_langfuse ON device_capture_turns (ended_at) WHERE complete = 1 AND langfuse_done = 0",
+  "CREATE INDEX device_capture_turns_pending_timeline ON device_capture_turns (device_id, stream_id, end_seq) WHERE complete = 1 AND recorded = 1 AND timeline_done = 0",
+  "CREATE INDEX device_capture_turns_pid_end ON device_capture_turns (device_id, stream_id, pid, end_seq) WHERE agent_key IS NULL",
+  "CREATE INDEX device_capture_turns_stream_end ON device_capture_turns (device_id, stream_id, end_seq)",
+  "CREATE INDEX device_capture_turns_unresolved ON device_capture_turns (ended_at) WHERE complete = 1 AND resolved = 0",
+  "CREATE INDEX device_capture_turns_user_ended ON device_capture_turns (user_id, ended_at)",
+  "CREATE INDEX device_capture_turns_user_task ON device_capture_turns (user_id, task_id)",
+  "CREATE INDEX device_capture_turns_user_team ON device_capture_turns (user_id, team_id, ended_at)",
+  "CREATE INDEX device_capture_turns_waiting_l0 ON device_capture_turns (device_id, stream_id, end_seq, ended_at, turn_id) WHERE complete = 1 AND l0_done = 0",
+  "CREATE INDEX device_capture_turns_waiting_langfuse ON device_capture_turns (device_id, stream_id, end_seq, ended_at, turn_id) WHERE complete = 1 AND langfuse_done = 0 AND langfuse_failed = 0",
+  "CREATE INDEX device_capture_turns_waiting_langfuse_team ON device_capture_turns (team_id, device_id, stream_id, end_seq, ended_at, turn_id) WHERE complete = 1 AND langfuse_done = 0 AND langfuse_failed = 0",
+  "CREATE INDEX device_capture_turns_waiting_task ON device_capture_turns (device_id, stream_id, end_seq, ended_at, turn_id) WHERE complete = 1 AND resolved = 0",
+  "CREATE INDEX device_capture_turns_waiting_timeline ON device_capture_turns (device_id, stream_id, end_seq, ended_at, turn_id) WHERE complete = 1 AND recorded = 1 AND timeline_done = 0",
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  "CREATE TABLE device_capture_batches (
+        device_id TEXT NOT NULL, batch_id TEXT NOT NULL, stream_id TEXT NOT NULL, user_id TEXT NOT NULL,
+        from_seq INTEGER NOT NULL, to_seq INTEGER NOT NULL, received_at INTEGER NOT NULL,
+        PRIMARY KEY (device_id, batch_id)
+      )",
+  "CREATE TABLE device_capture_blocks (
+        device_id TEXT NOT NULL, stream_id TEXT NOT NULL, step TEXT NOT NULL, turn_id TEXT NOT NULL, reason TEXT NOT NULL,
+        since INTEGER NOT NULL, tries INTEGER NOT NULL,
+        PRIMARY KEY (device_id, stream_id, step)
+      )",
+  "CREATE TABLE device_capture_gaps (
+        device_id TEXT NOT NULL, stream_id TEXT NOT NULL, kind TEXT NOT NULL, from_seq INTEGER NOT NULL, to_seq INTEGER NOT NULL,
+        turn_id TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, reason TEXT NOT NULL, first_seen_at INTEGER NOT NULL, closed_at INTEGER,
+        PRIMARY KEY (device_id, stream_id, kind, from_seq, turn_id)
+      )",
+  "CREATE TABLE device_capture_git (
+        device_id TEXT NOT NULL, stream_id TEXT NOT NULL, turn_id TEXT NOT NULL, kind TEXT NOT NULL,
+        pane TEXT NOT NULL, taken_at INTEGER NOT NULL, body BLOB NOT NULL, digest TEXT, tree_hash TEXT,
+        PRIMARY KEY (device_id, stream_id, turn_id, kind)
+      )",
+  "CREATE TABLE device_capture_git_blob_chunks (
+        sha256 TEXT NOT NULL, idx INTEGER NOT NULL, off INTEGER NOT NULL, len INTEGER NOT NULL, data BLOB NOT NULL,
+        PRIMARY KEY (sha256, idx)
+      )",
+  "CREATE TABLE device_capture_git_blob_refs (
+        device_id TEXT NOT NULL, stream_id TEXT NOT NULL, turn_id TEXT NOT NULL, sha256 TEXT NOT NULL,
+        PRIMARY KEY (device_id, stream_id, turn_id, sha256)
+      )",
+  "CREATE TABLE device_capture_git_blobs (
+        sha256 TEXT PRIMARY KEY, size INTEGER NOT NULL, total INTEGER NOT NULL
+      )",
+  "CREATE TABLE device_capture_items (
+        device_id TEXT NOT NULL, stream_id TEXT NOT NULL, turn_id TEXT NOT NULL, idx INTEGER NOT NULL, item TEXT NOT NULL,
+        PRIMARY KEY (device_id, stream_id, turn_id, idx)
+      )",
+  "CREATE TABLE device_capture_l1_outbox (
+        device_id TEXT NOT NULL, stream_id TEXT NOT NULL, turn_id TEXT NOT NULL, round_total INTEGER NOT NULL, rounds INTEGER NOT NULL,
+        team_id TEXT NOT NULL, agent_id TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (device_id, stream_id, turn_id, round_total)
+      )",
+  "CREATE TABLE device_capture_parts (
+        device_id TEXT NOT NULL, stream_id TEXT NOT NULL, seq INTEGER NOT NULL, upload_id TEXT NOT NULL,
+        idx INTEGER NOT NULL, sha256 TEXT NOT NULL, total INTEGER NOT NULL, data TEXT NOT NULL, received_at INTEGER NOT NULL,
+        PRIMARY KEY (device_id, stream_id, seq, upload_id, idx)
+      )",
+  "CREATE TABLE device_capture_pieces (
+        device_id TEXT NOT NULL, stream_id TEXT NOT NULL, piece_id TEXT NOT NULL, kind TEXT NOT NULL, start_seq INTEGER NOT NULL,
+        end_seq INTEGER NOT NULL, payload INTEGER NOT NULL, received_at INTEGER NOT NULL,
+        PRIMARY KEY (device_id, stream_id, piece_id)
+      )",
+  "CREATE TABLE device_capture_row_pieces (
+        sha BLOB PRIMARY KEY, refs INTEGER NOT NULL, data BLOB NOT NULL
+      )",
+  "CREATE TABLE device_capture_rows (
+        device_id TEXT NOT NULL, stream_id TEXT NOT NULL, seq INTEGER NOT NULL, user_id TEXT NOT NULL,
+        kind TEXT NOT NULL, tool TEXT, ex TEXT, agent_key TEXT, pid INTEGER, t INTEGER NOT NULL,
+        body BLOB NOT NULL, digest TEXT,
+        PRIMARY KEY (device_id, stream_id, seq)
+      )",
+  "CREATE TABLE device_capture_streams (
+        device_id TEXT NOT NULL, stream_id TEXT NOT NULL, user_id TEXT NOT NULL, through_seq INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (device_id, stream_id)
+      )",
+  "CREATE TABLE device_capture_turn_l0 (
+        device_id TEXT NOT NULL, stream_id TEXT NOT NULL, turn_id TEXT NOT NULL, l0_id TEXT NOT NULL,
+        PRIMARY KEY (device_id, stream_id, turn_id, l0_id)
+      )",
+  "CREATE TABLE device_capture_turns (
+        device_id TEXT NOT NULL, stream_id TEXT NOT NULL, turn_id TEXT NOT NULL, user_id TEXT NOT NULL,
+        session_id TEXT NOT NULL, tool TEXT NOT NULL, agent_key TEXT, pid INTEGER,
+        start_seq INTEGER NOT NULL DEFAULT 0, end_seq INTEGER NOT NULL, ended_at INTEGER NOT NULL,
+        injected TEXT, project TEXT,
+        complete INTEGER NOT NULL DEFAULT 0, l0_done INTEGER NOT NULL DEFAULT 0, recorded INTEGER NOT NULL DEFAULT 1,
+        langfuse_done INTEGER NOT NULL DEFAULT 0, langfuse_tries INTEGER NOT NULL DEFAULT 0, langfuse_next_at INTEGER NOT NULL DEFAULT 0, timeline_done INTEGER NOT NULL DEFAULT 0, task_claim TEXT, task_claim_kind TEXT, task_id TEXT, team_id TEXT, resolved INTEGER NOT NULL DEFAULT 0, l0_rounds INTEGER NOT NULL DEFAULT 0, rev INTEGER NOT NULL DEFAULT 0, digest TEXT, langfuse_failed INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (device_id, stream_id, turn_id)
+      )",
+]
+`;
+
+exports[`one conversation per session: the setting off > leaves the schema as it was, sessions file off 2`] = `[]`;
+
+exports[`one conversation per session: the setting off > leaves the schema as it was, sessions file on 1`] = `[]`;
+
+exports[`one conversation per session: the setting off > leaves the schema as it was, sessions file on 2`] = `
+[
+  "CREATE INDEX device_capture_gaps_state ON device_capture_gaps (device_id, stream_id, state, from_seq)",
+  "CREATE INDEX device_capture_git_blob_chunks_off ON device_capture_git_blob_chunks (sha256, off)",
+  "CREATE INDEX device_capture_git_blob_refs_sha ON device_capture_git_blob_refs (sha256)",
+  "CREATE INDEX device_capture_l1_outbox_unsent ON device_capture_l1_outbox (device_id, stream_id) WHERE sent = 0",
+  "CREATE INDEX device_capture_parts_received ON device_capture_parts (received_at)",
+  "CREATE INDEX device_capture_parts_upload ON device_capture_parts (device_id, stream_id, upload_id)",
+  "CREATE INDEX device_capture_rows_ex ON device_capture_rows (device_id, stream_id, ex, seq) WHERE ex IS NOT NULL",
+  "CREATE INDEX device_capture_rows_key ON device_capture_rows (device_id, stream_id, agent_key, pid, seq)",
+  "CREATE INDEX device_capture_rows_t ON device_capture_rows (t)",
+  "CREATE INDEX device_capture_skill_loads_name ON device_capture_skill_loads (substr(skill_name, instr(skill_name, ':') + 1))",
+  "CREATE INDEX device_capture_turns_agent_end ON device_capture_turns (device_id, stream_id, agent_key, end_seq) WHERE agent_key IS NOT NULL",
+  "CREATE INDEX device_capture_turns_ended ON device_capture_turns (ended_at)",
+  "CREATE INDEX device_capture_turns_open ON device_capture_turns (device_id, stream_id, end_seq) WHERE complete = 0",
+  "CREATE INDEX device_capture_turns_pending_l0 ON device_capture_turns (ended_at) WHERE complete = 1 AND l0_done = 0",
+  "CREATE INDEX device_capture_turns_pending_langfuse ON device_capture_turns (ended_at) WHERE complete = 1 AND langfuse_done = 0",
+  "CREATE INDEX device_capture_turns_pending_timeline ON device_capture_turns (device_id, stream_id, end_seq) WHERE complete = 1 AND recorded = 1 AND timeline_done = 0",
+  "CREATE INDEX device_capture_turns_pid_end ON device_capture_turns (device_id, stream_id, pid, end_seq) WHERE agent_key IS NULL",
+  "CREATE INDEX device_capture_turns_stream_end ON device_capture_turns (device_id, stream_id, end_seq)",
+  "CREATE INDEX device_capture_turns_unresolved ON device_capture_turns (ended_at) WHERE complete = 1 AND resolved = 0",
+  "CREATE INDEX device_capture_turns_user_ended ON device_capture_turns (user_id, ended_at)",
+  "CREATE INDEX device_capture_turns_user_task ON device_capture_turns (user_id, task_id)",
+  "CREATE INDEX device_capture_turns_user_team ON device_capture_turns (user_id, team_id, ended_at)",
+  "CREATE INDEX device_capture_turns_waiting_l0 ON device_capture_turns (device_id, stream_id, end_seq, ended_at, turn_id) WHERE complete = 1 AND l0_done = 0",
+  "CREATE INDEX device_capture_turns_waiting_langfuse ON device_capture_turns (device_id, stream_id, end_seq, ended_at, turn_id) WHERE complete = 1 AND langfuse_done = 0 AND langfuse_failed = 0",
+  "CREATE INDEX device_capture_turns_waiting_langfuse_team ON device_capture_turns (team_id, device_id, stream_id, end_seq, ended_at, turn_id) WHERE complete = 1 AND langfuse_done = 0 AND langfuse_failed = 0",
+  "CREATE INDEX device_capture_turns_waiting_task ON device_capture_turns (device_id, stream_id, end_seq, ended_at, turn_id) WHERE complete = 1 AND resolved = 0",
+  "CREATE INDEX device_capture_turns_waiting_timeline ON device_capture_turns (device_id, stream_id, end_seq, ended_at, turn_id) WHERE complete = 1 AND recorded = 1 AND timeline_done = 0",
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  "CREATE TABLE device_capture_batches (
+        device_id TEXT NOT NULL, batch_id TEXT NOT NULL, stream_id TEXT NOT NULL, user_id TEXT NOT NULL,
+        from_seq INTEGER NOT NULL, to_seq INTEGER NOT NULL, received_at INTEGER NOT NULL,
+        PRIMARY KEY (device_id, batch_id)
+      )",
+  "CREATE TABLE device_capture_blocks (
+        device_id TEXT NOT NULL, stream_id TEXT NOT NULL, step TEXT NOT NULL, turn_id TEXT NOT NULL, reason TEXT NOT NULL,
+        since INTEGER NOT NULL, tries INTEGER NOT NULL,
+        PRIMARY KEY (device_id, stream_id, step)
+      )",
+  "CREATE TABLE device_capture_gaps (
+        device_id TEXT NOT NULL, stream_id TEXT NOT NULL, kind TEXT NOT NULL, from_seq INTEGER NOT NULL, to_seq INTEGER NOT NULL,
+        turn_id TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, reason TEXT NOT NULL, first_seen_at INTEGER NOT NULL, closed_at INTEGER,
+        PRIMARY KEY (device_id, stream_id, kind, from_seq, turn_id)
+      )",
+  "CREATE TABLE device_capture_git (
+        device_id TEXT NOT NULL, stream_id TEXT NOT NULL, turn_id TEXT NOT NULL, kind TEXT NOT NULL,
+        pane TEXT NOT NULL, taken_at INTEGER NOT NULL, body BLOB NOT NULL, digest TEXT, tree_hash TEXT,
+        PRIMARY KEY (device_id, stream_id, turn_id, kind)
+      )",
+  "CREATE TABLE device_capture_git_blob_chunks (
+        sha256 TEXT NOT NULL, idx INTEGER NOT NULL, off INTEGER NOT NULL, len INTEGER NOT NULL, data BLOB NOT NULL,
+        PRIMARY KEY (sha256, idx)
+      )",
+  "CREATE TABLE device_capture_git_blob_refs (
+        device_id TEXT NOT NULL, stream_id TEXT NOT NULL, turn_id TEXT NOT NULL, sha256 TEXT NOT NULL,
+        PRIMARY KEY (device_id, stream_id, turn_id, sha256)
+      )",
+  "CREATE TABLE device_capture_git_blobs (
+        sha256 TEXT PRIMARY KEY, size INTEGER NOT NULL, total INTEGER NOT NULL
+      )",
+  "CREATE TABLE device_capture_items (
+        device_id TEXT NOT NULL, stream_id TEXT NOT NULL, turn_id TEXT NOT NULL, idx INTEGER NOT NULL, item TEXT NOT NULL,
+        PRIMARY KEY (device_id, stream_id, turn_id, idx)
+      )",
+  "CREATE TABLE device_capture_l1_outbox (
+        device_id TEXT NOT NULL, stream_id TEXT NOT NULL, turn_id TEXT NOT NULL, round_total INTEGER NOT NULL, rounds INTEGER NOT NULL,
+        team_id TEXT NOT NULL, agent_id TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (device_id, stream_id, turn_id, round_total)
+      )",
+  "CREATE TABLE device_capture_parts (
+        device_id TEXT NOT NULL, stream_id TEXT NOT NULL, seq INTEGER NOT NULL, upload_id TEXT NOT NULL,
+        idx INTEGER NOT NULL, sha256 TEXT NOT NULL, total INTEGER NOT NULL, data TEXT NOT NULL, received_at INTEGER NOT NULL,
+        PRIMARY KEY (device_id, stream_id, seq, upload_id, idx)
+      )",
+  "CREATE TABLE device_capture_pieces (
+        device_id TEXT NOT NULL, stream_id TEXT NOT NULL, piece_id TEXT NOT NULL, kind TEXT NOT NULL, start_seq INTEGER NOT NULL,
+        end_seq INTEGER NOT NULL, payload INTEGER NOT NULL, received_at INTEGER NOT NULL,
+        PRIMARY KEY (device_id, stream_id, piece_id)
+      )",
+  "CREATE TABLE device_capture_row_pieces (
+        sha BLOB PRIMARY KEY, refs INTEGER NOT NULL, data BLOB NOT NULL
+      )",
+  "CREATE TABLE device_capture_rows (
+        device_id TEXT NOT NULL, stream_id TEXT NOT NULL, seq INTEGER NOT NULL, user_id TEXT NOT NULL,
+        kind TEXT NOT NULL, tool TEXT, ex TEXT, agent_key TEXT, pid INTEGER, t INTEGER NOT NULL,
+        body BLOB NOT NULL, digest TEXT,
+        PRIMARY KEY (device_id, stream_id, seq)
+      )",
+  "CREATE TABLE device_capture_skill_loads (
+      device_id TEXT NOT NULL, stream_id TEXT NOT NULL, turn_id TEXT NOT NULL, item_key TEXT NOT NULL,
+      call_id TEXT, how TEXT NOT NULL, skill_name TEXT NOT NULL, skill_path TEXT,
+      partial INTEGER NOT NULL, edited INTEGER NOT NULL, sha256 TEXT, loaded_at INTEGER NOT NULL,
+      PRIMARY KEY (device_id, stream_id, turn_id, item_key)
+    )",
+  "CREATE TABLE device_capture_skill_loads_fill (id INTEGER PRIMARY KEY CHECK (id = 1), gen INTEGER NOT NULL, file TEXT NOT NULL, ended_at INTEGER NOT NULL, turn_row INTEGER NOT NULL, done INTEGER NOT NULL)",
+  "CREATE TABLE device_capture_skill_loads_old_sessions (user_id TEXT NOT NULL, session_id TEXT NOT NULL, PRIMARY KEY (user_id, session_id)) WITHOUT ROWID",
+  "CREATE TABLE device_capture_skill_loads_start (id INTEGER PRIMARY KEY CHECK (id = 1), started_at INTEGER NOT NULL)",
+  "CREATE TABLE device_capture_streams (
+        device_id TEXT NOT NULL, stream_id TEXT NOT NULL, user_id TEXT NOT NULL, through_seq INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (device_id, stream_id)
+      )",
+  "CREATE TABLE device_capture_switch (id INTEGER PRIMARY KEY CHECK (id = 1), write_file TEXT NOT NULL, gen INTEGER NOT NULL, changed_at INTEGER NOT NULL)",
+  "CREATE TABLE device_capture_turn_l0 (
+        device_id TEXT NOT NULL, stream_id TEXT NOT NULL, turn_id TEXT NOT NULL, l0_id TEXT NOT NULL,
+        PRIMARY KEY (device_id, stream_id, turn_id, l0_id)
+      )",
+  "CREATE TABLE device_capture_turns (
+        device_id TEXT NOT NULL, stream_id TEXT NOT NULL, turn_id TEXT NOT NULL, user_id TEXT NOT NULL,
+        session_id TEXT NOT NULL, tool TEXT NOT NULL, agent_key TEXT, pid INTEGER,
+        start_seq INTEGER NOT NULL DEFAULT 0, end_seq INTEGER NOT NULL, ended_at INTEGER NOT NULL,
+        injected TEXT, project TEXT,
+        complete INTEGER NOT NULL DEFAULT 0, l0_done INTEGER NOT NULL DEFAULT 0, recorded INTEGER NOT NULL DEFAULT 1,
+        langfuse_done INTEGER NOT NULL DEFAULT 0, langfuse_tries INTEGER NOT NULL DEFAULT 0, langfuse_next_at INTEGER NOT NULL DEFAULT 0, timeline_done INTEGER NOT NULL DEFAULT 0, task_claim TEXT, task_claim_kind TEXT, task_id TEXT, team_id TEXT, resolved INTEGER NOT NULL DEFAULT 0, l0_rounds INTEGER NOT NULL DEFAULT 0, rev INTEGER NOT NULL DEFAULT 0, digest TEXT, langfuse_failed INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (device_id, stream_id, turn_id)
+      )",
+  "CREATE TRIGGER device_capture_skill_loads_old_session AFTER INSERT ON device_capture_turns
+      WHEN new.ended_at < (SELECT started_at FROM device_capture_skill_loads_start WHERE id = 1)
+      BEGIN INSERT OR IGNORE INTO device_capture_skill_loads_old_sessions (user_id, session_id) VALUES (new.user_id, new.session_id); END",
+]
+`;

@@ -110,6 +110,15 @@ export function resolveCaptureRowPieces(): boolean {
   return (ENV.CAPTURE_ROW_PIECES ?? "").trim().toLowerCase() === "on";
 }
 
+/**
+ * Whether the request of a chat call is also kept as ranges of the one text of its session (`on`), or only as it came (`off`,
+ * the default). It needs CAPTURE_SESSIONS_FILE=on. Rows kept so are read in both cases, but not by a Core older than this
+ * switch. Source: `CAPTURE_CONVERSATIONS`.
+ */
+export function resolveCaptureConversations(): boolean {
+  return (ENV.CAPTURE_CONVERSATIONS ?? "").trim().toLowerCase() === "on";
+}
+
 /** Address of the Panel service that makes a user's default agent. Empty when not set. Source: `PANEL_BASE_URL`. */
 export function resolvePanelBaseUrl(): string {
   return (ENV.PANEL_BASE_URL ?? "").trim();

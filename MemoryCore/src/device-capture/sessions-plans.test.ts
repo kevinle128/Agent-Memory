@@ -82,7 +82,7 @@ function badLines(h: Rig, sql: string): string[] {
 }
 
 describe("the statements on the history file", () => {
-  it("search it by the stream, the user or the hash", async () => {
+  it.each([false, true])("search it by the stream, the user or the hash, conversations %s", async (conversations) => {
     const h = make();
     h.identityDown = true;
     h.open(false);
@@ -90,7 +90,7 @@ describe("the statements on the history file", () => {
     await h.send(batch(exchanges(3, 2), [mark("t3", 8)]));
     h.identityDown = false;
     h.sender = { send: async () => ({ outcome: "sent" }) };
-    h.open(true);
+    h.open(true, { conversations });
     const seen = record(h);
     await h.send(batch([{ ...exchanges(1)[2]!, seq: 9 }]));
     await h.send(batch(exchanges(10), [mark("t2", 5)]));
@@ -107,6 +107,7 @@ describe("the statements on the history file", () => {
     h.store.oldestTurnAt(DEV.userId, READ_ALL);
     h.store.gitBlobSlice("0".repeat(64), 0, 10);
     for (const step of STEPS) h.store.headTurns(step as "langfuse", 10, { teamId: "team-1", now: T0 });
+    if (conversations) h.store.dueTurns(10, { after: { deviceId: DEV.deviceId, streamId: STREAM } });
 
     const onHistory = [...seen].filter((sql) => /\bother\./.test(sql) && /^\s*(SELECT|WITH|INSERT|UPDATE|DELETE)/i.test(sql));
     expect(onHistory.length).toBeGreaterThan(20);

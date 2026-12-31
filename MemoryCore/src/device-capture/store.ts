@@ -15,6 +15,7 @@ import { pathToFileURL } from "node:url";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { gunzip, gunzipSync, gzip, gzipSync } from "node:zlib";
+import { isConversationRow, openConversationRow, packConversationRow, readConversationRow, type ConversationRow, type Range as CallRange, type StoredRequest } from "./conversation.js";
 import { buildProjectIdentity } from "./project-identity.js";
 import { READ_ALL, type ReadScope, type ViewerScope } from "./read-access.js";
 import { openRow, packSessionRow } from "./row-form.js";
@@ -244,6 +245,11 @@ export interface CaptureStoreOptions {
   sessionsFile?: boolean;
   /** New large rows are stored in pieces, each piece once (see row-pieces.ts). Off (the default), each row is stored whole. Rows in pieces are read in both cases. */
   rowPieces?: boolean;
+  /**
+   * The request of a chat call is stored once more as ranges of the one text of its session (see conversation.ts). It needs
+   * the sessions file. Off (the default), no table, column or row is different. Rows stored so are read in both cases.
+   */
+  conversations?: boolean;
   /** Gets one line with the time of each step of `init`. */
   log?: { info(message: string): void };
 }
@@ -285,6 +291,47 @@ function rollBackJournal(Db: Sqlite, file: string): void {
 }
 
 const nodeRequire = createRequire(import.meta.url);
+/** The session of a harness whose chat one conversation holds. */
+export interface ConversationKey {
+  userId: string;
+  /** Empty for a user without a team. */
+  teamId: string;
+  tool: string;
+  /** The id that the harness gives, not the one of the turn mark. */
+  sessionId: string;
+  /** Empty for the main agent. */
+  subagentId: string;
+}
+
+/** One call of a chat, to be added to its conversation. */
+export interface ConversationCall {
+  key: ConversationKey;
+  /** The number of the last piece when this one was made. */
+  cursor: number;
+  traceId: string;
+  /** The number of the request row in its stream. */
+  seq: number;
+  /** The time of the request, and the day after which the text may go (YYYYMMDD). */
+  t: number;
+  deleteDay: number;
+  /** Where the new text stands in the conversation, its length, and its gzip (empty when nothing is new). */
+  at: number;
+  length: number;
+  text: Buffer;
+  /** The gzip of the ranges as JSON, and the SHA-256 of the request. */
+  ranges: Buffer;
+  sha256: string;
+  deviceId: string;
+  streamId: string;
+  /** The request row as ranges; null when it keeps the form it has. */
+  form: { row: CaptureRow; head: Buffer; requestBytes: number } | null;
+}
+
+/** A stored body with what it needs to be opened. */
+type ReadRow = ReadBody & { src: string; request?: { stored: ConversationRow; parts: StoredRequest } };
+/** What the rows of one step share of a conversation: the places of its pieces and the text of those that a row touched. */
+type KeptConversations = Map<string, { list: { n: number; at: number; length: number }[]; text: Map<number, Uint8Array> }>;
+
 /** The stored bytes of a turn that one step of a read takes. */
 const READ_STEP_BYTES = 4 * 1024 * 1024;
 /** Small rows unpacked at once by a read that keeps none: each one takes memory of its own, and more are not faster. */
@@ -530,6 +577,36 @@ function createSkillLoadTables(db: DatabaseSync): void {
   `);
 }
 
+/** The tables of the conversations. Only the sessions file gets them, and only while they are on. */
+function createConversationTables(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS device_capture_conversations (
+      id INTEGER PRIMARY KEY, user_id TEXT NOT NULL, team_id TEXT NOT NULL, tool TEXT NOT NULL, session_id TEXT NOT NULL, subagent_id TEXT NOT NULL,
+      started_at INTEGER NOT NULL, current_cursor INTEGER NOT NULL, langfuse_cursor INTEGER NOT NULL DEFAULT 0,
+      -- Empty when the text is no longer here to be deleted.
+      delete_day INTEGER,
+      UNIQUE (user_id, team_id, tool, session_id, subagent_id)
+    );
+    CREATE INDEX IF NOT EXISTS device_capture_conversations_delete_day ON device_capture_conversations (delete_day);
+    CREATE TABLE IF NOT EXISTS device_capture_conversation_pieces (
+      conversation INTEGER NOT NULL, n INTEGER NOT NULL, at INTEGER NOT NULL, length INTEGER NOT NULL, text BLOB NOT NULL, ranges BLOB NOT NULL, sha256 TEXT NOT NULL,
+      PRIMARY KEY (conversation, n)
+    );
+    -- Stays when the text goes: which calls a turn has, and the number of each. A request row has one, whichever turn holds it.
+    CREATE TABLE IF NOT EXISTS device_capture_turn_calls (
+      device_id TEXT NOT NULL, stream_id TEXT NOT NULL, seq INTEGER NOT NULL, trace_id TEXT NOT NULL, conversation INTEGER NOT NULL, n INTEGER NOT NULL,
+      PRIMARY KEY (device_id, stream_id, seq)
+    );
+    CREATE INDEX IF NOT EXISTS device_capture_turn_calls_trace ON device_capture_turn_calls (trace_id);
+    CREATE INDEX IF NOT EXISTS device_capture_turn_calls_conversation ON device_capture_turn_calls (conversation);
+    -- The turns whose calls are still to be added to their conversations.
+    CREATE TABLE IF NOT EXISTS device_capture_conversation_due (
+      device_id TEXT NOT NULL, stream_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+      PRIMARY KEY (device_id, stream_id, turn_id)
+    );
+  `);
+}
+
 /**
  * The pids under which the rows of one agent are stored, NULL included. In the index of the rows `pid` stands before `seq`,
  * so a lookup needs both the agent and a pid to reach a range of numbers. Binds: device, stream, agent.
@@ -579,6 +656,8 @@ export class DeviceCaptureStore {
   sessionsTimeline?: (turn: TurnRecord, items: TimelineItem[]) => void;
   /** `main` is `sessions.db`. */
   private sessions = false;
+  /** The conversations are on: complete turns wait for their step. */
+  private conversations = false;
   /** The file that takes no writes is attached as `other`. */
   private attached = false;
   /** The files that have the index of the waiting turns of a team, as found at start. */
@@ -604,6 +683,8 @@ export class DeviceCaptureStore {
     if (this.dbPath !== ":memory:") mkdirSync(path.dirname(this.dbPath), { recursive: true });
     const sessionsFile = this.dbPath === ":memory:" ? null : sessionsDbPath(this.dbPath);
     this.sessions = sessionsFile !== null && this.options.sessionsFile === true;
+    this.conversations = this.options.conversations === true;
+    if (this.conversations && !this.sessions) throw new Error("CAPTURE_CONVERSATIONS=on needs CAPTURE_SESSIONS_FILE=on");
     let other: string | null = null;
     if (sessionsFile !== null && (this.sessions || existsSync(sessionsFile))) {
       const { gen, complete } = recordSwitch(Db, sessionsFile, this.sessions ? "sessions" : "old");
@@ -754,6 +835,7 @@ export class DeviceCaptureStore {
     this.db.exec("CREATE INDEX IF NOT EXISTS device_capture_turns_pending_timeline ON device_capture_turns (device_id, stream_id, end_seq) WHERE complete = 1 AND recorded = 1 AND timeline_done = 0");
     if (this.sessions) {
       this.sessionsSchema?.(this.db);
+      if (this.conversations) createConversationTables(this.db);
       // Made last: its presence says that the schema is whole. The history file does not get it.
       this.db.exec("CREATE INDEX IF NOT EXISTS device_capture_turns_open ON device_capture_turns (device_id, stream_id, end_seq) WHERE complete = 0");
     }
@@ -1562,6 +1644,7 @@ export class DeviceCaptureStore {
     const rows = this.db.prepare(`UPDATE device_capture_turns SET ${set} WHERE ${TURN} ${CHANGED}`).all(...args, dev, st, turnId);
     if (moved !== null) changedOne(rows.length);
     this.noteReopened(rows);
+    this.due(dev, st, turnId);
   }
 
   /** A turn that arrives with a lower end than a complete turn of its key takes its place before it: the successor starts at the new end and is built again. */
@@ -1951,23 +2034,25 @@ export class DeviceCaptureStore {
    * The next listed rows that fit a step, each with its stored body; a row over the size of a step is a step of its own.
    * Null when one of them is gone.
    */
-  private stepOf(t: TurnRecord, listed: ListedRow[], next: number, bodyOf: Map<string, StatementSync>): (ReadBody & { src: string })[] | null {
-    const bodies: (ReadBody & { src: string })[] = [];
+  private stepOf(t: TurnRecord, listed: ListedRow[], next: number, bodyOf: Map<string, StatementSync>): ReadRow[] | null {
+    const bodies: ReadRow[] = [];
+    const kept: KeptConversations = new Map();
     for (let size = 0; next < listed.length && (bodies.length === 0 || size + listed[next]!.bytes <= READ_STEP_BYTES); next++) {
       const { src, seq, bytes } = listed[next]!;
       let get = bodyOf.get(src);
       if (!get) bodyOf.set(src, (get = this.db.prepare(`SELECT body FROM ${src}.device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq = ?`)));
       const row = get.get(t.deviceId, t.streamId, seq) as { body: Buffer } | undefined;
       if (!row) return null;
-      bodies.push(this.read(src, row.body));
-      // A row in pieces is more than its body: it counts with its unpacked size.
-      size += isPieced(row.body) ? unpackedSize(row.body) : bytes;
+      bodies.push(this.read(src, row.body, kept));
+      // A row in pieces or in ranges is more than its body: it counts with its unpacked size.
+      size += isPieced(row.body) || isConversationRow(row.body) ? unpackedSize(row.body) : bytes;
     }
     return bodies;
   }
 
   /** A stored body of the file `src` with the pieces it names. */
-  private read(src: string, body: Uint8Array): ReadBody & { src: string } {
+  private read(src: string, body: Uint8Array, kept: KeptConversations = new Map()): ReadRow {
+    if (isConversationRow(body)) return { src, body, request: this.storedRequest(src, body, kept) };
     return {
       src,
       ...readPieces(body, () => {
@@ -1977,7 +2062,43 @@ export class DeviceCaptureStore {
     };
   }
 
-  private open(b: ReadBody & { src: string }): Promise<CaptureRow> {
+  /** The ranges of the call that a row names, and the pieces of its conversation that they touch. */
+  private storedRequest(src: string, body: Uint8Array, kept: KeptConversations): NonNullable<ReadRow["request"]> {
+    const stored = readConversationRow(body);
+    const table = `${src}.device_capture_conversation_pieces`;
+    const call = this.db.prepare(`SELECT ranges, sha256 FROM ${table} WHERE conversation = ? AND n = ?`).get(stored.conversation, stored.n) as { ranges: Uint8Array; sha256: string } | undefined;
+    if (!call) throw new Error("the call of a stored row is missing");
+    const ranges = JSON.parse(gunzipSync(call.ranges).toString("utf8")) as CallRange[];
+    const key = `${src}\u0000${stored.conversation}`;
+    let conversation = kept.get(key);
+    // These columns stand before the text, so no text is read for them.
+    if (!conversation) kept.set(key, (conversation = { list: this.db.prepare(`SELECT n, at, length FROM ${table} WHERE conversation = ? ORDER BY n`).all(stored.conversation) as { n: number; at: number; length: number }[], text: new Map() }));
+    const { list, text } = conversation;
+    const textOf = this.db.prepare(`SELECT text FROM ${table} WHERE conversation = ? AND n = ?`);
+    const touched = new Set<number>();
+    for (const range of ranges) {
+      if (typeof range === "string") continue;
+      const [at, length] = range;
+      // The places grow with the number of the piece, so the first piece of a range is found by halving.
+      let lo = 0;
+      for (let hi = list.length; lo < hi; ) {
+        const mid = (lo + hi) >> 1;
+        if (list[mid]!.at + list[mid]!.length <= at) lo = mid + 1;
+        else hi = mid;
+      }
+      for (; lo < list.length && list[lo]!.at < at + length; lo++) if (list[lo]!.length > 0) touched.add(lo);
+    }
+    const pieces = [...touched].sort((x, y) => x - y).map((i) => {
+      const { n, at } = list[i]!;
+      let packed = text.get(n);
+      if (!packed) text.set(n, (packed = (textOf.get(stored.conversation, n) as { text: Uint8Array }).text));
+      return { at, packed };
+    });
+    return { stored, parts: { ranges, sha256: call.sha256, pieces } };
+  }
+
+  private open(b: ReadRow): Promise<CaptureRow> {
+    if (b.request) return openConversationRow(b.request.stored, b.request.parts);
     return b.pieces ? openPieces(b) : openRow((b.src === "main") === this.sessions, b.body as Buffer);
   }
 
@@ -2108,6 +2229,7 @@ export class DeviceCaptureStore {
     const res = this.db.prepare(`UPDATE device_capture_turns SET complete = 1, start_seq = ?, langfuse_done = 0 WHERE ${TURN}`).run(startSeq, t.deviceId, t.streamId, t.turnId);
     if (moved !== null) changedOne(res.changes);
     this.changed.push({ userId: t.userId, sessionId: t.sessionId, agentKey: t.agentKey, endedAt: t.endedAt });
+    this.due(t.deviceId, t.streamId, t.turnId);
     return moved ?? t.rev;
   }
 
@@ -2164,10 +2286,16 @@ export class DeviceCaptureStore {
 
   /** The checked task and the team of the turn; the step is done whatever they are, so the turn is not tried again. */
   setTaskAndTeam(t: TurnRecord, taskId: string | null, teamId: string | null): void {
-    this.mark(t, (moved) => {
+    const write = (moved: boolean) => {
+      const stored = this.conversations ? (this.db.prepare(`SELECT team_id, resolved FROM main.device_capture_turns WHERE ${TURN}`).get(t.deviceId, t.streamId, t.turnId) as { team_id: string | null; resolved: number } | undefined) : undefined;
       const res = this.db.prepare(`UPDATE device_capture_turns SET task_id = ?, team_id = ?, resolved = 1 WHERE ${TURN}`).run(taskId, teamId, t.deviceId, t.streamId, t.turnId);
       if (moved) changedOne(res.changes);
-    });
+      // A turn that had a team and gets another one: its calls can stand in a conversation of the first, so the step looks again.
+      if (stored?.resolved && (stored.team_id ?? "") !== (teamId ?? "")) this.due(t.deviceId, t.streamId, t.turnId);
+    };
+    // One transaction also without the other file: the team that is read must be the one that is replaced.
+    if (this.conversations) this.tx(() => write(this.move(t) !== null));
+    else this.mark(t, write);
   }
 
   /**
@@ -2591,6 +2719,160 @@ export class DeviceCaptureStore {
     return { rows: n("device_capture_rows"), turns: n("device_capture_turns"), turnL0: n("device_capture_turn_l0"), batches: n("device_capture_batches") };
   }
 
+  // ── one conversation per session ─────────────────────────────────────────────────────────────
+
+  /** True when complete turns are added to conversations. */
+  get keepsConversations(): boolean {
+    return this.conversations;
+  }
+
+  /** Part of the transaction that completes or opens a turn: from then on its calls wait to be added. */
+  private due(dev: string, st: string, turnId: string): void {
+    if (this.conversations) this.db.prepare("INSERT OR IGNORE INTO main.device_capture_conversation_due (device_id, stream_id, turn_id) VALUES (?, ?, ?)").run(dev, st, turnId);
+  }
+
+  /**
+   * For each stream the first turn that waits for this step, once it has its team. A turn that waits holds back the later
+   * ones of its stream, so the calls are added in the order they were made. Paging as in `headTurns`.
+   */
+  dueTurns(limit: number, o: { after?: StreamRef | null; stream?: StreamRef } = {}): TurnRecord[] {
+    // Always a bound on the stream, so that the waiting turns are searched by their key and no table is scanned.
+    const args = o.stream ? [o.stream.deviceId, o.stream.streamId] : [o.after?.deviceId ?? "", o.after?.streamId ?? ""];
+    const scope = o.stream ? "d.device_id = ? AND d.stream_id = ?" : "(d.device_id, d.stream_id) > (?, ?)";
+    const due = (d: string, t: string) => `main.device_capture_conversation_due ${d} CROSS JOIN main.device_capture_turns ${t} ON ${t}.device_id = ${d}.device_id AND ${t}.stream_id = ${d}.stream_id AND ${t}.turn_id = ${d}.turn_id`;
+    const current = (a: string) => (this.attached ? ` AND ${isCurrent("main", a)}` : "");
+    const sql = `SELECT ${TURN_FIELDS.map((f) => `t.${f}`).join(", ")} FROM ${due("d", "t")} WHERE ${scope} AND t.complete = 1 AND t.resolved = 1${current("t")}
+      AND NOT EXISTS (SELECT 1 FROM ${due("e", "p")} WHERE e.device_id = d.device_id AND e.stream_id = d.stream_id AND p.complete = 1${current("p")} AND (p.end_seq, p.ended_at, p.turn_id) < (t.end_seq, t.ended_at, t.turn_id))
+      ORDER BY d.device_id, d.stream_id LIMIT ?`;
+    return (this.db.prepare(sql).all(...args, o.stream ? 1 : limit) as Record<string, unknown>[]).map((r) => this.turnOf(r));
+  }
+
+  /** The step is done for the turn, unless a late reply opened it again since `t` was read. */
+  clearDue(t: TurnRecord): void {
+    this.db
+      .prepare(`DELETE FROM main.device_capture_conversation_due WHERE ${TURN} AND NOT EXISTS (SELECT 1 FROM main.device_capture_turns WHERE ${TURN} AND rev <> ?)`)
+      .run(t.deviceId, t.streamId, t.turnId, t.deviceId, t.streamId, t.turnId, t.rev);
+  }
+
+  /**
+   * The conversation that holds the request row `seq`, when one does. The request then counts for the turn of `traceId`: the
+   * mark of an earlier turn can arrive late and take rows from a later one.
+   */
+  keepCall(traceId: string, deviceId: string, streamId: string, seq: number): { id: number; key: ConversationKey } | undefined {
+    const [call] = this.db.prepare("UPDATE main.device_capture_turn_calls SET trace_id = ? WHERE device_id = ? AND stream_id = ? AND seq = ? RETURNING conversation").all(traceId, deviceId, streamId, seq) as { conversation: number }[];
+    if (!call) return undefined;
+    const c = this.db.prepare("SELECT user_id, team_id, tool, session_id, subagent_id FROM main.device_capture_conversations WHERE id = ?").get(call.conversation) as { user_id: string; team_id: string; tool: string; session_id: string; subagent_id: string };
+    return { id: Number(call.conversation), key: { userId: c.user_id, teamId: c.team_id, tool: c.tool, sessionId: c.session_id, subagentId: c.subagent_id } };
+  }
+
+  /** The numbers in `(after, upTo]` of a stream whose request row is in a conversation, whichever key of rows they have. */
+  storedCalls(deviceId: string, streamId: string, after: number, upTo: number): number[] {
+    const rows = this.db.prepare("SELECT seq FROM main.device_capture_turn_calls WHERE device_id = ? AND stream_id = ? AND seq > ? AND seq <= ? ORDER BY seq").all(deviceId, streamId, after, upTo) as { seq: number }[];
+    return rows.map((r) => Number(r.seq));
+  }
+
+  /** True when the request row `seq` stands in this conversation. */
+  isCallOf(k: ConversationKey, deviceId: string, streamId: string, seq: number): boolean {
+    const c = this.conversationOf(k);
+    return !!c && !!this.db.prepare("SELECT 1 FROM main.device_capture_turn_calls WHERE device_id = ? AND stream_id = ? AND seq = ? AND conversation = ?").get(deviceId, streamId, seq, c.id);
+  }
+
+  /**
+   * Takes a conversation apart, so that the step builds it again from its rows: each request row gets its plain form back, then
+   * the pieces and the calls go and the turns of the calls wait again. The conversation and its cursor stay, so no number is used
+   * twice. False, and nothing changed, when a request row of it is no longer in Core.
+   */
+  async takeApart(id: number): Promise<boolean> {
+    const calls = this.db.prepare("SELECT device_id, stream_id, seq FROM main.device_capture_turn_calls WHERE conversation = ? ORDER BY device_id, stream_id, seq").all(id) as { device_id: string; stream_id: string; seq: number }[];
+    const at = (c: (typeof calls)[number]) => [c.device_id, c.stream_id, c.seq] as const;
+    const row = "device_id = ? AND stream_id = ? AND seq = ?";
+    const held = this.files().map((f) => this.db.prepare(`SELECT 1 FROM ${f}.device_capture_rows WHERE ${row}`));
+    if (!calls.every((c) => held.some((q) => q.get(...at(c))))) return false;
+    for (const c of calls) {
+      // Only a row of the write file is ever stored as ranges. A stop between two rows leaves rows that are read all the same.
+      const old = this.db.prepare(`SELECT body FROM main.device_capture_rows WHERE ${row}`).get(...at(c)) as { body: Uint8Array } | undefined;
+      if (!old || !isConversationRow(old.body)) continue;
+      const plain = await this.pack(await this.open(this.read("main", old.body)));
+      this.tx(() => {
+        const pieced = "pieces" in plain ? plain : null;
+        this.db.prepare(`UPDATE main.device_capture_rows SET body = ? WHERE ${row}`).run(pieced ? pieced.body : (plain as Buffer), ...at(c));
+        if (pieced) this.keepPieces(pieced.pieces);
+      });
+      await new Promise<void>((r) => setImmediate(r));
+    }
+    this.tx(() => {
+      // The turn that holds each row now, by the key of the row.
+      const wait = this.files().map((f) =>
+        this.db.prepare(`INSERT OR IGNORE INTO main.device_capture_conversation_due (device_id, stream_id, turn_id)
+          SELECT t.device_id, t.stream_id, t.turn_id FROM ${f}.device_capture_rows r CROSS JOIN main.device_capture_turns t
+            ON t.device_id = r.device_id AND t.stream_id = r.stream_id AND t.end_seq >= r.seq AND t.start_seq < r.seq AND t.complete = 1
+              AND t.agent_key IS r.agent_key AND (t.agent_key IS NOT NULL OR t.pid IS r.pid)
+          WHERE r.device_id = ? AND r.stream_id = ? AND r.seq = ?`),
+      );
+      for (const c of calls) for (const q of wait) q.run(...at(c));
+      this.db.prepare("DELETE FROM main.device_capture_conversation_pieces WHERE conversation = ?").run(id);
+      this.db.prepare("DELETE FROM main.device_capture_turn_calls WHERE conversation = ?").run(id);
+      this.db.prepare("UPDATE main.device_capture_conversations SET langfuse_cursor = 0 WHERE id = ?").run(id);
+    });
+    return true;
+  }
+
+  /** The number of the last piece of a conversation, 0 when there is none. */
+  conversationCursor(k: ConversationKey): number {
+    return Number(this.conversationOf(k)?.current_cursor ?? 0);
+  }
+
+  private conversationOf(k: ConversationKey): { id: number; current_cursor: number } | undefined {
+    return this.db
+      .prepare("SELECT id, current_cursor FROM main.device_capture_conversations WHERE user_id = ? AND team_id = ? AND tool = ? AND session_id = ? AND subagent_id = ?")
+      .get(k.userId, k.teamId, k.tool, k.sessionId, k.subagentId) as { id: number; current_cursor: number } | undefined;
+  }
+
+  /** The text of a conversation up to the piece `cursor`. */
+  async conversationText(k: ConversationKey, cursor: number): Promise<Buffer> {
+    const c = this.conversationOf(k);
+    if (!c) return Buffer.alloc(0);
+    const pieces = this.db.prepare("SELECT text FROM main.device_capture_conversation_pieces WHERE conversation = ? AND n <= ? AND length > 0 ORDER BY n").all(c.id, cursor) as { text: Uint8Array }[];
+    const parts: Buffer[] = [];
+    // Some at once: a long chat has thousands of pieces, and one wait for each of them takes most of the time.
+    for (let at = 0; at < pieces.length; at += UNPACK_ROWS) parts.push(...(await Promise.all(pieces.slice(at, at + UNPACK_ROWS).map((p) => gunzipAsync(p.text)))));
+    return Buffer.concat(parts);
+  }
+
+  /**
+   * Adds one call to its conversation: the piece, the call of the turn and the request row as ranges, all in one transaction.
+   * False, and nothing stored, when the conversation is no longer at the cursor that the piece was made for.
+   */
+  addCall(o: ConversationCall): boolean {
+    return this.tx(() => {
+      const found = this.conversationOf(o.key);
+      if (Number(found?.current_cursor ?? 0) !== o.cursor) return false;
+      const { userId, teamId, tool, sessionId, subagentId } = o.key;
+      const id = found
+        ? Number(found.id)
+        : Number(
+            this.db
+              .prepare("INSERT INTO main.device_capture_conversations (user_id, team_id, tool, session_id, subagent_id, started_at, current_cursor, delete_day) VALUES (?, ?, ?, ?, ?, ?, 0, ?)")
+              .run(userId, teamId, tool, sessionId, subagentId, o.t, o.deleteDay).lastInsertRowid,
+          );
+      const n = o.cursor + 1;
+      this.db.prepare("INSERT INTO main.device_capture_conversation_pieces (conversation, n, at, length, text, ranges, sha256) VALUES (?, ?, ?, ?, ?, ?, ?)").run(id, n, o.at, o.length, o.text, o.ranges, o.sha256);
+      this.db.prepare("INSERT INTO main.device_capture_turn_calls (device_id, stream_id, seq, trace_id, conversation, n) VALUES (?, ?, ?, ?, ?, ?)").run(o.deviceId, o.streamId, o.seq, o.traceId, id, n);
+      this.db.prepare("UPDATE main.device_capture_conversations SET current_cursor = ?, delete_day = MAX(COALESCE(delete_day, 0), ?) WHERE id = ?").run(n, o.deleteDay, id);
+      if (o.form) {
+        const at = [o.deviceId, o.streamId, o.seq] as const;
+        // A row of the other file is read only and keeps its form.
+        const old = this.db.prepare("SELECT body FROM main.device_capture_rows WHERE device_id = ? AND stream_id = ? AND seq = ?").get(...at) as { body: Uint8Array } | undefined;
+        if (old) {
+          if (isPieced(old.body)) this.dropPieces([old]);
+          const body = packConversationRow({ row: o.form.row, head: o.form.head, conversation: id, n }, o.form.requestBytes);
+          this.db.prepare("UPDATE main.device_capture_rows SET body = ? WHERE device_id = ? AND stream_id = ? AND seq = ?").run(body, ...at);
+        }
+      }
+      return true;
+    });
+  }
+
   // ── removal of a turn ────────────────────────────────────────────────────────────────────────
 
   l0IdsOfTurn(t: Pick<TurnRecord, "deviceId" | "streamId" | "turnId">): string[] {
@@ -2624,6 +2906,8 @@ export class DeviceCaptureStore {
       if (this.sessions) this.db.prepare(`DELETE FROM main.device_capture_skill_loads WHERE ${TURN}`).run(t.deviceId, t.streamId, t.turnId);
       this.db.prepare("DELETE FROM device_capture_l1_outbox WHERE device_id = ? AND stream_id = ? AND turn_id = ?").run(t.deviceId, t.streamId, t.turnId);
       this.db.prepare("DELETE FROM device_capture_blocks WHERE device_id = ? AND stream_id = ? AND turn_id = ?").run(t.deviceId, t.streamId, t.turnId);
+      // The conversation stays: later calls stand on its text.
+      if (this.conversations) this.db.prepare(`DELETE FROM main.device_capture_conversation_due WHERE ${TURN}`).run(t.deviceId, t.streamId, t.turnId);
       this.db.prepare(`DELETE FROM device_capture_turns WHERE ${TURN}`).run(t.deviceId, t.streamId, t.turnId);
       return removed;
     });
