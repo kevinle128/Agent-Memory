@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { agyUserMessage, codexUserMessage, extractContentText, extractCurrentTurnUserMessage, isAgySystemNotice } from "./l0-extract.js";
 import { groupByExchange } from "./langfuse-trace.js";
-import { asArray, asRecord, codexAuxiliary, jsonOf, parseJson, pathOf, readHttp, sseEvents, str, wsMessagesRaw } from "./parse.js";
+import { asArray, asRecord, codexAuxiliary, jsonOf, parseJson, pathOf, readHttp, sseEvents, str, wsMessagesRaw, type HttpMessage } from "./parse.js";
 import { findSkillLoads, skillBodyParts, type SkillBodyPart, type SkillLoad } from "./skill-loads.js";
 import type { CaptureRow } from "./store.js";
 
@@ -141,29 +141,44 @@ class Collector {
 
 // ── claude ───────────────────────────────────────────────────────────────────────────────────────
 
-function claudeExchange(c: Collector, group: CaptureRow[], ctx: TimelineContext): void {
-  const reqRow = lastOf(group, "req");
-  const req = readHttp(bytes(reqRow));
-  if (!reqRow || !req || !/^POST /.test(req.start) || pathOf(req) !== "/v1/messages") return;
-  // A subagent's own requests are left out; its call and result in the main loop stay.
-  if (req.headers["x-claude-code-agent-id"]) return;
+/**
+ * Which chat a request of Claude Code is a call of: the one of a subagent (`agent`), the one of the main agent (`main`, with
+ * what the timeline reads of it), or none, as for a title or a ping. A call that is marked `internal` is a prompt of the tool
+ * itself and no part of the chat.
+ */
+export function claudeCall(req: HttpMessage, injected: string | null) {
+  if (!/^POST /.test(req.start) || pathOf(req) !== "/v1/messages") return null;
+  // A subagent has a chat of its own, and every call of it belongs there.
+  const agent = req.headers["x-claude-code-agent-id"];
+  if (agent) return { agent, main: undefined };
   const requestClass = req.headers["x-claude-code-request-class"];
-  if (requestClass && requestClass !== "main") return;
+  if (requestClass && requestClass !== "main") return null;
   const body = jsonOf(req);
   if (!body) throw new Error("unreadable request body");
-  if (!Array.isArray(body.messages)) return;
+  if (!Array.isArray(body.messages)) return null;
   // Without the class header, a ping or a small model call with no tools is not the conversation.
-  if (!requestClass && (body.max_tokens === 1 || (/haiku/i.test(str(body.model)) && Array.isArray(body.tools) && body.tools.length === 0))) return;
+  if (!requestClass && (body.max_tokens === 1 || (/haiku/i.test(str(body.model)) && Array.isArray(body.tools) && body.tools.length === 0))) return null;
   // A thread-start request carries the earlier turns: only what follows its last assistant message is new.
   const all = body.messages as unknown[];
   const slice = all.slice(all.findLastIndex((m) => asRecord(m).role === "assistant") + 1);
   const results = slice.flatMap((m) => (asRecord(m).role === "user" ? asArray(asRecord(m).content) : [])).map(asRecord).filter((b) => b.type === "tool_result");
-  // The message rules drop a skill body, which the human did not type, so it is read here.
-  for (const part of skillBodyParts(all)) c.bodies.push({ ...part, seq: reqRow.seq, ts: reqRow.t });
-  const user = extractCurrentTurnUserMessage(slice, ctx.injected);
+  const user = extractCurrentTurnUserMessage(slice, injected);
   // Without the class header, a prompt with no human text and no tool result is an internal one of the tool (suggestion mode).
   // A main request keeps its reply even then: an agent message or an attachment can be all the prompt holds.
-  if (!user && results.length === 0 && !requestClass) return;
+  return { agent: "", main: { all, slice, results, user, internal: !user && results.length === 0 && !requestClass } };
+}
+
+function claudeExchange(c: Collector, group: CaptureRow[], ctx: TimelineContext): void {
+  const reqRow = lastOf(group, "req");
+  const req = readHttp(bytes(reqRow));
+  if (!reqRow || !req) return;
+  // A subagent's own requests are left out; its call and result in the main loop stay.
+  const call = claudeCall(req, ctx.injected)?.main;
+  if (!call) return;
+  const { all, slice, results, user } = call;
+  // The message rules drop a skill body, which the human did not type, so it is read here.
+  for (const part of skillBodyParts(all)) c.bodies.push({ ...part, seq: reqRow.seq, ts: reqRow.t });
+  if (call.internal) return;
   if (user) c.user(reqRow.seq, reqRow.t, user.content);
   for (const m of slice) {
     const msg = asRecord(m);
@@ -259,7 +274,7 @@ interface SocketMessage {
 }
 
 /** The messages of one socket in queue order, with the reasons for the parts that cannot be read. */
-async function socketMessages(group: CaptureRow[], ctx: TimelineContext): Promise<SocketMessage[]> {
+export async function socketMessages(group: CaptureRow[], ctx: TimelineContext): Promise<SocketMessage[]> {
   const open = group.find((r) => r.kind === "ws-open");
   const deflated = /permessage-deflate/i.test(open?.res ? Buffer.from(open.res, "base64").toString("latin1") : "");
   const out: SocketMessage[] = [];
@@ -342,7 +357,7 @@ function codexHttp(c: Collector, group: CaptureRow[], ctx: TimelineContext): voi
 
 // ── agy ──────────────────────────────────────────────────────────────────────────────────────────
 
-const GENERATE = /:(stream)?generateContent$/i;
+export const GENERATE = /:(stream)?generateContent$/i;
 
 interface AgyRequest {
   row: CaptureRow;

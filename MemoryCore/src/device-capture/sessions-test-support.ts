@@ -8,14 +8,15 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { gzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { RedisCaptureBuffer } from "./capture-buffer.js";
+import { isConversationRow, openConversationRow, readConversationRow, type Range } from "./conversation.js";
 import type { LangfuseSender } from "./langfuse-export.js";
 import { READ_ALL } from "./read-access.js";
 import { openRow } from "./row-form.js";
 import { isPieced, openPieces, readPieces } from "./row-pieces.js";
 import { DeviceCaptureService, type CaptureBatch, type CaptureResult, type CaptureTurnMark } from "./service.js";
-import { DeviceCaptureStore, sessionsDbPath, type CaptureRow } from "./store.js";
+import { DeviceCaptureStore, sessionsDbPath, type CaptureRow, type CaptureStoreOptions } from "./store.js";
 import { captureFrame, claudeExchangeRows, FakeRedis, httpRequest, httpResponse, sse, wsFrameRow, wsFrames, wsMsgRow, wsOpenRow, oneTeam } from "./test-support.js";
 
 export const DEV = { deviceId: "dev-a", userId: "user-a" };
@@ -86,13 +87,15 @@ export function rig(folder?: string) {
     notices: [] as string[],
     /** What a test can make fail or move. `sender` is read when the service is made. */
     identityDown: false,
+    /** The team that the turns of a user resolve to. */
+    team: "team-1",
     noticesDown: false,
     sender: undefined as LangfuseSender | undefined,
     now: T0,
 
-    open(sessionsFile: boolean): void {
+    open(sessionsFile: boolean, options: Omit<CaptureStoreOptions, "sessionsFile" | "log"> = {}): void {
       h.close();
-      h.store = new DeviceCaptureStore(old, { sessionsFile });
+      h.store = new DeviceCaptureStore(old, { ...options, sessionsFile });
       h.store.init();
       h.service = new DeviceCaptureService({
         store: h.store,
@@ -100,7 +103,7 @@ export function rig(folder?: string) {
           upsert: async (rows) => rows.forEach((r) => h.l0.set(r.id, `${r.role}: ${r.messageText}`)),
           deleteIds: async (ids) => ids.forEach((id) => h.l0.delete(id)),
         },
-        resolveIdentity: async () => ({ teamId: "team-1", identity: h.identityDown ? null : { teamId: "team-1", agentId: "agent-1", taskId: "default" }, reason: h.identityDown ? "not_ready" : null }),
+        resolveIdentity: async () => ({ teamId: h.team, identity: h.identityDown ? null : { teamId: h.team, agentId: "agent-1", taskId: "default" }, reason: h.identityDown ? "not_ready" : null }),
         afterL0: async (n) => {
           if (h.noticesDown) throw new Error("the pipeline is down");
           h.notices.push(n.key);
@@ -119,15 +122,15 @@ export function rig(folder?: string) {
       h.store = undefined as unknown as DeviceCaptureStore;
     },
 
-    async frame(kind: 1 | 2, body: unknown): Promise<CaptureResult> {
-      const out = await h.service.receiveFrame(DEV, captureFrame(kind, String(++requests).padStart(32, "0"), body), CALLER);
+    async frame(kind: 1 | 2, body: unknown, device = DEV): Promise<CaptureResult> {
+      const out = await h.service.receiveFrame(device, captureFrame(kind, String(++requests).padStart(32, "0"), body), CALLER);
       await h.service.settle();
       return out!;
     },
 
     /** One batch over the device channel; the answer without its request id. */
-    async send(b: CaptureBatch): Promise<{ status: number; code?: string; data?: Record<string, unknown> }> {
-      const { status, code, data } = await h.frame(1, b);
+    async send(b: CaptureBatch, device = DEV): Promise<{ status: number; code?: string; data?: Record<string, unknown> }> {
+      const { status, code, data } = await h.frame(1, b, device);
       return { status, ...(code ? { code } : {}), data: data as Record<string, unknown> };
     },
 
@@ -160,11 +163,20 @@ export function rig(folder?: string) {
       for (const [file, sessionsForm] of [[old, false], [sessions, true]] as const) {
         for (const r of h.query<{ stream_id: string; seq: number; body: Uint8Array }>(file, "SELECT stream_id, seq, body FROM device_capture_rows")) {
           const pieceOf = (s: Buffer) => h.query<{ data: Uint8Array }>(file, "SELECT data FROM device_capture_row_pieces WHERE hex(sha) = ?", s.toString("hex").toUpperCase())[0]?.data;
-          const row = isPieced(r.body) ? await openPieces(readPieces(r.body, () => pieceOf)) : await openRow(sessionsForm, Buffer.from(r.body));
+          const row = isConversationRow(r.body) ? await h.conversationRow(file, r.body) : isPieced(r.body) ? await openPieces(readPieces(r.body, () => pieceOf)) : await openRow(sessionsForm, Buffer.from(r.body));
           out.push({ file: path.basename(file), stream: r.stream_id, seq: Number(r.seq), hash: sha(JSON.stringify(row)) });
         }
       }
       return out.sort((a, b) => a.stream.localeCompare(b.stream) || a.seq - b.seq);
+    },
+
+    /** A row whose request is ranges, read with every piece of its conversation and not with the ones the ranges touch. */
+    conversationRow(file: string, body: Uint8Array): Promise<CaptureRow> {
+      const stored = readConversationRow(body);
+      const table = "device_capture_conversation_pieces";
+      const call = h.query<{ ranges: Uint8Array; sha256: string }>(file, `SELECT ranges, sha256 FROM ${table} WHERE conversation = ? AND n = ?`, stored.conversation, stored.n)[0]!;
+      const pieces = h.query<{ at: number; text: Uint8Array }>(file, `SELECT at, text FROM ${table} WHERE conversation = ? AND length > 0 ORDER BY n`, stored.conversation).map((p) => ({ at: Number(p.at), packed: p.text }));
+      return openConversationRow(stored, { ranges: JSON.parse(gunzipSync(call.ranges).toString("utf8")) as Range[], sha256: call.sha256, pieces });
     },
 
     /** The newest copy of every turn of both files, without the revision, which a move raises. */

@@ -125,6 +125,17 @@ Core keeps the captured sessions in SQLite files in the metadata folder of the i
 - After it was on, do not run a Core image older than `caa6aed`: it cannot read the rows in pieces. Turn the switch `off` instead: new rows are whole again, and the rows in pieces stay readable.
 - Rows that were stored before stay as they are.
 
+## One conversation for each session
+
+`CAPTURE_CONVERSATIONS` of Core: `on` also keeps the requests of one session of a coding tool as one text that only grows. Each request adds only what is new, and its stored row then names the places in that text. Core gives the same bytes back when it reads the row. `off` (the default) changes no table and no row. It is not set in `memory-core.yaml`.
+
+- It needs `CAPTURE_SESSIONS_FILE=on`. Without it Core does not start.
+- A conversation belongs to one user, one team, one tool, one session ID of that tool and, for Claude Code, one subagent. Only `sessions.db` holds the conversations.
+- A request stays as it was when nothing says for certain which session it belongs to. Child agents of Codex are such a case: they carry the session ID of their parent. The log of Core counts these requests.
+- Turn it on only after a Core that knows the switch runs. An older Core cannot read the rows that are stored this way.
+- After it was on, do not run a Core image that was built before the switch. Turn the switch `off` instead: new rows are stored as before, and the rows with places stay readable.
+- Rows of turns that were complete before stay as they are. A conversation begins with the next request of its session.
+
 ## Deploy path
 
 A push to `master` runs `.github/workflows/deploy.yml`. It builds and pushes
