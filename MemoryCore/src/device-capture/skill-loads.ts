@@ -669,24 +669,31 @@ export function documentCallText(name: string, args: unknown, alsoTaken: RegExp)
 }
 
 const baseName = (path: string) => path.split(/[\\/]/).at(-1)!;
+/** A path from the root of a drive, without a `..`; `~` is left out, as the home folder of the call is not known. */
+const ROOTED = /^(?:\/|[A-Za-z]:[\\/])(?!.*(?:^|[\\/])\.\.(?:[\\/]|$))/;
+const rootedForm = (path: string) => path.replace(/\\/g, "/").replace(/\/{2,}/g, "/").replace(/(?:\/\.)+(?=\/|$)/g, "");
+/** Whether a written path can be the file at `path`: of the same name, and not in another folder when both paths are rooted. */
+const canBeFile = (written: string, path: string) =>
+  baseName(written) === baseName(path) && (!ROOTED.test(written) || !ROOTED.test(path) || rootedForm(written) === rootedForm(path));
 /** A `sed` or a `tee` with its arguments: a quoted script can hold the signs that end a command. */
 const SED_OR_TEE = /\b(?:sed|tee)\b(?:'[^']*'|"(?:\\.|[^"\\])*"|[^;|&\n'"<>])*/g;
 /** A redirect to a quoted path, which can hold a space. */
 const QUOTED_REDIRECT = />>?\s*(["'])([^"'\n]+)\1/g;
 
 /**
- * Whether a call writes a file with the name of `path`, or can have written it. The folder and the status of the call are
- * not looked at: a doubt is a write. A copy and a program that does not name the file in a write form are not seen.
+ * Whether a call writes the file at `path`, or can have written it. The folder is looked at only when the written path
+ * and `path` are both rooted; the status of the call is not looked at: a doubt is a write. A copy and a program that does
+ * not name the file in a write form are not seen.
  */
 export function writesFile(call: ToolCallItem, path: string): boolean {
   const name = baseName(path);
-  if (["Write", "Edit", "MultiEdit"].includes(call.name)) return baseName(str(asRecord(call.args).file_path)) === name;
+  if (["Write", "Edit", "MultiEdit"].includes(call.name)) return canBeFile(str(asRecord(call.args).file_path), path);
   if (call.name !== "Bash" && call.name !== "apply_patch" && !CODEX_SHELL.includes(call.name)) return false;
   const text = commandText(call.args);
   // Each form of a write names the file: most calls end here, without a search of their text.
   if (!text.includes(name)) return false;
   const targets = [...shellWrites(text, DOCUMENT_END, "Add File|Update File"), ...[...text.matchAll(QUOTED_REDIRECT)].map((m) => m[2]!)];
-  if (targets.some((target) => baseName(target.trim()) === name)) return true;
+  if (targets.some((target) => canBeFile(target.trim(), path))) return true;
   const edits = [...text.matchAll(SED_OR_TEE)].map((m) => m[0]).filter((part) => part.startsWith("tee") || /\s(?:-[a-zA-Z]*i|--in-place)/.test(part));
   // A program in a here-document can write each file that the call names.
   if (HERE_DOCUMENT.test(text)) edits.push(text);

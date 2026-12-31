@@ -112,14 +112,13 @@ function briefCalls(lines: readonly Line[], items: readonly TimelineItem[]): Too
   // Each word is matched from its start only: a search from each place of a long word takes too long.
   const paths = new Set(first.text.split(PATH_END).flatMap((word) => DOCUMENT_PATH.exec(word.replace(/^[@:]+/, ""))?.[0] ?? []));
   const from = items.findIndex((i) => i.id === first.item.id) + 1;
-  /** The place of the first call that writes a file of this name. */
+  /** The place of the first call that writes this file, or can have written it. */
   const writes = new Map<string, number>();
   const firstWrite = (path: string) => {
-    const name = path.split(/[\\/]/).at(-1)!;
-    let at = writes.get(name);
+    let at = writes.get(path);
     if (at === undefined) {
-      at = items.findIndex((i) => i.type === "tool_call" && writesFile(i, name));
-      writes.set(name, at < 0 ? (at = items.length) : at);
+      at = items.findIndex((i) => i.type === "tool_call" && writesFile(i, path));
+      writes.set(path, at < 0 ? (at = items.length) : at);
     }
     return at;
   };

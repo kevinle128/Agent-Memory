@@ -186,7 +186,7 @@ describe("a file that the agent wrote itself", () => {
     ["MultiEdit", { file_path: "report.md", edits: [{ old_string: "a", new_string: "All sorted." }] }],
     ["Bash", { command: "echo All sorted. > /w/report.md" }],
     ["Bash", { command: "echo All sorted. >> report.md" }],
-    ["Bash", { command: 'echo All sorted. > "/my work/report.md"' }],
+    ["Bash", { command: 'echo All sorted. > "my work/report.md"' }],
     ["Bash", { command: "echo All sorted. | tee /w/report.md" }],
     ["Bash", { command: "echo All sorted. | tee /w/copy.txt report.md" }],
     ["Bash", { command: "sed -i 's/open/sorted/;s/a/b/' /w/other.md /w/report.md" }],
@@ -232,6 +232,23 @@ describe("a file that the agent wrote itself", () => {
   ])("is shown for %j when the agent wrote none of its files", (command) => {
     const { text } = made([tool(3, "Write", { file_path: "/w/report.md", content: "All sorted." }), sh(4, command, "Sort by date.")], { request });
     expect(briefs(text)).toEqual(["Sort by date."]);
+  });
+
+  it.each([
+    ["Write", { file_path: "/out/brief.md", content: "All sorted." }],
+    ["Bash", { command: "echo All sorted. > /out/brief.md" }],
+  ])("is shown after %s %j of a file of its name in another rooted folder", (name, args) => {
+    const { text } = made([tool(3, name, args), sh(4, "cat /w/brief.md", "Sort by date.")], { request });
+    expect(briefs(text)).toEqual(["Sort by date."]);
+  });
+
+  it.each([
+    ["Write", { file_path: "brief.md", content: "All sorted." }],
+    ["Write", { file_path: "/w/./brief.md", content: "All sorted." }],
+    ["Write", { file_path: "/x/../w/brief.md", content: "All sorted." }],
+    ["Bash", { command: "echo All sorted. > ~/brief.md" }],
+  ])("is no brief after %s %j, which can be the file of the request", (name, args) => {
+    expect(briefs(made([tool(3, name, args), sh(4, "cat /w/brief.md", "Sort by date.")], { request }).text)).toEqual([]);
   });
 
   it("shows only the report of a call that sends both files on to another file", () => {
