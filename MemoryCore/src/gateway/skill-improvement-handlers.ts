@@ -19,6 +19,7 @@ import {
   activeCatalogTeamIds,
   formatZodErr,
   isActiveTeamAdmin,
+  privateSkillOwnerLookup,
   resolveCatalogUser,
   resolveInventoryCore,
   skillOwnerLookup,
@@ -134,7 +135,7 @@ export async function handleImprovementList(body: unknown, auth: V2AuthContext, 
       return readRefused(requestId);
     }
     const store = deps.getSkillLoadStore?.() ?? null;
-    const resolve = resolver(loaded.core, team_id, skillOwnerLookup(meta));
+    const resolve = resolver(loaded.core, team_id, skillOwnerLookup(meta), privateSkillOwnerLookup(meta));
     const items = [];
     for (const { proposal, head } of await waitingSuggestions(loaded.core, resolve, meta, team_id, owner_user_id)) {
       const { numbers, uses, good_uses } = await evidenceOf(store, resolve, team_id, owner_user_id, proposal.proposal_id, head);

@@ -2179,6 +2179,14 @@ export function skillOwnerLookup(meta: CatalogMeta) {
   return async (skillId: string): Promise<string | null> => (await meta.getAssetById(skillId))?.owner_user_id ?? null;
 }
 
+/** The owner of a skill only while its asset is private, else null. */
+export function privateSkillOwnerLookup(meta: CatalogMeta) {
+  return async (skillId: string): Promise<string | null> => {
+    const asset = await meta.getAssetById(skillId);
+    return asset?.visibility === "private" ? asset.owner_user_id ?? null : null;
+  };
+}
+
 export function syncedCopyAssets(meta: CatalogMeta): SyncedCopyAssets {
   return {
     ownerOf: skillOwnerLookup(meta),

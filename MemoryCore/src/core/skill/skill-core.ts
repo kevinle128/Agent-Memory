@@ -1109,7 +1109,7 @@ export class SkillCore {
   }
 
   /** The folders of all persons, or of one, that feed a synced copy now. */
-  findSyncFolders(filter: { team_id: string; skill_id: string; user_id?: string }): SyncFolder[] {
+  findSyncFolders(filter: { team_id: string; skill_id?: string; user_id?: string }): SyncFolder[] {
     return asSkillSyncStore(this.store)?.findSyncFolders(filter) ?? [];
   }
 

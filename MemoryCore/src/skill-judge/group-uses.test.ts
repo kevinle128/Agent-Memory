@@ -248,7 +248,7 @@ describe("the count of each problem", () => {
     const rows = () => store.connection().prepare("SELECT * FROM skill_use_judgements ORDER BY id").all();
     const before = rows();
     group([asBody, asBody], [asRead, asBody]);
-    const real = () => resolver(harness!.core, "team-1", async () => null);
+    const real = () => resolver(harness!.core, "team-1", async () => null, async () => null);
     expect(await counts(UNKNOWN, real())).toEqual([]);
     const { skill_id } = await harness.core.create({ team_id: "team-1", agent_id: "agent-1", user_id: "ana", name: "alpha", content });
     const added = { kind: "core", skill_id };
