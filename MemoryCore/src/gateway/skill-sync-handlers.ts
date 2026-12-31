@@ -193,7 +193,7 @@ async function adminOfCopy(
   }
 }
 
-function readRefused(requestId: string): ApiResponseEnvelope {
+export function readRefused(requestId: string): ApiResponseEnvelope {
   return errorEnvelope(40301, "only the owner or a team admin reads this", requestId, { error_code: "SKILL_SYNC_READ_REFUSED" });
 }
 
@@ -205,7 +205,7 @@ const SYNC_ERROR_STATUS: Partial<Record<SkillSyncError["code"], number>> = {
   HEAD_MOVED: 40901,
 };
 
-function syncFailure(e: unknown, requestId: string, deps: SkillRouterDeps): ApiResponseEnvelope {
+export function syncFailure(e: unknown, requestId: string, deps: SkillRouterDeps): ApiResponseEnvelope {
   if (e instanceof SkillSyncError) {
     if (e.code === "UNSUPPORTED") return errorEnvelope(50301, e.message, requestId);
     return errorEnvelope(SYNC_ERROR_STATUS[e.code] ?? 40001, e.message, requestId, { error_code: `SKILL_SYNC_${e.code}` });

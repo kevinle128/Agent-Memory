@@ -1268,10 +1268,21 @@ describe("who a route answers about a personal copy", () => {
       ...READS.map(([label]) => [label, 0]),
       ...WRITES.map(([label]) => [label, 40001]),
       ["proposal approve", 40001],
-      ["proposal reject", 0],
+      // Only the owner rejects a suggestion for a personal copy, and needs a reason; this request has none.
+      ["proposal reject", userKey === "an" ? 40001 : 40301],
       ["extracted edit", 40001],
       ["delete", 0],
     ]);
+  });
+
+  it.each(["an", "lead-1"])("leaves the suggestion waiting after a refused rejection, for %s", async (userKey) => {
+    const skill_id = await personalCopy();
+    const proposal_id = await proposeInCore(skill_id);
+
+    expect((await ask(handleProposalReject, userKey, { proposal_id })).code).not.toBe(0);
+
+    expect((await h.core.listProposals({ team_id: T1, skill_id })).items.map((p) => [p.proposal_id, p.status, p.decided_by])).toEqual([[proposal_id, "pending", ""]]);
+    expect(versionsOf(skill_id)).toBe(2);
   });
 
   it("refuses an extracted change that would apply at once", async () => {

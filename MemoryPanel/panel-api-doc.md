@@ -271,6 +271,7 @@ POST /api/v1/meta/agent/create
 | usage/list | 使用统计列表 |
 | sync/send | 上传机器上用过的 skill 目录（私有副本），或上报无法同步的原因 |
 | sync/list | 查某人在一个团队里的同步副本（本人或团队管理员） |
+| improvements/list | 查某人个人同步副本的待处理改进建议（本人或团队管理员） |
 | sync/stop | 团队管理员删除同步副本的内容 |
 | sync/allow | 团队管理员允许该副本重新同步 |
 | sync/merge | 同步副本的主人推送两台机器合并后的新版本 |

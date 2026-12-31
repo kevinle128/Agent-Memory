@@ -156,6 +156,7 @@ import type { SessionRawCallDeps } from "./session-history-raw-handlers.js";
 import { makeSkillLoadRouteTable, resolver } from "./skill-load-handlers.js";
 import { SYNCED_ORIGIN } from "../core/skill/types.js";
 import { makeSkillSyncRouteTable } from "./skill-sync-handlers.js";
+import { makeSkillImprovementRouteTable } from "./skill-improvement-handlers.js";
 import { handleOffloadV2Route } from "../offload_server/router.js";
 import type { OffloadV2Deps } from "../offload_server/router.js";
 import { resolveV3StrictIsolation } from "../utils/env-config.js";
@@ -1816,6 +1817,7 @@ export class TdaiGateway {
         ...makeSessionHistoryRouteTable(),
         ...makeSkillLoadRouteTable(),
       ...makeSkillSyncRouteTable(),
+        ...makeSkillImprovementRouteTable(),
       } as Record<
         string,
         (body: unknown, auth: import("./v2-schemas.js").V2AuthContext, requestId: string, deps: unknown) => Promise<import("./v2-schemas.js").ApiResponseEnvelope>

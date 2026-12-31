@@ -13,7 +13,7 @@ const MAX_GROUPS = 50;
 /** Loads that are worked without a pause: this runs on the thread of the gateway. */
 const LOADS_PER_PART = 100;
 /** The values of `follow` that the score counts. */
-const SCORED = new Set(["full", "broken", "not_used"]);
+export const SCORED = new Set(["full", "broken", "not_used"]);
 
 /** Finds the stored skill and version of a load, as the read routes of skill loads do, and the names its loads have. */
 export type Resolve = ((stored: StoredSkillLoad) => Promise<{ skill: { kind: string }; version: number | string }>) & {
@@ -38,13 +38,13 @@ interface JudgedRow {
   judgedAt: number;
 }
 
-export type SkillUse = JudgedRow & { userId: string; sessionId: string; version: number | string };
+export type SkillUse = JudgedRow & { userId: string; sessionId: string; version: number | string; stored: StoredSkillLoad };
 
 /**
  * The live judged uses of one skill that the caller needs, the oldest load first. Uses of another skill of the same name are
  * dropped here, before anything is made of the list.
  */
-async function usesOfSkill({ capture, resolve }: SkillReads, teamId: string, name: string, skill: object, needs: (row: JudgedRow) => boolean): Promise<SkillUse[]> {
+async function usesOfSkill({ capture, resolve }: SkillReads, teamId: string, name: string, skill: object, needs: (row: JudgedRow, stored: StoredSkillLoad) => boolean): Promise<SkillUse[]> {
   const db = capture.connection();
   if (!hasJudgeTable(db) || !hasGroupTable(db)) return [];
   const read = db.prepare(`SELECT j.id, j.status, j.follow, j.problem_step AS problemStep, j.problem_text AS problemText, l.group_id AS groupId, l.at, j.correction, j.judged_at AS judgedAt
@@ -59,9 +59,9 @@ async function usesOfSkill({ capture, resolve }: SkillReads, teamId: string, nam
     const { turn, load } = stored;
     if (load.edited) continue;
     const row = read.get(turn.userId, turn.sessionId, teamId, turn.deviceId, turn.streamId, turn.turnId, load.itemKey) as unknown as JudgedRow | undefined;
-    if (!row || !needs(row)) continue;
+    if (!row || !needs(row, stored)) continue;
     const found = await resolve(stored);
-    if (JSON.stringify(found.skill, keys) === want) out.push({ ...row, userId: turn.userId, sessionId: turn.sessionId, version: found.version });
+    if (JSON.stringify(found.skill, keys) === want) out.push({ ...row, userId: turn.userId, sessionId: turn.sessionId, version: found.version, stored });
   }
   return out;
 }
@@ -84,6 +84,11 @@ export async function knownProblems(reads: SkillReads, teamId: string, name: str
 /** The judged uses of a stored skill. */
 export async function judgedUses(reads: SkillReads, teamId: string, name: string, skill: { kind: string }): Promise<SkillUse[]> {
   return skill.kind === "unknown" ? [] : usesOfSkill(reads, teamId, name, skill, (row) => row.status === "judged");
+}
+
+/** The uses of a stored skill by one person, whatever their status, each with its load. */
+export async function usesByPerson(reads: SkillReads, teamId: string, name: string, skill: object, userId: string): Promise<SkillUse[]> {
+  return usesOfSkill(reads, teamId, name, skill, (_row, stored) => stored.turn.userId === userId);
 }
 
 /** The count of each problem and version. With `allowed`, only those uses are problems, a lone correction is one, and `of` lists them. */

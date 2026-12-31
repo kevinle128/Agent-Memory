@@ -37,6 +37,7 @@ describe('skill action allowlist', () => {
     'sync/stop',
     'sync/allow',
     'sync/merge',
+    'improvements/list',
   ])('allows %s', (action) => {
     expect(isAllowedSkillAction(action)).toBe(true);
   });
@@ -53,6 +54,8 @@ describe('skill action allowlist', () => {
     expect(SKILL_LIST_ACTIONS.has('team-catalog/upsert')).toBe(false);
     expect(SKILL_LIST_ACTIONS.has('usage/record')).toBe(false);
     expect(SKILL_LIST_ACTIONS.has('team-catalog/request/list')).toBe(true);
+    expect(SKILL_LIST_ACTIONS.has('improvements/list')).toBe(true);
+    expect(SKILL_USER_KEY_ACTIONS).toContain('improvements/list');
     expect(SKILL_LIST_ACTIONS.has('team-catalog/request/approve')).toBe(false);
     for (const action of SKILL_ACTIONS.filter((name) => name.startsWith('team-catalog/'))) {
       expect(SKILL_USER_KEY_ACTIONS).toContain(action);
