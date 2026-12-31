@@ -733,6 +733,26 @@ describe("one person of a team", () => {
     expect(h.owed()).toEqual([]);
   });
 
+  it("opens again only the owed session of the person who is on again, not that of another who is still off", async () => {
+    const h = started();
+    const mine = `team-1 ${USER.userId}`;
+    await h.turns([[JOB, 10]], "ag1", OTHER_USER);
+    await h.turns([[NOTES, 10]], "ag2");
+    h.sw.off(B);
+    h.sw.off(mine);
+    await h.due();
+    expect(h.owed()).toEqual(["sess-ag1 team-1", "sess-ag2 team-1"]);
+    const waiting = h.state("sess-ag1");
+    // A later time, so that a row that is opened and skipped again does not look as before.
+    h.clock.now += MINUTE;
+    h.sw.on(mine);
+    for (let i = 0; i < 3; i++) await h.worker.runDue();
+    expect(h.state("sess-ag2")).toMatchObject({ status: "done", reason: "" });
+    expect(h.state("sess-ag1")).toEqual(waiting);
+    expect(waiting).toMatchObject({ status: "skipped", reason: "team_off" });
+    expect(h.owed()).toEqual(["sess-ag1 team-1"]);
+  });
+
   it("asks no further call once the person is taken out during their run, and keeps the paid split for later", async () => {
     let h!: Running;
     const model = scripted({

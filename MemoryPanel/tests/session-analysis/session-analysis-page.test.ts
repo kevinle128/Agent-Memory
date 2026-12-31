@@ -342,6 +342,41 @@ describe('the rendered page', () => {
     expect(text(s)).toContain('On for 1 person');
   });
 
+  it('takes no input while a save runs, at the test of the models and at the save of the switch', async () => {
+    // One step keeps another model than the suggested one, so that the button of the suggested set stays.
+    const s = await loaded({ row: some, settings: { ...steps(), 'skill-pair': setting({ model: 'claude-sonnet-5-6' }) } });
+    const model = deferred<ReturnType<typeof setting>>();
+    const team = deferred<typeof some>();
+    s.api.update.mockReturnValueOnce(model.promise);
+    s.api.save.mockReturnValueOnce(team.promise);
+    /** Whether each control of the page is disabled. Each kind of control has to be there. */
+    const disabled = () => {
+      const button = (words: string) => elements(s).filter((e) => e.props.children === words);
+      const controls = [modes(s), [searchBox(s)], button('Clear all'), boxes(s), button('Use the suggested set'), [saveControl(s)]];
+      expect(controls.map((list) => list.length)).toEqual([3, 1, 1, members.length, 1, 1]);
+      const lists = (html(s).match(/<select[^>]*>/g) ?? []).map((tag) => tag.includes('disabled=""'));
+      expect(lists).toHaveLength(SKILL_STEPS.length);
+      return [...controls.flat().map((e) => !!e.props.disabled), ...lists];
+    };
+    const change = () => {
+      s.store.toggleUser('u3', true);
+      s.store.choose('skill-split', gpt);
+    };
+    change();
+    expect(disabled()).not.toContain(true);
+    const running = s.store.save();
+    expect(s.api.save).not.toHaveBeenCalled();
+    expect(disabled()).not.toContain(false);
+    model.resolve(setting(gpt));
+    await vi.waitFor(() => expect(s.api.save).toHaveBeenCalled());
+    expect(disabled()).not.toContain(false);
+    team.resolve({ ...some, user_ids: ['u1', 'u2', 'u3'], version: 4 });
+    await running;
+    // Save waits for a change, so one is made before each control is read.
+    s.store.toggleUser('u3', false);
+    expect(disabled()).not.toContain(true);
+  });
+
   it('gives a System Admin a select for each step, the suggested mark and the button of the suggested set', async () => {
     const s = await loaded({ settings: { ...steps(), 'skill-judge': unset() } });
     expect(selects(s)).toBe(SKILL_STEPS.length);
