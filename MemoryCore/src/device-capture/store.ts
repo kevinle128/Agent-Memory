@@ -318,6 +318,13 @@ export interface ConversationVersion {
   calls: { n: number; seq: number; deviceId: string; streamId: string; traceId: string; sha256: string; ranges: Uint8Array; answer: string | null }[];
 }
 
+/** A call of a turn that stands in a conversation: its number there, its request row, and when the conversation began. */
+export interface TurnCall {
+  n: number;
+  seq: number;
+  startedAt: number;
+}
+
 /** One call of a chat, to be added to its conversation. */
 export interface ConversationCall {
   key: ConversationKey;
@@ -2788,6 +2795,47 @@ export class DeviceCaptureStore {
   /** The rows of the calls of a turn that stand in a conversation. */
   callsOfTurn(traceId: string): number[] {
     return (this.db.prepare("SELECT seq FROM main.device_capture_turn_calls WHERE trace_id = ?").all(traceId) as { seq: number }[]).map((r) => Number(r.seq));
+  }
+
+  /**
+   * The condition on the calls that the readers count, over `c` joined with its conversation `v`. With the export off, a
+   * call that is not proved has only its record of the old form, and a wait for one of the new form would never end.
+   */
+  private readableCalls(): string {
+    return this.conversationExport ? "" : " AND c.n <= v.langfuse_cursor";
+  }
+
+  /**
+   * The calls of a turn in a conversation of its team, without those of a subagent, the newest first. Empty where the
+   * conversations were never on. With the export off, only those that Langfuse is proved to hold.
+   */
+  turnCalls(turn: TurnRecord): TurnCall[] {
+    const file = this.conversationsFile();
+    if (!file) return [];
+    const sql = `SELECT c.n, c.seq, v.started_at FROM ${file}.device_capture_turn_calls c CROSS JOIN ${file}.device_capture_conversations v ON v.id = c.conversation
+      WHERE c.trace_id = ? AND v.team_id = ? AND v.subagent_id = ''${this.readableCalls()} ORDER BY c.n DESC`;
+    const rows = this.db.prepare(sql).all(turnTraceId(turn), turn.teamId ?? "") as { n: number; seq: number; started_at: number }[];
+    return rows.map((r) => ({ n: Number(r.n), seq: Number(r.seq), startedAt: Number(r.started_at) }));
+  }
+
+  /**
+   * True when a call of one of these turns stands in a conversation, of any team and also of a subagent. With the export off,
+   * only a call that Langfuse is proved to hold counts.
+   */
+  anyInConversations(traceIds: Iterable<string>): boolean {
+    const file = this.conversationsFile();
+    if (!file) return false;
+    const one = this.db.prepare(
+      `SELECT 1 FROM ${file}.device_capture_turn_calls c CROSS JOIN ${file}.device_capture_conversations v ON v.id = c.conversation WHERE c.trace_id = ?${this.readableCalls()} LIMIT 1`,
+    );
+    for (const id of traceIds) if (one.get(id) !== undefined) return true;
+    return false;
+  }
+
+  /** The file that holds the call list of the conversations: with the sessions file off it is `other`, as for the loads. */
+  private conversationsFile(): File | null {
+    const file = this.sessions ? "main" : this.attached ? "other" : null;
+    return file && this.db.prepare(`SELECT 1 FROM ${file}.sqlite_master WHERE type = 'table' AND name = 'device_capture_turn_calls'`).get() ? file : null;
   }
 
   /** How the turn goes up: 0 waits, 1 went up whole, 2 is taken by the form of the conversations. */

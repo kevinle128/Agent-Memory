@@ -115,7 +115,7 @@ describe('a judged use', () => {
     for (const reason of ['quota_exhausted', 'auth', 'level_refused', 'langfuse_keys_refused', 'langfuse_not_connected']) {
       expect(says(reason)).toContain('sessionHistory.judgement.act.admin');
     }
-    for (const reason of ['rate_limit', 'timeout', 'task_changed', 'server_error', 'core_stopped']) {
+    for (const reason of ['rate_limit', 'timeout', 'task_changed', 'server_error', 'core_stopped', 'conversation_not_ready']) {
       expect(says(reason)).toContain('sessionHistory.judgement.act.self');
     }
     for (const reason of ['bad_request', 'langfuse_unreachable']) expect(says(reason)).not.toContain('sessionHistory.judgement.act.');
@@ -271,7 +271,7 @@ describe('the texts', () => {
     ...['no_skill_text', 'other_load_no_text', 'no_load_line', 'no_evidence', 'task_changed', 'langfuse_unreachable', 'langfuse_keys_refused',
       'langfuse_not_connected', 'auth', 'quota_exhausted', 'rate_limit', 'level_refused', 'bad_request', 'timeout', 'server_error', 'overloaded',
       'network', 'aborted', 'context_too_long', 'unknown', 'empty_reply', 'unparseable', 'bad_field', 'cut', 'refusal', 'core_stopped',
-      'internal_error', 'team_switch_unread', 'other'].map((r) => `sessionHistory.judgement.reason.${r}`),
+      'internal_error', 'team_switch_unread', 'conversation_not_ready', 'other'].map((r) => `sessionHistory.judgement.reason.${r}`),
     ...['admin', 'self'].map((a) => `sessionHistory.judgement.act.${a}`),
     ...['name', 'notYet', 'stoppedText', 'otherState', 'otherAnswer', 'opened', 'openedName', 'taskName', 'task', 'noTask', 'evidence', 'item', 'model', 'lastModel', 'source', 'level']
       .map((k) => `sessionHistory.judgement.${k}`),

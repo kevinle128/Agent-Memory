@@ -128,12 +128,13 @@ export function skillJudge(deps: SkillJudgeDeps): (use: UseRow, runtime: JudgeRu
       // A load of a turn that is left out is in no task: its place would be in an earlier one.
       loads: loadsOfTask(content.ranges, content.items, loads.filter(({ turn }) => content.counts(turn))),
       rowsForTurn: deps.rowsForTurn,
+      turnCalls: (turn) => capture.turnCalls(turn),
       langfuse: asks ? await deps.langfuse(use.teamId) : null,
     });
     // The wait is of this use alone: another use of the team can have its rows, and must not stand behind this one.
     if (made.state === "wait") {
       if (!asks) return wait(held.reason);
-      if (made.reason !== "langfuse_not_connected") leftAlone.set(use.teamId, { until: now() + WAIT_MS, reason: made.reason });
+      if (made.reason !== "langfuse_not_connected" && made.reason !== "conversation_not_ready") leftAlone.set(use.teamId, { until: now() + WAIT_MS, reason: made.reason });
       return wait(made.reason);
     }
 
