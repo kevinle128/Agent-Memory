@@ -9,7 +9,8 @@ import { productNames } from "./names.js";
 import { SPLIT_KNOWN, SPLIT_PROMPT, SPLIT_SKILL, WORK_KIND_PROMPT } from "./prompts.js";
 import type { SessionItem } from "./worker.js";
 
-const MAX_ITEMS = 800;
+/** The lines of one window. The split model has a higher price above 100,000 input tokens. */
+export const MAX_ITEMS = 500;
 /** How many known tasks one call shows. */
 const MAX_KNOWN = 50;
 const MAX_ATTEMPTS = 3;
@@ -373,9 +374,19 @@ function fold(all: Folded[], shown: ReadonlySet<string>, tasks: readonly SplitTa
   const byId = (id: string) => (shown.has(id) ? all[Number(id.slice(1)) - 1] : undefined);
   const labels = new Map<string, Folded>();
   const placed: [Folded, string][] = [];
-  for (const task of tasks) {
-    if (!task.ids.length) continue;
-    let own = byId(task.continues);
+  const lined = tasks.filter((task) => task.ids.length);
+  const continued = new Set(lined.map((task) => byId(task.continues)));
+  const fresh = lined.filter((task) => !byId(task.continues));
+  const open = [...shown].map((id) => byId(id)!).filter((task) => task.status !== "done");
+  // The model can give an open task again as new. Its exact name leads back to it when only one pair can be meant.
+  const byName = new Map<SplitTask, Folded>();
+  for (const task of fresh) {
+    const [named, second] = open.filter((t) => t.label === task.label);
+    // An answer without a label is stored with an empty one, and that is no name.
+    if (task.label && named && !second && !continued.has(named) && fresh.filter((t) => t.label === task.label).length === 1) byName.set(task, named);
+  }
+  for (const task of lined) {
+    let own = byId(task.continues) ?? byName.get(task);
     if (!own) all.push((own = { known: null, label: task.label, status: task.status, workKind: task.workKind, lastAt: now, ids: [], byUser: false }));
     own.ids.push(...task.ids);
     own.byUser ||= task.ids.some((id) => fromUser.has(id));

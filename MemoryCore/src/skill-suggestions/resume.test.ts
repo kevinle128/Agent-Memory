@@ -3,8 +3,10 @@
  * provider that is down is asked with one small call only.
  */
 
+import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { captureTurn, nameAnswer, providers, running, scripted, splitByQuestion, SUMMARY, type JevBody } from "./run-test-support.js";
+import { captureTurn, KIND, nameAnswer, providers, running, scripted, splitByQuestion, SUMMARY, type JevBody } from "./run-test-support.js";
+import { splitPrompt } from "./split.js";
 import { IDLE_MS, T0 } from "./test-support.js";
 
 /** A text that must reach no log, record or state row. */
@@ -28,9 +30,9 @@ const refused = (statusCode: number, retryAfter?: string): never => {
 const stopped = (h: Running) => h.rows("providers").filter((r) => r.next_at != null).map((r) => r.provider);
 const faults = (h: Running) => h.rows("work").filter((r) => r.fault_at != null).map((r) => r.fault_reason);
 
-/** A history that the split reads in three windows of 800 lines, each with its own question. */
+/** A history that the split reads in three windows of 500 lines, each with its own question. */
 const PARTS = ["alpha job", "bravo work", "charlie task"];
-const threeWindows = () => Array.from({ length: 1700 }, (_, i) => (i % 800 === 0 ? PARTS[i / 800]! : "looked"));
+const threeWindows = () => Array.from({ length: 1100 }, (_, i) => (i % 500 === 0 ? PARTS[i / 500]! : "looked"));
 /** By the history line: a later window also lists the tasks of the earlier ones. */
 const windowsAsked = (model: Script) => model.of("split").map((c) => PARTS.findIndex((part) => c.prompt.includes(`USER: ${part}`)));
 
@@ -45,6 +47,23 @@ describe("unfinished work", () => {
     expect(h.state("sess-long")).toMatchObject({ status: "waiting", tries: 0 });
     return { h, model };
   }
+
+  it("asks all windows again when the kept answer is of a window of 800 lines", async () => {
+    const { h, model } = await cutAtThird();
+    // The earlier version of Core kept its answers under the version of the prompt alone.
+    const promptOnly = createHash("sha256").update(splitPrompt()).digest("hex").slice(0, 12);
+    const ids = Array.from({ length: 800 }, (_, i) => `t${i + 1}`);
+    const window = { tasks: [{ label: "kept answer", ids, parent: "", status: "done", pattern: "execution", workKind: KIND, continues: "" }], errors: [], covered: 800 };
+    h.store.connection().prepare("UPDATE skill_suggestion_work SET answers = ?").run(JSON.stringify({ version: promptOnly, windows: [window] }));
+
+    await h.due();
+
+    expect(windowsAsked(model).slice(3)).toEqual([0, 1, 2]);
+    const tasks = h.tasks("team-1", "sess-long");
+    expect(tasks.map((t) => t.label)).toEqual(PARTS);
+    // The record of a step still names the prompt alone.
+    expect(tasks[0]!.steps.get(1)).toMatchObject({ promptVersion: promptOnly });
+  });
 
   it("asks only for the windows that are not finished", async () => {
     const { h, model } = await cutAtThird();

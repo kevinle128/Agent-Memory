@@ -156,7 +156,7 @@ describe("a run that is cut off", () => {
     expect(asked(model).slice(3)).toEqual(["A start", "B new"]);
   });
 
-  /** A history that the split reads in three windows of 800 lines, each with its own question. */
+  /** A history that the split reads in three windows of 500 lines, each with its own question. */
   const PARTS = ["alpha job", "bravo work", "charlie task"];
 
   it.each(["a fault", "a stop of Core"])("does not ask a paid window again after %s, and does not move the bookmark", async (kind) => {
@@ -169,7 +169,7 @@ describe("a run that is cut off", () => {
       },
     });
     h = running(model);
-    busyTurn(h, "t0", Array.from({ length: 1700 }, (_, i) => (i % 800 === 0 ? `${PARTS[i / 800]!} of A` : "looked")), { endedAt: T0 });
+    busyTurn(h, "t0", Array.from({ length: 1100 }, (_, i) => (i % 500 === 0 ? `${PARTS[i / 500]!} of A` : "looked")), { endedAt: T0 });
     await at(h, T0 + HOUR);
     expect(state(h)).toMatchObject({ part_from: T0, part_end: T0, unread_from: null, covered_turn_end: null });
     expect(h.rows("read_turns")).toEqual([]);

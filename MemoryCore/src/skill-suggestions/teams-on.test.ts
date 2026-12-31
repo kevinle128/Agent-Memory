@@ -408,7 +408,7 @@ describe("a team that goes off during a run", () => {
       },
     });
     h = started(model);
-    captureTurn(h, "t1", Array.from({ length: 1700 }, (_, i) => (i % 800 === 0 ? parts[i / 800]! : "looked")));
+    captureTurn(h, "t1", Array.from({ length: 1100 }, (_, i) => (i % 500 === 0 ? parts[i / 500]! : "looked")));
     await h.due();
     expect(model.of("split")).toHaveLength(1);
     h.sw.on("team-1");

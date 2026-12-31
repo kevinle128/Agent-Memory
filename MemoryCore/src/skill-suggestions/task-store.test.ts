@@ -77,6 +77,20 @@ describe("an open task", () => {
 
     expect(h.source.asked()).toHaveLength(asked);
   });
+
+  it("is one task, with one summary, when a later part gives it again by its name and does not say that it goes on", async () => {
+    const h = judged();
+    h.split.answer = (prompt) => JSON.stringify({ tasks: (JSON.parse(byAsk(prompt)) as { tasks: object[] }).tasks.map((t) => ({ ...t, continues: "" })) });
+    await h.turn("A ask (open)", work("a", 10));
+    await h.due();
+    const before = taskOf(h, "A");
+
+    await h.turn("A more (done)", work("b", 10));
+    await h.due();
+
+    expect(h.tasks()).toEqual([expect.objectContaining({ taskId: before.taskId, status: "done" })]);
+    expect(h.model.of("summary")).toHaveLength(1);
+  });
 });
 
 describe("the word of the person about a finished task", () => {

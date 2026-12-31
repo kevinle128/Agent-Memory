@@ -124,7 +124,7 @@ describe("the checks of an answer", () => {
 });
 
 describe("a long history", () => {
-  it("is split in windows of 800 lines, and a task that goes on in the next window is one task", async () => {
+  it("is split in windows of 500 lines, and a task that goes on in the next window is one task", async () => {
     const lines = historyLines(Array.from({ length: 900 }, (_, i) => text(i ? "assistant_message" : "user_message", `line ${i}`)));
     const bodies: string[] = [];
     const run = async (p: LLMRunParams) => {
@@ -137,14 +137,25 @@ describe("a long history", () => {
     expect(bodies).toHaveLength(2);
     expect(bodies[0]).not.toContain("<known_tasks>");
     expect(bodies[1]).toContain(`<known_tasks>\n[k1] done: fix the build - ${KIND}\n</known_tasks>`);
-    expect(bodies[1]).toContain("[t801] ASSISTANT: line 800");
-    expect(bodies[1]).not.toContain("[t800]");
+    expect(bodies[1]).toContain("[t501] ASSISTANT: line 500");
+    expect(bodies[1]).not.toContain("[t500]");
     expect(split!.errors).toEqual([]);
     expect(split!.tasks.map((t) => [t.known, t.label, t.ids.length, runsOf(t.ids)])).toEqual([[null, "fix the build", 900, [["t1", "t900"]]]]);
   });
 
+  it("joins a task of the next window to the open task with exactly its name, also when the answer does not say so", async () => {
+    const lines = historyLines(Array.from({ length: 600 }, (_, i) => text(i ? "assistant_message" : "user_message", `line ${i}`)));
+    let calls = 0;
+    const run = async (p: LLMRunParams) => {
+      const ids = [...p.prompt.matchAll(/^\[(t\d+)\]/gm)].map((m) => m[1]!);
+      return JSON.stringify({ tasks: [{ label: "fix the build", segments: [`${ids[0]}-${ids.at(-1)}`], parent_task: "", status: calls++ ? "done" : "ongoing", pattern: "execution", work_kind: KIND, continues: "" }] });
+    };
+    const split = await splitHistory({ llm: { run }, provider: "openai" }, lines, () => true);
+    expect(split!.tasks.map((t) => [t.known, t.label, t.ids.length, t.status])).toEqual([[null, "fix the build", 600, "done"]]);
+  });
+
   it("folds a kept window from its stored answer", async () => {
-    const lines = historyLines(Array.from({ length: 801 }, (_, i) => text(i ? "assistant_message" : "user_message", `line ${i}`)));
+    const lines = historyLines(Array.from({ length: 501 }, (_, i) => text(i ? "assistant_message" : "user_message", `line ${i}`)));
     const run = async (p: LLMRunParams) => {
       const ids = [...p.prompt.matchAll(/^\[(t\d+)\]/gm)].map((m) => m[1]!);
       return JSON.stringify({ tasks: [{ label: "later", segments: [`${ids[0]}-${ids.at(-1)}`], parent_task: "", status: "done", pattern: "execution", work_kind: KIND, continues: "k1" }] });
@@ -152,7 +163,7 @@ describe("a long history", () => {
     const first = { label: "kept", ids: ["t1"], parent: "", status: "ongoing", pattern: "execution", workKind: KIND, continues: "" };
     const windows = new Map<number, Checked>([[0, { tasks: [first], errors: [], covered: 1 }]]);
     const split = await splitHistory({ llm: { run }, provider: "openai" }, lines, () => true, { get: (i) => windows.get(i), put: (i, w) => void windows.set(i, w) });
-    expect(split!.tasks.map((t) => [t.label, t.ids, t.status])).toEqual([["kept", ["t1", "t801"], "done"]]);
+    expect(split!.tasks.map((t) => [t.label, t.ids, t.status])).toEqual([["kept", ["t1", "t501"], "done"]]);
   });
 });
 
@@ -225,6 +236,42 @@ describe("a part with known tasks", () => {
     expect(shown.every(([id, task]) => id === task)).toBe(true);
     expect(shown.map(([id]) => id)).toEqual([3, ...Array.from({ length: 49 }, (_, i) => 12 + i)]);
     expect(split.tasks[0]).toMatchObject({ known: 2, label: "task 3" });
+  });
+
+  const open = (label: string, over: Partial<KnownTask> = {}) => known(label, { status: "ongoing", ...over });
+  const two = () => historyLines([text("user_message", "one"), text("user_message", "two")]);
+
+  it("takes a new task with exactly the name of one open task as more of that task", async () => {
+    const { split, codes } = await part(two(), [known("older"), open("fix the build")], [entry("fix the build", ["t1-t2"], { work_kind: NEW_KIND })]);
+    expect(codes).toEqual([]);
+    expect(split.tasks).toEqual([{ known: 1, label: "fix the build", ids: ["t1", "t2"], status: "done", workKind: NEW_KIND, parent: null, byUser: true }]);
+  });
+
+  it("leads a task under a joined task to the known task", async () => {
+    const { split, codes } = await part(two(), [open("fix the build")], [entry("fix the build", ["t1"]), entry("write the test", ["t2"], { parent_task: "fix the build" })]);
+    expect(codes).toEqual([]);
+    expect(split.tasks.map((t) => [t.known, t.parent])).toEqual([[0, null], [null, { known: 0 }]]);
+  });
+
+  it.each([
+    ["the known task is done", [known("fix the build")], [entry("fix the build", ["t1-t2"])], [null]],
+    ["another task of the answer goes on with it", [open("fix the build")], [entry("x", ["t1"], { continues: "k1" }), entry("fix the build", ["t2"])], [0, null]],
+    ["two open tasks have the name", [open("fix the build"), open("fix the build")], [entry("fix the build", ["t1-t2"])], [null]],
+    ["two new tasks have the name", [open("fix the build")], [entry("fix the build", ["t1"]), entry("fix the build", ["t2"])], [null, null]],
+    ["the name has other capitals", [open("fix the build")], [entry("Fix the build", ["t1-t2"])], [null]],
+    ["the name has a space more", [open("fix the build")], [entry("fix the build ", ["t1-t2"])], [null]],
+    ["both have no name", [open("")], [entry("", ["t1-t2"])], [null]],
+  ])("keeps a new task new when %s", async (_what, before, answer, expected) => {
+    const { split } = await part(two(), before, answer);
+    expect(split.tasks.map((t) => t.known)).toEqual(expected);
+  });
+
+  it("keeps a new task new when the open task with its name was not shown", async () => {
+    // Fifty newer open tasks fill the list, so the oldest one is the 51st.
+    const before = Array.from({ length: 51 }, (_, i) => open(`task ${i + 1}`, { lastAt: i }));
+    const { calls, split } = await part(two(), before, [entry("task 1", ["t1-t2"])]);
+    expect(calls[0]!.prompt).not.toContain("[k1] ");
+    expect(split.tasks.map((t) => t.known)).toEqual([null]);
   });
 });
 

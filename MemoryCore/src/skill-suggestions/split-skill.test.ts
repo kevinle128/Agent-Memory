@@ -78,7 +78,7 @@ describe("the split skill", () => {
       },
     });
     const h = running(model);
-    captureTurn(h, "t1", Array.from({ length: 900 }, (_, i) => (i === 0 ? "alpha job" : i === 800 ? "bravo work" : "looked")));
+    captureTurn(h, "t1", Array.from({ length: 900 }, (_, i) => (i === 0 ? "alpha job" : i === 500 ? "bravo work" : "looked")));
     await h.due();
     quota = false;
     skill.text = "# Split rules\n\n- two\n";

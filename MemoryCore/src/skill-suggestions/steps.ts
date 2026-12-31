@@ -19,7 +19,7 @@ import { judgeWith, textJudge, type Judge } from "./judge.js";
 import { ask, CallError, failureReason, providerGuard, WaitError, type Guard, type Model, type Provider } from "./model.js";
 import { childAgents } from "./parent-links.js";
 import { NAME_PROMPT, PAIR_PROMPT, SUMMARY_PROMPT } from "./prompts.js";
-import { historyLines, splitHistory, splitPrompt, type Line, type PartTask, type Split } from "./split.js";
+import { historyLines, MAX_ITEMS, splitHistory, splitPrompt, type Line, type PartTask, type Split } from "./split.js";
 import { SAME_KIND, type SkillSuggestionStore, type StepRecord, type Task, type TaskWrite, type TeamSplit } from "./store.js";
 import { summarizeTask } from "./summary.js";
 import { countsFor, MIN_MODEL_CALLS, modelCalls, type DueSession, type TurnItem } from "./worker.js";
@@ -371,7 +371,8 @@ export function skillSuggestionSteps(deps: StepDeps): (session: DueSession) => P
       }
       const known = store.tasks(teamId, userId, sessionId);
       const prompt = splitPrompt();
-      const splitVersion = version(prompt);
+      // A kept answer is of one window: with another window size it is of other lines.
+      const splitVersion = version(`${MAX_ITEMS}\n${prompt}`);
       const work = store.openWork(session, teamId, digestOf(lines), splitVersion);
       if (work.stored) continue;
       run.teamId = teamId;
