@@ -1030,64 +1030,74 @@ export interface TeamLangfuseEntity {
 /** With `expected_version`, the write happens only on that version of an existing row. */
 export type UpsertTeamLangfuseInput = Omit<TeamLangfuseEntity, "version" | "updated_at"> & { expected_version?: number };
 
-// ── Task analysis switch of a team ──
+// ── Switches of a team that can choose members ──
 
-/** A time span the switch was on, in epoch ms. `to` is null while it is still on. */
-export interface AnalysisPeriod {
-  from: number;
-  to: number | null;
-}
+export type TeamSwitchMode = "off" | "some" | "all";
 
-export interface TeamSkillAnalysisEntity {
-  team_id: string;
-  enabled: boolean;
-  periods: AnalysisPeriod[];
-  version: number;
-  updated_at: string;
-}
-
-/** With `expected_version`, the write happens only on that version of an existing row. */
-export type UpsertTeamSkillAnalysisInput = { team_id: string; enabled: boolean; expected_version?: number };
-
-/** "On" opens a period and "off" ends the open one; a save that does not change the switch keeps the list. */
-export function nextAnalysisPeriods(periods: AnalysisPeriod[], enabled: boolean, now: number): AnalysisPeriod[] {
-  const open = periods.at(-1)?.to === null;
-  if (enabled === open) return periods;
-  return enabled ? [...periods, { from: now, to: null }] : [...periods.slice(0, -1), { from: periods.at(-1)!.from, to: now }];
-}
-
-// ── Memory extraction switch of a team ──
-
-export type TeamMemoryExtractionMode = "off" | "some" | "all";
-
-export interface MemoryExtractionPeriod {
+/** A time span the switch was on, in epoch ms, for these members; `users` is null for the whole team. `to` is null while it is still on. */
+export interface SwitchPeriod {
   from: number;
   to: number | null;
   users: string[] | null;
 }
 
+// ── Task analysis switch of a team ──
+
+export interface TeamSkillAnalysisEntity {
+  team_id: string;
+  mode: TeamSwitchMode;
+  user_ids: string[];
+  periods: SwitchPeriod[];
+  version: number;
+  updated_at: string;
+}
+
+/** With `expected_version`, the write happens only on that version of an existing row. */
+export type UpsertTeamSkillAnalysisInput = {
+  team_id: string;
+  mode: TeamSwitchMode;
+  user_ids: string[];
+  expected_version?: number;
+};
+
+/** The switch as both stores read it: the mode and the members are those of the open period. */
+export function readTeamSkillAnalysis(
+  row: Pick<TeamSkillAnalysisEntity, "team_id" | "periods" | "version" | "updated_at">,
+): TeamSkillAnalysisEntity {
+  // A period of an earlier version has no `users`: it was on for the whole team.
+  const periods = row.periods.map((p) => ({ from: p.from, to: p.to, users: p.users ?? null }));
+  const open = periods.at(-1)?.to === null ? periods.at(-1) : undefined;
+  return {
+    team_id: row.team_id, mode: !open ? "off" : open.users === null ? "all" : "some", user_ids: open?.users ?? [],
+    periods, version: row.version, updated_at: row.updated_at,
+  };
+}
+
+// ── Memory extraction switch of a team ──
+
 export interface TeamMemoryExtractionEntity {
   team_id: string;
-  mode: TeamMemoryExtractionMode;
+  mode: TeamSwitchMode;
   user_ids: string[];
-  periods: MemoryExtractionPeriod[];
+  periods: SwitchPeriod[];
   version: number;
   updated_at: string;
 }
 
 export type UpsertTeamMemoryExtractionInput = {
   team_id: string;
-  mode: TeamMemoryExtractionMode;
+  mode: TeamSwitchMode;
   user_ids: string[];
   expected_version?: number;
 };
 
-export function nextMemoryExtractionPeriods(
-  periods: MemoryExtractionPeriod[],
-  mode: TeamMemoryExtractionMode,
+/** A changed mode or member list ends the open period and starts one; a save that changes nothing keeps the list. */
+export function nextSwitchPeriods(
+  periods: SwitchPeriod[],
+  mode: TeamSwitchMode,
   userIds: string[],
   now: number,
-): MemoryExtractionPeriod[] {
+): SwitchPeriod[] {
   const current = periods.at(-1);
   const currentMode = current?.to === null ? (current.users === null ? "all" : current.users.length ? "some" : "off") : "off";
   const same = currentMode === mode && (mode !== "some" ||

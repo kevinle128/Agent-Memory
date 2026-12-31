@@ -10,7 +10,7 @@ let answer: { code: number; message: string; data: unknown };
 beforeEach(async () => {
   h = await createMcpHarness();
   sent = [];
-  answer = { code: 0, message: 'ok', data: { enabled: false } };
+  answer = { code: 0, message: 'ok', data: { mode: 'off' } };
   h.fixture.deps.metaKernel = new FetchMetaKernelAdapter(new FetchKernelHttpAdapter(h.fixture.deps.logger), 1000);
   vi.stubGlobal(
     'fetch',
@@ -37,7 +37,7 @@ async function meta(action: string, body: Record<string, unknown>) {
 describe('the task analysis switch of a team through the meta proxy', () => {
   it.each([
     ['team-skill-analysis/get', { team_id: 'A' }],
-    ['team-skill-analysis/save', { team_id: 'A', enabled: true, expected_version: 2 }],
+    ['team-skill-analysis/save', { team_id: 'A', mode: 'some', user_ids: ['usr-1'], expected_version: 2 }],
   ])('passes %s to Core with its body', async (action, body) => {
     expect((await meta(action, body)).status).toBe(200);
     // The app also asks Core who the caller is; only the proxied call is of interest here.
@@ -50,7 +50,7 @@ describe('the task analysis switch of a team through the meta proxy', () => {
     [409, 'SKILL_ANALYSIS_MODEL_MISSING: these models are not configured or are off: jev'],
   ])('passes status %i and the message of Core unchanged', async (code, message) => {
     answer = { code, message, data: null };
-    const res = await meta('team-skill-analysis/save', { team_id: 'A', enabled: true });
+    const res = await meta('team-skill-analysis/save', { team_id: 'A', mode: 'all', user_ids: [] });
     expect(res.status).toBe(code);
     expect(res.body).toMatchObject({ code, message });
   });

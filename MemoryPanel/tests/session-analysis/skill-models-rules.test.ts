@@ -1,11 +1,14 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
+import { enUS } from '../../web/src/i18n/en-US';
+import { zhCN } from '../../web/src/i18n/zh-CN';
 import {
   changedRows,
   choiceGroups,
-  createSaver,
   SKILL_STEPS,
   saveRows,
-} from '../../web/src/pages/ModelProviderPage/lib/skill-models';
+  suggestedDrafts,
+} from '../../web/src/pages/SessionAnalysisPage/lib/skill-models';
 import { setting, sources, unset } from './skill-models-fixture';
 
 const choice = (source_group_id: string, model: string) => ({ source_group_id, model });
@@ -18,7 +21,7 @@ const settings = {
 
 describe('rows', () => {
   it('has the split, the judge, the pair question and then the grouping', () => {
-    expect([...SKILL_STEPS]).toEqual(['skill-split', 'skill-judge', 'skill-pair', 'skill-group']);
+    expect(SKILL_STEPS.map((entry) => [entry.step, entry.model])).toEqual([['skill-split', 'model'], ['skill-judge', 'judge'], ['skill-pair', 'pair'], ['skill-group', 'group']]);
   });
 });
 
@@ -136,23 +139,58 @@ describe('save', () => {
     expect(update.mock.calls).toEqual(three.map((r) => [r.step, r.choice]));
   });
 
-  it('sends nothing for a second click', async () => {
-    const update = vi.fn(async () => setting());
-    const hooks = { busy: vi.fn(), saved: vi.fn(), failed: vi.fn() };
-    const save = createSaver();
-    const first = save(() => saveRows(rows, update, vi.fn()), hooks);
-    await save(() => saveRows(rows, update, vi.fn()), hooks);
-    await first;
-    expect(update).toHaveBeenCalledTimes(2);
-    expect(hooks.saved).toHaveBeenCalledTimes(1);
+});
+
+describe('the suggested set', () => {
+  const empty = { 'skill-split': unset(), 'skill-judge': unset(), 'skill-pair': unset(), 'skill-group': unset() };
+
+  it('fills each empty step with the suggested model of the first source that offers it', () => {
+    expect(suggestedDrafts(empty, {}, sources)).toEqual({
+      'skill-split': choice('g-anthropic', 'claude-haiku-5-5'),
+      'skill-judge': choice('g-anthropic', 'claude-sonnet-5-6'),
+      'skill-pair': choice('g-anthropic', 'claude-haiku-5-5'),
+      'skill-group': choice('g-anthropic', 'claude-haiku-5-5'),
+    });
   });
 
-  it('can save again after a write that ended with a fault', async () => {
-    const hooks = { busy: vi.fn(), saved: vi.fn(), failed: vi.fn() };
-    const save = createSaver();
-    await save(() => Promise.reject(new Error('no')), hooks);
-    await save(() => Promise.resolve('ok'), hooks);
-    expect(hooks.failed).toHaveBeenCalledTimes(1);
-    expect(hooks.saved).toHaveBeenCalledWith('ok');
+  it('changes nothing where each step shows the suggested model', () => {
+    expect(suggestedDrafts(settings, {}, sources)).toEqual({});
+  });
+
+  it('takes the draft as the shown choice, keeps its source when that offers the model, and replaces JEV', () => {
+    const drafts = { 'skill-judge': choice('g-openai', 'gpt-example'), 'skill-pair': choice('jev', 'JEV') };
+    expect(suggestedDrafts(settings, drafts, sources)).toEqual({
+      'skill-judge': choice('g-openai', 'claude-sonnet-5-6'),
+      'skill-pair': choice('g-anthropic', 'claude-haiku-5-5'),
+    });
+  });
+
+  it('leaves a step whose suggested model no source offers', () => {
+    const onlyOpenai = sources.filter((source) => source.group_id === 'g-openai');
+    expect(Object.keys(suggestedDrafts(empty, {}, onlyOpenai))).toEqual(['skill-judge']);
+  });
+
+  it('has the start values of Core as its models', () => {
+    const file = new URL('../../../MemoryCore/src/metadata/config/metadata_config_params.json', import.meta.url);
+    const rows: { module: string; params: { param_value: string }[] }[] = [];
+    const collect = (node: unknown) => {
+      if (Array.isArray(node)) node.forEach(collect);
+      else if (node && typeof node === 'object') {
+        if ('module' in node && 'params' in node) rows.push(node as (typeof rows)[number]);
+        else Object.values(node).forEach(collect);
+      }
+    };
+    collect(JSON.parse(readFileSync(file, 'utf8')));
+    for (const { step, suggested } of SKILL_STEPS) {
+      const row = rows.find((r) => r.module === step.replace('-', '_'))!;
+      expect(JSON.parse(row.params[0]!.param_value).model, step).toBe(suggested);
+    }
+  });
+
+  it.each([['en-US', enUS], ['zh-CN', zhCN]])('has the texts of each step in %s', (_lang, bundle) => {
+    const texts = bundle as Record<string, string>;
+    for (const { step } of SKILL_STEPS) {
+      expect([texts[`skillModels.step.${step}.name`], texts[`skillModels.step.${step}.what`]]).toEqual([expect.any(String), expect.any(String)]);
+    }
   });
 });

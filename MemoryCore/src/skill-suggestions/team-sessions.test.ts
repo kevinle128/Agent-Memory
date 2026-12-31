@@ -50,7 +50,7 @@ describe("the sessions of a team by state", () => {
   it("counts a session that the search took while the team was off as waiting, also once it is due again", () => {
     session("s1", [], (row) => store.finishOff(row, ["team"]));
     expect(store.teamSessions("team")).toEqual({ done: 0, waiting: 1, failed: 0 });
-    store.reopenOwed("team", 3_000);
+    store.reopenOwed({ teamId: "team", userId: "u" }, 3_000);
     expect(store.teamSessions("team")).toEqual({ done: 0, waiting: 1, failed: 0 });
   });
 

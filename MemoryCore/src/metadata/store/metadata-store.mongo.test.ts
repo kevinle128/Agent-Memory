@@ -58,6 +58,15 @@ if (!mongodPath) {
     async (store) => {
       await store.close();
     },
+    {
+      put: async (store, teamId, enabled, periods) => {
+        await (store as any).col("meta_team_skill_analysis").insertOne({ team_id: teamId, enabled, periods, version: 1, updated_at: "2026-01-01T00:00:00.000Z" });
+      },
+      get: async (store, teamId) => {
+        const row = await (store as any).col("meta_team_skill_analysis").findOne({ team_id: teamId });
+        return { enabled: row.enabled, periods: row.periods };
+      },
+    },
   );
 
   runModelSourceServiceContract(

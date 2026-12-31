@@ -4,6 +4,7 @@ import { StatusTip } from 'tea-component';
 import { useAuthStore } from '@/stores/auth';
 import { isGlobalAdmin, isTeamAdmin, useTeams } from '@/services';
 import { membersApi } from '@/lib/api/teams';
+import { MemberList } from '@/components/team-switch/MemberList';
 import { teamMemoryExtractionApi } from '@/lib/api/team-memory-extraction';
 import { createMemoryExtractionStore, viewOf } from './lib/store';
 import './style.css';
@@ -31,7 +32,7 @@ export function MemoryExtractionPage() {
       <p className="_me-mut _me-small">{t(view.line)}</p>
       {view.serverOff && <div className="_me-box _is-warn">{t('memoryExtraction.serverOff')}</div>}
       <fieldset className="_me-options"><legend className="_me-small _me-mut">{t('memoryExtraction.choose')}</legend>{(['off', 'some', 'all'] as const).map((mode) => <label className="_me-option" key={mode}><input type="radio" checked={state.mode === mode} disabled={view.serverOff && mode !== 'off'} onChange={() => store.setMode(mode)} /><span><b>{t(`memoryExtraction.mode.${mode}`)}</b><span className="_me-mut _me-small">{t(`memoryExtraction.mode.${mode}Desc`)}</span></span></label>)}</fieldset>
-      {state.mode === 'some' && <div className="_me-people"><header><input type="search" value={state.search} disabled={view.serverOff} onChange={(e) => store.setSearch(e.target.value)} placeholder={t('memoryExtraction.search')} /><span className="_me-small">{t('memoryExtraction.count', { selected: state.selected.length, total: state.members.length })}</span><button type="button" disabled={view.serverOff} onClick={() => store.clearUsers()}>{t('memoryExtraction.clear')}</button></header><ul>{view.visible.map((member) => <li key={member.user_id}><label><input type="checkbox" checked={state.selected.includes(member.user_id)} disabled={view.serverOff} onChange={(e) => store.toggleUser(member.user_id, e.target.checked)} />{member.username ?? member.user_id}<span className="_me-mut">{member.user_id}</span></label></li>)}</ul></div>}
+      {state.mode === 'some' && <MemberList draft={state} visible={view.visible} disabled={view.serverOff} actions={store} />}
       {view.empty && <div className="_me-box">{t('memoryExtraction.pickOne')}</div>}
       {view.changed && <div className="_me-box _is-info">{t(state.mode === 'off' ? 'memoryExtraction.willOff' : 'memoryExtraction.willOn')}</div>}
       {state.error && <div className="_me-box _is-bad">{t(`memoryExtraction.error.${state.error}`)}</div>}

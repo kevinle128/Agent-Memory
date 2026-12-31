@@ -3,7 +3,7 @@
  * and their model picker.
  * No React, no network: the pages call these helpers and tests cover them directly.
  */
-import type { SourceFormat, SourceModel } from './api/model-providers';
+import type { ProviderGroup, SourceFormat, SourceModel } from './api/model-providers';
 
 export const SOURCE_FORMATS: readonly SourceFormat[] = ['anthropic-messages', 'openai-responses', 'openai-chat'];
 
@@ -79,4 +79,9 @@ export function formatFetchedAt(iso: string | null | undefined): string {
 export function toggleInList(list: readonly string[], value: string, on: boolean): string[] {
   const without = list.filter((x) => x !== value);
   return on ? [...without, value] : without;
+}
+
+/** The model sources of a list of groups, without the legacy groups that are not model sources. */
+export function apiSources(groups: readonly ProviderGroup[]): ProviderGroup[] {
+  return groups.filter((g) => g.source_name && g.mode === 'custom_unified');
 }

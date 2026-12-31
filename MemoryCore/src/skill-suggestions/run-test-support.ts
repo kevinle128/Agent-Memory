@@ -170,27 +170,29 @@ export function running(model = scripted(), p = providers(), install?: Parameter
       embedding: () => p.embedding(),
       decision: { loadConfig: async () => p.config, recordAudit: (r) => p.record(r), fetcher: p.fetcher },
       catalog: (teamId) => p.catalog(teamId),
-      team: (teamId) => p.team(teamId),
+      team: (teamId, userId) => p.team(teamId, userId),
       loads: (userId, teamId, sessionId) => h.store.skillLoadsOfSession(userId, teamId, sessionId),
       now: () => h.clock.now,
     });
     h.h.handler = (s) => skillSuggestionSteps(deps())(s);
     h.h.models = () => currentModels(deps());
-    h.h.team = (teamId) => p.team(teamId);
+    h.h.team = (teamId, userId) => p.team(teamId, userId);
   };
   use(model);
   const worker = h.start();
   const entry = { worker };
   cleanups.push(h.cleanup, () => entry.worker.stop());
 
-  let seq = 1;
+  /** The next row of each device. */
+  const seqs = new Map<string, number>();
   /** One turn for each question, of that many model calls, in the session of `agent`. */
-  const turns = async (list: [question: string, calls: number, task?: string, made?: ToolBlocks[]][], agent = "ag1") => {
+  const turns = async (list: [question: string, calls: number, task?: string, made?: ToolBlocks[]][], agent = "ag1", who = USER) => {
     for (const [question, calls, task, made] of list) {
+      const seq = seqs.get(who.deviceId) ?? 1;
       const rows = toolLoop(seq, agent, calls, question, made);
       const end = seq + rows.length - 1;
-      await h.ingest(batch(`b-${seq}`, seq, end, rows, [mark(`t-${seq}`, agent, end, { ended_at: T0 + seq * 100, ...(task ? { task_id: task } : {}) })]));
-      seq = end + 1;
+      await h.ingest(batch(`b-${seq}`, seq, end, rows, [mark(`t-${seq}`, agent, end, { ended_at: T0 + seq * 100, ...(task ? { task_id: task } : {}) })]), who);
+      seqs.set(who.deviceId, end + 1);
     }
   };
   /** Runs every session that waits, however long it still has to. */

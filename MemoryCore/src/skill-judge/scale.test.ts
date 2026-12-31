@@ -67,8 +67,8 @@ describe("the queries of the judge", () => {
     const db = h.store.connection();
     const prepare = db.prepare.bind(db);
     db.prepare = ((text: string) => (seen.push(text), prepare(text))) as typeof db.prepare;
-    store.dueTeams(1);
-    store.nextDue(["team-1"], 1);
+    store.dueMembers(1);
+    store.nextDue([{ teamId: "team-1", userId: "user-a" }], 1);
     store.hasStopped();
     db.prepare = prepare;
     expect(seen.map((sql) => plan(h, sql).join(" | "))).toEqual([

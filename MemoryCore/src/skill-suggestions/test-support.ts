@@ -12,6 +12,8 @@ import { startSkillSuggestions, type DueSession, type SkillSuggestionOptions } f
 export const T0 = Date.parse("2026-12-20T04:00:00Z");
 export const IDLE_MS = 3 * 60 * 60_000;
 export const USER = { deviceId: "dev-a", userId: "user-a" };
+/** A second person of the same team. */
+export const OTHER_USER = { deviceId: "dev-b", userId: "user-b" };
 
 /** `dir` opens an earlier folder again, as a restart of Core does; `sessionsFile` sets the switch of the second capture file. */
 export function setup(o: { dir?: string; sessionsFile?: boolean } = {}) {
@@ -65,7 +67,7 @@ export function setup(o: { dir?: string; sessionsFile?: boolean } = {}) {
     // As on an install where the search ran before: with the switch off, the history file gets no new table.
     new SkillSuggestionStore(store.connection()).init();
     const models = async () => (await h.models?.()) ?? {};
-    const team = async (teamId: string) => (await h.team?.(teamId)) ?? { on: true, wasOn: () => true };
+    const team = async (teamId: string, userId: string) => (await h.team?.(teamId, userId)) ?? { on: true, wasOn: () => true };
     const analysisModels = async () => (await h.analysisModels?.()) ?? {};
     return startSkillSuggestions(true, { capture: store, run: (s) => h.handler(s), models, team, analysisModels, now: () => clock.now, log: { warn: (m) => logs.push(m) } })!;
   };

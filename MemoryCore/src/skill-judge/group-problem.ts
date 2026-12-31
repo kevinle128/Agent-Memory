@@ -26,7 +26,7 @@ const NO_CALL = { sourceName: "", model: "", promptVersion: "" };
 
 export interface SkillGroupDeps {
   capture: DeviceCaptureStore;
-  team: (teamId: string) => Promise<{ on: boolean; wasOn: (time: number) => boolean }>;
+  team: (teamId: string, userId: string) => Promise<{ on: boolean; wasOn: (time: number) => boolean }>;
   /** A new finder of the stored skills of a team, so that nothing it read is kept past one link. */
   resolver: (teamId: string) => Promise<Resolve>;
   fetch?: SubscriptionFetch;
@@ -66,7 +66,7 @@ export function groupProblem(deps: SkillGroupDeps): (link: LinkRow, runtime: Jud
     // Directly before the write or the call: the reads above can take long.
     let on: boolean;
     try {
-      on = (await deps.team(link.teamId)).on;
+      on = (await deps.team(link.teamId, link.userId)).on;
     } catch (e) {
       if (!current()) return;
       wait("team_switch_unread");

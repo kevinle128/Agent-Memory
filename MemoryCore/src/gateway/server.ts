@@ -669,7 +669,7 @@ export class TdaiGateway {
         serverEnabled: this.config.memory.skillSuggestions.enabled,
         stopOf: (model) => (instanceId === (this.config.instanceId ?? "default") ? this.skillReader?.store.stopOf(model as Provider) : undefined),
         endStop: (model) => void (instanceId === (this.config.instanceId ?? "default") && this.skillReader?.store.endStop(model as Provider)),
-        sessionsOf: (teamId) => (instanceId === (this.config.instanceId ?? "default") ? this.skillReader?.store.teamSessions(teamId) : undefined) ?? null,
+        sessionsOf: (teamId, userIds) => (instanceId === (this.config.instanceId ?? "default") ? this.skillReader?.store.teamSessions(teamId, userIds) : undefined) ?? null,
       });
       rawSvc.setMemoryExtractionHooks({ serverEnabled: this.config.memory.extraction.enabled });
 
@@ -1198,7 +1198,7 @@ export class TdaiGateway {
         const core = mode === "tcvdb" || mode === "mongodb" ? await this.resolveSkillCoreForInstance(instanceId) : this.core.getSkillCore();
         return core ? teamCatalog(core, await this.ensureMetadataService(instanceId), teamId) : null;
       },
-      team: async (teamId) => (await this.ensureMetadataService(instanceId)).teamAnalysis(teamId),
+      team: async (teamId, userId) => (await this.ensureMetadataService(instanceId)).teamAnalysis(teamId, userId),
       loads: (userId, teamId, sessionId) => store.skillLoadsOfSession(userId, teamId, sessionId),
       now: Date.now,
     };

@@ -81,7 +81,7 @@ describe("the task analysis switch on a started gateway", () => {
 
   it("answers without the database of the search, and says that the search is off", async () => {
     expect(await read(false)).toMatchObject({
-      enabled: false, server_enabled: false, sessions: null,
+      mode: "off", user_ids: [], server_enabled: false, sessions: null,
       // The server has a model of its own, and it does not count.
       models: { model: { state: "missing", stop: null }, pair: { state: "missing" }, embedding: { state: "missing" }, judge: { state: "missing" }, group: { state: "missing" } },
     });

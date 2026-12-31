@@ -1,10 +1,18 @@
-/** Rules of the card that chooses a model for each step of the skill feature. */
+/** Rules of the rows that choose a model for each step of the skill feature. */
 import type { ProviderGroup } from '@/lib/api/model-providers';
 import type { SkillModelChoice, SkillModelSetting } from '@/lib/api/skill-models';
 
-/** One row of the card for each entry, named by the action prefix of its setting. */
-export const SKILL_STEPS = ['skill-split', 'skill-judge', 'skill-pair', 'skill-group'] as const;
-export type SkillStep = (typeof SKILL_STEPS)[number];
+/**
+ * One row for each entry: the action prefix of its setting, the name that Core gives its model in the state of a team, and
+ * the model that is suggested for it. A new step is one entry and its texts.
+ */
+export const SKILL_STEPS = [
+  { step: 'skill-split', model: 'model', suggested: 'claude-haiku-5-5' },
+  { step: 'skill-judge', model: 'judge', suggested: 'claude-sonnet-5-6' },
+  { step: 'skill-pair', model: 'pair', suggested: 'claude-haiku-5-5' },
+  { step: 'skill-group', model: 'group', suggested: 'claude-haiku-5-5' },
+];
+export type SkillStep = string;
 export type PerStep<T> = Partial<Record<SkillStep, T>>;
 
 /** The one choice that is no model of a source; Core takes it for the pair question only. */
@@ -42,11 +50,6 @@ const ERROR_CODES = [
 ];
 
 type Translate = (key: string, options?: Record<string, unknown>) => string;
-
-/** The sources of the page, without the legacy groups that are not model sources. */
-export function apiSources(groups: readonly ProviderGroup[]): ProviderGroup[] {
-  return groups.filter((g) => g.source_name && g.mode === 'custom_unified');
-}
 
 export const isOn = (source: ProviderGroup) => source.enabled && source.source_enabled;
 
@@ -99,9 +102,9 @@ export function changedRows(
   drafts: PerStep<SkillModelChoice>,
   sources: readonly ProviderGroup[],
 ): SaveRow[] {
-  return SKILL_STEPS.flatMap((step) => {
+  return SKILL_STEPS.flatMap(({ step }) => {
     const choice = drafts[step];
-    return choice && isChanged(settings[step], choice) && isOffered(sources, step, choice)
+    return choice && isChanged(settings[step]!, choice) && isOffered(sources, step, choice)
       ? [{ step, choice }]
       : [];
   });
@@ -167,7 +170,7 @@ export function failureText(t: Translate, message: string, inUse: string | null)
   }
   const reason =
     kind === undefined
-      ? t(`skillModels.error.${code}`)
+      ? t(`skillModels.error.${code}`, { page: t('menu.model_provider') })
       : t(`skillModels.fail.${REFUSED_KINDS.includes(kind) ? kind : 'other'}`);
   return inUse
     ? t('skillModels.notSavedUses', { reason, model: inUse })
@@ -212,26 +215,22 @@ export function rowNotice(
   return setting.problem ? { tone: 'err', text: problemText(t, setting) } : null;
 }
 
-interface SaveHooks<T> {
-  busy: (busy: boolean) => void;
-  saved: (value: T) => void;
-  failed: (error: unknown) => void;
-}
-
-/** One write at a time: a second click comes before React shows the busy button. */
-export function createSaver() {
-  let running = false;
-  return async <T>(send: () => Promise<T>, on: SaveHooks<T>): Promise<void> => {
-    if (running) return;
-    running = true;
-    on.busy(true);
-    try {
-      on.saved(await send());
-    } catch (error) {
-      on.failed(error);
-    } finally {
-      running = false;
-      on.busy(false);
-    }
-  };
+/**
+ * The drafts that put the suggested model into each step that shows another one. The source of the shown choice stays when
+ * it offers the model; a step whose suggested model no source offers is not part of the answer.
+ */
+export function suggestedDrafts(
+  settings: Record<SkillStep, SkillModelSetting>,
+  drafts: PerStep<SkillModelChoice>,
+  sources: readonly ProviderGroup[],
+): PerStep<SkillModelChoice> {
+  return Object.fromEntries(
+    SKILL_STEPS.flatMap(({ step, suggested }) => {
+      const shown = drafts[step] ?? savedChoice(settings[step]!);
+      if (shown?.model === suggested) return [];
+      const offers = choiceGroups(sources).filter((g) => g.models.includes(suggested));
+      const group = offers.find((g) => g.source.group_id === shown?.source_group_id) ?? offers[0];
+      return group ? [[step, { source_group_id: group.source.group_id, model: suggested }]] : [];
+    }),
+  );
 }

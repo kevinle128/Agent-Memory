@@ -22,8 +22,7 @@ import { ProviderTable } from './components/ProviderTable';
 import { AddProviderModal } from './components/AddProviderModal';
 import { DeleteGroupDialog } from './components/DeleteGroupDialog';
 import { ProviderCard } from './components/ProviderCard';
-import { SkillModelsCard } from './components/SkillModelsCard';
-import { apiSources } from './lib/skill-models';
+import { apiSources } from '@/lib/model-source';
 import './style.css';
 
 export function ModelProviderPage() {
@@ -115,10 +114,8 @@ function ModelProviderContent() {
         </Alert>
       )}
       <div className="_memory-pc-grid">
-        {/* The step of the pair question can use this card, so its settings are read again after a change. */}
         {!readOnly && <ProviderCard kind="decision" readOnly={readOnly} onSaved={reload} />}
         <ProviderCard kind="embedding" readOnly={readOnly} />
-        {!readOnly && <SkillModelsCard groups={groups} loading={loading} />}
       </div>
       {error && groups.length === 0 ? (
         <Card>

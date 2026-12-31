@@ -40,7 +40,7 @@ export const stopReason = ({ kind, status }: SourceCallError): string => `${kind
 
 export interface SkillJudgeDeps {
   capture: DeviceCaptureStore;
-  team: (teamId: string) => Promise<{ on: boolean; wasOn: (time: number) => boolean }>;
+  team: (teamId: string, userId: string) => Promise<{ on: boolean; wasOn: (time: number) => boolean }>;
   /** The Langfuse of a team; null when the team has none that is on. */
   langfuse: (teamId: string) => Promise<LangfuseConnection | null>;
   rowsForTurn: (turn: TurnRecord) => Promise<CaptureRow[]>;
@@ -100,7 +100,7 @@ export function skillJudge(deps: SkillJudgeDeps): (use: UseRow, runtime: JudgeRu
     /** The switch now. One that cannot be read is no fault of the use: it waits, at no try. */
     const switchOf = async () => {
       try {
-        return await deps.team(use.teamId);
+        return await deps.team(use.teamId, use.userId);
       } catch (e) {
         if (!current()) return;
         wait("team_switch_unread");

@@ -808,11 +808,12 @@ export const teamLangfuseSaveSchema = z.discriminatedUnion("enabled", [
 // ── Task analysis switch of a team ──
 
 export const teamSkillAnalysisGetSchema = z.object({ team_id: z.string().min(1) });
-export const teamSkillAnalysisSaveSchema = z.object({ team_id: z.string().min(1), enabled: z.boolean(), expected_version: z.number().int().nonnegative().optional() });
-export const teamMemoryExtractionGetSchema = z.object({ team_id: z.string().min(1) });
-export const teamMemoryExtractionSaveSchema = z.object({
+const teamSwitchSaveSchema = z.object({
   team_id: z.string().min(1), mode: z.enum(["off", "some", "all"]), user_ids: z.array(z.string().min(1)), expected_version: z.number().int().nonnegative().optional(),
 });
+export const teamSkillAnalysisSaveSchema = teamSwitchSaveSchema;
+export const teamMemoryExtractionGetSchema = z.object({ team_id: z.string().min(1) });
+export const teamMemoryExtractionSaveSchema = teamSwitchSaveSchema;
 
 export const V3_SCHEMAS = {
   "/v3/meta/team-skill-analysis/get": teamSkillAnalysisGetSchema,

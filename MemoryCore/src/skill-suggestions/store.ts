@@ -349,27 +349,26 @@ export class SkillSuggestionStore {
     for (const teamId of teamIds) add.run(s.userId, s.sessionId, teamId);
   }
 
-  /** The teams that a session which was skipped for a team that is off owes a split. */
-  owedTeams(): string[] {
-    const rows = this.db
-      .prepare(`SELECT DISTINCT o.team_id FROM skill_suggestion_owed o
+  /** The teams, each with the person of the session, that a session which was skipped as off owes a split. */
+  owedTeams(): { teamId: string; userId: string }[] {
+    return this.db
+      .prepare(`SELECT DISTINCT o.team_id AS teamId, o.user_id AS userId FROM skill_suggestion_owed o
         JOIN skill_suggestion_sessions s ON s.user_id = o.user_id AND s.session_id = o.session_id
         WHERE s.status = 'skipped' AND s.reason = 'team_off'`)
-      .all() as { team_id: string }[];
-    return rows.map((r) => r.team_id);
+      .all() as { teamId: string; userId: string }[];
   }
 
-  /** Makes the skipped sessions that owe this team due now, with no tries. */
-  reopenOwed(teamId: string, now: number): void {
+  /** Makes the skipped sessions of this person that owe this team due now, with no tries. */
+  reopenOwed({ teamId, userId }: { teamId: string; userId: string }, now: number): void {
     this.db
       .prepare(`UPDATE skill_suggestion_sessions SET status = 'waiting', reason = '', tries = 0, next_at = ?
         WHERE status = 'skipped' AND reason = 'team_off'
-          AND (user_id, session_id) IN (SELECT user_id, session_id FROM skill_suggestion_owed WHERE team_id = ?)`)
-      .run(now, teamId);
+          AND (user_id, session_id) IN (SELECT user_id, session_id FROM skill_suggestion_owed WHERE team_id = ? AND user_id = ?)`)
+      .run(now, teamId, userId);
   }
 
-  /** The sessions that the search has taken for a team, by how they stand for it. */
-  teamSessions(teamId: string): TeamSessions {
+  /** The sessions that the search has taken for a team, by how they stand for it; of these persons only when a list is given. */
+  teamSessions(teamId: string, userIds?: readonly string[]): TeamSessions {
     // A session has one state for all its teams: after a skip for a team that is off, only what a team is owed tells them apart.
     // A run opens no work row for a team that is off, so such a session is only in what the team is owed.
     const rows = this.db
@@ -382,8 +381,9 @@ export class SkillSuggestionStore {
         FROM (SELECT user_id, session_id, team_id FROM skill_suggestion_work WHERE team_id = ?
           UNION SELECT user_id, session_id, team_id FROM skill_suggestion_owed WHERE team_id = ?) t
         JOIN skill_suggestion_sessions s ON s.user_id = t.user_id AND s.session_id = t.session_id
+        ${userIds ? `WHERE t.user_id IN (${userIds.map(() => "?").join(", ")})` : ""}
         GROUP BY state`)
-      .all(teamId, teamId) as { state: keyof TeamSessions | null; n: number }[];
+      .all(teamId, teamId, ...(userIds ?? [])) as { state: keyof TeamSessions | null; n: number }[];
     const counts: TeamSessions = { done: 0, waiting: 0, failed: 0 };
     for (const row of rows) if (row.state) counts[row.state] = Number(row.n);
     return counts;
