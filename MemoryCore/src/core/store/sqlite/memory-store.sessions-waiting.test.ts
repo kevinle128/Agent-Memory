@@ -82,7 +82,9 @@ describe("listL0SessionsWaiting", () => {
       const plan = db.prepare(`EXPLAIN QUERY PLAN ${text}`).all(...(text.includes("?") ? [""] : [])) as Array<{ detail: string }>;
       expect(plan.map((row) => row.detail)).toEqual([expect.stringMatching(/^SEARCH .*COVERING INDEX idx_l0_session/)]);
     }
-    expect(sql.find((text) => text.includes("rowid > ?"))).toContain("LIMIT 20");
+    const pageSql = sql.find((text) => text.includes("rowid > ?"));
+    expect(pageSql).toContain("INDEXED BY idx_l0_session");
+    expect(pageSql).toContain("LIMIT 20");
   });
 
   it("lists a session with an empty key and each other session once", async () => {

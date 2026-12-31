@@ -171,8 +171,10 @@ describe("session turn reads", () => {
     h.open(false);
     const db = h.store.connection();
     const insert = db.prepare("INSERT INTO device_capture_turns (device_id, stream_id, turn_id, user_id, session_id, tool, end_seq, ended_at, complete) VALUES (?, ?, ?, ?, 'session-1', 'claude', ?, ?, 1)");
+    db.exec("BEGIN");
     for (let i = 0; i < 514; i++) insert.run(DEV.deviceId, STREAM, `same-time-${i}`, DEV.userId, i + 1, T0);
     insert.run(DEV.deviceId, STREAM, "after-same-time", DEV.userId, 515, T0 + 1);
+    db.exec("COMMIT");
     const turns = await h.store.sessionTurns(DEV.userId, "session-1", T0, T0 + 1);
     expect(turns).toHaveLength(515);
     expect(turns.slice(0, 514).every((t) => t.endedAt === T0)).toBe(true);
@@ -184,12 +186,16 @@ describe("session turn reads", () => {
     h.open(false);
     const old = h.store.connection();
     const insertOld = old.prepare("INSERT INTO device_capture_turns (device_id, stream_id, turn_id, user_id, session_id, tool, end_seq, ended_at, complete) VALUES (?, ?, ?, ?, 'session-1', 'claude', ?, ?, 1)");
+    old.exec("BEGIN");
     for (let i = 0; i < 1024; i++) insertOld.run(DEV.deviceId, STREAM, `old-${i}`, DEV.userId, i + 1, T0 + i);
+    old.exec("COMMIT");
     h.open(true);
     const db = h.store.connection();
     const insertSessions = db.prepare("INSERT INTO device_capture_turns (device_id, stream_id, turn_id, user_id, session_id, tool, end_seq, ended_at, complete) VALUES (?, ?, ?, ?, 'session-1', 'claude', ?, ?, 1)");
+    db.exec("BEGIN");
     for (let i = 0; i < 1024; i++) insertSessions.run(DEV.deviceId, STREAM, `sessions-${i}`, DEV.userId, i + 1, T0 + i);
     db.prepare("INSERT INTO device_capture_turns (device_id, stream_id, turn_id, user_id, session_id, tool, end_seq, ended_at, complete, rev) VALUES (?, ?, 'old-1023', ?, 'session-1', 'claude', 1024, ?, 1, 1)").run(DEV.deviceId, STREAM, DEV.userId, T0 + 1023);
+    db.exec("COMMIT");
     const prepare = db.prepare.bind(db);
     const ranges: { from: number; to: number }[] = [];
     db.prepare = ((sql: string) => {
@@ -216,6 +222,44 @@ describe("session turn reads", () => {
     expect(turns.filter((t) => t.endedAt >= T0 + 512)).toHaveLength(1024);
   });
 
+  it("uses the lower window end from either file", async () => {
+    const h = make();
+    h.open(false);
+    const old = h.store.connection();
+    const insertOld = old.prepare("INSERT INTO device_capture_turns (device_id, stream_id, turn_id, user_id, session_id, tool, end_seq, ended_at, complete) VALUES (?, ?, ?, ?, 'session-1', 'claude', ?, ?, 1)");
+    old.exec("BEGIN");
+    for (let i = 0; i < 1024; i++) insertOld.run(DEV.deviceId, STREAM, `old-boundary-${i}`, DEV.userId, i + 1, T0 + i);
+    old.exec("COMMIT");
+    h.open(true);
+    const db = h.store.connection();
+    const insertSessions = db.prepare("INSERT INTO device_capture_turns (device_id, stream_id, turn_id, user_id, session_id, tool, end_seq, ended_at, complete) VALUES (?, ?, ?, ?, 'session-1', 'claude', ?, ?, 1)");
+    db.exec("BEGIN");
+    for (let i = 0; i < 600; i++) insertSessions.run(DEV.deviceId, STREAM, `sessions-boundary-${i}`, DEV.userId, i + 1, T0);
+    db.exec("COMMIT");
+    const prepare = db.prepare.bind(db);
+    const ranges: { from: number; to: number; count: number }[] = [];
+    db.prepare = ((sql: string) => {
+      const statement = prepare(sql);
+      if (sql.includes("session_id = ? AND complete = 1") && sql.includes("ORDER BY ended_at, stream_id, end_seq")) {
+        const all = statement.all.bind(statement);
+        statement.all = ((...args: never[]) => {
+          const rows = all(...args) as unknown[];
+          ranges.push({ from: Number(args[1]), to: Number(args[2]), count: rows.length });
+          return rows;
+        }) as typeof statement.all;
+      }
+      return statement;
+    }) as typeof db.prepare;
+
+    const turns = await h.store.sessionTurns(DEV.userId, "session-1", T0, T0 + 1023);
+    expect(turns).toHaveLength(1624);
+    expect(ranges).toEqual([
+      { from: T0, to: T0, count: 601 },
+      { from: T0 + 1, to: T0 + 512, count: 512 },
+      { from: T0 + 513, to: T0 + 1023, count: 511 },
+    ]);
+  });
+
   it("keeps the old query result order and filters", async () => {
     const h = make();
     h.open(false);
@@ -238,8 +282,10 @@ describe("session turn reads", () => {
     h.open(false);
     const db = h.store.connection();
     const insert = db.prepare("INSERT INTO device_capture_turns (device_id, stream_id, turn_id, user_id, session_id, tool, end_seq, ended_at, complete) VALUES (?, ?, ?, ?, ?, 'claude', ?, ?, 1)");
+    db.exec("BEGIN");
     for (let i = 0; i < 512; i++) insert.run(DEV.deviceId, STREAM, `filler-${i}`, DEV.userId, "other-session", i + 1, T0 + i);
     insert.run(DEV.deviceId, STREAM, "target", DEV.userId, "session-1", 600, T0 + 600);
+    db.exec("COMMIT");
     let now = 0;
     vi.spyOn(performance, "now").mockImplementation(() => (now += 50));
     setImmediate(() => change(db));
@@ -252,8 +298,10 @@ describe("session turn reads", () => {
     h.open(false);
     const db = h.store.connection();
     const insert = db.prepare("INSERT INTO device_capture_turns (device_id, stream_id, turn_id, user_id, session_id, tool, end_seq, ended_at, complete) VALUES (?, ?, ?, ?, ?, 'claude', ?, ?, 1)");
+    db.exec("BEGIN");
     for (let i = 0; i < 512; i++) insert.run(DEV.deviceId, STREAM, `filler-${i}`, DEV.userId, "other-session", i + 1, T0 + i);
     insert.run(DEV.deviceId, STREAM, "target", DEV.userId, "session-1", 600, T0 + 600);
+    db.exec("COMMIT");
     h.open(true);
     let now = 0;
     vi.spyOn(performance, "now").mockImplementation(() => (now += 50));
