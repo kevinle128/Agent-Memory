@@ -5,6 +5,7 @@ import type { ProviderGroup } from '@/lib/api/model-providers';
 import type { SkillModelChoice, SkillModelSetting } from '@/lib/api/skill-models';
 import {
   choiceGroups,
+  fittingModel,
   isOffered,
   isOn,
   JEV_CHOICE,
@@ -44,13 +45,14 @@ export function SkillModelRows({ settings, sources, drafts, failures, busy, onCh
 
   /** A shown choice that cannot be chosen any more stays in the list, so that the row does not look empty. */
   function optionsWith(step: SkillStep, suggested: string, shown: SkillModelChoice | null) {
-    const options = groups.flatMap(({ source, models }) =>
-      models.map((model) => ({
+    const options = groups.flatMap(({ source, models }) => {
+      const fitting = fittingModel(models, suggested);
+      return models.map((model) => ({
         value: valueOf({ source_group_id: source.group_id, model }),
-        text: `${model} · ${source.source_name}${model === suggested ? ` ${t('sessionAnalysis.models.suggested')}` : ''}`,
+        text: `${model} · ${source.source_name}${model === fitting ? ` ${t('sessionAnalysis.models.suggested')}` : ''}`,
         groupKey: source.group_id,
-      })),
-    );
+      }));
+    });
     const offered = step === 'skill-pair' ? [...options, jev] : options;
     if (!shown || isOffered(sources, step, shown)) return offered;
     const source = sources.find((g) => g.group_id === shown.source_group_id);

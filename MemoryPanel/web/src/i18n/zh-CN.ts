@@ -2974,6 +2974,7 @@ export const zhCN = {
   'sessionAnalysis.problem.level_refusedStep': '模型不接受此步骤的思考级别。请系统管理员在本页面选择其他模型，或在“<l>{{page}}</l>”页面检查地址。',
   'sessionAnalysis.problem.not_foundStep': '找不到该模型。请系统管理员在本页面选择其他模型，或在“<l>{{page}}</l>”页面检查地址。',
   'sessionAnalysis.models.useSuggested': '使用建议的模型组合',
+  'sessionAnalysis.models.unoffered': '没有来源提供建议的模型：{{names}}。',
   'sessionAnalysis.models.suggested': '（建议）',
   'sessionAnalysis.models.askAdmin': '尚缺模型，暂时无法开启。请让系统管理员在本页面选择。',
   'sessionAnalysis.models.adminOnly': '只有系统管理员可以更改模型。',

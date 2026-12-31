@@ -216,8 +216,34 @@ export function rowNotice(
 }
 
 /**
+ * The model of a source that stands for a suggested one: the equal id, or else the first whose last part after "/" is
+ * equal, because a router names its models with a prefix.
+ */
+export function fittingModel(models: readonly string[], suggested: string): string | undefined {
+  return models.find((id) => id === suggested) ?? models.find((id) => id.slice(id.lastIndexOf('/') + 1) === suggested);
+}
+
+/** The steps that show no model that fits their suggested one, each with what every source offers for it. */
+function otherSteps(
+  settings: Record<SkillStep, SkillModelSetting>,
+  drafts: PerStep<SkillModelChoice>,
+  sources: readonly ProviderGroup[],
+) {
+  return SKILL_STEPS.flatMap(({ step, suggested }) => {
+    const shown = drafts[step] ?? savedChoice(settings[step]!);
+    if (shown && fittingModel([shown.model], suggested)) return [];
+    const offers = choiceGroups(sources).flatMap(({ source, models }) => {
+      const model = fittingModel(models, suggested);
+      return model ? [{ source_group_id: source.group_id, model }] : [];
+    });
+    return [{ step, suggested, shown, offers }];
+  });
+}
+
+/**
  * The drafts that put the suggested model into each step that shows another one. The source of the shown choice stays when
- * it offers the model; a step whose suggested model no source offers is not part of the answer.
+ * it offers the model, else a source with the exact id goes first; a step whose suggested model no source offers is not
+ * part of the answer.
  */
 export function suggestedDrafts(
   settings: Record<SkillStep, SkillModelSetting>,
@@ -225,12 +251,22 @@ export function suggestedDrafts(
   sources: readonly ProviderGroup[],
 ): PerStep<SkillModelChoice> {
   return Object.fromEntries(
-    SKILL_STEPS.flatMap(({ step, suggested }) => {
-      const shown = drafts[step] ?? savedChoice(settings[step]!);
-      if (shown?.model === suggested) return [];
-      const offers = choiceGroups(sources).filter((g) => g.models.includes(suggested));
-      const group = offers.find((g) => g.source.group_id === shown?.source_group_id) ?? offers[0];
-      return group ? [[step, { source_group_id: group.source.group_id, model: suggested }]] : [];
+    otherSteps(settings, drafts, sources).flatMap(({ step, suggested, shown, offers }) => {
+      const choice =
+        offers.find((o) => o.source_group_id === shown?.source_group_id) ??
+        offers.find((o) => o.model === suggested) ??
+        offers[0];
+      return choice ? [[step, choice]] : [];
     }),
   );
+}
+
+/** The suggested models that a step misses and no source offers, each name one time. */
+export function unofferedModels(
+  settings: Record<SkillStep, SkillModelSetting>,
+  drafts: PerStep<SkillModelChoice>,
+  sources: readonly ProviderGroup[],
+): string[] {
+  const missing = otherSteps(settings, drafts, sources).filter((s) => s.offers.length === 0);
+  return [...new Set(missing.map((s) => s.suggested))];
 }
