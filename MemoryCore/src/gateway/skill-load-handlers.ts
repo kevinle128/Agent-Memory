@@ -7,7 +7,7 @@ import { z } from "zod";
 
 import type { SkillCore } from "../core/skill/skill-core.js";
 import { parseSkillFile } from "../core/skill/skill-format.js";
-import type { SkillOwnerLookup } from "../core/skill/skill-sync.js";
+import type { SkillOwnerLookup, SyncFolder } from "../core/skill/skill-sync.js";
 import { SYNCED_ORIGIN } from "../core/skill/types.js";
 import { l0Id } from "../device-capture/service.js";
 import { skillTextSha } from "../device-capture/skill-loads.js";
@@ -17,7 +17,7 @@ import { authenticateV3 } from "../metadata/router/auth.js";
 import type { MetadataService } from "../metadata/service/metadata-service.js";
 import { judgementOf, scoreOf, type JudgedUse } from "../skill-judge/read.js";
 import { rowReader, type CitedItem, type ReadRow, type RowReader } from "../skill-judge/store.js";
-import { skillOwnerLookup } from "./skill-handlers.js";
+import { privateSkillOwnerLookup, skillOwnerLookup } from "./skill-handlers.js";
 import { errorEnvelope, successEnvelope } from "./v2-router.js";
 import type { ApiResponseEnvelope, V2AuthContext } from "./v2-schemas.js";
 
@@ -76,6 +76,8 @@ interface Resolved {
 }
 
 const folderOf = (skillFile: string) => skillFile.split(/[\\/]/).at(-2) ?? "";
+/** The folder name of a sync row, whose path can end with the folder or with its skill file. */
+const syncFolderName = (path: string) => folderOf(path.endsWith("/SKILL.md") ? path : `${path}/SKILL.md`);
 const shortName = (name: string) => name.slice(name.indexOf(":") + 1);
 /** One match is the answer; with none or several nothing is guessed. */
 const only = <T>(all: T[]): T | undefined => (all.length === 1 ? all[0] : undefined);
@@ -118,8 +120,11 @@ async function ifSupported<T>(read: () => T | Promise<T>, none: T): Promise<T> {
   }
 }
 
-/** Finds the stored skill of each load of one team; each skill and version is read once in a request. */
-export function resolver(core: SkillCore | undefined, teamId: string, ownerOf: SkillOwnerLookup) {
+/**
+ * Finds the stored skill of each load of one team; each skill and version is read once in a request.
+ * `privateOwnerOf` gives the owner of a skill only while the skill is private.
+ */
+export function resolver(core: SkillCore | undefined, teamId: string, ownerOf: SkillOwnerLookup, privateOwnerOf: SkillOwnerLookup) {
   const cache = new Map<string, Promise<unknown>>();
   const once = <T>(key: string, read: () => Promise<T>): Promise<T> => {
     let value = cache.get(key) as Promise<T> | undefined;
@@ -150,35 +155,80 @@ export function resolver(core: SkillCore | undefined, teamId: string, ownerOf: S
     return [...found].map(([item_id, equal]) => ({ skill: { kind: "team_plugin", item_id, path }, version: only(equal) ?? "unknown" }));
   }
 
+  const ownerIn = (skillId: string) => once(`owner:${skillId}`, () => ownerOf(skillId));
+  const privateOwnerIn = (skillId: string) => once(`private:${skillId}`, () => privateOwnerOf(skillId));
+
   /** The user's own synced copy that this folder feeds. All folders that feed it are one skill. */
-  async function ownCopy(c: SkillCore, key: Parameters<SkillCore["getSyncFolder"]>[0]): Promise<string | undefined> {
-    const folder = await once(`folder:${JSON.stringify(key)}`, async () => c.getSyncFolder(key));
+  async function ownCopy(c: SkillCore, folder: SyncFolder | null, userId: string, owner: SkillOwnerLookup): Promise<string | undefined> {
     // A marketplace folder feeds a copy that other users share.
     if (!folder?.skill_id || folder.marketplace) return undefined;
     const skillId = folder.skill_id;
     // The owner is the one of the asset: a version row holds its last writer.
-    if ((await once(`owner:${skillId}`, () => ownerOf(skillId))) !== key.user_id) return undefined;
+    if ((await owner(skillId)) !== userId) return undefined;
     // A folder can also be linked to a Core skill that is no copy of it.
     return (await versionsOf(c, skillId)).items[0]?.origin === SYNCED_ORIGIN ? skillId : undefined;
   }
+
+  /** For each text that a load of a synced copy can hold: the file hashes of the versions that give it. */
+  const syncedTexts = (c: SkillCore, skillId: string, how: string) =>
+    once(`texts:${how}:${skillId}`, async () => {
+      const texts = new Map<string, Set<string>>();
+      for (const v of (await versionsOf(c, skillId)).items) {
+        const text = v.origin === SYNCED_ORIGIN ? hashAsLoaded(v.content, how) : null;
+        if (text) texts.set(text, (texts.get(text) ?? new Set()).add(skillTextSha(v.content)));
+      }
+      return texts;
+    });
 
   /** The file hash of the version of a synced copy with the loaded text. */
   async function syncedFileSha(c: SkillCore, skillId: string, sha: string, how: string): Promise<string | undefined> {
     const { items, total } = await versionsOf(c, skillId);
     // A version that was not read can have the same body in another file.
     if (how === "body" && total > items.length) return undefined;
-    const equal = items.filter((v) => v.origin === SYNCED_ORIGIN && hashAsLoaded(v.content, how) === sha);
-    return only([...new Set(equal.map((v) => skillTextSha(v.content)))]);
+    return only([...((await syncedTexts(c, skillId, how)).get(sha) ?? [])]);
   }
 
-  async function localSkill(c: SkillCore, { turn, load }: StoredSkillLoad): Promise<Resolved | undefined> {
+  /** The user's own private copies that the sync folders of this name on this device feed. */
+  const copiesNamed = (c: SkillCore, userId: string, deviceId: string, name: string) =>
+    once(`copies:${JSON.stringify([userId, deviceId, name])}`, async () => {
+      const folders = await once(`folders:${userId}`, async () => c.findSyncFolders({ team_id: teamId, user_id: userId }));
+      const copies = new Set<string>();
+      for (const folder of folders) {
+        if (syncFolderName(folder.relative_path) !== name || deviceIdOf(userId, folder.machine_id) !== deviceId) continue;
+        const copy = await ownCopy(c, folder, userId, privateOwnerIn);
+        if (copy) copies.add(copy);
+      }
+      return [...copies];
+    });
+
+  /**
+   * For a load whose folder the inventory does not list now (a project that was not scanned, a removed worktree, a
+   * relative or linked path): the one private copy of the user that a folder of this name fed and that holds the text.
+   */
+  async function unlistedCopy(c: SkillCore, { turn, load }: StoredSkillLoad): Promise<Resolved | undefined> {
+    if (!load.sha256) return undefined;
+    const holders: string[] = [];
+    for (const skillId of await copiesNamed(c, turn.userId, turn.deviceId, folderOf(load.path!))) {
+      // A copy that holds the text in two files also makes the answer unsure.
+      if ((await syncedTexts(c, skillId, load.how)).has(load.sha256)) holders.push(skillId);
+    }
+    const skillId = only(holders);
+    const version = skillId && (await syncedFileSha(c, skillId, load.sha256, load.how));
+    return version ? { skill: { kind: "core", skill_id: skillId! }, version } : undefined;
+  }
+
+  async function localSkill(c: SkillCore, stored: StoredSkillLoad): Promise<Resolved | undefined> {
+    const { turn, load } = stored;
     const rows = await once(`inventory:${turn.userId}`, () => ifSupported(async () => c.listLocalSkillInventory({ user_id: turn.userId }), []));
     const path = load.path!.replaceAll("\\", "/");
     // The inventory names a machine by its install id; a captured turn names the device that Core makes from it.
-    const row = only(rows.filter((r) => deviceIdOf(turn.userId, r.machine_id) === turn.deviceId && isInventoryFile(path, r)));
+    const fitting = rows.filter((r) => deviceIdOf(turn.userId, r.machine_id) === turn.deviceId && isInventoryFile(path, r));
+    if (fitting.length === 0) return unlistedCopy(c, stored);
+    const row = only(fitting);
     if (!row) return undefined;
     const folder = { user_id: turn.userId, machine_id: row.machine_id, harness: row.harness, root_kind: row.root_kind, relative_path: row.relative_path };
-    const copy = await ownCopy(c, { team_id: teamId, ...folder });
+    const key = { team_id: teamId, ...folder };
+    const copy = await ownCopy(c, await once(`folder:${JSON.stringify(key)}`, async () => c.getSyncFolder(key)), turn.userId, ownerIn);
     // A complete read by Codex or Antigravity is the version also when the inventory, which holds only the latest file of
     // each folder, lists another hash. Any other load has this hash when the two are equal, else the synced copy is asked.
     // A partial read has no hash.
@@ -212,10 +262,10 @@ export function resolver(core: SkillCore | undefined, teamId: string, ownerOf: S
     if (!core || kind !== "core" || !skillId) return given;
     const head = (await versionsOf(core, skillId)).items[0];
     if (head?.origin !== SYNCED_ORIGIN) return given;
-    const owner = await once(`owner:${skillId}`, () => ownerOf(skillId));
+    const owner = await ownerIn(skillId);
     if (!owner) return given;
     const folders = core.findSyncFolders({ team_id: teamId, skill_id: skillId, user_id: owner }).filter((f) => !f.marketplace);
-    const folderNames = folders.map((f) => folderOf(f.relative_path.endsWith("/SKILL.md") ? f.relative_path : `${f.relative_path}/SKILL.md`));
+    const folderNames = folders.map((f) => syncFolderName(f.relative_path));
     return [...new Set([...given, ...[head.name, ...folderNames].map(shortName)])];
   }
 
@@ -313,7 +363,7 @@ async function handleSession(body: unknown, auth: V2AuthContext, requestId: stri
   const { store, meta, core } = found;
   if (!found.isSystemAdmin && !found.isAdmin && (await meta.getTeamById(team_id))?.owner_user_id !== found.userId) return forbidden(requestId);
 
-  const resolve = resolver(core, team_id, skillOwnerLookup(meta));
+  const resolve = resolver(core, team_id, skillOwnerLookup(meta), privateSkillOwnerLookup(meta));
   const read = await store.readSessionSkillLoads(user_id, team_id, session_id);
   const rowsOf = rowReader(store.connection());
   const loads = await inParts(read.loads, async (stored) => judgedRow(store, stored, await resolve(stored), rowOfLoad(rowsOf, team_id, stored)));
@@ -362,7 +412,7 @@ async function handleSkill(body: unknown, auth: V2AuthContext, requestId: string
     name = folderOf(skill.relative_path);
   }
 
-  const resolve = resolver(core, team_id, skillOwnerLookup(meta));
+  const resolve = resolver(core, team_id, skillOwnerLookup(meta), privateSkillOwnerLookup(meta));
   const want = JSON.stringify(skill, Object.keys(skill).sort());
   const named = await inParts(store.skillLoadsByName(team_id, ...(await resolve.namesOf(skill, name))), async (stored) => ({ stored, match: await resolve(stored) }));
   const all = named.filter((l) => JSON.stringify(l.match.skill, Object.keys(skill).sort()) === want);

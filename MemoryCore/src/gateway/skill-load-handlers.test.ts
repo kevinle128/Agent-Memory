@@ -149,14 +149,15 @@ describe("the skill and version of a load", () => {
     expect(data.loads.map((l: any) => [l.skill, l.version])).toEqual([[core, 3], [core, 2], [{ kind: "unknown" }, "unknown"], [{ kind: "unknown" }, "unknown"]]);
   });
 
-  it("is not a private synced copy that holds the same text", async () => {
+  it("is not the private synced copy of another person that holds the same text", async () => {
     const content = skillMd("alpha", "Mine.");
-    await h.core.receiveSyncedSkill({
-      user_id: "ana", team_id: "team-1", machine_id: "machine-a", harness: "claude", root_kind: "claude_user",
+    const { skill_id } = await h.core.receiveSyncedSkill({
+      user_id: "ben", team_id: "team-1", machine_id: "machine-a", harness: "claude", root_kind: "claude_user",
       relative_path: "alpha/SKILL.md",
       folder_hash: teamCatalogContentHash([{ path: "SKILL.md", bytes: Buffer.from(content), is_executable: false }]),
       files: [{ path: "SKILL.md", content, encoding: "utf-8" }],
-    }, { ownerOf: async () => "ana", listOf: async () => [] });
+    }, { ownerOf: async () => "ben", listOf: async () => [] });
+    assets[skill_id!] = { owner: "ben", visibility: "private" };
     const s = turn("ana", [load({ how: "read", sha256: skillTextSha(content) })]);
 
     const { data } = await session("admin", "ana", s);
@@ -607,6 +608,7 @@ describe("the score of a skill", () => {
 // ── the version of a local skill from the synced copy of its folder ──
 
 const ownerOf = async (skillId: string) => assets[skillId]?.owner ?? null;
+const privateOwnerOf = async (skillId: string) => (assets[skillId]?.visibility === "private" ? assets[skillId].owner : null);
 const alpha = (body: string) => skillMd("alpha", body);
 const BODIES = ["First.", "Second.", "Third."] as const;
 
@@ -618,10 +620,11 @@ interface Folder {
   marketplace?: string;
   git_remote?: string;
   repo_path?: string;
+  machine_id?: string;
 }
 
 const folderKey = (userId: string, o: Folder = {}) => ({
-  user_id: userId, team_id: o.team_id ?? "team-1", machine_id: "machine-a", harness: o.harness ?? "claude",
+  user_id: userId, team_id: o.team_id ?? "team-1", machine_id: o.machine_id ?? "machine-a", harness: o.harness ?? "claude",
   root_kind: o.root_kind ?? "claude_user", relative_path: o.relative_path ?? "alpha/SKILL.md",
 });
 
@@ -782,16 +785,17 @@ describe("a local skill with a synced copy", () => {
     await sync("ana", alpha("Two."), { team_id: "team-2" });
     listed("ana", "latest");
     expect(await found([bodyLoad("One."), bodyLoad("Two.", { itemKey: "s2.0" })])).toEqual([["core", skillTextSha(alpha("One."))], ["core", "unknown"]]);
-    const resolve = resolver(h.core, "team-2", ownerOf);
+    const resolve = resolver(h.core, "team-2", ownerOf, privateOwnerOf);
     turn("ana", [bodyLoad("Two.")], { teamId: "team-2" });
     const [stored] = store.skillLoadsByName("team-2", "alpha");
     expect((await resolve(stored!)).version).toBe(skillTextSha(alpha("Two.")));
   });
 
-  it("gives a folder that the inventory no longer lists no skill", async () => {
+  it("gives a folder that the inventory no longer lists its synced copy, and a folder that was never synced no skill", async () => {
     await threeVersions();
     h.core.replaceLocalSkillInventory({ user_id: "ana", machine_id: "machine-a", items: [] });
-    expect(await found([bodyLoad(BODIES[1])])).toEqual([["unknown", "unknown"]]);
+    expect(await found([bodyLoad(BODIES[1])])).toEqual([["core", second]]);
+    expect(await found([bodyLoad(BODIES[1], { name: "beta", path: "/home/u1/.claude/skills/beta/SKILL.md" })])).toEqual([["unknown", "unknown"]]);
   });
 
   it("counts the sessions of a problem for the version of body loads", async () => {
@@ -799,7 +803,7 @@ describe("a local skill with a synced copy", () => {
     for (const n of [1, 2, 3]) use("ana", bodyLoad(BODIES[1]), {}, { sessionId: `p${n}` });
     groupByTool();
 
-    const rows = await problemCounts({ capture: store, resolve: resolver(h.core, "team-1", ownerOf) }, "team-1", "alpha", copyKey(skillId));
+    const rows = await problemCounts({ capture: store, resolve: resolver(h.core, "team-1", ownerOf, privateOwnerOf) }, "team-1", "alpha", copyKey(skillId));
     expect(rows.map((r) => [r.version, r.sessions])).toEqual([[second, 3]]);
   });
 
@@ -820,7 +824,7 @@ describe("a local skill with a synced copy", () => {
     const folders = vi.spyOn(h.core, "getSyncFolder");
     const versions = vi.spyOn(h.core, "listVersions");
     const owners = vi.fn(ownerOf);
-    const resolve = resolver(h.core, "team-1", owners);
+    const resolve = resolver(h.core, "team-1", owners, privateOwnerOf);
     const out = [];
     for (const stored of store.skillLoadsByName("team-1", "alpha")) out.push((await resolve(stored)).version);
     expect(out).toEqual(Array(1000).fill(second));
@@ -836,9 +840,139 @@ describe("a local skill with a synced copy", () => {
 
   it("fails the read when the owner of the copy cannot be read", async () => {
     await threeVersions();
-    const resolve = resolver(h.core, "team-1", async () => { throw new Error("metadata is down"); });
+    const resolve = resolver(h.core, "team-1", async () => { throw new Error("metadata is down"); }, privateOwnerOf);
     turn("ana", [bodyLoad(BODIES[1])]);
     await expect(resolve(store.skillLoadsByName("team-1", "alpha")[0]!)).rejects.toThrow("metadata is down");
+  });
+});
+
+describe("a load whose folder the inventory does not list", () => {
+  const workspace = "/work/repo";
+  const projectFolder = (at = workspace): Folder => ({ root_kind: "claude_project", relative_path: `ws-${skillTextSha(at).slice(0, 12)}/alpha/SKILL.md` });
+  const origin = { git_remote: "git@example.com:invented/repo.git", repo_path: ".claude/skills/alpha" };
+  const projectPath = `${workspace}/.claude/skills/alpha/SKILL.md`;
+  const codex = { harness: "codex" as const, root_kind: "codex_agents_user" };
+  const noRows = () => h.core.replaceLocalSkillInventory({ user_id: "ana", machine_id: "machine-a", items: [] });
+  const unknown = [["unknown", "unknown"]];
+  const key = async (loads: SkillLoad[], o: Parameters<typeof turn>[2] = {}) =>
+    (await session("admin", "ana", turn("ana", loads, o))).data.loads.map((l: any) => [l.skill, l.version]);
+  const copyOf = (skillId: string, content: string) => [[copyKey(skillId), skillTextSha(content)]];
+  /** Two copies with one folder name and one text: the second one got the text of the first with its next send. */
+  const twins = async (other: Folder = codex) => {
+    const first = await sync("ana", alpha("Same."));
+    await sync("ana", alpha("Other."), other);
+    // Another file beside the same skill file, so that the second folder does not join the first copy.
+    const second = await sync("ana", alpha("Same."), { ...other, notes: "own notes" });
+    expect(second).not.toBe(first);
+  };
+
+  it("is the synced copy of a project skill after an inventory with no project", async () => {
+    const skillId = await sync("ana", alpha("Mine."), projectFolder());
+    noRows();
+    expect(await key([bodyLoad("Mine.", { path: projectPath })])).toEqual(copyOf(skillId, alpha("Mine.")));
+  });
+
+  it("is the synced copy of a relative path that a Codex read gives", async () => {
+    const skillId = await sync("ana", alpha("Mine."), codex);
+    expect(await key([readLoad(alpha("Mine."), { path: ".agents/skills/alpha/SKILL.md" })], { tool: "codex" })).toEqual(copyOf(skillId, alpha("Mine.")));
+  });
+
+  it("is the copy of another folder of the same name and text, as a link gives", async () => {
+    const skillId = await sync("ana", alpha("Mine."), codex);
+    expect(await key([bodyLoad("Mine.")])).toEqual(copyOf(skillId, alpha("Mine.")));
+  });
+
+  it("is the copy, with the file hash of the older version that the loaded text is", async () => {
+    let skillId = "";
+    for (const body of BODIES) skillId = await sync("ana", alpha(body));
+    expect(await key([bodyLoad(BODIES[0])])).toEqual(copyOf(skillId, alpha(BODIES[0])));
+  });
+
+  it("is one copy when two folders of two worktrees feed it", async () => {
+    const skillId = await sync("ana", alpha("Mine."), { ...origin, ...projectFolder("/work/one") });
+    expect(await sync("ana", alpha("Mine."), { ...origin, ...projectFolder("/work/two") })).toBe(skillId);
+    expect(await key([bodyLoad("Mine.", { path: projectPath })])).toEqual(copyOf(skillId, alpha("Mine.")));
+  });
+
+  it("is unknown when two copies have the folder name and the text", async () => {
+    await twins();
+    expect(await found([bodyLoad("Same.")])).toEqual(unknown);
+  });
+
+  it("is unknown when the text is in two files of one of the two copies", async () => {
+    await twins();
+    await sync("ana", alpha("Same.").replace("alpha description", "another description"), codex);
+    expect(await found([bodyLoad("Same.")])).toEqual(unknown);
+  });
+
+  it("is not the copy of another person, or of the same person on another machine", async () => {
+    await sync("ben", alpha("Theirs."));
+    await sync("ana", alpha("Elsewhere."), { machine_id: "machine-b" });
+    expect(await found([bodyLoad("Theirs."), bodyLoad("Elsewhere.", { itemKey: "s2.0" })])).toEqual([...unknown, ...unknown]);
+  });
+
+  it("is not the copy that a folder of the person feeds and that another person owns", async () => {
+    const skillId = await sync("ana", alpha("Shared."), { ...origin, ...projectFolder() });
+    expect(await sync("ben", alpha("Shared."), { ...origin, ...projectFolder() })).toBe(skillId);
+    expect(await found([bodyLoad("Shared.", { path: projectPath })], {}, "ben")).toEqual(unknown);
+  });
+
+  it("is unknown for a partial read, a call without a text, another text and a body of two files", async () => {
+    await sync("ana", alpha("Shared."));
+    await sync("ana", alpha("Shared.").replace("alpha description", "another description"));
+    expect(await found([
+      load({ how: "read", partial: true }),
+      load({ itemKey: "s2.0", how: "skill_call", callId: "c1", path: null }),
+      bodyLoad("In no version.", { itemKey: "s3.0" }),
+      bodyLoad("Shared.", { itemKey: "s4.0" }),
+    ])).toEqual([...unknown, ...unknown, ...unknown, ...unknown]);
+  });
+
+  it("is not a copy of another folder name, a marketplace copy, a team copy or a removed one", async () => {
+    await sync("ana", alpha("Other name."), { relative_path: "beta/SKILL.md" });
+    const market = await sync("ana", alpha("Market."), { marketplace: "invented-market", relative_path: "market/alpha/SKILL.md" });
+    // Also with a private asset: the marketplace alone rules the folder out.
+    assets[market] = { owner: "ana", visibility: "private" };
+    const team = await sync("ana", alpha("Team."), { relative_path: "team/alpha/SKILL.md" });
+    assets[team] = { owner: "ana", visibility: "team" };
+    const removed = await sync("ana", alpha("Removed."), { relative_path: "removed/alpha/SKILL.md" });
+    h.store.removeSyncedSkill({ team_id: "team-1", skill_id: removed });
+    const texts = ["Other name.", "Market.", "Team.", "Removed."];
+    expect(await found(texts.map((t, i) => bodyLoad(t, { itemKey: `s${i}.0` })))).toEqual(texts.map(() => ["unknown", "unknown"]));
+  });
+
+  it("is unknown, and no error, with a store that keeps no synced copies", async () => {
+    await sync("ana", alpha("Mine."));
+    (h.core as any).store.getSyncFolder = undefined;
+    expect(await found([bodyLoad("Mine.")])).toEqual(unknown);
+  });
+
+  it("is not the copy of another team", async () => {
+    await sync("ana", alpha("Mine."), { team_id: "team-2" });
+    expect(await found([bodyLoad("Mine.")])).toEqual(unknown);
+  });
+
+  it("changes nothing for a load that rows of the inventory fit", async () => {
+    const skillId = await sync("ana", alpha("Mine."));
+    listed("ana", "latest");
+    expect(await found([bodyLoad("In no version.")])).toEqual([["core", "unknown"]]);
+    // Two rows fit this path: the one of the home folder and the one of a project at the home folder.
+    inventory("ana", [{ content: alpha("Mine.") }, { ...projectFolder("/home/u1"), content: alpha("Mine.") }]);
+    expect(await found([bodyLoad("Mine.")])).toEqual(unknown);
+    expect(skillId).toBeTruthy();
+  });
+
+  it("reads the folders once for a person and each copy once, whatever the number of loads", async () => {
+    await twins();
+    turn("ana", Array.from({ length: 200 }, (_, i) => bodyLoad(i % 2 ? "Same." : "Other.", { itemKey: `s${i}.0` })));
+    const folders = vi.spyOn(h.core, "findSyncFolders");
+    const single = vi.spyOn(h.core, "getSyncFolder");
+    const versions = vi.spyOn(h.core, "listVersions");
+    const privateOwners = vi.fn(privateOwnerOf);
+    const resolve = resolver(h.core, "team-1", ownerOf, privateOwners);
+    for (const stored of store.skillLoadsByName("team-1", "alpha")) await resolve(stored);
+    expect([folders.mock.calls.length, single.mock.calls.length, versions.mock.calls.length, privateOwners.mock.calls.length]).toEqual([1, 0, 2, 2]);
+    vi.restoreAllMocks();
   });
 });
 
@@ -862,7 +996,7 @@ describe("the folders of one synced copy", () => {
   const codex = { harness: "codex" as const, root_kind: "codex_agents_user" };
   const codexPath = "/home/u1/.agents/skills/alpha/SKILL.md";
   const codexRead = (content: string, over: Partial<SkillLoad> = {}) => readLoad(content, { path: codexPath, ...over });
-  const counted = (skill: { kind: string }) => problemCounts({ capture: store, resolve: resolver(h.core, "team-1", ownerOf) }, "team-1", "alpha", skill);
+  const counted = (skill: { kind: string }) => problemCounts({ capture: store, resolve: resolver(h.core, "team-1", ownerOf, privateOwnerOf) }, "team-1", "alpha", skill);
 
   /** A Claude folder and a Codex folder of Ana with these texts, both synced and listed. */
   async function twoFolders(claudeText = alpha("Same."), codexText = claudeText) {
@@ -954,7 +1088,7 @@ describe("the folder names of a synced copy", () => {
     const { data } = await ofSkill("admin", copyKey(skillId));
     return [data.total, data.loads.map((l: any) => l.name)];
   };
-  const reads = () => ({ capture: store, resolve: resolver(h.core, "team-1", ownerOf) });
+  const reads = () => ({ capture: store, resolve: resolver(h.core, "team-1", ownerOf, privateOwnerOf) });
 
   /** A Claude and a Codex folder of one user with these folder names and one text; returns the id of their copy. */
   async function folders(claude: string, other: string, content = front("alpha"), userId = "ana") {
@@ -1016,6 +1150,6 @@ describe("the folder names of a synced copy", () => {
     const origin = { root_kind: "claude_project", git_remote: "git@example.com:invented/repo.git", repo_path: ".claude/skills/alpha" };
     const skillId = await sync("ana", front("alpha"), { ...origin, relative_path: "ws-000000000001/alpha/SKILL.md" });
     expect(await sync("ben", front("alpha"), { ...origin, relative_path: "ws-000000000002/theirs/SKILL.md" })).toBe(skillId);
-    expect(await resolver(h.core, "team-1", ownerOf).namesOf(copyKey(skillId), "alpha")).toEqual(["alpha"]);
+    expect(await resolver(h.core, "team-1", ownerOf, privateOwnerOf).namesOf(copyKey(skillId), "alpha")).toEqual(["alpha"]);
   });
 });

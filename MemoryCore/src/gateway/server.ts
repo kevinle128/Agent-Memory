@@ -127,7 +127,7 @@ import {
 } from "../api-trace/index.js";
 import { readApiTraceEnabled } from "../utils/env-config.js";
 import { readMongoEnvConfig } from "../utils/env-config.js";
-import { makeSkillRouteTable, skillOwnerLookup } from "./skill-handlers.js";
+import { makeSkillRouteTable, privateSkillOwnerLookup, skillOwnerLookup } from "./skill-handlers.js";
 import { handleV3AnalyticsRoute, createAnalyticsChClientAsync } from "./analytics/index.js";
 import type { AnalyticsChClient } from "./analytics/index.js";
 import type { SkillRouterDeps as SkillRouterDeps } from "./skill-handlers.js";
@@ -1244,7 +1244,8 @@ export class TdaiGateway {
         // The same skill core that a request of this instance gets.
         const mode = this.storePool?.mode;
         const core = mode === "tcvdb" || mode === "mongodb" ? await this.resolveSkillCoreForInstance(instanceId) : this.core.getSkillCore();
-        return resolver(core, teamId, skillOwnerLookup(await this.ensureMetadataService(instanceId)));
+        const metadata = await this.ensureMetadataService(instanceId);
+        return resolver(core, teamId, skillOwnerLookup(metadata), privateSkillOwnerLookup(metadata));
       },
       now: Date.now,
       log: this.logger,
@@ -1266,7 +1267,7 @@ export class TdaiGateway {
         const core = mode === "tcvdb" || mode === "mongodb" ? await this.resolveSkillCoreForInstance(instanceId) : this.core.getSkillCore();
         const metadata = await this.ensureMetadataService(instanceId);
         // Without a skill core the finder knows no skill, so the core is never read.
-        return { core: core!, resolve: resolver(core, teamId, skillOwnerLookup(metadata)), asset: (skillId: string) => metadata.getAssetById(skillId) };
+        return { core: core!, resolve: resolver(core, teamId, skillOwnerLookup(metadata), privateSkillOwnerLookup(metadata)), asset: (skillId: string) => metadata.getAssetById(skillId) };
       },
       now: Date.now,
       log: this.logger,
