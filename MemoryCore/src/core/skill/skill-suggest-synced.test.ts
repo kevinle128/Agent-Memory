@@ -2,7 +2,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { improveInput, readImproveAnswer } from "../../skill-judge/improve.js";
+import { skillSyncSendSchema } from "../../gateway/skill-schemas.js";
 import { createSkillHarness, IDS, PROJECT_A, skillMd, type SkillHarness } from "./__contract__/skill-core-harness.js";
+import { parseSkillFile } from "./skill-format.js";
 import type { SkillVersioning } from "./skill-versioning.js";
 import { teamCatalogContentHash } from "./team-catalog.js";
 
@@ -13,17 +15,39 @@ const NAME = "private-notes";
 let h: SkillHarness | undefined;
 afterEach(() => h?.dispose());
 
-/** One send of the folder, through the same entry that the sync route uses. */
-async function sendFolder(content: string): Promise<string> {
-  const result = await h!.core.receiveSyncedSkill({
-    user_id: OWNER, team_id: TEAM, machine_id: "machine-a", harness: "cursor", root_kind: "cursor_user", relative_path: `${NAME}/SKILL.md`,
+/** The send of a folder with this `SKILL.md`: the schema of the route, then the entry that the route uses. */
+async function sendFolder(content: string, folder = NAME): Promise<string> {
+  const { user_key: _userKey, team_id, files, folder_hash, ...key } = skillSyncSendSchema.parse({
+    user_key: "key", team_id: TEAM, machine_id: "machine-a", harness: "cursor", root_kind: "cursor_user", relative_path: `${folder}/SKILL.md`,
     folder_hash: teamCatalogContentHash([{ path: "SKILL.md", bytes: Buffer.from(content), is_executable: false }]),
     files: [{ path: "SKILL.md", content, encoding: "utf-8" }],
-  }, { ownerOf: async () => OWNER, listOf: async () => [] });
+  });
+  const result = await h!.core.receiveSyncedSkill(
+    { ...key, team_id, user_id: OWNER, folder_hash: folder_hash!, files: files! },
+    { ownerOf: async () => OWNER, listOf: async () => [] },
+  );
   return result.skill_id!;
 }
 
 const syncCopy = (body = "1. Run `make build`.") => sendFolder(skillMd(NAME, body));
+
+/** `SKILL.md` with the name and the description as quoted YAML, so that each character stays itself. */
+const quoted = (name: string, description = "How to build.", body = "1. Run `make build`.") =>
+  `---\nname: ${JSON.stringify(name)}\ndescription: ${JSON.stringify(description)}\n---\n\n${body}\n`;
+
+/** The answer of a model that changes `old`, read by the checks and then stored as the suggestion. */
+async function suggest(skillId: string, old = "`make build`", next = "`make all`") {
+  const present = (await head(skillId)).content;
+  const use = (n: number) => ({ id: n, at: n, session: `session-${n}`, taskLabel: "Build", note: "The build failed.", items: [] });
+  const made = improveInput({ skill: present, bad: [use(1), use(2), use(3)], good: [] });
+  if (made === "skill_too_long") throw new Error("the skill is too long");
+  const answer = readImproveAnswer(JSON.stringify({
+    result: "change", kind: "outdated_command", reason: "Lệnh build đã đổi tên.", uses: ["U1", "U2", "U3"], edits: [{ old, new: next }],
+  }), made, { present, versions: [present] });
+  if (!("result" in answer) || answer.result !== "change") return answer;
+  const proposal = await h!.core.suggestForSyncedCopy(suggestion(skillId, { content: answer.content, kind: answer.kind }));
+  return { ...answer, proposal };
+}
 
 const suggestion = (skillId: string, over: object = {}) => ({
   skill_id: skillId, team_id: TEAM, base_version: 1, content: skillMd(NAME, "1. Run `make all`."),
@@ -218,5 +242,68 @@ describe("a new version from the machine", () => {
     await h.core.update(change);
 
     expect(await decisions()).toEqual([{ status: "stale", by: "", version: 0 }]);
+  });
+});
+
+describe("a synced copy that keeps less than the limits of a Core skill", () => {
+  it.each([
+    ["a colon", "x:alpha"], ["a space", "release notes"], ["a capital letter", "ReleaseNotes"], ["a dot", "notes.v2"],
+    ["an underscore", "release_notes"], ["a slash", "docs/notes"], ["letters with accents", "ghi-chú-bản-dựng"],
+    ["a long name", "very-long-name-".repeat(20)], ["a leading hyphen", "-notes"], ["marks", "@notes #1 (50%) \\ \"x\""],
+    ["a colon and a space", "notes: build"], ["an emoji", "notes 🚀"], ["a line break", "two\nlines"], ["two dots", ".."],
+    ["spaces around it", " notes "],
+  ])("gets a suggestion with %s in its name", async (_, name) => {
+    h = createSkillHarness({ mode: "chat" });
+    const content = quoted(name);
+    expect(parseSkillFile(content).frontmatter.name).toBe(name);
+
+    const copy = await sendFolder(content);
+
+    expect((await head(copy)).name).toBe(name.trim());
+    expect(await suggest(copy)).toMatchObject({ result: "change", proposal: { status: "pending" } });
+    expect((await proposals())[0]).toMatchObject({ skill_id: copy, proposed_content: content.replace("`make build`", "`make all`") });
+
+    // The machine sends the suggested text: the suggestion closes, also for this name.
+    await sendFolder(content.replace("`make build`", "`make all`"));
+    expect((await proposals())[0]).toMatchObject({ status: "approved", result_version: 2 });
+  });
+
+  it.each(["x:alpha", "docs\\notes", "~notes", "50%", "a/../b"])("gets no copy from a folder %s, which the send refuses", async (folder) => {
+    h = createSkillHarness();
+
+    await expect(sendFolder(quoted(NAME), folder)).rejects.toThrow("relative_path");
+  });
+
+  const LONG = "d".repeat(1_100);
+
+  it("gets a change of the body when its description is over the limit", async () => {
+    h = createSkillHarness();
+    const copy = await sendFolder(quoted(NAME, LONG));
+
+    expect(await suggest(copy)).toMatchObject({ result: "change", proposal: { status: "pending" } });
+  });
+
+  it.each([
+    ["makes a good description too long", "How to build.", "How to build.", LONG],
+    ["makes a good body too long", "How to build.", "`make build`", "x ".repeat(25_001)],
+    ["renames it", "How to build.", "x:alpha", "alpha"],
+    ["breaks the front matter", "How to build.", "description:", "description: ["],
+  ])("refuses a change that %s", async (_, description, old, next) => {
+    h = createSkillHarness();
+    const copy = await sendFolder(quoted("x:alpha", description));
+
+    expect(await suggest(copy, old, next)).toEqual({ fault: "broken_file" });
+    const content = (await head(copy)).content.replace(old, next);
+    await expect(h.core.suggestForSyncedCopy(suggestion(copy, { content }))).rejects.toMatchObject({
+      code: old === "x:alpha" ? "SKILL_CHANGE_INVALID" : "SKILL_FRONTMATTER_INVALID",
+    });
+    expect(await proposals()).toEqual([]);
+  });
+
+  it("leaves the limits of a Core skill as they are", async () => {
+    h = createSkillHarness();
+
+    await expect(h.core.create({ ...IDS, name: "x:alpha", content: quoted("x:alpha"), scope: "project", project_hash: PROJECT_A }))
+      .rejects.toMatchObject({ code: "SKILL_FRONTMATTER_INVALID" });
   });
 });

@@ -23,7 +23,7 @@
  *   - readFile      读资源字节
  */
 
-import { parseSkillFile, validateSkillFile } from "./skill-format.js";
+import { parseSkillFile, readSyncedChange, validateSkillFile } from "./skill-format.js";
 import { SkillApprovalRequiredError, SkillCoreError, type SkillCoreErrorCode } from "./skill-errors.js";
 import {
   assertNotSyncedCopy,
@@ -778,14 +778,17 @@ export class SkillCore {
       // Every other skill can take a change of the system at once.
       if (head.origin !== SYNCED_ORIGIN) throw new SkillCoreError("SKILL_CHANGE_INVALID", "a suggestion of this kind is for a synced copy only");
       assertVersionFreshWrap(head, input.base_version);
-      const file = this.parseAndValidate(input.content);
-      if (file.frontmatter.name !== head.name) throw new SkillCoreError("SKILL_CHANGE_INVALID", "a suggestion cannot rename the skill");
+      const next = readSyncedChange(input.content, head.content);
+      if ("fault" in next) {
+        if (next.fault === "renamed") throw new SkillCoreError("SKILL_CHANGE_INVALID", "a suggestion cannot rename the skill");
+        throw new SkillCoreError("SKILL_FRONTMATTER_INVALID", next.reason);
+      }
       const result = await this.changes.submit({
         kind: "update",
         skill_id: head.skill_id,
         actor: { team_id: head.team_id, agent_id: head.owner_agent_id },
         head,
-        mutation: { content: input.content, name: head.name, description: file.frontmatter.description },
+        mutation: { content: input.content, name: head.name, description: next.file.frontmatter.description },
         source: "extracted",
         reason: input.reason,
         summary: [input.kind],
