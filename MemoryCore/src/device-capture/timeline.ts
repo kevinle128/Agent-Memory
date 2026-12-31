@@ -267,6 +267,8 @@ function codexOutput(c: Collector, events: Record<string, unknown>[], seq: numbe
 interface SocketMessage {
   dir: "c2s" | "s2c";
   text: string;
+  /** The message as it came: `text` replaces every byte of it that is not UTF-8. */
+  bytes: Buffer;
   seq: number;
   t: number;
   /** Set instead of `text` for a part of the socket that cannot be read. */
@@ -278,13 +280,15 @@ export async function socketMessages(group: CaptureRow[], ctx: TimelineContext):
   const open = group.find((r) => r.kind === "ws-open");
   const deflated = /permessage-deflate/i.test(open?.res ? Buffer.from(open.res, "base64").toString("latin1") : "");
   const out: SocketMessage[] = [];
-  const unreadable = (r: CaptureRow, reason: string) => r.seq > ctx.startSeq && out.push({ dir: r.dir === "c2s" ? "c2s" : "s2c", text: "", seq: r.seq, t: r.t, unreadable: reason });
+  const unreadable = (r: CaptureRow, reason: string) => r.seq > ctx.startSeq && out.push({ dir: r.dir === "c2s" ? "c2s" : "s2c", text: "", bytes: Buffer.alloc(0), seq: r.seq, t: r.t, unreadable: reason });
   const frames: Record<"c2s" | "s2c", CaptureRow[]> = { c2s: [], s2c: [] };
   for (const r of group) {
     if (r.hidden || !r.raw) continue;
     const dir = r.dir === "c2s" ? "c2s" : "s2c";
-    if (r.kind === "ws-msg" && (r.op === undefined || r.op === 1)) out.push({ dir, text: Buffer.from(r.raw, "base64").toString("utf8"), seq: r.seq, t: r.t });
-    else if (r.kind === "ws-frame") {
+    if (r.kind === "ws-msg" && (r.op === undefined || r.op === 1)) {
+      const bytes = Buffer.from(r.raw, "base64");
+      out.push({ dir, text: bytes.toString("utf8"), bytes, seq: r.seq, t: r.t });
+    } else if (r.kind === "ws-frame") {
       const compressed = isCompressedFrame(r);
       // Messages before this one were stored decoded, so the context that this frame needs is not in any frame.
       if (compressed && r.undecoded) unreadable(r, REASON_NOT_INFLATED);
@@ -298,7 +302,7 @@ export async function socketMessages(group: CaptureRow[], ctx: TimelineContext):
     for (const m of await wsMessagesRaw(rows.map((r) => Buffer.from(r.raw!, "base64")), deflated, true)) {
       const row = rows[m.frame]!;
       if (m.failed) unreadable(row, REASON_MISSING_FRAMES);
-      else out.push({ dir, text: m.bytes.toString("utf8"), seq: row.seq, t: row.t });
+      else out.push({ dir, text: m.bytes.toString("utf8"), bytes: m.bytes, seq: row.seq, t: row.t });
     }
   }
   return out.sort((a, b) => a.seq - b.seq);

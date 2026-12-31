@@ -7,6 +7,7 @@
  * written under ids that depend on the turn alone, so a second write of the same turn changes nothing.
  */
 
+import { isUtf8 } from "node:buffer";
 import { createHash, hash } from "node:crypto";
 import { promisify } from "node:util";
 import { gunzip, gzip } from "node:zlib";
@@ -337,7 +338,13 @@ interface ChatCall {
   /** The request as the tool wrote it: the body of an HTTP message, or one message of a socket. */
   text: Buffer;
   /** Set for a request that holds only the new messages: the answer it goes on from, or null when that is not known. */
-  earlier?: Buffer[] | null;
+  earlier?: Answer | null;
+}
+
+/** A stored answer of a socket, and the row of the request that it answers. */
+interface Answer {
+  request: number;
+  items: Buffer[];
 }
 
 /** A request of a turn: the row that holds it, and the call of a chat that it is, is not (null) or may be ("unknown"). */
@@ -373,7 +380,7 @@ function httpCall(turn: TurnRecord, raw: Buffer): ChatCall | null | "unknown" {
 }
 
 /** As `httpCall`, for one request of Codex; `headers` are those of the request or of the upgrade of its socket. */
-function codexCall(headers: Record<string, string>, body: Record<string, unknown>, text: Buffer, answer: (responseId: string) => Buffer[] | null): ChatCall | null | "unknown" {
+function codexCall(headers: Record<string, string>, body: Record<string, unknown>, text: Buffer, answer: (responseId: string) => Answer | null): ChatCall | null | "unknown" {
   if (codexAuxiliary(headers, body)) return null;
   // A child agent carries the session id of its parent, and nothing here names the child.
   if (headers["x-openai-subagent"] || headers["x-codex-parent-thread-id"]) return "unknown";
@@ -1345,9 +1352,26 @@ export class DeviceCaptureService {
       log.warn(`device-capture: a request stays out of its conversation device=${turn.deviceId} stream=${turn.streamId} turn=${turn.turnId} seq=${seq}: ${(e as Error).name}`);
       counts.left += 1;
     };
-    for await (const { row, call } of this.requestsOfTurn(turn, traceId, unreadable)) {
-      if (call === "unknown") counts.left += 1;
-      if (!call || call === "unknown") continue;
+    const rows = store.listRowsOfTurn(turn, turn.startSeq);
+    const own = new Set(rows.map((r) => r.seq));
+    const stored = new Set<number>();
+    for (const seq of store.storedCalls(turn.deviceId, turn.streamId, turn.startSeq, turn.endSeq)) {
+      // The range of a turn holds rows of other agents too.
+      const held = own.has(seq) ? store.keepCall(traceId, turn.deviceId, turn.streamId, seq) : undefined;
+      if (!held) continue;
+      stored.add(seq);
+      // A late mark gave the call to a turn of another user or team: that conversation must not keep its text.
+      if (held.key.userId === turn.userId && held.key.teamId === (turn.teamId ?? "")) continue;
+      // This turn keeps waiting, and runs again after the earlier turns of those calls.
+      if (await this.locked(`conversation\u0000${JSON.stringify(Object.values(held.key))}`, () => store.takeApart(held.id))) return true;
+    }
+    for await (const { row, call } of this.requestsOfTurn(turn, rows, stored, unreadable)) {
+      if (!call) continue;
+      // A byte that is not text changes where the conversation is read as a string, and every place after it would move.
+      if (call === "unknown" || !isUtf8(call.text)) {
+        counts.left += 1;
+        continue;
+      }
       // The turn waits and goes on after the next start.
       if (this.stopped) return false;
       await this.addCall(turn, traceId, row, call, open, counts);
@@ -1358,12 +1382,11 @@ export class DeviceCaptureService {
   }
 
   /** The requests of a turn that have no number yet, in the order of the rows. */
-  private async *requestsOfTurn(turn: TurnRecord, traceId: string, unreadable: (seq: number, e: unknown) => void): AsyncGenerator<TurnRequest> {
+  private async *requestsOfTurn(turn: TurnRecord, rows: ListedRow[], stored: Set<number>, unreadable: (seq: number, e: unknown) => void): AsyncGenerator<TurnRequest> {
     const { store } = this.d;
-    const rows = store.listRowsOfTurn(turn, turn.startSeq);
     const sent = turn.tool === "codex" ? await this.socketRequests(turn, rows, unreadable) : new Map<number, TurnRequest>();
     for (const listed of rows) {
-      if ((listed.kind !== "req" && !sent.has(listed.seq)) || store.keepCall(traceId, turn.deviceId, turn.streamId, listed.seq)) continue;
+      if ((listed.kind !== "req" && !sent.has(listed.seq)) || stored.has(listed.seq)) continue;
       const message = sent.get(listed.seq);
       if (message) {
         yield message;
@@ -1394,19 +1417,23 @@ export class DeviceCaptureService {
         const upgrade = socket.find((r) => r.kind === "ws-open")?.req;
         const headers = (upgrade ? readHttp(Buffer.from(upgrade, "base64"))?.headers : undefined) ?? {};
         const at = new Map(socket.map((r) => [r.seq, r]));
-        const answers = new Map<string, Buffer[]>();
+        const answers = new Map<string, Answer>();
         let items: Buffer[] = [];
+        // The row of the request that the next reply answers.
+        let asked = 0;
         for (const m of await socketMessages(socket, { injected: null, startSeq: turn.startSeq })) {
           const v = m.unreadable ? null : parseJson(m.text);
           if (!v) continue;
           if (m.dir === "s2c") {
-            if (v.type === "response.created") answers.set(str(asRecord(v.response).id), (items = []));
+            if (v.type === "response.created") answers.set(str(asRecord(v.response).id), { request: asked, items: (items = []) });
             else if (v.type === "response.output_item.done") {
-              const item = await memberOf(Buffer.from(m.text), "item");
+              const item = await memberOf(m.bytes, "item");
               if (item) items.push(item);
             }
-          } else if (v.type === "response.create" && m.seq > turn.startSeq) {
-            out.set(m.seq, { row: at.get(m.seq)!, call: codexCall(headers, v, Buffer.from(m.text), (id) => answers.get(id) ?? null) });
+          } else if (v.type === "response.create") {
+            asked = m.seq;
+            // An answer that is not text is as unknown as one that was never stored.
+            if (m.seq > turn.startSeq) out.set(m.seq, { row: at.get(m.seq)!, call: codexCall(headers, v, m.bytes, (id) => (answers.get(id)?.items.every((item) => isUtf8(item)) ? answers.get(id)! : null)) });
           }
           await pause();
         }
@@ -1431,7 +1458,9 @@ export class DeviceCaptureService {
         open.delete(name);
         const c = held.conversation;
         const at = c.text.length;
-        const ranges = await c.add(call.text, cursor + 1, call.earlier);
+        // An answer comes in only where its request stands: not from another team, a child agent or a request that was left out.
+        const earlier = call.earlier && (store.isCallOf(key, turn.deviceId, turn.streamId, call.earlier.request) ? call.earlier.items : null);
+        const ranges = await c.add(call.text, cursor + 1, earlier);
         const json = ranges && provenRanges(c.text, ranges, call.text);
         if (!ranges || !json) {
           counts.left += 1;

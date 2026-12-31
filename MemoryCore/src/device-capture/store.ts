@@ -2286,10 +2286,16 @@ export class DeviceCaptureStore {
 
   /** The checked task and the team of the turn; the step is done whatever they are, so the turn is not tried again. */
   setTaskAndTeam(t: TurnRecord, taskId: string | null, teamId: string | null): void {
-    this.mark(t, (moved) => {
+    const write = (moved: boolean) => {
+      const stored = this.conversations ? (this.db.prepare(`SELECT team_id, resolved FROM main.device_capture_turns WHERE ${TURN}`).get(t.deviceId, t.streamId, t.turnId) as { team_id: string | null; resolved: number } | undefined) : undefined;
       const res = this.db.prepare(`UPDATE device_capture_turns SET task_id = ?, team_id = ?, resolved = 1 WHERE ${TURN}`).run(taskId, teamId, t.deviceId, t.streamId, t.turnId);
       if (moved) changedOne(res.changes);
-    });
+      // A turn that had a team and gets another one: its calls can stand in a conversation of the first, so the step looks again.
+      if (stored?.resolved && (stored.team_id ?? "") !== (teamId ?? "")) this.due(t.deviceId, t.streamId, t.turnId);
+    };
+    // One transaction also without the other file: the team that is read must be the one that is replaced.
+    if (this.conversations) this.tx(() => write(this.move(t) !== null));
+    else this.mark(t, write);
   }
 
   /**
@@ -2749,11 +2755,66 @@ export class DeviceCaptureStore {
   }
 
   /**
-   * True when the request row `seq` is in a conversation already. It then counts for the turn of `traceId`: the mark of an
-   * earlier turn can arrive late and take rows from a later one.
+   * The conversation that holds the request row `seq`, when one does. The request then counts for the turn of `traceId`: the
+   * mark of an earlier turn can arrive late and take rows from a later one.
    */
-  keepCall(traceId: string, deviceId: string, streamId: string, seq: number): boolean {
-    return Number(this.db.prepare("UPDATE main.device_capture_turn_calls SET trace_id = ? WHERE device_id = ? AND stream_id = ? AND seq = ?").run(traceId, deviceId, streamId, seq).changes) > 0;
+  keepCall(traceId: string, deviceId: string, streamId: string, seq: number): { id: number; key: ConversationKey } | undefined {
+    const [call] = this.db.prepare("UPDATE main.device_capture_turn_calls SET trace_id = ? WHERE device_id = ? AND stream_id = ? AND seq = ? RETURNING conversation").all(traceId, deviceId, streamId, seq) as { conversation: number }[];
+    if (!call) return undefined;
+    const c = this.db.prepare("SELECT user_id, team_id, tool, session_id, subagent_id FROM main.device_capture_conversations WHERE id = ?").get(call.conversation) as { user_id: string; team_id: string; tool: string; session_id: string; subagent_id: string };
+    return { id: Number(call.conversation), key: { userId: c.user_id, teamId: c.team_id, tool: c.tool, sessionId: c.session_id, subagentId: c.subagent_id } };
+  }
+
+  /** The numbers in `(after, upTo]` of a stream whose request row is in a conversation, whichever key of rows they have. */
+  storedCalls(deviceId: string, streamId: string, after: number, upTo: number): number[] {
+    const rows = this.db.prepare("SELECT seq FROM main.device_capture_turn_calls WHERE device_id = ? AND stream_id = ? AND seq > ? AND seq <= ? ORDER BY seq").all(deviceId, streamId, after, upTo) as { seq: number }[];
+    return rows.map((r) => Number(r.seq));
+  }
+
+  /** True when the request row `seq` stands in this conversation. */
+  isCallOf(k: ConversationKey, deviceId: string, streamId: string, seq: number): boolean {
+    const c = this.conversationOf(k);
+    return !!c && !!this.db.prepare("SELECT 1 FROM main.device_capture_turn_calls WHERE device_id = ? AND stream_id = ? AND seq = ? AND conversation = ?").get(deviceId, streamId, seq, c.id);
+  }
+
+  /**
+   * Takes a conversation apart, so that the step builds it again from its rows: each request row gets its plain form back, then
+   * the pieces and the calls go and the turns of the calls wait again. The conversation and its cursor stay, so no number is used
+   * twice. False, and nothing changed, when a request row of it is no longer in Core.
+   */
+  async takeApart(id: number): Promise<boolean> {
+    const calls = this.db.prepare("SELECT device_id, stream_id, seq FROM main.device_capture_turn_calls WHERE conversation = ? ORDER BY device_id, stream_id, seq").all(id) as { device_id: string; stream_id: string; seq: number }[];
+    const at = (c: (typeof calls)[number]) => [c.device_id, c.stream_id, c.seq] as const;
+    const row = "device_id = ? AND stream_id = ? AND seq = ?";
+    const held = this.files().map((f) => this.db.prepare(`SELECT 1 FROM ${f}.device_capture_rows WHERE ${row}`));
+    if (!calls.every((c) => held.some((q) => q.get(...at(c))))) return false;
+    for (const c of calls) {
+      // Only a row of the write file is ever stored as ranges. A stop between two rows leaves rows that are read all the same.
+      const old = this.db.prepare(`SELECT body FROM main.device_capture_rows WHERE ${row}`).get(...at(c)) as { body: Uint8Array } | undefined;
+      if (!old || !isConversationRow(old.body)) continue;
+      const plain = await this.pack(await this.open(this.read("main", old.body)));
+      this.tx(() => {
+        const pieced = "pieces" in plain ? plain : null;
+        this.db.prepare(`UPDATE main.device_capture_rows SET body = ? WHERE ${row}`).run(pieced ? pieced.body : (plain as Buffer), ...at(c));
+        if (pieced) this.keepPieces(pieced.pieces);
+      });
+      await new Promise<void>((r) => setImmediate(r));
+    }
+    this.tx(() => {
+      // The turn that holds each row now, by the key of the row.
+      const wait = this.files().map((f) =>
+        this.db.prepare(`INSERT OR IGNORE INTO main.device_capture_conversation_due (device_id, stream_id, turn_id)
+          SELECT t.device_id, t.stream_id, t.turn_id FROM ${f}.device_capture_rows r CROSS JOIN main.device_capture_turns t
+            ON t.device_id = r.device_id AND t.stream_id = r.stream_id AND t.end_seq >= r.seq AND t.start_seq < r.seq AND t.complete = 1
+              AND t.agent_key IS r.agent_key AND (t.agent_key IS NOT NULL OR t.pid IS r.pid)
+          WHERE r.device_id = ? AND r.stream_id = ? AND r.seq = ?`),
+      );
+      for (const c of calls) for (const q of wait) q.run(...at(c));
+      this.db.prepare("DELETE FROM main.device_capture_conversation_pieces WHERE conversation = ?").run(id);
+      this.db.prepare("DELETE FROM main.device_capture_turn_calls WHERE conversation = ?").run(id);
+      this.db.prepare("UPDATE main.device_capture_conversations SET langfuse_cursor = 0 WHERE id = ?").run(id);
+    });
+    return true;
   }
 
   /** The number of the last piece of a conversation, 0 when there is none. */

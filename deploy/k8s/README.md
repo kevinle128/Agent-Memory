@@ -131,7 +131,7 @@ Core keeps the captured sessions in SQLite files in the metadata folder of the i
 
 - It needs `CAPTURE_SESSIONS_FILE=on`. Without it Core does not start.
 - A conversation belongs to one user, one team, one tool, one session ID of that tool and, for Claude Code, one subagent. Only `sessions.db` holds the conversations.
-- A request stays as it was when nothing says for certain which session it belongs to. Child agents of Codex are such a case: they carry the session ID of their parent. The log of Core counts these requests.
+- A request stays as it was when nothing says for certain which session it belongs to. Child agents of Codex are such a case: they carry the session ID of their parent. A request whose bytes are not valid UTF-8 stays as it was too. The log of Core counts these requests.
 - Turn it on only after a Core that knows the switch runs. An older Core cannot read the rows that are stored this way.
 - After it was on, do not run a Core image that was built before the switch. Turn the switch `off` instead: new rows are stored as before, and the rows with places stay readable.
 - Rows of turns that were complete before stay as they are. A conversation begins with the next request of its session.

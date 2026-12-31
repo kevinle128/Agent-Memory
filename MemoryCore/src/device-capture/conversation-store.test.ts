@@ -4,7 +4,7 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { turnTraceId } from "./langfuse-trace.js";
-import { AGENT, batch, exchanges, mark, rig, STREAM, T0, type Rig } from "./sessions-test-support.js";
+import { AGENT, batch, DEV, exchanges, mark, rig, STREAM, T0, type Rig } from "./sessions-test-support.js";
 import { DeviceCaptureStore, type CaptureRow } from "./store.js";
 import { claudeSse, httpRequest, httpResponse, sse, wsFrameRow, wsFrames, wsMsgRow, wsOpenRow } from "./test-support.js";
 
@@ -438,5 +438,307 @@ describe("one conversation per session: a write that fails", () => {
     expect(waiting(h)).toEqual([]);
     expect(forms(h, h.sessions)).toEqual(["03"]);
     expect((await h.store.rawOf("dev-a", STREAM, 1))!.toString("base64")).toBe(rows[0]!.raw);
+  });
+});
+
+const TEAM_2 = { ...KEY, teamId: "team-2" };
+const cursors = (h: Rig) => records(h).map((r) => [r.team_id, r.current_cursor]);
+const readsBack = async (h: Rig, rows: CaptureRow[], stream = STREAM) => {
+  for (const row of rows) if (row.raw) expect((await h.store.rawOf("dev-a", stream, row.seq))!.toString("base64")).toBe(row.raw);
+};
+const inputText = async (h: Rig, teamId: string) => textOf(h, { ...KEY, teamId, tool: "codex" });
+const notReceived = (n: number) => ({ role: "system", name: `earlier part not received at call ${n}`, content: [] });
+/** A socket: a whole request, its answer, and a request of only the new message that goes on from it. */
+const twoRequests = (): CaptureRow[] => [
+  upgrade({ "session-id": "s-1" }),
+  ...[["c2s", create([item(long("first"))])], ...reply("r1").map((m) => ["s2c", m]), ["c2s", create([item(long("second"))], { previous_response_id: "r1" })], ...reply("r2").map((m) => ["s2c", m])].map(
+    ([dir, message], i) => ({ ...wsMsgRow(i + 2, dir as "c2s" | "s2c", message), agent: AGENT }),
+  ),
+];
+
+describe("one conversation per session: no text of one team in the conversation of another", () => {
+  /** Two requests that each repeat the whole chat, cut for team 1; then the mark of a turn of team 2 takes the first one. */
+  async function lateMarkOfTeam2(h: Rig) {
+    h.open(true, on);
+    const rows = [...call(1, 1), ...call(3, 3)];
+    await h.send(batch(rows, [mark("later", 4)]));
+    h.store.connection().exec("UPDATE device_capture_conversations SET langfuse_cursor = 2");
+    h.team = "team-2";
+    return { rows, late: () => h.send(batch([], [mark("earlier", 2)], { id: "late", from: 5, to: 4 })) };
+  }
+
+  /** The state after both conversations were built again: the old one keeps its row and goes on with its numbers. */
+  async function expectBuiltAgain(h: Rig, rows: CaptureRow[]) {
+    expect(cursors(h)).toEqual([["team-1", 3], ["team-2", 1]]);
+    expect(counted(h)).toEqual([{ seq: 1, n: 1, trace_id: traceOf("earlier") }, { seq: 3, n: 3, trace_id: traceOf("later") }]);
+    expect(h.query(h.sessions, "SELECT conversation, n, at FROM device_capture_conversation_pieces ORDER BY conversation")).toEqual([{ conversation: 1, n: 3, at: 0 }, { conversation: 2, n: 1, at: 0 }]);
+    expect(h.query(h.sessions, "SELECT langfuse_cursor FROM device_capture_conversations ORDER BY id")).toEqual([{ langfuse_cursor: 0 }, { langfuse_cursor: 0 }]);
+    // Nothing of the text of the first team is lost: its request repeats the whole chat.
+    const own = await textOf(h);
+    chat(3).forEach((m) => expect(count(own, m.content)).toBe(1));
+    expect(count(await textOf(h, TEAM_2), chat(1)[0]!.content)).toBe(1);
+    expect(forms(h, h.sessions)).toEqual(["03", "03"]);
+    expect(waiting(h)).toEqual([]);
+    await readsBack(h, rows);
+  }
+
+  it("builds a conversation again when a late mark gives one of its calls to another team", async () => {
+    const h = make();
+    const { rows, late } = await lateMarkOfTeam2(h);
+    await late();
+    await h.drain();
+    await expectBuiltAgain(h, rows);
+    await h.send(batch(call(5, 5), [mark("next", 6)]));
+    expect(cursors(h)).toEqual([["team-1", 3], ["team-2", 2]]);
+  });
+
+  for (const [when, trigger, plain] of [
+    ["after some rows are plain again", "BEFORE UPDATE OF body ON device_capture_rows WHEN old.seq = 3", ["1F", "03"]],
+    ["before the last transaction", "BEFORE DELETE ON device_capture_conversation_pieces", ["1F", "1F"]],
+  ] as const) {
+    it(`finishes in a later pass when it stops ${when}`, async () => {
+      const h = make();
+      const { rows, late } = await lateMarkOfTeam2(h);
+      h.store.connection().exec(`CREATE TRIGGER stop_the_write ${trigger} BEGIN SELECT RAISE(ABORT, 'stopped'); END`);
+      await late();
+      expect(forms(h, h.sessions)).toEqual(plain);
+      // Nothing of the conversation went, and both turns wait.
+      expect(h.query(h.sessions, "SELECT n FROM device_capture_conversation_pieces ORDER BY n")).toEqual([{ n: 1 }, { n: 2 }]);
+      expect(cursors(h)).toEqual([["team-1", 2]]);
+      expect(waiting(h)).toEqual([{ turn_id: "earlier" }, { turn_id: "later" }]);
+      await readsBack(h, rows);
+      h.store.connection().exec("DROP TRIGGER stop_the_write");
+      h.open(true, on);
+      await h.drain();
+      await expectBuiltAgain(h, rows);
+    });
+  }
+
+  it("builds a conversation again whose only call has its row in the old file", async () => {
+    const h = make();
+    h.open(false);
+    const rows = [...call(1, 1), ...call(3, 1, { ...SESSION, "x-claude-code-request-class": "title" })];
+    await h.send(batch(rows, []));
+    h.open(true, on);
+    await h.send(batch([], [mark("later", 4)], { id: "mark", from: 5, to: 4 }));
+    expect(counted(h)).toEqual([{ seq: 1, n: 1, trace_id: traceOf("later") }]);
+    h.team = "team-2";
+    await h.send(batch([], [mark("earlier", 2)], { id: "late", from: 5, to: 4 }));
+    await h.drain();
+    expect(counted(h)).toEqual([{ seq: 1, n: 1, trace_id: traceOf("earlier") }]);
+    expect(cursors(h)).toEqual([["team-1", 1], ["team-2", 1]]);
+    expect(h.query(h.sessions, "SELECT conversation FROM device_capture_conversation_pieces")).toEqual([{ conversation: 2 }]);
+    expect(forms(h, h.old)).toEqual(["1F", "1F"]);
+    expect(waiting(h)).toEqual([]);
+    await readsBack(h, rows);
+    // The emptied conversation begins a new text and goes on with its numbers.
+    h.team = "team-1";
+    await h.send(batch(call(5, 3), [mark("next", 6)]));
+    expect(cursors(h)).toEqual([["team-1", 2], ["team-2", 1]]);
+    expect(h.query(h.sessions, "SELECT conversation, n, at FROM device_capture_conversation_pieces ORDER BY conversation")).toEqual([{ conversation: 1, n: 2, at: 0 }, { conversation: 2, n: 1, at: 0 }]);
+  });
+
+  it("changes nothing when a request row of the conversation is gone", async () => {
+    const h = make();
+    const { late } = await lateMarkOfTeam2(h);
+    h.store.connection().exec("DELETE FROM device_capture_rows WHERE seq = 3");
+    await late();
+    await h.drain();
+    expect(cursors(h)).toEqual([["team-1", 2]]);
+    expect(counted(h)).toMatchObject([{ seq: 1, n: 1, trace_id: traceOf("earlier") }, { seq: 3, n: 2 }]);
+    expect(waiting(h)).toEqual([]);
+  });
+
+  it("leaves to their own turn the calls of another agent that lie between the rows of a turn", async () => {
+    const h = make();
+    h.open(true, on);
+    const other = call(3, 3).map((row) => ({ ...row, agent: "agent-b" }));
+    await h.send(batch([...call(1, 1), ...other], [mark("a", 2), mark("b", 4, "agent-b")]));
+    expect(counted(h)).toEqual([{ seq: 1, n: 1, trace_id: traceOf("a") }, { seq: 3, n: 2, trace_id: traceOf("b") }]);
+  });
+
+  it("builds again the calls that other streams have in the conversation", async () => {
+    const h = make();
+    h.open(true, on);
+    const one = [...call(1, 1), ...call(3, 3)];
+    const two = call(1, 5);
+    await h.send(batch(one, [mark("later", 4)]));
+    await h.send(batch(two, [mark("u1", 2)], { id: "of-stream-2", stream: "stream-2" }));
+    expect(cursors(h)).toEqual([["team-1", 3]]);
+    h.team = "team-2";
+    await h.send(batch([], [mark("earlier", 2)], { id: "late", from: 5, to: 4 }));
+    await h.drain();
+    expect(cursors(h)).toEqual([["team-1", 5], ["team-2", 1]]);
+    expect(h.query(h.sessions, "SELECT stream_id, seq, n, conversation FROM device_capture_turn_calls ORDER BY stream_id, seq")).toEqual([
+      { stream_id: STREAM, seq: 1, n: 1, conversation: 2 },
+      { stream_id: STREAM, seq: 3, n: 4, conversation: 1 },
+      { stream_id: "stream-2", seq: 1, n: 5, conversation: 1 },
+    ]);
+    const own = await textOf(h);
+    chat(5).forEach((m) => expect(count(own, m.content)).toBe(1));
+    expect(waiting(h)).toEqual([]);
+    await readsBack(h, one);
+    await readsBack(h, two, "stream-2");
+  });
+
+  for (const [other, user, team] of [["team", "user-a", "team-2"], ["user of the same team", "user-b", "team-1"]] as const) {
+    it(`keeps nothing of a request and its answer that a late mark of another ${other} moved, when the next request goes on from them`, async () => {
+      const h = make();
+      h.open(true, on);
+      const rows = twoRequests();
+      await h.send(batch(rows, [codexMark("later", rows.length)]));
+      expect((JSON.parse(`${await inputText(h, "team-1")}]}`) as { input: unknown[] }).input).toEqual([item(long("first")), ANSWER, item(long("second"))]);
+      h.team = team;
+      await h.send(batch([], [codexMark("earlier", 5)], { id: "late", from: rows.length + 1, to: rows.length }), { deviceId: "dev-a", userId: user });
+      await h.drain();
+      const own = await inputText(h, "team-1");
+      expect(own).not.toContain(long("first"));
+      expect(own).not.toContain(long("answer"));
+      expect((JSON.parse(`${own}]}`) as { input: unknown[] }).input).toEqual([notReceived(3), item(long("second"))]);
+      const taken = await textOf(h, { ...KEY, userId: user, teamId: team, tool: "codex" });
+      expect((JSON.parse(`${taken}]}`) as { input: unknown[] }).input).toEqual([item(long("first"))]);
+      expect(counted(h)).toEqual([{ seq: 2, n: 1, trace_id: traceOf("earlier") }, { seq: 6, n: 3, trace_id: traceOf("later") }]);
+      expect(records(h).map((r) => [r.user_id, r.team_id, r.current_cursor])).toEqual([["user-a", "team-1", 3], [user, team, 1]]);
+      expect(waiting(h)).toEqual([]);
+      await readsBack(h, rows.slice(1));
+    });
+  }
+
+  it("takes no answer to a request of another team, when a session changes its team on one socket", async () => {
+    const h = make();
+    h.open(true, on);
+    const rows = twoRequests();
+    h.team = "team-2";
+    await h.send(batch(rows.slice(0, 5), [codexMark("t1", 5)]));
+    h.team = "team-1";
+    await h.send(batch(rows.slice(5), [codexMark("t2", rows.length)]));
+    const own = await inputText(h, "team-1");
+    expect(own).not.toContain(long("answer"));
+    expect((JSON.parse(`${own}]}`) as { input: unknown[] }).input).toEqual([notReceived(1), item(long("second"))]);
+    expect((JSON.parse(`${await inputText(h, "team-2")}]}`) as { input: unknown[] }).input).toEqual([item(long("first"))]);
+    await readsBack(h, rows.slice(1));
+  });
+});
+
+/** The bytes of a JSON value with the byte 0xff, which no UTF-8 text holds, at every "~". */
+function notText(value: unknown): Buffer {
+  const bytes = Buffer.from(JSON.stringify(value));
+  for (let at = bytes.indexOf("~"); at >= 0; at = bytes.indexOf("~")) bytes[at] = 0xff;
+  return bytes;
+}
+
+describe("one conversation per session: a request that is not text", () => {
+  it("keeps its row, makes no piece, lets no turn wait, and the next good request goes into the conversation", async () => {
+    const h = make();
+    h.open(true, on);
+    const request = (seq: number, tag: string, messages: unknown[]) => {
+      const [row, reply] = call(seq, 1);
+      return [{ ...row!, raw: httpRequest("/v1/messages", null, SESSION, notText({ model: "m", max_tokens: 100, tag, messages })).toString("base64") }, reply!];
+    };
+    // The byte stands in a message, then in a short field.
+    const rows = [...request(1, "a", [{ role: "user", content: `${words("turn 0")}~` }]), ...request(3, "~", [{ role: "user", content: words("turn 0") }])];
+    await h.send(batch(rows, [mark("t1", 4)]));
+    for (const i of [0, 2]) expect((await h.store.rawOf("dev-a", STREAM, rows[i]!.seq))!.toString("base64")).toBe(rows[i]!.raw);
+    expect(forms(h, h.sessions)).toEqual(["1F", "1F"]);
+    expect(records(h)).toEqual([]);
+    expect(h.query(h.sessions, "SELECT n FROM device_capture_conversation_pieces")).toEqual([]);
+    expect(waiting(h)).toEqual([]);
+    expect(h.query(h.sessions, "SELECT COUNT(*) AS n FROM device_capture_blocks")).toEqual([{ n: 0 }]);
+    expect(h.logs).toContain("device-capture: conversation calls added=0 kept_whole=0 left_as_they_are=2");
+    await h.send(batch(call(5, 3), [mark("t2", 6)]));
+    expect(forms(h, h.sessions)).toEqual(["1F", "1F", "03"]);
+    expect(calls(h)).toEqual([{ n: 1, seq: 5 }]);
+    expect(records(h)).toMatchObject([{ current_cursor: 1 }]);
+  });
+
+  it("is kept out as a socket message, and neither its answer nor an answer that is not text counts as received", async () => {
+    const h = make();
+    h.open(true, on);
+    const answer = (id: string, text: string) => [{ type: "response.created", response: { id } }, { type: "response.output_item.done", item: { type: "message", role: "assistant", content: [{ type: "output_text", text }] } }, { type: "response.completed", response: { id } }];
+    const messages: ["c2s" | "s2c", unknown][] = [
+      ["c2s", create([item(`${long("first")}~`)])],
+      ...answer("r1", long("good answer")).map((m) => ["s2c", m] as ["s2c", unknown]),
+      ["c2s", create([item(long("second"))], { previous_response_id: "r1" })],
+      ...answer("r2", `${long("bad answer")}~`).map((m) => ["s2c", m] as ["s2c", unknown]),
+      ["c2s", create([item(long("third"))], { previous_response_id: "r2" })],
+    ];
+    const rows: CaptureRow[] = [upgrade({ "session-id": "s-1" }), ...messages.map(([dir, message], i) => ({ ...wsMsgRow(i + 2, dir, message), raw: notText(message).toString("base64"), agent: AGENT }))];
+    // The request that goes on from the one that is kept out comes in a later turn.
+    await h.send(batch(rows.slice(0, 5), [codexMark("t1", 5)]));
+    await h.send(batch(rows.slice(5), [codexMark("t2", rows.length)]));
+    const text = await textOf(h, { ...KEY, tool: "codex" });
+    expect(text).not.toContain("\ufffd");
+    expect(text).not.toContain("good answer");
+    expect(text).not.toContain("bad answer");
+    expect((JSON.parse(`${text}]}`) as { input: unknown[] }).input).toEqual([
+      { role: "system", name: "earlier part not received at call 1", content: [] },
+      item(long("second")),
+      { role: "system", name: "earlier part not received at call 2", content: [] },
+      item(long("third")),
+    ]);
+    expect(calls(h)).toEqual([{ n: 1, seq: 6 }, { n: 2, seq: 10 }]);
+    for (const row of rows.slice(1)) expect((await h.store.rawOf("dev-a", STREAM, row.seq))!.toString("base64")).toBe(row.raw);
+    expect(waiting(h)).toEqual([]);
+    expect(h.logs).toContain("device-capture: conversation calls added=0 kept_whole=0 left_as_they_are=1");
+    expect(h.logs).toContain("device-capture: conversation calls added=2 kept_whole=0 left_as_they_are=0");
+  });
+});
+
+describe("one conversation per session: a second answer for the team of a turn", () => {
+  /** A second upload arrives while the first is processed, so the job of its turn asks for the team again after the step. */
+  async function askedAgain(h: Rig, rows: CaptureRow[]) {
+    const deps = (h.service as unknown as { d: { resolveIdentity: (...a: unknown[]) => Promise<unknown>; afterL0: (n: unknown) => Promise<void>; provisioner?: { run(): Promise<void> } } }).d;
+    const resolve = deps.resolveIdentity;
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let first = true;
+    deps.resolveIdentity = async (...a) => {
+      if (first) ((first = false), await held);
+      return resolve(...a);
+    };
+    // The answer changes after the first pass has given both turns their team, and before the job asks.
+    const notice = deps.afterL0;
+    deps.afterL0 = async (n) => {
+      h.team = "team-2";
+      return notice(n);
+    };
+    await h.service.ingest(DEV, batch(rows.slice(0, 2), [mark("t1", 2)]));
+    await vi.waitFor(() => expect(first).toBe(false));
+    deps.provisioner = { run: async () => {} };
+    await h.service.ingest(DEV, batch(rows.slice(2), [mark("t2", 4)]), { userKey: "k", serviceId: "default" });
+    release();
+    await h.service.settle();
+  }
+  const teams = (h: Rig) => h.query(h.sessions, "SELECT turn_id, team_id, resolved, rev FROM device_capture_turns ORDER BY end_seq");
+  const moved = [{ turn_id: "t1", team_id: "team-1", resolved: 1, rev: 0 }, { turn_id: "t2", team_id: "team-2", resolved: 1, rev: 0 }];
+
+  it("takes the call to the conversation of the new team, and the old one keeps none of its text", async () => {
+    const h = make();
+    h.open(true, on);
+    const rows = [...call(1, 1), ...call(3, 3)];
+    await askedAgain(h, rows);
+    expect(teams(h)).toEqual(moved);
+    expect(cursors(h)).toEqual([["team-1", 3], ["team-2", 1]]);
+    expect(h.query(h.sessions, "SELECT seq, conversation FROM device_capture_turn_calls ORDER BY seq")).toEqual([{ seq: 1, conversation: 1 }, { seq: 3, conversation: 2 }]);
+    const own = await textOf(h);
+    expect(count(own, chat(1)[0]!.content)).toBe(1);
+    chat(3).slice(1).forEach((m) => expect(own).not.toContain(m.content));
+    const other = await textOf(h, TEAM_2);
+    chat(3).forEach((m) => expect(count(other, m.content)).toBe(1));
+    expect(waiting(h)).toEqual([]);
+    await readsBack(h, rows);
+    // The same team once more adds nothing.
+    h.store.setTaskAndTeam(h.store.turnsOf("user-a", 10, 0, { turnId: "t2" })[0]!, null, "team-2");
+    expect(waiting(h)).toEqual([]);
+  });
+
+  it("writes only the turn with the setting off", async () => {
+    const h = make();
+    h.open(true);
+    const rows = [...call(1, 1), ...call(3, 3)];
+    await askedAgain(h, rows);
+    expect(teams(h)).toEqual(moved);
+    expect(h.query(h.sessions, "SELECT name FROM sqlite_master WHERE name LIKE 'device_capture_conversation%'")).toEqual([]);
+    await readsBack(h, rows);
   });
 });
