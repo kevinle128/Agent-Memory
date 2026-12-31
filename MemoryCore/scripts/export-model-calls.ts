@@ -49,17 +49,24 @@ const ITEM_TYPES: Record<string, string> = { USER: "user_message", ASSISTANT: "a
 const sha256 = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
 const toJson = (value: unknown) => `${JSON.stringify(value, null, 2)}\n`;
 
+/**
+ * The reports and briefs under a history row, one block after the other. A block has many lines, and a line of it can look
+ * like a row or a heading; the packet leaves no tag of a block in it.
+ */
+const LONG_TEXT = /^(\[(t\d+)\] .*)(?:\n<(full_text|file_text) of="\2">\n[\s\S]*?\n<\/\3>)+$/gm;
+
 /** What the judge knows about a packet, read from its stored text. A line id stands for its own item. */
 function packetMeta(id: string, packet: string): PacketMeta {
-  // A history row is one line, so the last heading is the real one, whatever the text of the skill holds.
-  const history = packet.lastIndexOf("\n<history>\n");
+  // A history row is one line, so without the long texts the last heading is the real one, whatever the skill text holds.
+  const rows = packet.replace(LONG_TEXT, "$1");
+  const history = rows.lastIndexOf("\n<history>\n");
   if (history < 0) throw new Refused(`record ${id}: the packet has no history part`);
   const meta: PacketMeta = { id, lines: {}, items: {}, bodies: [], steps: [], masked: packet.split("[redacted]").length - 1 };
-  for (const line of packet.slice(0, history).split("\n")) {
+  for (const line of rows.slice(0, history).split("\n")) {
     const step = `S${meta.steps.length + 1}`;
     if (line.startsWith(`[${step}] `)) meta.steps.push(step);
   }
-  for (const [, line, role, text] of packet.slice(history).matchAll(/^\[(t\d+)\] ([A-Z ]+): (.*)$/gm)) {
+  for (const [, line, role, text] of rows.slice(history).matchAll(/^\[(t\d+)\] ([A-Z ]+): (.*)$/gm)) {
     meta.lines[line!] = line!;
     meta.items[line!] = ITEM_TYPES[role!] ?? "tool_call";
     if (role === "USER" && text!.trimStart().startsWith(SKILL_BODY_PREFIX)) meta.bodies.push(line!);

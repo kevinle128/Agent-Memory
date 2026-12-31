@@ -77,12 +77,12 @@ describe("packets", () => {
     expect(manifest.prompt).toBe(sha(new URL("./prompt.md", import.meta.url).pathname));
   });
 
-  it("cuts the history at 48,000 characters and the skill text at 12,000, and maps only the lines it shows", () => {
-    const many = Array.from({ length: 200 }, (_, n) => ({ type: "assistant_message", text: `line ${n} ${"word ".repeat(150)}` }));
+  it("cuts the history at 96,000 characters and the skill text at 12,000, and maps only the lines it shows", () => {
+    const many = Array.from({ length: 400 }, (_, n) => ({ type: "assistant_message", text: `line ${n} ${"word ".repeat(150)}` }));
     const { text, meta } = packetOf(`# Long\n${"abc ".repeat(5000)}- late step`, many);
     const history = text.slice(text.indexOf("<mode>"));
-    expect(history.length).toBeLessThanOrEqual(48_000);
-    expect(history.length).toBeGreaterThan(46_000);
+    expect(history.length).toBeLessThanOrEqual(96_000);
+    expect(history.length).toBeGreaterThan(94_000);
     expect(meta.steps).toEqual(["S1"]);
     expect(text.slice(0, text.indexOf("<mode>")).length).toBeLessThan(12_100);
     expect(Object.keys(meta.lines)).toEqual([...text.matchAll(/^\[(t\d+)\] /gm)].map((m) => m[1]));
@@ -169,22 +169,22 @@ describe("cut of a task", () => {
   });
 
   it("leaves out first the lines before the load, but not the request, and keeps all lines from the load on", () => {
-    const { text, meta } = packetOf("# A", [{ type: "assistant_message", text: "done" }], [...between(2), request, ...long(150, "between")]);
+    const { text, meta } = packetOf("# A", [{ type: "assistant_message", text: "done" }], [...between(2), request, ...long(300, "between")]);
     const lines = history(text);
-    // t1 and t2 are before the request, t3 is the request, t154 is the load, t155 its body and t156 the reply.
-    expect(idsOf(lines)).toEqual(["t3", "t154", "t155", "t156"]);
+    // t1 and t2 are before the request, t3 is the request, t304 is the load, t305 its body and t306 the reply.
+    expect(idsOf(lines)).toEqual(["t3", "t304", "t305", "t306"]);
     expect(lines.find((l) => l.startsWith("[t3] "))).toMatch(/END-OF-REQUEST$/);
-    expect(lines.filter((l) => l.includes("left out"))).toEqual(["(2 items left out)", "(150 items left out)"]);
+    expect(lines.filter((l) => l.includes("left out"))).toEqual(["(2 items left out)", "(300 items left out)"]);
     expect(lines.filter((l) => l.includes("left out")).every((l) => !/\bt\d+\b/.test(l))).toBe(true);
-    expect(Object.keys(meta.lines)).toEqual(["t3", "t154", "t155", "t156"]);
-    expect(Object.keys(meta.items)).toEqual(["s2.0", "s153.0", "s154.0", "s155.0"]);
-    expect(meta.bodies).toEqual(["s154.0"]);
+    expect(Object.keys(meta.lines)).toEqual(["t3", "t304", "t305", "t306"]);
+    expect(Object.keys(meta.items)).toEqual(["s2.0", "s303.0", "s304.0", "s305.0"]);
+    expect(meta.bodies).toEqual(["s304.0"]);
   });
 
   it("splits the space of a long task into two equal halves of whole lines, start and end, with one marker", () => {
     const { text, meta } = packetOf("# A", later(300), [request, ...between(2)]);
     const lines = history(text);
-    expect(lines.join("\n").length).toBeLessThanOrEqual(48_000);
+    expect(lines.join("\n").length).toBeLessThanOrEqual(96_000);
     expect(lines.filter((l) => l.includes("left out"))).toHaveLength(2);
     expect(lines.find((l) => l.startsWith("[t1] "))).toMatch(/END-OF-REQUEST$/);
     // Every line is whole: a line of a reply still ends as its item ends.

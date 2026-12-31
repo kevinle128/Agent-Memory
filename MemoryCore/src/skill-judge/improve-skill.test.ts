@@ -13,7 +13,7 @@ import { createGroupTable } from "./group-store.js";
 import { knownProblems, judgedUses } from "./group-uses.js";
 import { ImproveStore, type ImproveRow } from "./improve-store.js";
 import { improveSkill, startSkillImprove, type SkillImproveDeps } from "./improve-skill.js";
-import { FAULTY_VERSION, JudgeStore } from "./store.js";
+import { FAULTY_VERSION, GUESSING_VERSION, JudgeStore } from "./store.js";
 import { failed, fakeSource, judged, noNetwork, oneName, reply, RUNTIME, skillFile, timedOut, type Answering } from "./test-support.js";
 import { SkillJudgeWorker, type JudgeRuntime } from "./worker.js";
 
@@ -838,20 +838,31 @@ describe("one use is in at most one paid call", () => {
   };
 
   it.each([
-    ["the faulty version can start a call again", FAULTY_VERSION, 2],
-    ["a later version counts as seen", "a1b2c3d4e5f6", 1],
-  ])("a new judgement of a use whose judgement of %s", async (_what, version, calls) => {
+    ["the faulty version can start a call again", FAULTY_VERSION, "broken", 2],
+    ["a later version counts as seen", "a1b2c3d4e5f6", "broken", 1],
+    ["the version that guessed saw as broken can start a call again", GUESSING_VERSION, "broken", 2],
+    ["the version that guessed saw as full counts as seen", GUESSING_VERSION, "full", 1],
+  ])("a new judgement of a use whose judgement of %s", async (_what, version, follow, calls) => {
     const a = await authoring();
     a.source.answering = (r) => reply(r, r.test ? "OK" : none);
     for (let i = 0; i < 3; i++) await a.use({ problem: BUILD });
     await a.pass();
     expect(a.calls()).toHaveLength(1);
     // The call saw the judgements of this version.
-    a.db().prepare("UPDATE skill_use_judgements SET prompt_version = ?").run(version);
+    a.db().prepare("UPDATE skill_use_judgements SET prompt_version = ?, follow = ?").run(version, follow);
     a.clock.now += 1000;
     for (const id of ids(a)) a.db().prepare("UPDATE skill_use_judgements SET prompt_version = 'f6e5d4c3b2a1' WHERE id = ?").run(judgeAgain(a, id));
     await a.pass();
     expect(a.calls()).toHaveLength(calls);
+  });
+
+  it("counts in one group a use of the version that guessed and a use of a later one", async () => {
+    const a = await authoring();
+    for (let i = 0; i < 3; i++) await a.use({ problem: BUILD });
+    a.db().prepare("UPDATE skill_use_judgements SET prompt_version = 'f6e5d4c3b2a1'").run();
+    a.db().prepare("UPDATE skill_use_judgements SET prompt_version = ? WHERE id = ?").run(GUESSING_VERSION, ids(a)[0]!);
+    await a.pass();
+    expect(a.calls()).toHaveLength(1);
   });
 
   it("gives no known problem, no judged use and no author row for the judgements of the faulty version after a start", async () => {

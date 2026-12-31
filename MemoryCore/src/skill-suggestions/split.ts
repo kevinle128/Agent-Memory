@@ -37,8 +37,8 @@ const CONTEXT_BLOCKS = [
   /\[SYSTEM NOTIFICATION - NOT USER INPUT\][\s\S]*?(?=\n\n|$)/g,
 ];
 /** Tools that give work to another agent, and tools of the helpers inside the session. */
-const DELEGATE_TOOLS = new Set(["create_agent", "send_agent_prompt", "mcp__paseo__create_agent", "mcp__paseo__send_agent_prompt"]);
-const SUBAGENT_TOOLS = new Set(["Agent", "SendMessage", "Task", "TaskCreate", "TaskUpdate"]);
+export const DELEGATE_TOOLS = new Set(["create_agent", "send_agent_prompt", "mcp__paseo__create_agent", "mcp__paseo__send_agent_prompt"]);
+export const SUBAGENT_TOOLS = new Set(["Agent", "SendMessage", "Task", "TaskCreate", "TaskUpdate"]);
 /** The argument of a tool call that says what it does. The last is the command of Antigravity. */
 const ARG_KEYS = ["title", "description", "command", "cmd", "file_path", "pattern", "skill", "prompt", "message", "query", "CommandLine"];
 /** How the JavaScript of the Codex `exec` tool starts before the name of the tool that it calls. */
@@ -58,10 +58,12 @@ export function short(value: unknown, limit: number): string {
   return chars.length <= limit ? text : `${chars.slice(0, limit).join("")}…(+${chars.length - limit})`;
 }
 
+export const hideSecretFlags = (text: string) => text.replace(SECRET_FLAG, "$1[redacted]");
+
 /** Secrets go before the cut: half a secret fits no pattern. */
 function shortArg(value: unknown): string {
   const text = typeof value === "string" ? value : value ? JSON.stringify(value) : "";
-  return short(redactSecrets(text.replace(SECRET_FLAG, "$1[redacted]")), 180);
+  return short(redactSecrets(hideSecretFlags(text)), 180);
 }
 
 function argSummary(args: unknown): string {

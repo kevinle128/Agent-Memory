@@ -24,8 +24,8 @@ Write the notes of a release.
 [t1] USER: Write the release notes.
 
 ## Recent items
-(100 items left out)
-[t102] TOOL: Skill(release-notes)
-[t103] USER: Base directory for this skill: /work/skills/release-notes # Release notes Write the notes of a release. ## Collect - read the change list - group the changes ```sh # a comment, not a step ``` ## Write 1. write one line for each change 2. check the text ARGUMENTS: now
-[t104] ASSISTANT: The notes are written.
+(200 items left out)
+[t202] TOOL: Skill(release-notes)
+[t203] USER: Base directory for this skill: /work/skills/release-notes # Release notes Write the notes of a release. ## Collect - read the change list - group the changes ```sh # a comment, not a step ``` ## Write 1. write one line for each change 2. check the text ARGUMENTS: now
+[t204] ASSISTANT: The notes are written.
 </history>
