@@ -3,11 +3,12 @@
  * rows of its turn, or from the Langfuse of the team when the rows are gone. No error here quotes a session.
  */
 
+import { langfuseReads, readLangfuseCall, type LangfuseReads } from "../device-capture/conversation-read.js";
 import { LangfuseError, listCalls, readCall, type LangfuseConnection, type RawCall } from "../device-capture/langfuse-client.js";
-import { turnTraceId } from "../device-capture/langfuse-trace.js";
+import { callRecordId, pause, turnTraceId } from "../device-capture/langfuse-trace.js";
 import { asRecord, jsonOf, parseJson, readHttp } from "../device-capture/parse.js";
 import { ownSkillText, skillBodyParts, skillBodyText, skillTextSha, type SkillLoad } from "../device-capture/skill-loads.js";
-import type { CaptureRow, StoredSkillLoad, TurnRecord } from "../device-capture/store.js";
+import type { CaptureRow, StoredSkillLoad, TurnCall, TurnRecord } from "../device-capture/store.js";
 import type { SessionItem } from "../skill-suggestions/worker.js";
 import { NoLoadLine, packet, readText, type PacketMeta } from "./packet.js";
 
@@ -18,6 +19,8 @@ export interface UsePacketInput {
   /** The loads of the same task, the use among them or not. */
   loads: readonly StoredSkillLoad[];
   rowsForTurn: (turn: TurnRecord) => Promise<CaptureRow[]>;
+  /** The calls of a turn that stand in a conversation; a turn without one is read as one from before the conversations. */
+  turnCalls?: (turn: TurnRecord) => TurnCall[];
   /** The Langfuse of the team of the use; null when the team has none. */
   langfuse: LangfuseConnection | null;
 }
@@ -27,7 +30,8 @@ export type UsePacket =
   | { state: "packet"; text: string; meta: Omit<PacketMeta, "id">; loadOfBody: Record<string, string> }
   /** `other_load_no_text`: the text of the use is there, and the text of another load of its task is not. */
   | { state: "unjudgeable"; reason: "no_skill_text" | "no_load_line" | "other_load_no_text" }
-  | { state: "wait"; reason: "langfuse_unreachable" | "langfuse_keys_refused" | "langfuse_not_connected" };
+  /** `conversation_not_ready`: the text is not found, and Langfuse does not give the request of every call of a turn. */
+  | { state: "wait"; reason: "langfuse_unreachable" | "langfuse_keys_refused" | "langfuse_not_connected" | "conversation_not_ready" };
 
 type Unmade = Exclude<UsePacket, { state: "packet" }>;
 
@@ -68,42 +72,66 @@ function requestsOfRows(rows: CaptureRow[], at: number): unknown[] {
   });
 }
 
-/** The requests of the calls that ran in the turn at the time of the load. A call that the export cut gives none. */
-async function requestsOfLangfuse(cfg: LangfuseConnection, turn: TurnRecord, at: number): Promise<unknown[]> {
+/**
+ * The requests of the calls that ran in the turn at the time of the load. A call that the export cut gives none. For a turn
+ * with `calls` in a conversation, a record of the new form counts only when the list names it.
+ */
+async function requestsOfLangfuse(cfg: LangfuseConnection, turn: TurnRecord, at: number, calls: TurnCall[], reads: LangfuseReads): Promise<unknown[]> {
   const traceId = turnTraceId(turn);
-  const calls: RawCall[] = [];
+  // A turn can be longer than the time before a load: then the list begins where its conversation began.
+  const from = Math.min(at - BEFORE_LOAD_MS, ...calls.map((c) => c.startedAt));
+  const listed: RawCall[] = [];
   let cursor: string | null = null;
   let pages = 0;
   do {
     if (pages++ === MAX_PAGES) throw new LangfuseError("LANGFUSE_UNREACHABLE", "too many pages of calls");
-    const page: Awaited<ReturnType<typeof listCalls>> = await listCalls(cfg, {
-      sessionId: turn.sessionId, userId: turn.userId, traceId, fromStartTime: new Date(at - BEFORE_LOAD_MS).toISOString(), ...(cursor && { cursor }),
-    });
-    calls.push(...page.calls);
+    const page: Awaited<ReturnType<typeof listCalls>> = await listCalls(cfg, { traceId, fromStartTime: new Date(from).toISOString(), ...(cursor && { cursor }) });
+    listed.push(...page.calls);
     cursor = page.cursor;
   } while (cursor);
-  const requests: unknown[] = [];
-  for (const c of calls.filter((c) => Date.parse(c.started_at) <= at && at <= Date.parse(c.ended_at))) {
-    const call = await readCall(cfg, { traceId, id: c.id });
-    if (call && !call.cut) requests.push(parseJson(call.request));
-  }
-  return requests;
-}
-
-async function bodyOf({ turn, load }: StoredSkillLoad, input: UsePacketInput): Promise<string | Unmade> {
-  // Rows that are gone or cannot be opened are the same here: Langfuse has the turn or nothing has.
-  const rows = await input.rowsForTurn(turn).catch(() => []);
-  let requests = requestsOfRows(rows, load.ts);
-  if (requests.length === 0) {
-    if (!input.langfuse) return { state: "wait", reason: "langfuse_not_connected" };
-    try {
-      requests = await requestsOfLangfuse(input.langfuse, turn, load.ts);
-    } catch (e) {
-      if (!(e instanceof LangfuseError)) throw e;
-      return { state: "wait", reason: e.code === "LANGFUSE_KEYS_REFUSED" ? "langfuse_keys_refused" : "langfuse_unreachable" };
+  const own = new Set(calls.map((c) => callRecordId(traceId, c.seq)));
+  const found: { record: RawCall; request: unknown }[] = [];
+  // Langfuse is not trusted to keep to the trace that was asked for.
+  for (const record of listed.filter((c) => c.trace_id === traceId && Date.parse(c.started_at) <= at && at <= Date.parse(c.ended_at))) {
+    // A record of the new form that the list does not name is of a subagent or another team, or is not proved.
+    if (calls.length && record.call !== undefined && !own.has(record.id)) continue;
+    const call = calls.length ? await readLangfuseCall(cfg, reads, { traceId, id: record.id }) : await readCall(cfg, { traceId, id: record.id });
+    if (call && call !== "not_ready" && !call.cut) {
+      await pause();
+      found.push({ record, request: parseJson(call.request) });
     }
   }
-  return partOf(requests, load) ?? NO_TEXT;
+  // A call can have a record of each form: the new one counts.
+  const replaced = new Set(found.filter((f) => own.has(f.record.id)).map((f) => f.record.exchange));
+  return found.filter((f) => !replaced.has(f.record.id)).map((f) => f.request);
+}
+
+/** True when Langfuse gives the request of every call of the list. The newest call is asked first, as it arrives last. */
+async function allCallsThere(cfg: LangfuseConnection, turn: TurnRecord, calls: TurnCall[], reads: LangfuseReads): Promise<boolean> {
+  const traceId = turnTraceId(turn);
+  for (const { seq } of calls) {
+    const call = await readLangfuseCall(cfg, reads, { traceId, id: callRecordId(traceId, seq) });
+    if (!call || call === "not_ready") return false;
+  }
+  return true;
+}
+
+async function bodyOf({ turn, load }: StoredSkillLoad, input: UsePacketInput, reads: LangfuseReads): Promise<string | Unmade> {
+  // Rows that are gone or cannot be opened are the same here: Langfuse has the turn or nothing has.
+  const rows = await input.rowsForTurn(turn).catch(() => []);
+  const requests = requestsOfRows(rows, load.ts);
+  if (requests.length > 0) return partOf(requests, load) ?? NO_TEXT;
+  if (!input.langfuse) return { state: "wait", reason: "langfuse_not_connected" };
+  const calls = input.turnCalls?.(turn) ?? [];
+  try {
+    const part = partOf(await requestsOfLangfuse(input.langfuse, turn, load.ts, calls, reads), load);
+    if (part !== undefined) return part;
+    // "No text" is stored as final, so it is said only when no call of the list is left to arrive.
+    return (await allCallsThere(input.langfuse, turn, calls, reads)) ? NO_TEXT : { state: "wait", reason: "conversation_not_ready" };
+  } catch (e) {
+    if (!(e instanceof LangfuseError)) throw e;
+    return { state: "wait", reason: e.code === "LANGFUSE_KEYS_REFUSED" ? "langfuse_keys_refused" : "langfuse_unreachable" };
+  }
 }
 
 /** The order of the loads: their time, then the row and the place in it, which two bodies of one request differ in. */
@@ -144,8 +172,10 @@ export async function buildUsePacket(input: UsePacketInput): Promise<UsePacket> 
   const bodies = new Map([use, ...input.loads].filter((l) => l.load.how === "body").map((l) => [keyOf(l), l]));
   let ownGone = false;
   let otherGone = false;
+  // One read of each record for the packet: the text of a conversation can be tens of megabytes.
+  const reads = langfuseReads();
   for (const [key, of] of [...bodies].sort(([, a], [, b]) => inOrder(a.load, b.load))) {
-    const part = await bodyOf(of, input);
+    const part = await bodyOf(of, input, reads);
     if (typeof part !== "string") {
       // A wait ends the build; a text that is gone is noted, so that the reason says which one.
       if (part.state === "wait") return part;

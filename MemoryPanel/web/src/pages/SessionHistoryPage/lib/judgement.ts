@@ -46,6 +46,7 @@ const REASONS = new Map<string, { key: string; act?: string }>([
   ['timeout', { key: 'sessionHistory.judgement.reason.timeout', act: ACT_SELF }],
   ['task_changed', { key: 'sessionHistory.judgement.reason.task_changed', act: ACT_SELF }],
   ['team_switch_unread', { key: 'sessionHistory.judgement.reason.team_switch_unread', act: ACT_SELF }],
+  ['conversation_not_ready', { key: 'sessionHistory.judgement.reason.conversation_not_ready', act: ACT_SELF }],
   ['server_error', { key: 'sessionHistory.judgement.reason.server_error', act: ACT_SELF }],
   ['overloaded', { key: 'sessionHistory.judgement.reason.overloaded', act: ACT_SELF }],
   ['network', { key: 'sessionHistory.judgement.reason.network', act: ACT_SELF }],

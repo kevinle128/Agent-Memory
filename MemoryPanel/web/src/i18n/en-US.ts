@@ -2764,6 +2764,7 @@ export const enUS = {
   'sessionHistory.judgement.reason.langfuse_unreachable': 'Langfuse of the team does not answer.',
   'sessionHistory.judgement.reason.langfuse_keys_refused': 'Langfuse of the team refused the keys.',
   'sessionHistory.judgement.reason.langfuse_not_connected': 'The team has no Langfuse connection that is on.',
+  'sessionHistory.judgement.reason.conversation_not_ready': 'The conversation is not complete in Langfuse yet.',
   'sessionHistory.judgement.reason.auth': 'The model source refused the key.',
   'sessionHistory.judgement.reason.quota_exhausted': 'The credit of the model source is used up.',
   'sessionHistory.judgement.reason.rate_limit': 'The model source has a rate limit now.',

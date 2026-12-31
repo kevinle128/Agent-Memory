@@ -2721,6 +2721,7 @@ export const zhCN = {
   'sessionHistory.judgement.reason.langfuse_unreachable': '团队的 Langfuse 无响应。',
   'sessionHistory.judgement.reason.langfuse_keys_refused': '团队的 Langfuse 拒绝了密钥。',
   'sessionHistory.judgement.reason.langfuse_not_connected': '团队没有启用的 Langfuse 连接。',
+  'sessionHistory.judgement.reason.conversation_not_ready': 'Langfuse 中的对话尚不完整。',
   'sessionHistory.judgement.reason.auth': '模型来源拒绝了密钥。',
   'sessionHistory.judgement.reason.quota_exhausted': '模型来源的额度已用完。',
   'sessionHistory.judgement.reason.rate_limit': '模型来源目前限流。',
