@@ -166,6 +166,34 @@ describe("decision provider configuration", () => {
     expect((await service.getDecisionProviderRuntime())?.apiKey).toBe(FAKE_KEY);
   });
 
+  it("asks for a key for a new origin with no provider call", async () => {
+    await create();
+    const before = rawRows();
+    calls.length = 0;
+    const res = await call("update", adminKey, { endpoint: "https://other.example.test/v1/systemone" });
+    expect(res.status).toBe(400);
+    expect(res.body.message).toMatch(/^MISSING_API_KEY: /);
+    expect(res.body.message).not.toContain(FAKE_KEY);
+    expect(calls).toEqual([]);
+    expect(rawRows()).toEqual(before);
+  });
+
+  it("probes a new origin with the new key only", async () => {
+    await create();
+    calls.length = 0;
+    const res = await call("update", adminKey, { endpoint: "https://other.example.test/v1/systemone", api_key: OTHER_KEY });
+    expect(res.status).toBe(200);
+    expect(calls).toEqual([{ url: "https://other.example.test/v1/systemone", auth: `Bearer ${OTHER_KEY}` }]);
+  });
+
+  it("keeps the saved key for another path of the same origin", async () => {
+    await create();
+    calls.length = 0;
+    const res = await call("update", adminKey, { endpoint: "https://jev.example.test/v2/systemone" });
+    expect(res.status).toBe(200);
+    expect(calls).toEqual([{ url: "https://jev.example.test/v2/systemone", auth: `Bearer ${FAKE_KEY}` }]);
+  });
+
   it("refuses an update with an empty key and keeps the old row", async () => {
     await create();
     calls.length = 0;

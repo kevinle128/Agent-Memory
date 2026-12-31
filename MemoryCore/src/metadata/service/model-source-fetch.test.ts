@@ -185,6 +185,86 @@ describe("model list fetch on a source", () => {
     });
   });
 
+  describe("a saved key belongs to the origin of its address", () => {
+    type Patch = { base_url?: string; api_key?: string; source_formats?: string[]; expected_version?: number };
+    const kinds = {
+      "custom group": {
+        async create(baseUrl: string) {
+          await store.ensureDefaultSeeded(AGENTS);
+          return await svc.createInstanceUpstreamCustomGroup({
+            name: "own", agents: [], mode: "custom_unified", base_url: baseUrl, api_key: API_KEY,
+            source_name: "own", source_provider: "deepseek", source_agents: ["omp"],
+          }, AGENTS) as unknown as Group;
+        },
+        update: (group: Group, patch: Patch) =>
+          svc.updateInstanceUpstreamGroup({ group_id: group.group_id, group_type: "custom", ...patch } as never, AGENTS),
+      },
+      "memory extraction": {
+        async create(baseUrl: string) {
+          await svc.createInstanceUpstreamExtraction({ base_url: baseUrl, api_key: API_KEY }, AGENTS);
+          return (await store.listInstanceUpstreamGroups({ group_type: "extraction" }))[0] as Group;
+        },
+        update: (_group: Group, patch: Patch) => svc.updateInstanceUpstreamExtraction(patch, AGENTS),
+      },
+    };
+    const row = async (group: Group) => (await store.getInstanceUpstreamGroup(group.group_id))!;
+
+    describe.each(Object.entries(kinds))("%s", (_name, kind) => {
+      it.each([
+        ["https://api.example.test/v1", "https://other.example.test/v1"],
+        ["https://api.example.test/v1", "https://api.example.test:8443/v1"],
+        ["https://api.example.test/v1", "http://api.example.test/v1"],
+        ["api.example.test:8080/v1", "api.example.test:9090/v1"],
+      ])("asks for a key to move from %s to %s", async (from, to) => {
+        const group = await kind.create(from);
+        const before = await row(group);
+        await expect(kind.update(group, { base_url: to })).rejects.toMatchObject({ code: "MISSING_API_KEY" });
+        expect(await row(group)).toEqual(before);
+      });
+
+      it("saves a new origin with a new key", async () => {
+        const group = await kind.create("https://api.example.test/v1");
+        await kind.update(group, { base_url: "https://other.example.test/v1", api_key: "sk-next" });
+        expect(await row(group)).toMatchObject({ base_url: "https://other.example.test/v1", api_key: "sk-next" });
+      });
+
+      it.each(["https://api.example.test/v2", "https://API.example.test:443/v1", "  https://api.example.test/v1  "])(
+        "keeps the key for %j, which is the same origin",
+        async (baseUrl) => {
+          const group = await kind.create("https://api.example.test/v1");
+          await kind.update(group, { base_url: baseUrl });
+          expect(await row(group)).toMatchObject({ base_url: baseUrl.trim(), api_key: API_KEY });
+        },
+      );
+
+      it("does not join a key that was saved in between to the address of this save", async () => {
+        const group = await kind.create("https://api.example.test/v1");
+        const write = store.updateInstanceUpstreamGroup.bind(store);
+        vi.spyOn(store, "updateInstanceUpstreamGroup").mockImplementationOnce((input) => {
+          write({ group_id: group.group_id, expected_group_type: input.expected_group_type,
+            base_url: "https://other.example.test/v1", api_key: "sk-other" });
+          return write(input);
+        });
+        await expect(kind.update(group, { base_url: "https://api.example.test/v2" })).rejects.toMatchObject({ code: "WRITE_CONFLICT" });
+        expect(await row(group)).toMatchObject({ base_url: "https://other.example.test/v1", api_key: "sk-other" });
+      });
+    });
+
+    it.each(["", "  "])("refuses %j as the key of a new origin of a custom group", async (apiKey) => {
+      const group = await kinds["custom group"].create("https://api.example.test/v1");
+      const before = await row(group);
+      await expect(kinds["custom group"].update(group, { base_url: "https://other.example.test/v1", api_key: apiKey }))
+        .rejects.toMatchObject({ code: "MISSING_API_KEY" });
+      expect(await row(group)).toEqual(before);
+    });
+
+    it("leaves a change of a custom group without an address as it was", async () => {
+      const group = await kinds["custom group"].create("https://api.example.test/v1");
+      await kinds["custom group"].update(group, { source_formats: ["openai-chat"] });
+      expect(await row(group)).toMatchObject({ base_url: "https://api.example.test/v1", api_key: API_KEY, source_formats: ["openai-chat"] });
+    });
+  });
+
   describe("subscription source", () => {
     it("starts every model on, also the ones that appear later, and passes the client version", async () => {
       const pool = await codexPool();

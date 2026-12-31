@@ -187,6 +187,8 @@ describe('the edit form', () => {
     page.reload.mockImplementation(async () => void steps.push('reload'));
     open();
     inputs()[0]!.onChange('https://other.example.com/v1');
+    render();
+    inForm('Password').onChange('new-test-key');
     await save();
     expect(sent().base_url).toBe('https://other.example.com/v1');
     expect(steps).toEqual(['update', 'refresh group-1', 'reload']);
@@ -206,6 +208,8 @@ describe('the edit form', () => {
   it('sends a provider that the person changed', async () => {
     open({ source_provider: 'house-provider' });
     inForm('Select').onChange('openai');
+    render();
+    inForm('Password').onChange('new-test-key');
     await save();
     expect(sent()).toMatchObject({ source_provider: 'openai', base_url: 'https://api.openai.com/v1' });
   });
@@ -214,7 +218,10 @@ describe('the edit form', () => {
     api.update.mockRejectedValue(refusal('SOURCE_BASE_URL_INVALID'));
     open();
     inputs()[0]!.onChange('https://other.example.com/v1');
+    render();
+    inForm('Password').onChange('new-test-key');
     await save();
+    expect(api.update).toHaveBeenCalledTimes(1);
     expect(inputs()[0]!.value).toBe('https://other.example.com/v1');
     expect(page.reload).not.toHaveBeenCalled();
   });
@@ -226,6 +233,50 @@ describe('the edit form', () => {
     expect(modal()).toBeUndefined();
     expect(page.reload).toHaveBeenCalledTimes(1);
     expect(api.refresh).not.toHaveBeenCalled();
+  });
+});
+
+describe('the key of a source and its address', () => {
+  const saveOff = () => button('modelProvider.save')!.disabled;
+
+  it('asks for the key of a new host before it can save', async () => {
+    open();
+    inputs()[0]!.onChange('https://other.example.com/v1');
+    render();
+    expect(out).toContain('providerCard.keyNewAddress');
+    expect(out).not.toContain('providerCard.keyKeep');
+    expect(saveOff()).toBe(true);
+    inForm('Password').onChange('new-test-key');
+    render();
+    expect(saveOff()).toBe(false);
+    await save();
+    expect(sent()).toMatchObject({ base_url: 'https://other.example.com/v1', api_key: 'new-test-key' });
+  });
+
+  it('keeps the saved key for another path of the same origin', async () => {
+    open();
+    inputs()[0]!.onChange('https://models.example.com/v2');
+    render();
+    expect(out).toContain('providerCard.keyKeep');
+    await save();
+    expect(sent()).not.toHaveProperty('api_key');
+    expect(sent().base_url).toBe('https://models.example.com/v2');
+  });
+
+  it('asks for a key when the provider preset moves the address to another host', () => {
+    open();
+    inForm('Select').onChange('openai');
+    render();
+    expect(out).toContain('providerCard.keyNewAddress');
+    expect(saveOff()).toBe(true);
+  });
+
+  it('asks for no key when the source has no saved key', () => {
+    open({ api_key_configured: false });
+    inputs()[0]!.onChange('https://other.example.com/v1');
+    render();
+    expect(out).not.toContain('providerCard.keyNewAddress');
+    expect(saveOff()).toBe(false);
   });
 });
 

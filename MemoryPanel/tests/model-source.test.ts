@@ -3,6 +3,7 @@ import {
   bulkChanges,
   countAvailable,
   countEnabled,
+  differentOrigin,
   filterModels,
   toggleInList,
   validateSourceName,
@@ -60,5 +61,26 @@ describe('toggleInList', () => {
     expect(toggleInList(['a'], 'b', true)).toEqual(['a', 'b']);
     expect(toggleInList(['a', 'b'], 'b', true)).toEqual(['a', 'b']);
     expect(toggleInList(['a', 'b'], 'a', false)).toEqual(['b']);
+  });
+});
+
+describe('differentOrigin', () => {
+  it.each([
+    ['https://api.example.com/v1', 'https://other.example.com/v1'],
+    ['https://api.example.com/v1', 'https://api.example.com:8443/v1'],
+    ['https://api.example.com/v1', 'http://api.example.com/v1'],
+    ['api.example.com:8080/v1', 'api.example.com:9090/v1'],
+    ['not an address', 'another text'],
+  ])('%s and %s differ', (saved, typed) => {
+    expect(differentOrigin(saved, typed)).toBe(true);
+  });
+
+  it.each([
+    ['https://api.example.com/v1', 'https://api.example.com/openai/v2'],
+    ['https://api.example.com/v1', 'https://api.example.com:443/v1'],
+    ['https://api.example.com/v1', '  https://API.Example.COM/v1  '],
+    ['not an address', ' not an address '],
+  ])('%s and %j are one origin', (saved, typed) => {
+    expect(differentOrigin(saved, typed)).toBe(false);
   });
 });

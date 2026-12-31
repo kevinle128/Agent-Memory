@@ -8,6 +8,7 @@ import { Alert, Button, Drawer, Form, Input, InputNumber, Select, StatusTip } fr
 import { tea } from '@/lib/tea-bridge';
 import { decisionProviderApi } from '@/lib/api/decision-provider';
 import { embeddingProviderApi } from '@/lib/api/embedding-provider';
+import { differentOrigin } from '@/lib/model-source';
 import { sourceErrorMessage } from '@/lib/source-error';
 
 type Kind = 'decision' | 'embedding';
@@ -144,12 +145,13 @@ export function ProviderCard({ kind, readOnly, onSaved }: ProviderCardProps) {
     }
   }
 
+  const newAddress = !!fields && configured && differentOrigin(config!.endpoint, fields.endpoint);
   const valid =
     !!fields &&
     !!fields.endpoint.trim() &&
     !!fields.model.trim() &&
     (kind === 'decision' || fields.dimensions > 0) &&
-    (configured || !!apiKey.trim());
+    ((configured && !newAddress) || !!apiKey.trim());
 
   const save = () =>
     fields &&
@@ -321,8 +323,8 @@ export function ProviderCard({ kind, readOnly, onSaved }: ProviderCardProps) {
             )}
             <Form.Item
               label={t('providerCard.apiKey')}
-              required={!configured}
-              extra={t(configured ? 'providerCard.keyKeep' : 'providerCard.keyHelp')}
+              required={!configured || newAddress}
+              extra={t(newAddress ? 'providerCard.keyNewAddress' : configured ? 'providerCard.keyKeep' : 'providerCard.keyHelp')}
             >
               <Input.Password
                 size="full"

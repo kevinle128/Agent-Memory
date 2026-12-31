@@ -2258,6 +2258,7 @@ export const zhCN = {
   'providerCard.apiKey': 'API Key',
   'providerCard.keyHelp': '用于一次探测，然后由 Memory Core 保存，不会再次显示。',
   'providerCard.keyKeep': '留空表示继续使用已保存的密钥。',
+  'providerCard.keyNewAddress': '地址已更改：请输入新地址的密钥。已保存的密钥仍属于原地址。',
   'providerCard.save': '保存并探测',
   'providerCard.saveTurnsOn': '保存并通过探测后，供应商会开启。',
   'providerCard.edit': '编辑',
