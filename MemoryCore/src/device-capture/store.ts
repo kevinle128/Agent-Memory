@@ -566,9 +566,8 @@ const SKILL_LOAD_TURN = "l.device_id = t.device_id AND l.stream_id = t.stream_id
 /** Made last by `createSkillLoadTables`: its presence says that the load tables of a file are whole. */
 const SKILL_LOAD_NAME_INDEX = "device_capture_skill_loads_name";
 
-/** The most one step of the preparation of the old sessions reads before it commits, in time and in turns. */
-const FILL_STEP_MS = 15;
-const FILL_STEP_TURNS = 1000;
+/** The most one step of a read of a session's turns takes, and the pause before the next step. */
+const SESSION_STEP_MS = 15;
 
 /** The tables of the skill loads. Only the sessions file gets them. */
 function createSkillLoadTables(db: DatabaseSync): void {
@@ -580,13 +579,6 @@ function createSkillLoadTables(db: DatabaseSync): void {
       partial INTEGER NOT NULL, edited INTEGER NOT NULL, sha256 TEXT, loaded_at INTEGER NOT NULL,
       PRIMARY KEY (device_id, stream_id, turn_id, item_key)
     );
-    -- The sessions with a turn that ended before the start; an entry stays when its turns go.
-    CREATE TABLE IF NOT EXISTS device_capture_skill_loads_old_sessions (user_id TEXT NOT NULL, session_id TEXT NOT NULL, PRIMARY KEY (user_id, session_id)) WITHOUT ROWID;
-    CREATE TABLE IF NOT EXISTS device_capture_skill_loads_fill (id INTEGER PRIMARY KEY CHECK (id = 1), gen INTEGER NOT NULL, file TEXT NOT NULL, ended_at INTEGER NOT NULL, turn_row INTEGER NOT NULL, done INTEGER NOT NULL);
-    -- In the file itself, so that a turn that any Core stores here later is counted.
-    CREATE TRIGGER IF NOT EXISTS device_capture_skill_loads_old_session AFTER INSERT ON device_capture_turns
-      WHEN new.ended_at < (SELECT started_at FROM device_capture_skill_loads_start WHERE id = 1)
-      BEGIN INSERT OR IGNORE INTO device_capture_skill_loads_old_sessions (user_id, session_id) VALUES (new.user_id, new.session_id); END;
     CREATE INDEX IF NOT EXISTS ${SKILL_LOAD_NAME_INDEX} ON device_capture_skill_loads (${SHORT_SKILL_NAME});
   `);
 }
@@ -649,11 +641,6 @@ export class DeviceCaptureStore {
   private db!: DatabaseSync;
   /** When skill loads were first turned on; null while they are off. */
   private skillLoadsSince: number | null = null;
-  /** The table of old sessions is complete: a session that is not in it has no turn before the start. */
-  private oldSessionsKnown = false;
-  private oldSessions: Promise<boolean> | undefined;
-  private oldSessionsFailure: string | undefined;
-  private fillStopped = false;
   private readonly events: string[] = [];
   private readonly changed: TurnChange[] = [];
   /**
@@ -897,79 +884,12 @@ export class DeviceCaptureStore {
 
   /**
    * Turns skill loads on and remembers when that was first done. With the switch of the sessions file off it does nothing:
-   * no file gets a row, and no load is written. It starts the preparation of the old sessions and does not wait for it.
+   * no file gets a row, and no load is written.
    */
   enableSkillLoads(now: number): void {
     if (!this.sessions) return;
     this.db.prepare("INSERT OR IGNORE INTO main.device_capture_skill_loads_start (id, started_at) VALUES (1, ?)").run(now);
     this.skillLoadsSince = this.skillLoadsStartedAt();
-    // Done for this generation of the switch: while the switch was off, the history file can have got turns.
-    this.oldSessionsKnown = !!this.db.prepare("SELECT 1 FROM main.device_capture_skill_loads_fill WHERE id = 1 AND gen = ? AND done = 1").get(this.gen);
-    this.oldSessions ??= this.oldSessionsKnown ? Promise.resolve(true) : this.fillOldSessions(this.skillLoadsSince!);
-  }
-
-  /**
-   * Wait for this before `setTimeline` gets loads. True when the preparation of the old sessions has ended, also when it
-   * failed; false when Core stops first.
-   */
-  skillLoadsLookupReady(): Promise<boolean> {
-    return this.oldSessions ?? Promise.resolve(true);
-  }
-
-  /** Ends the preparation before its next step; the next start of Core goes on from there. */
-  stopSkillLoadsFill(): void {
-    this.fillStopped = true;
-  }
-
-  /** Adds the sessions of the turns that ended before the start, from both capture files, in steps with a pause between. */
-  private async fillOldSessions(since: number): Promise<boolean> {
-    const started = performance.now();
-    let steps = 0;
-    let longest = 0;
-    try {
-      for (let done = false; !done; steps += 1) {
-        // A pause, not setImmediate: steps back to back put one step into each event loop turn that a request needs.
-        await new Promise<void>((r) => setTimeout(r, FILL_STEP_MS));
-        if (this.fillStopped) return false;
-        const at = performance.now();
-        done = this.fillStep(since);
-        longest = Math.max(longest, performance.now() - at);
-      }
-      this.oldSessionsKnown = true;
-      this.options.log?.info(`capture-store old-sessions ms=${Math.round(performance.now() - started)} steps=${steps} longest_step_ms=${Math.round(longest)}`);
-    } catch (error) {
-      this.oldSessionsFailure = `the sessions before the start of skill loads could not be prepared: ${(error as Error).message}`;
-    }
-    return true;
-  }
-
-  /** One step: reads turns for a short time, then commits their sessions with the place reached. True when none is left. */
-  private fillStep(since: number): boolean {
-    const files = this.files();
-    const saved = this.db.prepare("SELECT file, ended_at, turn_row FROM main.device_capture_skill_loads_fill WHERE id = 1 AND gen = ?").get(this.gen) as { file: File; ended_at: number; turn_row: number } | undefined;
-    const from = saved && files.includes(saved.file) ? saved : { file: "main" as const, ended_at: Number.MIN_SAFE_INTEGER, turn_row: 0 };
-    const rest = this.db.prepare(
-      `SELECT rowid AS turn_row, ended_at, user_id, session_id FROM ${from.file}.device_capture_turns INDEXED BY device_capture_turns_ended
-       WHERE ended_at >= ? AND ended_at < ? AND (ended_at > ? OR rowid > ?) ORDER BY ended_at, rowid`,
-    );
-    const turns: { turn_row: number; ended_at: number; user_id: string; session_id: string }[] = [];
-    const until = performance.now() + FILL_STEP_MS;
-    let cut = false;
-    for (const turn of rest.iterate(from.ended_at, since, from.ended_at, from.turn_row) as Iterable<(typeof turns)[number]>) {
-      turns.push(turn);
-      cut = turns.length >= FILL_STEP_TURNS || performance.now() >= until;
-      if (cut) break;
-    }
-    const next = cut ? from.file : files[files.indexOf(from.file) + 1];
-    const reached = cut ? turns.at(-1)! : { ended_at: Number.MIN_SAFE_INTEGER, turn_row: 0 };
-    this.tx(() => {
-      const add = this.db.prepare("INSERT OR IGNORE INTO main.device_capture_skill_loads_old_sessions (user_id, session_id) VALUES (?, ?)");
-      for (const t of turns) add.run(t.user_id, t.session_id);
-      this.db
-        .prepare("INSERT OR REPLACE INTO main.device_capture_skill_loads_fill (id, gen, file, ended_at, turn_row, done) VALUES (1, ?, ?, ?, ?, ?)")
-        .run(this.gen, next ?? from.file, reached.ended_at, reached.turn_row, next === undefined ? 1 : 0);
-    });
-    return next === undefined;
   }
 
   /** When skill loads were first turned on, or null. */
@@ -991,7 +911,6 @@ export class DeviceCaptureStore {
   }
 
   close(): void {
-    this.stopSkillLoadsFill();
     this.db.close();
     this.db = CLOSED_DB;
   }
@@ -2474,16 +2393,6 @@ export class DeviceCaptureStore {
     return (this.db.prepare(`${q.sql} ORDER BY ended_at, stream_id, end_seq`).all(...q.args) as Record<string, unknown>[]).map((r) => this.turnOf(r));
   }
 
-  /**
-   * When the earliest turn of the session that ended before `before` ended; null when there is none. No index names the
-   * session, so it walks the user's turns from the oldest and stops at the first one of the session.
-   */
-  firstSessionTurnEnd(userId: string, sessionId: string, before: number): number | null {
-    const q = this.turnSelect("user_id = ? AND ended_at < ? AND session_id = ?", [userId, before, sessionId], { columns: "ended_at", index: "device_capture_turns_user_ended" });
-    const r = this.db.prepare(`${q.sql} ORDER BY ended_at LIMIT 1`).get(...q.args) as { ended_at: number } | undefined;
-    return r ? Number(r.ended_at) : null;
-  }
-
   async firstSessionTurnEndAsync(userId: string, sessionId: string, before: number): Promise<number | null> {
     const from = Number.MIN_SAFE_INTEGER;
     const to = before - 1;
@@ -2522,17 +2431,12 @@ export class DeviceCaptureStore {
    * stays pending when a late reply reopened it since `t` was read: the next drain builds it again from all its rows. Other work
    * runs while the items are built, so a turn can be deleted meanwhile: nothing is stored for a turn that is gone.
    * The skill loads of each turn replace its earlier ones too. Returns why they could not be stored; the items are stored then.
-   * A caller that gives loads waits for `skillLoadsLookupReady` first.
    */
   setTimeline(t: TurnRecord, items: TimelineItem[], previous?: { turn: TurnRecord; items: TimelineItem[]; loads?: SkillLoad[] }, loads: SkillLoad[] = []): string | undefined {
-    // A session that began before the start gets no loads. It is looked up before the write, so the write reads no other turn.
     const since = this.skillLoadsSince;
     const given = since === null ? [] : [{ turn: t, loads }, ...(previous ? [{ turn: previous.turn, loads: previous.loads ?? [] }] : [])];
-    // Without the old sessions a load cannot be judged: what the turn has stays.
-    const writes = given
-      .filter((w) => w.loads.length === 0 || !this.oldSessionsFailure)
-      .map((w) => ({ turn: w.turn, loads: w.loads.length > 0 && this.beganBeforeSkillLoads(w.turn, since!) ? [] : w.loads }));
-    const unjudged = writes.length < given.length ? this.oldSessionsFailure : undefined;
+    // A turn that ended before the start gets no loads, also when it is built again after the start.
+    const writes = given.map((w) => (w.turn.endedAt < since! ? { turn: w.turn, loads: [] } : w));
     return this.tx(() => {
       const rev = t.rev + Number(this.move(t) !== null);
       if (!this.hasTurn(t)) return undefined;
@@ -2542,9 +2446,9 @@ export class DeviceCaptureStore {
       if (keptPrevious) this.replaceItems(previous.turn, previous.items);
       if (this.sessions) this.sessionsTimeline?.(t, items);
       this.db.prepare(`UPDATE device_capture_turns SET timeline_done = 1 WHERE ${TURN} AND rev = ?`).run(t.deviceId, t.streamId, t.turnId, rev);
-      if (writes.length === 0) return unjudged;
+      if (writes.length === 0) return undefined;
       this.db.exec("SAVEPOINT skill_loads");
-      let failure = unjudged;
+      let failure: string | undefined;
       try {
         for (const w of writes) if (w.turn === t || keptPrevious) this.replaceSkillLoads(w.turn, w.loads);
       } catch (error) {
@@ -2554,12 +2458,6 @@ export class DeviceCaptureStore {
       this.db.exec("RELEASE skill_loads");
       return failure;
     });
-  }
-
-  private beganBeforeSkillLoads(t: TurnRecord, since: number): boolean {
-    // Only a caller that did not wait for `skillLoadsLookupReady` gets to the walk over the user's turns.
-    if (!this.oldSessionsKnown) return this.firstSessionTurnEnd(t.userId, t.sessionId, since) !== null;
-    return !!this.db.prepare("SELECT 1 FROM main.device_capture_skill_loads_old_sessions WHERE user_id = ? AND session_id = ?").get(t.userId, t.sessionId);
   }
 
   private replaceSkillLoads(t: TurnRecord, loads: SkillLoad[]): void {
@@ -2595,49 +2493,41 @@ export class DeviceCaptureStore {
     return (this.readSteps = this.readSteps
       // The step before runs in the microtasks that follow its own turn, so the pause starts after them and not beside them.
       .then(() => new Promise<void>((done) => setImmediate(done)))
-      .then(() => new Promise<void>((done) => setTimeout(done, FILL_STEP_MS))));
+      .then(() => new Promise<void>((done) => setTimeout(done, SESSION_STEP_MS))));
   }
 
   /**
-   * What the session route says: the loads of one session of one team, oldest first, and whether the session began before
-   * skill loads were first turned on. No index names a session, so the turns of the user are read in steps with a pause
-   * between: no call here blocks for long, whatever the state of the preparation of old sessions.
+   * What the session route says: the loads of one session of one team, oldest first, and whether the team has turns of the
+   * session from before the start, which have no record. No index names a session, so the turns of the user in the team are
+   * read in steps with a pause between: no call here blocks for long.
    */
   async readSessionSkillLoads(userId: string, teamId: string, sessionId: string): Promise<{ loads: StoredSkillLoad[]; since: number | null; beganBefore: boolean }> {
     const since = this.skillLoadsStartedAt();
     if (since === null) return { loads: [], since, beganBefore: false };
     await this.nextReadStep();
-    // Both are read once, so that the parts of the answer agree. A session in the table is old. One that is not in it is
-    // new only when the preparation has read every turn since the switch of the sessions file was last changed.
-    const file = this.loadsFile()!;
-    let old =
-      !!this.db.prepare(`SELECT 1 FROM ${file}.sqlite_master WHERE name = 'device_capture_skill_loads_old_sessions'`).get() &&
-      !!this.db.prepare(`SELECT 1 FROM ${file}.device_capture_skill_loads_old_sessions WHERE user_id = ? AND session_id = ?`).get(userId, sessionId);
-    const prepared = this.sessions && !!this.db.prepare("SELECT 1 FROM main.device_capture_skill_loads_fill WHERE id = 1 AND gen = ? AND done = 1").get(this.gen);
-
     // One time limit for the whole request: the parts that follow each other without a pause share a step.
-    let until = performance.now() + FILL_STEP_MS;
+    let until = performance.now() + SESSION_STEP_MS;
     const spent = () => performance.now() >= until;
     const pause = async () => {
       await this.nextReadStep();
-      until = performance.now() + FILL_STEP_MS;
+      until = performance.now() + SESSION_STEP_MS;
     };
-    // Gives `see` the current turns of the session among those of the user, or of the user in one team, that ended in
-    // [from, to), until it returns true. The file that takes no writes is read first: a turn that moves during a pause goes
-    // to the other one, which is still to be read.
-    const walk = async (team: string | null, from: number, to: number, see: (turn: TurnKey, teamId: string, complete: boolean) => boolean): Promise<void> => {
+    // Gives `see` the current turns of the session among those of the user in the team that ended in [from, to), until it
+    // returns true. The file that takes no writes is read first: a turn that moves during a pause goes to the other one,
+    // which is still to be read.
+    const walk = async (from: number, to: number, see: (turn: TurnKey, complete: boolean) => boolean): Promise<void> => {
       for (const f of this.files().reverse()) {
-        const sql = `SELECT rowid AS turn_row, ended_at, device_id, stream_id, turn_id, team_id, complete, session_id = ?${this.attached ? ` AND ${isCurrent(f)}` : ""} AS hit
-          FROM ${f}.device_capture_turns t INDEXED BY device_capture_turns_user_${team === null ? "ended" : "team"}
-          WHERE user_id = ?${team === null ? "" : " AND team_id = ?"} AND ended_at >= ? AND ended_at < ? AND (ended_at > ? OR rowid > ?) ORDER BY ended_at, rowid`;
+        const sql = `SELECT rowid AS turn_row, ended_at, device_id, stream_id, turn_id, complete, session_id = ?${this.attached ? ` AND ${isCurrent(f)}` : ""} AS hit
+          FROM ${f}.device_capture_turns t INDEXED BY device_capture_turns_user_team
+          WHERE user_id = ? AND team_id = ? AND ended_at >= ? AND ended_at < ? AND (ended_at > ? OR rowid > ?) ORDER BY ended_at, rowid`;
         let ended = from;
         let turnRow = 0;
         for (let cut = true; cut; ) {
           cut = false;
-          for (const r of this.db.prepare(sql).iterate(sessionId, userId, ...(team === null ? [] : [team]), ended, to, ended, turnRow) as Iterable<Record<string, unknown>>) {
+          for (const r of this.db.prepare(sql).iterate(sessionId, userId, teamId, ended, to, ended, turnRow) as Iterable<Record<string, unknown>>) {
             ended = Number(r.ended_at);
             turnRow = Number(r.turn_row);
-            if (r.hit && see({ deviceId: String(r.device_id), streamId: String(r.stream_id), turnId: String(r.turn_id) }, String(r.team_id), !!r.complete)) return;
+            if (r.hit && see({ deviceId: String(r.device_id), streamId: String(r.stream_id), turnId: String(r.turn_id) }, !!r.complete)) return;
             if ((cut = spent())) break;
           }
           if (cut) await pause();
@@ -2646,22 +2536,19 @@ export class DeviceCaptureStore {
     };
 
     const turns = new Map<string, TurnKey>();
-    // A team that has no turn of the session learns nothing about it.
+    // A team that has no complete turn of the session learns nothing about it.
     let inTeam = false;
-    await walk(teamId, since, Number.MAX_SAFE_INTEGER, (turn, _, complete) => {
+    let old = false;
+    await walk(since, Number.MAX_SAFE_INTEGER, (turn, complete) => {
       turns.set(JSON.stringify([turn.deviceId, turn.streamId, turn.turnId]), turn);
       inTeam ||= complete;
       return false;
     });
-    // The older turns are read when the team is not known to have the session, or when nothing says whether it is old. So the
-    // time of an answer is the same for an unknown session and for a session of another team.
-    if (!inTeam || (!old && !prepared)) {
-      await walk(prepared ? teamId : null, Number.MIN_SAFE_INTEGER, since, (_, team, complete) => {
-        old = true;
-        inTeam ||= complete && team === teamId;
-        return inTeam;
-      });
-    }
+    await walk(Number.MIN_SAFE_INTEGER, since, (_, complete) => {
+      old = true;
+      inTeam ||= complete;
+      return inTeam;
+    });
 
     const loads: StoredSkillLoad[] = [];
     for (const turn of turns.values()) {

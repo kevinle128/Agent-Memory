@@ -1181,7 +1181,7 @@ A document that no longer exists has `record_id` only. L0 messages come from `co
 
 ### Skill loads
 
-Which skills the captured sessions loaded. A load is a fact, not a use: these routes give no use count and no score. Loads are recorded while `memory.skillLoads.enabled` is on (default off). A session whose first turn ended before the setting was first on gets no loads.
+Which skills the captured sessions loaded. A load is a fact, not a use: these routes give no use count and no score. Loads are recorded while `memory.skillLoads.enabled` is on (default off). A turn that ended at or after the time the setting was first on gets its loads, also in an older session. A turn that ended before that time gets none.
 
 Both routes need `user_key`, and the read rule is applied to that user. A wrong key is `401`, a caller without the right is `403`, and a gateway without device capture is `503`.
 
@@ -1191,7 +1191,7 @@ The loads of one session, oldest first. For a team admin, the team owner or a sy
 
 **Body:** `user_key`, `team_id`, `user_id` (owner of the session), `session_id`.
 
-**`data`:** `{ loads, recording_since, no_record_before?, not_recorded }`. `recording_since` is when the setting was first on, or `null`. `no_record_before` is that time again, and is there only when the session began before it. `not_recorded` names what is not seen: `claude_subagent_loads`, and, while `CAPTURE_SESSIONS_FILE` is off, `loads_while_capture_sessions_file_off`. Both routes return this list. The loads are stored in `sessions.db`.
+**`data`:** `{ loads, recording_since, no_record_before?, not_recorded }`. `recording_since` is when the setting was first on, or `null`. `no_record_before` is that time again, and is there only when the session has turns of the team that ended before it: those turns have no record. `not_recorded` names what is not seen: `claude_subagent_loads`, and, while `CAPTURE_SESSIONS_FILE` is off, `loads_while_capture_sessions_file_off`. Both routes return this list. The loads are stored in `sessions.db`.
 
 #### POST /v3/session-history/skill-loads/skill
 

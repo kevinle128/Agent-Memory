@@ -237,8 +237,6 @@ exports[`one conversation per session: the setting off > leaves the schema as it
       partial INTEGER NOT NULL, edited INTEGER NOT NULL, sha256 TEXT, loaded_at INTEGER NOT NULL,
       PRIMARY KEY (device_id, stream_id, turn_id, item_key)
     )",
-  "CREATE TABLE device_capture_skill_loads_fill (id INTEGER PRIMARY KEY CHECK (id = 1), gen INTEGER NOT NULL, file TEXT NOT NULL, ended_at INTEGER NOT NULL, turn_row INTEGER NOT NULL, done INTEGER NOT NULL)",
-  "CREATE TABLE device_capture_skill_loads_old_sessions (user_id TEXT NOT NULL, session_id TEXT NOT NULL, PRIMARY KEY (user_id, session_id)) WITHOUT ROWID",
   "CREATE TABLE device_capture_skill_loads_start (id INTEGER PRIMARY KEY CHECK (id = 1), started_at INTEGER NOT NULL)",
   "CREATE TABLE device_capture_streams (
         device_id TEXT NOT NULL, stream_id TEXT NOT NULL, user_id TEXT NOT NULL, through_seq INTEGER NOT NULL DEFAULT 0,
@@ -258,8 +256,5 @@ exports[`one conversation per session: the setting off > leaves the schema as it
         langfuse_done INTEGER NOT NULL DEFAULT 0, langfuse_tries INTEGER NOT NULL DEFAULT 0, langfuse_next_at INTEGER NOT NULL DEFAULT 0, timeline_done INTEGER NOT NULL DEFAULT 0, task_claim TEXT, task_claim_kind TEXT, task_id TEXT, team_id TEXT, resolved INTEGER NOT NULL DEFAULT 0, l0_rounds INTEGER NOT NULL DEFAULT 0, rev INTEGER NOT NULL DEFAULT 0, digest TEXT, langfuse_failed INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (device_id, stream_id, turn_id)
       )",
-  "CREATE TRIGGER device_capture_skill_loads_old_session AFTER INSERT ON device_capture_turns
-      WHEN new.ended_at < (SELECT started_at FROM device_capture_skill_loads_start WHERE id = 1)
-      BEGIN INSERT OR IGNORE INTO device_capture_skill_loads_old_sessions (user_id, session_id) VALUES (new.user_id, new.session_id); END",
 ]
 `;

@@ -267,7 +267,7 @@ export interface SkillLoads {
   loads: SkillLoad[];
   /** When skill loads were first recorded; null when this server does not record them. */
   recording_since: string | null;
-  /** Set for a session that began before that time. */
+  /** Set when the session has turns from before that time, which have no record. */
   no_record_before?: string;
   not_recorded: string[];
 }

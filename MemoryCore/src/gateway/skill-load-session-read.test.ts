@@ -1,4 +1,4 @@
-/** The session route reads the turns in steps, and its answer is the same in every state of the preparation of old sessions. */
+/** The session route reads the turns of one team in steps, and says when turns of the session before the start have no record. */
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -116,7 +116,7 @@ function expected(session: string) {
   const since = store.skillLoadsStartedAt();
   return {
     loads: store.skillLoadsOfSession("user-a", "team-1", session).map((l) => [l.load.name, l.turn.turnId, l.turn.streamId]),
-    before: since !== null && store.teamSessionTurns("user-a", "team-1", session).length > 0 && store.firstSessionTurnEnd("user-a", session, since) !== null,
+    before: since !== null && store.teamSessionTurns("user-a", "team-1", session).some((t) => t.endedAt < since),
   };
 }
 
@@ -140,7 +140,7 @@ function inFirstPause(fn: () => void) {
 /** Asks each session, and checks the answer, that other work ran while its turns were read, and that no statement read them all. */
 async function answersAsNow() {
   const want = Object.fromEntries(SESSIONS.map((s) => [s, expected(s)]));
-  const whole = (["skillLoadsOfSession", "teamSessionTurns", "firstSessionTurnEnd"] as const).map((m) => vi.spyOn(store, m));
+  const whole = (["skillLoadsOfSession", "teamSessionTurns"] as const).map((m) => vi.spyOn(store, m));
   oneTurnPerStep();
   let ran = 0;
   const other = setInterval(() => ran++, 1);
@@ -159,42 +159,20 @@ async function answersAsNow() {
 }
 
 const before = (want: Record<string, { before: boolean }>) => Object.keys(want).filter((s) => want[s]!.before);
-const OLD = ["old-in-history", "old-in-sessions", "old-then-new", "old-in-other-team"];
+const OLD = ["old-in-history", "old-in-sessions", "old-then-new"];
 
-const fillDone = () => !!store.connection().prepare("SELECT 1 FROM device_capture_skill_loads_fill WHERE done = 1").get();
-
-describe("the session route, in each state of the old sessions", () => {
-  it("when they are prepared", async () => {
+describe("the session route, for turns that ended before the start", () => {
+  it("says so for a session that the team had before the start", async () => {
     await world();
     restart(true, T);
-    await store.skillLoadsLookupReady();
     const want = await answersAsNow();
     expect(before(want)).toEqual(OLD);
     expect(want.new!.loads).toEqual([["alpha", "m4", "s1"], ["gamma", "m5", "s2"], ["beta", "m4", "s1"]]);
   });
 
-  it("while they are prepared", async () => {
-    await world();
-    addMany(3000, (i) => ({ turn: `b${i}`, session: `b${i}`, endedAt: T - 100_000 + i, user: "user-b" }));
-    oneTurnPerStep();
-    restart(true, T);
-    expect(before(await answersAsNow())).toEqual(OLD);
-    expect(fillDone()).toBe(false);
-  });
-
-  it("when the preparation failed", async () => {
-    await world();
-    store.connection().exec("CREATE TRIGGER no_fill BEFORE INSERT ON device_capture_skill_loads_old_sessions BEGIN SELECT RAISE(ABORT, 'no room'); END");
-    store.enableSkillLoads(T);
-    await store.skillLoadsLookupReady();
-    expect(fillDone()).toBe(false);
-    expect(before(await answersAsNow())).toEqual(OLD);
-  });
-
   it("when skill loads are off after they were on", async () => {
     await world();
     restart(true, T);
-    await store.skillLoadsLookupReady();
     restart(true, null);
     add({ turn: "late", session: "arrives-late", endedAt: T - 10 });
     expect(before(await answersAsNow())).toEqual([...OLD, "arrives-late"]);
@@ -203,44 +181,29 @@ describe("the session route, in each state of the old sessions", () => {
   it("when the sessions file is off after it was on, and the history file got turns since then", async () => {
     await world();
     restart(true, T);
-    await store.skillLoadsLookupReady();
     restart(false, T);
     add({ turn: "h9", session: "new", endedAt: T - 10 });
     expect(before(await answersAsNow())).toEqual(["new", ...OLD]);
   });
 
-  it("when the sessions file is from before the preparation existed", async () => {
+  it("gives the loads of the later turns of such a session", async () => {
     await world();
     restart(true, T);
-    await store.skillLoadsLookupReady();
-    store.connection().exec("DROP TRIGGER device_capture_skill_loads_old_session; DROP TABLE device_capture_skill_loads_old_sessions; DROP TABLE device_capture_skill_loads_fill;");
-    restart(false, T);
-    expect(before(await answersAsNow())).toEqual(OLD);
+    load("m2", "epsilon", T + 1000);
+    expect(await ask("old-then-new")).toMatchObject({ loads: [{ name: "epsilon", turn_id: "m2" }], no_record_before: new Date(T).toISOString() });
   });
 });
 
 describe("the read of the session route", () => {
-  it("keeps the answer of the table for a session whose old turns are deleted", async () => {
-    await world();
-    add({ turn: "m8", session: "old-in-sessions", endedAt: T + 5000 });
-    restart(true, T);
-    await store.skillLoadsLookupReady();
-    store.deleteTurn(store.turnsOf("user-a", 1, 0, { turnId: "m1" })[0]!);
-    expect(store.connection().prepare("SELECT 1 FROM device_capture_turns WHERE turn_id = 'm1'").get()).toBeUndefined();
-    expect(await ask("old-in-sessions")).toMatchObject({ loads: [], no_record_before: new Date(T).toISOString() });
-  });
-
   // A turn moves from the file that takes no writes to the one that does, so the read takes that file first.
   it.each([["the history file to the sessions file", true], ["the sessions file to the history file", false]])(
     "gives each load one time when its turn moves from %s during a pause",
     async (_, on) => {
       start(!on, on ? null : T);
-      await store.skillLoadsLookupReady();
       add({ turn: "old-file", session: "moves", endedAt: T + 1000 });
       const loads = () => (load("old-file", "alpha", T + 900), load("new-file", "beta", T + 1900));
       if (!on) loads();
       restart(on, T);
-      await store.skillLoadsLookupReady();
       add({ turn: "new-file", session: "moves", endedAt: T + 2000 });
       if (on) loads();
       const turn = store.turnsOf("user-a", 1, 0, { turnId: "old-file" })[0]!;
@@ -258,7 +221,6 @@ describe("the read of the session route", () => {
 
   it("lets other work run between the loads of a session with many loaded turns", async () => {
     start(true, T);
-    await store.skillLoadsLookupReady();
     addMany(5, (i) => ({ turn: `t${i}`, session: "long", endedAt: T + i }));
     for (let i = 0; i < 5; i++) load(`t${i}`, `skill-${i}`, T + i);
     const db = store.connection();
@@ -277,7 +239,6 @@ describe("the read of the session route", () => {
   it("gives one request at a time a step, when several run", async () => {
     await world();
     restart(true, T);
-    await store.skillLoadsLookupReady();
     restart(false, T);
     const db = store.connection();
     const prepare = db.prepare.bind(db);
@@ -303,7 +264,6 @@ describe("the read of the session route", () => {
   // The interval above runs between two steps that are back to back, so this one takes real time and reads the real clock.
   it("leaves a pause after the step of one request before the step of another", async () => {
     start(true, T);
-    await store.skillLoadsLookupReady();
     for (const s of ["a", "b"]) for (let i = 0; i < 3; i++) (add({ turn: s + i, session: s, endedAt: T + i }), load(s + i, "alpha", T + i));
     const db = store.connection();
     const prepare = db.prepare.bind(db);
@@ -324,7 +284,6 @@ describe("the read of the session route", () => {
   it("answers the next request after a request whose read failed", async () => {
     await world();
     restart(true, T);
-    await store.skillLoadsLookupReady();
     const want = await ask("new");
     const db = store.connection();
     const prepare = db.prepare.bind(db);
@@ -348,7 +307,6 @@ describe("the read of the session route", () => {
     ["gets other loads", ["delta", "beta", "gamma"], (turn: TurnRecord) => void store.setTimeline(turn, [], undefined, [delta])],
   ])("gives each load one time when a turn that stays in its file %s during a pause", async (what, names, write) => {
     start(true, T);
-    await store.skillLoadsLookupReady();
     for (const [i, name] of ["alpha", "beta", "gamma"].entries()) {
       add({ turn: `t${i}`, session: "written", endedAt: T + 1000 + i });
       load(`t${i}`, name, T + 900 + i);
@@ -364,12 +322,10 @@ describe("the read of the session route", () => {
   });
 
   // The time of an answer must not tell the caller whether a session of another team exists.
-  it.each(["prepared", "not prepared"])("reads the same turns for an unknown session and for a session of another team, when %s", async (state) => {
+  it("reads the same turns for an unknown session and for a session of another team", async () => {
     await world();
     add({ turn: "h7", session: "only-old-in-other-team", endedAt: T - 900, team: "team-2" });
     restart(true, T);
-    await store.skillLoadsLookupReady();
-    if (state === "not prepared") restart(false, T);
     const db = store.connection();
     const prepare = db.prepare.bind(db);
     let walks: string[] = [];
@@ -397,7 +353,6 @@ describe("the read of the session route", () => {
   it("ends with an error when the store closes during a pause", async () => {
     await world();
     restart(true, T);
-    await store.skillLoadsLookupReady();
     const clock = oneTurnPerStep();
     inFirstPause(close);
     await expect(ask("new")).rejects.toThrow();
@@ -406,10 +361,9 @@ describe("the read of the session route", () => {
     expect(clock.mock.calls.length).toBe(asked);
   });
 
-  it("reads the turns in the order of its index, so a step reads no more than it visits", async () => {
+  it("reads the turns of the person in one team only, in the order of its index, so a step reads no more than it visits", async () => {
     await world();
     restart(true, T);
-    await store.skillLoadsLookupReady();
     restart(false, T);
     const db = store.connection();
     const prepare = db.prepare.bind(db);
@@ -417,12 +371,12 @@ describe("the read of the session route", () => {
     vi.spyOn(db, "prepare").mockImplementation((s) => (sql.add(s), prepare(s)));
     await ask("new");
     vi.restoreAllMocks();
-    // Two files, each read by team from the start and by user before it.
+    // One statement for each of the two files, run from the start and before it.
     const walks = [...sql].filter((s) => s.includes("ORDER BY ended_at, rowid"));
-    expect(walks).toHaveLength(4);
+    expect(walks).toHaveLength(2);
     for (const s of walks) {
       const plan = prepare(`EXPLAIN QUERY PLAN ${s}`).all(...Array(s.split("?").length - 1).fill("x")).map((r) => String(r.detail)).join("\n");
-      expect(plan).toMatch(/USING INDEX device_capture_turns_user_(ended|team)/);
+      expect(plan).toContain("USING INDEX device_capture_turns_user_team (user_id=? AND team_id=?");
       expect(plan).not.toContain("TEMP B-TREE");
     }
   });
