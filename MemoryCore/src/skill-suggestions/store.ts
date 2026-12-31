@@ -825,6 +825,20 @@ export class SkillSuggestionStore {
       (task_id, team_id, user_id, session_id, root_session, label, item_ranges, parent_task_id, status, work_kind, first_at, last_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
     const root = this.rootOf(teamId, userId, sessionId);
+    const named = (t: TaskWrite) => (typeof t.parent === "number" ? ids[t.parent]! : t.parent && (renamed.get(t.parent) ?? t.parent));
+    // The new tasks of the part are not stored yet when a task before them is written.
+    const added = new Map(tasks.flatMap((t, i) => (t.taskId === null ? [[ids[i]!, named(t)] as const] : [])));
+    const parentOf = this.db.prepare("SELECT parent_task_id AS parent FROM skill_suggestion_tasks WHERE task_id = ?");
+    const above = (id: string) => (added.has(id) ? added.get(id)! : ((parentOf.get(id) as { parent: string | null } | undefined)?.parent ?? null));
+    // A parent that has the task above it would close a loop.
+    const loops = (own: string, parent: string) => {
+      const seen = new Set<string>();
+      for (let at: string | null = parent; at !== null && !seen.has(at); at = above(at)) {
+        if (at === own) return true;
+        seen.add(at);
+      }
+      return false;
+    };
     tasks.forEach((t, i) => {
       const ranges = JSON.stringify(t.itemRanges);
       // A finished task keeps its result: a part without the user's word adds its lines only.
@@ -833,12 +847,14 @@ export class SkillSuggestionStore {
         return;
       }
       if (t.taskId === null) {
-        const parent = typeof t.parent === "number" ? ids[t.parent]! : t.parent && (renamed.get(t.parent) ?? t.parent);
-        add.run(ids[i]!, teamId, userId, sessionId, root, t.label, ranges, parent, t.status, t.workKind, t.firstAt, t.lastAt);
+        add.run(ids[i]!, teamId, userId, sessionId, root, t.label, ranges, named(t), t.status, t.workKind, t.firstAt, t.lastAt);
       } else {
+        // The known tasks shown to the model have no parent, so no parent in the answer keeps the stored one.
+        const given = named(t);
+        const parent = given && !loops(ids[i]!, given) ? given : null;
         this.db
-          .prepare("UPDATE skill_suggestion_tasks SET item_ranges = ?, status = ?, work_kind = ?, first_at = ?, last_at = ? WHERE task_id = ?")
-          .run(ranges, t.status, t.workKind, t.firstAt, t.lastAt, ids[i]!);
+          .prepare("UPDATE skill_suggestion_tasks SET item_ranges = ?, status = ?, work_kind = ?, first_at = ?, last_at = ?, parent_task_id = COALESCE(?, parent_task_id) WHERE task_id = ?")
+          .run(ranges, t.status, t.workKind, t.firstAt, t.lastAt, parent, ids[i]!);
       }
       this.writeStep(ids[i]!, 1, t.split);
     });

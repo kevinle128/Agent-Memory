@@ -172,6 +172,36 @@ describe("the word of the person about a finished task", () => {
   });
 });
 
+describe("the parent of a task that goes on", () => {
+  /** The split of byAsk, with D under the known task A when `under` is set, and under no task otherwise. */
+  const parentOfD = (under: () => boolean) => (prompt: string) => {
+    const known = /^\[(k\d+)\] (?:done|open): task A /m.exec(prompt)?.[1] ?? "";
+    const answer = JSON.parse(byAsk(prompt)) as { tasks: { label: string; parent_task: string }[] };
+    for (const t of answer.tasks) t.parent_task = t.label === "task D of the service" && under() ? known : "";
+    return JSON.stringify(answer);
+  };
+
+  it("changes when the new lines put it under another task, and stays when they name none", async () => {
+    let under = false;
+    const h = judged();
+    h.split.answer = parentOfD(() => under);
+    await h.turn("A ask (open)", work("a", 10));
+    await h.turn("D read the database (open)", work("d", 10));
+    await h.due();
+    expect(taskOf(h, "D").parentTaskId).toBeNull();
+
+    under = true;
+    await h.turn("D more of the database (open)", work("e", 10));
+    await h.due();
+    expect(taskOf(h, "D").parentTaskId).toBe(taskOf(h, "A").taskId);
+
+    under = false;
+    await h.turn("D still more of the database (open)", work("f", 10));
+    await h.due();
+    expect(taskOf(h, "D").parentTaskId).toBe(taskOf(h, "A").taskId);
+  });
+});
+
 describe("a step that failed for good", () => {
   it("is tried again when the failed session gets a turn, and its task keeps its split", async () => {
     let broken = true;
