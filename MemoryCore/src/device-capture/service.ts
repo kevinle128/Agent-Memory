@@ -19,6 +19,7 @@ import type { LangfuseConnection } from "./langfuse-client.js";
 import { bodyPacker, groupByExchange, pause, turnSpans, turnTraceId, type TurnExchange } from "./langfuse-trace.js";
 import { asRecord, codexAuxiliary, framesLast, jsonOf, parseJson, pathOf, readHttp, str } from "./parse.js";
 import { copiedBytes, unpackRow } from "./row-pack.js";
+import { YIELD_BYTES } from "./row-pieces.js";
 import { findSkillLoads } from "./skill-loads.js";
 import { buildTimeline, claudeCall, fillPendingFromNextTurn, GENERATE, isCompressedFrame, socketMessages, type TimelineItem } from "./timeline.js";
 import type { LangfuseSender } from "./langfuse-export.js";
@@ -652,7 +653,7 @@ export class DeviceCaptureService {
       const ahead = batch.rows.length > 0 && batch.from_seq > (store.throughSeq(dev, st) ?? 0) + 1;
       if (ahead) {
         // The parts of a row are checked now, so a missing part is asked for before the batch waits.
-        if (ref) this.rebuild(dev, st, ref, named);
+        if (ref) await this.rebuild(dev, st, ref, named);
         await this.stagedGitBlobs(dev, st, batch.turns, named);
         const key = pieceKey(dev, st, batch.batch_id);
         const kept = await this.buffer.put(key, raw);
@@ -809,7 +810,7 @@ export class DeviceCaptureService {
     let cut: { full: CaptureRow; row: CaptureRow } | undefined;
     if (ref) {
       // One value is rebuilt per batch, so memory holds at most that value plus a small request.
-      const text = this.rebuild(id, batch.stream_id, ref, named);
+      const text = await this.rebuild(id, batch.stream_id, ref, named);
       if (ref.row) {
         const [row] = await this.unpack(id, batch.stream_id, [this.parseRebuilt(text, ref.seq, batch, named)], named) as [CaptureRow];
         const at = rows.findIndex((r) => r.parts);
@@ -923,9 +924,10 @@ export class DeviceCaptureService {
   /**
    * The text of a staged cut, joined and checked. Nothing is read from the bodies until SQL says the parts are all there and add up
    * to the size the reference states, so a reference that understates its size cannot make Core read more than it admits.
+   * The hash yields between large groups so a large upload does not hold Core's event loop in one step.
    * A cut that lacks parts answers with their indexes; a cut that cannot be right answers with a restart.
    */
-  private rebuild(id: string, stream: string, { ref, seq }: { ref: PartsRef; seq: number }, named: string): string {
+  private async rebuild(id: string, stream: string, { ref, seq }: { ref: PartsRef; seq: number }, named: string): Promise<string> {
     const { store } = this.d;
     const restart = { restart: true };
     const s = store.partStats(id, stream, seq, ref.upload_id, ref.sha256, ref.total);
@@ -945,11 +947,24 @@ export class DeviceCaptureService {
       store.deleteUpload(id, stream, seq, ref.upload_id);
       this.refuse("parts_missing", named, "the staged parts do not match the reference", restart);
     }
-    const text = store.partsOf(id, stream, seq, ref.upload_id).join("");
-    if (createHash("sha256").update(text).digest("hex") !== ref.sha256) {
+    const parts = store.partsOf(id, stream, seq, ref.upload_id);
+    const hash = createHash("sha256");
+    let bytes = 0;
+    let nextYield = YIELD_BYTES;
+    for (const part of parts) {
+      hash.update(part);
+      bytes += Buffer.byteLength(part);
+      if (bytes >= nextYield) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        while (nextYield <= bytes) nextYield += YIELD_BYTES;
+      }
+    }
+    if (hash.digest("hex") !== ref.sha256) {
       store.deleteUpload(id, stream, seq, ref.upload_id);
       this.refuse("parts_missing", named, "the staged parts do not match the hash", restart);
     }
+    const text = parts.join("");
+    await new Promise<void>((resolve) => setImmediate(resolve));
     return text;
   }
 

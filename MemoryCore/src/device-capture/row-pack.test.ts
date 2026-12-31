@@ -1,12 +1,13 @@
 /** Packed rows: of a large value the plugin sends only the bytes that an earlier row does not hold, and Core stores the whole row. */
 
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { brotliCompressSync, gunzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
-import type { RowPack } from "./row-pack.js";
+import { unpackRow, type RowPack } from "./row-pack.js";
+import { YIELD_BYTES } from "./row-pieces.js";
 import { DeviceCaptureService, type CaptureBatch, type CaptureRow, type L0Sink } from "./service.js";
 import { rig } from "./sessions-test-support.js";
 import { DeviceCaptureStore } from "./store.js";
@@ -38,6 +39,17 @@ function setup() {
 }
 
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
+const seededBytes = (seed: number, length: number) => {
+  let x = seed >>> 0;
+  const out = Buffer.alloc(length);
+  for (let i = 0; i < length; i++) {
+    x ^= x << 13;
+    x ^= x >>> 17;
+    x ^= x << 5;
+    out[i] = x & 0xff;
+  }
+  return out;
+};
 const OLD = "POST /v1/messages HTTP/1.1\r\n\r\n" + "the conversation so far ".repeat(400);
 const whole = (seq: number, text: string): CaptureRow => {
   const row = { seq, t: 900, kind: "req", ex: `e${seq}`, tool: "claude" as const, raw: Buffer.from(text).toString("base64"), agent: "ag1", pid: null };
@@ -60,7 +72,91 @@ let requests = 0;
 const frame = (kind: 1 | 2, body: unknown) => captureFrame(kind, String(++requests).padStart(32, "0"), body);
 const send = (h: ReturnType<typeof setup>, b: CaptureBatch) => h.service.receiveFrame(A, frame(1, b), CALLER);
 
+async function ticking<T>(work: () => Promise<T>): Promise<{ value: T; ticks: number }> {
+  let ticks = 0;
+  let running = true;
+  const next = () => {
+    ticks++;
+    if (running) setImmediate(next);
+  };
+  setImmediate(next);
+  try {
+    return { value: await work(), ticks };
+  } finally {
+    running = false;
+  }
+}
+
 describe("packed rows", () => {
+  it("takes the digest over rows with every key order and text shape", async () => {
+    const raw = Buffer.from('quotes "raw":" and escapes \\ and đường 😀');
+    const cases = [
+      { seq: 1, t: 1000, kind: "open", ex: 'text "raw":"', raw: "", agent: "ag1" },
+      { seq: 2, t: 1001, kind: "req", before: "\"raw\":", raw: "", after: "đường", agent: "ag1" },
+      { seq: 3, t: 1002, kind: "res", raw: "", after: "\\escaped", agent: "ag1" },
+      { seq: 4, t: 1003, kind: "ws-frame", before: "😀", agent: "ag1" },
+      { seq: 5, t: 1004, kind: "req", raw: 7, agent: "ag1" },
+    ] as unknown as CaptureRow[];
+    for (const source of cases) {
+      const expected = { ...source, raw: raw.toString("base64") };
+      const pack: RowPack = { row: source, ops: [], data: brotliCompressSync(raw).toString("base64") };
+      const digest = sha(JSON.stringify(expected));
+      expect(await unpackRow(pack, digest, undefined, raw.length + 1)).toEqual({ row: { ...expected, d: digest }, raw });
+    }
+    const randomRows = Array.from({ length: 12 }, (_, i) => {
+      const marker = [
+        'quotes "raw":"',
+        "escapes \\\\ and newline\n",
+        "outside ASCII đường 😀",
+      ][i % 3]!;
+      const raw = seededBytes(0x51f15e + i, 20 + i);
+      return i % 2 === 0
+        ? { seq: 10 + i, t: 2000 + i, kind: "req", before: marker, raw: "", after: `${marker}-${i}`, agent: "ag1" as const, bytes: raw.toString("hex") }
+        : { seq: 10 + i, t: 2000 + i, kind: "req", raw: "", before: marker, after: `${marker}-${i}`, agent: "ag1" as const, bytes: raw.toString("base64") };
+    }) as unknown as CaptureRow[];
+    for (const source of randomRows) {
+      const raw = seededBytes(0x51f15e + source.seq - 10, 20 + source.seq - 10);
+      const expected = { ...source, raw: raw.toString("base64") };
+      const pack: RowPack = { row: source, ops: [], data: brotliCompressSync(raw).toString("base64") };
+      const digest = sha(JSON.stringify(expected));
+      expect(await unpackRow(pack, digest, undefined, raw.length + 1)).toEqual({ row: { ...expected, d: digest }, raw });
+    }
+  });
+
+  it("takes the digest at every base64 slice edge", async () => {
+    const edge = YIELD_BYTES - (YIELD_BYTES % 3);
+    for (const size of [0, 1, 2, 3, edge - 1, edge, edge + 1]) {
+      const raw = seededBytes(0x7a11 + size, size);
+      const source = { seq: 1, t: 1000, kind: "req", raw: "", agent: "ag1" } as unknown as CaptureRow;
+      const pack: RowPack = { row: source, ops: [], data: brotliCompressSync(raw).toString("base64") };
+      const expected = { ...source, raw: raw.toString("base64") };
+      expect(await unpackRow(pack, sha(JSON.stringify(expected)), undefined, raw.length + 1)).toEqual({ row: { ...expected, d: sha(JSON.stringify(expected)) }, raw });
+    }
+  });
+
+  it("refuses a changed base byte and a wrong digest", async () => {
+    const base = Buffer.from("the base request");
+    const source = { seq: 1, t: 1000, kind: "req", raw: "", agent: "ag1" } as unknown as CaptureRow;
+    const pack: RowPack = { row: source, base: 1, ops: [[0, 0, base.length]], data: brotliCompressSync(Buffer.alloc(0)).toString("base64") };
+    const digest = sha(JSON.stringify({ ...source, raw: base.toString("base64") }));
+    for (const at of [0, Math.floor(base.length / 2), base.length - 1]) {
+      const changed = Buffer.from(base);
+      changed[at]! ^= 1;
+      expect(await unpackRow(pack, digest, changed, base.length + 1)).toBeNull();
+    }
+    expect(await unpackRow(pack, "0".repeat(64), base, base.length + 1)).toBeNull();
+  });
+
+  it("gives the event loop turns while hashing a large packed row", async () => {
+    const raw = randomBytes(6 * 1024 * 1024);
+    const source = { seq: 1, t: 1000, kind: "req", raw: "", agent: "ag1" } as unknown as CaptureRow;
+    const pack: RowPack = { row: source, base: 1, ops: [[0, 0, raw.length]], data: brotliCompressSync(Buffer.alloc(0)).toString("base64") };
+    const digest = sha(JSON.stringify({ ...source, raw: raw.toString("base64") }));
+    const out = await ticking(() => unpackRow(pack, digest, raw, raw.length + 1));
+    expect(out.value?.raw.equals(raw)).toBe(true);
+    expect(out.ticks).toBeGreaterThanOrEqual(Math.floor(raw.length / YIELD_BYTES));
+  }, 60_000);
+
   it("says that it takes them, and stores each exactly as if it came whole", async () => {
     const h = setup();
     expect(await send(h, batch("b1", [packed(one)]))).toMatchObject({ status: 200, data: { packs: true, stored_through: 1 } });

@@ -23,8 +23,10 @@ const MAX_PIECE = 256 * 1024;
 /** A piece ends where the top 15 bits of the rolling hash are zero, so after 32 KiB on average. */
 const CUT_MASK = 0xfffe0000;
 /** Other work of the process runs after this many bytes were cut. */
-const YIELD_BYTES = 2 * 1024 * 1024;
+export const YIELD_BYTES = 512 * 1024;
+const BASE64_SLICE_BYTES = YIELD_BYTES - (YIELD_BYTES % 3);
 const SHA_BYTES = 32;
+const pause = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 /** One fixed random number for each byte value. Another table cuts at other places, and new rows would share nothing with stored ones. */
 const GEAR = (() => {
@@ -75,13 +77,25 @@ export async function cutPieces(raw: Buffer): Promise<Buffer[]> {
 /** Whether a stored gzip unpacks to exactly these bytes. The output is limited, so a damaged value cannot take much memory. */
 const holds = async (packed: Uint8Array, data: Buffer): Promise<boolean> => !!(await gunzipAsync(packed, { maxOutputLength: data.length }).catch(() => null))?.equals(data);
 
+export async function isWholeBase64(text: string, raw: Buffer): Promise<boolean> {
+  let offset = 0;
+  for (let at = 0; at < raw.length; at += BASE64_SLICE_BYTES) {
+    const end = Math.min(raw.length, at + BASE64_SLICE_BYTES);
+    const part = raw.subarray(at, end).toString("base64");
+    if (text.slice(offset, offset + part.length) !== part) return false;
+    offset += part.length;
+    if (end - at === BASE64_SLICE_BYTES) await pause();
+  }
+  return offset === text.length;
+}
+
 /** The row in pieces, or null when this form does not fit it. `stored` gives the gzip of a piece that is stored already. */
 export async function packPieces(row: CaptureRow, stored: (sha: Buffer) => Uint8Array | undefined): Promise<PiecedBody | null> {
   // Replies do not repeat.
   if (row.kind === "res" || typeof row.raw !== "string" || row.raw.length < (MIN_RAW_BYTES * 4) / 3) return null;
   const raw = Buffer.from(row.raw, "base64");
   // Only a text that comes back exactly is replaced.
-  if (raw.toString("base64") !== row.raw) return null;
+  if (!(await isWholeBase64(row.raw, raw))) return null;
   const list: Buffer[] = [];
   const pieces = new Map<string, Piece>();
   for (const data of await cutPieces(raw)) {

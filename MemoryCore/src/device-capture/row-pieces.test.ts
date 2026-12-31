@@ -5,7 +5,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
-import { cutPieces, isPieced, openPieces, packPieces, readPieces } from "./row-pieces.js";
+import { cutPieces, isPieced, isWholeBase64, openPieces, packPieces, readPieces, YIELD_BYTES } from "./row-pieces.js";
 import { READ_ALL } from "./read-access.js";
 import { DeviceCaptureService, type CaptureTurnMark } from "./service.js";
 import { DeviceCaptureStore, sessionsDbPath, type CaptureRow, type TurnRecord } from "./store.js";
@@ -68,7 +68,48 @@ function setup(rowPieces = true) {
 }
 const turnOf = (turnId: string, startSeq: number, endSeq: number) => ({ deviceId: DEV, streamId: ST, turnId, agentKey: AGENT, pid: null, startSeq, endSeq }) as unknown as TurnRecord;
 
+async function ticking<T>(work: () => Promise<T>): Promise<{ value: T; ticks: number }> {
+  let ticks = 0;
+  let running = true;
+  const next = () => {
+    ticks++;
+    if (running) setImmediate(next);
+  };
+  setImmediate(next);
+  try {
+    return { value: await work(), ticks };
+  } finally {
+    running = false;
+  }
+}
+
 describe("rows in pieces", () => {
+  it("gives the event loop turns while checking a large base64 value", async () => {
+    const raw = randomBytes(6 * 1024 * 1024);
+    const out = await ticking(() => isWholeBase64(raw.toString("base64"), raw));
+    expect(out.value).toBe(true);
+    expect(out.ticks).toBeGreaterThanOrEqual(Math.floor(raw.length / YIELD_BYTES));
+  }, 60_000);
+
+  it("checks base64 values at empty, short and slice-edge lengths", async () => {
+    const edge = YIELD_BYTES - (YIELD_BYTES % 3);
+    for (const size of [0, 1, 2, 3, edge - 1, edge, edge + 1]) {
+      const raw = seededBytes(size, size);
+      expect(await isWholeBase64(raw.toString("base64"), raw)).toBe(true);
+    }
+    const raw = seededBytes(9, edge + 1);
+    const text = raw.toString("base64");
+    expect(await isWholeBase64(`${text.slice(0, -1)}${text.at(-1) === "A" ? "B" : "A"}`, raw)).toBe(false);
+  });
+
+  it("rejects a packed row whose final base64 slice has a changed character", async () => {
+    const edge = YIELD_BYTES - (YIELD_BYTES % 3);
+    const raw = seededBytes(17, edge + 1);
+    const text = raw.toString("base64");
+    const bad = `${text.slice(0, -1)}${text.at(-1) === "A" ? "B" : "A"}`;
+    expect(await packPieces(row(1, Buffer.from(bad, "base64"), { raw: bad }), () => undefined)).toBeNull();
+  });
+
   it("a conversation that grows is stored once: each request adds only its new part", async () => {
     const h = setup();
     const data = seededBytes(1, 1_200_000);
