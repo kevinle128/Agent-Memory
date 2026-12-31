@@ -12,9 +12,9 @@ import type { CatalogEntry } from "./catalog.js";
 import type { Embedder } from "./compare.js";
 import { STAGES, type Model, type ModelStep } from "./model.js";
 import { currentModels, skillSuggestionSteps, type StepDeps } from "./steps.js";
-import { SkillSuggestionStore, type Task } from "./store.js";
+import { RUN_EVERY_MS, SkillSuggestionStore, type Task } from "./store.js";
 import { T0, USER, batch, mark, setup, toolLoop, type ToolBlocks } from "./test-support.js";
-import type { SkillSuggestionWorker } from "./worker.js";
+import { MIN_MODEL_CALLS, type SkillSuggestionWorker } from "./worker.js";
 
 export const KIND = "Diagnose a failing build: read the logs, find the root cause, patch the code and verify; most effort: tracing the cause across two modules";
 export const SUMMARY = "Fix a failing build of a service by reading its logs and patching the cause.";
@@ -33,6 +33,7 @@ export interface SplitTaskReply {
   status: string;
   pattern: string;
   work_kind: string;
+  continues?: string;
 }
 
 /** A split with one task for each question of the history. */
@@ -47,6 +48,32 @@ export function splitByQuestion(body: string, over: Partial<SplitTaskReply> = {}
   }));
   return JSON.stringify({ tasks });
 }
+
+/**
+ * A split that puts each line into the task of the first capital letter that stands alone in it, and goes on with the known task
+ * of that letter. A task stays open after a line with "(open)" until a line with "(done)".
+ */
+export function splitByLetter(prompt: string, over: (letter: string) => Partial<SplitTaskReply> = () => ({})): string {
+  const known = new Map([...prompt.matchAll(/^\[(k\d+)\] (?:done|open): task (\w)/gm)].map((m) => [m[2]!, m[1]!]));
+  const groups = new Map<string, { ids: string[]; open: boolean }>();
+  for (const [, id, text] of prompt.matchAll(/^\[(t\d+)\] [A-Z ]+: (.*)$/gm)) {
+    const letter = /\b[A-Z]\b/.exec(text!)?.[0] ?? "Z";
+    const group = groups.get(letter) ?? { ids: [], open: false };
+    group.ids.push(id!);
+    if (text!.includes("(open)")) group.open = true;
+    if (text!.includes("(done)")) group.open = false;
+    groups.set(letter, group);
+  }
+  const tasks: SplitTaskReply[] = [...groups].map(([letter, g]) => ({
+    label: `task ${letter} of the service`, segments: g.ids.map((id) => `${id}-${id}`), parent_task: "", status: g.open ? "ongoing" : "done",
+    pattern: "execution", work_kind: KIND, continues: known.get(letter) ?? "", ...over(letter),
+  }));
+  return JSON.stringify({ tasks });
+}
+
+/** The text of each history line that a split call was asked about, call after call. */
+export const sentLines = (model: ReturnType<typeof scripted>) =>
+  model.of("split").flatMap((c) => [...c.prompt.matchAll(/^\[t\d+\] [A-Z ]+: (.*)$/gm)].map((m) => m[1]!));
 
 export const nameAnswer = (skill: string) => JSON.stringify({ groups: [{ id: 0, title: "Sửa build lỗi", why: "Đều đọc log và vá nguyên nhân.", skill }] });
 
@@ -195,9 +222,10 @@ export function running(model = scripted(), p = providers(), install?: Parameter
       seqs.set(who.deviceId, end + 1);
     }
   };
-  /** Runs every session that waits, however long it still has to. */
+  /** Runs every session that waits, however long it still has to, and after it has rested: then a part with little work runs too. */
   const due = async (w: SkillSuggestionWorker = entry.worker) => {
-    const next = h.store.connection().prepare("SELECT MAX(next_at) AS at FROM skill_suggestion_sessions WHERE status = 'waiting'").get() as { at: number | null };
+    const next = h.store.connection()
+      .prepare("SELECT MAX(MAX(next_at, last_turn_end + ?)) AS at FROM skill_suggestion_sessions WHERE status = 'waiting'").get(RUN_EVERY_MS) as { at: number | null };
     h.clock.now = Math.max(h.clock.now, next.at ?? 0);
     await w.runDue();
   };
@@ -214,7 +242,11 @@ export function running(model = scripted(), p = providers(), install?: Parameter
 }
 
 /** One captured turn of one team, written as the capture history leaves it. */
-export function captureTurn(h: ReturnType<typeof running>, turn: string, texts: string[], o: { session?: string; endedAt?: number; team?: string } = {}) {
+export function captureTurn(
+  h: ReturnType<typeof running>, turn: string, texts: string[],
+  /** `calls`: each line that the model made is a model call of its own. */
+  o: { session?: string; endedAt?: number; team?: string; calls?: boolean } = {},
+) {
   const session = o.session ?? "sess-long";
   const endedAt = o.endedAt ?? T0 + 1000;
   const db = h.store.connection();
@@ -223,12 +255,37 @@ export function captureTurn(h: ReturnType<typeof running>, turn: string, texts: 
   ).run(turn, turn, session, endedAt, o.team ?? "team-1");
   const add = db.prepare("INSERT INTO device_capture_items (device_id, stream_id, turn_id, idx, item) VALUES ('dev-a', ?, ?, ?, ?)");
   db.exec("BEGIN");
-  texts.forEach((text, i) => {
-    const type = text.startsWith("looked") ? "assistant_message" : "user_message";
-    add.run(turn, turn, i, JSON.stringify({ id: `s1.${i}`, ts: endedAt, type, text }));
-  });
+  texts.forEach((text, i) => add.run(turn, turn, i, JSON.stringify(captured(o.calls ? `s${i + 1}.0` : `s1.${i}`, text, endedAt))));
   db.exec("COMMIT");
   h.store.onTurnsChanged!([{ userId: "user-a", sessionId: session, agentKey: null, endedAt }]);
+}
+
+/** A captured turn with enough model calls that a part of it alone runs at once. Its lines name the turn, so each is unique. */
+export function busyTurn(h: ReturnType<typeof running>, turn: string, texts: string[], o: Parameters<typeof captureTurn>[3] = {}) {
+  const letter = /\b[A-Z]\b/.exec(texts[0]!)![0];
+  const calls = Array.from({ length: MIN_MODEL_CALLS }, (_, i) => `looked at step ${i} of ${turn} for ${letter}`);
+  captureTurn(h, turn, [...texts, ...calls], { ...o, calls: true });
+}
+
+/** The lines of the person that the split calls were asked about. */
+export const asked = (model: ReturnType<typeof scripted>) => sentLines(model).filter((t) => !t.startsWith("looked"));
+
+/** An item as the capture keeps it: what starts with "looked" is the model's. */
+export const captured = (id: string, text: string, ts = T0) => ({ id, ts, type: text.startsWith("looked") ? "assistant_message" : "user_message", text });
+export type Captured = ReturnType<typeof captured>;
+
+/** The capture builds a turn again: it has these items then, and ends at `endedAt`. */
+export function rebuildTurn(h: ReturnType<typeof running>, turn: string, edit: (items: Captured[]) => Captured[], endedAt: number) {
+  const db = h.store.connection();
+  const row = db.prepare("SELECT device_id, stream_id, user_id, session_id, agent_key FROM device_capture_turns WHERE turn_id = ?").get(turn) as Record<string, string | null>;
+  const where = "device_id = ? AND stream_id = ? AND turn_id = ?";
+  const key = [row.device_id!, row.stream_id!, turn];
+  const items = (db.prepare(`SELECT item FROM device_capture_items WHERE ${where} ORDER BY idx`).all(...key) as { item: string }[]).map((r) => JSON.parse(r.item) as Captured);
+  db.prepare(`DELETE FROM device_capture_items WHERE ${where}`).run(...key);
+  const add = db.prepare("INSERT INTO device_capture_items (device_id, stream_id, turn_id, idx, item) VALUES (?, ?, ?, ?, ?)");
+  edit(items).forEach((item, i) => add.run(...key, i, JSON.stringify(item)));
+  db.prepare(`UPDATE device_capture_turns SET ended_at = ?, rev = rev + 1 WHERE ${where}`).run(endedAt, ...key);
+  h.store.onTurnsChanged!([{ userId: row.user_id!, sessionId: row.session_id!, agentKey: row.agent_key ?? null, endedAt }]);
 }
 
 export const records = (task: Task) => [...task.steps].sort(([a], [b]) => a - b).map(([step, r]) => [step, r.status, r.reason]);

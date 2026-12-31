@@ -2,9 +2,10 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { ModelCallRecord } from "../core/report/llm-call-types.js";
-import { cleanups } from "../skill-suggestions/run-test-support.js";
+import { cleanups, splitByQuestion } from "../skill-suggestions/run-test-support.js";
 import { groupProblem, startSkillGroup, type SkillGroupDeps } from "./group-problem.js";
 import { GroupStore, type LinkRow } from "./group-store.js";
+import { createImproveTable, ImproveStore } from "./improve-store.js";
 import type { Resolve } from "./group-uses.js";
 import { GROUP_PROMPT } from "./group.js";
 import { OTHER_USER } from "../skill-suggestions/test-support.js";
@@ -512,5 +513,48 @@ describe("the link of a person who is off", () => {
       expect(made.filter((r) => r.test)).toHaveLength(stopped ? calls : 0);
       expect(made.filter(isGroup)).toHaveLength(calls);
     }
+  });
+});
+
+describe("a task that the person corrects", () => {
+  it("takes its old judgement out of the group of problems, and leaves the groups of the others", async () => {
+    const h = grouping();
+    h.g.answer = (r) => reply(r, '{"same": 1}');
+    await h.judgeUses(["Lệnh build không còn", "Thiếu quyền ghi", "Sai tên nhánh"]);
+    await h.pass();
+    const live = () => h.db().prepare("SELECT l.* FROM skill_problem_links l JOIN skill_use_judgements j ON j.id = l.judgement_id AND j.replaced_at IS NULL ORDER BY l.judgement_id").all() as Link[];
+    const before = live();
+    expect(before.map((l) => l.status)).toEqual(["grouped", "grouped", "grouped"]);
+
+    h.split.answer = (body) => splitByQuestion(body, { continues: "k1" });
+    await h.turn("no, not like that");
+    await h.due();
+    await h.pass();
+
+    expect(live()).toEqual(before.slice(1));
+    expect(h.uses().find((r) => r.id === before[0]!.judgement_id)).toMatchObject({ replaced_at: expect.any(Number) });
+    expect(h.live().map((r) => r.status)).toEqual(["judged", "judged", "waiting"]);
+  });
+});
+
+describe("a task that is not finished", () => {
+  it("holds no row in the queue of the judge, of the groups or of the suggestions", async () => {
+    const h = grouping();
+    createImproveTable(h.db());
+    const queues = async () => {
+      await h.pass();
+      new ImproveStore(h.db()).takeOver(h.clock.now);
+      return [h.uses().length, h.links().length, h.db().prepare("SELECT * FROM skill_improvements").all().length];
+    };
+
+    h.split.answer = (body) => splitByQuestion(body, { status: "ongoing" });
+    await h.judgeUses(["Lệnh build không còn"]);
+    expect(await queues()).toEqual([0, 0, 0]);
+
+    h.split.answer = (body) => splitByQuestion(body, { continues: "k1" });
+    await h.turn("finish it");
+    await h.due();
+    await h.judge.runDue();
+    expect(await queues()).toEqual([1, 1, 1]);
   });
 });

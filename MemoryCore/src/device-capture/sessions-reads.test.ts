@@ -92,9 +92,6 @@ describe("session turn reads", () => {
     db.exec("COMMIT");
     const prepare = db.prepare.bind(db);
     const windows: { from: number; to: number; count: number }[] = [];
-    let firstWindows = 0;
-    const firstRanges: { from: number; to: number }[] = [];
-    let collectingFirst = false;
     db.prepare = ((sql: string) => {
       const statement = prepare(sql);
       if (sql.includes("session_id = ? AND complete = 1") && sql.includes("ORDER BY ended_at, stream_id, end_seq")) {
@@ -104,20 +101,6 @@ describe("session turn reads", () => {
           windows.push({ from: Number(args[1]), to: Number(args[2]), count: rows.length });
           return rows;
         }) as typeof statement.all;
-      }
-      if (sql.includes("OFFSET 511")) {
-        const get = statement.get.bind(statement);
-        statement.get = ((...args: never[]) => {
-          firstWindows++;
-          return get(...args);
-        }) as typeof statement.get;
-      }
-      if (sql.includes("session_id = ?") && sql.includes("ORDER BY ended_at LIMIT 1")) {
-        const get = statement.get.bind(statement);
-        statement.get = ((...args: never[]) => {
-          if (collectingFirst) firstRanges.push({ from: Number(args[1]), to: Number(args[2]) });
-          return get(...args);
-        }) as typeof statement.get;
       }
       return statement;
     }) as typeof db.prepare;
@@ -140,15 +123,6 @@ describe("session turn reads", () => {
     expect(windows[0]?.from).toBe(T0);
     expect(windows.at(-1)?.to).toBe(T0 + 4_999);
     for (let i = 1; i < windows.length; i++) expect(windows[i]!.from).toBe(windows[i - 1]!.to + 1);
-    windows.length = 0;
-    firstWindows = 0;
-    collectingFirst = true;
-    const first = await h.store.firstSessionTurnEndAsync(DEV.userId, "session-1", T0 + 5_002);
-    expect(first).toBe(T0 + 5_001);
-    expect(firstWindows).toBe(10);
-    expect(firstRanges[0]?.from).toBe(Number.MIN_SAFE_INTEGER);
-    expect(firstRanges.at(-1)?.to).toBe(T0 + 5_001);
-    for (let i = 1; i < firstRanges.length; i++) expect(firstRanges[i]!.from).toBe(firstRanges[i - 1]!.to + 1);
   });
 
   it("does not query when the requested range is empty", async () => {

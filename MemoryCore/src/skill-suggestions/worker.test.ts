@@ -6,6 +6,7 @@ import type { DeviceCaptureStore } from "../device-capture/store.js";
 import { loadGatewayConfig } from "../gateway/config.js";
 import { TdaiGateway } from "../gateway/server.js";
 import { IDLE_MS, T0, USER, batch, claudeCall, mark, oneTurn, setup, toolLoop, userText } from "./test-support.js";
+import { FIRST_RUN_MS } from "./store.js";
 import { modelCalls, startSkillSuggestions, type DueSession, type SkillSuggestionWorker } from "./worker.js";
 
 const open: { worker?: SkillSuggestionWorker | null; cleanup(): void }[] = [];
@@ -95,7 +96,7 @@ describe("the switch", () => {
     const started = startGatewayCapture(`${h.dir}/on.db`, { skillSuggestions: { enabled: true } });
     expect(started.gateway.skillSuggestions).not.toBeNull();
     expect(tables(started.gateway.deviceCaptureStore).sort()).toEqual(
-      ["group_members", "groups", "owed", "parent_links", "providers", "sessions", "start", "steps", "tasks", "work"].map((t) => `skill_suggestion_${t}`),
+      ["group_members", "groups", "owed", "parent_links", "providers", "read_turns", "sessions", "start", "steps", "tasks", "work"].map((t) => `skill_suggestion_${t}`),
     );
     started.stop();
   });
@@ -111,33 +112,21 @@ describe("the switch", () => {
 });
 
 describe("finding work", () => {
-  it("leaves a run untouched when a turn arrives between its two turn reads", async () => {
+  it("goes on with its part when a turn arrives during its turn read, and keeps that turn for the next run", async () => {
     const h = running();
     await h.ingest(oneTurn("t1", "ag1", 1));
-    vi.spyOn(h.store, "firstSessionTurnEndAsync").mockImplementation(async (_user, _session, before) => {
-      queueMicrotask(() => h.store.onTurnsChanged?.([{ userId: USER.userId, sessionId: "sess-ag1", agentKey: "ag1", endedAt: T0 + 2_000 }], h.clock.now));
-      return before;
+    const read = h.store.sessionTurns.bind(h.store);
+    vi.spyOn(h.store, "sessionTurns").mockImplementation(async (...args) => {
+      const turns = await read(...args);
+      h.store.onTurnsChanged?.([{ userId: USER.userId, sessionId: "sess-ag1", agentKey: "ag1", endedAt: T0 + 2_000 }]);
+      return turns;
     });
     await idle(h);
-    expect(h.state("sess-ag1")).toMatchObject({ status: "waiting", first_turn_end: T0 + 1_000, last_turn_end: T0 + 2_000, covered_turn_end: null });
-    expect(h.runs).toHaveLength(0);
+    expect(h.runs.map((s) => texts(s))).toEqual([[["team-1", ["what changed?"]]]]);
+    expect(h.state("sess-ag1")).toMatchObject({ status: "waiting", last_turn_end: T0 + 2_000, unread_from: T0 + 2_000, covered_turn_end: null });
   });
 
-  it("leaves a run running without a write when Core stops between its two turn reads", async () => {
-    const h = running();
-    await h.ingest(oneTurn("t1", "ag1", 1));
-    const sessionRead = vi.spyOn(h.store, "sessionTurns").mockResolvedValue([]);
-    vi.spyOn(h.store, "firstSessionTurnEndAsync").mockImplementation(async (_user, _session, before) => {
-      queueMicrotask(() => h.worker.stop());
-      return before;
-    });
-    await idle(h);
-    expect(sessionRead).not.toHaveBeenCalled();
-    expect(h.state("sess-ag1")).toMatchObject({ status: "running", first_turn_end: T0 + 1_000, last_turn_end: T0 + 1_000, covered_turn_end: null });
-    expect(h.runs).toHaveLength(0);
-  });
-
-  it("leaves a run running without a write when Core stops after the second turn read", async () => {
+  it("leaves a run running without a write when Core stops during its turn read", async () => {
     const h = running();
     await h.ingest(oneTurn("t1", "ag1", 1));
     const sessionRead = vi.spyOn(h.store, "sessionTurns").mockImplementation(async () => {
@@ -150,14 +139,14 @@ describe("finding work", () => {
     expect(h.runs).toHaveLength(0);
   });
 
-  it("runs a session once, after it has been idle", async () => {
+  it("runs a session first 1 hour after its first turn, and little work once it has rested", async () => {
     const h = running();
     await h.ingest(oneTurn("t1", "ag1", 1));
-    expect(h.state("sess-ag1")).toMatchObject({ user_id: USER.userId, status: "waiting", tries: 0, next_at: T0 + 1000 + IDLE_MS, last_turn_end: T0 + 1000 });
-    h.clock.now = T0 + 1000 + IDLE_MS - 1;
+    expect(h.state("sess-ag1")).toMatchObject({ user_id: USER.userId, status: "waiting", tries: 0, next_at: T0 + 1000 + FIRST_RUN_MS, last_turn_end: T0 + 1000 });
+    h.clock.now = T0 + 1000 + FIRST_RUN_MS - 1;
     await h.worker.runDue();
     expect(h.runs).toHaveLength(0);
-    h.clock.now += 1;
+    h.clock.now = T0 + 1000 + IDLE_MS;
     await h.worker.runDue();
     await h.worker.runDue();
     expect(h.runs.map((s) => [s.sessionId, s.agentKey, texts(s)])).toEqual([["sess-ag1", "ag1", [["team-1", ["what changed?"]]]]]);
@@ -191,11 +180,11 @@ describe("finding work", () => {
     expect(h.runs).toHaveLength(2);
   });
 
-  it("waits the idle time from now for a turn that ended long ago", async () => {
+  it("makes a turn that ended long ago due at once", async () => {
     const h = running();
     h.clock.now = T0 + 3_600_000;
     await h.ingest(oneTurn("t1", "ag1", 1));
-    expect(h.state("sess-ag1")!.next_at).toBe(T0 + 3_600_000 + IDLE_MS);
+    expect(h.state("sess-ag1")!.next_at).toBe(T0 + 1000 + FIRST_RUN_MS);
   });
 
   it("runs a session again for a turn that arrives late, with an end time before turns already processed", async () => {
@@ -351,7 +340,7 @@ describe("running", () => {
     expect(h.state("sess-ag1")).toMatchObject({ status: "waiting", covered_turn_end: null });
     h.h.handler = async (s) => void h.runs.push(s);
     await idle(h);
-    expect(h.runs.map((s) => texts(s)[0]![1])).toEqual([["what changed?"], ["what changed?", "one more thing"]]);
+    expect(h.runs.map((s) => texts(s)[0]![1])).toEqual([["what changed?"], ["one more thing"]]);
     expect(h.state("sess-ag1")!.status).toBe("done");
   });
 });
@@ -375,19 +364,19 @@ describe("what a run reads", () => {
     expect(h.state("sess-ag1")).toMatchObject({ status: "skipped", reason: "no_team" });
   });
 
-  it("gives no run to a session that started before the feature was first turned on", async () => {
+  it("reads no turn that ended before the feature was first turned on", async () => {
     const h = setup();
     open.push({ cleanup: h.cleanup });
-    await h.ingest(oneTurn("t1", "ag1", 1, { ended_at: T0 - 5000 }));
+    await h.ingest(oneTurn("t1", "ag1", 1, { ended_at: T0 - 5000 }, "asked before the start"));
     h.clock.now = T0;
     const first = h.start();
-    await h.ingest(oneTurn("t2", "ag1", 4));
+    await h.ingest(oneTurn("t2", "ag1", 4, {}, "asked after the start"));
     await h.ingest(oneTurn("late", "ag2", 7, { ended_at: T0 - 1 }));
     await h.ingest(oneTurn("new", "ag3", 10));
     h.clock.now = T0 + 1000 + IDLE_MS;
     await first.runDue();
-    expect(h.runs.map((s) => s.sessionId)).toEqual(["sess-ag3"]);
-    for (const s of ["sess-ag1", "sess-ag2"]) expect(h.state(s)).toMatchObject({ status: "skipped", reason: "before_start" });
+    expect(h.runs.map((s) => [s.sessionId, texts(s)[0]![1]])).toEqual([["sess-ag1", ["asked after the start"]], ["sess-ag3", ["what changed?"]]]);
+    expect(h.state("sess-ag2")).toMatchObject({ status: "skipped", reason: "before_start" });
 
     // A restart, and off then on again, keep the first start time.
     first.stop();
@@ -401,7 +390,7 @@ describe("what a run reads", () => {
     expect(started()).toEqual([T0]);
   });
 
-  it("reads the turns of a session that completed while the feature was off", async () => {
+  it("starts a part at the first turn that Core was told of once the feature is on again", async () => {
     const h = running();
     h.worker.stop();
     await h.ingest(oneTurn("t1", "ag1", 1, {}, "asked while off"));
@@ -410,7 +399,7 @@ describe("what a run reads", () => {
     await h.ingest(oneTurn("t2", "ag1", 4, { ended_at: T0 + 2000 }, "asked while on"));
     h.clock.now = T0 + 2000 + IDLE_MS;
     await again.runDue();
-    expect(texts(h.runs[0]!)).toEqual([["team-1", ["asked while off", "asked while on"]]]);
+    expect(texts(h.runs[0]!)).toEqual([["team-1", ["asked while on"]]]);
   });
 
   it.each([9, 10])("counts %i model calls in a turn of that many", async (calls) => {

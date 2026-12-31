@@ -65,7 +65,7 @@ export function setup(o: { dir?: string; sessionsFile?: boolean } = {}) {
   };
   const start = () => {
     // As on an install where the search ran before: with the switch off, the history file gets no new table.
-    new SkillSuggestionStore(store.connection()).init();
+    new SkillSuggestionStore(store.connection()).init({ now: clock.now });
     const models = async () => (await h.models?.()) ?? {};
     const team = async (teamId: string, userId: string) => (await h.team?.(teamId, userId)) ?? { on: true, wasOn: () => true };
     const analysisModels = async () => (await h.analysisModels?.()) ?? {};

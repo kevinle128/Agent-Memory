@@ -54,14 +54,12 @@ export interface SkillJudgeDeps {
 type Switch = Awaited<ReturnType<SkillJudgeDeps["team"]>>;
 
 interface Content {
-  /** The items of the session that count for the team of the use. */
+  /** The items of the turns of the task that count for the team of the use. */
   items: SessionItem[];
   /** The turn of each item, by the `turn` that the item holds. */
   turns: Map<string, TurnRecord>;
   ranges: [string, string][];
   digest: string;
-  /** No split of the session is to come: the stored tasks are the ones of now. */
-  covered: boolean;
   /** Whether a skill load of this turn can be of a task. */
   counts: (turn: { endedAt: number }) => boolean;
 }
@@ -77,18 +75,19 @@ export function skillJudge(deps: SkillJudgeDeps): (use: UseRow, runtime: JudgeRu
   /** The task of a use and its items now, built as the split built them; undefined when the task is not there. */
   async function contentOf(search: SkillSuggestionStore, use: UseRow, team: Switch, current: () => boolean): Promise<Content | undefined> {
     const span = search.turnSpan(use.userId, use.sessionId, use.teamId);
-    const task = search.tasks(use.teamId, use.userId, use.sessionId).find((t) => t.taskId === use.taskId);
+    const task = search.task(use.taskId);
     if (!span || !task) return undefined;
-    const first = (await capture.firstSessionTurnEndAsync(use.userId, use.sessionId, span.first)) ?? span.first;
+    // No turn before the first start of the search counts.
+    const since = search.firstStartedAt() ?? 0;
+    // The turns of the task only. A task of an earlier version has no times: then from the start of the session.
+    const [from, to] = [task.firstAt ?? since, task.lastAt ?? span.last];
+    const turns = (await capture.sessionTurns(use.userId, use.sessionId, from, to)).filter((t) => t.teamId === use.teamId);
     if (!current()) return undefined;
-    const turns = (await capture.sessionTurns(use.userId, use.sessionId, first, span.last)).filter((t) => t.teamId === use.teamId);
-    if (!current()) return undefined;
-    const [found] = await itemsByTeam(capture, turns, () => !current(), first, async () => team);
+    const [found] = await itemsByTeam(capture, turns, () => !current(), since, async () => team);
     const items = found?.items ?? [];
-    // Read after the items: a turn that arrived while they were read makes the session wait for a split.
-    const covered = !!search.turnSpan(use.userId, use.sessionId, use.teamId)?.covered;
-    const counts = (turn: { endedAt: number }) => countsFor(team.wasOn, first, turn.endedAt);
-    return { items, turns: new Map(turns.map((t) => [turnOfItem(t), t])), ranges: task.itemRanges, digest: taskDigest(task.itemRanges, items), covered, counts };
+    // The skill body of a later turn would take its place after the last item, inside the task.
+    const counts = (turn: { endedAt: number }) => turn.endedAt >= from && turn.endedAt <= to && countsFor(team.wasOn, since, turn.endedAt);
+    return { items, turns: new Map(turns.map((t) => [turnOfItem(t), t])), ranges: task.itemRanges, digest: taskDigest(task.itemRanges, items), counts };
   }
 
   async function judge(rows: JudgeStore, search: SkillSuggestionStore, use: UseRow, runtime: JudgeRuntime, current: () => boolean): Promise<void> {
@@ -115,11 +114,8 @@ export function skillJudge(deps: SkillJudgeDeps): (use: UseRow, runtime: JudgeRu
     const content = await contentOf(search, use, team, current);
     if (!current()) return;
     if (!content) return wait("task_changed");
-    if (content.digest !== use.digest) {
-      // A split that is still to come replaces the row; without one the task is judged as it is now.
-      if (!content.covered) return wait("task_changed");
-      if (!rows.redigest(use, content.digest)) return;
-    }
+    // A split replaces the row of each task that it changes, so the stored task is judged as it is now.
+    if (content.digest !== use.digest && !rows.redigest(use, content.digest)) return;
 
     const loads = capture.skillLoadsOfSession(use.userId, use.teamId, use.sessionId);
     const own = loads.find(({ turn, load }) => loadId({ ...turn, itemKey: load.itemKey }) === loadId(use));

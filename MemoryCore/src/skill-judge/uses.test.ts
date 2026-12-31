@@ -122,6 +122,14 @@ describe("the uses of a stored split", () => {
   });
 });
 
+/** A split that goes on with the first known task. */
+const goOn = (body: string) => splitByQuestion(body, { continues: "k1" });
+/** The capture holds the load of this call no more. */
+function noLoad(h: ReturnType<typeof judged>, callId: string) {
+  const loads = h.store.skillLoadsOfSession.bind(h.store);
+  vi.spyOn(h.store, "skillLoadsOfSession").mockImplementation((...args) => loads(...args).filter((l) => l.load.callId !== callId));
+}
+
 describe("a new split of a session that has rows", () => {
   const twoUses = async () => {
     const h = judged();
@@ -131,13 +139,12 @@ describe("a new split of a session that has rows", () => {
     return { h, before: h.uses() };
   };
 
-  it("keeps the rows of a task that did not change and gives them its new id", async () => {
+  it("keeps the id and the rows of a task that did not change", async () => {
     const { h, before } = await twoUses();
     await h.turn("fix the build");
     await h.due();
-    const task = h.taskOf("write the notes");
-    expect(task).not.toBe(before[0]!.task_id);
-    expect(h.uses()).toEqual(before.map((r) => ({ ...r, task_id: task })));
+    expect(h.taskOf("write the notes")).toBe(before[0]!.task_id);
+    expect(h.uses()).toEqual(before);
   });
 
   it("replaces the row of a task that went on, keeps the old answer and waits again", async () => {
@@ -154,25 +161,21 @@ describe("a new split of a session that has rows", () => {
     expect(now!.digest).not.toBe(old!.digest);
   });
 
-  it("waits again when a turn of the task was rebuilt", async () => {
+  it("keeps the rows when a turn of the task is rebuilt with the same items", async () => {
     const { h, before } = await twoUses();
     h.store.connection().exec("UPDATE device_capture_turns SET rev = rev + 1 WHERE turn_id = 't-1'");
     await h.turn("fix the build");
     await h.due();
-    expect(h.live().map((r) => r.status)).toEqual(["waiting", "waiting"]);
-    expect(h.live().map((r) => r.id)).not.toContain(before[0]!.id);
-    expect(h.uses()).toHaveLength(4);
+    expect(h.uses()).toEqual(before);
   });
 
-  it("replaces the rows of a use that is gone", async () => {
-    const { h } = await twoUses();
-    h.split.answer = (body) => {
-      const last = [...body.matchAll(/^\[(t\d+)\] USER: fix the build/gm)][0]![1];
-      return JSON.stringify({ tasks: [{ label: "fix", segments: [`${last}-${last}`], parent_task: "", status: "done", pattern: "execution", work_kind: "work" }] });
-    };
-    await h.turn("fix the build");
+  it("replaces the rows of a use that is gone, when the person goes on with its task", async () => {
+    const { h, before } = await twoUses();
+    noLoad(h, "c2");
+    h.split.answer = goOn;
+    await h.turn("no, write them shorter");
     await h.due();
-    expect(h.live()).toEqual([]);
+    expect(h.live().map((r) => [r.item_key, r.task_id, r.status])).toEqual([[before[0]!.item_key, h.taskOf("write the notes"), "waiting"]]);
     expect(h.astray()).toEqual([]);
   });
 
@@ -227,14 +230,36 @@ describe("a run while the team is off", () => {
 
   it("replaces the rows of a use that is gone only once the team is on again", async () => {
     const { h, before } = await offWithRows();
-    h.split.answer = () => JSON.stringify({ tasks: [] });
-    await h.turn("fix the build");
+    noLoad(h, "c2");
+    h.split.answer = goOn;
+    await h.turn("no, write them shorter");
     await h.due();
     expect(h.uses()).toEqual(before);
     h.team.on = true;
     await h.due();
-    expect(h.uses()).toHaveLength(2);
-    expect(h.live()).toEqual([]);
+    expect(h.live().map((r) => r.item_key)).toEqual([before[0]!.item_key]);
     expect(h.astray()).toEqual([]);
+  });
+});
+
+describe("a skill load of a turn that no split read yet", () => {
+  it("is no use of an earlier task", async () => {
+    const h = judged();
+    let late = false;
+    // The turn arrives while the split call runs: it is not in the part of this run.
+    h.split.answer = async (body) => {
+      if (!late) {
+        late = true;
+        await h.turn("run it", [], { slash: bodyText("pages") });
+      }
+      return splitByQuestion(body);
+    };
+    await h.turn("write the notes");
+    await h.due();
+    expect(h.uses()).toEqual([]);
+
+    await h.due();
+
+    expect(h.live()).toEqual([expect.objectContaining({ turn_id: expect.not.stringMatching(/^t-1$/) })]);
   });
 });

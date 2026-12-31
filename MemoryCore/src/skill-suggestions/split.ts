@@ -1,22 +1,24 @@
 /**
- * Splits the history of a session into tasks: what the model reads, the checks of its answer, the retries, and the merge of
- * the windows of a long history.
+ * Splits a part of the history of a session into tasks: what the model reads, the checks of its answer, the retries, and how
+ * the windows of a long part add their lines to the tasks that are known.
  */
 
 import { redactSecrets } from "../core/report/llm-error-classifier.js";
 import { ask, CallError, jsonObject, type Model } from "./model.js";
 import { productNames } from "./names.js";
-import { SPLIT_PROMPT, SPLIT_SKILL, WORK_KIND_PROMPT } from "./prompts.js";
+import { SPLIT_KNOWN, SPLIT_PROMPT, SPLIT_SKILL, WORK_KIND_PROMPT } from "./prompts.js";
 import type { SessionItem } from "./worker.js";
 
 const MAX_ITEMS = 800;
+/** How many known tasks one call shows. */
+const MAX_KNOWN = 50;
 const MAX_ATTEMPTS = 3;
 /** The newest lines keep more of their text. */
 const RECENT_LINES = 60;
 /** A split of a long history takes minutes, and it holds nothing but the next session of the search. */
 const SPLIT_TIMEOUT_MS = 290_000;
 
-export type Role = "USER" | "ASSISTANT" | "THINKING" | "TOOL" | "DELEGATE" | "INTERNAL SUBAGENT";
+export type Role = "USER" | "AGENT" | "ASSISTANT" | "THINKING" | "TOOL" | "DELEGATE" | "INTERNAL SUBAGENT";
 
 /** One item of the history as the model reads it. `id` is its number in this history, `item` the captured item. */
 export interface Line {
@@ -42,6 +44,11 @@ const ARG_KEYS = ["title", "description", "command", "cmd", "file_path", "patter
 const SCRIPT_START = /^\s*(?:(?:const|let|var)\s+\w+\s*=\s*|text\(\(?)?(?:await\s+)?tools\./;
 /** A flag whose name says that its value is a secret, and that value, also in quotes or in the escaped quotes of a script. */
 const SECRET_FLAG = /((?<![\w-])--?[\w-]*(?:password|passwd|passphrase|token|secret|api-key|access-key)[\w-]*(?:=|\s+))(?!--)(\\"[^"\\]*\\"|\\'[^'\\]*\\'|"[^"]*"|'[^']*'|[^\s"'`;|&)}\]]+)/gi;
+
+/** A message of another agent or of a timer: these are not words of the user. */
+const AGENT_START = /^<(?:task-notification|teammate-message|paseo-system)[\s/>]/;
+/** Paseo ends a line of the message, or the arguments of a slash command, with this tag. A tag quoted inside a sentence does not. */
+const AGENT_TAG = /<paseo-message [^\n]*\bkind="(?:agent-message|agent-notification|schedule|change-request-update)"[^\n]*\/>(?:<\/command-args>)?[ \t\r]*$/m;
 
 export function short(value: unknown, limit: number): string {
   const text = (typeof value === "string" ? value : value ? JSON.stringify(value) : "").replace(/\s+/g, " ").trim();
@@ -84,8 +91,9 @@ export function historyLines(items: readonly SessionItem[]): Line[] {
       else if (SUBAGENT_TOOLS.has(item.name)) [role, text] = ["INTERNAL SUBAGENT", `${item.name}: ${summary}`];
       else [role, text] = ["TOOL", `${summary ? `${item.name}(${summary})` : item.name || "tool"}${item.status === "failed" ? " [failed]" : ""}`];
     } else if (item.type === "user_message" || item.type === "assistant_message" || item.type === "reasoning") {
-      role = item.type === "user_message" ? "USER" : item.type === "assistant_message" ? "ASSISTANT" : "THINKING";
       text = CONTEXT_BLOCKS.reduce((t, block) => t.replace(block, ""), item.text).trim();
+      if (item.type !== "user_message") role = item.type === "assistant_message" ? "ASSISTANT" : "THINKING";
+      else role = AGENT_START.test(text) || AGENT_TAG.test(text) ? "AGENT" : "USER";
     } else continue;
     if (text) lines.push({ id: `t${lines.length + 1}`, role, text: redactSecrets(text), item });
   }
@@ -101,7 +109,7 @@ export function renderHistory(lines: readonly Line[], mode: "plain" | "orchestra
     ...lines.slice(0, recent).map((l) => `[${l.id}] ${l.role}: ${short(l.text, 500)}`),
     "",
     "## Recent items",
-    ...lines.slice(recent).map((l) => `[${l.id}] ${l.role}: ${short(l.text, l.role === "USER" ? 2200 : 1400)}`),
+    ...lines.slice(recent).map((l) => `[${l.id}] ${l.role}: ${short(l.text, l.role === "USER" || l.role === "AGENT" ? 2200 : 1400)}`),
     "</history>",
   ].join("\n");
 }
@@ -114,6 +122,8 @@ export interface SplitTask {
   status: string;
   pattern: string;
   workKind: string;
+  /** The id of the known task that the lines go on with, or empty. */
+  continues: string;
 }
 
 /** `code` is what is stored; `text` also quotes the answer and goes back to the model only. */
@@ -143,11 +153,12 @@ function workKindErrors(value: string): CheckError[] {
   return errors;
 }
 
-/** The checks of an answer against the lines it was asked about. */
-export function checkSplit(lines: readonly Line[], answer: Record<string, unknown>): Checked {
+/** The checks of an answer against the lines it was asked about and the ids of the known tasks it was shown. */
+export function checkSplit(lines: readonly Line[], answer: Record<string, unknown>, shown: ReadonlySet<string> = new Set()): Checked {
   const ids = lines.map((l) => l.id);
   const position = new Map(ids.map((id, i) => [id, i]));
   const seen = new Map<string, number>();
+  const continued = new Map<string, number>();
   const errors: CheckError[] = [];
   const tasks: SplitTask[] = [];
   const firsts: number[] = [];
@@ -184,66 +195,27 @@ export function checkSplit(lines: readonly Line[], answer: Record<string, unknow
       if (seen.has(id)) fail("item_duplicated", `${id} duplicated with task ${seen.get(id)}`);
       else seen.set(id, n);
     }
+    const continues = typeof task.continues === "string" ? task.continues : "";
+    if (continues && !shown.has(continues)) fail("continues_unknown", `unknown known task ${continues}`);
+    else if (continued.has(continues)) fail("continues_duplicated", `${continues} continued by task ${continued.get(continues)} already`);
+    else if (continues) continued.set(continues, n);
     const parent = typeof task.parent_task === "string" ? task.parent_task : "";
-    if (parent && !labels.has(parent)) fail("parent_unknown", `unknown parent ${parent}`);
-    if (parent && parent === task.label) fail("parent_self", "self parent");
+    if (parent && !labels.has(parent) && !shown.has(parent)) fail("parent_unknown", `unknown parent ${parent}`);
+    if (parent && (parent === task.label || parent === continues)) fail("parent_self", "self parent");
     const pattern = String(task.pattern);
     if (pattern !== "execution" && pattern !== "coordination") fail("pattern_invalid", "invalid pattern");
     const status = String(task.status);
     if (status !== "done" && status !== "ongoing") fail("status_invalid", "invalid status");
     const workKind = workKindOf(task);
     for (const e of workKindErrors(workKind)) fail(e.code, e.text);
-    tasks.push({ label: typeof task.label === "string" ? task.label : "", ids: own, parent, status, pattern, workKind });
+    tasks.push({ label: typeof task.label === "string" ? task.label : "", ids: own, parent, status, pattern, workKind, continues });
   });
   if (firsts.some((v, i) => i > 0 && v < firsts[i - 1]!)) errors.push({ code: "tasks_not_in_order", text: "tasks are not listed in start order" });
   return { tasks, errors: [...new Map(errors.map((e) => [e.text, e])).values()], covered: seen.size };
 }
 
-/** How alike two labels are, from 0 to 1: twice the length of their common blocks over their total length. */
-export function similarity(a: string, b: string): number {
-  const x = Array.from(a);
-  const y = Array.from(b);
-  const matched = (al: number, ah: number, bl: number, bh: number): number => {
-    let size = 0;
-    let atA = al;
-    let atB = bl;
-    let row = new Map<number, number>();
-    for (let i = al; i < ah; i++) {
-      const next = new Map<number, number>();
-      for (let j = bl; j < bh; j++) {
-        if (x[i] !== y[j]) continue;
-        const k = (row.get(j - 1) ?? 0) + 1;
-        next.set(j, k);
-        if (k > size) [size, atA, atB] = [k, i - k + 1, j - k + 1];
-      }
-      row = next;
-    }
-    return size ? size + matched(al, atA, bl, atB) + matched(atA + size, ah, atB + size, bh) : 0;
-  };
-  return x.length + y.length ? (2 * matched(0, x.length, 0, y.length)) / (x.length + y.length) : 1;
-}
-
 const lineNumber = (id: string) => Number(id.slice(1));
 const inOrder = (ids: Iterable<string>) => [...new Set(ids)].sort((a, b) => lineNumber(a) - lineNumber(b));
-
-/** Tasks of two windows are one task when their lines overlap or their labels are nearly the same. */
-export function mergeTasks(windows: readonly SplitTask[][]): SplitTask[] {
-  const merged: SplitTask[] = [];
-  for (const task of windows.flat()) {
-    if (!task.ids.length) continue;
-    let best: SplitTask | undefined;
-    let bestScore = 0;
-    for (const have of merged) {
-      const overlap = task.ids.some((id) => have.ids.includes(id));
-      const alike = similarity(task.label.toLowerCase(), have.label.toLowerCase());
-      const score = (overlap ? 1 : 0) + alike;
-      if (score > bestScore && (overlap || alike >= 0.8)) [best, bestScore] = [have, score];
-    }
-    if (best) best.ids = inOrder([...best.ids, ...task.ids]);
-    else merged.push({ ...task, ids: inOrder(task.ids) });
-  }
-  return merged.sort((a, b) => lineNumber(a.ids[0]!) - lineNumber(b.ids[0]!));
-}
 
 /** The runs of neighbouring lines of a task, as first and last number. */
 export function runsOf(ids: readonly string[]): [string, string][] {
@@ -264,8 +236,8 @@ function better(a: Checked, b: Checked): boolean {
   return at >= 0 && x[at]! < y[at]!;
 }
 
-/** The split prompt with the split skill. An empty skill leaves the prompt, and so its version, as they are. */
-export const splitPrompt = (): string => (SPLIT_SKILL ? `${SPLIT_PROMPT}\n${SPLIT_SKILL}` : SPLIT_PROMPT);
+/** The split prompt, the split skill and the rules of the known tasks. Their bytes make the version of a split. */
+export const splitPrompt = (): string => [SPLIT_PROMPT, SPLIT_SKILL, SPLIT_KNOWN].filter(Boolean).join("\n");
 
 /** The system text of the first ask about one window. */
 export const splitWindowPrompt = (): string =>
@@ -304,7 +276,7 @@ async function correctSentences(model: Model, wrong: NonNullable<ReturnType<type
 }
 
 /** The best of up to three answers about one window. An answer that fails its checks is asked again: whole, or its sentences. */
-async function splitWindow(model: Model, lines: readonly Line[], body: string, current: () => boolean): Promise<Checked | null> {
+async function splitWindow(model: Model, lines: readonly Line[], body: string, shown: ReadonlySet<string>, current: () => boolean): Promise<Checked | null> {
   let best: Checked | undefined;
   /** The latest answer that could be read, and what it fails. */
   let latest: { reply: Record<string, unknown>; errors: CheckError[] } | undefined;
@@ -327,7 +299,7 @@ async function splitWindow(model: Model, lines: readonly Line[], body: string, c
         continue;
       }
     }
-    const checked = checkSplit(lines, reply);
+    const checked = checkSplit(lines, reply, shown);
     if (!best || better(checked, best)) best = checked;
     if (!checked.errors.length) break;
     latest = { reply, errors: checked.errors };
@@ -337,8 +309,32 @@ async function splitWindow(model: Model, lines: readonly Line[], body: string, c
   return best;
 }
 
+/** A task of an earlier part of the session. Its id in the prompt is `k` and its place in the list, counted from 1. */
+export interface KnownTask {
+  label: string;
+  workKind: string;
+  status: "done" | "ongoing";
+  /** The end of the last turn that gave it lines. */
+  lastAt: number;
+}
+
+export interface PartTask {
+  /** The index in the given list, null for a new task. */
+  known: number | null;
+  label: string;
+  /** The new lines of the task, in order. */
+  ids: string[];
+  status: string;
+  workKind: string;
+  /** A known task by its index in the given list, or a new one by its index in the answer. */
+  parent: { known: number } | { part: number } | null;
+  /** A new line of the user is in it. */
+  byUser: boolean;
+}
+
 export interface Split {
-  tasks: SplitTask[];
+  /** The tasks that got new lines, in the order of their first one. */
+  tasks: PartTask[];
   /** The checks that the kept answers still fail. */
   errors: CheckError[];
 }
@@ -349,29 +345,87 @@ export interface KeptWindows {
   put(index: number, window: Checked): void;
 }
 
+/** A known or a new task while the windows add their lines to it. */
+interface Folded {
+  known: number | null;
+  label: string;
+  status: string;
+  workKind: string;
+  lastAt: number;
+  ids: string[];
+  byUser: boolean;
+  parent?: Folded;
+}
+
+/** The known tasks that a call shows: open ones first, then the newest, each with its place in the whole list as its id. */
+function knownTasks(all: readonly Folded[]): { text: string; shown: Set<string> } {
+  const picked = all
+    .map((task, at) => ({ task, at }))
+    .sort((a, b) => Number(a.task.status === "done") - Number(b.task.status === "done") || b.task.lastAt - a.task.lastAt || b.at - a.at)
+    .slice(0, MAX_KNOWN)
+    .sort((a, b) => a.at - b.at);
+  const rows = picked.map(({ task, at }) => `[k${at + 1}] ${task.status === "done" ? "done" : "open"}: ${short(task.label, 200)} - ${short(task.workKind, 300)}`);
+  return { text: rows.length ? `<known_tasks>\n${rows.join("\n")}\n</known_tasks>\n` : "", shown: new Set(picked.map(({ at }) => `k${at + 1}`)) };
+}
+
+/** Adds the tasks of one answer to the tasks that are known so far. */
+function fold(all: Folded[], shown: ReadonlySet<string>, tasks: readonly SplitTask[], before: readonly KnownTask[], fromUser: ReadonlySet<string>, now: number): void {
+  const byId = (id: string) => (shown.has(id) ? all[Number(id.slice(1)) - 1] : undefined);
+  const labels = new Map<string, Folded>();
+  const placed: [Folded, string][] = [];
+  for (const task of tasks) {
+    if (!task.ids.length) continue;
+    let own = byId(task.continues);
+    if (!own) all.push((own = { known: null, label: task.label, status: task.status, workKind: task.workKind, lastAt: now, ids: [], byUser: false }));
+    own.ids.push(...task.ids);
+    own.byUser ||= task.ids.some((id) => fromUser.has(id));
+    // A finished task keeps its result until the user says a word about it.
+    if (own.known === null || before[own.known]!.status !== "done" || own.byUser) [own.status, own.workKind] = [task.status, task.workKind];
+    own.lastAt = now;
+    labels.set(task.label, own);
+    placed.push([own, task.parent]);
+  }
+  for (const [own, name] of placed) {
+    const parent = name ? (labels.get(name) ?? byId(name)) : undefined;
+    if (parent && parent !== own) own.parent ??= parent;
+  }
+}
+
 /**
- * The tasks of a history. An answer that fails its checks three times is kept at its best, with the codes of what it fails.
- * Null when `current` says the history is out of date.
+ * The tasks that the lines of a part add to: new ones, and known ones that the lines go on with. An answer that fails its
+ * checks three times is kept at its best, with the codes of what it fails. Null when `current` says the history is out of date.
  */
-export async function splitHistory(model: Model, lines: readonly Line[], current: () => boolean, kept?: KeptWindows): Promise<Split | null> {
+export async function splitHistory(
+  model: Model,
+  lines: readonly Line[],
+  current: () => boolean,
+  kept?: KeptWindows,
+  earlier: { known: readonly KnownTask[]; now: number } = { known: [], now: 0 },
+): Promise<Split | null> {
   const mode = lines.some((l) => l.role === "DELEGATE") ? "orchestrator" : "plain";
-  const windows: Checked[] = [];
+  const fromUser = new Set(lines.filter((l) => l.role === "USER").map((l) => l.id));
+  const all: Folded[] = earlier.known.map((task, at) => ({ ...task, known: at, ids: [], byUser: false }));
+  const errors = new Map<string, CheckError>();
   for (let start = 0; start < lines.length; start += MAX_ITEMS) {
     const index = start / MAX_ITEMS;
+    const known = knownTasks(all);
     let checked = kept?.get(index);
     if (!checked) {
       const window = lines.slice(start, start + MAX_ITEMS);
-      checked = (await splitWindow(model, window, renderHistory(window, mode), current)) ?? undefined;
+      checked = (await splitWindow(model, window, `${known.text}${renderHistory(window, mode)}`, known.shown, current)) ?? undefined;
       // An answer that arrives when the run is over is not kept.
       if (!checked || !current()) return null;
       kept?.put(index, checked);
     }
-    windows.push(checked);
+    fold(all, known.shown, checked.tasks, earlier.known, fromUser, earlier.now);
+    for (const e of checked.errors) errors.set(e.text, e);
   }
-  const tasks = mergeTasks(windows.map((w) => w.tasks));
-  const whole = checkSplit(lines, {
-    tasks: tasks.map((t) => ({ label: t.label, parent_task: t.parent, status: t.status, pattern: t.pattern, work_kind: t.workKind, segments: runsOf(t.ids).map(([a, b]) => `${a}-${b}`) })),
-  });
-  const errors = [...whole.errors, ...windows.flatMap((w) => w.errors)];
-  return { tasks: whole.tasks, errors: [...new Map(errors.map((e) => [e.text, e])).values()] };
+  const touched = all.filter((task) => task.ids.length);
+  for (const task of touched) task.ids = inOrder(task.ids);
+  touched.sort((a, b) => lineNumber(a.ids[0]!) - lineNumber(b.ids[0]!));
+  const parentOf = (p: Folded | undefined): PartTask["parent"] => (!p ? null : p.known === null ? { part: touched.indexOf(p) } : { known: p.known });
+  return {
+    tasks: touched.map(({ known, label, ids, status, workKind, parent, byUser }) => ({ known, label, ids, status, workKind, parent: parentOf(parent), byUser })),
+    errors: [...errors.values()],
+  };
 }

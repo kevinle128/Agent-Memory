@@ -15,7 +15,7 @@ export interface PacketMeta {
   lines: Record<string, string>;
   /** The item of each of those lines and its type. */
   items: Record<string, string>;
-  /** The keys of the user messages that hold the text of a skill. The user did not write them. */
+  /** The keys of the user messages that the user did not write: texts of skills and messages of agents. */
   bodies: string[];
   steps: string[];
   /** The masked places that the packet shows. */
@@ -57,15 +57,16 @@ export function readText(tool: string, result: string): string {
 const isBody = (item: SessionItem) => item.type === "user_message" && item.text.trimStart().startsWith(SKILL_BODY_PREFIX);
 
 /**
- * What a packet shows of a task: all of it when it fits. Over the limit, the request that starts it, then the load of the
- * skill and what follows. If that is still too long, the space that the request and the load leave is split in two equal
- * halves, for the first and for the last lines after the load. The request and the load are never shortened. A line is
- * shown whole or not at all, and each gap says how many lines it holds.
+ * What a packet shows of a task: all of it when it fits. Over the limit, the request that starts it (of the user, else of an
+ * agent), then the load of the skill and what follows. If that is still too long, the space that the request and the load
+ * leave is split in two equal halves, for the first and for the last lines after the load. The request and the load are never
+ * shortened. A line is shown whole or not at all, and each gap says how many lines it holds.
  */
 function cutHistory(lines: Line[], mode: "plain" | "orchestrator", loadKey: string, outside = { before: 0, after: 0 }): { history: string; kept: Line[] } {
   const load = lines.findIndex((l) => l.item.id === loadKey);
   if (load < 0) throw new NoLoadLine("the load of a skill has no history line");
-  const request = lines.findIndex((l) => l.role === "USER" && !isBody(l.item));
+  const asked = lines.findIndex((l) => l.role === "USER" && !isBody(l.item));
+  const request = asked >= 0 ? asked : lines.findIndex((l) => l.role === "AGENT");
   const fixed = [load, ...(request < 0 ? [] : [request])];
   // One rendered row for each line, between the rows of the headings.
   let next = 0;
@@ -130,7 +131,7 @@ export function packet(use: { skill: string; text: string; items: readonly Timel
     meta: {
       lines: Object.fromEntries(kept.map((l) => [l.id, l.item.id])),
       items: Object.fromEntries(kept.map((l) => [l.item.id, l.item.type])),
-      bodies: kept.filter((l) => isBody(l.item)).map((l) => l.item.id),
+      bodies: kept.filter((l) => isBody(l.item) || l.role === "AGENT").map((l) => l.item.id),
       steps: skill.steps,
       masked: text.split("[redacted]").length - 1,
     },

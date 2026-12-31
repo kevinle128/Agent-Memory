@@ -9,6 +9,9 @@ import { historyLines } from "./split.js";
 import type { SessionStatus, SkillSuggestionStore } from "./store.js";
 import { countsFor, itemsByTeam } from "./worker.js";
 
+/** A task that is not finished and got no new line for this long is shown as abandoned. */
+const ABANDONED_AFTER_MS = 3 * 24 * 60 * 60_000;
+
 /** The stores that the read routes use. Null while the feature is off: then the routes answer as if it did not exist. */
 export interface SkillReader {
   capture: DeviceCaptureStore;
@@ -32,19 +35,21 @@ export async function readSkillSuggestions(
   // The state of a run is one for all teams of the session, so it says nothing to a team that has no captured turn in it.
   const span = turns.length ? store.turnSpan(userId, sessionId, teamId) : undefined;
   let run: { status: SessionStatus; reason: string; covered: boolean } | undefined;
+  const startedAt = store.firstStartedAt();
+  const since = startedAt ?? 0;
   if (span) {
     const own = await team(teamId, userId);
     if (tasks.length) {
-      const [found] = await itemsByTeam(capture, turns, () => false, span.first, async () => own);
+      const [found] = await itemsByTeam(capture, turns, () => false, since, async () => own);
       historyLines(found?.items ?? []).forEach((line, i) => places.set(line.item.key, i + 1));
     }
     const state = store.runState(userId, sessionId, teamId)!;
     // A team learns from the state of the session only what concerns its own turns.
-    if (!turns.some((t) => countsFor(own.wasOn, span.first, t.endedAt))) run = { status: "skipped", reason: "team_off", covered: false };
-    else if (state.reason === "team_off" && !state.owed) run = { status: "done", reason: "", covered: state.covered };
+    if (!turns.some((t) => countsFor(own.wasOn, since, t.endedAt))) run = { status: "skipped", reason: "team_off", covered: false };
+    // Such a row waits only for a team that is off: the turns of this team are all read.
+    else if (state.reason === "team_off" && !state.owed) run = { status: "done", reason: "", covered: true };
     else run = state;
   }
-  const startedAt = store.firstStartedAt();
   return {
     started_at: startedAt === null ? null : new Date(startedAt).toISOString(),
     tools: [...new Set(turns.map((t) => t.tool))],
@@ -56,6 +61,8 @@ export async function readSkillSuggestions(
         task_id: task.taskId,
         label: task.label,
         work_kind: task.workKind,
+        // A task of an earlier version has no times: then the end of the newest turn of the session counts.
+        status: task.status === "done" ? "done" : Date.now() - (task.lastAt ?? span?.last ?? 0) > ABANDONED_AFTER_MS ? "abandoned" : "ongoing",
         model_calls: task.modelCalls,
         summary: task.summary,
         items: task.itemRanges.flatMap(([a, b]): [number, number][] => {

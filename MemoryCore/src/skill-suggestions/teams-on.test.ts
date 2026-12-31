@@ -1,11 +1,10 @@
 /**
- * The search takes only the work of teams that are on: a session counts for a team that was on as it began, and in it only
- * the turns that ended in an on time.
+ * The search takes only the work of teams that are on: a turn counts for its team when the team was on as the turn ended.
  */
 
 import { describe, expect, it, vi } from "vitest";
 import type { LLMRunParams } from "../core/types.js";
-import { judging, read as readSkill, skillCall } from "../skill-judge/test-support.js";
+import { judging, oneTask, read as readSkill, skillCall } from "../skill-judge/test-support.js";
 import { readSkillSuggestions, type SkillReader } from "./read.js";
 import { captureTurn, providers, running, scripted, splitByQuestion, type JevBody } from "./run-test-support.js";
 import { SkillSuggestionStore } from "./store.js";
@@ -74,21 +73,21 @@ describe("which turns count", () => {
   async function read(h: Running, wasOn = h.sw.wasOn) {
     const turns = await h.store.sessionTurns("user-a", "sess-long", T0, T0 + 100_000);
     const itemsOf = vi.spyOn(h.store, "itemsOf");
-    const teams = await itemsByTeam(h.store, turns, () => false, turns[0]!.endedAt, async (team) => ({ wasOn: wasOn(team) }));
+    const teams = await itemsByTeam(h.store, turns, () => false, T0, async (team) => ({ wasOn: wasOn(team) }));
     const asked = itemsOf.mock.calls.map(([t]) => t.turnId);
     itemsOf.mockRestore();
     return { teams: teams.map((t) => [t.teamId, said(t.items)]), asked };
   }
 
-  it.each(["team-1", "team-2"])("gives nothing of a session that began 1 ms before on, also when the first turn is of %s", async (first) => {
+  it.each(["team-1", "team-2"])("gives of a session that began 1 ms before on the turns that ended while on, also when the first turn is of %s", async (first) => {
     const h = started();
     h.sw.never("team-1");
     h.sw.on("team-1", ON);
     captureTurn(h, "t1", ["first"], { team: first, endedAt: ON - 1 });
     captureTurn(h, "t2", ["later"], { endedAt: ON + 500 });
     const found = await read(h);
-    expect(found.teams.filter(([team]) => team === "team-1")).toEqual([]);
-    expect(found.asked).not.toContain("t2");
+    expect(found.teams.filter(([team]) => team === "team-1")).toEqual([["team-1", ["later"]]]);
+    expect(found.asked.includes("t1")).toBe(first === "team-2");
   });
 
   it("counts a session that began as the team went on", async () => {
@@ -154,18 +153,31 @@ describe("the teams of a run", () => {
     expect(h.owed()).toEqual(["sess-ag1 team-1", "sess-ag1 team-2"]);
   });
 
-  it.each([["without a new turn", false], ["with a new turn after on", true]])("never calls for a session from before on, %s", async (_name, turnAfter) => {
+  it("never calls for a turn from before on, also once the team is on", async () => {
     const h = started();
     h.sw.never("team-1");
     await h.turns([[JOB, 10]]);
     await h.due();
     expect(h.state("sess-ag1")).toMatchObject({ status: "skipped", reason: "team_off" });
     h.sw.on("team-1");
-    if (turnAfter) captureTurn(h, "t-after", [OTHER], { session: "sess-ag1", endedAt: h.clock.now + 1 });
     for (let i = 0; i < 3; i++) await h.due();
     expect(h.model.calls).toEqual([]);
     expect(h.owed()).toEqual([]);
     expect(h.state("sess-ag1")).toMatchObject({ status: "skipped", reason: "team_off" });
+  });
+
+  it("splits of a session from before on the turns that ended after the team went on", async () => {
+    const h = started();
+    h.sw.never("team-1");
+    await h.turns([[JOB, 10]]);
+    await h.due();
+    h.sw.on("team-1");
+    captureTurn(h, "t-after", [OTHER], { session: "sess-ag1", endedAt: h.clock.now + 1 });
+    await h.due();
+    expect(h.model.of("split")).toHaveLength(1);
+    expect(h.model.of("split")[0]!.prompt).toContain(OTHER);
+    expect(h.model.of("split")[0]!.prompt).not.toContain(JOB);
+    expect(labels(h, "team-1")).toEqual([OTHER]);
   });
 
   it("reads the turns of both on times of a session that began while on, and not those between", async () => {
@@ -401,7 +413,7 @@ describe("a team that goes off during a run", () => {
     expect(model.of("split")).toHaveLength(1);
     h.sw.on("team-1");
     await h.worker.runDue();
-    expect(model.of("split").map((c) => parts.findIndex((part) => c.prompt.includes(part)))).toEqual([0, 1, 2]);
+    expect(model.of("split").map((c) => parts.findIndex((part) => c.prompt.includes(`USER: ${part}`)))).toEqual([0, 1, 2]);
     expect(labels(h, "team-1", "sess-long")).toEqual(parts);
   });
 });
@@ -615,10 +627,7 @@ describe("the skill uses of a session", () => {
   /** One task for the whole history, so that each later turn of the stream joins it. */
   async function counted() {
     const h = judging();
-    h.split.answer = (body) => {
-      const ids = [...body.matchAll(/^\[(t\d+)\]/gm)].map((m) => m[1]);
-      return JSON.stringify({ tasks: [{ label: "all", segments: [`${ids[0]}-${ids.at(-1)}`], parent_task: "", status: "ongoing", pattern: "execution", work_kind: "work" }] });
-    };
+    h.split.answer = oneTask;
     // Off twice: between the turns of the tests, and again long after them.
     h.team.wasOn = (time) => (time < T0 + 1000 || time >= T0 + 2000) && (time < T0 + 5000 || time >= T0 + 6000);
     await h.turn("write the notes", [skillCall("c1", "notes")], { endedAt: T0 + 100 });
@@ -650,7 +659,7 @@ describe("the skill uses of a session", () => {
     expect(asked(h)[0]).not.toContain("work while off");
   });
 
-  it("asks no use of an owed team whose content changed before its new split, and judges the others", async () => {
+  it("judges a use of an owed team as its task is stored now, before the new split of the team", async () => {
     const h = judging();
     h.team.ids.add("team-2");
     await h.turn("write the notes", [skillCall("c1", "notes")], { task: "team-2/b" });
@@ -667,7 +676,7 @@ describe("the skill uses of a session", () => {
 
     await h.pass();
     expect(h.live().map((r) => [r.item_key, r.status, r.reason])).toEqual([
-      [h.loadKey("c1", "team-2"), "waiting", "task_changed"],
+      [h.loadKey("c1", "team-2"), "judged", ""],
       [h.loadKey("c2", "team-2"), "judged", ""],
       [h.loadKey("c3"), "judged", ""],
     ]);
@@ -700,14 +709,14 @@ describe("the skill uses of a session", () => {
       expect(asked(h)).toHaveLength(2);
     });
 
-  it("gives a session that does not count no use", async () => {
+  it("gives a use only to a load of a turn that ended while the team was on", async () => {
     const h = judging();
     h.team.wasOn = (time) => time >= T0 + 1000;
     await h.turn("write the notes", [skillCall("c1", "notes")], { endedAt: T0 + 100 });
     await h.turn("work after on", [skillCall("c2", "pages")], { at: T0 + 2000, endedAt: T0 + 2100 });
     await h.due();
-    expect(h.uses()).toEqual([]);
-    expect(h.model.calls).toEqual([]);
+    expect(h.uses().map((r) => r.item_key)).toEqual([h.loadKey("c2")]);
+    expect(h.model.calls.map((c) => c.prompt).join()).not.toContain("write the notes");
   });
 });
 
@@ -785,7 +794,7 @@ describe("one person of a team", () => {
     }
   });
 
-  it("never analyses a session of theirs that began before they were on, also with new turns", async () => {
+  it("analyses of a session of theirs from before they were on only the turns that ended after", async () => {
     const h = started();
     h.sw.never(B);
     h.sw.on(B, T0 + 1000);
@@ -796,8 +805,8 @@ describe("one person of a team", () => {
     await h.due();
     const prompts = h.model.calls.map((c) => c.prompt).join();
     expect(prompts).toContain(NOTES);
+    expect(prompts).toContain(OTHER);
     expect(prompts).not.toContain(JOB);
-    expect(prompts).not.toContain(OTHER);
   });
 
   it("keeps their results readable after they are taken out, and says team_off for a session from a time they were not on", async () => {

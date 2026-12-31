@@ -123,6 +123,8 @@ function stepText(task: SkillTask, step: SkillStep, t: Translate): string {
 function outcome(task: SkillTask, t: Translate): [string, Tone] {
   const last = task.steps[task.steps.length - 1];
   if (task.steps.some((s) => s.status === 'failed')) return [t('sessionHistory.tag.failed'), 'bad'];
+  if (task.status === 'abandoned') return [t('sessionHistory.task.tag.abandoned'), ''];
+  if (task.status === 'ongoing') return [t('sessionHistory.task.tag.inProgress'), 'wait'];
   if (!last || task.steps.some((s) => s.status === 'waiting') || (last.status === 'passed' && last.step < 7)) {
     return [t('sessionHistory.task.tag.inProgress'), 'wait'];
   }
@@ -168,7 +170,7 @@ export function taskResults(skills: SkillSuggestions, t: Translate): ResultItem[
 function noTaskNote(skills: SkillSuggestions, firstTs: string | undefined, t: Translate): string {
   const { run, started_at: startedAt } = skills;
   const older = !!startedAt && !!firstTs && Date.parse(firstTs) < Date.parse(startedAt);
-  if (run?.reason === 'before_start' || (older && run?.status !== 'done')) {
+  if (run?.reason === 'before_start' || (older && !run)) {
     return t('sessionHistory.task.none.before', { date: startedAt ? formatSaigon(Date.parse(startedAt)) : '—' });
   }
   if (!skills.tools.length) return t('sessionHistory.task.none.notCaptured');
@@ -183,8 +185,9 @@ function noTaskNote(skills: SkillSuggestions, firstTs: string | undefined, t: Tr
 /** The tasks shown are from an earlier split: says what the newer one does, and from when the shown one is. */
 function earlierSplitNote(skills: SkillSuggestions, t: Translate): string {
   const { run, tasks } = skills;
-  const at = tasks[0]?.steps.find((s) => s.step === 1)?.at;
-  const time = at ? formatSaigon(Date.parse(at)) : '—';
+  // Each part of a running session is split at its own time.
+  const times = tasks.flatMap((task) => task.steps.filter((s) => s.step === 1).map((s) => Date.parse(s.at)));
+  const time = times.length ? formatSaigon(Math.max(...times)) : '—';
   if (run?.status === 'failed') return t('sessionHistory.task.earlier.failed', { code: run.reason || '—', time });
   let why = '';
   if (run?.reason === 'team_off') why = t('sessionHistory.task.earlier.teamOff');

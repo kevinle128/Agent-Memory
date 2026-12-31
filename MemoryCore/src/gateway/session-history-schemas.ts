@@ -126,6 +126,8 @@ export interface SessionSkillTask {
   task_id: string;
   label: string;
   work_kind: string;
+  /** "abandoned": not finished, and no new line for 3 days. */
+  status: "done" | "ongoing" | "abandoned";
   /** Null until the size step ran. */
   model_calls: number | null;
   summary: string | null;

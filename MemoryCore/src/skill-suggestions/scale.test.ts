@@ -133,8 +133,9 @@ describe("on a capture database of realistic size", () => {
     for (const sql of captureReads) expect(r.sql.get(sql)!.ms / r.sql.get(sql)!.runs).toBeLessThan(QUERY_TIMEOUT_MS);
   });
 
-  it("skips an old session after one look at its earlier turns", async () => {
-    store.onTurnsChanged!([{ userId: "heavy", sessionId: "old-799", agentKey: "ag-old-799", endedAt: START + 5000 }]);
+  it("skips an old session that is told of an old turn", async () => {
+    const { at } = store.connection().prepare("SELECT MAX(ended_at) AS at FROM device_capture_turns WHERE session_id = 'old-799'").get() as { at: number };
+    store.onTurnsChanged!([{ userId: "heavy", sessionId: "old-799", agentKey: "ag-old-799", endedAt: at }]);
     clock.now = START + 8 * 3_600_000;
     const r = await recorded(() => worker!.runDue());
     report("one pass over one old session", r.ms, r.sql);
@@ -220,7 +221,7 @@ describe("on a capture database of realistic size", () => {
     const running = () => db.exec("UPDATE skill_suggestion_sessions SET status = 'running' WHERE user_id = 'heavy' AND session_id = 'new'");
     running();
     const r = await recorded(() => {
-      own.openWork(session, "team-1", "digest", "prompt", false);
+      own.openWork(session, "team-1", "digest", "prompt");
       own.keepWindow(session, "team-1", "prompt", 0, { tasks: [], errors: [], covered: 0 });
       own.noteFault(session, "team-1", "model_timeout provider=openai step=split", 1);
       own.stopProvider("model", "split", "model_timeout provider=openai step=split", 1, 2);
@@ -234,8 +235,10 @@ describe("on a capture database of realistic size", () => {
       own.recover(3, 1);
     });
     report("unfinished work, faults, stops and a changed model", r.ms, r.sql);
-    // The restart walks the state rows once, as it did before, and the other left-out statement is the setup of this test.
-    const isRead = (s: string) => /^\s*(SELECT|INSERT|UPDATE|DELETE)/i.test(s) && !s.includes("'core_stopped'") && !s.includes("SET status = 'running' WHERE user_id");
+    // The restart walks the state rows: once for the runs whose new turn needs a larger part, once for all others. The last
+    // left-out statement is the setup of this test.
+    const isRead = (s: string) => /^\s*(SELECT|INSERT|UPDATE|DELETE)/i.test(s) && !s.includes("status = 'running' AND tries + 1 >= ?") && !s.includes("'core_stopped'")
+      && !s.includes("SET status = 'running' WHERE user_id");
     const steps = [...r.sql.keys()].filter(isRead).flatMap(plan);
     // The index of failed sessions holds only those, so to walk it is to read what is wanted.
     for (const step of steps.filter((s) => /^SCAN/.test(s))) expect(step).toContain("skill_suggestion_sessions_failed");
