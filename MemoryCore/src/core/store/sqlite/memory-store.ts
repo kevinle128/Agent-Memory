@@ -2793,8 +2793,9 @@ export class VectorStore implements IMemoryStore {
   }
 
   /**
-   * See `IMemoryStore.listL0SessionsWaiting`. A read for each session key and one for its first unread message: a read
-   * of all keys or a `GROUP BY` over the recording time holds the thread much longer.
+   * See `IMemoryStore.listL0SessionsWaiting`. Pages by row number because a session can be long and its messages can be large.
+   * The pause goes by time because the cost depends on what is in memory. The list is not a snapshot, and the caller checks
+   * again before a start.
    */
   async listL0SessionsWaiting(cursorOf: (sessionKey: string) => number): Promise<L0WaitingSession[]> {
     if (this.degraded) throw new Error(`${TAG} listL0SessionsWaiting refused: store is degraded`);
@@ -2804,20 +2805,41 @@ export class VectorStore implements IMemoryStore {
     const nextKey = this.db.prepare(`${key} WHERE session_key > ? ORDER BY session_key LIMIT 1`);
     type Key = { session_key: string } | undefined;
     const waiting: Array<{ recordedAt: string; session: L0WaitingSession }> = [];
+    // Time bounds the synchronous SQLite reads, because session read costs vary with the data on disk.
+    let pausedAt = performance.now();
+    const pageSize = 20;
+    const page = this.db.prepare(`
+      SELECT rowid, team_id, agent_id, recorded_at
+      FROM l0_conversations
+      WHERE session_key = ? AND rowid > ?
+      ORDER BY rowid
+      LIMIT ${pageSize}
+    `);
     let next = firstKey.get() as Key;
-    for (let index = 0; next; index++, next = nextKey.get(next.session_key) as Key) {
+    for (; next; next = nextKey.get(next.session_key) as Key) {
       const sessionKey = next.session_key;
-      // Give other work a turn: each read holds the thread.
-      if (index > 0 && index % 100 === 0) await new Promise((resolve) => setImmediate(resolve));
       const cursor = cursorOf(sessionKey);
-      // The same comparison and order as the read of an L1 run.
-      const row = (cursor > 0
-        ? this.stmtL0QueryAfter.get(sessionKey, new Date(cursor).toISOString(), 1)
-        : this.stmtL0QueryAll.get(sessionKey, 1)) as { team_id: string; agent_id: string; recorded_at: string } | undefined;
-      if (row) {
+      const after = cursor > 0 ? new Date(cursor).toISOString() : undefined;
+      let at = 0;
+      let first: { rowid: number; team_id: string; agent_id: string; recorded_at: string } | undefined;
+      for (;;) {
+        const rows = page.all(sessionKey, at) as Array<{ rowid: number; team_id: string; agent_id: string; recorded_at: string }>;
+        for (const row of rows) {
+          if (after !== undefined && row.recorded_at <= after) continue;
+          if (!first || row.recorded_at < first.recorded_at) first = row;
+        }
+        if (rows.length === 0) break;
+        at = rows.at(-1)!.rowid;
+        if (performance.now() - pausedAt >= 50) {
+          await new Promise((resolve) => setImmediate(resolve));
+          pausedAt = performance.now();
+        }
+        if (rows.length < pageSize) break;
+      }
+      if (first) {
         waiting.push({
-          recordedAt: row.recorded_at,
-          session: { sessionKey, teamId: row.team_id || undefined, agentId: row.agent_id || "" },
+          recordedAt: first.recorded_at,
+          session: { sessionKey, teamId: first.team_id || undefined, agentId: first.agent_id || "" },
         });
       }
     }
