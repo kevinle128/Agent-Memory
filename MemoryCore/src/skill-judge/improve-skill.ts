@@ -92,8 +92,10 @@ export function improveSkill(deps: SkillImproveDeps): (row: ImproveRow, runtime:
           const span = search.turnSpan(row.userId, use.sessionId, row.teamId);
           let items: SessionItem[] = [];
           if (span) {
-            const first = capture.firstSessionTurnEnd(row.userId, use.sessionId, span.first) ?? span.first;
-            const turns = capture.sessionTurns(row.userId, use.sessionId, first, span.last).filter((t) => t.teamId === row.teamId);
+            const first = (await capture.firstSessionTurnEndAsync(row.userId, use.sessionId, span.first)) ?? span.first;
+            if (!current()) return new Map();
+            const turns = (await capture.sessionTurns(row.userId, use.sessionId, first, span.last)).filter((t) => t.teamId === row.teamId);
+            if (!current()) return new Map();
             items = (await itemsByTeam(capture, turns, () => !current(), first, async () => team))[0]?.items ?? [];
           }
           texts.set(use.sessionId, (of = new Map(historyLines(items.map((i) => ({ ...i, id: i.key }) as SessionItem)).map((l) => [l.item.id, l.text]))));
@@ -150,6 +152,7 @@ export function improveSkill(deps: SkillImproveDeps): (row: ImproveRow, runtime:
     const read = evidenceReader(search, row, team, current);
     // Before the choice only the corrections are read: whether one has a text decides what can start a call.
     const evidence = await read(rows.details(bad.filter((u) => u.correction !== null).map((u) => u.id)));
+    if (!current()) return undefined;
 
     // After a rejection, and until a call was made since, one correction is not enough: 3 sessions that no call saw.
     if (rejected && !calls.some((c) => c.at > since && ofThisText(c))) {
@@ -165,6 +168,7 @@ export function improveSkill(deps: SkillImproveDeps): (row: ImproveRow, runtime:
       .sort((a, b) => b.rate - a.rate || Number(b.corrected) - Number(a.corrected) || Math.max(...b.of.map((u) => u.judgedAt)) - Math.max(...a.of.map((u) => u.judgedAt)))[0];
     if (!chosen) return { end: "not_yet" } as Ended;
     await read(rows.details(chosen.of.map((u) => u.id)));
+    if (!current()) return undefined;
 
     // A use that the user corrected is no good use.
     const good = mine.filter((u) => u.follow === "full" && u.correction === null).sort((a, b) => b.judgedAt - a.judgedAt).slice(0, GOOD_USES);

@@ -72,7 +72,7 @@ describe("which turns count", () => {
 
   /** The items of the teams of a session whose turns are stored as captured, read as the search reads them. */
   async function read(h: Running, wasOn = h.sw.wasOn) {
-    const turns = h.store.sessionTurns("user-a", "sess-long", T0, T0 + 100_000);
+    const turns = await h.store.sessionTurns("user-a", "sess-long", T0, T0 + 100_000);
     const itemsOf = vi.spyOn(h.store, "itemsOf");
     const teams = await itemsByTeam(h.store, turns, () => false, turns[0]!.endedAt, async (team) => ({ wasOn: wasOn(team) }));
     const asked = itemsOf.mock.calls.map(([t]) => t.turnId);

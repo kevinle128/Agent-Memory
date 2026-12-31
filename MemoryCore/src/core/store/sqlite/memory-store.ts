@@ -2793,8 +2793,9 @@ export class VectorStore implements IMemoryStore {
   }
 
   /**
-   * See `IMemoryStore.listL0SessionsWaiting`. A read for each session key and one for its first unread message: a read
-   * of all keys or a `GROUP BY` over the recording time holds the thread much longer.
+   * See `IMemoryStore.listL0SessionsWaiting`. Pages by row number because a session can be long and its messages can be large.
+   * The pause goes by time because the cost depends on what is in memory. The list is not a snapshot, and the caller checks
+   * again before a start.
    */
   async listL0SessionsWaiting(cursorOf: (sessionKey: string) => number): Promise<L0WaitingSession[]> {
     if (this.degraded) throw new Error(`${TAG} listL0SessionsWaiting refused: store is degraded`);
@@ -2809,23 +2810,24 @@ export class VectorStore implements IMemoryStore {
     const pageSize = 20;
     const page = this.db.prepare(`
       SELECT rowid, team_id, agent_id, recorded_at
-      FROM l0_conversations
+      FROM l0_conversations INDEXED BY idx_l0_session
       WHERE session_key = ? AND rowid > ?
       ORDER BY rowid
       LIMIT ${pageSize}
     `);
     let next = firstKey.get() as Key;
-    for (let index = 0; next; index++, next = nextKey.get(next.session_key) as Key) {
+    for (; next; next = nextKey.get(next.session_key) as Key) {
       const sessionKey = next.session_key;
       const cursor = cursorOf(sessionKey);
       const after = cursor > 0 ? new Date(cursor).toISOString() : undefined;
       let at = 0;
-      let first: { rowid: number; team_id: string; agent_id: string; recorded_at: string } | undefined;
+      let first: { rowid: number; team_id: string; agent_id: string; recorded_at: string | null } | undefined;
       for (;;) {
-        const rows = page.all(sessionKey, at) as Array<{ rowid: number; team_id: string; agent_id: string; recorded_at: string }>;
+        const rows = page.all(sessionKey, at) as Array<{ rowid: number; team_id: string; agent_id: string; recorded_at: string | null }>;
         for (const row of rows) {
-          if (after !== undefined && row.recorded_at <= after) continue;
-          if (!first || row.recorded_at < first.recorded_at || (row.recorded_at === first.recorded_at && row.rowid < first.rowid)) first = row;
+          const time = row.recorded_at ?? "";
+          if (after !== undefined && time <= after) continue;
+          if (!first || time < (first.recorded_at ?? "")) first = row;
         }
         if (rows.length === 0) break;
         at = rows.at(-1)!.rowid;
@@ -2837,7 +2839,7 @@ export class VectorStore implements IMemoryStore {
       }
       if (first) {
         waiting.push({
-          recordedAt: first.recorded_at,
+          recordedAt: first.recorded_at ?? "",
           session: { sessionKey, teamId: first.team_id || undefined, agentId: first.agent_id || "" },
         });
       }

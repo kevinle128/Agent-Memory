@@ -1,5 +1,5 @@
 /** What the judge stores for a use, when it calls, and when a use waits. */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { DEFAULT_LLM_CALL_LOG_CONFIG, keepModelCall, modelCallsWritten } from "../core/report/llm-call-recorder.js";
 import type { ModelCallRecord } from "../core/report/llm-call-types.js";
 import { skillJudge, type SkillJudgeDeps } from "./judge.js";
@@ -20,6 +20,29 @@ function held(answer: Answering) {
 }
 
 describe("a judged use", () => {
+  it("waits for a new split when a turn arrives between the session reads", async () => {
+    const h = judging();
+    await oneUse(h);
+    h.store.connection().prepare("UPDATE skill_use_judgements SET digest = 'stale'").run();
+    vi.spyOn(h.store, "firstSessionTurnEndAsync").mockImplementation(async (_user, _session, before) => {
+      queueMicrotask(() => h.store.connection().prepare("UPDATE skill_suggestion_sessions SET covered_turn_end = NULL, status = 'waiting'").run());
+      return before;
+    });
+    await h.pass(0);
+    expect(h.rows()).toEqual([expect.objectContaining({ status: "waiting", reason: "task_changed", asked_at: null })]);
+  });
+
+  it("leaves the use waiting without a write when Core stops between the session reads", async () => {
+    const h = judging();
+    await oneUse(h);
+    vi.spyOn(h.store, "firstSessionTurnEndAsync").mockImplementation(async (_user, _session, before) => {
+      queueMicrotask(() => h.judge.stop());
+      return before;
+    });
+    await h.pass(0);
+    expect(h.rows()).toEqual([expect.objectContaining({ status: "waiting", asked_at: null, goal: null, reason: "" })]);
+  });
+
   it("holds the answer, the model and the prompt that gave it", async () => {
     const h = judging();
     h.source.answering = (r) =>

@@ -2158,7 +2158,8 @@ export class DeviceCaptureStore {
   }
 
   /**
-   * The rows that `list` names, in its order. `list` gives for each row `src`, the database that holds it (a fixed text of the
+   * The rows that `list` names, in its order. The list itself is one query, so it holds the event loop and grows with the number of rows.
+   * `list` gives for each row `src`, the database that holds it (a fixed text of the
    * statement, never a value from outside), `seq` and the stored size. The bodies are then read by `readRows`, and other work
    * of the process runs between steps. A listed row that is gone means a turn was deleted meanwhile: the read begins again,
    * so a part of a turn is never returned.
@@ -2431,12 +2432,40 @@ export class DeviceCaptureStore {
   }
 
   /**
-   * The complete turns of one session in a time range, oldest first. The team of a session is not known before this read, so
-   * the index on (user, end time) bounds it and not the one that starts with (user, team).
+   * The team of a session is unknown before this read, so the user/end-time index bounds each window.
+   * One query over all turns of a person waits for the disk and holds the event loop; a window has at most 512 turns of a file, and turns with the same end time stay together.
    */
-  sessionTurns(userId: string, sessionId: string, from: number, to: number): TurnRecord[] {
-    const q = this.turnSelect("user_id = ? AND ended_at >= ? AND ended_at <= ? AND session_id = ? AND complete = 1", [userId, from, to, sessionId], { index: "device_capture_turns_user_ended" });
-    return (this.db.prepare(`${q.sql} ORDER BY ended_at, stream_id, end_seq`).all(...q.args) as Record<string, unknown>[]).map((r) => this.turnOf(r));
+  private async *sessionTurnWindows(userId: string, from: number, to: number): AsyncGenerator<{ from: number; to: number }, void, void> {
+    if (from > to) return;
+    const boundary = this.files().map((src) => this.db.prepare(`SELECT ended_at FROM ${src}.device_capture_turns INDEXED BY device_capture_turns_user_ended WHERE user_id = ? AND ended_at >= ? AND ended_at <= ? ORDER BY ended_at LIMIT 1 OFFSET 511`));
+    let next = from;
+    let pausedAt = performance.now();
+    while (next <= to) {
+      const ends = boundary.map((statement) => Number((statement.get(userId, next, to) as { ended_at: number } | undefined)?.ended_at ?? to));
+      const windowTo = Math.min(to, ...ends);
+      yield { from: next, to: windowTo };
+      if (performance.now() - pausedAt >= READ_STEP_MS) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        pausedAt = performance.now();
+      }
+      next = windowTo + 1;
+    }
+  }
+
+  async sessionTurns(userId: string, sessionId: string, from: number, to: number): Promise<TurnRecord[]> {
+    if (from > to) return [];
+    const q = this.turnSelect(
+      "user_id = ? AND ended_at >= ? AND ended_at <= ? AND session_id = ? AND complete = 1",
+      [userId, from, to, sessionId],
+      { index: "device_capture_turns_user_ended" },
+    );
+    const read = this.db.prepare(`${q.sql} ORDER BY ended_at, stream_id, end_seq`);
+    const turns: TurnRecord[] = [];
+    for await (const window of this.sessionTurnWindows(userId, from, to)) {
+      const args = this.files().flatMap(() => [userId, window.from, window.to, sessionId]);
+      turns.push(...(read.all(...args) as Record<string, unknown>[]).map((r) => this.turnOf(r)));
+    }
+    return turns;
   }
 
   /** The complete turns of one session that belong to one team, oldest first. The index on (user, team, end time) bounds it. */
@@ -2453,6 +2482,24 @@ export class DeviceCaptureStore {
     const q = this.turnSelect("user_id = ? AND ended_at < ? AND session_id = ?", [userId, before, sessionId], { columns: "ended_at", index: "device_capture_turns_user_ended" });
     const r = this.db.prepare(`${q.sql} ORDER BY ended_at LIMIT 1`).get(...q.args) as { ended_at: number } | undefined;
     return r ? Number(r.ended_at) : null;
+  }
+
+  async firstSessionTurnEndAsync(userId: string, sessionId: string, before: number): Promise<number | null> {
+    const from = Number.MIN_SAFE_INTEGER;
+    const to = before - 1;
+    if (from > to) return null;
+    const q = this.turnSelect(
+      "user_id = ? AND ended_at >= ? AND ended_at <= ? AND session_id = ?",
+      [userId, from, to, sessionId],
+      { columns: "ended_at", index: "device_capture_turns_user_ended" },
+    );
+    const read = this.db.prepare(`${q.sql} ORDER BY ended_at LIMIT 1`);
+    for await (const window of this.sessionTurnWindows(userId, from, to)) {
+      const args = this.files().flatMap(() => [userId, window.from, window.to, sessionId]);
+      const row = read.get(...args) as { ended_at: number } | undefined;
+      if (row) return Number(row.ended_at);
+    }
+    return null;
   }
 
   /** The items of a turn in order. */

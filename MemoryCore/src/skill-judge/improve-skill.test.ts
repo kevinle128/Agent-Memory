@@ -132,7 +132,7 @@ async function authoring(o: { name?: string; body?: string; content?: string; mo
     await h.due();
     const row = db().prepare("SELECT id, user_id, session_id, turn_id, device_id, stream_id FROM skill_use_judgements WHERE turn_id = ? AND replaced_at IS NULL").get(`t-${n}`) as Row | undefined;
     if (!row) return 0;
-    const turn = h.store.sessionTurns(who.userId, `sess-${agent}`, 0, Number.MAX_SAFE_INTEGER).find((t) => t.turnId === `t-${n}`)!;
+    const turn = (await h.store.sessionTurns(who.userId, `sess-${agent}`, 0, Number.MAX_SAFE_INTEGER)).find((t) => t.turnId === `t-${n}`)!;
     const items = h.store.itemsOf(turn);
     const key = (type: string) => `${turn.deviceId}/${turn.streamId}/${items.find((i) => i.type === type)!.id}`;
     const cited = { key: key("tool_call"), deviceId: turn.deviceId, streamId: turn.streamId, turnId: turn.turnId };
@@ -165,6 +165,31 @@ async function authoring(o: { name?: string; body?: string; content?: string; mo
 }
 
 describe("when the step calls", () => {
+  it("keeps the split range when a turn arrives between the session reads", async () => {
+    const a = await authoring();
+    for (let i = 0; i < 3; i++) await a.use({ problem: BUILD });
+    new ImproveStore(a.db()).takeOver(a.clock.now);
+    vi.spyOn(a.store, "firstSessionTurnEndAsync").mockImplementation(async (_user, _session, before) => {
+      queueMicrotask(() => a.store.onTurnsChanged?.([{ userId: "user-a", sessionId: "sess-ag1", agentKey: "ag1", endedAt: T0 + 100_000 }], a.clock.now));
+      return before;
+    });
+    await a.pass();
+    expect(a.calls()).toHaveLength(1);
+    expect(a.rows()[0]).toMatchObject({ status: "done" });
+  });
+
+  it("leaves the improvement row unchanged when Core stops between the session reads", async () => {
+    const a = await authoring();
+    for (let i = 0; i < 3; i++) await a.use({ problem: BUILD });
+    new ImproveStore(a.db()).takeOver(a.clock.now);
+    vi.spyOn(a.store, "firstSessionTurnEndAsync").mockImplementation(async (_user, _session, before) => {
+      queueMicrotask(() => a.worker.stop());
+      return before;
+    });
+    await a.pass();
+    expect(a.rows()[0]).toMatchObject({ status: "waiting", asked_at: null, reason: "", uses: null, proposal_id: null });
+  });
+
   it("waits for the third session with the same problem", async () => {
     const a = await authoring();
     await a.sessions(2);

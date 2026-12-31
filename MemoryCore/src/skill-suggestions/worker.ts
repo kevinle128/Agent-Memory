@@ -151,11 +151,13 @@ export class SkillSuggestionWorker {
     const { capture, now } = this.o;
     try {
       // The state row knows only the turns that completed while the feature was on, so the session's real first turn is looked up.
-      const first = capture.firstSessionTurnEnd(row.userId, row.sessionId, row.firstTurnEnd) ?? row.firstTurnEnd;
+      const first = (await capture.firstSessionTurnEndAsync(row.userId, row.sessionId, row.firstTurnEnd)) ?? row.firstTurnEnd;
+      if (this.stopped || !this.store.isRunning(row)) return;
       this.store.noteBegan(row, first);
       // Only new sessions: one whose first turn ended before the start gets no run.
       if (first < this.startedAt) return this.store.skip(row, "before_start");
-      const turns = capture.sessionTurns(row.userId, row.sessionId, first, row.lastTurnEnd);
+      const turns = await capture.sessionTurns(row.userId, row.sessionId, first, row.lastTurnEnd);
+      if (this.stopped || !this.store.isRunning(row)) return;
       // A turn with a team waits until its history is written; a turn without a team never gets one, so it does not wait.
       if (turns.some((t) => !t.resolved || (t.teamId && !t.l0Done))) return this.store.defer(row, now() + HISTORY_WAIT_MS);
       if (!turns.some((t) => t.teamId)) return this.store.skip(row, "no_team");
