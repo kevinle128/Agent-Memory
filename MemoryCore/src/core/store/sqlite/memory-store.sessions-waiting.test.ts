@@ -142,6 +142,44 @@ describe("listL0SessionsWaiting", () => {
     expect(list.map((s) => s.sessionKey)).toEqual(["long", "other"]);
   });
 
+  it("pauses repeatedly while reading pages", async () => {
+    for (let i = 0; i < 1_000; i++) put("long", 1_000 + i);
+    let clock = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => clock);
+    const db = store.getRawDb();
+    const prepare = db.prepare.bind(db);
+    let readsInRound = 0;
+    const readsPerRound: number[] = [];
+    let finished = false;
+    const countRound = () => {
+      readsPerRound.push(readsInRound);
+      readsInRound = 0;
+      if (!finished) setImmediate(countRound);
+    };
+    setImmediate(countRound);
+    db.prepare = ((sql: string) => {
+      const statement = prepare(sql);
+      if (sql.includes("rowid > ?")) {
+        const all = statement.all.bind(statement);
+        statement.all = ((...args: never[]) => {
+          readsInRound += 1;
+          clock += 20;
+          return all(...args);
+        }) as typeof statement.all;
+      }
+      return statement;
+    }) as typeof db.prepare;
+
+    const list = await store.listL0SessionsWaiting(unread);
+    finished = true;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    expect(Math.max(...readsPerRound)).toBeLessThanOrEqual(3);
+    expect(readsPerRound.length).toBeGreaterThan(2);
+    expect(readsPerRound.reduce((sum, reads) => sum + reads, 0)).toBe(51);
+    expect(list).toHaveLength(1);
+  });
+
   it("keeps the present list and first unread message", async () => {
     for (let i = 0; i < 25; i++) put("paged", 5_000 - i);
     put("paged", 1_000);
@@ -161,6 +199,52 @@ describe("listL0SessionsWaiting", () => {
 
     expect(await store.listL0SessionsWaiting((key) => cursors[key] ?? 0)).toEqual(expected);
     expect(expected).toHaveLength(4);
+  });
+
+  it("leaves a message without a recording time out after a cursor", async () => {
+    put("nullable", 1_000);
+    store.getRawDb().prepare("UPDATE l0_conversations SET recorded_at = NULL WHERE record_id = ?").run("nullable-1000");
+
+    expect(await store.listL0SessionsWaiting(() => 500)).toEqual([]);
+    expect(await store.listL0SessionsWaiting(unread)).toEqual([
+      { sessionKey: "nullable", teamId: "team-a", agentId: "agent-a" },
+    ]);
+  });
+
+  it("continues when a session changes between pages", async () => {
+    for (let i = 0; i < 20; i++) putAs(`target-first-${i}`, "target", 2_000 + i);
+    putAs("target-unread", "target", 1_000);
+    for (let i = 0; i < 19; i++) putAs(`target-later-${i}`, "target", 3_000 + i);
+    put("other", 10_000);
+    let clock = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => clock);
+    const db = store.getRawDb();
+    const prepare = db.prepare.bind(db);
+    let changed = false;
+    db.prepare = ((sql: string) => {
+      const statement = prepare(sql);
+      if (sql.includes("rowid > ?")) {
+        const all = statement.all.bind(statement);
+        statement.all = ((...args: never[]) => {
+          const rows = all(...args) as Array<{ rowid: number }>;
+          if (!changed && rows.length === 20) {
+            changed = true;
+            const firstUnread = db.prepare("SELECT rowid FROM l0_conversations WHERE session_key = ? AND recorded_at = ?").get("target", new Date(1_000).toISOString()) as { rowid: number };
+            db.prepare("DELETE FROM l0_conversations WHERE rowid = ?").run(firstUnread.rowid);
+            putAs("target-arrived", "target", 500, "team-new", "agent-new");
+            clock = 60;
+          }
+          return rows;
+        }) as typeof statement.all;
+      }
+      return statement;
+    }) as typeof db.prepare;
+
+    const list = await store.listL0SessionsWaiting(unread);
+
+    expect(changed).toBe(true);
+    expect(list.map((s) => s.sessionKey)).toEqual(["target", "other"]);
+    expect(list[0]).toEqual({ sessionKey: "target", teamId: "team-new", agentId: "agent-new" });
   });
 
   it("throws when a read fails", async () => {
