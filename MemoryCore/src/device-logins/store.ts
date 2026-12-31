@@ -73,6 +73,12 @@ export interface DeviceKeyRecord {
 
 const nodeRequire = createRequire(import.meta.url);
 
+/**
+ * The refusal row `r` is about a token that the account no longer has. `v` is the account's row of the login
+ * versions. False for a row with no login version, and while the account has no version row.
+ */
+const TOKEN_REPLACED = "COALESCE(r.login_version < v.token_version, 0)";
+
 export class DeviceLoginStore {
   private db!: DatabaseSync;
   /** The pool accounts the logins come from. Set by `init`. */
@@ -135,12 +141,16 @@ export class DeviceLoginStore {
         tool TEXT NOT NULL,
         account_id TEXT NOT NULL,
         until_at INTEGER NOT NULL,
+        login_version INTEGER,
         PRIMARY KEY (device_id, tool, account_id)
       );
     `);
     // A table made before manual choices were kept has no `manual` column; every row there was an automatic choice.
     const assignmentColumns = this.db.prepare("PRAGMA table_info(device_login_assignments)").all().map((c) => String(c.name));
     if (!assignmentColumns.includes("manual")) this.db.exec("ALTER TABLE device_login_assignments ADD COLUMN manual INTEGER NOT NULL DEFAULT 0");
+    // An older table has no `login_version`. Its rows stay NULL: why they were made is unknown, so only time or an admin ends them.
+    const refusalColumns = this.db.prepare("PRAGMA table_info(device_login_refusals)").all().map((c) => String(c.name));
+    if (!refusalColumns.includes("login_version")) this.db.exec("ALTER TABLE device_login_refusals ADD COLUMN login_version INTEGER");
     this.pool = new PoolAccounts(this.db);
     this.pool.init();
   }
@@ -372,22 +382,41 @@ export class DeviceLoginStore {
   }
 
   // ---- refusals: an account the provider refused for one device ----
+  // `login_version` is the login that got a 401: such a refusal also ends when the account has a newer token.
+  // It is NULL when the refusal does not depend on a token. That is the stronger refusal: a later 401 report keeps it.
 
   /** Keeps the account away from this device (every automatic choice) until `untilMs`. Other devices are not touched. */
-  addRefusal(deviceId: string, tool: DeviceLoginProvider, accountId: string, untilMs: number, nowMs: number): void {
-    this.db.prepare("DELETE FROM device_login_refusals WHERE until_at <= ?").run(nowMs);
+  addRefusal(deviceId: string, tool: DeviceLoginProvider, accountId: string, untilMs: number, nowMs: number, loginVersion: number | null = null): void {
+    // An ended 401 refusal stays for the sweep, which gives the device an account back.
+    this.db.prepare("DELETE FROM device_login_refusals WHERE until_at <= ? AND login_version IS NULL").run(nowMs);
     this.db.prepare(
-      `INSERT INTO device_login_refusals (device_id, tool, account_id, until_at) VALUES (?,?,?,?)
-       ON CONFLICT(device_id, tool, account_id) DO UPDATE SET until_at=excluded.until_at`,
-    ).run(deviceId, tool, accountId, untilMs);
+      `INSERT INTO device_login_refusals (device_id, tool, account_id, until_at, login_version) VALUES (?,?,?,?,?)
+       ON CONFLICT(device_id, tool, account_id) DO UPDATE SET until_at=excluded.until_at,
+         login_version=CASE WHEN device_login_refusals.login_version IS NULL THEN NULL ELSE excluded.login_version END`,
+    ).run(deviceId, tool, accountId, untilMs, loginVersion);
   }
 
-  /** The accounts this device may not be given for the tool now. */
+  /**
+   * The accounts this device may not be given for the tool now. The token version of an account moves when Core
+   * reads the account, so a caller reads the accounts first.
+   */
   refusedAccounts(deviceId: string, tool: DeviceLoginProvider, nowMs: number): Set<string> {
     return new Set(
-      this.db.prepare("SELECT account_id FROM device_login_refusals WHERE device_id=? AND tool=? AND until_at > ?")
-        .all(deviceId, tool, nowMs).map((r) => r.account_id as string),
+      this.db.prepare(
+        `SELECT r.account_id AS account_id FROM device_login_refusals r LEFT JOIN device_login_versions v ON v.account_id = r.account_id
+         WHERE r.device_id=? AND r.tool=? AND r.until_at > ? AND NOT ${TOKEN_REPLACED}`,
+      ).all(deviceId, tool, nowMs).map((r) => r.account_id as string),
     );
+  }
+
+  /** The 401 refusals that are over: the account has a newer token, or the end time has passed. */
+  endedTokenRefusals(nowMs: number): Array<{ deviceId: string; tool: DeviceLoginProvider; accountId: string }> {
+    return this.db.prepare(
+      `SELECT r.device_id AS device_id, r.tool AS tool, r.account_id AS account_id
+       FROM device_login_refusals r LEFT JOIN device_login_versions v ON v.account_id = r.account_id
+       WHERE r.login_version IS NOT NULL AND (r.until_at <= ? OR ${TOKEN_REPLACED})
+       ORDER BY r.device_id, r.tool, r.account_id`,
+    ).all(nowMs).map((r) => ({ deviceId: r.device_id as string, tool: r.tool as DeviceLoginProvider, accountId: r.account_id as string }));
   }
 
   /** Drops the ended refusals and those of accounts that are not in `accountIds` any more. */

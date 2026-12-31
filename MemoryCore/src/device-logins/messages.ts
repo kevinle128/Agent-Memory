@@ -42,7 +42,8 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
    * acts on the provider's answer; the frame changes nothing on its own and carries no token.
    * `reason` says what the provider answered: `unauthorized` (401), `org-refused` (403, organisation not allowed),
    * `other`. With a reason Core also moves this device alone off the account and keeps the account away from it
-   * for a while; without one (older clients) only Core's own check runs.
+   * for a while (a refusal that only `unauthorized` reports made also ends when the account has a new token); without
+   * one (older clients) only Core's own check runs.
    */
   z.object({ type: z.literal("token-rejected"), account: accountId, tool, reason: z.enum(REFUSAL_REASONS).optional() }),
   z.object({ type: z.literal("sync"), versions: z.record(accountId, version) }),

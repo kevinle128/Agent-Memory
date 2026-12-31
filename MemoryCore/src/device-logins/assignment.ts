@@ -37,7 +37,7 @@ export type AssignResult =
   /** No account has quota; the earliest reset time among the pool's usable-but-exhausted accounts. */
   | { kind: "none"; earliestResetAt: number | null; reason: NoneReason };
 
-/** How long an account the provider refused stays away from the device that reported it. */
+/** How long an account the provider refused stays away from the device that reported it. A 401 refusal can end sooner: see `refuse`. */
 export const REFUSAL_MS = 6 * 60 * 60 * 1000;
 
 export type MoveFailure = "account_not_found" | "account_disabled" | "account_needs_login" | "no_permission" | "account_user_limit";
@@ -69,10 +69,14 @@ export class AccountAssigner {
     return this.usable(a, nowMs) && (this.isService(userId) || !accountUserLimitReached(a, nowMs));
   }
 
-  /** Keeps the account away from this device alone. A report of one device never changes what another device may use. */
-  refuse(deviceId: string, tool: DeviceLoginProvider, accountId: string): void {
+  /**
+   * Keeps the account away from this device alone. A report of one device never changes what another device may use.
+   * `loginVersion` is the login the provider answered 401 to: the refusal ends when the account has a newer token.
+   * Without it, or while such a refusal without it is active, only the end time or an admin ends the refusal.
+   */
+  refuse(deviceId: string, tool: DeviceLoginProvider, accountId: string, loginVersion: number | null = null): void {
     const nowMs = this.now();
-    this.store.addRefusal(deviceId, tool, accountId, nowMs + REFUSAL_MS, nowMs);
+    this.store.addRefusal(deviceId, tool, accountId, nowMs + REFUSAL_MS, nowMs, loginVersion);
   }
 
   /** The provider refused this account for this device and the refusal has not ended. */
@@ -188,8 +192,10 @@ export class AccountAssigner {
     const nowMs = this.now();
     const used = this.store.getAssignments(deviceId).find((r) => r.tool === tool);
     if (!used || used.manual || this.store.getPendingMove(deviceId, tool)) return null;
+    // The accounts are read before the refusals: a 401 refusal ends by the token version this read records.
+    const accounts = this.store.listAccountsOf(userId);
     const refused = this.store.refusedAccounts(deviceId, tool, nowMs);
-    const own = this.store.listAccountsOf(userId).filter((a) => a.provider === tool && a.ownerUserId === userId && this.usable(a, nowMs) && !refused.has(a.id));
+    const own = accounts.filter((a) => a.provider === tool && a.ownerUserId === userId && this.usable(a, nowMs) && !refused.has(a.id));
     if (own.length === 0 || own.some((a) => a.id === used.accountId)) return null;
     // A Device bound to an account that left the pool is the business of `assign`, not of this preference.
     const current = this.store.getAccount(used.accountId);
@@ -205,8 +211,9 @@ export class AccountAssigner {
    */
   usableAccountsFor(userId: string, tool: DeviceLoginProvider, deviceId?: string): LoginAccount[] {
     const nowMs = this.now();
+    const accounts = this.store.listAccountsOf(userId);
     const refused = deviceId === undefined ? new Set<string>() : this.store.refusedAccounts(deviceId, tool, nowMs);
-    return this.store.listAccountsOf(userId).filter((a) => a.provider === tool && this.usableFor(a, userId, nowMs) && !refused.has(a.id));
+    return accounts.filter((a) => a.provider === tool && this.usableFor(a, userId, nowMs) && !refused.has(a.id));
   }
 
   /**
@@ -215,8 +222,9 @@ export class AccountAssigner {
    */
   exhaustedFallbackFor(userId: string, tool: DeviceLoginProvider, deviceId: string): LoginAccount | null {
     const nowMs = this.now();
+    const accounts = this.store.listAccountsOf(userId);
     const refused = this.store.refusedAccounts(deviceId, tool, nowMs);
-    const exhausted = this.store.listAccountsOf(userId)
+    const exhausted = accounts
       .filter((a) => a.provider === tool && !this.moveFailure(a) && !a.tokenRejected && !refused.has(a.id) && accountExhausted(a, nowMs));
     const resetOf = (a: LoginAccount) => (a.exhaustedUntilMs > 0 ? a.exhaustedUntilMs : Number.POSITIVE_INFINITY);
     return exhausted.sort((x, y) => resetOf(x) - resetOf(y) || x.id.localeCompare(y.id))[0] ?? null;

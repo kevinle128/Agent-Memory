@@ -93,6 +93,8 @@ export class DeviceLoginService {
    * from a busy one, so it moves none of them to an "Only me" account.
    */
   private readonly sessionsKnown = new Set<string>();
+  /** Per connected device, the login version it last confirmed for each account. A 401 report is about that login. */
+  private readonly confirmed = new Map<string, Map<string, number>>();
   private sweep: NodeJS.Timeout | null = null;
 
   constructor(
@@ -245,6 +247,7 @@ export class DeviceLoginService {
     if (!this.registry.remove(conn)) return;
     this.identities.delete(conn.deviceId);
     this.sessionsKnown.delete(conn.deviceId);
+    this.confirmed.delete(conn.deviceId);
     this.coordinator.onDeviceGone(conn.deviceId);
     this.mirrorSessionsOf(conn.deviceId);
   }
@@ -332,6 +335,12 @@ export class DeviceLoginService {
     return live.length > 0 ? live : (this.store.getDevice(deviceId)?.tools ?? []);
   }
 
+  /** The device has this version of the login of an account its pool serves. The newest frame wins. */
+  private noteConfirmed(deviceId: string, accountId: string, version: number): void {
+    const versions = this.confirmed.get(deviceId) ?? new Map<string, number>();
+    this.confirmed.set(deviceId, versions.set(accountId, version));
+  }
+
   private async dispatch(conn: DeviceConnection, msg: ClientMessage): Promise<void> {
     const now = Date.now();
     switch (msg.type) {
@@ -353,7 +362,9 @@ export class DeviceLoginService {
       case "sync": {
         for (const [accountId, version] of Object.entries(msg.versions)) {
           const account = this.served(accountId, conn.userId);
-          if (!account || !this.holds(conn.deviceId, account)) continue;
+          if (!account) continue;
+          this.noteConfirmed(conn.deviceId, accountId, version);
+          if (!this.holds(conn.deviceId, account)) continue;
           if (account.state === "needs_login") {
             // No login for an account that needs a new login: the plugin is told so.
             conn.send({ type: "account-state", account: accountId, state: "needs_login" });
@@ -369,6 +380,11 @@ export class DeviceLoginService {
         return;
       case "refresh-done": {
         const result = await this.coordinator.onRefreshDone(conn.deviceId, msg.lease_id, msg.base_version, msg.blob);
+        // The plugin does not ack this version, so the stored result is its confirmation. Nothing is kept for a socket
+        // that closed during the write.
+        if (result.ok && this.registry.get(conn.deviceId)?.conn === conn && this.store.pool.serves(conn.userId, result.account)) {
+          this.noteConfirmed(conn.deviceId, result.account.id, result.account.version);
+        }
         if (result.accountId) this.reply(conn, result.accountId, result);
         else conn.send({ type: "error", reason: result.ok ? "internal_error" : result.reason });
         return;
@@ -411,16 +427,22 @@ export class DeviceLoginService {
         this.log.info(`device-logins: token refusal reported account=${account.id} device=${conn.deviceId} reason=${msg.reason ?? "none"}`);
         // A reason moves this device alone; the shared state changes only through Core's own check (401), never on a device's word.
         if (msg.reason) {
-          this.assigner.refuse(conn.deviceId, msg.tool, account.id);
+          // A 401 is about one token: that of the login the device last confirmed, else of the current one. It is
+          // read before the first await, so the frames of this device take effect in the order they were sent.
+          const loginVersion = msg.reason === "unauthorized"
+            ? Math.min(this.confirmed.get(conn.deviceId)?.get(account.id) ?? account.version, account.version)
+            : null;
+          this.assigner.refuse(conn.deviceId, msg.tool, account.id, loginVersion);
           this.moveOffUnserved(conn.deviceId, conn.userId, msg.tool, account.id, `refused-${msg.reason}`);
         }
         if (msg.reason === undefined || msg.reason === "unauthorized") await this.pool.reportRefusal(account.id);
         return;
       }
       case "ack":
-        // Only the delivery id of the pending move confirms a `use`: a stale ack or one without an id does not.
-        if (msg.account && msg.tool && msg.delivery_id && this.served(msg.account, conn.userId)) {
-          this.store.confirmMove(conn.deviceId, msg.delivery_id);
+        if (msg.account && this.served(msg.account, conn.userId)) {
+          this.noteConfirmed(conn.deviceId, msg.account, msg.version);
+          // Only the delivery id of the pending move confirms a `use`: a stale ack or one without an id does not.
+          if (msg.tool && msg.delivery_id) this.store.confirmMove(conn.deviceId, msg.delivery_id);
         }
         return;
       case "current":
@@ -682,6 +704,27 @@ export class DeviceLoginService {
   }
 
   /**
+   * A device that lost an account to a 401 gets one when that refusal is over, without asking. The check and the
+   * send have no await between them, like the other passes that move a device. A device that is offline, lacks the
+   * Client Type, or has an account or a move already needs nothing: its refusal is only dropped, and an offline
+   * device asks by itself when it connects.
+   */
+  private giveBackAfterRefusal(): void {
+    const now = Date.now();
+    for (const r of this.store.endedTokenRefusals(now)) {
+      const userId = this.registry.get(r.deviceId)?.conn.userId;
+      if (userId !== undefined && this.registry.isOnline(r.deviceId, now) && this.toolsOf(r.deviceId).includes(r.tool)
+        && !this.store.getAssignments(r.deviceId).some((a) => a.tool === r.tool) && !this.store.getPendingMove(r.deviceId, r.tool)) {
+        const next = this.assigner.assign(r.deviceId, userId, r.tool);
+        // With no account the refusal row stays and the next pass tries again. Nothing is sent, so no `assign-none` every pass.
+        if (next.kind !== "use") continue;
+        this.sendUse(r.deviceId, r.tool, next.account, next.deliveryId);
+      }
+      this.store.clearRefusals(r.accountId, r);
+    }
+  }
+
+  /**
    * Moves an idle Device of an owner to the owner's "Only me" account, for the given Client Types (all installed
    * ones when none are named). Never moves a Device whose session count Core has not seen since the connect.
    */
@@ -753,7 +796,11 @@ export class DeviceLoginService {
       const a = this.served(id, conn.userId);
       // A device that still reports an account the provider refused for it is not bound to it again; it is moved off.
       const refused = a !== null && a.provider === tool && this.assigner.isRefused(conn.deviceId, tool, id);
-      if (a && a.provider === tool && !refused) this.store.setAssignment(conn.deviceId, tool, id, Date.now());
+      // After a 401 the sweep gives the new login to a device with no account only, so no binding is made before it does.
+      if (a && a.provider === tool && !refused
+        && !this.store.endedTokenRefusals(Date.now()).some((r) => r.deviceId === conn.deviceId && r.tool === tool && r.accountId === id)) {
+        this.store.setAssignment(conn.deviceId, tool, id, Date.now());
+      }
       // The device keeps a login nobody refreshes while its account is gone or unusable, so it is moved at once.
       const reason = this.unservedReason(id, conn.userId) ?? (refused ? "refused" : null);
       if (reason && this.toolsOf(conn.deviceId).includes(tool) && (!a || a.provider === tool)) {
@@ -1015,7 +1062,7 @@ export class DeviceLoginService {
     }
   }
 
-  /** Dead sockets, stale heartbeats, keys that stopped working, pool changes and Exhausted accounts are handled here. */
+  /** Dead sockets, stale heartbeats, keys that stopped working, pool changes, ended 401 refusals and Exhausted accounts are handled here. */
   async sweepChannels(): Promise<void> {
     const now = Date.now();
     for (const deviceId of this.registry.stale(now)) {
@@ -1046,6 +1093,8 @@ export class DeviceLoginService {
       }
     }
     await this.syncPool();
+    // After the pool read, which records the current token versions.
+    this.giveBackAfterRefusal();
     await this.moveOffExhausted();
     this.moveOffUserLimit();
     this.reconcileOwnedAccounts();
