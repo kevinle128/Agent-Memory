@@ -43,6 +43,20 @@ export function presetOf(slug: string): ProviderPreset {
   return PROVIDER_PRESETS.find((p) => p.slug === slug) ?? PROVIDER_PRESETS[PROVIDER_PRESETS.length - 1]!;
 }
 
+/** A saved key belongs to the origin of its address. Core has the same rule and refuses the save. */
+export function differentOrigin(saved: string, typed: string): boolean {
+  const originOf = (address: string) => {
+    try {
+      const { origin } = new URL(address.trim());
+      if (origin !== 'null') return origin;
+    } catch {
+      // An address that does not parse is its own origin.
+    }
+    return address.trim();
+  };
+  return originOf(saved) !== originOf(typed);
+}
+
 // ───────────── model list ─────────────
 
 export function countEnabled(models: readonly SourceModel[]): number {

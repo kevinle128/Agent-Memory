@@ -435,6 +435,28 @@ class EmbeddingApiError extends Error {
   }
 }
 
+/** Errors of a request that got no answer. They keep their own type and message. */
+const unanswered = new WeakSet<object>();
+
+class EmbeddingDimensionsError extends Error {
+  constructor(readonly got: number, readonly expected: number) {
+    super(`Embedding probe returned ${got} dimensions, expected ${expected}`);
+  }
+}
+
+/** Why a probe failed, in words for a person. The provider writes the text of an error, so none of it is passed on. */
+export function embeddingProbeReason(e: unknown): string {
+  if (e instanceof EmbeddingApiError) {
+    if (e.httpStatus === 401 || e.httpStatus === 403) return `the provider refused the key (HTTP ${e.httpStatus})`;
+    if (e.httpStatus === 404) return "the model or the path of the address was not found (HTTP 404)";
+    return `the provider answered with HTTP ${e.httpStatus}`;
+  }
+  if (e instanceof EmbeddingDimensionsError) return `the answer has ${e.got} dimensions, but ${e.expected} were asked`;
+  if (e instanceof Error && e.name === "AbortError") return "the address did not answer in time";
+  if (e instanceof Error && unanswered.has(e)) return "the address is not reachable";
+  return "the answer is not a list of vectors";
+}
+
 interface OpenAIEmbeddingResponse {
   data: Array<{
     index: number;
@@ -578,6 +600,9 @@ export class OpenAIEmbeddingService implements EmbeddingService {
             headers,
             body: JSON.stringify(body),
             signal: controller.signal,
+          }).catch((e: unknown) => {
+            if (e instanceof Error) unanswered.add(e);
+            throw e;
           });
 
           if (!resp.ok) {
@@ -676,7 +701,7 @@ const openAIEmbeddingProvider: EmbeddingProviderAdapter = {
     const service = new OpenAIEmbeddingService(config, logger);
     const vector = await service.embed("Agent-Memory embedding provider probe");
     if (vector.length !== config.dimensions) {
-      throw new Error(`Embedding probe returned ${vector.length} dimensions, expected ${config.dimensions}`);
+      throw new EmbeddingDimensionsError(vector.length, config.dimensions);
     }
     return service.getProviderInfo();
   },

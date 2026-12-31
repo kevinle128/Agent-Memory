@@ -175,7 +175,7 @@ import {
 import { formatListResult, paginateArray, resolvePagination, wrapPaginated, DEFAULT_PAGINATION } from "../pagination.js";
 import { generateId, ID_PREFIX, isGeneratedId } from "../utils/id-generator.js";
 import { buildChatMemoryAssetId, CHAT_MEMORY_ASSET_PREFIX, resolveChatMemoryAgentId } from "../utils/chat-memory-asset.js";
-import { getEmbeddingProvider, probeEmbeddingProvider, type OpenAIEmbeddingConfig } from "../../core/store/embedding.js";
+import { embeddingProbeReason, getEmbeddingProvider, probeEmbeddingProvider, type OpenAIEmbeddingConfig } from "../../core/store/embedding.js";
 import {
   createDecisionProvider as buildDecisionProvider,
   hasDecisionProvider,
@@ -4313,6 +4313,22 @@ export class MetadataService {
     }
   }
 
+  /** A saved key belongs to the origin of its address: for another origin the person must type a key. */
+  private assertKeyForAddress(saved: string, next: string, savedKey: string, givenKey: string | undefined): void {
+    const originOf = (address: string): string => {
+      try {
+        const { origin } = new URL(address.trim());
+        if (origin !== "null") return origin;
+      } catch {
+        // An address that does not parse is its own origin.
+      }
+      return address.trim();
+    };
+    if (savedKey && !givenKey?.trim() && originOf(saved) !== originOf(next)) {
+      throw new MetadataError("MISSING_API_KEY", "type the api_key of the new address; the saved key belongs to the old address");
+    }
+  }
+
   /** Panel B3: PATCH 更新组(default 或 custom)。 */
   async updateInstanceUpstreamGroup(
     input: {
@@ -4334,6 +4350,7 @@ export class MetadataService {
       throw new MetadataError("USE_EXTRACTION_ENDPOINT", "use /extraction/update for extraction row");
     }
     let sourcePatch: SourceInput = {};
+    let expectedVersion = input.expected_version;
     const before = await this.store.getInstanceUpstreamGroup(input.group_id);
     if (before?.group_type === "decision") {
       throw new MetadataError("GROUP_TYPE_MISMATCH", "use the /decision routes for the decision provider");
@@ -4401,6 +4418,11 @@ export class MetadataService {
       if (input.base_url !== undefined && !input.base_url.trim()) {
         throw new MetadataError("MISSING_BASE_URL", "base_url must be non-empty");
       }
+      if (existing && input.base_url !== undefined) {
+        this.assertKeyForAddress(existing.base_url, input.base_url, existing.api_key, input.api_key);
+        // The write keeps the saved key, so it must meet the row that was just checked.
+        if (!input.api_key?.trim()) expectedVersion ??= existing.version;
+      }
     }
 
     // 存量兜底 seed (同 create 分支说明)
@@ -4409,7 +4431,7 @@ export class MetadataService {
       const row = await this.store.updateInstanceUpstreamGroup({
         group_id: input.group_id,
         expected_group_type: input.group_type,
-        expected_version: input.expected_version,
+        expected_version: expectedVersion,
         name: input.name?.trim(),
         agents: input.agents,
         enabled: input.enabled,
@@ -4585,11 +4607,17 @@ export class MetadataService {
         "extraction row does not exist; use /extraction/create first",
       );
     }
+    let expectedVersion = input.expected_version;
+    if (input.base_url !== undefined) {
+      this.assertKeyForAddress(ext.base_url, input.base_url, ext.api_key, input.api_key);
+      // The write keeps the saved key, so it must meet the row that was just checked.
+      if (input.api_key === undefined) expectedVersion ??= ext.version;
+    }
     try {
       const row = await this.store.updateInstanceUpstreamGroup({
         group_id: ext.group_id,
         expected_group_type: "extraction",
-        expected_version: input.expected_version,
+        expected_version: expectedVersion,
         base_url: input.base_url?.trim(),
         api_key: input.api_key?.trim(),
         model_id: input.model_id,
@@ -4930,6 +4958,7 @@ export class MetadataService {
       api_key: input.api_key ?? current.api_key,
       dimensions: input.dimensions ?? current.embedding_dimensions,
     });
+    this.assertKeyForAddress(current.base_url, merged.baseUrl, current.api_key, input.api_key);
     const changed = merged.provider !== (current.source_provider || "openai")
       || merged.baseUrl !== current.base_url
       || merged.model !== current.model_id
@@ -5046,7 +5075,7 @@ export class MetadataService {
     try {
       await probeEmbeddingProvider(config, this.logger);
     } catch (e) {
-      throw new MetadataError("EMBEDDING_PROVIDER_REJECTED", "embedding provider probe failed");
+      throw new MetadataError("EMBEDDING_PROVIDER_REJECTED", `embedding provider probe failed: ${embeddingProbeReason(e)}`);
     }
   }
 
@@ -5377,6 +5406,7 @@ export class MetadataService {
       apiKey: input.api_key !== undefined ? input.api_key.trim() : row.api_key,
     };
     this.checkDecisionCandidate(candidate);
+    this.assertKeyForAddress(row.base_url, candidate.endpoint, row.api_key, input.api_key);
     const changed =
       candidate.provider !== row.name
       || candidate.endpoint !== row.base_url

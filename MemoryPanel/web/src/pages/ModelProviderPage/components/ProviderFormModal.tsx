@@ -11,6 +11,7 @@ import { modelProvidersApi, type ProviderGroup, type SourceFormat } from '@/lib/
 import {
   PROVIDER_PRESETS,
   SOURCE_FORMATS,
+  differentOrigin,
   presetOf,
   toggleInList,
   validateSourceName,
@@ -83,8 +84,10 @@ export function ProviderFormModal({ group, takenNames, onClose, onSaved, onStale
   }
 
   const problem = useMemo(() => validateSourceName(sourceName, takenNames), [sourceName, takenNames]);
-  // An edit keeps the stored key and name, so neither one is asked for.
-  const missing = !baseUrl.trim() || formats.length === 0 || (!group && (!apiKey.trim() || problem !== null));
+  // An edit keeps the stored name, and the stored key while the address keeps its origin.
+  const newAddress = !!group?.api_key_configured && differentOrigin(group.base_url, baseUrl);
+  const missing = !baseUrl.trim() || formats.length === 0 || (newAddress && !apiKey.trim())
+    || (!group && (!apiKey.trim() || problem !== null));
 
   async function save() {
     if (missing || saving) return;
@@ -157,7 +160,7 @@ export function ProviderFormModal({ group, takenNames, onClose, onSaved, onStale
           </Row>
           <Row label={t('modelProvider.form.apiKey')}>
             <Input.Password value={apiKey} onChange={setApiKey} size="l" autoComplete="off" placeholder="sk-••••" />
-            <div className="_memory-ms-help">{t(group ? 'providerCard.keyKeep' : 'modelProvider.form.keyHelp')}</div>
+            <div className="_memory-ms-help">{t(newAddress ? 'providerCard.keyNewAddress' : group ? 'providerCard.keyKeep' : 'modelProvider.form.keyHelp')}</div>
           </Row>
           <Row label={t('modelProvider.form.formats')}>
             <div className="_memory-mp-tags" style={{ gap: 16 }}>

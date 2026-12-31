@@ -2301,6 +2301,7 @@ export const enUS = {
   'providerCard.apiKey': 'API key',
   'providerCard.keyHelp': 'Used for one probe, then saved by Memory Core. It is never shown again.',
   'providerCard.keyKeep': 'Leave empty to keep the saved key.',
+  'providerCard.keyNewAddress': 'The address changed: type the key of the new address. The saved key stays with the old address.',
   'providerCard.save': 'Save and probe',
   'providerCard.saveTurnsOn': 'A save that passes the probe turns the provider on.',
   'providerCard.edit': 'Edit',
