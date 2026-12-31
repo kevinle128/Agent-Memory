@@ -28,6 +28,42 @@ describe("the history the model reads", () => {
     call("Read", "not json"),
   ];
 
+  const shown = (name: string, args: unknown) => historyLines([call(name, args)])[0]!.text;
+
+  it.each([
+    ["an exec script", 'const r = await tools.exec_command({cmd:"npm test"}); text(r.output)', 'exec(exec_command({cmd:"npm test"}); text(r.output))'],
+    ["an exec script without a start", 'exec_command({cmd:"npm test"})', 'exec(exec_command({cmd:"npm test"}))'],
+    ["a cmd field", '{"cmd": "npm test"}', "exec(npm test)"],
+    ["a patch", "*** Begin Patch\n*** Add File: notes.md", "exec(*** Begin Patch *** Add File: notes.md)"],
+  ])("shows the command of %s", (_what, args, expected) => {
+    expect(shown("exec", args)).toBe(expected);
+  });
+
+  it("shows no part of a key that crosses the cut of the line", () => {
+    const key = "sk-invented0123456789abcdef";
+    const before = "ab ".repeat(57);
+    const line = shown("exec", { cmd: `${before}${key}` });
+    expect(line).not.toContain("sk-inv");
+    expect(line).toContain(before);
+  });
+
+  it.each([
+    ["--api-key abc next", "--api-key [redacted] next"],
+    ["--password 'two words' next", "--password [redacted] next"],
+    ['--client-secret "a1" next', "--client-secret [redacted] next"],
+    ["--token=abc next", "--token=[redacted] next"],
+    ["--db-passwd abc; next", "--db-passwd [redacted]; next"],
+    ['--passphrase \\"a b\\" next', "--passphrase [redacted] next"],
+    ["--access-key abc next", "--access-key [redacted] next"],
+    ["--password --verbose next", "--password --verbose next"],
+  ])("does not show the value after a flag that names a secret: %s", (written, expected) => {
+    expect(shown("Bash", { command: `tool ${written}` })).toBe(`Bash(tool ${expected})`);
+  });
+
+  it.each(["git log --oneline -5 | head", "echo the ci-token expired"])("keeps the line of a command without a secret: %s", (command) => {
+    expect(shown("Bash", { command })).toBe(`Bash(${command})`);
+  });
+
   it("numbers the messages, reasoning and tool calls that have text, and names who did each", () => {
     expect(historyLines(items).map((l) => `${l.id} ${l.role}: ${l.text}`)).toEqual([
       "t1 USER: fix the  build",
@@ -36,7 +72,7 @@ describe("the history the model reads", () => {
       "t4 TOOL: run_command(ls -la)",
       "t5 DELEGATE: create_agent: helper",
       "t6 INTERNAL SUBAGENT: Agent: search the code",
-      "t7 TOOL: Read",
+      "t7 TOOL: Read(not json)",
     ]);
   });
 

@@ -11,6 +11,7 @@ import { DeviceCaptureService, type CaptureRow, type CaptureTurnMark } from "../
 import { DeviceCaptureStore, captureDbPath, type StoredSkillLoad, type TurnRecord } from "../device-capture/store.js";
 import { fakeLangfuse, httpRequest, httpResponse, sendJson, sse, type FakeRequest } from "../device-capture/test-support.js";
 import type { SessionItem } from "../skill-suggestions/worker.js";
+import { parseAnswer } from "./parse.js";
 import { buildUsePacket, type UsePacket } from "./use-packet.js";
 
 const T0 = Date.parse("2026-12-09T04:00:00Z");
@@ -319,11 +320,34 @@ describe("the request that carried a body", () => {
     expect(skillBlock(await read("mail"))).toBe("---\nname: mail\n---\n[S1] # mail");
   });
 
-  it("uses the call of a shell read for the second skill that it printed", async () => {
+  /** One command that prints two skills, and the packet of each of its loads. */
+  const printed = async (output: string) => {
     const reply = [{ type: "tool_use", id: "c1", name: "Bash", input: { command: "cat /work/tools/a/SKILL.md /work/tools/b/SKILL.md" } }];
-    const c = await capture([exchange([say("go")], reply), exchange([result("c1", "# both\n")], [say("done")], reply)]);
-    const second = c.loads.find((l) => l.load.itemKey.endsWith("#2"))!;
-    expect(skillBlock(await build(c, second))).toBe("[S1] # both");
+    const c = await capture([exchange([say("go")], reply), exchange([result("c1", output)], [say("done")], reply)]);
+    return { c, packets: await Promise.all(c.loads.map((l) => build(c, l))) };
+  };
+  const stored = (name: string, steps: string[]) => `---\nname: ${name}\n---\n${steps.map((s) => `- ${s}`).join("\n")}\n`;
+
+  it("uses the call of a shell read for the second skill that it printed", async () => {
+    const { c, packets } = await printed(stored("a", ["one"]) + stored("b", ["two"]));
+    const second = c.loads.findIndex((l) => l.load.itemKey.endsWith("#2"));
+    expect(skillBlock(packets[second]!)).toBe("---\nname: b\n---\n[S1] - two");
+  });
+
+  it("gives each skill of one command its own text and its own steps", async () => {
+    const { packets } = await printed(stored("a", ["one", "two", "three"]) + stored("b", ["four"]));
+    expect(packets.map(skillBlock)).toEqual(["---\nname: a\n---\n[S1] - one\n[S2] - two\n[S3] - three", "---\nname: b\n---\n[S1] - four"]);
+    expect(packets.map((p) => made(p).meta.steps)).toEqual([["S1", "S2", "S3"], ["S1"]]);
+    const broken = JSON.stringify({ goal: "no", follow: "broken", note: "A step was left out.", problem: { step: "S3", text: "left out" }, evidence: ["t1"] });
+    expect(parseAnswer(broken, { id: "a", ...made(packets[0]!).meta })).not.toHaveProperty("error");
+    expect(parseAnswer(broken, { id: "b", ...made(packets[1]!).meta })).toEqual({ error: "bad_field" });
+  });
+
+  it("has no text for a read that failed", async () => {
+    const reply = [{ type: "tool_use", id: "c1", name: "Bash", input: { command: "cat /work/tools/a/SKILL.md" } }];
+    const c = await capture([exchange([say("go")], reply), exchange([result("c1", "zsh: command not found: cat\n")], [say("done")], reply)]);
+    expect(c.loads).toHaveLength(1);
+    expect(await build(c, c.loads[0]!)).toEqual({ state: "unjudgeable", reason: "no_skill_text" });
   });
 });
 

@@ -10,8 +10,10 @@ import { cleanups } from "../skill-suggestions/run-test-support.js";
 import { SkillSuggestionStore } from "../skill-suggestions/store.js";
 import { batch, claudeCall, mark, OTHER_USER, T0, USER, userText } from "../skill-suggestions/test-support.js";
 import { createGroupTable } from "./group-store.js";
+import { knownProblems, judgedUses } from "./group-uses.js";
 import { ImproveStore, type ImproveRow } from "./improve-store.js";
 import { improveSkill, startSkillImprove, type SkillImproveDeps } from "./improve-skill.js";
+import { FAULTY_VERSION, JudgeStore } from "./store.js";
 import { failed, fakeSource, judged, noNetwork, oneName, reply, RUNTIME, skillFile, timedOut, type Answering } from "./test-support.js";
 import { SkillJudgeWorker, type JudgeRuntime } from "./worker.js";
 
@@ -830,6 +832,43 @@ describe("one use is in at most one paid call", () => {
       await second.runDue();
     }
   };
+
+  it.each([
+    ["the faulty version can start a call again", FAULTY_VERSION, 2],
+    ["a later version counts as seen", "a1b2c3d4e5f6", 1],
+  ])("a new judgement of a use whose judgement of %s", async (_what, version, calls) => {
+    const a = await authoring();
+    a.source.answering = (r) => reply(r, r.test ? "OK" : none);
+    for (let i = 0; i < 3; i++) await a.use({ problem: BUILD });
+    await a.pass();
+    expect(a.calls()).toHaveLength(1);
+    // The call saw the judgements of this version.
+    a.db().prepare("UPDATE skill_use_judgements SET prompt_version = ?").run(version);
+    a.clock.now += 1000;
+    for (const id of ids(a)) a.db().prepare("UPDATE skill_use_judgements SET prompt_version = 'f6e5d4c3b2a1' WHERE id = ?").run(judgeAgain(a, id));
+    await a.pass();
+    expect(a.calls()).toHaveLength(calls);
+  });
+
+  it("gives no known problem, no judged use and no author row for the judgements of the faulty version after a start", async () => {
+    const a = await authoring();
+    for (let i = 0; i < 3; i++) await a.use({ problem: BUILD });
+    await a.use({ corrected: true });
+    const { resolve } = await (a.deps.skills as () => ReturnType<SkillImproveDeps["skills"]>)();
+    const read = async () => {
+      const skill = { kind: "core", skill_id: a.copy };
+      const of = { capture: a.store, resolve };
+      return [await knownProblems(of, TEAM, NAME, skill), await judgedUses(of, TEAM, NAME, skill)];
+    };
+    a.db().prepare("UPDATE skill_use_judgements SET prompt_version = ?").run(FAULTY_VERSION);
+    const [problems, uses] = await read();
+    expect([problems!.length, uses!.length]).toEqual([1, 4]);
+    new JudgeStore(a.db()).recover(a.clock.now);
+    expect(await read()).toEqual([[], []]);
+    await a.pass();
+    expect(a.rows()).toEqual([]);
+    expect(a.calls()).toEqual([]);
+  });
 
   it("keeps the row of a call that runs when its use is judged again", async () => {
     const a = await authoring();

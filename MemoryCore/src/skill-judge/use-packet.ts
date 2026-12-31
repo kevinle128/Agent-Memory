@@ -6,7 +6,7 @@
 import { LangfuseError, listCalls, readCall, type LangfuseConnection, type RawCall } from "../device-capture/langfuse-client.js";
 import { turnTraceId } from "../device-capture/langfuse-trace.js";
 import { asRecord, jsonOf, parseJson, readHttp } from "../device-capture/parse.js";
-import { skillBodyParts, skillBodyText, skillTextSha, type SkillLoad } from "../device-capture/skill-loads.js";
+import { ownSkillText, skillBodyParts, skillBodyText, skillTextSha, type SkillLoad } from "../device-capture/skill-loads.js";
 import type { CaptureRow, StoredSkillLoad, TurnRecord } from "../device-capture/store.js";
 import type { SessionItem } from "../skill-suggestions/worker.js";
 import { NoLoadLine, packet, readText, type PacketMeta } from "./packet.js";
@@ -130,7 +130,12 @@ export async function buildUsePacket(input: UsePacketInput): Promise<UsePacket> 
   if (use.load.how === "read") {
     const call = input.items.find((i) => i.key === line);
     if (call?.type !== "tool_call") return NO_LINE;
-    text = readText(call.name, call.result ?? "");
+    if (call.name === "Read" || call.name === "read_file") text = readText(call.name, call.result ?? "");
+    else {
+      // A shell call can print several skills: each load takes its own part.
+      const ofCall = new Map([...input.loads, use].filter((l) => callKeyOf(l) === line).map((l) => [keyOf(l), l.load.name]));
+      text = ownSkillText(call.name, call.result ?? "", use.load, [...ofCall.values()]).trim();
+    }
     if (!text) return NO_TEXT;
   } else if (use.load.how === "skill_call") return NO_TEXT;
 

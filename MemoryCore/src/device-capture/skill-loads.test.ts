@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import { SKILL_BODY_PREFIX } from "./l0-extract.js";
-import { detectSkillLoads, skillTextSha } from "./skill-loads.js";
+import { detectSkillLoads, ownSkillText, skillTextSha } from "./skill-loads.js";
 import type { CaptureRow } from "./store.js";
 import { buildTimeline, type TimelineItem } from "./timeline.js";
 import { httpRequest, httpResponse, sse } from "./test-support.js";
@@ -654,5 +654,102 @@ describe("the tools that keep their rules", () => {
   it("Antigravity loads a view of a short part of a skill in a skills folder", () => {
     const view: TimelineItem = { id: "s2.0", type: "tool_call", ts: T, call_id: "k", name: "read_file", args: { Path: "skills/a/SKILL.md" }, status: "ok", result: "Showing lines 1-5 of 40\n1: ---" };
     expect(detectSkillLoads("agy", [view]).map((l) => [l.name, l.partial])).toEqual([["a", true]]);
+  });
+});
+
+describe("the own part of a shell output", () => {
+  const skill = (name: string, body = `# ${name}\n- step of ${name}`) => `---\nname: ${name}\ndescription: Invented.\n---\n${body}\n`;
+  const part = (output: string, name: string, names: readonly string[] = [name], tool = "exec_command") => ownSkillText(tool, output, { name }, names);
+  const two = ["paint", "glaze"];
+
+  it.each([
+    ["`cat a b`", skill("paint") + skill("glaze")],
+    ["`=====` lines", `===== x/paint/SKILL.md\n${skill("paint")}\n===== x/glaze/SKILL.md\n${skill("glaze")}`],
+    ["`wc -c` lines", `120 x/paint/SKILL.md\n${skill("paint")}120 x/glaze/SKILL.md\n${skill("glaze")}`],
+    ["`nl`", (skill("paint") + skill("glaze")).split("\n").map((l, i) => (l ? `${String(i + 1).padStart(6)}\t${l}` : l)).join("\n")],
+  ])("gives each of two skills only its own text: %s", (_form, output) => {
+    expect(part(output, "paint", two).trim()).toBe(skill("paint").trim());
+    expect(part(output, "glaze", two).trim()).toBe(skill("glaze").trim());
+  });
+
+  it("splits after a file that has no line break at its end", () => {
+    const output = skill("paint").trimEnd() + skill("glaze");
+    expect(part(output, "paint", two)).toBe(skill("paint").trimEnd());
+    expect(part(output, "glaze", two)).toBe(skill("glaze"));
+  });
+
+  it("gives the whole text of the second skill after much other output", () => {
+    const output = `${"other output\n".repeat(2000)}${skill("paint")}${skill("glaze")}`;
+    expect(part(output, "glaze", two)).toBe(skill("glaze"));
+  });
+
+  it("keeps a front matter example that names no load inside its skill", () => {
+    const body = `# paint\n\n---\nname: example-skill\n---\nafter the example`;
+    const output = skill("paint", body) + skill("glaze");
+    expect(part(output, "paint", two)).toBe(skill("paint", body));
+  });
+
+  it("finds a front matter after a horizontal rule of the skill before it", () => {
+    const body = `# paint\n\n---\n\nmore text\n`;
+    const output = skill("paint", body) + skill("glaze");
+    expect(part(output, "glaze", two)).toBe(skill("glaze"));
+  });
+
+  it("finds a front matter after a rule and a `name:` line of the skill before it", () => {
+    const output = skill("paint", "# paint\n\n---\n\nname: sample\non: push") + skill("glaze");
+    expect(part(output, "glaze", two)).toBe(skill("glaze"));
+    expect(part(output, "paint", two)).not.toContain("step of glaze");
+  });
+
+  it.each([
+    ["an example has the name of another loaded skill", skill("paint", skill("glaze")) + skill("glaze"), two],
+    ["two loads have one name", skill("paint") + skill("paint"), ["paint", "paint"]],
+  ])("gives no text to any load of the call when %s", (_why, output, names) => {
+    for (const name of names) expect(part(output, name, names)).toBe("");
+  });
+
+  it("gives the whole text of one skill without front matter", () => {
+    const output = "# Paint\n\n- mix\n";
+    expect(part(output, "paint")).toBe(output);
+  });
+
+  it("starts at the front matter of the one load, after other output", () => {
+    expect(part(`listing\n${skill("paint")}`, "paint")).toBe(skill("paint"));
+  });
+
+  it("ends at the mark of a cut, and gives no text for a skill whose start is lost", () => {
+    const output = `${skill("paint").trimEnd()}\n…312 tokens truncated…\n# glaze\n- step of glaze\n`;
+    expect(part(output, "paint", two).trim()).toBe(skill("paint").trim());
+    expect(part(output, "glaze", two)).toBe("");
+    const claude = `${skill("paint").trimEnd()} [4000 characters truncated]\nrest\n`;
+    expect(part(claude, "paint", two, "Bash").trim()).toBe(skill("paint").trim());
+  });
+
+  it.each([["tools:paint"], ["tools-paint"], ['"paint"']])("fits the front matter name %s", (written) => {
+    const name = written === "tools-paint" ? "tools-paint" : "paint";
+    const output = skill(written === "tools-paint" ? "tools:paint" : written) + skill("glaze");
+    expect(part(output, name, [name, "glaze"])).toContain("# ");
+    expect(part(output, name, [name, "glaze"])).not.toContain("step of glaze");
+  });
+
+  it.each([
+    ["zsh: command not found: bat\n"],
+    ["zsh:1: no such file or directory: x/paint/SKILL.md\n"],
+    ["cat: x/paint/SKILL.md: No such file or directory\n\nzsh: no matches found: x/*\n"],
+    ["bash: line 1: bat: command not found\n"],
+    ["head: x: Is a directory\nsed: x: Permission denied\n"],
+  ])("gives no text for the output of a read that failed: %j", (output) => {
+    expect(part(output, "paint")).toBe("");
+    for (const name of two) expect(part(output, name, two)).toBe("");
+  });
+
+  it("gives the output of a partial read without front matter", () => {
+    const output = "- step four\n- step five\n";
+    expect(part(output, "paint")).toBe(output);
+  });
+
+  it("takes off the header of the tool", () => {
+    expect(part(`Chunk ID: a1\nWall time: 0.1 seconds\nOutput:\n${skill("paint")}`, "paint")).toBe(skill("paint"));
+    expect(part(`${skill("paint")}Shell cwd was reset to /work\n`, "paint", ["paint"], "Bash")).toBe(skill("paint"));
   });
 });

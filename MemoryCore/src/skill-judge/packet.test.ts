@@ -27,8 +27,8 @@ describe("the packet of a use", () => {
 });
 
 describe("the active prompt", () => {
-  it("is version 3.3, named by the first characters of its sha256", () => {
-    expect(ACTIVE_PROMPT.version).toBe("6d16cc915bd3");
+  it("is version 3.3, named by the sha256 of its text and of the form of the packet", () => {
+    expect(ACTIVE_PROMPT.version).toBe("c50234a9b32b");
     expect(readFileSync(ACTIVE_PROMPT.file, "utf8")).toContain("broken");
   });
 });
