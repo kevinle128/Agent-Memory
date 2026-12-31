@@ -1057,9 +1057,14 @@ async function privateCopies(
   const found = new Set<string>();
   for (const skillId of new Set(proposals.map((p) => p.skill_id))) {
     if ((await copies.syncedCopyTeam(skillId)) === null) continue;
-    // A listed copy passed the read rule, which needs the metadata service.
-    const asset = await (await deps.getMetadataService!(auth.serviceId)).getAssetById(skillId);
-    if (asset?.visibility !== "team") found.add(skillId);
+    try {
+      // A listed copy passed the read rule, which needs the metadata service.
+      const asset = await (await deps.getMetadataService!(auth.serviceId)).getAssetById(skillId);
+      if (asset?.visibility !== "team") found.add(skillId);
+    } catch (e) {
+      // The mark is a hint for the page: without it the list still answers.
+      obsLogger.warn("skill.privateCopies.failed", { skill_id: skillId, error: e instanceof Error ? e.message : String(e) });
+    }
   }
   return found;
 }

@@ -4,6 +4,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { obsLogger } from "../core/report/obs-logger.js";
 import { createSkillHarness, skillMd, type SkillHarness } from "../core/skill/__contract__/skill-core-harness.js";
 import { SKILL_COPY_MAX_FILES } from "../core/skill/skill-copy.js";
 import type { SkillVersioning } from "../core/skill/skill-versioning.js";
@@ -1458,6 +1459,36 @@ describe("the proposals of a copy in the list", () => {
       expect(reads.mock.calls.map(([skillId]) => skillId).sort()).toEqual([copy, ordinary, shared].sort());
     },
   );
+
+  // The mark is a hint for the page, so a read of an asset that fails takes only the mark away.
+  it("answers a team admin with every row and no mark when the asset of a copy cannot be read", async () => {
+    const { copy, ordinary } = await proposals();
+    const warn = vi.spyOn(obsLogger, "warn");
+    vi.spyOn(assets, "get").mockImplementation(() => {
+      throw new Error("metadata is down");
+    });
+
+    const res = await ask(handleProposalsList, "lead-1", { user_id: "lead-1" });
+
+    expect(res.code).toBe(0);
+    const items = (res.data as { items: Array<{ skill_id: string }> }).items;
+    expect(items.map((p) => p.skill_id).sort()).toEqual([copy, ordinary].sort());
+    expect(items.filter((p) => "decide_in_skill_hub" in p)).toEqual([]);
+    expect(warn).toHaveBeenCalledWith("skill.privateCopies.failed", { skill_id: copy, error: "metadata is down" });
+    warn.mockRestore();
+  });
+
+  it("marks a copy with no asset row, whose suggestion a team admin can neither reject nor approve", async () => {
+    const skill_id = await personalCopy();
+    const proposal_id = await proposeInCore(skill_id);
+    assets.delete(skill_id);
+    const by = { user_id: "lead-1" };
+
+    expect((await ask(handleProposalsList, "lead-1", by)).data).toMatchObject({ items: [{ proposal_id, decide_in_skill_hub: true }], total: 1 });
+    expect((await ask(handleProposalReject, "lead-1", { ...by, proposal_id, reason: "no" })).code).toBe(40301);
+    expect((await ask(handleProposalApprove, "lead-1", { ...by, proposal_id })).code).toBe(40001);
+    expect((await h.core.listProposals({ team_id: T1, skill_id })).items.map((p) => p.status)).toEqual(["pending"]);
+  });
 
   it("counts and pages only the rows that it answers", async () => {
     const skill = async (name: string) =>

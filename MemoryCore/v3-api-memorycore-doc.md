@@ -597,7 +597,7 @@ The shared copy of a third-party plugin skill (see `/v3/skill/sync/stop`) is not
 
 **响应** `data`：`{ items: Proposal[], total }`。`Proposal`：`proposal_id`、`team_id`、`owner_agent_id`、`skill_id`、`skill_name`、`base_version`、`proposed_content`、`proposed_description`、`proposed_files`(`{ write, remove }`)、`change_reason`、`change_summary`、`source_session_id`、`created_by`、`status`、`created_at_ms`、`decided_at_ms`、`decided_by`、`result_version`。
 
-A row of a private synced copy also has `decide_in_skill_hub: true`: only its owner decides on it, in the Skill Hub, so a page offers no decision for a waiting one. Every other row has no such field.
+A row of a private synced copy also has `decide_in_skill_hub: true`: only its owner decides on it, in the Skill Hub, so a page offers no decision for a waiting one. Every other row has no such field, and so has a copy whose asset cannot be read at that moment.
 
 ### POST /v3/skill/proposals/approve
 
