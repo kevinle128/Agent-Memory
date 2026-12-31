@@ -240,7 +240,7 @@ POST /api/v1/meta/agent/create
 | versions | 版本列表 |
 | versions/diff | 版本对比 |
 | rollback | 回滚到旧版本 |
-| proposals/list | 修改提案列表 |
+| proposals/list | 修改提案列表（个人同步副本的行带 `decide_in_skill_hub: true`，只由主人在 Skill Hub 中决定） |
 | proposals/approve | 批准提案 |
 | proposals/reject | 拒绝提案 |
 | files/read | 读文件 |
