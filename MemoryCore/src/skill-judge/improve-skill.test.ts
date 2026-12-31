@@ -45,7 +45,7 @@ interface Use {
   folder?: string;
 }
 
-async function authoring(o: { body?: string; mode?: "chat" | "code"; keptVersions?: number } = {}) {
+async function authoring(o: { name?: string; body?: string; content?: string; mode?: "chat" | "code"; keptVersions?: number } = {}) {
   const h = judged();
   createGroupTable(h.store.connection());
   /** The skills that a read counted as used. */
@@ -58,7 +58,7 @@ async function authoring(o: { body?: string; mode?: "chat" | "code"; keptVersion
 
   /** Sends the folder of one person, as the sync route does; gives the id of the copy. */
   const send = async (body: string, who = "user-a", notes = "notes") => {
-    const content = skillMd(NAME, body);
+    const content = o.content ?? skillMd(o.name ?? NAME, body);
     const made = await skills.core.receiveSyncedSkill({
       user_id: who, team_id: TEAM, machine_id: `machine-${who}`, harness: "claude", root_kind: "claude_user", relative_path: `${NAME}/SKILL.md`,
       folder_hash: teamCatalogContentHash([{ path: "SKILL.md", bytes: Buffer.from(content), is_executable: false }, { path: "notes.txt", bytes: Buffer.from(notes), is_executable: false }]),
@@ -410,6 +410,20 @@ describe("the answer", () => {
     await a.sessions(3);
     expect(a.rows()[0]).toMatchObject({ status: "done", reason, proposal_id: null });
     expect(await a.proposals()).toEqual([]);
+  });
+
+  it("writes one waiting suggestion for a copy with a colon in its name", async () => {
+    const a = await authoring({ name: "x:alpha" });
+    await a.sessions(3);
+    expect(a.rows()[0]).toMatchObject({ status: "done", reason: "" });
+    expect(await a.proposals()).toMatchObject([{ status: "pending", skill_name: "x:alpha" }]);
+  });
+
+  it("is not asked for a present text that cannot be parsed", async () => {
+    const a = await authoring({ content: `---\nname: [\n---\n\n${BODY}\n` });
+    await a.sessions(3);
+    expect(a.calls()).toHaveLength(0);
+    expect(a.rows()[0]).toMatchObject({ status: "done", reason: "broken_file" });
   });
 
   it("that cannot be read is asked 3 times, and its uses are seen", async () => {

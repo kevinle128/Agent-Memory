@@ -164,6 +164,33 @@ export function validateSkillFile(file: SkillFile): void {
 }
 
 /**
+ * The one rule for a new text of a synced copy. A copy can have a name or a description that a Core skill cannot have,
+ * so the new text keeps the name of the present one and only must not break a limit that the present one keeps.
+ */
+export function readSyncedChange(
+  content: string,
+  present: string,
+): { file: SkillFile } | { fault: "renamed" } | { fault: "invalid"; reason: string } {
+  let next: SkillFile;
+  let now: SkillFile;
+  try {
+    next = parseSkillFile(content);
+    now = parseSkillFile(present);
+  } catch (e) {
+    return { fault: "invalid", reason: (e as Error).message };
+  }
+  if (next.frontmatter.name !== now.frontmatter.name) return { fault: "renamed" };
+  const over = ({ frontmatter, body }: SkillFile) => ({
+    description: frontmatter.description.length > DESCRIPTION_MAX,
+    body: body.length > BODY_MAX,
+    "resource type": frontmatter.resources?.some((r: { type: string }) => !RESOURCE_TYPES.has(r.type)) ?? false,
+  });
+  const before = over(now);
+  const broken = Object.entries(over(next)).find(([limit, is]) => is && !before[limit as keyof typeof before]);
+  return broken ? { fault: "invalid", reason: `[skill][format] the change breaks the limit of the ${broken[0]}` } : { file: next };
+}
+
+/**
  * Serialize a SkillFile back to canonical SKILL.md text (frontmatter + body).
  * Round-trip safe: parseSkillFile(formatSkillFile(f)) yields a file with the
  * same logical fields and body.

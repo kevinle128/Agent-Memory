@@ -3,6 +3,7 @@
 import { readFileSync } from "node:fs";
 import type { ModelCallRecord } from "../core/report/llm-call-types.js";
 import type { SkillCore } from "../core/skill/skill-core.js";
+import { readSyncedChange } from "../core/skill/skill-format.js";
 import { SYNCED_ORIGIN, type Skill } from "../core/skill/types.js";
 import { skillTextSha } from "../device-capture/skill-loads.js";
 import type { DeviceCaptureStore } from "../device-capture/store.js";
@@ -224,6 +225,8 @@ export function improveSkill(deps: SkillImproveDeps): (row: ImproveRow, runtime:
     if (!team.on) return wait("");
     const input = improveInput(made.facts);
     if (input === "skill_too_long") return rows.drop(row.id, input);
+    // No change of a text that cannot be read passes the checks, so no call is paid for it.
+    if ("fault" in readSyncedChange(made.head.content, made.head.content)) return rows.drop(row.id, "broken_file");
     if (!input.uses.length) return rows.drop(row.id, "input_too_long");
 
     const { source, model, level } = runtime;

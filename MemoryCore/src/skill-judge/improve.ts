@@ -2,7 +2,7 @@
 
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { BODY_MAX, parseSkillFile, validateSkillFile } from "../core/skill/skill-format.js";
+import { BODY_MAX, readSyncedChange } from "../core/skill/skill-format.js";
 import { oneLine } from "./group.js";
 import { maskSecrets } from "./mask.js";
 import { cut } from "./packet.js";
@@ -150,16 +150,6 @@ function edited(text: string, edits: Edit[]): string | undefined {
   return out + text.slice(end);
 }
 
-function isSameSkill(content: string, present: string): boolean {
-  try {
-    const next = parseSkillFile(content);
-    validateSkillFile(next);
-    return next.frontmatter.name === parseSkillFile(present).frontmatter.name;
-  } catch {
-    return false;
-  }
-}
-
 const maskedPlaces = (text: string) => maskSecrets(text).split("[redacted]").length;
 
 /** `present` is `SKILL.md` as it is now, `versions` the text of each stored version. */
@@ -182,7 +172,7 @@ export function readImproveAnswer(raw: string, input: ImproveInput, stored: { pr
   const content = edited(input.skill, edits);
   if (content === undefined) return { fault: "change_does_not_fit" };
   if ([input.skill, stored.present, ...stored.versions].includes(content)) return { fault: "no_change" };
-  if (!isSameSkill(content, input.skill)) return { fault: "broken_file" };
+  if ("fault" in readSyncedChange(content, input.skill)) return { fault: "broken_file" };
   // A new part alone, or together with the text around it.
   if (edits.some((e) => maskSecrets(e.new) !== e.new) || maskedPlaces(content) > maskedPlaces(input.skill)) return { fault: "secret_in_change" };
   if (stored.present !== input.skill) return { fault: "skill_changed" };
