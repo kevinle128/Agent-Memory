@@ -8,12 +8,14 @@ import { createSkillHarness, skillMd, type SkillHarness } from "../core/skill/__
 import { SkillResourceStore } from "../core/skill/skill-resource-store.js";
 import { teamCatalogContentHash, teamCatalogFileKey } from "../core/skill/team-catalog.js";
 import { DeviceCaptureService, l0Id } from "../device-capture/service.js";
-import { skillTextSha, type SkillLoad } from "../device-capture/skill-loads.js";
+import { skillBodyText, skillTextSha, type SkillLoad } from "../device-capture/skill-loads.js";
 import { DeviceCaptureStore } from "../device-capture/store.js";
 import { httpRequest, httpResponse } from "../device-capture/test-support.js";
 import { deviceIdOf } from "../device-logins/identity.js";
 import { SkillSuggestionStore } from "../skill-suggestions/store.js";
-import { makeSkillLoadRouteTable } from "./skill-load-handlers.js";
+import { createGroupTable, GroupStore } from "../skill-judge/group-store.js";
+import { problemCounts } from "../skill-judge/group-uses.js";
+import { makeSkillLoadRouteTable, resolver } from "./skill-load-handlers.js";
 
 const AUTH = { serviceId: "default", apiKey: "key" };
 const T0 = Date.parse("2026-12-09T04:00:00Z");
@@ -60,7 +62,7 @@ const meta = {
   verifyAuth: async (key: string) => (USERS[key] ? { user_id: key, user_type: USERS[key].userType ?? "normal" } : null),
   getTeamMember: async (teamId: string, userId: string) => (teamId === "team-1" && USERS[userId]?.status ? USERS[userId] : null),
   getTeamById: async () => ({ owner_user_id: "owner" }),
-  getAssetById: async (id: string) => (assets[id] ? { visibility: assets[id].visibility } : null),
+  getAssetById: async (id: string) => (assets[id] ? { visibility: assets[id].visibility, owner_user_id: assets[id].owner } : null),
   checkAssetPermission: async ({ user_id, asset_id }: { user_id: string; asset_id: string }) => ({
     allowed: !!assets[asset_id] && (assets[asset_id].owner === user_id || assets[asset_id].visibility === "team"),
   }),
@@ -228,15 +230,15 @@ describe("the skill and version of a load", () => {
   });
 });
 
+const publishPlugin = async (name: string, body: string) => {
+  const files = [
+    { path: ".claude-plugin/plugin.json", content: JSON.stringify({ name, version: "1" }), encoding: "utf-8" as const },
+    { path: "skills/alpha/SKILL.md", content: skillMd("alpha", body), encoding: "utf-8" as const },
+  ];
+  const { request } = await h.core.submitTeamCatalogRequest({ team_id: "team-1", kind: "plugin", name, description: name, base_version: 0, submitted_by: "admin", files: files as never });
+  await h.core.approveTeamCatalogRequest({ request_id: request.request_id, approved_by: "admin" });
+};
 describe("a load that more than one stored skill can be", () => {
-  const publishPlugin = async (name: string, body: string) => {
-    const files = [
-      { path: ".claude-plugin/plugin.json", content: JSON.stringify({ name, version: "1" }), encoding: "utf-8" as const },
-      { path: "skills/alpha/SKILL.md", content: skillMd("alpha", body), encoding: "utf-8" as const },
-    ];
-    const { request } = await h.core.submitTeamCatalogRequest({ team_id: "team-1", kind: "plugin", name, description: name, base_version: 0, submitted_by: "admin", files: files as never });
-    await h.core.approveTeamCatalogRequest({ request_id: request.request_id, approved_by: "admin" });
-  };
   /** An inventory row whose folder matches the loaded path, so a path match is possible too. */
   const listLocally = (root_kind: string, harness: "claude" | "codex" | "agy", relative_path: string) =>
     h.core.replaceLocalSkillInventory({ user_id: "ana", machine_id: "machine-a", items: [{ harness, source: "user", name: "alpha", root_kind, relative_path, content_hash: skillTextSha("x") }] });
@@ -599,5 +601,244 @@ describe("the score of a skill", () => {
     expect(since.total).toBe(4);
     expect((await call("skill", { user_key: "admin", team_id: "team-1", skill: key, since: "last week" })).code).toBe(400);
     vi.useRealTimers();
+  });
+});
+
+// ── the version of a local skill from the synced copy of its folder ──
+
+const ownerOf = async (skillId: string) => assets[skillId]?.owner ?? null;
+const alpha = (body: string) => skillMd("alpha", body);
+const BODIES = ["First.", "Second.", "Third."] as const;
+
+interface Folder {
+  team_id?: string;
+  root_kind?: string;
+  relative_path?: string;
+  marketplace?: string;
+  git_remote?: string;
+  repo_path?: string;
+}
+
+const folderKey = (userId: string, o: Folder = {}) => ({
+  user_id: userId, team_id: o.team_id ?? "team-1", machine_id: "machine-a", harness: "claude",
+  root_kind: o.root_kind ?? "claude_user", relative_path: o.relative_path ?? "alpha/SKILL.md",
+});
+
+/** One send of a folder from the machine of a user; the copy gets its asset when it is new. */
+async function sync(userId: string, content: string, o: Folder & { notes?: string } = {}) {
+  const files = [{ path: "SKILL.md", content }, ...(o.notes ? [{ path: "notes.md", content: o.notes }] : [])];
+  const { notes: _notes, ...folder } = o;
+  const { skill_id } = await h.core.receiveSyncedSkill({
+    ...folder, ...folderKey(userId, o),
+    folder_hash: teamCatalogContentHash(files.map((f) => ({ path: f.path, bytes: Buffer.from(f.content), is_executable: false }))),
+    files: files.map((f) => ({ ...f, encoding: "utf-8" as const })),
+  }, { ownerOf, listOf: async () => [] });
+  if (skill_id && !assets[skill_id]) assets[skill_id] = { owner: userId, visibility: o.marketplace ? "team" : "private" };
+  return skill_id!;
+}
+
+/** The inventory of the machine, which holds only the latest file of the folder. */
+const listed = (userId: string, content: string, o: Folder & { harness?: "claude" | "codex" | "agy" } = {}) =>
+  h.core.replaceLocalSkillInventory({ user_id: userId, machine_id: "machine-a", items: [{ harness: o.harness ?? "claude", source: "user", name: "alpha", root_kind: o.root_kind ?? "claude_user", relative_path: o.relative_path ?? "alpha/SKILL.md", content_hash: skillTextSha(content) }] });
+
+/** A folder that was synced three times; the inventory lists the last file. */
+async function threeVersions() {
+  let skillId = "";
+  for (const body of BODIES) skillId = await sync("ana", alpha(body));
+  listed("ana", alpha(BODIES[2]));
+  return skillId;
+}
+
+const bodyLoad = (text: string, over: Partial<SkillLoad> = {}) => load({ sha256: skillTextSha(text), ...over });
+const readLoad = (content: string, over: Partial<SkillLoad> = {}) => load({ how: "read", sha256: skillTextSha(content), ...over });
+const mineKey = (userId = "ana") => ({ kind: "local", user_id: userId, machine_id: "machine-a", harness: "claude", root_kind: "claude_user", relative_path: "alpha/SKILL.md" });
+const found = async (loads: SkillLoad[], o: Parameters<typeof turn>[2] = {}, userId = "ana") =>
+  (await session("admin", userId, turn(userId, loads, o))).data.loads.map((l: any) => [l.skill.kind, l.version]);
+
+describe("the version of a local skill from its synced copy", () => {
+  const second = skillTextSha(alpha(BODIES[1]));
+
+  it("gives a body load the file hash of the synced version whose body it is", async () => {
+    await threeVersions();
+    const s = turn("ana", [bodyLoad(BODIES[1])]);
+    expect((await session("admin", "ana", s)).data.loads.map((l: any) => [l.skill, l.version])).toEqual([[mineKey(), second]]);
+    expect((await ofSkill("ana", mineKey())).data.loads.map((l: any) => l.version)).toEqual([second]);
+  });
+
+  it("gives a slash command with arguments the same version", async () => {
+    await threeVersions();
+    const sent = skillBodyText(`Base directory for this skill: /home/u1/.claude/skills/alpha\n\n${BODIES[1]}\n\nARGUMENTS: now`);
+    expect(await found([bodyLoad(sent)])).toEqual([["local", second]]);
+  });
+
+  it("gives a complete Claude read the same version after the file changed", async () => {
+    await threeVersions();
+    expect(await found([readLoad(alpha(BODIES[1]))])).toEqual([["local", second]]);
+  });
+
+  it("keeps the hash of a complete Codex or Antigravity read as its version", async () => {
+    await threeVersions();
+    const older = "not a synced text";
+    for (const tool of ["codex", "agy"]) expect(await found([readLoad(older)], { tool })).toEqual([["local", skillTextSha(older)]]);
+  });
+
+  it("gives a partial read and a skill call no version", async () => {
+    await threeVersions();
+    expect(await found([load({ how: "read", partial: true }), load({ itemKey: "s2.0", how: "skill_call", callId: "c1" })])).toEqual([["local", "unknown"], ["local", "unknown"]]);
+  });
+
+  it("gives a text of no version, or with a filled placeholder, no version", async () => {
+    await threeVersions();
+    await sync("ana", alpha("Release $ARGUMENTS."));
+    expect(await found([bodyLoad("Never synced."), bodyLoad("Release today.", { itemKey: "s2.0" })])).toEqual([["local", "unknown"], ["local", "unknown"]]);
+  });
+
+  it("gives a body that two files share no version, and a read its file hash", async () => {
+    const [before, after] = [alpha("Same."), alpha("Same.").replace("alpha description", "Another description")];
+    await sync("ana", before);
+    await sync("ana", after);
+    listed("ana", "latest");
+    expect(await found([bodyLoad("Same."), readLoad(before, { itemKey: "s2.0" })])).toEqual([["local", "unknown"], ["local", skillTextSha(before)]]);
+  });
+
+  it("gives a body no version from a copy with more versions than are read, and a read its file hash", async () => {
+    await threeVersions();
+    const list = h.core.listVersions.bind(h.core);
+    vi.spyOn(h.core, "listVersions").mockImplementation(async (input) => {
+      const { items } = await list(input);
+      return { items: Array.from({ length: 1000 }, (_, i) => items[i % items.length]!), total: 1001 };
+    });
+    expect(await found([bodyLoad(BODIES[1]), readLoad(alpha(BODIES[1]), { itemKey: "s2.0" })])).toEqual([["local", "unknown"], ["local", skillTextSha(alpha(BODIES[1]))]]);
+    vi.restoreAllMocks();
+  });
+
+  it("gives one file hash when two versions differ only in another file", async () => {
+    await sync("ana", alpha("Same."), { notes: "one" });
+    await sync("ana", alpha("Same."), { notes: "two" });
+    listed("ana", alpha("Same."));
+    expect(await found([bodyLoad("Same.")])).toEqual([["local", skillTextSha(alpha("Same."))]]);
+  });
+
+  it("gives no version for a folder with no sync row or a row without a skill", async () => {
+    listed("ana", alpha("Mine."));
+    expect(await found([bodyLoad("Mine.")])).toEqual([["local", "unknown"]]);
+    await h.core.reportUnsyncedSkill({ ...folderKey("ana"), reason_code: "secret_found", reason_path: ".env" });
+    expect(await found([bodyLoad("Mine.")])).toEqual([["local", "unknown"]]);
+  });
+
+  it("gives no version for a folder that is linked to a team plugin skill", async () => {
+    await publishPlugin("kit", "Kit.");
+    const o = { relative_path: "gamma/SKILL.md" };
+    expect(await sync("ana", alpha("Kit."), o)).toBeNull();
+    expect(h.core.getSyncFolder(folderKey("ana", o))).toMatchObject({ skill_id: null, catalog_item_id: expect.any(String) });
+    listed("ana", "latest", o);
+    expect(await found([bodyLoad("Kit.", { path: "/home/u1/.claude/skills/gamma/SKILL.md" })])).toEqual([["local", "unknown"]]);
+  });
+
+  it("gives no version from a removed copy or from a shared copy of a marketplace", async () => {
+    const skillId = await sync("ana", alpha("Mine."));
+    listed("ana", "latest");
+    await h.core.stopSkillSync({ team_id: "team-1", skill_id: skillId, admin_user_id: "admin" }, { ownerOf, listOf: async () => [{ skill_id: skillId, visibility: "private" }] });
+    delete assets[skillId];
+    expect(await found([bodyLoad("Mine.")])).toEqual([["local", "unknown"]]);
+
+    const own = await sync("ana", alpha("Own."), { relative_path: "gamma/SKILL.md" });
+    listed("ana", "latest", { relative_path: "gamma/SKILL.md" });
+    await h.core.delete({ skill_id: own, team_id: "team-1" });
+    expect(await found([bodyLoad("Own.", { path: "/home/u1/.claude/skills/gamma/SKILL.md" })])).toEqual([["local", "unknown"]]);
+
+    await sync("ana", alpha("Theirs."), { marketplace: "invented-market", relative_path: "beta/SKILL.md" });
+    listed("ana", "latest", { relative_path: "beta/SKILL.md" });
+    expect(await found([bodyLoad("Theirs.", { path: "/home/u1/.claude/skills/beta/SKILL.md" })])).toEqual([["local", "unknown"]]);
+  });
+
+  it("gives no version from a linked Core skill that is no synced copy", async () => {
+    const skill = await coreSkill("gamma");
+    expect(await sync("ana", skillMd("gamma", skill.bodies[2]))).toBe(skill.id);
+    listed("ana", "latest");
+    expect(await found([bodyLoad(skill.bodies[2]!)])).toEqual([["local", "unknown"]]);
+  });
+
+  it("gives no version from the copy of another user, also when that user wrote its last version", async () => {
+    const workspace = "/work/repo";
+    const origin = { root_kind: "claude_project", relative_path: `ws-${skillTextSha(workspace).slice(0, 12)}/alpha/SKILL.md`, git_remote: "git@example.com:invented/repo.git", repo_path: ".claude/skills/alpha" };
+    const skillId = await sync("ana", alpha("Shared."), origin);
+    expect(await sync("ben", alpha("Shared."), origin)).toBe(skillId);
+    for (const userId of ["ana", "ben"]) listed(userId, "latest", origin);
+    const use = (userId: string) => found([bodyLoad("Shared.", { path: `${workspace}/.claude/skills/alpha/SKILL.md` })], {}, userId);
+
+    expect(await use("ana")).toEqual([["local", skillTextSha(alpha("Shared."))]]);
+    expect(await use("ben")).toEqual([["local", "unknown"]]);
+    h.db.prepare("UPDATE skills SET user_id='ben' WHERE skill_id=?").run(skillId);
+    expect(await use("ben")).toEqual([["local", "unknown"]]);
+  });
+
+  it("reads the copy of the asked team", async () => {
+    await sync("ana", alpha("One."));
+    await sync("ana", alpha("Two."), { team_id: "team-2" });
+    listed("ana", "latest");
+    expect(await found([bodyLoad("One."), bodyLoad("Two.", { itemKey: "s2.0" })])).toEqual([["local", skillTextSha(alpha("One."))], ["local", "unknown"]]);
+    const resolve = resolver(h.core, "team-2", ownerOf);
+    turn("ana", [bodyLoad("Two.")], { teamId: "team-2" });
+    const [stored] = store.skillLoadsByName("team-2", "alpha");
+    expect((await resolve(stored!)).version).toBe(skillTextSha(alpha("Two.")));
+  });
+
+  it("gives a folder that the inventory no longer lists no skill", async () => {
+    await threeVersions();
+    h.core.replaceLocalSkillInventory({ user_id: "ana", machine_id: "machine-a", items: [] });
+    expect(await found([bodyLoad(BODIES[1])])).toEqual([["unknown", "unknown"]]);
+  });
+
+  it("counts the sessions of a problem for the version of body loads", async () => {
+    await threeVersions();
+    for (const n of [1, 2, 3]) use("ana", bodyLoad(BODIES[1]), {}, { sessionId: `p${n}` });
+    store.connection().prepare("UPDATE skill_use_judgements SET problem_step = ?, problem_text = 'no such command'").run(JSON.stringify({ id: "S4", line: "## Build" }));
+    createGroupTable(store.connection());
+    const groups = new GroupStore(store.connection());
+    groups.takeOver(T0);
+    const ids = (store.connection().prepare("SELECT id FROM skill_use_judgements ORDER BY id").all() as { id: number }[]).map((r) => r.id);
+    for (const id of ids) groups.group(id, ids[0]!, { sourceName: "Invented source", model: "model-a", promptVersion: "p1" }, T0);
+
+    const rows = await problemCounts({ capture: store, resolve: resolver(h.core, "team-1", ownerOf) }, "team-1", "alpha", mineKey());
+    expect(rows.map((r) => [r.version, r.sessions])).toEqual([[second, 3]]);
+  });
+
+  it("gives a load stored before the sync its version, without a write", async () => {
+    listed("ana", "latest");
+    const s = turn("ana", [bodyLoad(BODIES[1])]);
+    expect((await session("admin", "ana", s)).data.loads[0].version).toBe("unknown");
+    await threeVersions();
+    const writes = () => [store.connection(), h.db].map((db) => (db.prepare("SELECT total_changes() AS n").get() as { n: number }).n);
+    const before = writes();
+    expect((await session("admin", "ana", s)).data.loads[0].version).toBe(second);
+    expect(writes()).toEqual(before);
+  });
+
+  it("reads the folder, the versions and the owner once for 1,000 loads of one skill", async () => {
+    await threeVersions();
+    turn("ana", Array.from({ length: 1000 }, (_, i) => bodyLoad(BODIES[1], { itemKey: `s${i}.0` })));
+    const folders = vi.spyOn(h.core, "getSyncFolder");
+    const versions = vi.spyOn(h.core, "listVersions");
+    const owners = vi.fn(ownerOf);
+    const resolve = resolver(h.core, "team-1", owners);
+    const out = [];
+    for (const stored of store.skillLoadsByName("team-1", "alpha")) out.push((await resolve(stored)).version);
+    expect(out).toEqual(Array(1000).fill(second));
+    expect([folders.mock.calls.length, versions.mock.calls.length, owners.mock.calls.length]).toEqual([1, 1, 1]);
+    vi.restoreAllMocks();
+  });
+
+  it("gives no version and no error with a store that keeps no synced copies", async () => {
+    await threeVersions();
+    (h.core as any).store.getSyncFolder = undefined;
+    expect(await found([bodyLoad(BODIES[1])])).toEqual([["local", "unknown"]]);
+  });
+
+  it("fails the read when the owner of the copy cannot be read", async () => {
+    await threeVersions();
+    const resolve = resolver(h.core, "team-1", async () => { throw new Error("metadata is down"); });
+    turn("ana", [bodyLoad(BODIES[1])]);
+    await expect(resolve(store.skillLoadsByName("team-1", "alpha")[0]!)).rejects.toThrow("metadata is down");
   });
 });
