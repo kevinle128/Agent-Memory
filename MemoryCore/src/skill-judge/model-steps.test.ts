@@ -10,7 +10,11 @@ import { DEFAULT_LLM_CALL_LOG_CONFIG } from "../core/report/llm-call-recorder.js
 import type { SkillModelName } from "../metadata/types.js";
 import { groupProblem, startSkillGroup, type SkillGroupDeps } from "./group-problem.js";
 import { levelFor, SKILL_MODEL_STEPS } from "./model-steps.js";
-import { RUNTIME, failed, judgement, judging, oneUse, reply, skillCall } from "./test-support.js";
+import { RUNTIME, failed, judgement, judging, oneName, oneUse, reply, skillCall } from "./test-support.js";
+
+/** An answer of the model that writes suggestions, for the skill of its test call. */
+const authorChange = (old: string, next: string) =>
+  JSON.stringify({ result: "change", kind: "outdated_command", reason: "Lệnh đã đổi.", uses: ["U1", "U2", "U3"], edits: [{ old, new: next }] });
 
 describe("the level of a test call", () => {
   it("is the level of the step when the source has it, else none", () => {
@@ -41,6 +45,9 @@ describe("the test of a step", () => {
     const group = SKILL_MODEL_STEPS.skill_group.test();
     expect(group.system).toContain('{"same": "new"}');
     expect(group.user).toMatch(/^New problem:\nStep: .+\nProblem: .+\n\nKnown problems:\n1\. Step: .+\n   Problem: .+$/);
+    const author = SKILL_MODEL_STEPS.skill_author.test();
+    expect(author.user).toContain("<skill>\n---\nname: tidy-notes");
+    expect(author.user.match(/^U\d:$/gm)).toEqual(["U1:", "U2:", "U3:"]);
   });
 
   it.each([
@@ -66,6 +73,11 @@ describe("the test of a step", () => {
     ["skill_group", '{"same": 2}', false],
     ["skill_group", "OK", false],
     ["skill_group", "{}", false],
+    ["skill_author", authorChange("`sort-notes`", "`sort`"), true],
+    ["skill_author", '{"result": "none", "reason": "Không có nguyên nhân chung."}', true],
+    ["skill_author", authorChange("`sort-files`", "`sort`"), false],
+    ["skill_author", "OK", false],
+    ["skill_author", "{}", false],
   ] as const)("of %s reads %s as %s", (name, text, right) => {
     expect(SKILL_MODEL_STEPS[name].test().isRight(text)).toBe(right);
   });
@@ -196,7 +208,7 @@ describe("a good save and a stopped source", () => {
     await h.turn("explain the release", [skillCall("c2", "notes")]);
     await h.due();
     await h.pass(0);
-    const deps: SkillGroupDeps = { capture: h.store, team: async () => ({ on: true, wasOn: () => true }), resolver: async () => async () => ({ skill: { kind: "core" }, version: 1 }), fetch: h.source.fetch, now: () => h.clock.now, log: { info: () => {}, warn: () => {} } };
+    const deps: SkillGroupDeps = { capture: h.store, team: async () => ({ on: true, wasOn: () => true }), resolver: async () => oneName(async () => ({ skill: { kind: "core" }, version: 1 })), fetch: h.source.fetch, now: () => h.clock.now, log: { info: () => {}, warn: () => {} } };
     const runtime = { ...RUNTIME, model: "group-model" };
     const worker = startSkillGroup(true, { ...deps, models: async () => ({}), runtime: async () => runtime, judge: groupProblem(deps) })!;
     cleanups.push(() => worker.stop());

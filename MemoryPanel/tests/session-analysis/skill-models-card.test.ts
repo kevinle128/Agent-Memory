@@ -26,7 +26,7 @@ const view = (more: Props = {}) =>
       state: {
         teamId: 'A', systemAdmin: true, loadFailed: false, mode: 'off', selected: [], members: [], search: '',
         saved: { mode: 'off', user_ids: [], on_since: null, version: null, server_enabled: true, sessions: null, models: {} },
-        settings: { 'skill-split': setting(), 'skill-judge': setting({ model: 'claude-sonnet-5-6' }), 'skill-pair': setting(), 'skill-group': setting() },
+        settings: { 'skill-split': setting(), 'skill-judge': setting({ model: 'claude-sonnet-5-6' }), 'skill-pair': setting(), 'skill-group': setting(), 'skill-author': setting() },
         sources, drafts: {}, failures: {}, saving: false, testing: false, error: null, result: null,
         ...more,
       },
@@ -39,12 +39,12 @@ const refusedSave = (saved: number) => ({ kind: 'refused' as const, saved, switc
 
 /** The view with one state for the split row; the other rows have nothing to say. */
 const split = (value: ReturnType<typeof setting>, more: Props = {}) =>
-  view({ settings: { 'skill-split': value, 'skill-judge': setting(), 'skill-pair': setting(), 'skill-group': setting() }, ...more });
+  view({ settings: { 'skill-split': value, 'skill-judge': setting(), 'skill-pair': setting(), 'skill-group': setting(), 'skill-author': setting() }, ...more });
 
 const onJev = setting({ source_group_id: 'jev', source_name: 'JEV', model: 'JEV', thinking: 'default' });
 /** The view with one state for the pair row. */
 const pair = (value: ReturnType<typeof setting>, more: Props = {}) =>
-  view({ settings: { 'skill-split': setting(), 'skill-judge': setting(), 'skill-pair': value, 'skill-group': setting() }, ...more });
+  view({ settings: { 'skill-split': setting(), 'skill-judge': setting(), 'skill-pair': value, 'skill-group': setting(), 'skill-author': setting() }, ...more });
 const selectOf = (html: string, step: string) =>
   new RegExp(`<select[^>]*id="skill-model-${step}"[^>]*>[\\s\\S]*?</select>`).exec(html)![0];
 
@@ -58,6 +58,7 @@ describe('the card', () => {
     expect(html.indexOf('skillModels.step.skill-split.name')).toBeLessThan(html.indexOf('skillModels.step.skill-judge.name'));
     expect(html.indexOf('skillModels.step.skill-judge.name')).toBeLessThan(html.indexOf('skillModels.step.skill-pair.name'));
     expect(html.indexOf('skillModels.step.skill-pair.name')).toBeLessThan(html.indexOf('skillModels.step.skill-group.name'));
+    expect(html.indexOf('skillModels.step.skill-group.name')).toBeLessThan(html.indexOf('skillModels.step.skill-author.name'));
     for (const step of SKILL_STEPS) {
       expect(html).toContain(`for="skill-model-${step}"`);
       expect(html).toContain(`id="skill-model-${step}"`);
@@ -67,6 +68,7 @@ describe('the card', () => {
     expect(html).toContain('2. skillModels.step.skill-judge.name');
     expect(html).toContain('3. skillModels.step.skill-pair.name');
     expect(html).toContain('4. skillModels.step.skill-group.name');
+    expect(html).toContain('5. skillModels.step.skill-author.name');
     expect(html).not.toContain('role="alert"');
   });
 
@@ -310,6 +312,8 @@ describe('the agreed wording', () => {
     say(texts, 'step.skill-pair.what'),
     say(texts, 'step.skill-group.name'),
     say(texts, 'step.skill-group.what'),
+    say(texts, 'step.skill-author.name'),
+    say(texts, 'step.skill-author.what'),
     say(texts, 'choose'),
     say(texts, 'none', { model: 'M' }),
     say(texts, 'problem.quota', { source: 'S' }),
@@ -336,6 +340,8 @@ describe('the agreed wording', () => {
       'Are two tasks the same kind of work.',
       'Group equal problems of a skill',
       'Joins judgements that name the same problem.',
+      'Write suggestions for a skill',
+      'Writes a small change of a skill when a problem repeats.',
       'Choose a model',
       'No model chosen. Teams cannot turn this feature on. Suggested: M.',
       'Source S has no credit left. This step waits and loses no work. It goes on by itself after you add credit, or choose another model.',
@@ -363,6 +369,8 @@ describe('the agreed wording', () => {
       '两个任务是否属于同一类工作。',
       '合并技能的相同问题',
       '将指出同一问题的评判合并。',
+      '为技能撰写修改建议',
+      '同一问题反复出现时，起草对技能的小幅修改。',
       '选择模型',
       '未选择模型。团队无法开启该功能。建议：M。',
       '来源 S 的额度已用完。此步骤正在等待，不会丢失任何工作。充值后会自动继续，也可以选择其他模型。',

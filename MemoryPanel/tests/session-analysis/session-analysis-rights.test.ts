@@ -56,7 +56,7 @@ describe('the rights of the page', () => {
 
   it('opens for a System Admin who is no member of the team, and reads the models', () => {
     expect(open(true, false)).toContain('sessionAnalysis.title');
-    expect(api.setting).toHaveBeenCalledTimes(4);
+    expect(api.setting).toHaveBeenCalledTimes(5);
     expect(api.sources).toHaveBeenCalledTimes(1);
   });
 

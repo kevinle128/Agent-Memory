@@ -108,6 +108,18 @@
           "allowed_scopes": ["global"]
         }
       ]
+    },
+    {
+      "module": "skill_author",
+      "description": "Skill suggestion settings",
+      "params": [
+        {
+          "param_name": "setting",
+          "param_value": "{\"enabled\":true,\"source_group_id\":\"\",\"model\":\"claude-opus-5-6\",\"thinking\":\"medium\"}",
+          "description": "Source, model and thinking level that write a suggestion for a skill",
+          "allowed_scopes": ["global"]
+        }
+      ]
     }
   ]
 }

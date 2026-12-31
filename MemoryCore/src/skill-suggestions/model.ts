@@ -14,10 +14,10 @@ import type { DueSession } from "./worker.js";
 
 export type ModelStep = "split" | "work_kind" | "summary" | "judge" | "name" | "test";
 /**
- * Where a call can fail: a step of the server model, or a call to another provider. `skill_judge` and `skill_group` are the
- * calls of the judge of skill uses and of the grouping of its problems, which no run of the search makes.
+ * Where a call can fail: a step of the server model, or a call to another provider. `skill_judge`, `skill_group` and
+ * `skill_author` are the calls of the judge, of the grouping and of the suggestions, which no run of the search makes.
  */
-export type Step = ModelStep | "embed" | "catalog" | "skill_judge" | "skill_group";
+export type Step = ModelStep | "embed" | "catalog" | "skill_judge" | "skill_group" | "skill_author";
 /** `pair` is what answers the pair question, JEV or a model of a source: it stops apart from the model that splits. */
 export type Provider = "model" | "pair" | "embedding";
 

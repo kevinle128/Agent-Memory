@@ -12,6 +12,7 @@ import { createGroupTable, GroupStore } from "./group-store.js";
 import { knownProblems, problemCounts, type Resolve } from "./group-uses.js";
 import { groupInput } from "./group.js";
 import { createJudgeTable } from "./store.js";
+import { oneName } from "./test-support.js";
 
 const T0 = Date.parse("2026-03-01T00:00:00Z");
 const BY = { sourceName: "Test source", model: "model-a", promptVersion: "p1" };
@@ -43,10 +44,10 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-const fake: Resolve = async ({ load }) => {
+const fake = oneName(async ({ load }) => {
   resolved.push(load.sha256!);
   return { skill: skills[load.sha256!] ?? UNKNOWN, version: 1 };
-};
+});
 
 interface Use {
   team?: string;
@@ -203,14 +204,14 @@ describe("the list of the known problems", () => {
     group(...ids.map((id) => [id, ids[0]!] as [number, number]));
     let ran = false;
     setImmediate(() => (ran = true));
-    await known(ALPHA, "team-1", async () => ({ skill: ALPHA, version: 1 }));
+    await known(ALPHA, "team-1", oneName(async () => ({ skill: ALPHA, version: 1 })));
     expect(ran).toBe(true);
   });
 });
 
 describe("the count of each problem", () => {
   it("counts sessions by user and session, and each version apart", async () => {
-    const version: Resolve = async ({ load }) => ({ skill: ALPHA, version: load.sha256 === "v4" ? 4 : 3 });
+    const version = oneName(async ({ load }) => ({ skill: ALPHA, version: load.sha256 === "v4" ? 4 : 3 }));
     const uses = [use({ sha: "v3", session: "one" }), use({ sha: "v3", session: "one" }), use({ sha: "v3", session: "two" }), use({ sha: "v3", session: "one", user: "ben" }), use({ sha: "v4" })];
     use({ sha: "v3", problem: null });
     group(...uses.map((id) => [id, uses[0]!] as [number, number]));
@@ -234,7 +235,7 @@ describe("the count of each problem", () => {
   });
 
   it("puts a use with an unknown version in no row", async () => {
-    const version: Resolve = async ({ load }) => ({ skill: ALPHA, version: load.sha256 === "a" ? 2 : "unknown" });
+    const version = oneName(async ({ load }) => ({ skill: ALPHA, version: load.sha256 === "a" ? 2 : "unknown" }));
     const [seen, unknown] = [use(), use({ sha: "b" })];
     group([seen, seen], [unknown, seen]);
     expect(await counts(ALPHA, version)).toEqual([{ groupId: seen, version: 2, sessions: 1, uses: 1, judged: 1, rate: 1 }]);

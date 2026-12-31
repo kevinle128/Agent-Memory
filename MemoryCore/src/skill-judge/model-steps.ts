@@ -12,6 +12,7 @@ import { PAIR_PROMPT } from "../skill-suggestions/prompts.js";
 import { checkSplit, historyLines, renderHistory, splitWindowPrompt } from "../skill-suggestions/split.js";
 import type { SessionItem } from "../skill-suggestions/worker.js";
 import { GROUP_PROMPT, groupInput, readGroupAnswer } from "./group.js";
+import { IMPROVE_PROMPT, improveInput, readImproveAnswer, type ImproveInput } from "./improve.js";
 import { packet } from "./packet.js";
 import { parseAnswer } from "./parse.js";
 import { ACTIVE_PROMPT } from "./prompt.js";
@@ -19,7 +20,7 @@ import { ACTIVE_PROMPT } from "./prompt.js";
 export interface SkillModelStep {
   level: string;
   /** The key of the stop of the provider that the step calls. */
-  stop: "judge" | "model" | "pair" | "group";
+  stop: "judge" | "model" | "pair" | "group" | "author";
   /** The word on the card for the reason of a stop, or null when it names no fault. */
   problem: (reason: string) => string | null;
   test: () => { system: string; user: string; isRight: (answer: string) => boolean };
@@ -128,9 +129,25 @@ function groupTest() {
   };
 }
 
+function authorTest() {
+  const skill = "---\nname: tidy-notes\ndescription: Tidy the notes of a week.\n---\n\n1. Sort the notes with `sort-notes`.\n2. Delete the empty notes.\n";
+  const use = (n: number) => ({
+    id: n, at: n, session: `session-${n}`, taskLabel: "Tidy the notes of a week.", step: "1. Sort the notes with `sort-notes`.",
+    problem: "The command `sort-notes` does not exist, and `sort` does this work.", note: "The notes were not sorted.", items: ["sort-notes: command not found"],
+  });
+  const made = improveInput({ skill, bad: [use(1), use(2), use(3)], good: [] }) as ImproveInput;
+  return {
+    system: readFileSync(IMPROVE_PROMPT.file, "utf8"),
+    user: made.user,
+    // Right when the answer passes the checks that need no stored data.
+    isRight: (answer: string) => !("fault" in readImproveAnswer(answer, made, { present: skill, versions: [] })),
+  };
+}
+
 export const SKILL_MODEL_STEPS: Record<SkillModelName, SkillModelStep> = {
   skill_judge: { level: "medium", stop: "judge", problem: (reason) => CALL_PROBLEMS[reason.split(" ")[0]!] ?? null, test: judgeTest },
   skill_split: { level: "medium", stop: "model", problem: searchProblem, test: splitTest },
   skill_pair: { level: "medium", stop: "pair", problem: searchProblem, test: pairTest },
   skill_group: { level: "medium", stop: "group", problem: (reason) => CALL_PROBLEMS[reason.split(" ")[0]!] ?? null, test: groupTest },
+  skill_author: { level: "medium", stop: "author", problem: (reason) => CALL_PROBLEMS[reason.split(" ")[0]!] ?? null, test: authorTest },
 };

@@ -11,6 +11,7 @@ export const SKILL_STEPS = [
   { step: 'skill-judge', model: 'judge', suggested: 'claude-sonnet-5-6' },
   { step: 'skill-pair', model: 'pair', suggested: 'claude-haiku-5-5' },
   { step: 'skill-group', model: 'group', suggested: 'claude-haiku-5-5' },
+  { step: 'skill-author', model: 'author', suggested: 'claude-opus-5-6' },
 ];
 export type SkillStep = string;
 export type PerStep<T> = Partial<Record<SkillStep, T>>;

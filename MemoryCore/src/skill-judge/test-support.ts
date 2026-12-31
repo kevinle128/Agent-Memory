@@ -1,10 +1,12 @@
 /** A capture with skill loads whose sessions the real search splits, so that each test starts from the rows of its uses. */
 import type { LangfuseConnection } from "../device-capture/langfuse-client.js";
 import { turnSpans } from "../device-capture/langfuse-trace.js";
+import type { StoredSkillLoad } from "../device-capture/store.js";
 import { fakeLangfuse, sendJson } from "../device-capture/test-support.js";
 import { cleanups, providers, running, scripted, splitByQuestion } from "../skill-suggestions/run-test-support.js";
 import { SkillSuggestionStore } from "../skill-suggestions/store.js";
 import { T0, batch, claudeCall, mark, userText, type setup, USER } from "../skill-suggestions/test-support.js";
+import type { Resolve } from "./group-uses.js";
 import { skillJudge } from "./judge.js";
 import { SkillJudgeWorker, type JudgeRuntime, type SkillJudgeOptions } from "./worker.js";
 
@@ -134,6 +136,10 @@ export function fakeSource(): FakeSource {
   };
   return source;
 }
+
+/** A finder of stored skills whose skills have one folder name, that of the load. */
+export const oneName = (find: (stored: StoredSkillLoad) => ReturnType<Resolve>): Resolve =>
+  Object.assign((stored: StoredSkillLoad) => find(stored), { namesOf: async (_skill: object, name: string) => [name] });
 
 export const RUNTIME = {
   source: { source_name: "Test source", source_formats: ["openai-chat"], base_url: "https://source.example.test/v1", api_key: "sk-test-key", source_provider: "other" },

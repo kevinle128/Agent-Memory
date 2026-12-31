@@ -90,7 +90,7 @@ describe("the stages whose calls are kept", () => {
   it("warns about no name that it knows", () => {
     warnUnknownModelCallStages({
       ...DEFAULT_LLM_CALL_LOG_CONFIG,
-      keepTextStages: ["skill-suggestion-split", "skill-suggestion-work-kind", "skill-suggestion-summary", "skill-suggestion-pair", "skill-suggestion-name", "skill_judge", "skill_group", "memory.l1-extract"],
+      keepTextStages: ["skill-suggestion-split", "skill-suggestion-work-kind", "skill-suggestion-summary", "skill-suggestion-pair", "skill-suggestion-name", "skill_judge", "skill_group", "skill_author", "memory.l1-extract"],
     }, logger);
     expect(logger.warn).not.toHaveBeenCalled();
   });

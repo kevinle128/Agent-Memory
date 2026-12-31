@@ -26,7 +26,7 @@ import type { SkillFile } from "./types.js";
 
 const NAME_MAX = 64;
 const DESCRIPTION_MAX = 1024;
-const BODY_MAX = 50_000;
+export const BODY_MAX = 50_000;
 const NAME_REGEX = /^[a-z0-9][a-z0-9-]*$/;
 const RESOURCE_TYPES = new Set(["text", "executable", "binary"]);
 

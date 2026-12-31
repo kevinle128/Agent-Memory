@@ -7,7 +7,7 @@
  */
 
 import type { MemoryPromptMode } from "../../config.js";
-import type { Skill, SkillChangeSource } from "./types.js";
+import { SYNCED_ORIGIN, type Skill, type SkillChangeSource } from "./types.js";
 
 export type SkillChangeKind = "create" | "update" | "files" | "rollback" | "promotion" | "template";
 
@@ -30,6 +30,7 @@ export interface ChangeApprovalPolicy {
 
 /**
  * Default rule:
+ *   - A change that the system proposes to a synced copy waits for approval, in every mode.
  *   - `chat` mode keeps the earlier behavior: every change applies.
  *   - A new skill applies: it replaces nothing. Where it may live is checked
  *     by the scope rule of the service, not here.
@@ -40,6 +41,7 @@ export interface ChangeApprovalPolicy {
  */
 export class DefaultChangeApprovalPolicy implements ChangeApprovalPolicy {
   decide(change: ChangeFacts, skill: Skill | null, mode: MemoryPromptMode): ApprovalDecision {
+    if (skill?.origin === SYNCED_ORIGIN && change.source === "extracted") return "require_approval";
     if (mode === "chat") return "apply";
     if (change.kind === "create" || skill === null) return "apply";
     if (skill.scope === "project") return "apply";

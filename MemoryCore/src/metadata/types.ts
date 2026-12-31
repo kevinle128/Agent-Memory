@@ -1395,7 +1395,7 @@ export interface ListDecisionRecordsQuery {
 // ── Models of the steps that call a model of a model source ──
 
 /** The stored names of the settings. A further step is one more entry here, with its default in `metadata_config_params.json`. */
-export const SKILL_MODEL_SETTINGS = ["skill_judge", "skill_split", "skill_pair", "skill_group"] as const;
+export const SKILL_MODEL_SETTINGS = ["skill_judge", "skill_split", "skill_pair", "skill_group", "skill_author"] as const;
 export type SkillModelName = (typeof SKILL_MODEL_SETTINGS)[number];
 /** The source id of `skill_pair` that stands for JEV: a fixed word, so the choice holds when its card is removed and added again. */
 export const JEV_CHOICE = "jev";

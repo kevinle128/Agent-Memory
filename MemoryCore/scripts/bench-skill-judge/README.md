@@ -158,6 +158,18 @@ Give the gateway address as `--base-url <url>`, with or without `/v1`. The tool 
 
 A long run stops when the Mac sleeps; `caffeinate -i` before the command prevents that.
 
+### The author step
+
+`improve` gives cases of the step that writes a change of a skill (`src/skill-judge/improve.ts`) to one model and keeps, for each case, the answer, the result of the checks, the tokens and the cost.
+
+```
+NINEROUTER_API_KEY=<key> bench improve --cases <file> --model <id> --base-url <url> --budget-usd <n> --out <file> [--effort <level>]
+```
+
+The case file is a list of `{ "id", "facts": { "skill", "bad", "good", "rejection" }, "versions" }`: `facts` is `ImproveFacts` of `improve.ts`. The call is the one of the product (`callSource`), to the Anthropic messages path of the gateway (`/v1/messages`); as in the product, the address cannot be an internal one. A call that the source refuses (`4xx` or `5xx`) adds nothing to the sum; a call that fails after the source began to answer, or gets no reply, adds the most that it can cost. Two faults one after the other stop the run.
+
+Before each call the tool adds the most that the call can cost (one input token for each UTF-8 byte of its prompt, 2,500 tokens for what the gateway adds, and 16,000 output tokens) to what the earlier calls cost, and it makes no call that could pass `--budget-usd`. When the gateway counts more tokens than that, the total can pass the limit by what that call cost above it, and the next call is checked against the new total. A model needs a price in `prices.json`. The level of reasoning is `medium` without `--effort`. Keep a file with real cases in `private/`.
+
 ## Key and prices
 
 The key file gives one entry for each case: the right answer of each question, and the accepted steps (`none` when `follow` is not `broken`).

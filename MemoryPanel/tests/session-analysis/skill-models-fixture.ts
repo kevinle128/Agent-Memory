@@ -1,10 +1,10 @@
 import type { ProviderGroup, SourceModel } from '../../web/src/lib/api/model-providers';
 import type { SkillModelSetting } from '../../web/src/lib/api/skill-models';
 
-const model = (id: string, more: Partial<SourceModel> = {}) =>
+export const model = (id: string, more: Partial<SourceModel> = {}) =>
   ({ id, display_name: id, enabled: true, available: true, ...more }) as SourceModel;
 
-const source = (group_id: string, more: Partial<ProviderGroup> = {}) =>
+export const source = (group_id: string, more: Partial<ProviderGroup> = {}) =>
   ({
     group_id,
     mode: 'custom_unified',

@@ -37,7 +37,7 @@ export interface SkillJudgeOptions<Row = UseRow> {
   /** Without it, the queue of the judge. */
   queue?: WorkerQueue<Row>;
   /** The key of the stop of the step; without it, that of the judge. */
-  stop?: "judge" | "group";
+  stop?: "judge" | "group" | "author";
   capture: DeviceCaptureStore;
   /** The switch of a team for one person. */
   team: (teamId: string, userId: string) => Promise<{ on: boolean; wasOn: (time: number) => boolean }>;
@@ -55,7 +55,7 @@ export interface SkillJudgeOptions<Row = UseRow> {
 
 export class SkillJudgeWorker<Row = UseRow> {
   private readonly store: WorkerQueue<Row>;
-  private readonly key: "judge" | "group";
+  private readonly key: "judge" | "group" | "author";
   private readonly sources: SkillSuggestionStore;
   private timer: ReturnType<typeof setInterval> | undefined;
   private busy = false;

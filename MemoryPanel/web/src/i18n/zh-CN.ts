@@ -2289,6 +2289,8 @@ export const zhCN = {
   'skillModels.step.skill-pair.what': '两个任务是否属于同一类工作。',
   'skillModels.step.skill-group.name': '合并技能的相同问题',
   'skillModels.step.skill-group.what': '将指出同一问题的评判合并。',
+  'skillModels.step.skill-author.name': '为技能撰写修改建议',
+  'skillModels.step.skill-author.what': '同一问题反复出现时，起草对技能的小幅修改。',
   'skillModels.choose': '选择模型',
   'skillModels.none': '未选择模型。团队无法开启该功能。建议：{{model}}。',
   'skillModels.gone': '{{model}} · 已不存在',

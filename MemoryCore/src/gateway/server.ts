@@ -93,6 +93,8 @@ import { SkillSuggestionStore } from "../skill-suggestions/store.js";
 import type { SkillReader } from "../skill-suggestions/read.js";
 import { startSkillSuggestions, type SkillSuggestionWorker } from "../skill-suggestions/worker.js";
 import { groupProblem, startSkillGroup } from "../skill-judge/group-problem.js";
+import { improveSkill, startSkillImprove } from "../skill-judge/improve-skill.js";
+import type { ImproveRow } from "../skill-judge/improve-store.js";
 import type { LinkRow } from "../skill-judge/group-store.js";
 import { skillJudge } from "../skill-judge/judge.js";
 import { startSkillJudge, type SkillJudgeWorker } from "../skill-judge/worker.js";
@@ -450,6 +452,7 @@ export class TdaiGateway {
   private skillSuggestions: SkillSuggestionWorker | null = null;
   private skillJudge: SkillJudgeWorker | null = null;
   private skillGroup: SkillJudgeWorker<LinkRow> | null = null;
+  private skillAuthor: SkillJudgeWorker<ImproveRow> | null = null;
   /** What the session history routes read; set only while the search runs. */
   private skillReader: SkillReader | null = null;
   private analyticsChClientInstance: AnalyticsChClient | null | undefined = undefined; // undefined = not yet initialized
@@ -1252,6 +1255,28 @@ export class TdaiGateway {
       runtime: async () => (await this.ensureMetadataService(instanceId)).skillModelRuntime("skill_group"),
       judge: groupProblem(group),
     });
+    // The suggestions read the groups, so they run only with the grouping, on a worker of their own.
+    const author = {
+      capture: store,
+      team: steps.team,
+      skills: async (teamId: string) => {
+        // The same skill core that a request of this instance gets.
+        const mode = this.storePool?.mode;
+        const core = mode === "tcvdb" || mode === "mongodb" ? await this.resolveSkillCoreForInstance(instanceId) : this.core.getSkillCore();
+        const metadata = await this.ensureMetadataService(instanceId);
+        // Without a skill core the finder knows no skill, so the core is never read.
+        return { core: core!, resolve: resolver(core, teamId, skillOwnerLookup(metadata)), asset: (skillId: string) => metadata.getAssetById(skillId) };
+      },
+      now: Date.now,
+      log: this.logger,
+      keep,
+    };
+    this.skillAuthor = startSkillImprove(this.skillGroup !== null, {
+      ...author,
+      models: analysisModels,
+      runtime: async () => (await this.ensureMetadataService(instanceId)).skillModelRuntime("skill_author"),
+      judge: improveSkill(author),
+    });
     return capture;
   }
 
@@ -1424,9 +1449,11 @@ export class TdaiGateway {
     // A call in flight writes nothing after this: the next start counts it as one try.
     await worker("skill-judge", () => this.skillJudge?.stop());
     await worker("skill-group", () => this.skillGroup?.stop());
+    await worker("skill-author", () => this.skillAuthor?.stop());
     this.skillSuggestions = null;
     this.skillJudge = null;
     this.skillGroup = null;
+    this.skillAuthor = null;
     this.skillReader = null;
     this.subscriptionPoolScheduler = null;
     this.webhookDeliveryWorker = null;

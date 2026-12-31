@@ -2332,6 +2332,8 @@ export const enUS = {
   'skillModels.step.skill-pair.what': 'Are two tasks the same kind of work.',
   'skillModels.step.skill-group.name': 'Group equal problems of a skill',
   'skillModels.step.skill-group.what': 'Joins judgements that name the same problem.',
+  'skillModels.step.skill-author.name': 'Write suggestions for a skill',
+  'skillModels.step.skill-author.what': 'Writes a small change of a skill when a problem repeats.',
   'skillModels.choose': 'Choose a model',
   'skillModels.none': 'No model chosen. Teams cannot turn this feature on. Suggested: {{model}}.',
   'skillModels.gone': '{{model}} · no longer there',
