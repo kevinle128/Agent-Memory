@@ -1,0 +1,949 @@
+/** The export with one conversation per session: which way a turn goes, what is sent and when, and the proof. */
+
+import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { gunzipSync } from "node:zlib";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { conversationProof, type ProvedCall } from "./conversation-proof.js";
+import { rebuild, type Range } from "./conversation.js";
+import { readCallRecord, readConversation } from "./langfuse-client.js";
+import type { LangfuseSender, SendOutcome } from "./langfuse-export.js";
+import { callRecordId, conversationRecordId, conversationTraceId, turnTraceId } from "./langfuse-trace.js";
+import { AGENT, batch, DEV, mark, rig, STREAM, T0, type Rig } from "./sessions-test-support.js";
+import { DeviceCaptureStore, type CaptureRow, type CaptureStoreOptions } from "./store.js";
+import { claudeSse, fakeLangfuse, httpRequest, httpResponse, sendJson, wsMsgRow, wsOpenRow } from "./test-support.js";
+
+const rigs: Rig[] = [];
+const servers: { close(): Promise<void> }[] = [];
+const make = () => (rigs.push(rig()), rigs.at(-1)!);
+afterEach(async () => {
+  vi.restoreAllMocks();
+  for (const r of rigs.splice(0)) r.remove();
+  await Promise.all(servers.splice(0).map((s) => s.close()));
+});
+
+type Options = Omit<CaptureStoreOptions, "sessionsFile" | "log">;
+const OFF: Options = { conversations: true };
+const ON: Options = { conversations: true, conversationExport: true };
+
+interface Span {
+  traceId: string;
+  spanId: string;
+  name: string;
+  attributes: { key: string; value: { stringValue?: string } }[];
+}
+const attr = (s: Span, key: string) => s.attributes.find((a) => a.key === key)?.value.stringValue;
+
+/** A sender that keeps the spans of each body, and answers what the test says. */
+function stand(h: Rig) {
+  const lf = {
+    answer: (): SendOutcome => ({ outcome: "sent" }),
+    bodies: [] as Span[][],
+    /** The turns that went up in the old form, whose turn record holds the first request. */
+    whole: (): string[] => lf.bodies.flat().filter((s) => s.name === "device-turn" && attr(s, "langfuse.trace.input") !== undefined).map((s) => attr(s, "langfuse.trace.metadata.turnId")!),
+  };
+  h.sender = {
+    send: async (json) => {
+      const out = lf.answer();
+      if (out.outcome === "sent") lf.bodies.push((JSON.parse(json) as { resourceSpans: { scopeSpans: { spans: Span[] }[] }[] }).resourceSpans[0]!.scopeSpans[0]!.spans);
+      return out;
+    },
+  } satisfies LangfuseSender;
+  return lf;
+}
+
+const chat = (turns: number) => Array.from({ length: turns }, (_, i) => ({ role: i % 2 ? "assistant" : "user", content: `invented message ${i} `.repeat(30) }));
+const SESSION = { "x-claude-code-session-id": "s-1" };
+
+/** One exchange whose request holds the first `turns` messages of one chat. Without a session id it is in no conversation. */
+function call(seq: number, turns: number, headers: Record<string, string> = SESSION, messages: unknown[] = chat(turns)): CaptureRow[] {
+  const request = httpRequest("/v1/messages", { model: "m", max_tokens: 100, messages }, headers);
+  return [
+    { seq, t: T0 + seq, kind: "req", ex: `e${seq}`, tool: "claude", agent: AGENT, pid: null, raw: request.toString("base64") },
+    { seq: seq + 1, t: T0 + seq + 1, kind: "res", ex: `e${seq}`, tool: "claude", agent: AGENT, pid: null, status: 200, raw: httpResponse(200, claudeSse(`answer ${seq}`)).toString("base64") },
+  ];
+}
+
+const sql = (h: Rig, statement: string) => {
+  const db = new DatabaseSync(h.sessions);
+  db.exec(statement);
+  db.close();
+};
+const marks = (h: Rig) => h.query<{ turn_id: string; langfuse_done: number }>(h.sessions, "SELECT turn_id, langfuse_done FROM device_capture_turns ORDER BY turn_id").map((r) => `${r.turn_id}:${r.langfuse_done}`);
+const cursors = (h: Rig) => h.query<{ current_cursor: number; langfuse_cursor: number }>(h.sessions, "SELECT current_cursor, langfuse_cursor FROM device_capture_conversations ORDER BY id").map((r) => [r.current_cursor, r.langfuse_cursor]);
+const answers = (h: Rig) => h.query<{ answer_sha256: string | null }>(h.sessions, "SELECT answer_sha256 FROM device_capture_conversation_pieces ORDER BY conversation, n").map((r) => r.answer_sha256);
+/** As after a proof of everything: the cursors are equal and each call has the hash of its answer. */
+const proved = (h: Rig) => sql(h, "UPDATE device_capture_conversations SET langfuse_cursor = current_cursor; UPDATE device_capture_conversation_pieces SET answer_sha256 = 'sent'");
+
+/** A turn with a chat call, then a turn whose only call is in no conversation. */
+async function twoTurns(h: Rig) {
+  await h.send(batch(call(1, 1), [mark("t1", 2)]));
+  await h.send(batch(call(3, 3, {}), [mark("t2", 4)]));
+  await h.service.exportPass();
+}
+
+async function restart(h: Rig, options: Options) {
+  h.open(true, options);
+  await h.drain();
+  await h.service.exportPass();
+}
+
+describe("the export of conversations: the setting", () => {
+  it("is refused without the conversations", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "conversation-export-"));
+    const store = new DeviceCaptureStore(path.join(dir, "metadata.history.db"), { sessionsFile: true, conversationExport: true });
+    expect(() => store.init()).toThrow("CAPTURE_CONVERSATION_EXPORT=on needs CAPTURE_CONVERSATIONS=on");
+    rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("the export of conversations: which way a turn goes", () => {
+  it("takes a turn with a call in a conversation, and leaves every other turn the old way", async () => {
+    const h = make();
+    const lf = stand(h);
+    h.open(true, ON);
+    await twoTurns(h);
+    // A turn whose only call is a side call, as for a title, has a session id but nothing in a conversation.
+    await h.send(batch(call(5, 1, { ...SESSION, "x-claude-code-request-class": "title" }), [mark("t3", 6)]));
+    await h.service.exportPass();
+    expect(lf.whole()).toEqual(["t2", "t3"]);
+    expect(marks(h)).toEqual(["t1:2", "t2:1", "t3:1"]);
+    expect(cursors(h)).toEqual([[1, 0]]);
+  });
+
+  for (const [what, options, up] of [["not", ON, ["t1"]], ["", OFF, ["t1", "t2"]]] as const) {
+    it(`does ${what} send a turn that waits for the conversation step the old way, with the form ${options === ON ? "on" : "off"}`, async () => {
+      const h = make();
+      const lf = stand(h);
+      h.open(true, options);
+      // The step runs for the first turn only, so the second one stays waiting; neither goes up while Langfuse is down.
+      const due = h.store.dueTurns.bind(h.store);
+      vi.spyOn(h.store, "dueTurns").mockImplementation((limit, o) => due(limit, o).filter((t) => t.turnId !== "t2"));
+      lf.answer = () => ({ outcome: "down" });
+      await h.send(batch(call(1, 1, {}), [mark("t1", 2)]));
+      await h.send(batch(call(3, 3, {}), [mark("t2", 4)]));
+      lf.answer = () => ({ outcome: "sent" });
+      h.now += 3 * 60_000;
+      // One batch takes the turns of a session one after the other: the second one is not added while it waits.
+      await h.service.exportPass();
+      expect(lf.whole()).toEqual(up);
+    });
+  }
+
+  it("sends nothing again at a start when the form was never on", async () => {
+    const h = make();
+    const lf = stand(h);
+    h.open(true, OFF);
+    await h.send(batch(call(1, 1), [mark("t1", 2)]));
+    await h.send(batch(call(3, 3), [mark("t2", 4)]));
+    await restart(h, OFF);
+    await restart(h, OFF);
+    expect(lf.whole()).toEqual(["t1", "t2"]);
+    expect(marks(h)).toEqual(["t1:1", "t2:1"]);
+  });
+
+  for (const [what, off] of [["", OFF], [", also when the conversations are off again", {}]] as const) {
+    it(`sends each turn that it took and did not prove once, whole, when it is switched off${what}`, async () => {
+      const h = make();
+      const lf = stand(h);
+      h.open(true, ON);
+      await h.send(batch(call(1, 1), [mark("t1", 2)]));
+      await h.send(batch(call(3, 3), [mark("t2", 4)]));
+      await h.service.exportPass();
+      expect(lf.whole()).toEqual([]);
+      h.close();
+      // The first call is proved.
+      sql(h, "UPDATE device_capture_conversations SET langfuse_cursor = 1");
+      await restart(h, off);
+      await restart(h, off);
+      expect(lf.whole()).toEqual(["t2"]);
+      expect(marks(h)).toEqual(["t1:2", "t2:1"]);
+    });
+  }
+});
+
+describe("the export of conversations: what Langfuse is proved to hold", () => {
+  for (const [form, options, marked] of [["on", ON, ["t1:2", "t2:2"]], ["off", OFF, ["t1:1", "t2:1"]]] as const) {
+  it(`goes back before a call whose turn is opened again by a late reply, and the hash of its answer goes, with the form ${form}`, async () => {
+    const h = make();
+    stand(h);
+    h.open(true, options);
+    await h.send(batch(call(1, 1), [mark("t1", 2)]));
+    await h.send(batch([call(3, 3)[0]!], [mark("t2", 3)]));
+    proved(h);
+    await h.send(batch([call(3, 3)[1]!]));
+    await h.drain();
+    expect(cursors(h)).toEqual([[2, 1]]);
+    expect(answers(h)).toEqual(["sent", null]);
+    expect(marks(h)).toEqual(marked);
+  });
+  }
+
+  it("goes back before a call that a late mark gives to another turn, also after a proof that came in between", async () => {
+    const h = make();
+    stand(h);
+    h.open(true, ON);
+    await h.send(batch([...call(1, 1), ...call(3, 3)], [mark("later", 4)]));
+    proved(h);
+    const step = vi.spyOn(h.store, "dueTurns").mockReturnValue([]);
+    await h.send(batch([], [mark("earlier", 2)], { id: "late", from: 5, to: 4 }));
+    // A proof of what was sent before the mark, between the mark and the step.
+    proved(h);
+    step.mockRestore();
+    await h.drain();
+    expect(cursors(h)).toEqual([[2, 0]]);
+  });
+
+  for (const [form, options] of [["on", ON], ["off", OFF]] as const) {
+    it(`goes back before a call of a socket that got more of its reply after the end of its turn, with the form ${form}`, async () => {
+      const h = make();
+      stand(h);
+      h.open(true, options);
+      const open: CaptureRow = { ...wsOpenRow(1), agent: AGENT, req: Buffer.from("GET /backend-api/codex/responses HTTP/1.1\r\nsession-id: cx-1\r\n\r\n").toString("base64") };
+      const msg = (seq: number, dir: "c2s" | "s2c", m: unknown): CaptureRow => ({ ...wsMsgRow(seq, dir, m), agent: AGENT });
+      const create = (text: string) => ({ type: "response.create", model: "gpt", input: [{ type: "message", role: "user", content: [{ type: "input_text", text }] }] });
+      const codex = (turn: string, end: number) => ({ turn_id: turn, session_id: "session-1", tool: "codex" as const, key: { agent: AGENT }, end_seq: end, ended_at: T0 + end * 10 });
+      await h.send(batch([open, msg(2, "c2s", create("one")), msg(3, "s2c", { type: "response.created", response: { id: "r1" } })], [codex("c1", 3)]));
+      proved(h);
+      await h.send(batch([msg(4, "s2c", { type: "response.completed", response: { id: "r1" } }), msg(5, "c2s", create("two"))], [codex("c2", 5)]));
+      expect(cursors(h)).toEqual([[2, 0]]);
+      expect(answers(h)).toEqual([null, null]);
+    });
+  }
+});
+
+// ── a stand-in of Langfuse that answers for what it took ─────────────────────────────────────────
+
+interface Copy {
+  id: string;
+  traceId: string;
+  name: string;
+  input?: string;
+  output?: string;
+  metadata: Record<string, string>;
+  json: string;
+}
+
+const META = "langfuse.observation.metadata.";
+
+/** Takes bodies as Langfuse does and keeps every copy of each record; a question for ids gets their metadata. */
+async function langfuse() {
+  const lf = {
+    records: new Map<string, Copy[]>(),
+    /** The copies of each body that was taken, in the order they came. */
+    bodies: [] as Copy[][],
+    answer: (_json: string): SendOutcome => ({ outcome: "sent" }),
+    /** A record that is taken with a 200 and not kept. */
+    drop: (_copy: Copy): boolean => false,
+    during: undefined as ((what: "send" | "question") => Promise<void>) | undefined,
+    questions: 0,
+    /** The number of record ids of each question. */
+    asked: [] as number[],
+    sender: undefined as unknown as LangfuseSender,
+    connection: { host: "", publicKey: "pk", secretKey: "sk" },
+    latest: (id: string) => lf.records.get(id)?.at(-1),
+    /** The records of the calls that went up, in order: number, trace and answer. */
+    calls: () => lf.bodies.flat().filter((c) => c.metadata.call !== undefined),
+    conversations: () => lf.bodies.flat().filter((c) => c.name === "conversation"),
+  };
+  lf.sender = {
+    send: async (json) => {
+      await lf.during?.("send");
+      const out = lf.answer(json);
+      if (out.outcome !== "sent") return out;
+      const spans = (JSON.parse(json) as { resourceSpans: { scopeSpans: { spans: (Span & Record<string, unknown>)[] }[] }[] }).resourceSpans[0]!.scopeSpans[0]!.spans;
+      const body = spans.map((s): Copy => ({
+        id: s.spanId, traceId: s.traceId, name: s.name, input: attr(s, "langfuse.observation.input") ?? attr(s, "langfuse.trace.input"), output: attr(s, "langfuse.observation.output") ?? attr(s, "langfuse.trace.output"),
+        metadata: Object.fromEntries(s.attributes.filter((a) => a.key.startsWith(META)).map((a) => [a.key.slice(META.length), a.value.stringValue!])), json: JSON.stringify(s),
+      }));
+      lf.bodies.push(body);
+      for (const c of body) if (!lf.drop(c)) (lf.records.get(c.id) ?? lf.records.set(c.id, []).get(c.id)!).push(c);
+      return out;
+    },
+  };
+  const server = await fakeLangfuse((req, res) => {
+    void (async () => {
+      lf.questions += 1;
+      await lf.during?.("question");
+      const [filter] = JSON.parse(req.query.get("filter")!) as { value: string[] | string }[];
+      if (Array.isArray(filter!.value)) lf.asked.push(filter!.value.length);
+      const found = [filter!.value].flat().flatMap((id) => lf.records.get(id) ?? []);
+      const texts = req.query.get("fields")!.includes("io");
+      sendJson(res, { data: found.map((c) => ({ id: c.id, traceId: c.traceId, metadata: c.metadata, ...(texts ? { input: c.input, output: c.output ?? null } : {}) })), meta: {} });
+    })();
+  });
+  servers.push(server);
+  lf.connection.host = server.url;
+  return lf;
+}
+type Langfuse = Awaited<ReturnType<typeof langfuse>>;
+
+const MIN = 60_000;
+const sha = (s: string) => createHash("sha256").update(s).digest("hex");
+const pass = (h: Rig) => h.service.exportPass();
+
+/** A Core with the form of the conversations on and a team whose Langfuse is the stand-in. */
+async function exporting() {
+  const h = make();
+  const lf = await langfuse();
+  h.sender = lf.sender;
+  h.connection = lf.connection;
+  h.open(true, ON);
+  return { h, lf };
+}
+
+/** Lets the quiet time pass and sends, then asks. */
+async function sendAndProve(h: Rig) {
+  h.now += 31 * MIN;
+  await pass(h);
+  h.now += MIN;
+  await pass(h);
+}
+
+const conversationText = async (h: Rig, teamId = "team-1", sessionId = "s-1") => {
+  const key = { userId: "user-a", teamId, tool: "claude", sessionId, subagentId: "" };
+  return { trace: conversationTraceId(key), text: (await h.store.conversationText(key, h.store.conversationCursor(key))).toString() };
+};
+const traceOf = (turnId: string, sessionId = "session-1") => turnTraceId({ deviceId: "dev-a", streamId: STREAM, sessionId, turnId });
+const answerOf = (seq: number) => claudeSse(`answer ${seq}`);
+
+describe("the export of conversations: the read of the waiting turns", () => {
+  it("still uses the index of the team, and looks a waiting turn up by its key", async () => {
+    const h = make();
+    h.open(true, ON);
+    const db = h.store.connection();
+    const prepare = db.prepare.bind(db);
+    const seen: string[] = [];
+    db.prepare = (statement: string) => (seen.push(statement), prepare(statement));
+    h.store.headTurns("langfuse", 10, { teamId: "team-1", now: T0, tried: false });
+    db.prepare = prepare;
+    const plan = (prepare(`EXPLAIN QUERY PLAN ${seen[0]}`).all(...Array(seen[0]!.match(/\?/g)!.length).fill("x")) as { detail: string }[]).map((r) => r.detail).filter((d) => /^(SEARCH|SCAN)/.test(d));
+    expect(plan.filter((d) => d.includes("device_capture_turns_waiting_langfuse_team"))).toHaveLength(2);
+    expect(plan.filter((d) => !d.includes("device_capture_turns_waiting_langfuse_team"))).toEqual([expect.stringMatching(/^SEARCH d USING .*INDEX sqlite_autoindex_device_capture_conversation_due_1 \(device_id=\? AND stream_id=\? AND turn_id=\?\)/)]);
+  });
+});
+
+describe("the export of conversations: the new searches", () => {
+  /** The plan of every statement that `run` prepares on this connection. */
+  function plans(db: DatabaseSync, run: () => void): { sql: string; plan: string }[] {
+    const prepare = db.prepare.bind(db);
+    const seen: string[] = [];
+    db.prepare = (statement: string) => (seen.push(statement), prepare(statement));
+    run();
+    db.prepare = prepare;
+    return seen.map((sql) => ({ sql, plan: (prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...Array(sql.match(/\?/g)?.length ?? 0).fill("x")) as { detail: string }[]).map((r) => r.detail).join(" | ") }));
+  }
+
+  it("at a start with the form off, read no table as a whole", async () => {
+    const h = make();
+    stand(h);
+    h.open(true, ON);
+    await h.send(batch(call(1, 1), [mark("t1", 2)]));
+    h.close();
+    // The statements of the start are recorded on the connection that the next store opens.
+    const prepare = DatabaseSync.prototype.prepare;
+    const seen: string[] = [];
+    vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(function (this: DatabaseSync, statement: string) {
+      seen.push(statement);
+      return prepare.call(this, statement);
+    });
+    h.open(true, OFF);
+    vi.restoreAllMocks();
+    const from = seen.findIndex((s) => s.includes("name = 'device_capture_turns_taken'"));
+    const plan = plans(h.store.connection(), () => {
+      for (const statement of seen.slice(from + 1)) if (/device_capture_(turns|turn_calls|conversations)\b/.test(statement)) h.store.connection().prepare(statement);
+    });
+    // A scan of one of these indexes reads only the rows that it is for.
+    const scans = plan.filter(({ plan: detail }) => /SCAN (?!\S+ USING (COVERING )?INDEX (device_capture_conversations_unproved|device_capture_turns_taken))/.test(detail));
+    expect(scans).toEqual([]);
+    expect(plan.find(({ sql }) => sql.startsWith("SELECT 1 FROM main.device_capture_turns"))!.plan).toContain("device_capture_turns_taken");
+    const calls = plan.find(({ sql }) => sql.includes("device_capture_turn_calls c"))!;
+    expect(calls.plan).toMatch(/SCAN v USING INDEX device_capture_conversations_unproved \| SEARCH c USING INDEX device_capture_turn_calls_conversation/);
+  });
+
+  it("find the unproved conversations by their index, for all teams and for one", () => {
+    const h = make();
+    h.open(true, ON);
+    const found = plans(h.store.connection(), () => (h.store.unprovedConversations(), h.store.unprovedConversations("team-1")));
+    expect(found).toHaveLength(2);
+    for (const { plan } of found) expect(plan).toMatch(/USING INDEX device_capture_conversations_unproved/);
+  });
+});
+
+describe("the export of conversations: what goes up and when", () => {
+  it("sends a quiet session: the records of its calls, then the conversation alone, and proves it with a question", async () => {
+    const { h, lf } = await exporting();
+    await h.send(batch(call(1, 1), [mark("t1", 2)]));
+    await h.send(batch(call(3, 3), [mark("t2", 4)]));
+    h.now += 29 * MIN;
+    await pass(h);
+    expect(lf.bodies).toEqual([]);
+    h.now += 2 * MIN;
+    await pass(h);
+    const { trace, text } = await conversationText(h);
+    expect(lf.bodies.at(-1)!.map((c) => [c.id, c.traceId])).toEqual([[conversationRecordId(trace), trace]]);
+    const conversation = lf.latest(conversationRecordId(trace))!;
+    expect(conversation.input).toBe(`${text}]}`);
+    expect(conversation.output).toBe(answerOf(3));
+    expect(conversation.metadata).toEqual({ cursor: "2" });
+    // Each request comes back from what Langfuse got: the ranges of its record on the text of the conversation.
+    for (const [seq, turn] of [[1, "t1"], [3, "t2"]] as const) {
+      const record = lf.latest(callRecordId(traceOf(turn), seq))!;
+      const request = rebuild(JSON.parse(record.input!) as Range[], (at, length) => Buffer.from(conversation.input!).subarray(at, at + length));
+      expect(sha(request.toString())).toBe(record.metadata.sha256);
+      expect(request).toEqual(Buffer.from(call(seq, seq)[0]!.raw!, "base64").subarray(-request.length));
+      expect(record.output).toBe(answerOf(seq));
+      expect(record.metadata).toMatchObject({ conversation: trace, answer_sha256: sha(answerOf(seq)) });
+    }
+    expect(cursors(h)).toEqual([[2, 0]]);
+    h.now += MIN;
+    await pass(h);
+    expect(cursors(h)).toEqual([[2, 2]]);
+    const sent = lf.bodies.length;
+    h.now += 24 * 60 * MIN;
+    await pass(h);
+    expect([lf.bodies.length, lf.questions]).toEqual([sent, 1]);
+  });
+
+  it("sends the same version again when Langfuse answers 200 and drops a record, and no newer one before the proof", async () => {
+    const { h, lf } = await exporting();
+    await h.send(batch(call(1, 1), [mark("t1", 2)]));
+    let drops = 1;
+    lf.drop = (c) => c.name === "conversation" && drops-- > 0;
+    await sendAndProve(h);
+    await h.send(batch(call(3, 3), [mark("t2", 4)]));
+    h.now += 13 * MIN;
+    await pass(h);
+    expect([cursors(h), lf.conversations().map((c) => c.metadata.cursor)]).toEqual([[[2, 0]], ["1"]]);
+    h.now += 2 * MIN;
+    await pass(h);
+    expect(lf.conversations().map((c) => c.metadata.cursor)).toEqual(["1", "1"]);
+    await sendAndProve(h);
+    await sendAndProve(h);
+    expect(cursors(h)).toEqual([[2, 2]]);
+    expect(lf.conversations().map((c) => c.metadata.cursor)).toEqual(["1", "1", "2"]);
+  });
+
+  it("holds back no other session when Langfuse refuses one for a day", async () => {
+    const { h, lf } = await exporting();
+    lf.answer = (json) => (json.includes('"s-refused"') ? { outcome: "permanent", status: 413 } : { outcome: "sent" });
+    await h.send(batch(call(1, 1, { "x-claude-code-session-id": "s-refused" }), [mark("t1", 2)]));
+    await h.send(batch(call(3, 3), [mark("t2", 4)]));
+    for (let hour = 0; hour < 24; hour++) {
+      h.now += 60 * MIN;
+      await pass(h);
+    }
+    expect(cursors(h)).toEqual([[1, 0], [1, 1]]);
+    expect(h.logs.filter((l) => l.includes("does not take conversation"))).toHaveLength(1);
+  });
+
+  for (const failed of [{ outcome: "down", status: 503 }, { outcome: "transient", status: 503 }, { outcome: "broken", error: "TimeoutError" }] as const) {
+    it(`starts the session again from its first POST after the wait of the team, when a POST is ${failed.outcome}`, async () => {
+      const { h, lf } = await exporting();
+      await h.send(batch(call(1, 1), [mark("t1", 2)]));
+      // The records of the calls are taken, the conversation is not.
+      let posts = 0;
+      lf.answer = () => (++posts === 2 ? failed : { outcome: "sent" });
+      h.now += 31 * MIN;
+      await pass(h);
+      h.now += MIN;
+      await pass(h);
+      expect([posts, lf.conversations()]).toEqual([2, []]);
+      h.now += 2 * MIN;
+      await pass(h);
+      h.now += MIN;
+      await pass(h);
+      expect(cursors(h)).toEqual([[1, 1]]);
+      expect([lf.calls().length, lf.conversations().length]).toEqual([2, 1]);
+    });
+  }
+
+  it("asks for at most 100 records in one question", async () => {
+    const { h, lf } = await exporting();
+    const rows = Array.from({ length: 110 }, (_, i) => call(2 * i + 1, 1)).flat();
+    await h.send(batch(rows, [mark("t1", 220)]));
+    await sendAndProve(h);
+    expect(lf.asked).toEqual([100, 11]);
+    expect(cursors(h)).toEqual([[110, 110]]);
+  });
+
+  for (const during of ["send", "question"] as const) {
+    it(`keeps the cursors different for a chat that comes during the ${during}, and sends it next`, async () => {
+      const { h, lf } = await exporting();
+      await h.send(batch(call(1, 1), [mark("t1", 2)]));
+      let once = true;
+      lf.during = async (what) => {
+        if (what !== during || !once) return;
+        once = false;
+        // Stored at once; the step of the drain runs beside the send.
+        await h.service.ingest(DEV, batch(call(3, 3), [mark("t2", 4)]));
+        await vi.waitFor(() => expect(cursors(h)[0]![0]).toBe(2), { timeout: 20_000 });
+      };
+      await sendAndProve(h);
+      expect(cursors(h)).toEqual([[2, 1]]);
+      await sendAndProve(h);
+      expect(cursors(h)).toEqual([[2, 2]]);
+      expect(lf.conversations().map((c) => c.metadata.cursor)).toEqual(["1", "2"]);
+    });
+  }
+
+  for (const [when, steps, sends] of [["before the send", 0, 1], ["after the send", 1, 1], ["after the proof", 2, 1]] as const) {
+    it(`asks Langfuse first after a restart ${when}, and sends only what is missing`, async () => {
+      const { h, lf } = await exporting();
+      await h.send(batch(call(1, 1), [mark("t1", 2)]));
+      if (steps > 0) ((h.now += 31 * MIN), await pass(h));
+      if (steps > 1) ((h.now += MIN), await pass(h));
+      h.open(true, ON);
+      h.now += 2 * MIN;
+      await pass(h);
+      h.now += MIN;
+      await pass(h);
+      expect(cursors(h)).toEqual([[1, 1]]);
+      expect(lf.conversations()).toHaveLength(sends);
+      expect(lf.calls()).toHaveLength(sends);
+    });
+  }
+
+  it("sends only the record that Langfuse lost when Core starts again before the proof", async () => {
+    const { h, lf } = await exporting();
+    await h.send(batch(call(1, 1), [mark("t1", 2)]));
+    await h.send(batch(call(3, 3), [mark("t2", 4)]));
+    lf.drop = (c) => c.id === callRecordId(traceOf("t2"), 3);
+    h.now += 31 * MIN;
+    await pass(h);
+    lf.drop = () => false;
+    h.open(true, ON);
+    h.now += 2 * MIN;
+    await pass(h);
+    // The call that was held does not go again; the last one goes always, since the conversation takes its answer.
+    expect(lf.calls().map((c) => c.metadata.call)).toEqual(["1", "2", "2"]);
+    h.now += MIN;
+    await pass(h);
+    expect(cursors(h)).toEqual([[2, 2]]);
+  });
+});
+
+describe("the export of conversations: replies and marks that come late", () => {
+  /** The second turn has its request only; its reply comes with the last batch. */
+  async function withLateReply(h: Rig) {
+    await h.send(batch(call(1, 1), [mark("t1", 2)]));
+    await h.send(batch([call(3, 3)[0]!], [mark("t2", 3)]));
+  }
+  const reply = () => batch([call(3, 3)[1]!]);
+
+  it("sends a call again when its reply comes after the proof, and only then the cursors are equal", async () => {
+    const { h, lf } = await exporting();
+    await withLateReply(h);
+    await sendAndProve(h);
+    expect(cursors(h)).toEqual([[2, 2]]);
+    const id = callRecordId(traceOf("t2"), 3);
+    expect(lf.latest(id)!.output).toBeUndefined();
+    await h.send(reply());
+    await h.drain();
+    expect(cursors(h)).toEqual([[2, 1]]);
+    await sendAndProve(h);
+    expect(lf.latest(id)!.output).toBe(answerOf(3));
+    expect(lf.latest(conversationRecordId((await conversationText(h)).trace))!.output).toBe(answerOf(3));
+    expect(cursors(h)).toEqual([[2, 2]]);
+  });
+
+  it("does not move the cursor for a proof that was on the way when a reply came, and sends the new answer", async () => {
+    const { h, lf } = await exporting();
+    await withLateReply(h);
+    h.now += 31 * MIN;
+    await pass(h);
+    // The step of the turn is done again before the question.
+    await h.send(reply());
+    await h.drain();
+    h.now += MIN;
+    await pass(h);
+    expect(cursors(h)).toEqual([[2, 0]]);
+    h.now += 15 * MIN;
+    await pass(h);
+    await sendAndProve(h);
+    expect(lf.latest(callRecordId(traceOf("t2"), 3))!.output).toBe(answerOf(3));
+    expect(cursors(h)).toEqual([[2, 2]]);
+  });
+
+  it("does not send a session while one of its turns waits for the conversation step", async () => {
+    const { h, lf } = await exporting();
+    await withLateReply(h);
+    const step = vi.spyOn(h.store, "dueTurns").mockReturnValue([]);
+    await h.send(reply());
+    h.now += 31 * MIN;
+    await pass(h);
+    expect(lf.bodies).toEqual([]);
+    step.mockRestore();
+    await h.drain();
+    await sendAndProve(h);
+    expect(cursors(h)).toEqual([[2, 2]]);
+  });
+
+  for (const when of ["after the proof", "with the proof on the way", "with a restart right after the mark"] as const) {
+    it(`sends a call that a late mark moved again under its new trace, ${when}`, async () => {
+      const { h, lf } = await exporting();
+      await h.send(batch([...call(1, 1), ...call(3, 3)], [mark("later", 4)]));
+      h.now += 31 * MIN;
+      await pass(h);
+      if (when === "after the proof") ((h.now += MIN), await pass(h));
+      await h.send(batch([], [mark("earlier", 2)], { id: "late", from: 5, to: 4 }));
+      if (when === "with a restart right after the mark") h.open(true, ON);
+      await h.drain();
+      h.now += MIN;
+      await pass(h);
+      expect(cursors(h)).toEqual([[2, 0]]);
+      h.now += 15 * MIN;
+      await pass(h);
+      await sendAndProve(h);
+      expect(cursors(h)).toEqual([[2, 2]]);
+      expect(lf.latest(callRecordId(traceOf("earlier"), 1))).toMatchObject({ traceId: traceOf("earlier"), metadata: { call: "1" } });
+      expect(lf.latest(callRecordId(traceOf("later"), 3))).toMatchObject({ traceId: traceOf("later"), metadata: { call: "2" } });
+    });
+  }
+});
+
+describe("the export of conversations: between the two forms", () => {
+  it("sends each unproved turn whole when switched off, and the same ids again when switched on", async () => {
+    const { h, lf } = await exporting();
+    await h.send(batch(call(1, 1), [mark("t1", 2)]));
+    await h.send(batch(call(3, 3), [mark("t2", 4)]));
+    lf.drop = () => true;
+    h.now += 31 * MIN;
+    await pass(h);
+    lf.drop = () => false;
+    const small = () => lf.calls().map((c) => c.id);
+    const first = small();
+    await restart(h, OFF);
+    expect(lf.bodies.flat().filter((c) => c.name === "device-turn" && c.input !== undefined).map((c) => c.traceId)).toEqual([traceOf("t1"), traceOf("t2")]);
+    h.open(true, ON);
+    h.now += 2 * MIN;
+    await pass(h);
+    h.now += MIN;
+    await pass(h);
+    expect(cursors(h)).toEqual([[2, 2]]);
+    expect(small()).toEqual([...first, ...first]);
+  });
+
+  it("sends a session from call 1 at the first switch-on, and every record of the old way stays as it was", async () => {
+    const h = make();
+    const lf = await langfuse();
+    h.sender = lf.sender;
+    h.connection = lf.connection;
+    h.open(true, OFF);
+    await h.send(batch(call(1, 1), [mark("t1", 2)]));
+    await h.send(batch(call(3, 3), [mark("t2", 4)]));
+    const old = lf.bodies.flat().map((c) => c.id);
+    expect(marks(h)).toEqual(["t1:1", "t2:1"]);
+    h.open(true, ON);
+    h.now += 2 * MIN;
+    await pass(h);
+    h.now += MIN;
+    await pass(h);
+    expect(cursors(h)).toEqual([[2, 2]]);
+    const added = lf.bodies.flat().slice(old.length);
+    expect(added.map((c) => c.name === "conversation" ? "conversation" : c.metadata.call)).toEqual(["1", "2", "conversation"]);
+    for (const id of old) expect(lf.records.get(id)).toHaveLength(1);
+  });
+
+  it("replaces the turn record of a turn that the old way sent when a late reply opens it again", async () => {
+    const h = make();
+    const lf = await langfuse();
+    h.sender = lf.sender;
+    h.connection = lf.connection;
+    h.open(true, OFF);
+    await h.send(batch([call(1, 1)[0]!], [mark("t1", 1)]));
+    h.open(true, ON);
+    await h.send(batch([call(1, 1)[1]!]));
+    await h.drain();
+    await sendAndProve(h);
+    expect(marks(h)).toEqual(["t1:2"]);
+    const roots = lf.bodies.flat().filter((c) => c.name === "device-turn");
+    expect([roots[0]!.id, roots[0]!.input !== undefined, roots.at(-1)!.id, roots.at(-1)!.input]).toEqual([roots.at(-1)!.id, true, roots[0]!.id, undefined]);
+  });
+});
+
+describe("the export of conversations: a socket", () => {
+  const open: CaptureRow = { ...wsOpenRow(1), agent: AGENT, req: Buffer.from("GET /backend-api/codex/responses HTTP/1.1\r\nsession-id: cx-1\r\n\r\n").toString("base64") };
+  const msg = (seq: number, dir: "c2s" | "s2c", m: unknown): CaptureRow => ({ ...wsMsgRow(seq, dir, m), agent: AGENT });
+  const create = (text: string) => ({ type: "response.create", model: "gpt", input: [{ type: "message", role: "user", content: [{ type: "input_text", text }] }] });
+  const event = (type: string, id: string) => ({ type, response: { id } });
+  const codex = (turn: string, end: number) => ({ turn_id: turn, session_id: "session-1", tool: "codex" as const, key: { agent: AGENT }, end_seq: end, ended_at: T0 + end * 10 });
+  const first = [open, msg(2, "c2s", create("one")), msg(3, "s2c", event("response.created", "r1")), msg(4, "c2s", create("two")), msg(5, "s2c", event("response.created", "r2"))];
+  const late = msg(6, "s2c", event("response.completed", "r2"));
+  const answers = (lf: Langfuse) => [2, 4].map((seq) => lf.latest(callRecordId(traceOf("c1"), seq))!.output!);
+
+  it("has a record for each call, and a reply that came after the end of the turn is in the record of its request, once", async () => {
+    const { h, lf } = await exporting();
+    await h.send(batch(first, [codex("c1", 5)]));
+    await h.send(batch([late], [], { id: "more", from: 6, to: 6 }));
+    await sendAndProve(h);
+    expect(lf.calls().map((c) => c.metadata.call)).toEqual(["1", "2"]);
+    expect(new Set(lf.calls().map((c) => c.metadata.exchange)).size).toBe(1);
+    expect(answers(lf)[0]).toBe(JSON.stringify(event("response.created", "r1")));
+    expect(answers(lf)[1]!.split("response.completed")).toHaveLength(2);
+  });
+
+  it("sends a call again when a later turn begins with more of its reply", async () => {
+    const { h, lf } = await exporting();
+    await h.send(batch(first, [codex("c1", 5)]));
+    await sendAndProve(h);
+    await h.send(batch([late, msg(7, "c2s", create("three"))], [codex("c2", 7)], { id: "more", from: 6, to: 7 }));
+    await h.drain();
+    await sendAndProve(h);
+    expect(answers(lf)[1]!.split("response.completed")).toHaveLength(2);
+    expect(cursors(h)).toEqual([[3, 3]]);
+  });
+});
+
+describe("the export of conversations: two teams", () => {
+  async function twoTeams(connected: string[] = ["team-1", "team-2"]) {
+    const h = make();
+    const of = { "team-1": await langfuse(), "team-2": await langfuse() };
+    h.teams = async () => (["team-1", "team-2"] as const).filter((t) => connected.includes(t)).map((teamId) => ({ teamId, sender: of[teamId].sender, connection: of[teamId].connection }));
+    h.open(true, ON);
+    return { h, a: of["team-1"], b: of["team-2"] };
+  }
+  const OTHER_USER = { deviceId: "dev-a", userId: "user-b" };
+  const MOVED = "said only in the call that moves";
+  const STAYS = "said in a call that stays";
+  const said = (content: string) => [{ role: "user", content }];
+  /** Two calls of one turn that share no message; then the mark of a turn of team 2 takes the first one. */
+  const first = (h: Rig) => h.send(batch([...call(1, 1, SESSION, said(MOVED)), ...call(3, 1, SESSION, said(STAYS))], [mark("later", 4)]));
+  const lateMark = async (h: Rig) => {
+    h.team = "team-2";
+    await h.send(batch([], [mark("earlier", 2)], { id: "late", from: 5, to: 4 }));
+    await h.drain();
+  };
+  const conversationOf = async (h: Rig, lf: Langfuse, teamId: string) => lf.latest(conversationRecordId((await conversationText(h, teamId)).trace))!;
+
+  async function expectBothSent(h: Rig, a: Langfuse, b: Langfuse) {
+    const own = await conversationOf(h, a, "team-1");
+    expect([own.input!.includes(STAYS), own.input!.includes(MOVED), own.metadata.cursor]).toEqual([true, false, "3"]);
+    const other = await conversationOf(h, b, "team-2");
+    expect([other.input!.includes(MOVED), other.input!.includes(STAYS), other.metadata.cursor]).toEqual([true, false, "1"]);
+    expect(b.calls().map((c) => c.id)).toEqual([callRecordId(traceOf("earlier"), 1)]);
+    expect(a.latest(callRecordId(traceOf("later"), 3))!.metadata.call).toBe("3");
+    // Nothing of the turn of the second team goes to the first one after the mark.
+    expect(a.bodies.flat().filter((c) => c.traceId === traceOf("earlier"))).toEqual([]);
+    expect(cursors(h)).toEqual([[3, 3], [1, 1]]);
+    expect(marks(h)).toEqual(["earlier:2", "later:2"]);
+  }
+
+  it("gives each team its own calls when a late mark comes before the first send", async () => {
+    const { h, a, b } = await twoTeams();
+    await first(h);
+    await lateMark(h);
+    await sendAndProve(h);
+    await expectBothSent(h, a, b);
+  });
+
+  it("sends the conversation again without the moved call when a late mark comes after the proof", async () => {
+    const { h, a, b } = await twoTeams();
+    await first(h);
+    await sendAndProve(h);
+    const before = await conversationOf(h, a, "team-1");
+    expect([before.input!.includes(MOVED), before.metadata.cursor]).toEqual([true, "2"]);
+    await lateMark(h);
+    await sendAndProve(h);
+    await expectBothSent(h, a, b);
+    // The same record gets the new text, and the record of the moved call stays.
+    expect((await conversationOf(h, a, "team-1")).id).toBe(before.id);
+    expect(a.records.get(callRecordId(traceOf("later"), 1))).toHaveLength(1);
+  });
+
+  it("does not count a version that was on the way when the conversation was built again", async () => {
+    const { h, a, b } = await twoTeams();
+    await first(h);
+    h.now += 31 * MIN;
+    await pass(h);
+    await lateMark(h);
+    h.now += MIN;
+    await pass(h);
+    // No question for a version whose last call is not in the list any more.
+    expect(a.questions).toBe(0);
+    expect(cursors(h)).toEqual([[3, 0], [1, 0]]);
+    await sendAndProve(h);
+    await expectBothSent(h, a, b);
+  });
+
+  it("sends nothing of a conversation while it is built again", async () => {
+    const { h, a } = await twoTeams();
+    await h.send(batch(call(1, 1, SESSION, said("said before")), [mark("t0", 2)]));
+    await h.send(batch([...call(3, 1, SESSION, said(MOVED)), ...call(5, 1, SESSION, said(STAYS))], [mark("later", 6)]));
+    await sendAndProve(h);
+    const sent = a.conversations().length;
+    // The step adds the first turn again, and not yet the one with the call that stays.
+    const due = h.store.dueTurns.bind(h.store);
+    const stop = vi.spyOn(h.store, "dueTurns").mockImplementation((limit, o) => due(limit, o).filter((t) => t.turnId !== "later"));
+    h.team = "team-2";
+    await h.send(batch([], [mark("earlier", 4)], { id: "late", from: 7, to: 6 }));
+    await h.drain();
+    await sendAndProve(h);
+    expect(a.conversations()).toHaveLength(sent);
+    stop.mockRestore();
+    await h.drain();
+    await sendAndProve(h);
+    const own = await conversationOf(h, a, "team-1");
+    expect([own.input!.includes("said before"), own.input!.includes(STAYS), own.input!.includes(MOVED)]).toEqual([true, true, false]);
+  });
+
+  it("gives nothing to a team without a connection, and still updates the other one", async () => {
+    const { h, a, b } = await twoTeams(["team-1"]);
+    await first(h);
+    await sendAndProve(h);
+    await lateMark(h);
+    await sendAndProve(h);
+    expect((await conversationOf(h, a, "team-1")).input!.includes(MOVED)).toBe(false);
+    expect(b.bodies).toEqual([]);
+    expect(cursors(h)).toEqual([[3, 3], [1, 0]]);
+  });
+
+  for (const [waiting, state, sent] of [["of another team does not hold back", "team_id = 'team-2', resolved = 1", 1], ["whose team is not known yet holds back", "team_id = NULL, resolved = 0", 0]] as const) {
+    it(`sends the conversation that was built again: a waiting turn of the same user ${waiting} it`, async () => {
+      const { h, lf } = await exporting();
+      await first(h);
+      await lateMark(h);
+      const due = h.store.dueTurns.bind(h.store);
+      vi.spyOn(h.store, "dueTurns").mockImplementation((limit, o) => due(limit, o).filter((t) => t.turnId !== "other"));
+      await h.send(batch(call(1, 1, SESSION, said("on another stream")), [mark("other", 2)], { id: "of-stream-2", stream: "stream-2" }));
+      sql(h, `UPDATE device_capture_turns SET ${state} WHERE turn_id = 'other'`);
+      await sendAndProve(h);
+      expect(lf.conversations()).toHaveLength(sent);
+    });
+  }
+
+  it("takes no proof for a conversation whose list is empty, and sends no record for it", async () => {
+    const { h, lf } = await exporting();
+    await first(h);
+    vi.spyOn(h.store, "addCall").mockImplementation(() => {
+      throw new Error("stopped");
+    });
+    await lateMark(h);
+    // The turns do not wait any more, as if the step had found nothing to add.
+    sql(h, "DELETE FROM device_capture_conversation_due");
+    expect(h.store.proveConversation(1, 2)).toBe(false);
+    // An empty text must not take the place of the record that Langfuse has.
+    await sendAndProve(h);
+    expect([lf.conversations(), lf.calls(), lf.questions]).toEqual([[], [], 0]);
+    expect(cursors(h)).toEqual([[2, 0]]);
+  });
+
+  it("sends no call whole to another team, also when a conversation cannot be built again", async () => {
+    const { h, b } = await twoTeams();
+    await first(h);
+    sql(h, "DELETE FROM device_capture_rows WHERE seq = 3");
+    await lateMark(h);
+    await sendAndProve(h);
+    expect(b.bodies).toEqual([]);
+    expect(marks(h)).toEqual(["earlier:2", "later:2"]);
+  });
+
+  it("gives each user of one team its own calls when a late mark of another user comes", async () => {
+    const { h, lf } = await exporting();
+    await first(h);
+    await sendAndProve(h);
+    await h.send(batch([], [mark("earlier", 2)], { id: "late", from: 5, to: 4 }), OTHER_USER);
+    await h.drain();
+    await sendAndProve(h);
+    const of = (userId: string) => lf.latest(conversationRecordId(conversationTraceId({ userId, teamId: "team-1", tool: "claude", sessionId: "s-1", subagentId: "" })))!;
+    expect([of("user-a").input!.includes(STAYS), of("user-a").input!.includes(MOVED)]).toEqual([true, false]);
+    expect([of("user-b").input!.includes(MOVED), of("user-b").input!.includes(STAYS)]).toEqual([true, false]);
+    expect(cursors(h)).toEqual([[3, 3], [1, 1]]);
+  });
+
+  it("sends no turn record with the conversation of another user, also when it cannot be built again", async () => {
+    const { h, lf } = await exporting();
+    await first(h);
+    sql(h, "DELETE FROM device_capture_rows WHERE seq = 3");
+    await h.send(batch([], [mark("earlier", 2)], { id: "late", from: 5, to: 4 }), OTHER_USER);
+    await h.drain();
+    await sendAndProve(h);
+    expect(lf.bodies.flat().filter((c) => c.traceId === traceOf("earlier")).map((c) => c.id)).toEqual([callRecordId(traceOf("earlier"), 1)]);
+  });
+
+  it("sends whole, when switched off, the turns of a conversation that is being built again", async () => {
+    const h = make();
+    const lf = stand(h);
+    h.open(true, ON);
+    // A turn of another stream has a call in the same conversation; the late mark does not open it again.
+    await h.send(batch(call(1, 1, SESSION, said("on another stream")), [mark("u1", 2)], { id: "of-stream-2", stream: "stream-2" }));
+    await first(h);
+    // Core stops right after the conversation was taken apart.
+    vi.spyOn(h.store, "addCall").mockImplementation(() => {
+      throw new Error("stopped");
+    });
+    await lateMark(h);
+    vi.restoreAllMocks();
+    h.open(true, OFF);
+    await pass(h);
+    expect(lf.whole()).toEqual(expect.arrayContaining(["later", "u1"]));
+    expect(marks(h)).toEqual(["earlier:0", "later:1", "u1:1"]);
+  });
+});
+
+describe("the export of conversations: the proof over everything", () => {
+  /** The hash from what Core stores, and from what Langfuse answers for the same calls. */
+  async function proofs(h: Rig, lf: Langfuse) {
+    const { trace, text } = await conversationText(h);
+    const rows = h.query<{ seq: number; trace_id: string; n: number; ranges: Uint8Array; sha256: string; answer_sha256: string }>(
+      h.sessions,
+      "SELECT t.seq, t.trace_id, t.n, p.ranges, p.sha256, p.answer_sha256 FROM device_capture_turn_calls t JOIN device_capture_conversation_pieces p ON p.conversation = t.conversation AND p.n = t.n ORDER BY t.n",
+    );
+    const core = conversationProof(Buffer.from(text), rows.map((r) => ({ n: r.n, ranges: gunzipSync(r.ranges).toString("utf8"), sha256: r.sha256, answerSha256: r.answer_sha256 })));
+    const conversation = await readConversation(lf.connection, { traceId: trace, id: conversationRecordId(trace) });
+    const calls: ProvedCall[] = [];
+    for (const r of rows) {
+      const found = await readCallRecord(lf.connection, { traceId: r.trace_id, id: callRecordId(r.trace_id, r.seq) });
+      if (found) calls.push({ n: found.n, ranges: found.ranges, sha256: found.sha256, answerSha256: sha(found.answer) });
+    }
+    return { core, langfuse: conversation && conversationProof(conversation.text, calls), cursor: conversation?.cursor };
+  }
+
+  async function proved() {
+    const { h, lf } = await exporting();
+    await h.send(batch(call(1, 1), [mark("t1", 2)]));
+    await h.send(batch(call(3, 3), [mark("t2", 4)]));
+    await sendAndProve(h);
+    return { h, lf, second: lf.records.get(callRecordId(traceOf("t2"), 3))! };
+  }
+
+  it("is equal when Langfuse holds the text and every call record", async () => {
+    const { h, lf } = await proved();
+    const got = await proofs(h, lf);
+    expect(got.langfuse).toBe(got.core);
+    expect(got.cursor).toBe(2);
+  });
+
+  for (const [what, damage] of [
+    ["a call record is missing", (copies: Copy[]) => void copies.splice(0)],
+    ["the ranges of a record are cut", (copies: Copy[]) => void (copies[0] = { ...copies[0]!, input: copies[0]!.input!.slice(0, 5) })],
+    ["only the answer of a record is another one", (copies: Copy[]) => void (copies[0] = { ...copies[0]!, output: "" })],
+    ["a record names another request", (copies: Copy[]) => void (copies[0] = { ...copies[0]!, metadata: { ...copies[0]!.metadata, sha256: "0" } })],
+  ] as const) {
+    it(`is not equal when ${what}`, async () => {
+      const { h, lf, second } = await proved();
+      damage(second);
+      const got = await proofs(h, lf);
+      expect(got.langfuse).not.toBe(got.core);
+    });
+  }
+
+  it("is not equal when the text of the conversation is cut", async () => {
+    const { h, lf } = await proved();
+    const copies = lf.records.get(conversationRecordId((await conversationText(h)).trace))!;
+    copies[0] = { ...copies[0]!, input: `${copies[0]!.input!.slice(0, 100)}]}` };
+    const got = await proofs(h, lf);
+    expect(got.langfuse).not.toBe(got.core);
+  });
+
+  it("reads a text that is larger than the limit of the other reads", async () => {
+    const lf = await langfuse();
+    const input = `{"messages":["${"x".repeat(25 * 1024 * 1024)}"]}`;
+    lf.records.set("id", [{ id: "id", traceId: "trace", name: "conversation", input, metadata: { cursor: "3" }, json: "" }]);
+    const found = await readConversation(lf.connection, { traceId: "trace", id: "id" });
+    expect([found!.cursor, found!.text.length]).toEqual([3, input.length - 2]);
+  });
+});

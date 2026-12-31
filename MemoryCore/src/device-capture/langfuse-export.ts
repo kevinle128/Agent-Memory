@@ -7,6 +7,7 @@
 
 import { promisify } from "node:util";
 import { gzip } from "node:zlib";
+import { MAX_BODY_BYTES } from "./langfuse-trace.js";
 
 const gzipAsync = promisify(gzip);
 
@@ -35,6 +36,8 @@ export interface LangfuseSender {
 
 const PERMANENT = new Set([400, 413, 422]);
 const TIMEOUT_MS = 60_000;
+/** A body over the size that a text is cut for holds a record that is never cut: its POST gets this long. */
+const LARGE_TIMEOUT_MS = 120_000;
 const HEALTH_TIMEOUT_MS = 5_000;
 
 /** A sender, or null when Langfuse is off or the host or a key is missing. */
@@ -71,7 +74,7 @@ export function createLangfuseSender(cfg: LangfuseSettings, fetchImpl: typeof fe
             "x-langfuse-ingestion-version": "4",
           },
           body,
-          signal: AbortSignal.timeout(timeoutMs),
+          signal: AbortSignal.timeout(Buffer.byteLength(json) > MAX_BODY_BYTES ? LARGE_TIMEOUT_MS : timeoutMs),
         });
         // The answer is not read: free the connection.
         await res.body?.cancel().catch(() => undefined);

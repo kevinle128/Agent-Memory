@@ -15,6 +15,7 @@ import { pathToFileURL } from "node:url";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { gunzip, gunzipSync, gzip, gzipSync } from "node:zlib";
+import { turnTraceId } from "./langfuse-trace.js";
 import { isConversationRow, openConversationRow, packConversationRow, readConversationRow, type ConversationRow, type Range as CallRange, type StoredRequest } from "./conversation.js";
 import { buildProjectIdentity } from "./project-identity.js";
 import { READ_ALL, type ReadScope, type ViewerScope } from "./read-access.js";
@@ -250,6 +251,11 @@ export interface CaptureStoreOptions {
    * the sessions file. Off (the default), no table, column or row is different. Rows stored so are read in both cases.
    */
   conversations?: boolean;
+  /**
+   * The chat calls of a turn go to Langfuse as one record of their conversation and a small record each, not whole with the
+   * turn. It needs `conversations`.
+   */
+  conversationExport?: boolean;
   /** Gets one line with the time of each step of `init`. */
   log?: { info(message: string): void };
 }
@@ -301,6 +307,15 @@ export interface ConversationKey {
   sessionId: string;
   /** Empty for the main agent. */
   subagentId: string;
+}
+
+/** A conversation up to the call `n`, and its calls after the one that Langfuse is proved to hold (`from`). */
+export interface ConversationVersion {
+  key: ConversationKey;
+  startedAt: number;
+  from: number;
+  n: number;
+  calls: { n: number; seq: number; deviceId: string; streamId: string; traceId: string; sha256: string; ranges: Uint8Array; answer: string | null }[];
 }
 
 /** One call of a chat, to be added to its conversation. */
@@ -391,6 +406,9 @@ const STEP_SQL: Record<TurnStep, { ready: string; waits: string }> = {
   l0: { ready: "t.l0_done = 0 AND t.timeline_done = 1 AND t.resolved = 1", waits: "p.l0_done = 0" },
   langfuse: { ready: "t.langfuse_done = 0 AND t.langfuse_failed = 0 AND t.langfuse_next_at <= ?", waits: "p.langfuse_done = 0 AND p.langfuse_failed = 0" },
 };
+
+/** A turn `t` that does not wait for its calls to be added to their conversations. */
+const NOT_DUE = "NOT EXISTS (SELECT 1 FROM main.device_capture_conversation_due d WHERE d.device_id = t.device_id AND d.stream_id = t.stream_id AND d.turn_id = t.turn_id)";
 
 /** A capture file as a statement names it: the one that takes the writes, or the one attached read-only. */
 type File = "main" | "other";
@@ -672,6 +690,10 @@ export class DeviceCaptureStore {
   private sessions = false;
   /** The conversations are on: complete turns wait for their step. */
   private conversations = false;
+  /** The turns with a call in a conversation of their team go to Langfuse in the form of the conversations. */
+  private conversationExport = false;
+  /** How often each conversation lost a proof since the start: a send that read it before counts for nothing. */
+  private readonly proofsLost = new Map<number, number>();
   /** The file that takes no writes is attached as `other`. */
   private attached = false;
   /** The files that have the index of the waiting turns of a team, as found at start. */
@@ -699,6 +721,8 @@ export class DeviceCaptureStore {
     this.sessions = sessionsFile !== null && this.options.sessionsFile === true;
     this.conversations = this.options.conversations === true;
     if (this.conversations && !this.sessions) throw new Error("CAPTURE_CONVERSATIONS=on needs CAPTURE_SESSIONS_FILE=on");
+    this.conversationExport = this.options.conversationExport === true;
+    if (this.conversationExport && !this.conversations) throw new Error("CAPTURE_CONVERSATION_EXPORT=on needs CAPTURE_CONVERSATIONS=on");
     let other: string | null = null;
     if (sessionsFile !== null && (this.sessions || existsSync(sessionsFile))) {
       const { gen, complete } = recordSwitch(Db, sessionsFile, this.sessions ? "sessions" : "old");
@@ -849,7 +873,14 @@ export class DeviceCaptureStore {
     this.db.exec("CREATE INDEX IF NOT EXISTS device_capture_turns_pending_timeline ON device_capture_turns (device_id, stream_id, end_seq) WHERE complete = 1 AND recorded = 1 AND timeline_done = 0");
     if (this.sessions) {
       this.sessionsSchema?.(this.db);
-      if (this.conversations) createConversationTables(this.db);
+      if (this.conversations) {
+        createConversationTables(this.db);
+        // Of the answer as it was sent to Langfuse; empty until the call is sent.
+        this.addMissingColumns("device_capture_conversation_pieces", { answer_sha256: "TEXT" });
+        this.db.exec("CREATE INDEX IF NOT EXISTS device_capture_conversations_unproved ON device_capture_conversations (team_id) WHERE current_cursor <> langfuse_cursor");
+        // The turns that the form of the conversations took, for the look at a start with that form off.
+        this.db.exec("CREATE INDEX IF NOT EXISTS device_capture_turns_taken ON device_capture_turns (device_id, stream_id, turn_id) WHERE langfuse_done = 2");
+      }
       // Made last: its presence says that the schema is whole. The history file does not get it.
       this.db.exec("CREATE INDEX IF NOT EXISTS device_capture_turns_open ON device_capture_turns (device_id, stream_id, end_seq) WHERE complete = 0");
     }
@@ -858,6 +889,40 @@ export class DeviceCaptureStore {
     if (other !== null) this.db.prepare("ATTACH DATABASE ? AS other").run(`${pathToFileURL(other).href}?mode=ro`);
     this.teamIndexed = new Set(this.files().filter((f) => this.db.prepare(`SELECT 1 FROM ${f}.sqlite_master WHERE type = 'index' AND name = ?`).get(TEAM_WAITING_INDEX) !== undefined));
     step("attach");
+    this.giveBackUnproved();
+    step("unproved");
+  }
+
+  /**
+   * With the form of the conversations off, the turns that it took (2) and has not proved go up whole. A turn that went up
+   * whole (1) is not set back, so no start sends it a second time.
+   */
+  private giveBackUnproved(): void {
+    if (!this.sessions || this.conversationExport) return;
+    // A turn gets the mark only while the conversations are on, and they make this index.
+    if (!this.db.prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'index' AND name = 'device_capture_turns_taken'").get()) return;
+    // A turn that waits to be added again, as after its conversation was taken apart, has no call in the list: it is not proved.
+    this.db
+      .prepare("UPDATE main.device_capture_turns SET langfuse_done = 0 WHERE langfuse_done = 2 AND (device_id, stream_id, turn_id) IN (SELECT device_id, stream_id, turn_id FROM main.device_capture_conversation_due)")
+      .run();
+    // Without such a turn, as when the form was never on, no call has to be followed to its turn.
+    if (!this.db.prepare("SELECT 1 FROM main.device_capture_turns WHERE langfuse_done = 2 LIMIT 1").get()) return;
+    const calls = this.db
+      .prepare(
+        `SELECT c.device_id, c.stream_id, c.seq, c.trace_id FROM main.device_capture_conversations v
+           CROSS JOIN main.device_capture_turn_calls c ON c.conversation = v.id AND c.n > v.langfuse_cursor WHERE v.current_cursor <> v.langfuse_cursor`,
+      )
+      .all() as { device_id: string; stream_id: string; seq: number; trace_id: string }[];
+    const back = this.db.prepare(`UPDATE main.device_capture_turns SET langfuse_done = 0 WHERE ${TURN} AND langfuse_done = 2`);
+    this.tx(() => {
+      const seen = new Set<string>();
+      for (const c of calls) {
+        if (seen.has(c.trace_id)) continue;
+        seen.add(c.trace_id);
+        const turn = this.turnOfCall(c.device_id, c.stream_id, c.seq, c.trace_id);
+        if (turn) back.run(turn.deviceId, turn.streamId, turn.turnId);
+      }
+    });
   }
 
   /** The stored body of a new row, in the form of the file that takes the writes. */
@@ -1659,6 +1724,9 @@ export class DeviceCaptureStore {
     if (moved !== null) changedOne(rows.length);
     this.noteReopened(rows);
     this.due(dev, st, turnId);
+    // In this transaction: a proof that is on the way must not count what was sent before. Also with the form off, else the
+    // reply would never go up after it is on again.
+    if (this.conversations) for (const r of rows as { session_id: string }[]) this.unproveTurn(turnTraceId({ deviceId: dev, streamId: st, sessionId: r.session_id, turnId }));
   }
 
   /** A turn that arrives with a lower end than a complete turn of its key takes its place before it: the successor starts at the new end and is built again. */
@@ -1980,7 +2048,8 @@ export class DeviceCaptureStore {
   headTurns(step: "langfuse", limit: number, o: HeadOptions & { teamId: string }): TurnRecord[];
   headTurns(step: Exclude<TurnStep, "langfuse">, limit: number, o?: HeadOptions): TurnRecord[];
   headTurns(step: TurnStep, limit: number, o: HeadOptions & { teamId?: string } = {}): TurnRecord[] {
-    const { ready, waits } = STEP_SQL[step];
+    const { waits } = STEP_SQL[step];
+    const ready = step === "langfuse" && this.conversationExport ? `${STEP_SQL[step].ready} AND ${NOT_DUE}` : STEP_SQL[step].ready;
     const team = step === "langfuse" ? [o.teamId!] : [];
     const ofTeam = (a: string) => (team.length ? ` AND ${a}.resolved = 1 AND ${a}.team_id = ?` : "");
     const args: (string | number)[] = step === "langfuse" ? [o.now ?? 0, ...team] : [];
@@ -2018,7 +2087,8 @@ export class DeviceCaptureStore {
       .join(" UNION ALL ")} ORDER BY end_seq, ended_at, turn_id LIMIT 1`;
     const row = this.db.prepare(sql).get(...this.files().flatMap(() => [teamId, t.deviceId, t.streamId, t.endSeq, t.endedAt, t.turnId])) as Record<string, unknown> | undefined;
     if (!row || Number(row.langfuse_tries) > 0 || Number(row.langfuse_next_at) > now) return null;
-    return this.turnOf(row);
+    const next = this.turnOf(row);
+    return this.conversationExport && this.waitsForStep(next) ? null : next;
   }
 
   turnsWithoutL0(limit: number): TurnRecord[] {
@@ -2797,6 +2867,94 @@ export class DeviceCaptureStore {
 
   // ── one conversation per session ─────────────────────────────────────────────────────────────
 
+  /**
+   * A conversation that was taken apart and built again has numbers that begin above 1 and nothing proved. It may lack calls
+   * while a turn of its user, team and tool still waits to be added; a turn whose team is not known yet may be one. The
+   * session of the harness is not known before the step.
+   */
+  waitsForRebuild(id: number): boolean {
+    const sql = `SELECT 1 FROM main.device_capture_conversations v WHERE v.id = ? AND v.langfuse_cursor = 0
+        AND (SELECT MIN(n) FROM main.device_capture_conversation_pieces WHERE conversation = v.id) > 1
+        AND EXISTS (SELECT 1 FROM main.device_capture_conversation_due d CROSS JOIN main.device_capture_turns t
+          ON t.device_id = d.device_id AND t.stream_id = d.stream_id AND t.turn_id = d.turn_id WHERE t.user_id = v.user_id AND t.tool = v.tool
+            AND (t.resolved = 0 OR COALESCE(t.team_id, '') = v.team_id))`;
+    return this.db.prepare(sql).get(id) !== undefined;
+  }
+
+  /** True when the chats of the conversations go to Langfuse in their own form. */
+  get exportsConversations(): boolean {
+    return this.conversationExport;
+  }
+
+  /** The conversations that Langfuse is not proved to hold up to their last call. */
+  unprovedConversations(teamId?: string): { id: number; teamId: string }[] {
+    const sql = `SELECT id, team_id FROM main.device_capture_conversations WHERE current_cursor <> langfuse_cursor${teamId === undefined ? "" : " AND team_id = ?"}`;
+    return (this.db.prepare(sql).all(...(teamId === undefined ? [] : [teamId])) as { id: number; team_id: string }[]).map((r) => ({ id: Number(r.id), teamId: r.team_id }));
+  }
+
+  /** The conversation up to the call `n`, or up to its last call. */
+  conversationVersion(id: number, n?: number): ConversationVersion | undefined {
+    const c = this.db.prepare("SELECT * FROM main.device_capture_conversations WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    if (!c) return undefined;
+    const to = n ?? Number(c.current_cursor);
+    const from = Number(c.langfuse_cursor);
+    const calls = this.db
+      .prepare(
+        `SELECT t.n, t.seq, t.device_id, t.stream_id, t.trace_id, p.sha256, p.ranges, p.answer_sha256 FROM main.device_capture_turn_calls t
+           JOIN main.device_capture_conversation_pieces p ON p.conversation = t.conversation AND p.n = t.n WHERE t.conversation = ? AND t.n > ? AND t.n <= ? ORDER BY t.n`,
+      )
+      .all(id, from, to) as Record<string, unknown>[];
+    return {
+      key: { userId: String(c.user_id), teamId: String(c.team_id), tool: String(c.tool), sessionId: String(c.session_id), subagentId: String(c.subagent_id) },
+      startedAt: Number(c.started_at),
+      from,
+      n: to,
+      calls: calls.map((r) => ({
+        n: Number(r.n), seq: Number(r.seq), deviceId: String(r.device_id), streamId: String(r.stream_id), traceId: String(r.trace_id),
+        sha256: String(r.sha256), ranges: r.ranges as Uint8Array, answer: (r.answer_sha256 as string | null) ?? null,
+      })),
+    };
+  }
+
+  /** The rows of the calls of a turn that stand in a conversation. */
+  callsOfTurn(traceId: string): number[] {
+    return (this.db.prepare("SELECT seq FROM main.device_capture_turn_calls WHERE trace_id = ?").all(traceId) as { seq: number }[]).map((r) => Number(r.seq));
+  }
+
+  /** How the turn goes up: 0 waits, 1 went up whole, 2 is taken by the form of the conversations. */
+  exportMark(t: TurnKey): number {
+    const r = this.db.prepare(`SELECT langfuse_done FROM main.device_capture_turns WHERE ${TURN}`).get(t.deviceId, t.streamId, t.turnId) as { langfuse_done: number } | undefined;
+    return Number(r?.langfuse_done ?? 0);
+  }
+
+  /** Keeps what was sent as the answer of each call. */
+  setAnswers(conversation: number, answers: { n: number; sha256: string }[]): void {
+    const set = this.db.prepare("UPDATE main.device_capture_conversation_pieces SET answer_sha256 = ? WHERE conversation = ? AND n = ?");
+    this.tx(() => {
+      for (const a of answers) set.run(a.sha256, conversation, a.n);
+    });
+  }
+
+  lostProofs(conversation: number): number {
+    return this.proofsLost.get(conversation) ?? 0;
+  }
+
+  /**
+   * Langfuse holds the conversation up to `n`. Not while a turn of these calls waits to be looked at again, and only while
+   * call `n` stands in the list: a list that is empty while the conversation is built again is not "all there".
+   */
+  proveConversation(id: number, n: number): boolean {
+    return this.tx(() => {
+      const v = this.conversationVersion(id, n);
+      if (!v || v.calls.at(-1)?.n !== n) return false;
+      for (const c of v.calls) {
+        const turn = this.turnOfCall(c.deviceId, c.streamId, c.seq, c.traceId);
+        if (!turn || this.waitsForStep(turn)) return false;
+      }
+      return Number(this.db.prepare("UPDATE main.device_capture_conversations SET langfuse_cursor = ? WHERE id = ? AND langfuse_cursor < ? AND current_cursor >= ?").run(n, id, n, n).changes) > 0;
+    });
+  }
+
   /** True when complete turns are added to conversations. */
   get keepsConversations(): boolean {
     return this.conversations;
@@ -2823,11 +2981,56 @@ export class DeviceCaptureStore {
     return (this.db.prepare(sql).all(...args, o.stream ? 1 : limit) as Record<string, unknown>[]).map((r) => this.turnOf(r));
   }
 
-  /** The step is done for the turn, unless a late reply opened it again since `t` was read. */
+  /**
+   * The step is done for the turn, unless a late reply opened it again since `t` was read. A turn with a call in a
+   * conversation is then taken by the form of the conversations (2), when that form is on.
+   */
   clearDue(t: TurnRecord): void {
-    this.db
-      .prepare(`DELETE FROM main.device_capture_conversation_due WHERE ${TURN} AND NOT EXISTS (SELECT 1 FROM main.device_capture_turns WHERE ${TURN} AND rev <> ?)`)
-      .run(t.deviceId, t.streamId, t.turnId, t.deviceId, t.streamId, t.turnId, t.rev);
+    this.tx(() => {
+      const done = this.db
+        .prepare(`DELETE FROM main.device_capture_conversation_due WHERE ${TURN} AND NOT EXISTS (SELECT 1 FROM main.device_capture_turns WHERE ${TURN} AND rev <> ?)`)
+        .run(t.deviceId, t.streamId, t.turnId, t.deviceId, t.streamId, t.turnId, t.rev);
+      if (!this.conversationExport || Number(done.changes) === 0) return;
+      if (this.callsOfTurn(turnTraceId(t)).length > 0) this.db.prepare(`UPDATE main.device_capture_turns SET langfuse_done = 2 WHERE ${TURN} AND langfuse_done = 0`).run(t.deviceId, t.streamId, t.turnId);
+    });
+  }
+
+  /** True while the calls of the turn are still to be added to their conversations. */
+  waitsForStep(t: TurnKey): boolean {
+    return this.db.prepare(`SELECT 1 FROM main.device_capture_conversation_due WHERE ${TURN}`).get(t.deviceId, t.streamId, t.turnId) !== undefined;
+  }
+
+  /** The turn of a call: the one of its stream that holds the row of the request and has the trace id of the list. */
+  turnOfCall(deviceId: string, streamId: string, seq: number, traceId: string): TurnRecord | null {
+    const sql = "SELECT * FROM main.device_capture_turns WHERE device_id = ? AND stream_id = ? AND end_seq >= ? AND start_seq < ? ORDER BY end_seq";
+    for (const r of this.db.prepare(sql).iterate(deviceId, streamId, seq, seq) as Iterable<Record<string, unknown>>) {
+      const turn = this.turnOf(r);
+      if (turnTraceId(turn) === traceId) return turn;
+    }
+    return null;
+  }
+
+  /** Langfuse is no longer proved to hold call `n`: the calls from it on are sent and proved again. */
+  private unprove(conversation: number, n: number): void {
+    this.db.prepare("UPDATE main.device_capture_conversations SET langfuse_cursor = MIN(langfuse_cursor, ?) WHERE id = ?").run(n - 1, conversation);
+    this.proofsLost.set(conversation, this.lostProofs(conversation) + 1);
+  }
+
+  /** The calls of a turn that was opened again: they are not proved, and what was sent as their answer may not be it. */
+  private unproveTurn(traceId: string): void {
+    const calls = this.db.prepare("SELECT conversation, n FROM main.device_capture_turn_calls WHERE trace_id = ?").all(traceId) as { conversation: number; n: number }[];
+    for (const c of calls) this.unproveCallAt(Number(c.conversation), Number(c.n));
+  }
+
+  private unproveCallAt(conversation: number, n: number): void {
+    this.unprove(conversation, n);
+    this.db.prepare("UPDATE main.device_capture_conversation_pieces SET answer_sha256 = NULL WHERE conversation = ? AND n = ?").run(conversation, n);
+  }
+
+  /** The call whose request is the row `seq` got more of its answer, as from a socket after the end of its turn. */
+  unproveCall(deviceId: string, streamId: string, seq: number): void {
+    const call = this.db.prepare("SELECT conversation, n FROM main.device_capture_turn_calls WHERE device_id = ? AND stream_id = ? AND seq = ?").get(deviceId, streamId, seq) as { conversation: number; n: number } | undefined;
+    if (call) this.tx(() => this.unproveCallAt(Number(call.conversation), Number(call.n)));
   }
 
   /**
@@ -2835,8 +3038,15 @@ export class DeviceCaptureStore {
    * mark of an earlier turn can arrive late and take rows from a later one.
    */
   keepCall(traceId: string, deviceId: string, streamId: string, seq: number): { id: number; key: ConversationKey } | undefined {
-    const [call] = this.db.prepare("UPDATE main.device_capture_turn_calls SET trace_id = ? WHERE device_id = ? AND stream_id = ? AND seq = ? RETURNING conversation").all(traceId, deviceId, streamId, seq) as { conversation: number }[];
+    const call = this.db.prepare("SELECT trace_id, conversation, n FROM main.device_capture_turn_calls WHERE device_id = ? AND stream_id = ? AND seq = ?").get(deviceId, streamId, seq) as { trace_id: string; conversation: number; n: number } | undefined;
     if (!call) return undefined;
+    if (call.trace_id !== traceId) {
+      // Langfuse holds the call under the trace of before, if at all.
+      this.tx(() => {
+        this.db.prepare("UPDATE main.device_capture_turn_calls SET trace_id = ? WHERE device_id = ? AND stream_id = ? AND seq = ?").run(traceId, deviceId, streamId, seq);
+        this.unprove(Number(call.conversation), Number(call.n));
+      });
+    }
     const c = this.db.prepare("SELECT user_id, team_id, tool, session_id, subagent_id FROM main.device_capture_conversations WHERE id = ?").get(call.conversation) as { user_id: string; team_id: string; tool: string; session_id: string; subagent_id: string };
     return { id: Number(call.conversation), key: { userId: c.user_id, teamId: c.team_id, tool: c.tool, sessionId: c.session_id, subagentId: c.subagent_id } };
   }
@@ -2918,9 +3128,9 @@ export class DeviceCaptureStore {
 
   /**
    * Adds one call to its conversation: the piece, the call of the turn and the request row as ranges, all in one transaction.
-   * False, and nothing stored, when the conversation is no longer at the cursor that the piece was made for.
+   * The id of the conversation; false, and nothing stored, when it is no longer at the cursor that the piece was made for.
    */
-  addCall(o: ConversationCall): boolean {
+  addCall(o: ConversationCall): number | false {
     return this.tx(() => {
       const found = this.conversationOf(o.key);
       if (Number(found?.current_cursor ?? 0) !== o.cursor) return false;
@@ -2946,7 +3156,7 @@ export class DeviceCaptureStore {
           this.db.prepare("UPDATE main.device_capture_rows SET body = ? WHERE device_id = ? AND stream_id = ? AND seq = ?").run(body, ...at);
         }
       }
-      return true;
+      return id;
     });
   }
 

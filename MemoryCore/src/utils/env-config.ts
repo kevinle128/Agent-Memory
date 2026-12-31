@@ -119,6 +119,14 @@ export function resolveCaptureConversations(): boolean {
   return (ENV.CAPTURE_CONVERSATIONS ?? "").trim().toLowerCase() === "on";
 }
 
+/**
+ * Whether the chat of a session goes to Langfuse as one record of its own with a small record for each call (`on`), or each
+ * call whole (`off`, the default). It needs CAPTURE_CONVERSATIONS=on. Source: `CAPTURE_CONVERSATION_EXPORT`.
+ */
+export function resolveCaptureConversationExport(): boolean {
+  return (ENV.CAPTURE_CONVERSATION_EXPORT ?? "").trim().toLowerCase() === "on";
+}
+
 /** Address of the Panel service that makes a user's default agent. Empty when not set. Source: `PANEL_BASE_URL`. */
 export function resolvePanelBaseUrl(): string {
   return (ENV.PANEL_BASE_URL ?? "").trim();

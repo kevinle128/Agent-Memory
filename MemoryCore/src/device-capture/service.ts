@@ -13,8 +13,10 @@ import { promisify } from "node:util";
 import { gunzip, gzip } from "node:zlib";
 import { MemoryCaptureBuffer, pieceKey, type CaptureBuffer } from "./capture-buffer.js";
 import { resolveCaptureBodyLimits } from "../utils/env-config.js";
+import { ConversationExport } from "./conversation-export.js";
 import { Conversation, memberOf, provenRanges } from "./conversation.js";
-import { bodyPacker, groupByExchange, pause, turnSpans, turnTraceId } from "./langfuse-trace.js";
+import type { LangfuseConnection } from "./langfuse-client.js";
+import { bodyPacker, groupByExchange, pause, turnSpans, turnTraceId, type TurnExchange } from "./langfuse-trace.js";
 import { asRecord, codexAuxiliary, framesLast, jsonOf, parseJson, pathOf, readHttp, str } from "./parse.js";
 import { copiedBytes, unpackRow } from "./row-pack.js";
 import { findSkillLoads } from "./skill-loads.js";
@@ -122,9 +124,10 @@ export interface DeviceCaptureDeps {
   log: { info(msg: string): void; warn(msg: string): void };
   /**
    * The teams that have a Langfuse connection now, each with its sender. Each completed turn of such a team goes to its
-   * Langfuse as it was received; a turn of another team, or of none, is not sent. Without this nothing is sent.
+   * Langfuse as it was received; a turn of another team, or of none, is not sent. Without this nothing is sent. The export
+   * of the conversations also reads there, so it needs `connection`.
    */
-  langfuseTeams?(): Promise<{ teamId: string; sender: LangfuseSender }[]>;
+  langfuseTeams?(): Promise<{ teamId: string; sender: LangfuseSender; connection?: LangfuseConnection }[]>;
   /** Holds the pieces that arrive ahead of a hole. Without it they wait in this process only. */
   buffer?: CaptureBuffer;
 }
@@ -482,6 +485,9 @@ function validate(b: CaptureBatch): { ref: PartsRef; seq: number; row: boolean }
 
 const gitField = (g: unknown) => (g ? { git: g } : {});
 
+/** The work on one conversation runs alone: adding a call, and reading it for Langfuse. */
+const conversationLock = (key: ConversationKey) => `conversation\u0000${JSON.stringify(Object.values(key))}`;
+
 const turnKey = (t: TurnRecord) => `${t.deviceId}\u0000${t.streamId}\u0000${t.turnId}`;
 
 /** The id of the message at this place of a turn: the same for every write of the turn. */
@@ -504,6 +510,8 @@ export class DeviceCaptureService {
    * try, so new turns cannot keep that one waiting, and the turns that go up alone because a body they shared failed.
    */
   private readonly langfuseState = new Map<string, LangfuseTeamState>();
+  /** Set while the chats of the conversations go to Langfuse in their own form. */
+  private readonly conversations: ConversationExport | undefined;
   /** The drain that runs now, and whether it is asked for again while it runs. */
   private drainRun: Promise<void> | undefined;
   private drainAgain = false;
@@ -520,6 +528,17 @@ export class DeviceCaptureService {
 
   constructor(private readonly d: DeviceCaptureDeps) {
     this.buffer = d.buffer ?? new MemoryCaptureBuffer();
+    if (d.store.exportsConversations && d.langfuseTeams) {
+      this.conversations = new ConversationExport({
+        store: d.store,
+        now: d.now,
+        log: d.log,
+        locked: (key, fn) => this.locked(conversationLock(key), fn),
+        exchanges: (turn, calls, kept) => this.exchangesWithCalls(turn, calls, kept),
+        wake: () => void this.exportPass().catch(() => undefined),
+        stopped: () => this.stopped,
+      });
+    }
   }
 
   // ── the device channel ───────────────────────────────────────────────────────────────────────
@@ -1421,8 +1440,14 @@ export class DeviceCaptureService {
         let items: Buffer[] = [];
         // The row of the request that the next reply answers.
         let asked = 0;
+        // The call of an earlier turn that got more of its reply after that turn ended.
+        let told = 0;
         for (const m of await socketMessages(socket, { injected: null, startSeq: turn.startSeq })) {
           const v = m.unreadable ? null : parseJson(m.text);
+          if (m.dir === "s2c" && m.seq > turn.startSeq && asked > 0 && asked <= turn.startSeq && asked !== told) {
+            store.unproveCall(turn.deviceId, turn.streamId, asked);
+            told = asked;
+          }
           if (!v) continue;
           if (m.dir === "s2c") {
             if (v.type === "response.created") answers.set(str(asRecord(v.response).id), { request: asked, items: (items = []) });
@@ -1448,8 +1473,8 @@ export class DeviceCaptureService {
     const { store } = this.d;
     const raw = Buffer.from(row.raw ?? "", "base64");
     const key: ConversationKey = { userId: turn.userId, teamId: turn.teamId ?? "", tool: turn.tool, sessionId: call.sessionId, subagentId: call.subagentId };
-    const name = JSON.stringify(Object.values(key));
-    await this.locked(`conversation\u0000${name}`, async () => {
+    const name = conversationLock(key);
+    await this.locked(name, async () => {
       while (!store.keepCall(traceId, turn.deviceId, turn.streamId, row.seq)) {
         const cursor = store.conversationCursor(key);
         let held = open.get(name);
@@ -1486,6 +1511,7 @@ export class DeviceCaptureService {
           form: raw.subarray(head.length).equals(call.text) ? { row, head, requestBytes: call.text.length } : null,
         });
         if (!stored) continue;
+        this.conversations?.note(stored, key.teamId);
         open.set(name, { cursor: cursor + 1, conversation: c });
         counts.added += 1;
         if (json !== JSON.stringify(ranges)) counts.whole += 1;
@@ -1660,10 +1686,28 @@ export class DeviceCaptureService {
    * rows belong to the export; a row that goes meanwhile makes the read of its exchange throw `RowsGone`.
    */
   private async exchangesForTurn(turn: TurnRecord): Promise<AsyncIterable<CaptureRow>[]> {
-    const { store } = this.d;
-    const turnRows = store.listRowsOfTurn(turn, turn.startSeq);
     // Each exchange is a read of its own, and all of them are one read of the turn.
     const kept: KeptConversations = new Map();
+    return (await this.listExchanges(turn, kept)).map((group) => this.d.store.readRows(turn, framesLast(group), kept));
+  }
+
+  /**
+   * The exchanges of a turn for the form of the conversations; a socket with a call of `calls` also with its later rows.
+   * `kept` is shared by all reads of one version, so each piece of a conversation is unzipped once.
+   */
+  private async exchangesWithCalls(turn: TurnRecord, calls: Set<number>, kept: KeptConversations): Promise<TurnExchange[]> {
+    const { store } = this.d;
+    return (await this.listExchanges(turn, kept)).map((group) => {
+      const rows = () => store.readRows(turn, framesLast(group), kept);
+      if (!group.some((r) => calls.has(r.seq))) return { rows };
+      if (!group.some((r) => r.kind.startsWith("ws-"))) return { rows, all: rows };
+      return { rows, all: () => store.readRows(turn, framesLast(store.listRowsOfExchanges(turn, [group[0]!.ex!], Number.MAX_SAFE_INTEGER)), kept) };
+    });
+  }
+
+  private async listExchanges(turn: TurnRecord, kept: KeptConversations): Promise<ListedRow[][]> {
+    const { store } = this.d;
+    const turnRows = store.listRowsOfTurn(turn, turn.startSeq);
     const sockets: string[] = [];
     for (const frames of groupByExchange(turnRows.filter((r) => r.kind === "ws-frame"))) {
       for await (const r of store.readRows(turn, frames, kept)) {
@@ -1673,7 +1717,7 @@ export class DeviceCaptureService {
       }
     }
     const earlier = store.listRowsOfExchanges(turn, sockets, turn.startSeq);
-    return groupByExchange([...earlier, ...turnRows]).map((group) => store.readRows(turn, framesLast(group), kept));
+    return groupByExchange([...earlier, ...turnRows]);
   }
 
   /** True when the turn's L0 is written; the reason when it cannot be now; false when it is left for the next pass (reopened meanwhile). */
@@ -1742,7 +1786,15 @@ export class DeviceCaptureService {
   private async runLangfuse(teams: NonNullable<DeviceCaptureDeps["langfuseTeams"]>): Promise<void> {
     try {
       // One batch of each team in turn, until every team is finished.
-      let running = (await teams()).map(({ teamId }) => this.exportTeam(teamId, teams));
+      let running = (await teams()).flatMap(({ teamId }) => {
+        const turns = this.exportTeam(teamId, teams);
+        if (!this.conversations) return [turns];
+        const connect = async () => {
+          const team = (await teams()).find((t) => t.teamId === teamId);
+          return team?.connection && { sender: team.sender, connection: team.connection };
+        };
+        return [turns, this.conversations.team(teamId, connect, this.teamState(teamId))];
+      });
       while (running.length > 0) {
         const left: typeof running = [];
         for (const team of running) if (!(await team.next()).done) left.push(team);
@@ -1753,6 +1805,12 @@ export class DeviceCaptureService {
     }
   }
 
+  private teamState(teamId: string): LangfuseTeamState {
+    let state = this.langfuseState.get(teamId);
+    if (!state) this.langfuseState.set(teamId, (state = { blockedUntil: 0, retryNext: false, alone: new Set<string>() }));
+    return state;
+  }
+
   /**
    * A pass of one team takes its turns without a counted try, the first of each stream and with it the turns that follow it
    * in its batch. A retry pass first takes one turn with a counted try, the one that is due the longest; it is every other
@@ -1760,8 +1818,7 @@ export class DeviceCaptureService {
    */
   private async *exportTeam(teamId: string, teams: NonNullable<DeviceCaptureDeps["langfuseTeams"]>): AsyncGenerator<void, void> {
     const { store, log } = this.d;
-    const state = this.langfuseState.get(teamId) ?? { blockedUntil: 0, retryNext: false, alone: new Set<string>() };
-    this.langfuseState.set(teamId, state);
+    const state = this.teamState(teamId);
     try {
       if (this.d.now() < state.blockedUntil) return;
       const pass: LangfusePass = { turns: 0, bytes: 0, halted: false, posted: false };
@@ -2101,6 +2158,7 @@ export class DeviceCaptureService {
 
   /** No new step starts after this. Resolves when the work that runs now has ended, so that the store can close. */
   async stop(): Promise<void> {
+    this.conversations?.stop();
     this.stopped = true;
     // A turn can wait for this preparation; it ends the wait.
     this.d.store.stopSkillLoadsFill();
