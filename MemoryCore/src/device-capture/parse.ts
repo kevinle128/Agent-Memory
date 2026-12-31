@@ -259,6 +259,7 @@ export const framesLast = <T extends { kind: string }>(rows: T[]): T[] => [...ro
  * part: given as received, nothing cut and nothing dropped. The request line, the headers and the upgrade of a socket are not
  * given (they carry the user's credentials). Rows flagged hidden, retry or truncated are kept and named in `flags`. WebSocket
  * messages with a frame number up to `fromSeq` belong to an earlier turn: they feed the inflate context and give nothing.
+ * `seq` is the number of the row where the part begins.
  */
 export function exchangeReader(fromSeq: number) {
   const flags = new Set<string>();
@@ -273,13 +274,13 @@ export function exchangeReader(fromSeq: number) {
     const end = buf.indexOf("\r\n\r\n");
     return end < 0 ? null : buf.subarray(end + 4);
   };
-  const read = async (r: CaptureRow): Promise<{ to: "input" | "output"; part: RawPart } | undefined> => {
+  const read = async (r: CaptureRow): Promise<{ to: "input" | "output"; part: RawPart; seq: number } | undefined> => {
     if (r.hidden) flags.add("hidden");
     if (r.retry) flags.add("retry");
     if (r.truncated) flags.add("truncated");
     if ((r.kind === "req" || r.kind === "res") && r.raw) {
       const b = body(r.raw);
-      if (b) return { to: r.kind === "req" ? "input" : "output", part: partOf(b) };
+      if (b) return { to: r.kind === "req" ? "input" : "output", part: partOf(b), seq: r.seq };
     } else if (r.kind === "ws-open") {
       deflated = /permessage-deflate/i.test(r.res ? Buffer.from(r.res, "base64").toString("latin1") : "");
     } else if (r.kind === "ws-frame" && r.raw) {
@@ -287,9 +288,9 @@ export function exchangeReader(fromSeq: number) {
       const m = await (sockets[dir] ??= wsReader(deflated, true))(Buffer.from(r.raw, "base64"), r.seq);
       if (!m || m.frame <= fromSeq) return undefined;
       if (m.failed) flags.add("inflate_failed");
-      return { to: dir === "c2s" ? "input" : "output", part: partOf(m.bytes) };
+      return { to: dir === "c2s" ? "input" : "output", part: partOf(m.bytes), seq: m.frame };
     } else if (r.kind === "ws-msg" && r.raw && r.op !== 8 && r.seq > fromSeq) {
-      return { to: r.dir === "c2s" ? "input" : "output", part: partOf(Buffer.from(r.raw, "base64")) };
+      return { to: r.dir === "c2s" ? "input" : "output", part: partOf(Buffer.from(r.raw, "base64")), seq: r.seq };
     }
     return undefined;
   };

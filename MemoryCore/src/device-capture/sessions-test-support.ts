@@ -11,11 +11,12 @@ import { DatabaseSync } from "node:sqlite";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { RedisCaptureBuffer } from "./capture-buffer.js";
 import { isConversationRow, openConversationRow, readConversationRow, type Range } from "./conversation.js";
+import type { LangfuseConnection } from "./langfuse-client.js";
 import type { LangfuseSender } from "./langfuse-export.js";
 import { READ_ALL } from "./read-access.js";
 import { openRow } from "./row-form.js";
 import { isPieced, openPieces, readPieces } from "./row-pieces.js";
-import { DeviceCaptureService, type CaptureBatch, type CaptureResult, type CaptureTurnMark } from "./service.js";
+import { DeviceCaptureService, type DeviceCaptureDeps, type CaptureBatch, type CaptureResult, type CaptureTurnMark } from "./service.js";
 import { DeviceCaptureStore, sessionsDbPath, type CaptureRow, type CaptureStoreOptions } from "./store.js";
 import { captureFrame, claudeExchangeRows, FakeRedis, httpRequest, httpResponse, sse, wsFrameRow, wsFrames, wsMsgRow, wsOpenRow, oneTeam } from "./test-support.js";
 
@@ -91,6 +92,9 @@ export function rig(folder?: string) {
     team: "team-1",
     noticesDown: false,
     sender: undefined as LangfuseSender | undefined,
+    /** Where the team of `sender` answers questions; `teams` replaces both for a test with more than one team. */
+    connection: undefined as LangfuseConnection | undefined,
+    teams: undefined as DeviceCaptureDeps["langfuseTeams"],
     now: T0,
 
     open(sessionsFile: boolean, options: Omit<CaptureStoreOptions, "sessionsFile" | "log"> = {}): void {
@@ -108,7 +112,7 @@ export function rig(folder?: string) {
           if (h.noticesDown) throw new Error("the pipeline is down");
           h.notices.push(n.key);
         },
-        ...(h.sender ? { langfuseTeams: oneTeam(h.sender) } : {}),
+        ...(h.teams ? { langfuseTeams: h.teams } : h.sender ? { langfuseTeams: oneTeam(h.sender, h.connection) } : {}),
         now: () => h.now,
         log: { info: (m) => h.logs.push(m), warn: (m) => h.logs.push(m) },
         buffer: new RedisCaptureBuffer(redis, { warn: () => {} }),

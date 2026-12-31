@@ -8,8 +8,9 @@
  */
 
 import { createHash } from "node:crypto";
+import { memberOf } from "./conversation.js";
 import { exchangeReader, framesLast, type RawPart } from "./parse.js";
-import type { CaptureRow, TurnRecord } from "./store.js";
+import type { CaptureRow, ConversationKey, TurnRecord } from "./store.js";
 
 type Attr = { key: string; value: { stringValue: string } | { arrayValue: { values: { stringValue: string }[] } } };
 
@@ -21,8 +22,8 @@ const rec = (v: unknown): Record<string, unknown> => (v && typeof v === "object"
 export const turnTraceId = (turn: Pick<TurnRecord, "deviceId" | "streamId" | "sessionId" | "turnId">): string => sha(`${turn.deviceId}\u0000${turn.streamId}\u0000${turn.sessionId}\u0000${turn.turnId}`).slice(0, 32);
 const spanIdOf = (traceId: string, name: string) => sha(`${traceId}:${name}`).slice(0, 16);
 
-/** The largest body of one POST: bytes of UTF-8 JSON, before the gzip. */
-const MAX_BODY_BYTES = 4 * 1024 * 1024;
+/** The largest body of one POST: bytes of UTF-8 JSON, before the gzip. A span that is never cut can make a larger one, alone. */
+export const MAX_BODY_BYTES = 4 * 1024 * 1024;
 /** Every other text of a span is cut after this many characters, so input and output are the only long ones. */
 const MAX_ATTR_CHARS = 4096;
 
@@ -148,6 +149,12 @@ function tryJson(text: string): unknown {
   }
 }
 
+/** A message in the array of a value. */
+const element = (p: RawPart) => (!p.base64 && tryJson(p.text) !== undefined ? p.text : JSON.stringify(p.text));
+
+/** The value of `valueBuilder`, whole, for a record that is never cut. */
+const wholeValue = (parts: RawPart[]): string | undefined => (parts.length === 0 ? undefined : parts.length === 1 ? parts[0]!.text : `[${parts.map(element).join(",")}]`);
+
 /**
  * The value of an input or output attribute, from the parts one at a time. One part goes up as it is (Langfuse shows it as
  * JSON when it is JSON). Several parts go up as a JSON array that holds each message as it was received; a message that is
@@ -157,7 +164,6 @@ function valueBuilder() {
   /** The first part, until a second one shows that the value is an array. */
   let first: RawPart | undefined;
   let many: LongText | undefined;
-  const element = (p: RawPart) => (!p.base64 && tryJson(p.text) !== undefined ? p.text : JSON.stringify(p.text));
   return {
     add(p: RawPart): void {
       if (!first && !many) {
@@ -293,88 +299,105 @@ export function bodyPacker<T>() {
   };
 }
 
-/**
- * The trace of one turn from its exchanges (`groupByExchange` of the rows of the turn and its earlier sockets), one span at a
- * time: a generation for each exchange, then the root. A group can be read from the store while the trace is built, so that
- * no row of it is held; it then comes in the order of `framesLast`.
- */
-export async function* turnSpans(turn: TurnRecord, groups: (CaptureRow[] | AsyncIterable<CaptureRow>)[]): AsyncGenerator<TurnSpan, void, void> {
+/** What one exchange, or a part of one, said: what a generation is made of. */
+interface Said {
+  input?: LongText;
+  output?: LongText;
+  model?: string;
+  usage?: Record<string, number>;
+  flags: string[];
+  base64: boolean;
+}
+
+/** Takes the parts of an exchange one at a time. */
+function collector() {
+  const inputs = valueBuilder();
+  const outputs = valueBuilder();
+  const usages = usageReader();
+  let parts = 0;
+  let model: string | undefined;
+  let base64 = false;
+  return {
+    add(to: "input" | "output", part: RawPart): void {
+      parts += 1;
+      base64 ||= part.base64 === true;
+      if (to === "input") {
+        inputs.add(part);
+        model ??= modelOf(part);
+      } else {
+        outputs.add(part);
+        usages.add(part);
+      }
+    },
+    /** Called once, after the last part. Nothing when there was none. */
+    done(flags: string[]): Said | undefined {
+      return parts === 0 ? undefined : { input: inputs.value(), output: outputs.value(), model, usage: usages.usage(), flags, base64 };
+    },
+  };
+}
+
+/** The rows of one exchange of a turn as one generation is made of them; nothing when the exchange said nothing in this turn. */
+async function readExchange(turn: TurnRecord, group: CaptureRow[] | AsyncIterable<CaptureRow>): Promise<{ ex: string | undefined; said: Said; from: number; to: number } | undefined> {
+  const reader = exchangeReader(turn.startSeq);
+  const collected = collector();
+  let ex: string | undefined;
+  let from = Infinity;
+  let to = 0;
+  for await (const row of Array.isArray(group) ? framesLast(group) : group) {
+    ex ??= row.ex;
+    // Earlier rows of a socket are read for its deflate context only: the call did not run then.
+    if (row.seq > turn.startSeq) {
+      from = Math.min(from, row.t);
+      to = Math.max(to, row.t);
+    }
+    const found = await reader.read(row);
+    if (found) collected.add(found.to, found.part);
+  }
+  // A socket from an earlier turn that said nothing in this one has nothing to show.
+  const said = collected.done(reader.flags());
+  return said && { ex, said, from, to };
+}
+
+const traceAttrs = (turn: TurnRecord, sessionId: string) => [str("user.id", clip(turn.userId)), str("session.id", clip(sessionId))];
+
+/** A generation with its bodies as they were received; a text that is too large for one body is cut. */
+function generationJson(turn: TurnRecord, trace: Attr[], id: string, said: Said, from: number, to: number): string {
+  const traceId = turnTraceId(turn);
+  const { input, output, usage } = said;
+  const model = said.model === undefined ? undefined : clip(said.model);
+  const attrs: Attr[] = [
+    ...trace,
+    str("langfuse.observation.type", "generation"),
+    ...(input ? [str("langfuse.observation.input", "")] : []),
+    ...(output ? [str("langfuse.observation.output", "")] : []),
+    ...(model ? [str("langfuse.observation.model.name", model)] : []),
+    ...(usage ? [str("langfuse.observation.usage_details", JSON.stringify(usage))] : []),
+    ...said.flags.map((f) => str(`langfuse.observation.metadata.${f}`, "true")),
+    ...(said.base64 ? [str("langfuse.observation.metadata.encoding", "base64")] : []),
+  ];
+  return spanJson(
+    {
+      traceId,
+      // From the exchange, not from the position: rows only ever join a turn, so a resend names the spans it sent before and leaves none behind.
+      spanId: spanIdOf(traceId, id),
+      parentSpanId: spanIdOf(traceId, "root"),
+      name: model ?? clip(turn.tool),
+      kind: 1,
+      startTimeUnixNano: nano(from),
+      endTimeUnixNano: nano(to),
+      attributes: attrs,
+      status: { code: 1 },
+    },
+    "observation",
+    { input, output },
+  );
+}
+
+/** The turn record. Without `first` and `last` it holds no request and no answer. */
+function rootSpan(turn: TurnRecord, trace: Attr[], startMs: number, endMs: number, first?: LongText, last?: LongText): TurnSpan {
   const traceId = turnTraceId(turn);
   const tool = clip(turn.tool);
-  const trace = [str("user.id", clip(turn.userId)), str("session.id", clip(turn.sessionId))];
-  let first: LongText | undefined;
-  let last: LongText | undefined;
-  let startMs = Infinity;
-  let endMs = turn.endedAt;
-  for (const group of groups) {
-    const reader = exchangeReader(turn.startSeq);
-    const inputs = valueBuilder();
-    const outputs = valueBuilder();
-    const usages = usageReader();
-    let parts = 0;
-    let named: string | undefined;
-    let base64 = false;
-    let ex: string | undefined;
-    let from = Infinity;
-    let to = 0;
-    for await (const row of Array.isArray(group) ? framesLast(group) : group) {
-      ex ??= row.ex;
-      // Earlier rows of a socket are read for its deflate context only: the call did not run then.
-      if (row.seq > turn.startSeq) {
-        from = Math.min(from, row.t);
-        to = Math.max(to, row.t);
-      }
-      const found = await reader.read(row);
-      if (!found) continue;
-      parts += 1;
-      base64 ||= found.part.base64 === true;
-      if (found.to === "input") {
-        inputs.add(found.part);
-        named ??= modelOf(found.part);
-      } else {
-        outputs.add(found.part);
-        usages.add(found.part);
-      }
-    }
-    // A socket from an earlier turn that said nothing in this one has nothing to show.
-    if (parts === 0) continue;
-    const input = inputs.value();
-    const output = outputs.value();
-    if (first === undefined) first = input;
-    if (output !== undefined) last = output;
-    startMs = Math.min(startMs, from);
-    endMs = Math.max(endMs, to);
-    const model = named === undefined ? undefined : clip(named);
-    const usage = usages.usage();
-    const attrs: Attr[] = [
-      ...trace,
-      str("langfuse.observation.type", "generation"),
-      ...(input ? [str("langfuse.observation.input", "")] : []),
-      ...(output ? [str("langfuse.observation.output", "")] : []),
-      ...(model ? [str("langfuse.observation.model.name", model)] : []),
-      ...(usage ? [str("langfuse.observation.usage_details", JSON.stringify(usage))] : []),
-      ...reader.flags().map((f) => str(`langfuse.observation.metadata.${f}`, "true")),
-      ...(base64 ? [str("langfuse.observation.metadata.encoding", "base64")] : []),
-    ];
-    const json = spanJson(
-      {
-        traceId,
-        // From the exchange, not from the position: rows only ever join a turn, so a resend names the spans it sent before and leaves none behind.
-        spanId: spanIdOf(traceId, `ex:${ex}`),
-        parentSpanId: spanIdOf(traceId, "root"),
-        name: model ?? tool,
-        kind: 1,
-        startTimeUnixNano: nano(from),
-        endTimeUnixNano: nano(to),
-        attributes: attrs,
-        status: { code: 1 },
-      },
-      "observation",
-      { input, output },
-    );
-    yield { json, root: false };
-  }
-  const rootAttrs: Attr[] = [
+  const attrs: Attr[] = [
     str("langfuse.trace.name", "device-turn"),
     ...trace,
     { key: "langfuse.trace.tags", value: { arrayValue: { values: [{ stringValue: tool }] } } },
@@ -385,7 +408,7 @@ export async function* turnSpans(turn: TurnRecord, groups: (CaptureRow[] | Async
     ...(first ? [str("langfuse.trace.input", "")] : []),
     ...(last ? [str("langfuse.trace.output", "")] : []),
   ];
-  const root = spanJson(
+  const json = spanJson(
     {
       traceId,
       spanId: spanIdOf(traceId, "root"),
@@ -393,13 +416,250 @@ export async function* turnSpans(turn: TurnRecord, groups: (CaptureRow[] | Async
       kind: 1,
       startTimeUnixNano: nano(Number.isFinite(startMs) ? startMs : turn.endedAt),
       endTimeUnixNano: nano(endMs),
-      attributes: rootAttrs,
+      attributes: attrs,
       status: { code: 1 },
     },
     "trace",
     { input: first, output: last },
   );
-  yield { json: root, root: true };
+  return { json, root: true };
+}
+
+/**
+ * The trace of one turn from its exchanges (`groupByExchange` of the rows of the turn and its earlier sockets), one span at a
+ * time: a generation for each exchange, then the root. A group can be read from the store while the trace is built, so that
+ * no row of it is held; it then comes in the order of `framesLast`.
+ */
+export async function* turnSpans(turn: TurnRecord, groups: (CaptureRow[] | AsyncIterable<CaptureRow>)[]): AsyncGenerator<TurnSpan, void, void> {
+  const trace = traceAttrs(turn, turn.sessionId);
+  let first: LongText | undefined;
+  let last: LongText | undefined;
+  let startMs = Infinity;
+  let endMs = turn.endedAt;
+  for (const group of groups) {
+    const exchange = await readExchange(turn, group);
+    if (!exchange) continue;
+    const { said } = exchange;
+    if (first === undefined) first = said.input;
+    if (said.output !== undefined) last = said.output;
+    startMs = Math.min(startMs, exchange.from);
+    endMs = Math.max(endMs, exchange.to);
+    yield { json: generationJson(turn, trace, `ex:${exchange.ex}`, said, exchange.from, exchange.to), root: false };
+  }
+  yield rootSpan(turn, trace, startMs, endMs, first, last);
+}
+
+// ── the form with one conversation per session ───────────────────────────────────────────────────
+
+/** The trace of a conversation, from all that names it. */
+export const conversationTraceId = (k: ConversationKey): string => sha([k.userId, k.teamId, k.tool, k.sessionId, k.subagentId].join("\u0000")).slice(0, 32);
+export const conversationRecordId = (traceId: string): string => spanIdOf(traceId, "conversation");
+/** The record of a call is named by the row of its request, so it never takes the place of a record of the old form. */
+export const callRecordId = (traceId: string, seq: number): string => spanIdOf(traceId, `call:${seq}`);
+
+/** What the record of a call says of its place in a conversation. */
+export interface CallRef {
+  n: number;
+  /** The trace of the conversation. */
+  conversation: string;
+  /** The JSON of the ranges that give the request back from the text of the conversation. */
+  ranges: string;
+  /** Of the request. */
+  sha256: string;
+}
+
+/** One exchange of a turn for the new form. */
+export interface TurnExchange {
+  /** The rows as the old way reads them. */
+  rows: () => CaptureRow[] | AsyncIterable<CaptureRow>;
+  /** Set when a request of the turn here is in a conversation of its team: every row of the exchange, also after the turn. */
+  all?: () => CaptureRow[] | AsyncIterable<CaptureRow>;
+}
+
+/** A span of the new form; `call` says which call a record is of, and what it holds as its answer. */
+export type ConversationSpan = TurnSpan & { call?: { seq: number; answer?: string; answerSha256: string; endedAt: number } };
+
+/** A part of an exchange with the time of its row. A request is what a reply answers. */
+interface Message {
+  to: "input" | "output";
+  part: RawPart;
+  seq: number;
+  t: number;
+  request: boolean;
+}
+
+/**
+ * As `modelOf`, read with the scan of the conversation and not by a parse of the whole request: the scan gives way to other
+ * work, and a request of a long chat is tens of megabytes.
+ */
+async function modelByScan(p: RawPart): Promise<string | undefined> {
+  if (p.base64) return undefined;
+  let model: unknown;
+  try {
+    const value = await memberOf(Buffer.from(p.text), "model");
+    model = value && JSON.parse(value.toString("utf8"));
+  } catch {
+    return undefined;
+  }
+  return typeof model === "string" && model ? model : undefined;
+}
+
+/** A long text is made a JSON string in parts of this many characters, with other work between them. */
+const PART_CHARS = 2 * 1024 * 1024;
+
+/** The same string as `JSON.stringify` gives, without one long step for a long text. */
+async function jsonString(text: string): Promise<string> {
+  const parts: string[] = [];
+  for (let from = 0; from < text.length; ) {
+    let to = Math.min(text.length, from + PART_CHARS);
+    // The two halves of a character stay together: alone, each would be written as an escape.
+    if (to < text.length && isHigh(text.charCodeAt(to - 1))) to -= 1;
+    parts.push(JSON.stringify(text.slice(from, to)).slice(1, -1));
+    from = to;
+    await pause();
+  }
+  return `"${parts.join("")}"`;
+}
+
+/** The small record of a call: its ranges as input, and its own answer. Nothing of it is cut. */
+async function callSpan(turn: TurnRecord, trace: Attr[], call: CallRef, ex: string | undefined, request: Message, replies: Message[], flags: string[]): Promise<ConversationSpan> {
+  const traceId = turnTraceId(turn);
+  const named = await modelByScan(request.part);
+  const model = named === undefined ? undefined : clip(named);
+  const usages = usageReader();
+  for (const r of replies) usages.add(r.part);
+  const usage = usages.usage();
+  const output = wholeValue(replies.map((r) => r.part));
+  const answerSha256 = sha(output ?? "");
+  const meta = (key: string, value: string) => str(`langfuse.observation.metadata.${key}`, value);
+  const endedAt = replies.reduce((t, r) => Math.max(t, r.t), request.t);
+  const json = JSON.stringify({
+    traceId,
+    spanId: callRecordId(traceId, request.seq),
+    parentSpanId: spanIdOf(traceId, "root"),
+    name: model ?? clip(turn.tool),
+    kind: 1,
+    startTimeUnixNano: nano(request.t),
+    endTimeUnixNano: nano(endedAt),
+    attributes: [
+      ...trace,
+      str("langfuse.observation.type", "generation"),
+      str("langfuse.observation.input", call.ranges),
+      ...(output === undefined ? [] : [str("langfuse.observation.output", output)]),
+      ...(model ? [str("langfuse.observation.model.name", model)] : []),
+      ...(usage ? [str("langfuse.observation.usage_details", JSON.stringify(usage))] : []),
+      ...flags.map((f) => meta(f, "true")),
+      ...(replies.some((r) => r.part.base64) ? [meta("encoding", "base64")] : []),
+      meta("call", String(call.n)),
+      meta("conversation", call.conversation),
+      meta("sha256", call.sha256),
+      meta("answer_sha256", answerSha256),
+      // The id that the old form gives this exchange, so that a reader that has both records shows the call once.
+      meta("exchange", spanIdOf(traceId, `ex:${ex}`)),
+    ],
+    status: { code: 1 },
+  });
+  return { json, root: false, call: { seq: request.seq, answer: output, answerSha256, endedAt } };
+}
+
+/**
+ * What goes up of one turn in the new form. Each request that `call` names gets a small record with its own answer. With
+ * `rest` the turn also gets all that is in no conversation of its team, whole as the old way sends it, and then its turn
+ * record without a request and an answer. `call` gives null for a request of a conversation whose record is not sent now.
+ */
+export async function* conversationTurnSpans(
+  turn: TurnRecord,
+  exchanges: TurnExchange[],
+  o: { sessionId: string; call: (seq: number) => CallRef | null | undefined; rest: boolean },
+): AsyncGenerator<ConversationSpan, void, void> {
+  const trace = traceAttrs(turn, o.sessionId);
+  const ofTurn = (seq: number) => seq > turn.startSeq && seq <= turn.endSeq;
+  let startMs = Infinity;
+  let endMs = turn.endedAt;
+  const ran = (from: number, to: number) => {
+    startMs = Math.min(startMs, from);
+    endMs = Math.max(endMs, to);
+  };
+  for (const exchange of exchanges) {
+    if (!exchange.all) {
+      if (!o.rest) continue;
+      const whole = await readExchange(turn, exchange.rows());
+      if (!whole) continue;
+      ran(whole.from, whole.to);
+      yield { json: generationJson(turn, trace, `ex:${whole.ex}`, whole.said, whole.from, whole.to), root: false };
+      continue;
+    }
+    const reader = exchangeReader(0);
+    const messages: Message[] = [];
+    let ex: string | undefined;
+    let from = Infinity;
+    let to = 0;
+    const rows = exchange.all();
+    for await (const row of Array.isArray(rows) ? framesLast(rows) : rows) {
+      ex ??= row.ex;
+      // The times of the turn as the old way takes them: its rows, and a reply over HTTP that came after them.
+      if (row.seq > turn.startSeq && (row.seq <= turn.endSeq || row.kind === "res")) {
+        from = Math.min(from, row.t);
+        to = Math.max(to, row.t);
+      }
+      const found = await reader.read(row);
+      if (!found) continue;
+      const request = found.to === "input" && (row.kind === "req" || rec(tryJson(found.part.text)).type === "response.create");
+      messages.push({ ...found, t: row.t, request });
+    }
+    messages.sort((a, b) => a.seq - b.seq);
+    const requests = messages.filter((m) => m.request);
+    // A reply is of the last request before it; what came before the first request is of the first one.
+    const replies = new Map(requests.map((r) => [r, [] as Message[]]));
+    let current = requests[0];
+    for (const m of messages) {
+      if (m.request) current = m;
+      else if (m.to === "output" && current) replies.get(current)!.push(m);
+    }
+    const mine = requests.filter((r) => ofTurn(r.seq));
+    for (const request of mine) {
+      const call = o.call(request.seq);
+      if (call) yield await callSpan(turn, trace, call, ex, request, replies.get(request)!, reader.flags());
+    }
+    if (!o.rest) continue;
+    ran(from, to);
+    // Left: such requests with their replies, and what the tool sent that is no request.
+    const left = [
+      ...messages.filter((m) => m.to === "input" && ofTurn(m.seq) && (!m.request || o.call(m.seq) === undefined)),
+      ...mine.filter((r) => o.call(r.seq) === undefined).flatMap((r) => replies.get(r)!),
+    ].sort((a, b) => a.seq - b.seq);
+    const collected = collector();
+    for (const m of left) collected.add(m.to, m.part);
+    const said = collected.done(reader.flags());
+    // An id of its own: it holds a part of the exchange only, and must not take the place of a record that holds all of it.
+    if (said) yield { json: generationJson(turn, trace, `rest:${ex}`, said, Math.min(...left.map((m) => m.t)), Math.max(...left.map((m) => m.t))), root: false };
+  }
+  if (o.rest) yield rootSpan(turn, trace, startMs, endMs);
+}
+
+/** The record of a whole conversation: the text with its end, and the last answer. Nothing of it is cut. */
+export async function conversationSpan(c: { traceId: string; userId: string; sessionId: string; text: Buffer; answer?: string; cursor: number; startedAt: number; endedAt: number }): Promise<TurnSpan> {
+  // The text is put into the finished span, where an empty one stands: no other place can hold these quotes.
+  const empty = JSON.stringify(str("langfuse.observation.input", ""));
+  const json = JSON.stringify({
+    traceId: c.traceId,
+    spanId: conversationRecordId(c.traceId),
+    name: "conversation",
+    kind: 1,
+    startTimeUnixNano: nano(c.startedAt),
+    endTimeUnixNano: nano(c.endedAt),
+    attributes: [
+      str("user.id", clip(c.userId)),
+      str("session.id", clip(c.sessionId)),
+      str("langfuse.observation.type", "span"),
+      str("langfuse.observation.input", ""),
+      ...(c.answer === undefined ? [] : [str("langfuse.observation.output", c.answer)]),
+      str("langfuse.observation.metadata.cursor", String(c.cursor)),
+    ],
+    status: { code: 1 },
+  });
+  const at = json.indexOf(empty) + empty.length - `""}}`.length;
+  return { json: json.slice(0, at) + (await jsonString(`${c.text.toString("utf8")}]}`)) + json.slice(at + 2), root: false };
 }
 
 /** The bodies of one turn alone, one at a time and each at most `MAX_BODY_BYTES`. The root comes in the last body, or alone after it. */

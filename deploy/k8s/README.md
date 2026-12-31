@@ -136,6 +136,30 @@ Core keeps the captured sessions in SQLite files in the metadata folder of the i
 - After it was on, do not run a Core image that was built before the switch. Turn the switch `off` instead: new rows are stored as before, and the rows with places stay readable.
 - Rows of turns that were complete before stay as they are. A conversation begins with the next request of its session.
 
+### Send each conversation to Langfuse
+
+`CAPTURE_CONVERSATION_EXPORT` of Core: `on` sends each conversation to the Langfuse of its team as one record that holds the whole chat, and a small record for each call. `off` (the default) sends each call whole, as before. It needs `CAPTURE_CONVERSATIONS=on`; without it Core does not start. It is not set in `memory-core.yaml`.
+
+Turn it on only when all four are true:
+
+1. The skill judge and the raw-call page of the running Core can read the new records. Turn it on only with a Core whose release says so.
+2. The Langfuse user has the ClickHouse setting `final = 1`. Without it Langfuse can show an old version of a text.
+3. The cost of `final = 1` was measured on a copy of the large table: list, search and metrics, with and without it, time and memory.
+4. The Langfuse worker takes 5 ingestion jobs at once (`LANGFUSE_OTEL_INGESTION_QUEUE_PROCESSING_CONCURRENCY=5`). A record with a whole chat can be tens of megabytes, and with 6 or more such jobs at once the worker can run out of memory.
+
+What it does:
+
+- A session is sent when it got no new call for 30 minutes. Core then asks Langfuse for it. A version that is not there after 15 minutes goes again, then after twice the time, up to a day. There is no last try.
+- The requests of a turn that have no conversation stay whole, as before.
+- At the first switch-on the sessions that have a conversation already are sent from their first call. The records of before stay in Langfuse, so a call of before has two records, and its tokens count twice. Turn `CAPTURE_CONVERSATIONS` and this switch on close together.
+- A team without a Langfuse connection gets nothing. When it connects, its conversations are sent.
+- A record with a whole chat can be tens of megabytes. Core reads up to 200 MB in 120 s from Langfuse for it.
+
+To turn it off: set it to `off`. At the next start, the turns that Langfuse is not proved to hold go up whole, once. The records that are in Langfuse stay.
+
+- Before you turn `CAPTURE_SESSIONS_FILE` off, start Core once with only this switch off. Core cannot change the turns of `sessions.db` when the sessions file is off.
+- Before an upgrade of Langfuse, send one conversation three times and check that one record with the newest text remains. The update of a record depends on the table type of Langfuse.
+
 ## Deploy path
 
 A push to `master` runs `.github/workflows/deploy.yml`. It builds and pushes

@@ -2,6 +2,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { RedisBinary } from "./capture-buffer.js";
+import type { LangfuseConnection } from "./langfuse-client.js";
 import type { LangfuseSender } from "./langfuse-export.js";
 import { brotliCompressSync, constants, createDeflateRaw, deflateRawSync, gzipSync } from "node:zlib";
 
@@ -185,4 +186,4 @@ export function sendJson(res: ServerResponse, body: unknown, status = 200): void
 }
 
 /** The export of a harness with one team, `team-1`, on one sender. */
-export const oneTeam = (sender: LangfuseSender) => async () => [{ teamId: "team-1", sender }];
+export const oneTeam = (sender: LangfuseSender, connection?: LangfuseConnection) => async () => [{ teamId: "team-1", sender, ...(connection ? { connection } : {}) }];
