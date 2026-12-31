@@ -289,6 +289,20 @@ Only these names are accepted. For each other name, Core writes one warning at s
 - **Not recorded:** Core as a plugin inside OpenClaw without its own model setting uses the model runner of that program.
 - **After a change back to an older image**, a deletion does not reach the file. Remove `model-calls.db` and its `-wal` and `-shm` files by hand.
 
+#### Copy records for a model test
+
+This command writes the newest records of one stage into a folder. It only reads the file, so Core can run.
+
+```bash
+node --import tsx scripts/export-model-calls.ts <path>/model-calls.db --stage skill_judge --from 2026-01-01 --to 2026-01-07 --limit 20 --out /tmp/model-calls
+```
+
+All arguments are necessary. The days are in UTC, and both are included. `--out` must be empty or new, and outside each Git repository. Each call gets a folder with `system.txt`, `packet.txt`, `answer.txt` and `record.json` (without the ids of team, user and session).
+
+A person with access to the server runs the command in the Core container and copies only the folder from the server. `model-calls.db` stays there. The masks hide secrets only: names and conversations stay readable. A deletion does not reach a copy, so delete each copy, also the one in the container, after the test.
+
+For `skill_judge`, the folder also works with the bench: give it to `scripts/bench-skill-judge` `run` as `--cases`, with the `system.txt` of a call as `--prompt`, and give the two run files to `compare`. A run sends one system text for all calls, so when the screen shows more than one system text, choose days with one. The exported calls give no scores against a key, because the version of the prompt differs.
+
 ## Project layout
 
 ```text
