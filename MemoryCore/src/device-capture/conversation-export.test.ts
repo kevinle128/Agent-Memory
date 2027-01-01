@@ -14,7 +14,7 @@ import type { LangfuseSender, SendOutcome } from "./langfuse-export.js";
 import { callRecordId, conversationRecordId, conversationTraceId, turnTraceId } from "./langfuse-trace.js";
 import { AGENT, batch, DEV, mark, rig, STREAM, T0, type Rig } from "./sessions-test-support.js";
 import { DeviceCaptureStore, type CaptureRow, type CaptureStoreOptions } from "./store.js";
-import { claudeSse, fakeLangfuse, httpRequest, httpResponse, sendJson, wsMsgRow, wsOpenRow } from "./test-support.js";
+import { claudeSse, fakeLangfuse, httpRequest, httpResponse, sendJson, wsMsgRow, wsOpenRow, type FakeRequest } from "./test-support.js";
 
 const rigs: Rig[] = [];
 const servers: { close(): Promise<void> }[] = [];
@@ -225,6 +225,8 @@ interface Copy {
   output?: string;
   metadata: Record<string, string>;
   json: string;
+  /** When the record starts: a question with a time range gives it only from inside the range. A copy made by hand has none. */
+  start?: number;
 }
 
 const META = "langfuse.observation.metadata.";
@@ -240,6 +242,10 @@ async function langfuse() {
     drop: (_copy: Copy): boolean => false,
     during: undefined as ((what: "send" | "question") => Promise<void>) | undefined,
     questions: 0,
+    /** Every question, in the order they came. */
+    requests: [] as FakeRequest[],
+    /** True while a question gets no answer. */
+    refuses: (): boolean => false,
     /** The number of record ids of each question. */
     asked: [] as number[],
     sender: undefined as unknown as LangfuseSender,
@@ -257,7 +263,7 @@ async function langfuse() {
       const spans = (JSON.parse(json) as { resourceSpans: { scopeSpans: { spans: (Span & Record<string, unknown>)[] }[] }[] }).resourceSpans[0]!.scopeSpans[0]!.spans;
       const body = spans.map((s): Copy => ({
         id: s.spanId, traceId: s.traceId, name: s.name, input: attr(s, "langfuse.observation.input") ?? attr(s, "langfuse.trace.input"), output: attr(s, "langfuse.observation.output") ?? attr(s, "langfuse.trace.output"),
-        metadata: Object.fromEntries(s.attributes.filter((a) => a.key.startsWith(META)).map((a) => [a.key.slice(META.length), a.value.stringValue!])), json: JSON.stringify(s),
+        metadata: Object.fromEntries(s.attributes.filter((a) => a.key.startsWith(META)).map((a) => [a.key.slice(META.length), a.value.stringValue!])), json: JSON.stringify(s), start: Number(BigInt(String(s.startTimeUnixNano)) / 1_000_000n),
       }));
       lf.bodies.push(body);
       for (const c of body) if (!lf.drop(c)) (lf.records.get(c.id) ?? lf.records.set(c.id, []).get(c.id)!).push(c);
@@ -268,15 +274,19 @@ async function langfuse() {
     void (async () => {
       lf.questions += 1;
       await lf.during?.("question");
+      if (lf.refuses()) return void res.writeHead(503).end();
       const [filter] = JSON.parse(req.query.get("filter")!) as { value: string[] | string }[];
       if (Array.isArray(filter!.value)) lf.asked.push(filter!.value.length);
-      const found = [filter!.value].flat().flatMap((id) => lf.records.get(id) ?? []);
+      const from = Date.parse(req.query.get("fromStartTime") ?? ""), to = Date.parse(req.query.get("toStartTime") ?? "");
+      // Without a bound the comparison with NaN is false.
+      const found = [filter!.value].flat().flatMap((id) => lf.records.get(id) ?? []).filter((c) => !(c.start! < from || c.start! >= to));
       const texts = req.query.get("fields")!.includes("io");
       sendJson(res, { data: found.map((c) => ({ id: c.id, traceId: c.traceId, metadata: c.metadata, ...(texts ? { input: c.input, output: c.output ?? null } : {}) })), meta: {} });
     })();
   });
   servers.push(server);
   lf.connection.host = server.url;
+  lf.requests = server.requests;
   return lf;
 }
 type Langfuse = Awaited<ReturnType<typeof langfuse>>;
@@ -955,5 +965,168 @@ describe("the export of conversations: the proof over everything", () => {
     lf.records.set("id", [{ id: "id", traceId: "trace", name: "conversation", input, metadata: { cursor: "3" }, json: "" }]);
     const found = await readConversation(lf.connection, { traceId: "trace", id: "id" });
     expect([found!.cursor, found!.text.length]).toEqual([3, input.length - 2]);
+  });
+});
+
+describe("the export of conversations: a record that starts before the conversation did", () => {
+  const DAY = 86_400_000;
+  /** The rows of a call, made `days` later by the clock of its device. */
+  const madeLater = (days: number, rows: CaptureRow[]) => rows.map((r) => ({ ...r, t: r.t + days * DAY }));
+  const markLater = (days: number, turnId: string, endSeq: number) => ({ ...mark(turnId, endSeq), ended_at: T0 + days * DAY + endSeq * 10 });
+  const hours = async (h: Rig, count: number) => {
+    for (let hour = 0; hour < count; hour++) {
+      h.now += 60 * MIN;
+      await pass(h);
+    }
+  };
+
+  /** The newer stream of a chat reaches Core first and is proved; then one that began three days before it. */
+  async function newerThenOlder() {
+    const { h, lf } = await exporting();
+    h.now = T0 + 3 * DAY;
+    await h.send(batch(madeLater(3, call(1, 3)), [markLater(3, "t2", 2)], { stream: "stream-new" }));
+    await sendAndProve(h);
+    await h.send(batch(call(1, 1), [mark("t1", 2)], { stream: "stream-old" }));
+    return { h, lf };
+  }
+
+  it("proves a call of an older stream that came after a newer one, and does not send it again", async () => {
+    const { h, lf } = await newerThenOlder();
+    await sendAndProve(h);
+    expect(cursors(h)).toEqual([[2, 2]]);
+    await hours(h, 48);
+    expect([lf.calls().length, lf.conversations().length]).toEqual([2, 2]);
+  });
+
+  it("proves it also when Core starts again before the proof, and asks before it sends", async () => {
+    const { h, lf } = await newerThenOlder();
+    h.now += 31 * MIN;
+    await pass(h);
+    h.open(true, ON);
+    h.now += 2 * MIN;
+    await pass(h);
+    expect(cursors(h)).toEqual([[2, 2]]);
+    await hours(h, 48);
+    expect([lf.calls().length, lf.conversations().length]).toEqual([2, 2]);
+  });
+
+  it("proves a call of one stream whose device clock went back by more than a day", async () => {
+    const { h, lf } = await exporting();
+    h.now = T0 + 3 * DAY;
+    await h.send(batch(madeLater(3, call(1, 1)), [markLater(3, "t1", 2)]));
+    await h.send(batch(call(3, 3), [mark("t2", 4)]));
+    await sendAndProve(h);
+    expect(cursors(h)).toEqual([[2, 2]]);
+    await hours(h, 48);
+    expect([lf.calls().length, lf.conversations().length]).toEqual([2, 1]);
+  });
+
+  /** Two sessions that went up and are not proved, then a start of Core. The clock of the first went back. */
+  async function twoAfterAStart() {
+    const { h, lf } = await exporting();
+    h.now = T0 + 3 * DAY;
+    await h.send(batch(madeLater(3, call(1, 1)), [markLater(3, "t1", 2)]));
+    await h.send(batch(call(3, 3), [mark("t2", 4)]));
+    await h.send(batch(madeLater(3, call(5, 1, { "x-claude-code-session-id": "s-2" })), [markLater(3, "t3", 6)]));
+    h.now += 31 * MIN;
+    await pass(h);
+    h.open(true, ON);
+    h.now += 2 * MIN;
+    lf.requests.length = 0;
+    return { h, lf };
+  }
+  const froms = (lf: Langfuse) => lf.requests.map((r) => r.query.get("fromStartTime"));
+  const dayBefore = (t: number) => new Date(t - DAY).toISOString();
+
+  it("asks one question for each session, from a day before its own oldest record", async () => {
+    const { h, lf } = await twoAfterAStart();
+    await pass(h);
+    expect(froms(lf)).toEqual([dayBefore(T0 + 3), dayBefore(T0 + 3 * DAY + 5)]);
+    expect(cursors(h)).toEqual([[2, 2], [1, 1]]);
+  });
+
+  it("keeps the proof of the first session when Langfuse gives no answer for the second", async () => {
+    const { h, lf } = await twoAfterAStart();
+    lf.refuses = () => lf.requests.length === 2;
+    await pass(h);
+    expect(cursors(h)).toEqual([[2, 2], [1, 0]]);
+    expect(h.logs.filter((l) => l.includes("Langfuse question for conversations failed"))).toHaveLength(1);
+    lf.refuses = () => false;
+    h.now += 15 * MIN;
+    await pass(h);
+    expect(cursors(h)).toEqual([[2, 2], [1, 1]]);
+    expect(lf.conversations()).toHaveLength(2);
+  });
+
+  it("lets a session whose question always fails wait longer each time, and proves the others", async () => {
+    const { h, lf } = await twoAfterAStart();
+    const bad = conversationRecordId((await conversationText(h)).trace);
+    const namesIt = (r: FakeRequest) => r.query.get("filter")!.includes(bad);
+    lf.refuses = () => namesIt(lf.requests.at(-1)!);
+    const asks = () => lf.requests.filter(namesIt).length;
+    const after = async (ms: number) => {
+      h.now += ms;
+      await pass(h);
+    };
+    await after(0);
+    // The round stops at it, and the next one begins with the other session.
+    expect([lf.requests.length, cursors(h)]).toEqual([1, [[2, 0], [1, 0]]]);
+    await after(0);
+    expect([lf.requests.length, cursors(h)]).toEqual([2, [[2, 0], [1, 1]]]);
+    const sent = lf.bodies.length;
+    // It is asked again after 15 minutes, then after 30.
+    for (const [minutes, times] of [[14, 1], [1, 2], [29, 2], [1, 3]] as const) {
+      await after(minutes * MIN);
+      expect(asks()).toBe(times);
+    }
+    // The wait grows up to one day. An error never says that a record is not there, so nothing of it is sent.
+    for (let day = 0; day < 8; day++) await after(DAY);
+    const before = asks();
+    await after(DAY - MIN);
+    expect(asks()).toBe(before);
+    await after(MIN);
+    expect([asks(), lf.bodies.length]).toEqual([before + 1, sent]);
+  });
+
+  it("lets the question of a version that just went up wait as well", async () => {
+    const { h, lf } = await exporting();
+    await h.send(batch(call(1, 1), [mark("t1", 2)]));
+    h.now += 31 * MIN;
+    await pass(h);
+    lf.refuses = () => true;
+    h.now += MIN;
+    await pass(h);
+    lf.refuses = () => false;
+    const sent = lf.bodies.length;
+    // The second pass is at the time at which a version that is not proved goes again.
+    for (const minutes of [1, 13]) {
+      h.now += minutes * MIN;
+      await pass(h);
+    }
+    // No question before the wait is over, and no second send before a question is answered.
+    expect([lf.requests.length, lf.bodies.length, cursors(h)]).toEqual([1, sent, [[1, 0]]]);
+    h.now += MIN;
+    await pass(h);
+    expect([lf.requests.length, lf.bodies.length, cursors(h)]).toEqual([2, sent, [[1, 1]]]);
+  });
+
+  it("ends the round at a stop of Core, before the next question", async () => {
+    const { h, lf } = await twoAfterAStart();
+    let stopping: Promise<void> | undefined;
+    lf.during = async () => void (stopping = h.service.stop());
+    await pass(h);
+    await stopping;
+    expect(lf.requests).toHaveLength(1);
+  });
+
+  it("asks with no early bound when a request row is gone, and does not send for that again", async () => {
+    const { h, lf } = await twoAfterAStart();
+    sql(h, "DELETE FROM device_capture_rows WHERE seq = 3");
+    const sent = lf.bodies.length;
+    await pass(h);
+    expect(froms(lf)[0]).toBe(new Date(0).toISOString());
+    expect(cursors(h)).toEqual([[2, 2], [1, 1]]);
+    await hours(h, 48);
+    expect(lf.bodies).toHaveLength(sent);
   });
 });

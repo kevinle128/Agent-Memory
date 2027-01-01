@@ -2,12 +2,13 @@
  * The read side of a team's Langfuse, over a local HTTP server.
  */
 import type { ServerResponse } from "node:http";
-import { afterEach, describe, expect, it } from "vitest";
-import { langfuseAddress, langfuseProject, listCalls, readCall, LangfuseError } from "./langfuse-client.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { askRecords, langfuseAddress, langfuseProject, listCalls, readCall, readCallRecord, readCallRecords, readConversation, LangfuseError } from "./langfuse-client.js";
 import { fakeLangfuse, sendJson, type FakeRequest } from "./test-support.js";
 
 const servers: { close(): Promise<void> }[] = [];
 afterEach(async () => {
+  vi.restoreAllMocks();
   for (const s of servers.splice(0)) await s.close();
 });
 
@@ -120,7 +121,7 @@ describe("the calls of a session", () => {
     const s = await server((_req, res) => sendJson(res, { data: [{ id: "obs1", traceId: "trace1", input: '{"a":1}', output: "data: x", metadata }], meta: {} }));
     expect(await readCall(s.cfg, { traceId: "trace1", id: "obs1" })).toEqual({ id: "obs1", traceId: "trace1", request: '{"a":1}', response: "data: x", cut: true });
     expect(Object.fromEntries(s.requests[0]!.query)).toEqual({
-      type: "GENERATION", fields: "core,io,metadata", traceId: "trace1", limit: "1",
+      type: "GENERATION", fields: "core,io,metadata", traceId: "trace1",
       filter: JSON.stringify([{ type: "string", column: "id", operator: "=", value: "obs1" }]),
     });
     metadata = {};
@@ -130,5 +131,60 @@ describe("the calls of a session", () => {
   it("gives null for a call that Langfuse does not have", async () => {
     const s = await server((_req, res) => sendJson(res, { data: [], meta: {} }));
     expect(await readCall(s.cfg, { traceId: "t", id: "o" })).toBeNull();
+  });
+});
+
+// Langfuse ends a page after a time limit: the answer is then short or empty, and its cursor says that it is not finished.
+describe("a record behind an unfinished answer", () => {
+  const record = { id: "obs1", traceId: "trace1", input: "the request", output: "the response", metadata: { call: 3, conversation: "conv", sha256: "h", cursor: 3 } };
+  const paged = (pages: Record<string, unknown>[][]) => server((req, res) => {
+    const at = Number(req.query.get("cursor") ?? 0);
+    sendJson(res, { data: pages[at] ?? [], meta: at + 1 < pages.length ? { cursor: String(at + 1) } : {} });
+  });
+
+  it.each([
+    ["the request and response of a call", readCall, { request: "the request", response: "the response" }],
+    ["the record of a call", readCallRecord, { n: 3, ranges: "the request", answer: "the response" }],
+    ["the record of a conversation", readConversation, { cursor: 3 }],
+  ])("is found: %s", async (_name, read, expected) => {
+    const s = await paged([[], [], [record]]);
+    expect(await read(s.cfg, { traceId: "trace1", id: "obs1" })).toMatchObject(expected);
+    expect(s.requests.map((r) => r.query.get("cursor"))).toEqual([null, "1", "2"]);
+  });
+
+  it("is waited for as long as Langfuse works on a page, in the question about records", async () => {
+    // No real time passes: when the stand-in has worked for 45 s, each time limit below that is over.
+    const limits: [number, AbortController][] = [];
+    vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+      const limit = new AbortController();
+      limits.push([ms, limit]);
+      return limit.signal;
+    });
+    const s = await server((_req, res) => {
+      for (const [ms, limit] of limits) if (ms <= 45_000) limit.abort();
+      sendJson(res, { data: [record], meta: {} });
+    });
+    expect(await askRecords(s.cfg, ["obs1"], "2026-12-20T00:00:00.000Z", "2026-12-28T00:00:00.000Z")).toEqual([{ id: "obs1", traceId: "trace1", metadata: record.metadata }]);
+  });
+
+  it("is read as the copy that ended later", async () => {
+    const s = await paged([[{ ...record, endTime: "2026-12-26T01:00:01.000Z", output: "the early response" }], [{ ...record, endTime: "2026-12-26T01:00:02.000Z" }]]);
+    expect(await readCall(s.cfg, { traceId: "trace1", id: "obs1" })).toMatchObject({ response: "the response" });
+  });
+
+  it("comes with its group in the order of the calls, from every page, and only of its own trace", async () => {
+    const early = { ...record, endTime: "2026-12-26T01:00:01.000Z", output: "the early response" };
+    const late = { ...record, endTime: "2026-12-26T01:00:02.000Z" };
+    const second = { ...record, id: "obs2", traceId: "trace2", metadata: { call: 4 } };
+    const stranger = { ...record, id: "obs3", traceId: "another-trace" };
+    const s = await paged([[early, stranger], [], [second, late]]);
+    const calls = [{ traceId: "trace2", id: "obs2" }, { traceId: "trace1", id: "obs1" }, { traceId: "trace3", id: "obs3" }];
+    const found = await readCallRecords(s.cfg, calls, "2026-12-20T00:00:00.000Z", "2026-12-28T00:00:00.000Z");
+    expect(found.map((r) => r && [r.id, r.n, r.answer])).toEqual([["obs2", 4, "the response"], ["obs1", 3, "the response"], null]);
+    expect(s.requests).toHaveLength(3);
+    expect(Object.fromEntries(s.requests[0]!.query)).toEqual({
+      type: "GENERATION", fields: "core,io,metadata", limit: "1000", fromStartTime: "2026-12-20T00:00:00.000Z", toStartTime: "2026-12-28T00:00:00.000Z",
+      filter: JSON.stringify([{ type: "stringOptions", column: "id", operator: "any of", value: ["obs2", "obs1", "obs3"] }]),
+    });
   });
 });

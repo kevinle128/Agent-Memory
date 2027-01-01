@@ -195,3 +195,19 @@ describe("the statements of the reads over all owners", () => {
     expect(plans.filter((line) => /^SEARCH (t|c|device_capture)\b/.test(line) && !/\(user_id[=>]\?|device_id=\? AND stream_id=\? AND turn_id=\?/.test(line))).toEqual([]);
   });
 });
+
+describe("the statement that reads one conversation", () => {
+  // Else it can read all calls of the conversation once for each of its pieces, which holds Core for seconds.
+  it("goes from the calls to the piece of each by its key", () => {
+    const h = make();
+    h.open(true, { conversations: true });
+    const db = h.store.connection();
+    db.exec("INSERT INTO device_capture_conversations (user_id, team_id, tool, session_id, subagent_id, started_at, current_cursor) VALUES ('u', 't', 'claude', 's', '', 0, 1)");
+    const seen = record(h);
+    h.store.conversationVersion(1);
+    const sql = [...seen].find((s) => s.includes("device_capture_conversation_pieces"))!;
+    const plan = (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(1, 0, 1) as { detail: string }[]).map((p) => p.detail);
+    expect(plan[0]).toContain("SEARCH t USING INDEX device_capture_turn_calls_conversation (conversation=?)");
+    expect(plan[1]).toContain("(conversation=? AND n=?)");
+  });
+});

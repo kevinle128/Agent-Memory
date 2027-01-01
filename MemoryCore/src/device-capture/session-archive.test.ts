@@ -7,7 +7,7 @@ import { resolveCaptureArchive } from "../utils/env-config.js";
 import { openSession, proofOfPieces } from "./archive-object.js";
 import { READ_ALL } from "./read-access.js";
 import { s3Call, s3Store } from "./s3-client.js";
-import { ARCHIVE, DAY, MIN, SESSION, archived, archiving, bodies, call, cleanUp, conversations, count, day, openArchived, pieces, prove, quiet, rowSeqs, say, sql, textOf, weekLater } from "./archive-test-support.js";
+import { ARCHIVE, DAY, MIN, SESSION, archived, archiving, back, bodies, call, cleanUp, conversations, count, day, openArchived, pieces, prove, quiet, rowSeqs, say, sql, textOf, weekLater } from "./archive-test-support.js";
 import { AGENT, batch, DEV, mark, sha, STREAM, T0, type Rig } from "./sessions-test-support.js";
 import type { CaptureRow } from "./store.js";
 import { claudeSse, httpRequest, httpResponse, wsMsgRow, wsOpenRow } from "./test-support.js";
@@ -529,5 +529,72 @@ describe.skipIf(!real.endpoint)("the move against a real S3 server", () => {
     const object = await openSession((await store.get(names[0]!))!, 2);
     expect(Buffer.concat(object.pieces.map((p) => p.text)).toString()).toBe(text);
     expect([pieces(h), rowSeqs(h)]).toEqual([0, []]);
+  });
+});
+
+describe("the questions about the records of the calls", () => {
+  /** Of each question about call records: how many ids it names, and whether it names a time. */
+  const callQuestions = (lf: Awaited<ReturnType<typeof quiet>>["lf"]) =>
+    lf.requests.filter((r) => r.query.get("type") === "GENERATION").map((r) => [[JSON.parse(r.query.get("filter")!)[0].value].flat().length, r.query.has("fromStartTime")]);
+  /** A session of `turns` turns that Langfuse is proved to hold, with no question counted yet. */
+  async function proved(turns: number) {
+    const all = await archiving();
+    await say(all.h, turns);
+    await prove(all.h);
+    expect(conversations(all.h)).toMatchObject([{ current_cursor: turns, langfuse_cursor: turns }]);
+    all.lf.requests.length = 0;
+    return all;
+  }
+  const record = (all: Awaited<ReturnType<typeof quiet>>, n: number) => all.lf.calls().find((c) => c.metadata.call === String(n))!;
+
+  it("asks for them in groups of 50, from a day before the first turn of a group to a day after its last", async () => {
+    const all = await proved(60);
+    await weekLater(all.h);
+    expect([pieces(all.h), all.objects.held.size]).toEqual([0, 1]);
+    expect(callQuestions(all.lf)).toEqual([[50, true], [10, true]]);
+    const group = all.lf.requests.find((r) => r.query.get("type") === "GENERATION")!.query;
+    // Turn k ends at T0 + 20 k.
+    expect([group.get("fromStartTime"), group.get("toStartTime")]).toEqual([new Date(T0 + 20 - DAY).toISOString(), new Date(T0 + 1000 + DAY).toISOString()]);
+  });
+
+  it("asks alone for one that the second group did not give, and only then says that it is not there", async () => {
+    const all = await proved(60);
+    all.lf.records.delete(record(all, 56).id);
+    await weekLater(all.h);
+    expect([pieces(all.h), all.objects.held.size]).toEqual([60, 0]);
+    expect(callQuestions(all.lf)).toEqual([[50, true], [10, true], [1, false]]);
+    expect(conversations(all.h)).toMatchObject([{ langfuse_cursor: 0 }]);
+  });
+
+  it("stops at the first one that is not there", async () => {
+    const all = await proved(60);
+    all.lf.records.delete(record(all, 2).id);
+    await weekLater(all.h);
+    expect([pieces(all.h), all.objects.held.size]).toEqual([60, 0]);
+    expect(callQuestions(all.lf)).toEqual([[50, true], [1, false]]);
+  });
+
+  it.each([
+    ["one turn is not there", "turn_id = 't1'", [[1, true], [1, false]]],
+    ["no turn is there", "1", [[1, false], [1, false]]],
+  ])("leaves a call without a turn out of its group and asks alone for it, when %s", async (_name, where, questions) => {
+    const all = await proved(2);
+    await weekLater(all.h);
+    // A move needs each turn: only the way back from Langfuse can meet a call without one.
+    sql(all.h, `DELETE FROM device_capture_turns WHERE ${where}`);
+    all.objects.held.clear();
+    all.lf.requests.length = 0;
+    await say(all.h, 3, 3);
+    await back(all.h);
+    expect(callQuestions(all.lf)).toEqual(questions);
+    expect(pieces(all.h)).toBe(3);
+  });
+
+  it("finds one that starts far from the turns of its group", async () => {
+    const all = await proved(2);
+    record(all, 1).start = T0 - 30 * DAY;
+    await weekLater(all.h);
+    expect([pieces(all.h), all.objects.held.size]).toEqual([0, 1]);
+    expect(callQuestions(all.lf)).toEqual([[2, true], [1, false]]);
   });
 });

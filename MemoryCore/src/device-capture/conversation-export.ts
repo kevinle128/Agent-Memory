@@ -61,7 +61,7 @@ interface Pending {
   held?: Set<number>;
   /** The version that went up and is not proved. No newer one goes up before it is. */
   sent?: { n: number; askAt: number; againAt: number; wait: number; unproved: number };
-  /** The wait after the next send that this session alone cannot make. */
+  /** The wait after the next send or question that fails for this session alone. */
   wait: number;
   warned?: boolean;
 }
@@ -120,7 +120,7 @@ export class ConversationExport {
     }
   }
 
-  /** One question for the versions of a team whose time has come: the highest cursor, and each call record. */
+  /** For each version of a team whose time has come, one question: the highest cursor, and each call record. */
   private async ask(teamId: string, connection: LangfuseConnection): Promise<void> {
     const { store, log } = this.d;
     const asked: { id: number; s: Pending; v: ConversationVersion; trace: string }[] = [];
@@ -135,21 +135,35 @@ export class ConversationExport {
       else if (!s.sent && v.calls.every((c) => c.answer === null)) s.askFirst = false;
       else asked.push({ id, s, v, trace: conversationTraceId(v.key) });
     }
-    if (asked.length === 0) return;
-    const ids = asked.flatMap((a) => [conversationRecordId(a.trace), ...a.v.calls.map((c) => callRecordId(c.traceId, c.seq))]);
-    // The start of a record is a time of the device, so a day on each side.
-    const from = new Date(Math.min(...asked.map((a) => a.v.startedAt)) - DAY_MS).toISOString();
-    const to = new Date(now + DAY_MS).toISOString();
     const records = new Map<string, LangfuseRecord[]>();
-    try {
-      for (let at = 0; at < ids.length; at += ASK_IDS) {
-        for (const r of await askRecords(connection, ids.slice(at, at + ASK_IDS), from, to)) (records.get(r.id) ?? records.set(r.id, []).get(r.id)!).push(r);
+    const answered: typeof asked = [];
+    const to = new Date(now + DAY_MS).toISOString();
+    // Each session by itself: the range of one whose records are old does not make the question of another one long.
+    for (const a of asked) {
+      const ids = [conversationRecordId(a.trace), ...a.v.calls.map((c) => callRecordId(c.traceId, c.seq))];
+      // The start of a record is a time of the device, so a day on each side.
+      const from = new Date(Math.max(0, a.v.earliest - DAY_MS)).toISOString();
+      try {
+        for (let at = 0; at < ids.length; at += ASK_IDS) {
+          if (this.d.stopped()) return;
+          for (const r of await askRecords(connection, ids.slice(at, at + ASK_IDS), from, to)) (records.get(r.id) ?? records.set(r.id, []).get(r.id)!).push(r);
+        }
+      } catch (e) {
+        // No answer does not say that a record is not there. This session waits, so that it cannot hold back the others,
+        // and the round ends: a Langfuse that is down does not get a question for each session.
+        const until = this.d.now() + a.s.wait;
+        if (a.s.sent) {
+          a.s.sent.askAt = until;
+          // Nor does its version go again before that question.
+          a.s.sent.againAt = Math.max(a.s.sent.againAt, until);
+        } else a.s.due = until;
+        a.s.wait = Math.min(a.s.wait * 2, MAX_WAIT_MS);
+        log.warn(`device-capture: Langfuse question for conversations failed: ${(e as Error).message}`);
+        break;
       }
-    } catch (e) {
-      log.warn(`device-capture: Langfuse question for conversations failed: ${(e as Error).message}`);
-      return;
+      answered.push(a);
     }
-    for (const { id, s, v, trace } of asked) {
+    for (const { id, s, v, trace } of answered) {
       // Two versions of a record come back both: the highest cursor counts, so an old one cannot hide a missing new one.
       const cursor = Math.max(0, ...(records.get(conversationRecordId(trace)) ?? []).filter((r) => r.traceId === trace).map((r) => Number(r.metadata.cursor) || 0));
       const held = v.calls.filter((c) => c.answer !== null && (records.get(callRecordId(c.traceId, c.seq)) ?? []).some((r) => r.traceId === c.traceId && r.metadata.answer_sha256 === c.answer));

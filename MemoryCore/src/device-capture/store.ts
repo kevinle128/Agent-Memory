@@ -316,6 +316,8 @@ export interface ConversationKey {
 export interface ConversationVersion {
   key: ConversationKey;
   startedAt: number;
+  /** No record of these calls or of the conversation starts before this time; 0 when a request row is gone. */
+  earliest: number;
   from: number;
   n: number;
   calls: { n: number; seq: number; deviceId: string; streamId: string; traceId: string; sha256: string; ranges: Uint8Array; answer: string | null }[];
@@ -2841,15 +2843,21 @@ export class DeviceCaptureStore {
     if (!c) return undefined;
     const to = n ?? Number(c.current_cursor);
     const from = Number(c.langfuse_cursor);
+    // The record of a call starts at the time of its request row. Its stream can be older than the conversation.
+    const requestTimes = this.files().map((f) => `(SELECT r.t FROM ${f}.device_capture_rows r WHERE r.device_id = t.device_id AND r.stream_id = t.stream_id AND r.seq = t.seq)`);
+    // CROSS JOIN fixes the order: the calls first, then the piece of each by its key. Else SQLite can take the pieces first and
+    // read all calls of the conversation for each one, which holds Core for seconds in a long session.
     const calls = this.db
       .prepare(
-        `SELECT t.n, t.seq, t.device_id, t.stream_id, t.trace_id, p.sha256, p.ranges, p.answer_sha256 FROM main.device_capture_turn_calls t
-           JOIN main.device_capture_conversation_pieces p ON p.conversation = t.conversation AND p.n = t.n WHERE t.conversation = ? AND t.n > ? AND t.n <= ? ORDER BY t.n`,
+        `SELECT t.n, t.seq, t.device_id, t.stream_id, t.trace_id, p.sha256, p.ranges, p.answer_sha256, COALESCE(${requestTimes.join(", ")}, NULL) AS request_t FROM main.device_capture_turn_calls t
+           CROSS JOIN main.device_capture_conversation_pieces p ON p.conversation = t.conversation AND p.n = t.n WHERE t.conversation = ? AND t.n > ? AND t.n <= ? ORDER BY t.n`,
       )
       .all(id, from, to) as Record<string, unknown>[];
     return {
       key: { userId: String(c.user_id), teamId: String(c.team_id), tool: String(c.tool), sessionId: String(c.session_id), subagentId: String(c.subagent_id) },
       startedAt: Number(c.started_at),
+      // Number(null) is 0: with a request row gone, no start can be ruled out.
+      earliest: Math.min(Number(c.started_at), ...calls.map((r) => Number(r.request_t))),
       from,
       n: to,
       calls: calls.map((r) => ({
