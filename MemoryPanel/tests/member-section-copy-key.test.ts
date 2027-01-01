@@ -51,17 +51,17 @@ const copyButtons = (currentUser: string, isSystemAdmin = false) =>
     createElement(MemberSection, { team, currentUser, onAdd: () => undefined, isAdmin: isSystemAdmin, isSystemAdmin }),
   ).split('_memory-member-copy-key-btn').length - 1;
 
-// One service member, so one button for a viewer who may copy.
+// The team has four members.
 describe('copy key button of the member list', () => {
-  it('shows to the System Admin and to an admin of the open team', () => {
-    expect(copyButtons('usr-root', true)).toBe(1);
-    expect(copyButtons('usr-admin')).toBe(1);
-    expect(copyButtons('usr-owner')).toBe(1);
+  it('shows on every card to the System Admin and to an admin of the open team', () => {
+    expect(copyButtons('usr-root', true)).toBe(4);
+    expect(copyButtons('usr-admin')).toBe(4);
+    expect(copyButtons('usr-owner')).toBe(4);
   });
 
-  it('does not show to a normal member, a service account or a stranger', () => {
-    expect(copyButtons('usr-member')).toBe(0);
-    expect(copyButtons('usr-bot')).toBe(0);
+  it('shows only on the own card to a normal member and a service account, and not to a stranger', () => {
+    expect(copyButtons('usr-member')).toBe(1);
+    expect(copyButtons('usr-bot')).toBe(1);
     expect(copyButtons('usr-stranger')).toBe(0);
   });
 
@@ -84,7 +84,7 @@ describe('key list calls of the member list', () => {
   });
 
   it('asks for no keys when the viewer is an admin of the team', () => {
-    expect(copyButtons('usr-admin')).toBe(1);
+    expect(copyButtons('usr-admin')).toBe(4);
     expect(listOf).not.toHaveBeenCalled();
   });
 });
