@@ -1,11 +1,20 @@
 /** Several runs pause at the same time: other work of Core gets a turn after each single piece of their work. */
 
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { TurnRecord } from "../device-capture/store.js";
 import { findSimilar } from "./compare.js";
 import { yieldToCore } from "./split.js";
 import type { SkillSuggestionStore, TaskRef } from "./store.js";
 import { itemsByTeam } from "./worker.js";
+
+const passes = vi.hoisted(() => ({ queue: [] as (() => void)[] }));
+vi.mock("./next-pass.js", async (actual) => {
+  const real = await actual<typeof import("./next-pass.js")>();
+  return { ...real, nextPass: async () => (await real.nextPass(), void passes.queue.shift()?.()) };
+});
+afterEach(() => {
+  passes.queue.length = 0;
+});
 
 const RUNS = 4;
 const PIECES = 5;
@@ -54,17 +63,19 @@ describe("the pauses of several runs", () => {
     const task = { taskId: "a", workKind: "k", summary: "s" } as TaskRef;
     const vector = Float32Array.from([1, 0]);
     const ran = await order((piece) => {
-      // A piece is 500 scored tasks; the one before the first pause runs without a pause of its own.
-      let reads = 0;
-      const peers = Array.from({ length: 500 * PIECES }, (_, i) => ({
-        taskId: `p${i}`,
-        get vectors() {
-          // A score reads the vectors of a task twice.
-          if (i % 500 === 499 && reads++ % 2 === 0) piece();
-          return { workKind: vector, summary: vector };
+      // A piece is 50 stored tasks; the one before the first pause runs without a pause of its own.
+      const peers = Array.from({ length: 50 * PIECES }, (_, i) => ({ taskId: `p${i}` }));
+      const store = {
+        peerPart: (_task: TaskRef, _model: string, after: number) => {
+          passes.queue.push(piece);
+          return peers.slice(after, after + 50).map((peer, i) => ({ ...peer, stepRowid: after + i + 1, vectors: { workKind: vector, summary: vector } }));
         },
-      }));
-      const store = { peers: () => peers, ref: () => undefined, recordSimilar: () => {} } as unknown as SkillSuggestionStore;
+        peerEndRowid: () => peers.length,
+        peerIds: () => peers.map(({ taskId }) => taskId),
+        peerVectors: () => [],
+        ref: () => task,
+        recordSimilar: () => {},
+      } as unknown as SkillSuggestionStore;
       return findSimilar(store, async () => ({ model: "m", vectors: [vector, vector] }), task, () => ({}) as never, () => true);
     });
     expectOneAtATime(ran, PIECES);

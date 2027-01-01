@@ -2,7 +2,7 @@
 
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { groupTask } from "./compare.js";
+import { findSimilar, groupTask, MIN_SCORE } from "./compare.js";
 import type { Judge } from "./judge.js";
 import { nameAnswer, providers, running, scripted, type JevBody } from "./run-test-support.js";
 import { SkillSuggestionStore } from "./store.js";
@@ -28,6 +28,55 @@ const idOf = (n: number) => `seeded-${n}`;
 
 /** The number of a task that is in no group. */
 const ALONE = 100;
+
+const comparisonVectors = (same: boolean) => Float32Array.from(same ? [1, 0] : [0, 1]);
+const testCosine = (a: Float32Array, b: Float32Array) => {
+  let dot = 0;
+  let aa = 0;
+  let bb = 0;
+  for (let i = 0; i < a.length; i++) {
+    dot += a[i]! * b[i]!;
+    aa += a[i]! * a[i]!;
+    bb += b[i]! * b[i]!;
+  }
+  return aa && bb ? dot / Math.sqrt(aa * bb) : 0;
+};
+
+function comparisonFixture(count: number, same: (index: number) => boolean = () => true) {
+  const db = new DatabaseSync(":memory:");
+  const store = new SkillSuggestionStore(db);
+  store.init();
+  const add = db.prepare(`INSERT INTO skill_suggestion_tasks
+    (task_id, team_id, user_id, session_id, root_session, label, item_ranges, status, work_kind, summary, vector_work_kind, vector_summary)
+    VALUES (?, 'team-1', ?, ?, ?, 'job', '[]', 'done', 'kind', 'summary', ?, ?)`);
+  const step = db.prepare("INSERT INTO skill_suggestion_steps (task_id, step, status, reason, at, model, prompt_version) VALUES (?, 4, 'passed', '', 0, 'embed', '')");
+  add.run("own", "own-user", "own-session", "own-root", null, null);
+  for (let i = 0; i < count; i++) {
+    const vectors = comparisonVectors(same(i));
+    const id = `peer-${i}`;
+    add.run(id, i === 0 ? "own-user" : `user-${i}`, `session-${i}`, `root-${i}`, Buffer.from(vectors.buffer), Buffer.from(vectors.buffer));
+    step.run(id);
+  }
+  return { db, store, task: store.ref("own")! };
+}
+
+function addComparisonTask(db: DatabaseSync, taskId: string, teamId: string, vector: Float32Array, model = "embed"): void {
+  db.prepare(`INSERT INTO skill_suggestion_tasks
+    (task_id, team_id, user_id, session_id, root_session, label, item_ranges, status, work_kind, summary, vector_work_kind, vector_summary)
+    VALUES (?, ?, ?, ?, ?, 'job', '[]', 'done', 'kind', 'summary', ?, ?)`)
+    .run(taskId, teamId, `${taskId}-user`, `${taskId}-session`, `${taskId}-root`, Buffer.from(vector.buffer), Buffer.from(vector.buffer));
+  db.prepare("INSERT INTO skill_suggestion_steps (task_id, step, status, reason, at, model, prompt_version) VALUES (?, 4, 'passed', '', 0, ?, '')").run(taskId, model);
+}
+
+const comparisonRecord = (status: "passed" | "stopped", reason: string, model: string) => ({ status, reason, at: 0, model, promptVersion: "" });
+
+async function runComparison(
+  fixture: ReturnType<typeof comparisonFixture>, during?: (pause: number, db: DatabaseSync) => void, current: () => boolean = () => true,
+) {
+  pauses.during = (pause) => during?.(pause, fixture.db);
+  await findSimilar(fixture.store, async () => ({ model: "embed", vectors: [comparisonVectors(true), comparisonVectors(true)] }), fixture.task, comparisonRecord, current);
+  return fixture.store.step("own", 4);
+}
 
 /** A group of `size` tasks of other sessions, each confirmed with the others before, as the store keeps it. */
 function seedGroup(h: Running, size: number, alone = false): void {
@@ -147,6 +196,245 @@ describe("the pair calls of one task", () => {
 
     expect(h.state(NEW_SESSION)).toMatchObject({ status: "failed", tries: 3 });
     expect(pairCalls()).toBe(2 + 3 * 3);
+  });
+});
+
+describe("similar-task vector reads", () => {
+  it("reads at most one part of 50 tasks before yielding", async () => {
+    const fixture = comparisonFixture(101);
+    let parts = 0;
+    await runComparison(fixture, (pause) => {
+      parts = pause;
+    });
+
+    expect(parts).toBe(3);
+  });
+
+  it("finds a small team after hundreds of rows and keeps each window to 50 row numbers", async () => {
+    const fixture = comparisonFixture(0);
+    const vector = comparisonVectors(false);
+    for (let i = 0; i < 250; i++) addComparisonTask(fixture.db, `other-${i}`, "other-team", vector);
+    addComparisonTask(fixture.db, "late", "team-1", comparisonVectors(true));
+    const windows: number[] = [];
+    const peerPart = fixture.store.peerPart.bind(fixture.store);
+    fixture.store.peerPart = (task, model, after) => (windows.push(after), peerPart(task, model, after));
+
+    await runComparison(fixture);
+
+    expect(fixture.store.step("own", 4)?.data.candidates).toEqual([{ taskId: "late", score: 1 }]);
+    expect(windows.every((after, i) => i === 0 || after - windows[i - 1]! === 50)).toBe(true);
+  });
+
+  it("continues after an empty row window", async () => {
+    const fixture = comparisonFixture(0);
+    const vector = comparisonVectors(false);
+    for (let i = 0; i < 60; i++) addComparisonTask(fixture.db, `other-${i}`, "other-team", vector);
+    addComparisonTask(fixture.db, "after-gap", "team-1", comparisonVectors(true));
+
+    await runComparison(fixture);
+
+    expect(fixture.store.step("own", 4)?.data.candidates).toEqual([{ taskId: "after-gap", score: 1 }]);
+  });
+
+  it("records no similar task when the model has no matching step", async () => {
+    const fixture = comparisonFixture(1, () => true);
+    fixture.db.prepare("UPDATE skill_suggestion_steps SET model = 'other' WHERE task_id = 'peer-0'").run();
+
+    await runComparison(fixture);
+
+    expect(fixture.store.step("own", 4)).toMatchObject({ status: "stopped", data: { candidates: [] } });
+    expect((fixture.db.prepare("SELECT reason FROM skill_suggestion_steps WHERE task_id = 'own' AND step = 4").get() as { reason: string }).reason).toBe("no_similar_task");
+  });
+
+  it("writes nothing when the run is no longer current after a pause", async () => {
+    const fixture = comparisonFixture(100);
+    let current = true;
+    await runComparison(fixture, (pause) => {
+      if (pause === 1) current = false;
+    }, () => current);
+
+    expect(fixture.store.step("own", 4)).toBeUndefined();
+  });
+
+  it("removes an absent close task before taking the eight closest", async () => {
+    const fixture = comparisonFixture(9);
+    await runComparison(fixture, (pause, db) => {
+      if (pause === 1) {
+        db.prepare("DELETE FROM skill_suggestion_steps WHERE task_id = 'peer-0' AND step = 4").run();
+        db.prepare("DELETE FROM skill_suggestion_tasks WHERE task_id = 'peer-0'").run();
+      }
+    });
+
+    const candidates = fixture.store.step("own", 4)?.data.candidates ?? [];
+    expect(candidates).toHaveLength(8);
+    expect(candidates.some((candidate) => candidate.taskId === "peer-0")).toBe(false);
+  });
+
+  it("reads a new task before the reached row in the closing turn", async () => {
+    const fixture = comparisonFixture(100, () => false);
+    const readIds: string[][] = [];
+    const peerVectors = fixture.store.peerVectors.bind(fixture.store);
+    fixture.store.peerVectors = (task, model, ids) => (readIds.push([...ids]), peerVectors(task, model, ids));
+    await runComparison(fixture, (pause, db) => {
+      if (pause !== 1) return;
+      db.prepare("DELETE FROM skill_suggestion_steps WHERE task_id = 'peer-24' AND step = 4").run();
+      db.prepare("DELETE FROM skill_suggestion_tasks WHERE task_id = 'peer-24'").run();
+      const vector = comparisonVectors(true);
+      db.prepare(`INSERT INTO skill_suggestion_tasks
+        (rowid, task_id, team_id, user_id, session_id, root_session, label, item_ranges, status, work_kind, summary, vector_work_kind, vector_summary)
+        VALUES (26, 'added', 'team-1', 'added-user', 'added-session', 'added-root', 'job', '[]', 'done', 'kind', 'summary', ?, ?)`)
+        .run(Buffer.from(vector.buffer), Buffer.from(vector.buffer));
+      db.prepare("INSERT INTO skill_suggestion_steps (task_id, step, status, reason, at, model, prompt_version) VALUES ('added', 4, 'passed', '', 0, 'embed', '')").run();
+    });
+
+    expect(readIds).toEqual([["added"]]);
+    expect(fixture.store.step("own", 4)?.data.candidates).toEqual([{ taskId: "added", score: 1 }]);
+  });
+
+  it("does not read vectors again when every score is low", async () => {
+    const fixture = comparisonFixture(100, () => false);
+    const readIds: string[][] = [];
+    const peerVectors = fixture.store.peerVectors.bind(fixture.store);
+    fixture.store.peerVectors = (task, model, ids) => (readIds.push([...ids]), peerVectors(task, model, ids));
+
+    await runComparison(fixture);
+
+    expect(readIds).toEqual([[]]);
+  });
+
+  it("drops a task moved under the own root during a pause", async () => {
+    const fixture = comparisonFixture(100, (index) => index === 0);
+    await runComparison(fixture, (pause, db) => {
+      if (pause === 1) db.prepare("UPDATE skill_suggestion_tasks SET root_session = 'own-root' WHERE task_id = 'peer-0'").run();
+    });
+
+    expect(fixture.store.step("own", 4)).toMatchObject({ status: "stopped", data: { candidates: [] } });
+  });
+
+  it("uses the own root from the closing turn", async () => {
+    const fixture = comparisonFixture(100, (index) => index === 0);
+    await runComparison(fixture, (pause, db) => {
+      if (pause !== 1) return;
+      db.prepare("UPDATE skill_suggestion_tasks SET root_session = 'root-0' WHERE task_id = 'own'").run();
+    });
+
+    expect(fixture.store.step("own", 4)).toMatchObject({ status: "stopped", data: { candidates: [] } });
+  });
+
+  it("keeps a task when its group changes during a pause", async () => {
+    const fixture = comparisonFixture(100, (index) => index === 0);
+    fixture.db.prepare("INSERT INTO skill_suggestion_groups (group_id, team_id, sessions) VALUES ('group-a', 'team-1', 1), ('group-b', 'team-1', 1)").run();
+    fixture.db.prepare("INSERT INTO skill_suggestion_group_members (task_id, group_id, team_id) VALUES ('peer-0', 'group-a', 'team-1')").run();
+    await runComparison(fixture, (pause, db) => {
+      if (pause === 1) db.prepare("UPDATE skill_suggestion_group_members SET group_id = 'group-b' WHERE task_id = 'peer-0'").run();
+    });
+
+    expect(fixture.store.step("own", 4)?.data.candidates).toEqual([{ taskId: "peer-0", score: 1 }]);
+  });
+
+  it("filters peers by team and embedding model", async () => {
+    const fixture = comparisonFixture(1, () => true);
+    const vector = comparisonVectors(true);
+    for (const [id, team, model] of [["other-team", "team-2", "embed"], ["other-model", "team-1", "other"]]) {
+      addComparisonTask(fixture.db, id, team, vector, model);
+    }
+
+    await runComparison(fixture);
+
+    expect(fixture.store.step("own", 4)?.data.candidates).toEqual([{ taskId: "peer-0", score: 1 }]);
+  });
+
+  it.each(["removed", "renewed"])("drops a task that is %s during a pause", async (change) => {
+    const fixture = comparisonFixture(100, (index) => index === 0);
+    await runComparison(fixture, (pause, db) => {
+      if (pause !== 1) return;
+      if (change === "removed") {
+        db.prepare("DELETE FROM skill_suggestion_steps WHERE task_id = 'peer-0' AND step = 4").run();
+        db.prepare("DELETE FROM skill_suggestion_tasks WHERE task_id = 'peer-0'").run();
+      } else {
+        db.prepare("UPDATE skill_suggestion_tasks SET task_id = 'renewed', vector_work_kind = NULL, vector_summary = NULL WHERE task_id = 'peer-0'").run();
+      }
+    });
+
+    expect(fixture.store.step("own", 4)).toMatchObject({ status: "stopped", data: { candidates: [] } });
+  });
+
+  it("reads a new task when SQLite reuses the last row number", async () => {
+    const fixture = comparisonFixture(50, (index) => index === 49);
+    await runComparison(fixture, (pause, db) => {
+      if (pause !== 1) return;
+      db.prepare("DELETE FROM skill_suggestion_steps WHERE task_id = 'peer-49' AND step = 4").run();
+      db.prepare("DELETE FROM skill_suggestion_tasks WHERE task_id = 'peer-49'").run();
+      const vector = comparisonVectors(true);
+      db.prepare(`INSERT INTO skill_suggestion_tasks
+        (task_id, team_id, user_id, session_id, root_session, label, item_ranges, status, work_kind, summary, vector_work_kind, vector_summary)
+        VALUES ('replacement', 'team-1', 'replacement-user', 'replacement-session', 'replacement-root', 'job', '[]', 'done', 'kind', 'summary', ?, ?)`)
+        .run(Buffer.from(vector.buffer), Buffer.from(vector.buffer));
+      db.prepare("INSERT INTO skill_suggestion_steps (task_id, step, status, reason, at, model, prompt_version) VALUES ('replacement', 4, 'passed', '', 0, 'embed', '')").run();
+    });
+
+    const ids = fixture.store.step("own", 4)?.data.candidates?.map((candidate) => candidate.taskId) ?? [];
+    expect(ids).toContain("replacement");
+    expect(ids).not.toContain("peer-49");
+  });
+
+  it("keeps step-record order for equal similarities", async () => {
+    const fixture = comparisonFixture(3);
+    fixture.db.prepare("DELETE FROM skill_suggestion_steps WHERE step = 4").run();
+    const addStep = fixture.db.prepare("INSERT INTO skill_suggestion_steps (task_id, step, status, reason, at, model, prompt_version) VALUES (?, 4, 'passed', '', 0, 'embed', '')");
+    for (const id of ["peer-1", "peer-0", "peer-2"]) addStep.run(id);
+
+    const step = await runComparison(fixture);
+
+    expect(step?.data.candidates?.map((candidate) => candidate.taskId)).toEqual(["peer-1", "peer-0", "peer-2"]);
+  });
+
+  it("matches the reference query on mixed deterministic data", async () => {
+    for (const seed of [1, 2, 3]) {
+      const db = new DatabaseSync(":memory:");
+      const store = new SkillSuggestionStore(db);
+      store.init();
+      const add = db.prepare(`INSERT INTO skill_suggestion_tasks
+        (task_id, team_id, user_id, session_id, root_session, label, item_ranges, status, work_kind, summary, vector_work_kind, vector_summary)
+        VALUES (?, ?, ?, ?, ?, 'job', '[]', 'done', 'kind', 'summary', ?, ?)`);
+      const step = db.prepare("INSERT INTO skill_suggestion_steps (task_id, step, status, reason, at, model, prompt_version) VALUES (?, 4, 'passed', '', 0, ?, '')");
+      const vectors = new Map<string, { workKind: Float32Array; summary: Float32Array }>();
+      const vector = (i: number, channel: number) => Float32Array.from({ length: 6 }, (_, n) => Math.cos((i % 9 + seed + channel) * (n + 1)));
+      for (let i = 0; i < 180; i++) {
+        const id = `seed-${seed}-${i}`;
+        const v = { workKind: vector(i, 0), summary: vector(i, 1) };
+        vectors.set(id, v);
+        add.run(id, `team-${i % 2}`, `user-${i % 12}`, `session-${i}`, `root-${i % 7}`, Buffer.from(v.workKind.buffer), Buffer.from(v.summary.buffer));
+      }
+      for (let i = 179; i >= 0; i--) step.run(`seed-${seed}-${i}`, i % 5 === 0 ? "other" : "embed");
+      const oldQuery = db.prepare(`SELECT t.task_id, t.vector_work_kind, t.vector_summary
+        FROM skill_suggestion_tasks t JOIN skill_suggestion_steps e ON e.task_id = t.task_id AND e.step = 4 AND e.model = ?
+        WHERE t.team_id = ? AND t.vector_work_kind IS NOT NULL AND NOT (t.user_id = ? AND t.root_session = ?)`);
+      for (const [taskId, ownVectors] of vectors) {
+        const task = store.ref(taskId)!;
+        const oldRows = oldQuery.all("embed", task.teamId, task.userId, task.root) as { task_id: string; vector_work_kind: Uint8Array; vector_summary: Uint8Array }[];
+        const old = oldRows.map((row) => {
+          const workKind = new Float32Array(Uint8Array.from(row.vector_work_kind).buffer);
+          const summary = new Float32Array(Uint8Array.from(row.vector_summary).buffer);
+          return { taskId: row.task_id, score: (testCosine(ownVectors.workKind, workKind) + testCosine(ownVectors.summary, summary)) / 2 };
+        }).filter((candidate) => candidate.score >= MIN_SCORE).sort((a, b) => b.score - a.score).slice(0, 8);
+        await findSimilar(store, async () => ({ model: "embed", vectors: [ownVectors.workKind, ownVectors.summary] }), task, comparisonRecord, () => true);
+        expect(store.step(taskId, 4)?.data.candidates).toEqual(old);
+      }
+    }
+  });
+
+  it.each([["own", "other"], ["other", "own"]])("lets the later concurrent run see the earlier task (%s, %s)", async (firstId, secondId) => {
+    const fixture = comparisonFixture(100, () => false);
+    fixture.db.prepare(`INSERT INTO skill_suggestion_tasks
+      (task_id, team_id, user_id, session_id, root_session, label, item_ranges, status, work_kind, summary)
+      VALUES ('other', 'team-1', 'other-user', 'other-session', 'other-root', 'job', '[]', 'done', 'kind', 'summary')`).run();
+    const tasks = { own: fixture.task, other: fixture.store.ref("other")! };
+    const run = (id: string) => findSimilar(fixture.store, async () => ({ model: "embed", vectors: [comparisonVectors(true), comparisonVectors(true)] }), tasks[id as keyof typeof tasks], comparisonRecord, () => true);
+
+    await Promise.all([run(firstId), run(secondId)]);
+
+    expect(fixture.store.step(secondId, 4)?.data.candidates).toContainEqual({ taskId: firstId, score: 1 });
   });
 });
 

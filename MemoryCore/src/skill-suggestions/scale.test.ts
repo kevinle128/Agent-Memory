@@ -9,7 +9,7 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { DeviceCaptureStore } from "../device-capture/store.js";
 import { readSkillSuggestions } from "./read.js";
-import { SkillSuggestionStore } from "./store.js";
+import { PEER_WINDOW, SkillSuggestionStore } from "./store.js";
 import { startSkillSuggestions, type DueSession } from "./worker.js";
 
 const HEAVY_TURNS = 40_000;
@@ -189,17 +189,25 @@ describe("on a capture database of realistic size", () => {
     }
     db.exec("COMMIT");
 
-    const times: number[] = [];
     const task = own.ref("team-1-0")!;
-    for (let i = 0; i < 5; i++) {
-      const t = performance.now();
-      expect(own.peers(task, "model")).toHaveLength(TEAM_TASKS - 1);
-      times.push(performance.now() - t);
-    }
-    console.log(`\n== peers of a task in a team of ${TEAM_TASKS} tasks, ${VECTOR_SIZE} dimensions, ${TEAM_TASKS} tasks of another team beside it: median ${[...times].sort((a, b) => a - b)[2]!.toFixed(1)} ms`);
+    const readParts = () => {
+      let after = 0;
+      const end = own.peerEndRowid();
+      let count = 0;
+      while (after < end) {
+        const part = own.peerPart(task, "model", after);
+        count += part.length;
+        after += PEER_WINDOW;
+      }
+      return count;
+    };
+    const first = readParts();
+    expect(first).toBe(TEAM_TASKS - 1);
+    expect(own.peerIds(task, "model")).toHaveLength(TEAM_TASKS - 1);
 
     return recorded(() => {
-      own.peers(task, "model");
+      readParts();
+      own.peerIds(task, "model");
       own.recordSimilar("team-1-0", { workKind: new Float32Array(VECTOR_SIZE), summary: new Float32Array(VECTOR_SIZE) }, { status: "passed", reason: "", at: 1, model: "model", promptVersion: "" }, [{ taskId: "team-1-1", score: 1 }]);
       own.recordAnswers([{ a: "team-1-0", b: "team-1-1", probability: 0.9 }], { status: "passed", reason: "", at: 1, model: "", promptVersion: "" });
       own.join("team-1", "team-1-0", "team-1-1", 1);
@@ -210,6 +218,17 @@ describe("on a capture database of realistic size", () => {
     }).then((r) => {
       report("one comparison, group and link", r.ms, r.sql);
       expect([...r.sql.keys()].filter((s) => /device_capture/i.test(s))).toEqual([]);
+      const vectorReads = [...r.sql.keys()].filter((s) => s.includes("skill_suggestion_steps") && s.includes("vector_work_kind"));
+      const windowPlans = vectorReads.filter((s) => s.includes("t.rowid >")).flatMap(plan);
+      expect(windowPlans.some((p) => p.includes("SEARCH t USING INTEGER PRIMARY KEY") && p.includes("rowid>? AND rowid<?"))).toBe(true);
+      const closingSql = vectorReads.find((s) => s.includes("SELECT e.task_id"))!;
+      const closingPlans = plan(closingSql);
+      expect(closingPlans[0]).toMatch(/^(SCAN|SEARCH) t/);
+      expect(closingPlans[1]).toContain("SEARCH e USING INDEX sqlite_autoindex_skill_suggestion_steps_1 (task_id=? AND step=?)");
+      const endSql = [...r.sql.keys()].find((s) => s.includes("MAX(rowid)"))!;
+      expect(endSql).not.toContain("JOIN");
+      expect(endSql).not.toContain("skill_suggestion_steps");
+      expect(plan(endSql)).toEqual(["SEARCH skill_suggestion_tasks"]);
       expect(r.ms).toBeLessThan(QUERY_TIMEOUT_MS);
     });
   });
