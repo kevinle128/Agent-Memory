@@ -219,8 +219,9 @@ describe("SQLite session count", () => {
       const [sql] = capture.statements;
       for (const analyze of [false, true]) {
         if (analyze) db.exec("ANALYZE");
-        expect(explain(db, sql)).toContain(
-          "SEARCH l0_conversations USING COVERING INDEX idx_l0_session_question (user_id=? AND <expr>>? AND <expr><?)",
+        // SQLite versions differ on whether they call an expression index covering.
+        expect(explain(db, sql)).toMatch(
+          /SEARCH l0_conversations USING (?:COVERING )?INDEX idx_l0_session_question \(user_id=\? AND <expr>>\? AND <expr><\?\)/,
         );
       }
     } finally {
