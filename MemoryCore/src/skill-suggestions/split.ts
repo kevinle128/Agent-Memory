@@ -101,14 +101,35 @@ function lineOf(item: SessionItem, id: number): Line | undefined {
   return text ? { id: `t${id}`, role, text: redactSecrets(text), item } : undefined;
 }
 
-/** The messages, reasoning and tool calls of a history, in order. An item with no text of its own is left out. */
-export function historyLines(items: readonly SessionItem[]): Line[] {
+export function* historyLineSteps(items: readonly SessionItem[]): Generator<void, Line[]> {
   const lines: Line[] = [];
   for (const item of items) {
     const line = lineOf(item, lines.length + 1);
     if (line) lines.push(line);
+    yield;
   }
   return lines;
+}
+
+/** The messages, reasoning and tool calls of a history, in order. An item with no text of its own is left out. */
+export function historyLines(items: readonly SessionItem[]): Line[] {
+  return runSteps(historyLineSteps(items));
+}
+
+export function runSteps<T>(steps: Generator<void, T>): T {
+  let step = steps.next();
+  while (!step.done) step = steps.next();
+  return step.value;
+}
+
+export async function runStepsAsync<T>(steps: Generator<void, T>, now: () => number = () => performance.now()): Promise<T> {
+  const pause = yieldToCore(now);
+  let step = steps.next();
+  while (!step.done) {
+    await pause();
+    step = steps.next();
+  }
+  return step.value;
 }
 
 export function yieldToCore(now: () => number = () => performance.now()): () => Promise<void> {
@@ -122,28 +143,27 @@ export function yieldToCore(now: () => number = () => performance.now()): () => 
 
 /** Prepares a long history in small steps so other Core work can run between items. */
 export async function historyLinesAsync(items: readonly SessionItem[], now: () => number = () => performance.now()): Promise<Line[]> {
-  const lines: Line[] = [];
-  const pause = yieldToCore(now);
-  for (const item of items) {
-    const line = lineOf(item, lines.length + 1);
-    if (line) lines.push(line);
-    await pause();
-  }
-  return lines;
+  return runStepsAsync(historyLineSteps(items), now);
+}
+
+function renderHistoryLine(line: Line, recent: boolean): string {
+  return `[${line.id}] ${line.role}: ${short(line.text, recent && (line.role === "USER" || line.role === "AGENT") ? 2200 : recent ? 1400 : 500)}`;
+}
+
+export function* renderHistoryRows(lines: readonly Line[], mode: "plain" | "orchestrator"): Generator<string> {
+  const recent = Math.max(0, lines.length - RECENT_LINES);
+  yield `<mode>${mode}</mode>`;
+  yield "<history>";
+  yield "## Older items";
+  for (const line of lines.slice(0, recent)) yield renderHistoryLine(line, false);
+  yield "";
+  yield "## Recent items";
+  for (const line of lines.slice(recent)) yield renderHistoryLine(line, true);
+  yield "</history>";
 }
 
 export function renderHistory(lines: readonly Line[], mode: "plain" | "orchestrator"): string {
-  const recent = Math.max(0, lines.length - RECENT_LINES);
-  return [
-    `<mode>${mode}</mode>`,
-    "<history>",
-    "## Older items",
-    ...lines.slice(0, recent).map((l) => `[${l.id}] ${l.role}: ${short(l.text, 500)}`),
-    "",
-    "## Recent items",
-    ...lines.slice(recent).map((l) => `[${l.id}] ${l.role}: ${short(l.text, l.role === "USER" || l.role === "AGENT" ? 2200 : 1400)}`),
-    "</history>",
-  ].join("\n");
+  return [...renderHistoryRows(lines, mode)].join("\n");
 }
 
 export interface SplitTask {

@@ -4,7 +4,7 @@ import { SKILL_BODY_PREFIX } from "../device-capture/l0-extract.js";
 import { asArray, asRecord, parseJson, str } from "../device-capture/parse.js";
 import { documentCallText, printedDocuments, printsFile, writesFile } from "../device-capture/skill-loads.js";
 import type { TimelineItem, ToolCallItem } from "../device-capture/timeline.js";
-import { DELEGATE_TOOLS, hideSecretFlags, historyLines, renderHistory, short, SUBAGENT_TOOLS, type Line } from "../skill-suggestions/split.js";
+import { DELEGATE_TOOLS, hideSecretFlags, historyLineSteps, renderHistoryRows, runSteps, runStepsAsync, short, SUBAGENT_TOOLS, type Line } from "../skill-suggestions/split.js";
 import type { SessionItem } from "../skill-suggestions/worker.js";
 import { maskDeep, maskSecrets } from "./mask.js";
 
@@ -104,7 +104,7 @@ function requestLine(lines: readonly Line[]): number {
  * own text and no brief. Neither is an output that also holds such a file, or one of a wildcard: its parts cannot be told
  * apart.
  */
-function briefCalls(lines: readonly Line[], items: readonly TimelineItem[]): ToolCallItem[] {
+function* briefCallSteps(lines: readonly Line[], items: readonly TimelineItem[]): Generator<void, ToolCallItem[]> {
   const request = requestLine(lines);
   const agent = lines.findIndex((l) => l.role === "AGENT");
   const first = lines[agent >= 0 && agent < request ? agent : request];
@@ -114,29 +114,46 @@ function briefCalls(lines: readonly Line[], items: readonly TimelineItem[]): Too
   const from = items.findIndex((i) => i.id === first.item.id) + 1;
   /** The place of the first call that writes this file, or can have written it. */
   const writes = new Map<string, number>();
-  const firstWrite = (path: string) => {
+  function* firstWriteSteps(path: string): Generator<void, number> {
     let at = writes.get(path);
-    if (at === undefined) {
-      at = items.findIndex((i) => i.type === "tool_call" && writesFile(i, path));
-      writes.set(path, at < 0 ? (at = items.length) : at);
+    if (at !== undefined) return at;
+    at = items.length;
+    for (const [i, item] of items.entries()) {
+      if (item.type === "tool_call" && writesFile(item, path)) {
+        at = i;
+        yield;
+        break;
+      }
+      yield;
     }
+    writes.set(path, at);
     return at;
-  };
-  const holdsOwnText = (call: ToolCallItem, at: number) => printedDocuments(call).some((path) => /[*?]/.test(path) || firstWrite(path) <= at);
-  const calls = [...paths]
-    .filter((path) => !/(^|[\\/])SKILL\.md$/.test(path))
-    .flatMap((path) => {
-      const written = firstWrite(path);
-      const prints = items.slice(from, written).flatMap((call, i) => {
-        if (call.type !== "tool_call") return [];
+  }
+  function* holdsOwnTextSteps(call: ToolCallItem, at: number): Generator<void, boolean> {
+    for (const path of printedDocuments(call)) {
+      if (/[*?]/.test(path)) return true;
+      if ((yield* firstWriteSteps(path)) <= at) return true;
+    }
+    return false;
+  }
+  const calls: ToolCallItem[] = [];
+  for (const path of paths) {
+    if (/(^|[\\/])SKILL\.md$/.test(path)) continue;
+    const written = yield* firstWriteSteps(path);
+    const prints: { call: ToolCallItem; partial: boolean }[] = [];
+    for (const [i, call] of items.slice(from, written).entries()) {
+      if (call.type === "tool_call") {
         const print = printsFile(call, path);
-        if (print && holdsOwnText(call, from + i)) return [];
-        return print ? [{ call, partial: print.partial }] : [];
-      });
-      const whole = prints.filter((p) => !p.partial).map((p) => p.call);
-      const length = (call: ToolCallItem) => readText(call.name, call.result!).length;
-      return whole.length ? [whole.reduce((a, b) => (length(b) > length(a) ? b : a))] : prints.map((p) => p.call);
-    });
+        const holdsOwnText = print && (yield* holdsOwnTextSteps(call, from + i));
+        if (print && !holdsOwnText) prints.push({ call, partial: print.partial });
+      }
+      yield;
+    }
+    const whole = prints.filter((p) => !p.partial).map((p) => p.call);
+    const length = (call: ToolCallItem) => readText(call.name, call.result!).length;
+    calls.push(...(whole.length ? [whole.reduce((a, b) => (length(b) > length(a) ? b : a))] : prints.map((p) => p.call)));
+    yield;
+  }
   // One call can print several of the files: its output is shown once.
   return [...new Set(calls)];
 }
@@ -150,14 +167,19 @@ interface LongText {
  * The reports and the briefs of a task by the item of their line, each masked whole, before any cut. A call can have one of
  * each: the report comes first.
  */
-function longTexts(lines: readonly Line[], items: readonly TimelineItem[]): Map<string, LongText[]> {
+function* longTextSteps(lines: readonly Line[], items: readonly TimelineItem[]): Generator<void, Map<string, LongText[]>> {
   const out = new Map<string, LongText[]>();
   const add = (id: string, tag: LongText["tag"], text: string) => out.set(id, [...(out.get(id) ?? []), { tag, text: escapeTags(maskSecrets(text)) }]);
   for (const item of items) {
     const text = reportText(item);
     if (text !== undefined) add(item.id, "full_text", hideSecretFlags(text));
+    yield;
   }
-  for (const call of briefCalls(lines, items)) add(call.id, "file_text", readText(call.name, call.result!));
+  const calls = yield* briefCallSteps(lines, items);
+  for (const call of calls) {
+    add(call.id, "file_text", readText(call.name, call.result!));
+    yield;
+  }
   return out;
 }
 
@@ -169,20 +191,20 @@ function longTexts(lines: readonly Line[], items: readonly TimelineItem[]): Map<
  * three quarters of the limit, each long text gets half the space, and at last the oldest reports, then briefs, keep only a
  * mark and are fixed no more. A line is shown whole or not at all, and each gap says how many lines it holds.
  */
-function cutHistory(lines: Line[], mode: "plain" | "orchestrator", loadKey: string, long: Map<string, LongText[]>, outside = { before: 0, after: 0 }): { history: string; kept: Line[] } {
+function* cutHistorySteps(lines: Line[], mode: "plain" | "orchestrator", loadKey: string, long: Map<string, LongText[]>, outside = { before: 0, after: 0 }): Generator<void, { history: string; kept: Line[] }> {
   const load = lines.findIndex((l) => l.item.id === loadKey);
   if (load < 0) throw new NoLoadLine("the load of a skill has no history line");
   const request = requestLine(lines);
   const always = [load, ...(request < 0 ? [] : [request])];
   // One rendered row for each line, between the rows of the headings.
   let next = 0;
-  const rows = renderHistory(lines, mode)
-    .split("\n")
-    .map((row) => {
-      const at = /^\[t\d+\] /.test(row) ? next++ : undefined;
-      const line = at !== undefined && always.includes(at) ? lines[at]! : undefined;
-      return { at, text: maskSecrets(line ? `[${line.id}] ${line.role}: ${short(line.text, Number.POSITIVE_INFINITY)}` : row) };
-    });
+  const rows: { at: number | undefined; text: string }[] = [];
+  for (const row of renderHistoryRows(lines, mode)) {
+    const at = /^\[t\d+\] /.test(row) ? next++ : undefined;
+    const line = at !== undefined && always.includes(at) ? lines[at]! : undefined;
+    rows.push({ at, text: maskSecrets(line ? `[${line.id}] ${line.role}: ${short(line.text, Number.POSITIVE_INFINITY)}` : row) });
+    yield;
+  }
   const itemRows = rows.filter((r) => r.at !== undefined);
 
   let limit = LONG_LIMIT;
@@ -225,13 +247,24 @@ function cutHistory(lines: Line[], mode: "plain" | "orchestrator", loadKey: stri
   const fixedLines = () => new Set([...always, ...[...reports, ...briefs].filter((at) => !bare.has(at))]);
   const room = (HISTORY_LIMIT * 3) / 4;
   const crowded = () => assemble(fixedLines()).length > room;
-  while (limit > SHORTEST_LONG && crowded()) limit = Math.max(SHORTEST_LONG, Math.floor(limit / 2));
+  while (limit > SHORTEST_LONG) {
+    const isCrowded = crowded();
+    yield;
+    if (!isCrowded) break;
+    limit = Math.max(SHORTEST_LONG, Math.floor(limit / 2));
+  }
   // The size is counted down, so that the history is not built again for each of many reports.
   let size = assemble(fixedLines()).length;
+  yield;
   for (const at of [...reports, ...briefs]) {
-    if (size <= room && !crowded()) break;
+    if (size <= room) {
+      const isCrowded = crowded();
+      yield;
+      if (!isCrowded) break;
+    }
     size -= shown(itemRows[at]!).length + 1;
     bare.add(at);
+    yield;
   }
   const fixed = fixedLines();
 
@@ -239,10 +272,16 @@ function cutHistory(lines: Line[], mode: "plain" | "orchestrator", loadKey: stri
   const fromLoad = all.slice(load);
   // The whole task when it fits. Else the lines before the load go first, and only then lines after it.
   let kept = new Set(all);
-  if (assemble(kept).length > HISTORY_LIMIT) kept = new Set([...fixed, ...fromLoad]);
-  if (assemble(kept).length > HISTORY_LIMIT) {
+  const wholeLength = assemble(kept).length;
+  yield;
+  if (wholeLength > HISTORY_LIMIT) kept = new Set([...fixed, ...fromLoad]);
+  const fromLoadLength = assemble(kept).length;
+  yield;
+  if (fromLoadLength > HISTORY_LIMIT) {
     kept = new Set(fixed);
-    const half = Math.floor((HISTORY_LIMIT - assemble(kept).length) / 2);
+    const fixedLength = assemble(kept).length;
+    yield;
+    const half = Math.floor((HISTORY_LIMIT - fixedLength) / 2);
     for (const order of [fromLoad, [...fromLoad].reverse()]) {
       let used = 0;
       for (const at of order.filter((i) => !fixed.has(i))) {
@@ -255,17 +294,29 @@ function cutHistory(lines: Line[], mode: "plain" | "orchestrator", loadKey: stri
   return { history: assemble(kept), kept: lines.filter((_, i) => kept.has(i)) };
 }
 
-/** `load` is the item key of the line that loaded the skill, `outside` counts the lines of the session that `items` does not hold. */
-export function packet(use: { skill: string; text: string; items: readonly TimelineItem[]; load: string; partial?: boolean; outside?: { before: number; after: number } }): { text: string; meta: Omit<PacketMeta, "id"> } {
+type PacketInput = { skill: string; text: string; items: readonly TimelineItem[]; load: string; partial?: boolean; outside?: { before: number; after: number } };
+type PacketResult = { text: string; meta: Omit<PacketMeta, "id"> };
+
+function* maskedItemSteps(items: readonly TimelineItem[]): Generator<void, SessionItem[]> {
+  const out: SessionItem[] = [];
+  for (const item of items) {
+    out.push({ ...item, ...("text" in item && { text: maskSecrets(item.text) }), ...("args" in item && { args: maskDeep(item.args, maskSecrets) }), call: "", key: item.id } as SessionItem);
+    yield;
+  }
+  return out;
+}
+
+function* packetSteps(use: PacketInput): Generator<void, PacketResult> {
   const masked = maskSecrets(use.text);
   const own = cut(masked, SKILL_LIMIT);
   const skill = splitSteps(own);
   const notes = `${own.length < masked.length ? `…(+${masked.length - own.length})` : ""}${use.partial ? `\n${PARTIAL_NOTE}` : ""}`;
   // Masked before the render: the render shortens lines, and half a secret matches no pattern.
-  const items = use.items.map((i): SessionItem => ({ ...i, ...("text" in i && { text: maskSecrets(i.text) }), ...("args" in i && { args: maskDeep(i.args, maskSecrets) }), call: "", key: i.id }) as SessionItem);
-  const lines = historyLines(items);
+  const items = yield* maskedItemSteps(use.items);
+  const lines = yield* historyLineSteps(items);
   const mode = lines.some((l) => l.role === "DELEGATE") ? "orchestrator" : "plain";
-  const { history, kept } = cutHistory(lines, mode, use.load, longTexts(lines, use.items), use.outside);
+  const long = yield* longTextSteps(lines, use.items);
+  const { history, kept } = yield* cutHistorySteps(lines, mode, use.load, long, use.outside);
   const text = `<skill name="${maskSecrets(use.skill)}">\n${skill.text}${notes}\n</skill>\n\n${history}`;
   return {
     text,
@@ -277,4 +328,14 @@ export function packet(use: { skill: string; text: string; items: readonly Timel
       masked: text.split("[redacted]").length - 1,
     },
   };
+}
+
+/** `load` is the item key of the line that loaded the skill, `outside` counts the lines of the session that `items` does not hold. */
+export function packet(use: PacketInput): PacketResult {
+  return runSteps(packetSteps(use));
+}
+
+// Only use-packet awaits this so packet() stays synchronous for other callers.
+export async function packetAsync(use: PacketInput, now: () => number = () => performance.now()): Promise<PacketResult> {
+  return runStepsAsync(packetSteps(use), now);
 }
