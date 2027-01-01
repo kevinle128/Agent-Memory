@@ -103,9 +103,9 @@ describe("MongoDB session count", () => {
 });
 
 describe("SQLite session count", () => {
-  function storeInTempDir(): { store: VectorStore; dir: string } {
+  function storeInTempDir(dimensions = 0): { store: VectorStore; dir: string } {
     const dir = mkdtempSync(join(tmpdir(), "l0-session-count-"));
-    return { dir, store: new VectorStore(join(dir, "vectors.db"), 0) };
+    return { dir, store: new VectorStore(join(dir, "vectors.db"), dimensions) };
   }
 
   function row(id: string, overrides: Record<string, unknown> = {}) {
@@ -123,6 +123,48 @@ describe("SQLite session count", () => {
       timestamp: since,
       ...overrides,
     };
+  }
+
+  function captureReads(store: VectorStore) {
+    const db = store.getRawDb();
+    const prepare = db.prepare;
+    const statements = new Set<string>();
+    db.prepare = function (sql) {
+      const statement = prepare.call(this, sql);
+      if (/\bl0_conversations\b/i.test(sql) && /\bSELECT\b/i.test(sql)) statements.add(sql.trim());
+      return statement;
+    };
+    return { statements, restore: () => { db.prepare = prepare; } };
+  }
+
+  function explain(db: ReturnType<VectorStore["getRawDb"]>, sql: string) {
+    return db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all().map((entry) => entry.detail).join("\n");
+  }
+
+  function combinations<T extends object>(values: T): Partial<T>[] {
+    const fields = Object.entries(values);
+    return Array.from({ length: 2 ** fields.length }, (_, mask) =>
+      Object.fromEntries(fields.filter((_, index) => mask & (1 << index))),
+    );
+  }
+
+  function scriptStatements() {
+    // These scripts do not go through the store. The Tencent exporter uses the remote client.
+    const statements = [
+      "SELECT role, COUNT(*) AS cnt FROM l0_conversations GROUP BY role",
+      "SELECT COUNT(*) FROM l0_conversations",
+      "SELECT message_text, message_text, record_id, session_key, session_id, team_id, task_id, user_id, agent_id, role, recorded_at, timestamp FROM l0_conversations",
+    ];
+    for (const where of ["", "WHERE timestamp >= ? AND timestamp <= ? AND role = ?"]) {
+      statements.push(`SELECT COUNT(*) AS cnt FROM l0_conversations ${where}`.trim());
+      for (const order of ["ASC", "DESC"]) {
+        statements.push(`SELECT * FROM l0_conversations ${where} ORDER BY timestamp ${order} LIMIT ? OFFSET ?`);
+      }
+    }
+    for (const column of ["team_id", "user_id", "agent_id", "task_id", "session_id"]) {
+      statements.push(`UPDATE l0_conversations SET ${column} = ? WHERE ${column} = '' OR ${column} IS NULL`);
+    }
+    return statements;
   }
 
   it("applies each filter when a limit is used", async () => {
@@ -162,42 +204,199 @@ describe("SQLite session count", () => {
     }
   });
 
-  it("drops a stale session presence index without losing messages", async () => {
+  it("uses the session question index for the limited count", async () => {
     const { store, dir } = storeInTempDir();
-    const dbPath = join(dir, "vectors.db");
     try {
       await store.init();
-      await store.upsertL0(row("first"));
-      await store.upsertL0(row("second", { timestamp: until }));
-      store.getRawDb().exec("CREATE INDEX idx_l0_user_timestamp ON l0_conversations(user_id, timestamp)");
-      store.getRawDb().close();
-
-      const reopened = new VectorStore(dbPath, 0);
-      try {
-        await reopened.init();
-        const indexes = reopened.getRawDb().prepare("PRAGMA index_list(l0_conversations)").all() as Array<{ name: string }>;
-        expect(indexes.map((index) => index.name)).not.toContain("idx_l0_user_timestamp");
-        expect(reopened.querySessionMessageIds({
-          teamId: "team-id",
-          userId: "user-id",
-          agentId: "agent-id",
-          sessionId: "session-id",
-        })).toEqual(["first", "second"]);
-      } finally {
-        try { reopened.getRawDb().close(); } catch {}
+      const db = store.getRawDb();
+      expect(store.insertL0Batch(Array.from({ length: 100 }, (_, i) =>
+        row(`message-${i}`, { userId: `usr-${i % 10}`, timestamp: since + i }),
+      ))).toBe(100);
+      const capture = captureReads(store);
+      expect(store.countL0Exact(filter, 1)).toBe(1);
+      capture.restore();
+      expect(capture.statements.size).toBe(1);
+      const [sql] = capture.statements;
+      for (const analyze of [false, true]) {
+        if (analyze) db.exec("ANALYZE");
+        expect(explain(db, sql)).toContain(
+          "SEARCH l0_conversations USING COVERING INDEX idx_l0_session_question (user_id=? AND <expr>>? AND <expr><?)",
+        );
       }
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the session question index away from other L0 reads", async () => {
+    const { store, dir } = storeInTempDir(2);
+    const capture = captureReads(store);
+    try {
+      // A new method that names this table needs a call below.
+      const methods = Object.getOwnPropertyNames(VectorStore.prototype).filter((name) => {
+        const source = String(Object.getOwnPropertyDescriptor(VectorStore.prototype, name)?.value);
+        return name !== "constructor" && /\bl0_conversations\b/.test(source.replace(/\/\/.*$/gm, ""));
+      });
+      expect(methods.sort()).toEqual([
+        "initSchema", "deleteL0Expired", "queryL0Count", "getAllL0Texts", "listL0SessionsWaiting",
+        "queryL0Paginated", "listL0Sessions", "listSessionHistory", "querySessionMessageIds",
+        "deleteL0BySession", "clearMemoryContent", "scopedFtsSearch", "rebuildFtsIndex",
+      ].sort());
+
+      await store.init();
+      const scope = { teamId: "team-0", userId: "user-major", agentId: "agent-0", taskId: "task-0" };
+      const session = { ...scope, sessionId: "session-0" };
+      const isolation = { ...session, sessionKey: "session-key-0" };
+      const vector = new Float32Array([1, 0]);
+      expect(store.upsertL0(row("vector", isolation), vector)).toBe(true);
+      store.rebuildFtsIndex();
+      const rows = Array.from({ length: 2400 }, (_, i) => row(`bulk-${i}`, {
+        sessionKey: `session-key-${i % 12}`,
+        sessionId: `session-${i % 12}`,
+        teamId: `team-${i % 3}`,
+        agentId: `agent-${i % 4}`,
+        userId: i < 1400 ? scope.userId : `user-${i % 5}`,
+        taskId: `task-${i % 7}`,
+        recordedAt: new Date(since + (i % 4)).toISOString(),
+        timestamp: since + (i % 4),
+      }));
+      expect(store.insertL0Batch(rows)).toBe(rows.length);
+
+      const page = { limit: 10, offset: 0 };
+      const range = { timeStartMs: since, timeEndMs: until };
+      const filters = combinations({ ...session, ...range });
+      for (const fields of filters) {
+        expect(store.countL0(fields)).toBeGreaterThan(0);
+        expect(store.countL0Exact(fields)).toBeGreaterThan(0);
+        for (const order of ["asc", "desc"] as const) {
+          expect(store.queryL0Paginated({ ...fields, ...page, order }).rows.length).toBeGreaterThan(0);
+        }
+      }
+      for (const fields of combinations({ ...scope, ...range })) {
+        expect(store.listL0Sessions({ ...fields, ...page }).sessions.length).toBeGreaterThan(0);
+      }
+      for (const fields of combinations({ userId: scope.userId, sessionIdContains: session.sessionId, ...range })) {
+        expect(store.listSessionHistory({ teamId: scope.teamId, ...fields, limit: 100, offset: 0 }).length).toBeGreaterThan(0);
+      }
+      for (const fields of combinations(isolation)) {
+        expect(store.searchL0Fts("hello", 10, fields).length).toBeGreaterThan(0);
+        expect(store.searchL0Vector(vector, 10, undefined, fields)).toHaveLength(1);
+      }
+      for (const cursor of [undefined, since]) {
+        store.queryL0ForL1(isolation.sessionKey, cursor);
+        store.queryL0GroupedBySessionId(isolation.sessionKey, cursor);
+        await store.listL0SessionsWaiting(() => cursor ?? 0);
+      }
+      store.queryL0RecordsCursor("", 10);
+      store.getAllL0Texts();
+      store.querySessionMessageIds(session);
+      store.deleteL0("missing", scope);
+      store.deleteL0BySession("missing");
+      store.deleteL0Expired("9999-01-01T00:00:00.000Z");
+      store.clearMemoryContent({ teamId: "missing", agentId: "missing" });
+      store.clearMemoryContent({ teamId: "missing", agentId: "missing", userId: "missing" });
+
+      const other = new Set(capture.statements);
+      for (const sql of scriptStatements()) other.add(sql);
+      capture.statements.clear();
+      for (const fields of filters) expect(store.countL0Exact(fields, 1)).toBe(1);
+      capture.restore();
+      const limited = capture.statements;
+      expect(limited.size).toBe(filters.length);
+      for (const sql of limited) expect(sql).toContain("LIMIT ?");
+      const statements = new Set([...other, ...limited]);
+      const db = store.getRawDb();
+      const changed = new Set<string>();
+      const counts: string[] = [];
+      for (const analyze of [false, true]) {
+        if (analyze) db.exec("ANALYZE");
+        const before = new Map([...statements].map((sql) => [sql, explain(db, sql)]));
+        // Rollback restores the exact index under test for the next comparison.
+        db.exec("BEGIN; DROP INDEX idx_l0_session_question");
+        const differences = [...statements].filter((sql) => before.get(sql) !== explain(db, sql));
+        db.exec("ROLLBACK");
+        const unexpected = differences.filter((sql) => other.has(sql));
+        for (const sql of unexpected) changed.add(sql);
+        const mode = analyze ? "with statistics" : "without statistics";
+        const limitedChanges = differences.length - unexpected.length;
+        counts.push(`${mode}: ${unexpected.length}/${other.size} other, ${limitedChanges}/${limited.size} limited`);
+      }
+      const [first] = changed;
+      expect(changed.size, `${counts.join(", ")}. First change: ${first}`).toBe(0);
+    } finally {
+      capture.restore();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("replaces the old index once without losing messages", async () => {
+    const { store, dir } = storeInTempDir();
+    const dbPath = join(dir, "vectors.db");
+    let current = store;
+    try {
+      await current.init();
+      current.upsertL0(row("first"), undefined);
+      current.upsertL0(row("second", { timestamp: until }), undefined);
+      current.getRawDb().exec(`
+        DROP INDEX IF EXISTS idx_l0_session_question;
+        DROP INDEX IF EXISTS idx_l0_user_timestamp;
+        CREATE INDEX idx_l0_user_timestamp ON l0_conversations(user_id, timestamp);
+      `);
+      current.close();
+
+      current = new VectorStore(dbPath, 0);
+      await current.init();
+      const db = current.getRawDb();
+      const indexes = db.prepare("PRAGMA index_list(l0_conversations)").all().map((index) => index.name);
+      expect(indexes).not.toContain("idx_l0_user_timestamp");
+      expect(indexes).toContain("idx_l0_session_question");
+      expect(current.querySessionMessageIds({
+        teamId: "team-id", userId: "user-id", agentId: "agent-id", sessionId: "session-id",
+      })).toEqual(["first", "second"]);
+      // Dropping the index also deletes its statistics.
+      db.exec("ANALYZE idx_l0_session_question");
+      const stats = "SELECT stat FROM sqlite_stat1 WHERE idx = 'idx_l0_session_question'";
+      const before = db.prepare(stats).get();
+      expect(before).toBeDefined();
+      current.close();
+
+      current = new VectorStore(dbPath, 0);
+      await current.init();
+      expect(current.getRawDb().prepare(stats).get()).toEqual(before);
+    } finally {
+      current.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("creates the session question index on a fresh file", async () => {
+    const { store, dir } = storeInTempDir();
+    try {
+      await store.init();
+      const indexes = store.getRawDb().prepare("PRAGMA index_list(l0_conversations)").all() as Array<{ name: string }>;
+      expect(indexes.map((index) => index.name)).not.toContain("idx_l0_user_timestamp");
+      expect(indexes.map((index) => index.name)).toContain("idx_l0_session_question");
     } finally {
       try { store.getRawDb().close(); } catch {}
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it("does not create the session presence index on a fresh file", async () => {
+  it("keeps equal-time message order in both directions", async () => {
     const { store, dir } = storeInTempDir();
     try {
       await store.init();
-      const indexes = store.getRawDb().prepare("PRAGMA index_list(l0_conversations)").all() as Array<{ name: string }>;
-      expect(indexes.map((index) => index.name)).not.toContain("idx_l0_user_timestamp");
+      store.upsertL0(row("first"), undefined);
+      store.upsertL0(row("second"), undefined);
+      const query = () => (["asc", "desc"] as const).map((order) =>
+        store.queryL0Paginated({ userId: "user-id", limit: 10, offset: 0, order }).rows.map((value) => value.record_id),
+      );
+      const withIndex = query();
+      for (const ids of withIndex) expect(ids).toHaveLength(2);
+      store.getRawDb().exec("DROP INDEX idx_l0_session_question");
+      expect(query()).toEqual(withIndex);
     } finally {
       try { store.getRawDb().close(); } catch {}
       rmSync(dir, { recursive: true, force: true });
@@ -218,25 +417,12 @@ describe("SQLite session count", () => {
       try {
         await reopened.init();
         const db = reopened.getRawDb();
-        const originalPrepare = db.prepare;
-        const prepared: string[] = [];
-        db.prepare = function (sql) {
-          prepared.push(sql);
-          return originalPrepare.call(this, sql);
-        };
-        try {
-          expect(reopened.querySessionMessageIds(key)).toEqual(["message"]);
-        } finally {
-          db.prepare = originalPrepare;
-        }
-        expect(prepared).toHaveLength(1);
-        const statement = prepared[0];
-        expect(statement).toBeDefined();
-        const details = reopened.getRawDb()
-          .prepare(`EXPLAIN QUERY PLAN ${statement}`)
-          .all(key.sessionId, key.teamId, key.userId, key.agentId) as Array<{ detail: string }>;
-        expect(details.map((entry) => entry.detail).join("\n"))
-          .toContain("USING INDEX idx_l0_user_agent_session");
+        const capture = captureReads(reopened);
+        expect(reopened.querySessionMessageIds(key)).toEqual(["message"]);
+        capture.restore();
+        expect(capture.statements.size).toBe(1);
+        const [sql] = capture.statements;
+        expect(explain(db, sql)).toContain("USING INDEX idx_l0_user_agent_session");
       } finally {
         try { reopened.getRawDb().close(); } catch {}
       }

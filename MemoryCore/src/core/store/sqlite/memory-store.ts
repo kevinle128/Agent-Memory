@@ -833,6 +833,8 @@ export class VectorStore implements IMemoryStore {
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_l0_user_recorded  ON l0_conversations(user_id, recorded_at)");
     // Without statistics SQLite takes this index for session lists and reads all messages of a person for each session.
     this.db.exec("DROP INDEX IF EXISTS idx_l0_user_timestamp");
+    // The partial index requires +timestamp so SQLite cannot use it for session lists.
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_l0_session_question ON l0_conversations(user_id, +timestamp) WHERE +timestamp IS NOT NULL");
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_l0_agent_recorded ON l0_conversations(agent_id, recorded_at)");
     this.fillIsolationColumns("l0_conversations");
 
@@ -2519,12 +2521,14 @@ export class VectorStore implements IMemoryStore {
       conditions.push("task_id = ?");
       params.push(filter.taskId);
     }
+    // Only the limited count must match the indexed expression.
+    const time = limit === undefined ? "timestamp" : "+timestamp";
     if (filter?.timeStartMs !== undefined) {
-      conditions.push("timestamp >= ?");
+      conditions.push(`${time} >= ?`);
       params.push(filter.timeStartMs);
     }
     if (filter?.timeEndMs !== undefined) {
-      conditions.push("timestamp <= ?");
+      conditions.push(`${time} <= ?`);
       params.push(filter.timeEndMs);
     }
 
