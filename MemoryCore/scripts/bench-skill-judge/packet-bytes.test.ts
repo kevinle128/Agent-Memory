@@ -63,16 +63,16 @@ const CASES: Record<string, Case> = {
     outside: { before: 4, after: 7 },
   },
   "over-limit-before-load": {
-    items: [user("Write the release notes."), ...many(100, "early"), ...bodyLoad("release-notes", steps), agent("The notes are written.")],
+    items: [user("Write the release notes."), ...many(200, "early"), ...bodyLoad("release-notes", steps), agent("The notes are written.")],
   },
   "over-limit": {
     items: [
       user("Write the release notes."),
-      ...many(20, "early"),
+      ...many(30, "early"),
       ...bodyLoad("release-notes", `${steps}\n\n${"More words of the skill. ".repeat(600)}\n- a step past the limit`),
       call("Task", { description: "read the changes", prompt: "Read them." }, "They are read."),
       call("create_agent", { title: "check the notes" }, "started"),
-      ...many(120, "late"),
+      ...many(200, "late"),
       user("Are you done?"),
       agent("The notes are written."),
     ],

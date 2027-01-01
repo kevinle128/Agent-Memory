@@ -219,8 +219,8 @@ const printedAgain = (before: Printed | undefined, { partial, lines }: Printed):
   lines: before?.lines === null || lines === null ? null : (before?.lines ?? 0) + lines,
 });
 
-/** The SKILL.md files that a command prints. */
-function printedSkillFiles(text: string): Map<string, Printed> {
+/** The files that a command prints, of those that `isFile` takes. */
+function printedFiles(text: string, isFile: (path: string) => boolean): Map<string, Printed> {
   // The prints of one written word, or of one value of a variable. They are added up first, and the paths read once.
   const sources = new Map<string | string[], Printed>();
   // The written paths that each variable holds at the present command: the list of its loop, or the value it got last.
@@ -261,7 +261,7 @@ function printedSkillFiles(text: string): Map<string, Printed> {
   const out = new Map<string, Printed>();
   for (const [source, printed] of sources) {
     for (const path of [source].flat().flatMap(expandBraces).map((p) => p.replace(/[)\]}]+$/, ""))) {
-      if (isSkillFile(path)) out.set(path, printedAgain(out.get(path), printed));
+      if (isFile(path)) out.set(path, printedAgain(out.get(path), printed));
     }
   }
   return out;
@@ -584,7 +584,7 @@ function shellLoads(items: TimelineItem[], tools: readonly string[], printedText
     const truncated = cut.test(c.result ?? "");
     const errors = output.split("\n").filter((l) => /No such file or directory|Permission denied/.test(l));
     const command = commandText(c.args);
-    const printed = printedSkillFiles(command);
+    const printed = printedFiles(command, isSkillFile);
     const answers = new Map<string, boolean>();
     const read = [...printed]
       .filter(([path, { lines }]) => !errors.some((l) => l.includes(path.replace(/^~/, ""))) && !noLoad?.(path, lines, command, answers))
@@ -626,13 +626,13 @@ function agyLoads(items: TimelineItem[]): Found[] {
 
 // ── writes of the same turn ──────────────────────────────────────────────────────────────────────
 
-/** The SKILL.md paths that a shell command or a patch writes. */
-function shellWrites(text: string): string[] {
+/** The paths that a shell command or a patch writes, of the files that the pattern `file` names. */
+function shellWrites(text: string, file = String.raw`SKILL\.md`, patched = "Add File|Update File|Delete File|Move to"): string[] {
   const patterns = [
-    /\*\*\* (?:Add File|Update File|Delete File|Move to): (.*?SKILL\.md)/g,
-    />>?\s*["']?([^\s"'|;&<>()]*SKILL\.md)/g,
-    /\bsed\s+(?:[^;|&\n]*\s)?-i[^;|&\n]*?([^\s"'|;&<>()]*SKILL\.md)/g,
-  ];
+    String.raw`\*\*\* (?:${patched}): (.*?${file})`,
+    String.raw`>>?\s*["']?([^\s"'|;&<>()]*${file})`,
+    String.raw`\bsed\s+(?:[^;|&\n]*\s)?-i[^;|&\n]*?([^\s"'|;&<>()]*${file})`,
+  ].map((pattern) => new RegExp(pattern, "g"));
   return patterns.flatMap((pattern) => [...text.matchAll(pattern)].map((m) => m[1]!));
 }
 
@@ -646,6 +646,83 @@ function writtenSkillFiles(tool: TimelineTool, items: TimelineItem[]): string[] 
     ...fileTools.map((c) => str(asRecord(c.args).file_path)).filter(isSkillFile),
     ...done.filter((c) => shells.includes(c.name)).flatMap((c) => shellWrites(commandText(c.args))),
   ];
+}
+
+// ── documents that a call writes or prints ───────────────────────────────────────────────────────
+
+const DOCUMENT_END = String.raw`\.(?:md|txt)(?![\w.-])`;
+const TEE_DOCUMENT = new RegExp(String.raw`\btee\b[^;|&\n]*?[^\s"'|;&<>()]${DOCUMENT_END}`);
+const NAMES_DOCUMENT = new RegExp(String.raw`[\w-]${DOCUMENT_END}`);
+/** The start of a here-document; `<<<` is a here-string. */
+const HERE_DOCUMENT = /(?<!<)<<-?(?!<)\s*\\?["']?[A-Za-z_]/;
+
+/**
+ * The text of a shell call or a patch that writes a `.md` or `.txt` file, or whose script matches `alsoTaken`. A program in
+ * a here-document can write the file that it names.
+ */
+export function documentCallText(name: string, args: unknown, alsoTaken: RegExp): string | undefined {
+  if (name !== "Bash" && name !== "apply_patch" && !CODEX_SHELL.includes(name)) return undefined;
+  const text = commandText(args);
+  const taken = shellWrites(text, DOCUMENT_END, "Add File|Update File").length > 0 || TEE_DOCUMENT.test(text)
+    || (HERE_DOCUMENT.test(text) && NAMES_DOCUMENT.test(text)) || (name === "exec" && alsoTaken.test(text));
+  return taken ? text : undefined;
+}
+
+const baseName = (path: string) => path.split(/[\\/]/).at(-1)!;
+/** A path from the root of a drive, without a `..`; `~` is left out, as the home folder of the call is not known. */
+const ROOTED = /^(?:\/|[A-Za-z]:[\\/])(?!.*(?:^|[\\/])\.\.(?:[\\/]|$))/;
+const rootedForm = (path: string) => path.replace(/\\/g, "/").replace(/\/{2,}/g, "/").replace(/(?:\/\.)+(?=\/|$)/g, "");
+/** Whether a written path can be the file at `path`: of the same name, and not in another folder when both paths are rooted. */
+const canBeFile = (written: string, path: string) =>
+  baseName(written) === baseName(path) && (!ROOTED.test(written) || !ROOTED.test(path) || rootedForm(written) === rootedForm(path));
+/** A `sed` or a `tee` with its arguments: a quoted script can hold the signs that end a command. */
+const SED_OR_TEE = /\b(?:sed|tee)\b(?:'[^']*'|"(?:\\.|[^"\\])*"|[^;|&\n'"<>])*/g;
+/** A redirect to a quoted path, which can hold a space. */
+const QUOTED_REDIRECT = />>?\s*(["'])([^"'\n]+)\1/g;
+
+/**
+ * Whether a call writes the file at `path`, or can have written it. The folder is looked at only when the written path
+ * and `path` are both rooted; the status of the call is not looked at: a doubt is a write. A copy and a program that does
+ * not name the file in a write form are not seen.
+ */
+export function writesFile(call: ToolCallItem, path: string): boolean {
+  const name = baseName(path);
+  if (["Write", "Edit", "MultiEdit"].includes(call.name)) return canBeFile(str(asRecord(call.args).file_path), path);
+  if (call.name !== "Bash" && call.name !== "apply_patch" && !CODEX_SHELL.includes(call.name)) return false;
+  const text = commandText(call.args);
+  // Each form of a write names the file: most calls end here, without a search of their text.
+  if (!text.includes(name)) return false;
+  const targets = [...shellWrites(text, DOCUMENT_END, "Add File|Update File"), ...[...text.matchAll(QUOTED_REDIRECT)].map((m) => m[2]!)];
+  if (targets.some((target) => canBeFile(target.trim(), path))) return true;
+  const edits = [...text.matchAll(SED_OR_TEE)].map((m) => m[0]).filter((part) => part.startsWith("tee") || /\s(?:-[a-zA-Z]*i|--in-place)/.test(part));
+  // A program in a here-document can write each file that the call names.
+  if (HERE_DOCUMENT.test(text)) edits.push(text);
+  const named = new RegExp(String.raw`(?<![\w.-])${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\w-]|\.\w)`);
+  return edits.some((part) => named.test(part));
+}
+
+/** A path that names a `.md` or `.txt` file, or whose wildcard can name one. */
+const CAN_BE_DOCUMENT = /(?:\.md|\.txt|[*?])$/;
+
+/** The paths of documents that a shell call prints, wildcards among them. */
+export function printedDocuments(call: ToolCallItem): string[] {
+  if (call.name !== "Bash" && !CODEX_SHELL.includes(call.name)) return [];
+  return [...printedFiles(commandText(call.args), (path) => CAN_BE_DOCUMENT.test(path)).keys()];
+}
+
+/** Whether a successful call printed the file at `path`, and only a part of it; undefined when it did not print it. */
+export function printsFile(call: ToolCallItem, path: string): { partial: boolean } | undefined {
+  if (call.status !== "ok" || !call.result?.trim()) return undefined;
+  const named = (p: string) => !/[*?]/.test(p) && sameFile(p, path);
+  const args = asRecord(call.args);
+  if (call.name === "Read") return named(str(args.file_path)) ? { partial: args.offset != null || args.limit != null } : undefined;
+  if (call.name === "read_file") {
+    const range = /^Showing lines (\d+)-(\d+) of (\d+)/.exec(call.result);
+    return named(str(args.Path)) ? { partial: !!range && (range[1] !== "1" || range[2] !== range[3]) } : undefined;
+  }
+  if (call.name !== "Bash" && !CODEX_SHELL.includes(call.name)) return undefined;
+  const printed = [...printedFiles(commandText(call.args), named).values()];
+  return printed.length ? { partial: printed.every((p) => p.partial) } : undefined;
 }
 
 /** True when two paths name one file; one of them can be relative to the folder of the call. */

@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 /** What the judge stores for a use, when it calls, and when a use waits. */
 import { describe, expect, it, vi } from "vitest";
 import { DEFAULT_LLM_CALL_LOG_CONFIG, keepModelCall, modelCallsWritten } from "../core/report/llm-call-recorder.js";
@@ -6,7 +7,7 @@ import { readSkillSuggestions } from "../skill-suggestions/read.js";
 import { splitByQuestion } from "../skill-suggestions/run-test-support.js";
 import { skillJudge, type SkillJudgeDeps } from "./judge.js";
 import { ACTIVE_PROMPT } from "./prompt.js";
-import { FAULTY_VERSION, rowReader } from "./store.js";
+import { createJudgeTable, FAULTY_VERSION, GUESSING_VERSION, JudgeStore, rowReader } from "./store.js";
 import { bodyText, failed, judgement, judging, oneTask, oneUse, read, reply, skillCall, teamLangfuse, RUNTIME, type Answering } from "./test-support.js";
 import { SkillJudgeWorker } from "./worker.js";
 import { readFileSync } from "node:fs";
@@ -530,6 +531,67 @@ describe("the judgements of the faulty version at a start", () => {
       expect.objectContaining({ prompt_version: FAULTY_VERSION, replaced_at: expect.any(Number) }),
       expect.objectContaining({ status: "judged", prompt_version: ACTIVE_PROMPT.version, goal: "yes", replaced_at: null }),
     ]);
+  });
+});
+
+describe("the negative judgements of the version that guessed at a start", () => {
+  /** `follow`, `reason` and whether the load of the use read only a part; all are judged by one version, the last without a call. */
+  const ROWS = [
+    ["broken", "", 0],
+    ["unknown", "", 0],
+    ["unknown", "no_evidence", 0],
+    ["full", "", 1],
+    ["full", "", 0],
+    ["not_used", "", 0],
+    ["not_used", "", 1],
+    [null, "no_skill_text", 0],
+  ] as const;
+
+  /** A judge database with these rows; the table of the loads is in `loads`, or nowhere. */
+  function seeded(loads: "main" | "other" | null) {
+    const db = new DatabaseSync(":memory:");
+    createJudgeTable(db);
+    if (loads === "other") db.exec("ATTACH DATABASE ':memory:' AS other");
+    if (loads) db.exec(`CREATE TABLE ${loads}.device_capture_skill_loads (device_id TEXT, stream_id TEXT, turn_id TEXT, item_key TEXT, partial INTEGER)`);
+    ROWS.forEach(([follow, reason, partial], i) => {
+      db.prepare(`INSERT INTO skill_use_judgements (team_id, user_id, session_id, device_id, stream_id, turn_id, item_key, task_id, digest, status, reason, next_at, follow, prompt_version)
+        VALUES ('team', 'user', 'session', 'dev', 'stream', 'turn', ?, ?, 'digest', 'judged', ?, 0, ?, ?)`)
+        .run(`k${i}`, `task-${i}`, reason, follow, follow ? GUESSING_VERSION : null);
+      if (loads) db.prepare(`INSERT INTO ${loads}.device_capture_skill_loads VALUES ('dev', 'stream', 'turn', ?, ?)`).run(`k${i}`, partial);
+    });
+    return db;
+  }
+  const waiting = (db: DatabaseSync) => db.prepare("SELECT item_key, task_id FROM skill_use_judgements WHERE status = 'waiting' AND replaced_at IS NULL ORDER BY id").all();
+  const all = (db: DatabaseSync) => db.prepare("SELECT * FROM skill_use_judgements ORDER BY id").all();
+  const rows = (...n: number[]) => n.map((i) => ({ item_key: `k${i}`, task_id: `task-${i}` }));
+
+  it.each([["main"], ["other"]] as const)("judges again broken, unknown and the full of a partial load, found in %s", (file) => {
+    const db = seeded(file);
+    new JudgeStore(db).recover(T0);
+    expect(waiting(db)).toEqual(rows(0, 1, 2, 3));
+    expect(db.prepare("SELECT COUNT(*) AS n FROM skill_use_judgements").get()).toEqual({ n: ROWS.length + 4 });
+  });
+
+  it("changes only broken and unknown when no file has the loads", () => {
+    const db = seeded(null);
+    new JudgeStore(db).recover(T0);
+    expect(waiting(db)).toEqual(rows(0, 1, 2));
+  });
+
+  it("changes nothing at a second start", () => {
+    const db = seeded("main");
+    new JudgeStore(db).recover(T0);
+    const once = all(db);
+    new JudgeStore(db).recover(T0 + MINUTE);
+    expect(all(db)).toEqual(once);
+  });
+
+  it("leaves all rows as they were when a new row cannot be stored", () => {
+    const db = seeded("main");
+    const before = all(db);
+    db.exec("CREATE TRIGGER no_new_row BEFORE INSERT ON skill_use_judgements BEGIN SELECT RAISE(ABORT, 'no new row'); END");
+    expect(() => new JudgeStore(db).recover(T0)).toThrow("no new row");
+    expect(all(db)).toEqual(before);
   });
 });
 

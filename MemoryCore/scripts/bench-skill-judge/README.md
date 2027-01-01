@@ -31,7 +31,7 @@ bench table --runs <run folder> --key <key file> --a <grader run> --b <grader ru
 
 ### What a packet holds
 
-The skill text in numbered steps (at most 12,000 characters), then the history of the task (at most 48,000 characters). A history that fits is whole. A longer one keeps the request that starts the task, the load of the skill and what follows it; if that is still too long, it keeps the start and the end after the load. A line such as `(12 items left out)` marks each removed part.
+The skill text in numbered steps (at most 12,000 characters), then the history of the task (at most 96,000 characters). A message to another agent, a `.md` or `.txt` document that the agent writes, and a file that the request names and the agent reads stand in full under their line, each up to 30,000 characters. A history that fits is whole. A longer one keeps the request that starts the task, the load of the skill and what follows it; if that is still too long, it keeps the start and the end after the load. A line such as `(12 items left out)` marks each removed part.
 
 ### Skill uses in the local sessions of one person
 
@@ -110,7 +110,7 @@ One self-contained page in Vietnamese with counts, model names and case names on
 - The runner removes the proxy variables (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`, upper and lower case) before the first call, on both routes.
 - A new model is one argument: `--model <id>`.
 - `--prompt <file>` (routes `gateway` and `claude-code`; the route `jev` refuses it) sends that file as the system prompt in place of `prompt.md`. The run file records its hash, and a second `run` on the file needs the same prompt. `score` takes such a run; `compare` needs two runs of one prompt, and `key` refuses a run with another prompt than the frozen one.
-- `MemoryCore/src/skill-judge/prompt-v3.3.md` is `prompt.md` with one more rule: a step that does not work as written is a break. `prompt.md` stays version 3.1, because the record of the benchmark names its hash.
+- `MemoryCore/src/skill-judge/prompt-v3.3.md` is `prompt.md` with one more rule: a step that does not work as written is a break. `prompt.md` stays version 3.1, because the record of the benchmark names its hash. `prompt-v3.4.md`, the guide of Core, says which parts are hidden and that a step which a hidden part can hold is no break.
 - `--effort <level>` sets the reasoning level. Without it, the request has no reasoning field. A run file holds one level: use another `--run` number or folder for another level.
 - `--parallel 1|2` (default 2).
 - `--max-tokens <n>` (routes `gateway` and `claude-code`) and `--timeout <seconds>` set another output limit and timeout for a call. The run file records both and `reasoning_effort`, and a second `run` on the file needs the same values. The reservation of a call follows the output limit.

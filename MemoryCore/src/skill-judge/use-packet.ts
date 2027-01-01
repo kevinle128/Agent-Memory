@@ -199,7 +199,7 @@ export async function buildUsePacket(input: UsePacketInput): Promise<UsePacket> 
 
   try {
     // A row number is unique in its stream only, so the packet names each item by its key.
-    const made = packet({ skill: use.load.name, text, items: items.map((i) => ({ ...i, id: i.key })), load: line });
+    const made = packet({ skill: use.load.name, text, items: items.map((i) => ({ ...i, id: i.key })), load: line, partial: use.load.partial });
     return { state: "packet", ...made, loadOfBody };
   } catch (e) {
     if (e instanceof NoLoadLine) return NO_LINE;

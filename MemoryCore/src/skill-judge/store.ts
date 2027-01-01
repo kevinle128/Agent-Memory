@@ -98,11 +98,33 @@ export function storeUses(
 /** The version whose judgements read the text of other skills and saw no command of a Codex session. */
 export const FAULTY_VERSION = "6d16cc915bd3";
 
-/** Each live judgement of the faulty version becomes history, and a new row of the same use waits for the judge. */
+/** The version whose judge saw no whole report and no brief, and called a step that was hidden from it a break. */
+export const GUESSING_VERSION = "c50234a9b32b";
+
+const LOADS = "device_capture_skill_loads";
+
+/** The file that has the loads: the one that takes the writes, else the attached one; every statement names it. */
+function loadsFile(db: DatabaseSync): "main" | "other" | undefined {
+  const open = (db.prepare("SELECT name FROM pragma_database_list").all() as { name: string }[]).map((r) => r.name);
+  return (["main", "other"] as const).find((file) => open.includes(file) && db.prepare(`SELECT 1 FROM ${file}.sqlite_master WHERE type = 'table' AND name = ?`).get(LOADS));
+}
+
+/**
+ * True for a judged row `row` whose answer is not kept: all of the faulty version, and of the guessing version those that
+ * are negative, or are "full" for a skill that was read only in part. It is never NULL, so it can be turned round.
+ */
+export function notKept(db: DatabaseSync, row: string): string {
+  const file = loadsFile(db);
+  const ofLoad = LOAD.split(", ").map((column) => `l.${column} = ${row}.${column}`).join(" AND ");
+  const partial = file ? ` OR (${row}.follow IS 'full' AND EXISTS (SELECT 1 FROM ${file}.${LOADS} l WHERE ${ofLoad} AND l.partial = 1))` : "";
+  return `(${row}.prompt_version IS '${FAULTY_VERSION}' OR (${row}.prompt_version IS '${GUESSING_VERSION}' AND (${row}.follow IS 'broken' OR ${row}.follow IS 'unknown'${partial})))`;
+}
+
+/** Each live judgement that is not kept becomes history, and a new row of the same use waits for the judge. */
 function judgeAgain(db: DatabaseSync, at: number): void {
   db.exec("BEGIN IMMEDIATE");
   try {
-    const old = db.prepare(`SELECT id, task_id FROM ${TABLE} WHERE status = 'judged' AND replaced_at IS NULL AND prompt_version = ?`).all(FAULTY_VERSION) as { id: number; task_id: string | null }[];
+    const old = db.prepare(`SELECT id, task_id FROM ${TABLE} r WHERE status = 'judged' AND replaced_at IS NULL AND ${notKept(db, "r")}`).all() as { id: number; task_id: string | null }[];
     // The new row is added while the old one still names the task, and after the old one left the index of the live rows.
     const replace = db.prepare(`UPDATE ${TABLE} SET replaced_at = ? WHERE id = ?`);
     const add = db.prepare(`INSERT INTO ${TABLE} (team_id, user_id, session_id, ${LOAD}, task_id, digest, next_at)

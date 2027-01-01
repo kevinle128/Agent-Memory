@@ -42,8 +42,8 @@
  },
  "over-limit-before-load": {
   "s0.0": "dev-a/s1/s1.0",
-  "s101.0": "dev-a/s1/s2.100",
-  "s102.0": "dev-a/s1/body.s2.100",
-  "s103.0": "dev-a/s1/s4.0"
+  "s201.0": "dev-a/s1/s2.200",
+  "s202.0": "dev-a/s1/body.s2.200",
+  "s203.0": "dev-a/s1/s4.0"
  }
 }

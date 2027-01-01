@@ -2,7 +2,7 @@
 
 import type { DatabaseSync } from "node:sqlite";
 import { MAX_TRIES } from "../skill-suggestions/store.js";
-import { FAULTY_VERSION, memberParams, ofMembers, type Member } from "./store.js";
+import { memberParams, notKept, ofMembers, type Member } from "./store.js";
 
 const TABLE = "skill_improvements";
 const LINKS = "skill_problem_links";
@@ -250,14 +250,14 @@ export class ImproveStore {
 
   /**
    * Those of `ids` that show the same load as one of `seen`: a use that is judged again is the same use. A seen judgement
-   * of the faulty version does not count: what a call saw of it was wrong.
+   * whose answer is not kept does not count: what a call saw of it was wrong.
    */
   sameUses(ids: readonly number[], seen: readonly number[]): Set<number> {
     if (!ids.length || !seen.length) return new Set();
     const rows = this.db
       .prepare(`SELECT DISTINCT u.id FROM ${JUDGEMENTS} u JOIN ${JUDGEMENTS} s ON s.id IN (${marks(seen)}) AND ${SAME_USE}
-        WHERE u.id IN (${marks(ids)}) AND s.prompt_version IS NOT ?`)
-      .all(...seen, ...ids, FAULTY_VERSION) as { id: number }[];
+        WHERE u.id IN (${marks(ids)}) AND NOT ${notKept(this.db, "s")}`)
+      .all(...seen, ...ids) as { id: number }[];
     return new Set(rows.map((r) => r.id));
   }
 

@@ -370,7 +370,8 @@ describe("the text of each kind of load", () => {
       ["tools:lint-notes", "skill_call", "no_skill_text"],
       ["release-steps", "body", "[S1] # Release steps\n\n[S2] 1. Tag the build."],
       ["db-notes", "read", "---\nname: db-notes\ndescription: Notes.\n---\n[S1] # Db notes"],
-      ["api-notes", "read", expect.stringContaining("[S1]")],
+      // Its read was of a part only, and the packet says so.
+      ["api-notes", "read", expect.stringMatching(/\[S1\][^]*\n\(The agent read only a part of this skill file\. The rest is not shown\.\)$/)],
     ]);
   });
 

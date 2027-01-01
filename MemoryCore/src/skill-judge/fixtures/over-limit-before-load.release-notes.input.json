@@ -916,14 +916,8 @@
    "id": "s101.0",
    "turn": 1,
    "ts": "2030-01-01T00:00:00+00:00",
-   "type": "tool_call",
-   "name": "Skill",
-   "args": {
-    "skill": "release-notes"
-   },
-   "status": "ok",
-   "result": "Launching skill: release-notes",
-   "call_id": "c101",
+   "type": "assistant_message",
+   "text": "early 100: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
    "call": "",
    "key": "s101.0"
   },
@@ -931,8 +925,8 @@
    "id": "s102.0",
    "turn": 1,
    "ts": "2030-01-01T00:00:00+00:00",
-   "type": "user_message",
-   "text": "Base directory for this skill: /work/skills/release-notes\n\n# Release notes\n\nWrite the notes of a release.\n\n## Collect\n\n- read the change list\n- group the changes\n\n```sh\n# a comment, not a step\n```\n\n## Write\n\n1. write one line for each change\n2. check the text\n\nARGUMENTS: now",
+   "type": "assistant_message",
+   "text": "early 101: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
    "call": "",
    "key": "s102.0"
   },
@@ -941,10 +935,916 @@
    "turn": 1,
    "ts": "2030-01-01T00:00:00+00:00",
    "type": "assistant_message",
-   "text": "The notes are written.",
+   "text": "early 102: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
    "call": "",
    "key": "s103.0"
+  },
+  {
+   "id": "s104.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 103: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s104.0"
+  },
+  {
+   "id": "s105.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 104: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s105.0"
+  },
+  {
+   "id": "s106.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 105: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s106.0"
+  },
+  {
+   "id": "s107.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 106: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s107.0"
+  },
+  {
+   "id": "s108.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 107: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s108.0"
+  },
+  {
+   "id": "s109.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 108: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s109.0"
+  },
+  {
+   "id": "s110.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 109: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s110.0"
+  },
+  {
+   "id": "s111.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 110: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s111.0"
+  },
+  {
+   "id": "s112.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 111: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s112.0"
+  },
+  {
+   "id": "s113.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 112: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s113.0"
+  },
+  {
+   "id": "s114.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 113: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s114.0"
+  },
+  {
+   "id": "s115.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 114: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s115.0"
+  },
+  {
+   "id": "s116.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 115: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s116.0"
+  },
+  {
+   "id": "s117.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 116: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s117.0"
+  },
+  {
+   "id": "s118.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 117: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s118.0"
+  },
+  {
+   "id": "s119.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 118: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s119.0"
+  },
+  {
+   "id": "s120.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 119: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s120.0"
+  },
+  {
+   "id": "s121.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 120: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s121.0"
+  },
+  {
+   "id": "s122.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 121: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s122.0"
+  },
+  {
+   "id": "s123.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 122: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s123.0"
+  },
+  {
+   "id": "s124.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 123: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s124.0"
+  },
+  {
+   "id": "s125.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 124: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s125.0"
+  },
+  {
+   "id": "s126.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 125: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s126.0"
+  },
+  {
+   "id": "s127.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 126: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s127.0"
+  },
+  {
+   "id": "s128.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 127: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s128.0"
+  },
+  {
+   "id": "s129.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 128: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s129.0"
+  },
+  {
+   "id": "s130.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 129: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s130.0"
+  },
+  {
+   "id": "s131.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 130: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s131.0"
+  },
+  {
+   "id": "s132.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 131: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s132.0"
+  },
+  {
+   "id": "s133.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 132: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s133.0"
+  },
+  {
+   "id": "s134.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 133: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s134.0"
+  },
+  {
+   "id": "s135.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 134: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s135.0"
+  },
+  {
+   "id": "s136.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 135: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s136.0"
+  },
+  {
+   "id": "s137.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 136: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s137.0"
+  },
+  {
+   "id": "s138.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 137: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s138.0"
+  },
+  {
+   "id": "s139.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 138: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s139.0"
+  },
+  {
+   "id": "s140.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 139: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s140.0"
+  },
+  {
+   "id": "s141.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 140: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s141.0"
+  },
+  {
+   "id": "s142.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 141: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s142.0"
+  },
+  {
+   "id": "s143.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 142: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s143.0"
+  },
+  {
+   "id": "s144.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 143: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s144.0"
+  },
+  {
+   "id": "s145.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 144: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s145.0"
+  },
+  {
+   "id": "s146.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 145: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s146.0"
+  },
+  {
+   "id": "s147.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 146: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s147.0"
+  },
+  {
+   "id": "s148.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 147: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s148.0"
+  },
+  {
+   "id": "s149.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 148: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s149.0"
+  },
+  {
+   "id": "s150.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 149: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s150.0"
+  },
+  {
+   "id": "s151.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 150: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s151.0"
+  },
+  {
+   "id": "s152.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 151: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s152.0"
+  },
+  {
+   "id": "s153.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 152: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s153.0"
+  },
+  {
+   "id": "s154.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 153: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s154.0"
+  },
+  {
+   "id": "s155.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 154: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s155.0"
+  },
+  {
+   "id": "s156.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 155: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s156.0"
+  },
+  {
+   "id": "s157.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 156: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s157.0"
+  },
+  {
+   "id": "s158.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 157: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s158.0"
+  },
+  {
+   "id": "s159.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 158: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s159.0"
+  },
+  {
+   "id": "s160.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 159: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s160.0"
+  },
+  {
+   "id": "s161.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 160: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s161.0"
+  },
+  {
+   "id": "s162.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 161: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s162.0"
+  },
+  {
+   "id": "s163.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 162: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s163.0"
+  },
+  {
+   "id": "s164.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 163: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s164.0"
+  },
+  {
+   "id": "s165.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 164: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s165.0"
+  },
+  {
+   "id": "s166.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 165: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s166.0"
+  },
+  {
+   "id": "s167.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 166: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s167.0"
+  },
+  {
+   "id": "s168.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 167: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s168.0"
+  },
+  {
+   "id": "s169.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 168: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s169.0"
+  },
+  {
+   "id": "s170.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 169: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s170.0"
+  },
+  {
+   "id": "s171.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 170: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s171.0"
+  },
+  {
+   "id": "s172.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 171: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s172.0"
+  },
+  {
+   "id": "s173.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 172: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s173.0"
+  },
+  {
+   "id": "s174.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 173: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s174.0"
+  },
+  {
+   "id": "s175.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 174: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s175.0"
+  },
+  {
+   "id": "s176.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 175: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s176.0"
+  },
+  {
+   "id": "s177.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 176: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s177.0"
+  },
+  {
+   "id": "s178.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 177: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s178.0"
+  },
+  {
+   "id": "s179.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 178: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s179.0"
+  },
+  {
+   "id": "s180.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 179: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s180.0"
+  },
+  {
+   "id": "s181.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 180: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s181.0"
+  },
+  {
+   "id": "s182.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 181: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s182.0"
+  },
+  {
+   "id": "s183.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 182: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s183.0"
+  },
+  {
+   "id": "s184.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 183: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s184.0"
+  },
+  {
+   "id": "s185.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 184: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s185.0"
+  },
+  {
+   "id": "s186.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 185: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s186.0"
+  },
+  {
+   "id": "s187.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 186: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s187.0"
+  },
+  {
+   "id": "s188.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 187: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s188.0"
+  },
+  {
+   "id": "s189.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 188: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s189.0"
+  },
+  {
+   "id": "s190.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 189: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s190.0"
+  },
+  {
+   "id": "s191.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 190: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s191.0"
+  },
+  {
+   "id": "s192.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 191: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s192.0"
+  },
+  {
+   "id": "s193.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 192: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s193.0"
+  },
+  {
+   "id": "s194.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 193: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s194.0"
+  },
+  {
+   "id": "s195.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 194: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s195.0"
+  },
+  {
+   "id": "s196.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 195: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s196.0"
+  },
+  {
+   "id": "s197.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 196: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s197.0"
+  },
+  {
+   "id": "s198.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 197: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s198.0"
+  },
+  {
+   "id": "s199.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 198: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s199.0"
+  },
+  {
+   "id": "s200.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "early 199: the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. the list of changes is read. ",
+   "call": "",
+   "key": "s200.0"
+  },
+  {
+   "id": "s201.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "tool_call",
+   "name": "Skill",
+   "args": {
+    "skill": "release-notes"
+   },
+   "status": "ok",
+   "result": "Launching skill: release-notes",
+   "call_id": "c201",
+   "call": "",
+   "key": "s201.0"
+  },
+  {
+   "id": "s202.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "user_message",
+   "text": "Base directory for this skill: /work/skills/release-notes\n\n# Release notes\n\nWrite the notes of a release.\n\n## Collect\n\n- read the change list\n- group the changes\n\n```sh\n# a comment, not a step\n```\n\n## Write\n\n1. write one line for each change\n2. check the text\n\nARGUMENTS: now",
+   "call": "",
+   "key": "s202.0"
+  },
+  {
+   "id": "s203.0",
+   "turn": 1,
+   "ts": "2030-01-01T00:00:00+00:00",
+   "type": "assistant_message",
+   "text": "The notes are written.",
+   "call": "",
+   "key": "s203.0"
   }
  ],
- "load": "s101.0"
+ "load": "s201.0"
 }

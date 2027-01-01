@@ -48,10 +48,10 @@ describe("packets of own windows", () => {
   });
 
   it("adds those counts to the markers of the cut of a long task", () => {
-    const { text, meta } = packet(ownFolder({ before: 7, after: 9 }, 60));
+    const { text, meta } = packet(ownFolder({ before: 7, after: 9 }, 120));
     const markers = [...text.matchAll(/\((\d+) items left out\)/g)].map((m) => Number(m[1]));
-    expect(markers.reduce((a, b) => a + b, 0)).toBe(16 + 63 - Object.keys(meta.lines).length);
-    expect(text.slice(text.indexOf("<history>")).length).toBeLessThanOrEqual(48_000);
+    expect(markers.reduce((a, b) => a + b, 0)).toBe(16 + 123 - Object.keys(meta.lines).length);
+    expect(text.slice(text.indexOf("<history>")).length).toBeLessThanOrEqual(96_000);
   });
 });
 
