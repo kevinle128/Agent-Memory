@@ -6,6 +6,7 @@
 import { describe, expect, it } from "vitest";
 import { judged, judging, read, type Step } from "../skill-judge/test-support.js";
 import { captured, KIND, OTHER_SUMMARY, rebuildTurn, records, running, scripted, SUMMARY } from "./run-test-support.js";
+import { PEER_WINDOW } from "./store.js";
 import { USER } from "./test-support.js";
 
 const DATABASE_KIND = "Tune a slow database query of a service: read the plan, change the index and measure again; most effort: finding the scan in a large plan";
@@ -250,7 +251,7 @@ describe("a step that failed for good", () => {
 });
 
 /** How many statements the next run takes, when its session has that many finished tasks beside an open one and nothing new. */
-async function statementsOfARun(finished: number): Promise<number> {
+async function statementsOfARun(finished: number): Promise<{ statements: number; windowReads: number; expectedWindowReads: number }> {
   const h = judged();
   h.split.answer = byAsk;
   await h.turn("A ask", work("a", 10));
@@ -266,14 +267,29 @@ async function statementsOfARun(finished: number): Promise<number> {
   }
   db.prepare("DELETE FROM skill_suggestion_steps WHERE task_id = ? AND step > 1").run(taskId);
   db.exec("UPDATE skill_suggestion_sessions SET status = 'waiting', unread_from = first_turn_end, next_at = 0");
+  const highestRowid = Number((db.prepare("SELECT MAX(rowid) AS rowid FROM skill_suggestion_tasks").get() as { rowid: number }).rowid);
 
   let statements = 0;
+  let windowReads = 0;
+  let skipPauseCheck = false;
+  // Each window has one current-session check, so neither is session-task work.
   const prepare = db.prepare.bind(db);
   db.prepare = ((sql: string) => {
     const statement = prepare(sql);
     for (const method of ["run", "get", "all"] as const) {
       const call = statement[method].bind(statement) as (...args: unknown[]) => unknown;
-      Object.assign(statement, { [method]: (...args: unknown[]) => (statements++, call(...args)) });
+      Object.assign(statement, {
+        [method]: (...args: unknown[]) => {
+          const windowRead = sql.includes("t.rowid > ?");
+          const pauseCheck = sql.includes("SELECT 1 FROM skill_suggestion_sessions WHERE user_id = ? AND session_id = ? AND status = 'running'");
+          if (windowRead) {
+            windowReads++;
+            skipPauseCheck = true;
+          } else if (skipPauseCheck && pauseCheck) skipPauseCheck = false;
+          else statements++;
+          return call(...args);
+        },
+      });
     }
     return statement;
   }) as typeof db.prepare;
@@ -282,12 +298,17 @@ async function statementsOfARun(finished: number): Promise<number> {
 
   // The open task ran its steps again.
   expect(db.prepare("SELECT COUNT(*) AS n FROM skill_suggestion_steps WHERE task_id = ? AND step > 1").get(taskId)).not.toEqual({ n: 0 });
-  return statements;
+  return { statements, windowReads, expectedWindowReads: Math.ceil(highestRowid / PEER_WINDOW) };
 }
 
 describe("a run of a session with many finished tasks", () => {
   it("reads none of them again: its work grows with the open tasks only", async () => {
-    expect(await statementsOfARun(500)).toBe(await statementsOfARun(5));
+    // Window reads cover the task table by row number, so compare them separately from session work.
+    const many = await statementsOfARun(500);
+    const few = await statementsOfARun(5);
+    expect(many.statements).toBe(few.statements);
+    expect(many.windowReads).toBe(many.expectedWindowReads);
+    expect(few.windowReads).toBe(few.expectedWindowReads);
   });
 
   it("still checks a group when a task of another session joins it", async () => {

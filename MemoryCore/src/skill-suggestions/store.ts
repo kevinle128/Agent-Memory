@@ -170,6 +170,19 @@ export interface Vectors {
   summary: Float32Array;
 }
 
+interface PeerVector extends TaskRef {
+  stepRowid: number;
+  vectors: Vectors;
+}
+
+// Only vectors of one model compare, the search record names its model, and the own root is excluded.
+const PEER_FILTER = `e.step = 4 AND e.model = ? AND t.team_id = ? AND t.vector_work_kind IS NOT NULL
+  AND NOT (t.user_id = ? AND t.root_session = ?)`;
+// CROSS JOIN makes SQLite read tasks first, so the closing list touches only pages that the parts have read.
+const PEER_FROM = "FROM skill_suggestion_tasks t CROSS JOIN skill_suggestion_steps e ON e.task_id = t.task_id";
+// This window limits row numbers read, not rows that match the filters.
+export const PEER_WINDOW = 50;
+
 export interface GroupSkill {
   title: string;
   reason: string;
@@ -198,6 +211,10 @@ const toRef = (r: Record<string, unknown>): TaskRef => ({
 /** node:sqlite gives bytes at any offset; a copy is aligned for floats. */
 const toVector = (blob: unknown): Float32Array => new Float32Array(Uint8Array.from(blob as Uint8Array).buffer);
 const toBlob = (v: Float32Array): Uint8Array => new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+const toPeerVector = (r: Record<string, unknown>): PeerVector => ({
+  ...toRef(r), stepRowid: Number(r.step_rowid),
+  vectors: { workKind: toVector(r.vector_work_kind), summary: toVector(r.vector_summary) },
+});
 
 export class SkillSuggestionStore {
   constructor(private readonly db: DatabaseSync) {}
@@ -984,17 +1001,40 @@ export class SkillSuggestionStore {
     return r && toRef(r);
   }
 
-  /**
-   * The tasks of the team that have vectors of this embedding model and belong to another root. Only vectors of one model
-   * compare, and the record of the search of a task names its model.
-   */
-  peers(task: TaskRef, model: string): (TaskRef & { vectors: Vectors })[] {
+  /** Reads one bounded part of the peers in task row order. */
+  peerPart(task: TaskRef, model: string, afterTaskRowid: number): PeerVector[] {
     const rows = this.db
-      .prepare(`${TASK_REF}, t.vector_work_kind, t.vector_summary FROM skill_suggestion_tasks t
-        JOIN skill_suggestion_steps e ON e.task_id = t.task_id AND e.step = 4 AND e.model = ?
-        WHERE t.team_id = ? AND t.vector_work_kind IS NOT NULL AND NOT (t.user_id = ? AND t.root_session = ?)`)
-      .all(model, task.teamId, task.userId, task.root) as Record<string, unknown>[];
-    return rows.map((r) => ({ ...toRef(r), vectors: { workKind: toVector(r.vector_work_kind), summary: toVector(r.vector_summary) } }));
+      .prepare(`${TASK_REF}, e.rowid AS step_rowid, t.vector_work_kind, t.vector_summary
+        ${PEER_FROM}
+        WHERE ${PEER_FILTER} AND t.rowid > ? AND t.rowid <= ? + ${PEER_WINDOW}`)
+      .all(model, task.teamId, task.userId, task.root, afterTaskRowid, afterTaskRowid) as Record<string, unknown>[];
+    return rows.map((r) => toPeerVector(r));
+  }
+
+  /** Returns the table tail without filters because windows bound row numbers and the closing list applies peer filters. */
+  peerEndRowid(): number {
+    const row = this.db.prepare("SELECT COALESCE(MAX(rowid), 0) AS rowid FROM skill_suggestion_tasks").get() as { rowid: number };
+    return Number(row.rowid);
+  }
+
+  /** Lists the peers that are still present after all vector parts are read. */
+  peerIds(task: TaskRef, model: string): string[] {
+    const rows = this.db
+      .prepare(`SELECT e.task_id ${PEER_FROM}
+        WHERE ${PEER_FILTER}`)
+      .all(model, task.teamId, task.userId, task.root) as { task_id: string }[];
+    return rows.map((r) => r.task_id);
+  }
+
+  /** Reads vectors for peers that no part returned. */
+  peerVectors(task: TaskRef, model: string, taskIds: readonly string[]): PeerVector[] {
+    if (!taskIds.length) return [];
+    const rows = this.db
+      .prepare(`${TASK_REF}, e.rowid AS step_rowid, t.vector_work_kind, t.vector_summary
+        ${PEER_FROM}
+        WHERE ${PEER_FILTER} AND t.task_id IN (${taskIds.map(() => "?").join(", ")})`)
+      .all(model, task.teamId, task.userId, task.root, ...taskIds) as Record<string, unknown>[];
+    return rows.map((r) => toPeerVector(r));
   }
 
   /** The vectors of a task, the record of the search, and the same candidates on the other side of each pair. */

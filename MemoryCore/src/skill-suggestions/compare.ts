@@ -9,7 +9,7 @@ import { callError, CallError, WaitError } from "./model.js";
 import type { Judge } from "./judge.js";
 import { internalNames } from "./names.js";
 import { nextPass } from "./next-pass.js";
-import { rootKey, SAME_KIND, type SkillSuggestionStore, type StepRecord, type Task, type TaskRef, type Vectors } from "./store.js";
+import { PEER_WINDOW, rootKey, SAME_KIND, type SkillSuggestionStore, type StepRecord, type Task, type TaskRef, type Vectors } from "./store.js";
 
 /** Owner limits: the average of the two similarities from which a task is a candidate, and how many are kept. */
 export const MIN_SCORE = 0.52;
@@ -85,20 +85,38 @@ export async function findSimilar(
   const { model, vectors: out } = await call([task.workKind, task.summary]);
   if (!current()) return;
   const vectors: Vectors = { workKind: out[0]!, summary: out[1]! };
-  const scored: { taskId: string; score: number }[] = [];
-  const peers = store.peers(task, model);
-  for (let i = 0; i < peers.length; i++) {
-    // The scoring runs on the gateway thread: a large team must not hold the requests of the agents.
-    if (i % 500 === 499) await nextPass();
-    const peer = peers[i]!;
-    const score = (cosine(vectors.workKind, peer.vectors.workKind) + cosine(vectors.summary, peer.vectors.summary)) / 2;
-    if (score >= MIN_SCORE) scored.push({ taskId: peer.taskId, score });
+  const scored = new Map<string, { score: number; stepRowid: number }>();
+  const readIds = new Set<string>();
+  const scorePeer = (peer: { vectors: Vectors }) => (cosine(vectors.workKind, peer.vectors.workKind) + cosine(vectors.summary, peer.vectors.summary)) / 2;
+  const endTaskRowid = store.peerEndRowid();
+  let afterTaskRowid = 0;
+  while (afterTaskRowid < endTaskRowid) {
+    // Parts read and score vectors with a pause after each, so a large team does not hold agent requests.
+    const peers = store.peerPart(task, model, afterTaskRowid);
+    for (const peer of peers) {
+      readIds.add(peer.taskId);
+      const score = scorePeer(peer);
+      if (score >= MIN_SCORE) scored.set(peer.taskId, { score, stepRowid: peer.stepRowid });
+    }
+    afterTaskRowid += PEER_WINDOW;
+    await nextPass();
+    if (!current()) return;
   }
-  const candidates = scored.sort((a, b) => b.score - a.score).slice(0, NEIGHBOURS);
-  if (!current()) return;
-  // A task that a later split replaced while this run scored is no candidate any more.
-  const found = candidates.filter((c) => store.ref(c.taskId));
-  store.recordSimilar(task.taskId, vectors, record(found.length ? "passed" : "stopped", found.length ? "" : "no_similar_task", model), found);
+  const own = store.ref(task.taskId);
+  if (!own) return;
+  // No await follows: this turn sees tasks recorded, removed, or moved during pauses and keeps concurrent searches from missing each other.
+  const present = new Set(store.peerIds(own, model));
+  for (const peer of store.peerVectors(own, model, [...present].filter((taskId) => !readIds.has(taskId)))) {
+    const score = scorePeer(peer);
+    if (score >= MIN_SCORE) scored.set(peer.taskId, { score, stepRowid: peer.stepRowid });
+  }
+  // Equal scores keep the order in which the tasks were first compared, from their step records.
+  const found = [...scored]
+    .filter(([taskId]) => present.has(taskId))
+    .sort(([, a], [, b]) => b.score - a.score || a.stepRowid - b.stepRowid)
+    .slice(0, NEIGHBOURS)
+    .map(([taskId, { score }]) => ({ taskId, score }));
+  store.recordSimilar(own.taskId, vectors, record(found.length ? "passed" : "stopped", found.length ? "" : "no_similar_task", model), found);
 }
 
 type Pair = readonly [TaskRef, TaskRef];
