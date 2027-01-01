@@ -47,7 +47,7 @@ export function judged(o: { setup?: Parameters<typeof setup>[0] } = {}) {
   /** The next row of each device. */
   const seqs = new Map<string, number>();
   /** One turn of one question; gives its id. `slash` is the body that the question carries, as a slash command does; `at` is the time of its rows, `endedAt` the end of the turn. */
-  const turn = async (question: string, steps: Step[] = [], more: { slash?: string; at?: number; endedAt?: number; task?: string; stream?: string; who?: typeof USER } = {}) => {
+  const turn = async (question: string, steps: Step[] = [], more: { slash?: string; at?: number; endedAt?: number; task?: string; stream?: string; who?: typeof USER; deviceTurnId?: boolean } = {}) => {
     const at = more.at ?? T0;
     const device = (more.who ?? USER).deviceId;
     let seq = seqs.get(device) ?? 1;
@@ -63,7 +63,7 @@ export function judged(o: { setup?: Parameters<typeof setup>[0] } = {}) {
       messages.push({ role: "user", content: [{ type: "tool_result", tool_use_id: step.id, content: "1\t---" }, ...(step.body ? [{ type: "text", text: step.body }] : [])] });
     }
     const end = seq + rows.length - 1;
-    const turnId = `t-${seq}`;
+    const turnId = more.deviceTurnId ? `sess-ag1:${at}:${seq.toString(16).padStart(8, "0")}` : `t-${seq}`;
     await h.ingest(batch(`b-${seq}`, seq, end, rows, [mark(turnId, "ag1", end, { ended_at: more.endedAt ?? T0 + seq * 100, ...(more.task ? { task_id: more.task } : {}) })], more.stream), more.who);
     seqs.set(device, end + 1);
     return turnId;
@@ -71,7 +71,7 @@ export function judged(o: { setup?: Parameters<typeof setup>[0] } = {}) {
 
   const uses = () => h.store.connection().prepare("SELECT * FROM skill_use_judgements ORDER BY id").all() as Row[];
   const live = () => uses().filter((r) => r.replaced_at == null);
-  const loadKey = (callId: string, teamId = "team-1") => h.store.skillLoadsOfSession("user-a", teamId, "sess-ag1").find((l) => l.load.callId === callId)!.load.itemKey;
+  const loadKey = (callId: string, teamId = "team-1") => h.store.skillLoadsOfSession("user-a", teamId, "sess-ag1", h.store.teamSessionTurns("user-a", teamId, "sess-ag1")).find((l) => l.load.callId === callId)!.load.itemKey;
   const taskOf = (label: string, teamId = "team-1") => h.tasks(teamId).find((t) => t.label === label)!.taskId;
   /** A judged answer in the place of a call. */
   const answer = (id: unknown) => h.store.connection().prepare("UPDATE skill_use_judgements SET status = 'judged', goal = 'yes', follow = 'full' WHERE id = ?").run(id as number);

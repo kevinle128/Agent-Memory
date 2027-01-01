@@ -117,7 +117,7 @@ export function skillJudge(deps: SkillJudgeDeps): (use: UseRow, runtime: JudgeRu
     // A split replaces the row of each task that it changes, so the stored task is judged as it is now.
     if (content.digest !== use.digest && !rows.redigest(use, content.digest)) return;
 
-    const loads = capture.skillLoadsOfSession(use.userId, use.teamId, use.sessionId);
+    const loads = capture.skillLoadsOfSession(use.userId, use.teamId, use.sessionId, [...content.turns.values(), use]);
     const own = loads.find(({ turn, load }) => loadId({ ...turn, itemKey: load.itemKey }) === loadId(use));
     if (!own) return wait("task_changed");
     const held = leftAlone.get(use.teamId);

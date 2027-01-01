@@ -198,7 +198,7 @@ export function running(model = scripted(), p = providers(), install?: Parameter
       decision: { loadConfig: async () => p.config, recordAudit: (r) => p.record(r), fetcher: p.fetcher },
       catalog: (teamId) => p.catalog(teamId),
       team: (teamId, userId) => p.team(teamId, userId),
-      loads: (userId, teamId, sessionId) => h.store.skillLoadsOfSession(userId, teamId, sessionId),
+      loads: (userId, teamId, sessionId, turns) => h.store.skillLoadsOfSession(userId, teamId, sessionId, turns),
       now: () => h.clock.now,
     });
     h.h.handler = (s) => skillSuggestionSteps(deps())(s);

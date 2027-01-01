@@ -73,7 +73,7 @@ async function captured(calls: Call[], o: { tool?: Tool; conversations?: boolean
   await h.service.exportPass();
 
   const turn = h.store.turnsOf(DEV.userId, 1, 0, { turnId: "t1" })[0]!;
-  const loads = h.store.skillLoadsOfSession(DEV.userId, "team-1", "session-1");
+  const loads = h.store.skillLoadsOfSession(DEV.userId, "team-1", "session-1", h.store.teamSessionTurns(DEV.userId, "team-1", "session-1"));
   const stream = `${turn.deviceId}/${turn.streamId}`;
   const items: SessionItem[] = h.store.itemsOf(turn).map((item) => ({ ...item, call: `${stream}/${item.id.split(".")[0]}`, key: `${stream}/${item.id}`, turn: turn.turnId }));
   return { h, turn, loads, items, rows: await h.store.rowsOfTurn(turn, turn.startSeq), records, state, server, connection };
@@ -303,7 +303,7 @@ describe("the conversations with their export off", () => {
     db.close();
     c.h.open(false);
     const turn = c.h.store.turnsOf(DEV.userId, 1, 0, { turnId: "t1" })[0]!;
-    const loads = c.h.store.skillLoadsOfSession(DEV.userId, "team-1", "session-1");
+    const loads = c.h.store.skillLoadsOfSession(DEV.userId, "team-1", "session-1", c.h.store.teamSessionTurns(DEV.userId, "team-1", "session-1"));
     expect(await build(c, loads[0]!, { loads, rowsForTurn: (t) => c.h.store.rowsOfTurn(t, t.startSeq), turnCalls: (t) => c.h.store.turnCalls(t), langfuse: c.connection })).toEqual(want);
   });
 });

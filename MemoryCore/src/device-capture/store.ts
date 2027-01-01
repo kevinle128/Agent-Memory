@@ -2607,12 +2607,23 @@ export class DeviceCaptureStore {
     };
   }
 
-  /** The skill loads of one session of one team, oldest first. */
-  skillLoadsOfSession(userId: string, teamId: string, sessionId: string): StoredSkillLoad[] {
+  /** Gives all loads of the session in the streams of known turns. One range finds them because each device starts a turn id with the session's first 70 characters. */
+  skillLoadsOfSession(userId: string, teamId: string, sessionId: string, turns: readonly TurnKey[]): StoredSkillLoad[] {
+    const prefix = `${sessionId.slice(0, 70)}:`;
+    const ranges = new Map<string, [string, string, string, string]>();
+    for (const turn of turns) {
+      const key = `${turn.deviceId}\u0000${turn.streamId}`;
+      if (turn.turnId.startsWith(prefix)) ranges.set(key, [turn.deviceId, turn.streamId, prefix, `${sessionId.slice(0, 70)};`]);
+      else ranges.set(`${key}\u0000${turn.turnId}`, [turn.deviceId, turn.streamId, turn.turnId, `${turn.turnId}\u0000`]);
+    }
+    const list = JSON.stringify([...ranges.values()]);
     return this.selectSkillLoads(
-      (turns, loads) => `${turns} INDEXED BY device_capture_turns_user_team CROSS JOIN ${loads} ON ${SKILL_LOAD_TURN}
+      (turns, loads) => `(SELECT json_extract(value, '$[0]') AS device_id, json_extract(value, '$[1]') AS stream_id,
+          json_extract(value, '$[2]') AS from_turn, json_extract(value, '$[3]') AS to_turn FROM json_each(?)) r
+        CROSS JOIN ${loads} ON l.device_id = r.device_id AND l.stream_id = r.stream_id AND l.turn_id >= r.from_turn AND l.turn_id < r.to_turn
+        CROSS JOIN ${turns} ON ${SKILL_LOAD_TURN}
         WHERE t.user_id = ? AND t.team_id = ? AND t.session_id = ?`,
-      [userId, teamId, sessionId],
+      [list, userId, teamId, sessionId],
     );
   }
 

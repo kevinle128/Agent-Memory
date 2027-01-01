@@ -47,7 +47,7 @@ export function groupProblem(deps: SkillGroupDeps): (link: LinkRow, runtime: Jud
     }
     const wait = (reason: string) => links.later(link.id, reason, now() + WAIT_MS);
 
-    const own = capture.skillLoadsOfSession(link.userId, link.teamId, link.sessionId).find(({ turn, load }) => loadId({ ...turn, itemKey: load.itemKey }) === loadId(link));
+    const own = capture.skillLoadsOfSession(link.userId, link.teamId, link.sessionId, [link]).find(({ turn, load }) => loadId({ ...turn, itemKey: load.itemKey }) === loadId(link));
     if (!own) return wait("task_changed");
     const problem = { step: (JSON.parse(link.problemStep) as { line: string }).line, text: link.problemText };
     let known: Awaited<ReturnType<typeof knownProblems>>;
