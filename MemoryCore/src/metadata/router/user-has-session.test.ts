@@ -140,8 +140,16 @@ describe("internal user/has-session against a real SQLite store", () => {
         expect(await store.upsertL0(row(`outside-${i}`, "usr-many-outside", until + 10 + i))).toBe(true);
       }
       expect(await store.upsertL0(row("other-user", "usr-other", since))).toBe(true);
-      expect(await store.upsertL0(row("null-timestamp", "usr-null", since))).toBe(true);
-      store.getRawDb().prepare("UPDATE l0_conversations SET timestamp = NULL WHERE record_id = ?").run("null-timestamp");
+      const update = store.getRawDb().prepare("UPDATE l0_conversations SET timestamp = ? WHERE record_id = ?");
+      for (const [id, userId, timestamp] of [
+        ["null-timestamp", "usr-null", null],
+        ["text-timestamp", "usr-text", "not-a-number"],
+        ["empty-timestamp", "usr-empty", ""],
+        ["real-timestamp", "usr-real", since + 0.5],
+      ] as const) {
+        expect(await store.upsertL0(row(id, userId, since), undefined)).toBe(true);
+        expect(update.run(timestamp, id).changes).toBe(1);
+      }
 
       const check = async (userId: string, from: number, to: number) => dispatch(
         { user_id: userId, since: new Date(from).toISOString(), until: new Date(to).toISOString() },
@@ -161,6 +169,20 @@ describe("internal user/has-session against a real SQLite store", () => {
         const result = await check(userId, from, to);
         expect(result.status, label).toBe(200);
         expect(result.result, label).toMatchObject({ code: 0, data: { has_session: hasSession } });
+      }
+      const oldStatement = store.getRawDb().prepare(
+        "SELECT COUNT(*) AS cnt FROM (SELECT 1 FROM l0_conversations NOT INDEXED WHERE user_id = ? AND timestamp >= ? AND timestamp <= ? LIMIT ?)",
+      );
+      for (const [userId, from, to] of [
+        ["usr-text", 0, 1],
+        ["usr-empty", 0, 1],
+        ["usr-real", since, until],
+        ["usr-real", since - 1, since],
+      ] as const) {
+        const expected = Number((oldStatement.get(userId, from, to, 1) as { cnt: number }).cnt) > 0;
+        const result = await check(userId, from, to);
+        expect(result.status).toBe(200);
+        expect(result.result, userId).toMatchObject({ code: 0, data: { has_session: expected } });
       }
 
       expect(store.isDegraded()).toBe(false);
