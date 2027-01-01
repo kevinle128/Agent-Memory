@@ -891,3 +891,84 @@ describe("the hash of a skill that a shell command printed", () => {
     expect(performance.now() - from).toBeLessThan(1000);
   });
 });
+
+describe("the end of a skill text at the next skill file", () => {
+  const file = (name: string, body = `# ${name}\n- step of ${name}`) => `---\nname: ${name}\ndescription: Invented.\n---\n${body}\n`;
+  const [A, B, C] = [file("paint"), file("glaze"), file("kiln")];
+  const [P, G] = ["x/paint/SKILL.md", "x/glaze/SKILL.md"];
+  const text = (output: string, name: string, names: readonly string[] = [name]) => ownSkillText("Bash", output, { name }, names);
+  const two = ["paint", "glaze"];
+
+  it.each([
+    ["a program", `cat ${P}; python3 show.py glaze`],
+    ["`git show`", `cat ${P}; git show HEAD:${G}`],
+    ["`grep -v`", `cat ${P}; grep -v zzz ${G}`],
+    ["a variable that is not followed", `cat ${P}; f=$(ls x/glaze/*.md); cat "$f"`],
+    ["`head` of a path with a variable", `S=x/glaze; cat ${P}; head -80 $S/SKILL.md`],
+  ])("ends the one load before a skill that %s printed", (_, command) => {
+    const names = bashLoads(bashCall(command, A + B)).map((l) => l.name);
+    expect(names).toEqual(["paint"]);
+    expect(text(A + B, "paint", names)).toBe(A);
+  });
+
+  it("ends the second load before an unknown skill behind it", () => {
+    expect(text(A + B + C, "glaze", two)).toBe(B);
+  });
+
+  it.each([
+    ["", A + C + B, A],
+    [", also with a line that announces it", `${A}===== x/kiln/SKILL.md\n${C}${B}`, A],
+    [", also after a file without a line break at its end", A.trimEnd() + C + B, A.trimEnd()],
+  ])("ends the first load before an unknown skill between the two%s", (_, output, first) => {
+    expect(text(output, "paint", two)).toBe(first);
+    expect(text(output, "glaze", two)).toBe(B);
+  });
+
+  it.each([["```"], ["~~~"]])("keeps an example of a skill that stands in a %s block", (fence) => {
+    const whole = file("paint", `# paint\n${fence}md\n${C}${fence}\n- step after the example`);
+    expect(text(whole, "paint")).toBe(whole);
+    expect(text(whole + B, "paint", two)).toBe(whole);
+  });
+
+  it("keeps an example in a code block that a rule follows", () => {
+    const whole = file("paint", "# paint\n```yaml\nname: sample\ndescription: An example.\n```\n\n---\n\n- step after the rule");
+    expect(text(whole, "paint")).toBe(whole);
+    expect(text(whole + B, "paint", two)).toBe(whole);
+  });
+
+  const loose = "name: sample\ndescription: An example.\n\n---\n\n- step after the rule";
+
+  it.each([
+    ["directly below the front matter of the skill", loose],
+    ["below a rule and a line of text", `# paint\n\n---\nText before them.\n${loose}`],
+  ])("keeps loose name and description lines with a rule below them that stand %s", (_, body) => {
+    const whole = file("paint", body);
+    expect(text(whole, "paint")).toBe(whole);
+    expect(text(whole + B, "paint", two)).toBe(whole);
+  });
+
+  it.each([["version: 1"], ["description: Invented."]])("ends before a second skill file that begins with `%s`", (first) => {
+    const other = `---\n${first}\nname: kiln\n${first.startsWith("version") ? "description: Invented.\n" : ""}---\n- step of kiln\n`;
+    expect(text(A + other, "paint")).toBe(A);
+  });
+
+  it("keeps a front matter without a description inside its skill", () => {
+    const whole = file("paint", "# paint\n\n---\nname: sample\n---\n- step after it");
+    expect(text(whole, "paint")).toBe(whole);
+  });
+
+  it("keeps a second print of the same skill", () => {
+    expect(text(A + A, "paint")).toBe(A + A);
+  });
+
+  // The example is outside a code block, so the judge loses the text behind it. The hash is of the file and must not.
+  const withExample = file("paint", `# paint\n\n${C}- step after the example`);
+
+  it.each([
+    ["one load", `wc -c ${P}; cat ${P}`, `12 ${P}\n${withExample}`, [withExample]],
+    ["two loads", `cat ${P} ${G}`, withExample + B, [withExample, B]],
+  ])("keeps the hash of the whole file for %s, also with an example outside a code block", (_, command, output, files) => {
+    expect(bashLoads(bashCall(command, output)).map((l) => l.sha256)).toEqual(files.map(skillTextSha));
+    expect(text(output, "paint", files.length > 1 ? two : ["paint"])).not.toContain("step after the example");
+  });
+});

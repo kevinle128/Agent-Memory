@@ -360,6 +360,16 @@ describe("the request that carried a body", () => {
     expect(parseAnswer(broken, { id: "b", ...made(packets[1]!).meta })).toEqual({ error: "bad_field" });
   });
 
+  it("has only the steps of the own skill when the command printed a second one through a variable", async () => {
+    const file = (name: string, step: string) => `---\nname: ${name}\ndescription: Invented.\n---\n- ${step}\n`;
+    const reply = [{ type: "tool_use", id: "c1", name: "Bash", input: { command: 'cat /work/tools/a/SKILL.md; f=$(ls /work/tools/b/*.md); cat "$f"' } }];
+    const c = await capture([exchange([say("go")], reply), exchange([result("c1", file("a", "one") + file("b", "two"))], [say("done")], reply)]);
+    expect(c.loads.map((l) => l.load.name)).toEqual(["a"]);
+    const p = await build(c, c.loads[0]!);
+    expect(skillBlock(p)).toBe("---\nname: a\ndescription: Invented.\n---\n[S1] - one");
+    expect(made(p).meta.steps).toEqual(["S1"]);
+  });
+
   it("has no text for a read that failed", async () => {
     const reply = [{ type: "tool_use", id: "c1", name: "Bash", input: { command: "cat /work/tools/a/SKILL.md" } }];
     const c = await capture([exchange([say("go")], reply), exchange([result("c1", "zsh: command not found: cat\n")], [say("done")], reply)]);

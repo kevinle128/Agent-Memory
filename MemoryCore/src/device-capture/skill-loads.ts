@@ -341,18 +341,34 @@ interface FrontMatter {
   line: number;
   column: number;
   name: string;
+  /** The line of its closing `---`. */
+  close: number;
+  /** The line directly below its opening `---` is a key line, as the first line of a skill file's front matter is. */
+  keyed: boolean;
+  /** It has a `description:` line, as the front matter of a skill file has. */
+  described: boolean;
+  /** A line of it stands inside a code block, as an example does. */
+  fenced: boolean;
 }
 
 function frontMatters(lines: readonly string[]): FrontMatter[] {
   const found: FrontMatter[] = [];
-  let open: { line: number; column: number; name?: string } | undefined;
+  let open: (Omit<FrontMatter, "name" | "close"> & { name?: string }) | undefined;
+  let fenced = false;
   lines.forEach((raw, line) => {
     const text = raw.trimEnd();
+    if (/^\s*(```|~~~)/.test(text)) fenced = !fenced;
     // The `---` that closes one can open the next: a rule and a `name:` line in a skill look like a front matter.
-    if (text === "---" && open?.name !== undefined) found.push({ line: open.line, column: open.column, name: open.name });
-    if (text.endsWith("---")) open = { line, column: text.length - 3 };
-    else if (open && open.name === undefined) {
-      const value = /^name[ \t]*:(.*)$/.exec(text)?.[1];
+    if (text === "---" && open?.name !== undefined) found.push({ ...open, name: open.name, close: line });
+    if (text.endsWith("---")) {
+      const keyed = /^[A-Za-z_][\w-]*[ \t]*:/.test(lines[line + 1] ?? "");
+      open = { line, column: text.length - 3, keyed, described: false, fenced };
+    }
+    else if (open) {
+      // The block can also start below the opening `---`.
+      open.fenced ||= fenced;
+      if (/^description[ \t]*:/.test(text)) open.described = true;
+      const value = open.name === undefined ? /^name[ \t]*:(.*)$/.exec(text)?.[1] : undefined;
       if (value !== undefined) open.name = nameValue(value);
     }
   });
@@ -368,35 +384,54 @@ const READ_ERROR = /^[^\s:]+:.*(?:not found|no such file or directory|permission
  * adds and the line numbers. `names` holds the names of all loads of the same call, the load among them. When several
  * skills were read and the part of this one is not clear, it gives "" and does not guess.
  *
- * shortcut: the output of a later command stays behind the last skill.
+ * The text ends where another skill file starts: a front matter with the name of another load, or one with another
+ * name and a description that is outside a code block, has a key line directly below its opening `---`, and opens
+ * below the front matter of this skill. A command can print a skill that gives no load, and the output alone shows it.
+ * `toNextFile` off leaves out the second kind: the hash of a file must not depend on what the file shows.
+ *
+ * shortcut: a complete example front matter outside a code block ends the text, and what follows it is lost.
+ * shortcut: after a code block that is not closed, the start of another skill file is not seen.
+ * shortcut: the output of a later command stays behind the last skill, unless it prints a skill.
  * shortcut: when the text of one skill is lost and another skill shows an example with its name, the example is taken for it.
  */
-export function ownSkillText(tool: string, result: string, load: Pick<SkillLoad, "name">, names: readonly string[]): string {
+export function ownSkillText(tool: string, result: string, load: Pick<SkillLoad, "name">, names: readonly string[], toNextFile = true): string {
   const output = withoutLineNumbers(tool === "Bash" ? claudeOutputText(result) : codexOutputText(result));
   const lines = output.split("\n");
   const fronts = frontMatters(lines);
   const own = fronts.find((f) => sameName(f.name, load.name));
+  const next =
+    own &&
+    fronts.find(
+      (f) =>
+        f.line > own.line &&
+        !sameName(f.name, load.name) &&
+        // The closing `---` of this skill can look like an opening one, so a file that gives no load opens below it.
+        (names.some((n) => sameName(f.name, n)) || (toNextFile && f.described && !f.fenced && f.keyed && f.line > own.close)),
+    );
+  /** The lines of one file. What stands before the next opening `---` is of it: its last line, or the line break that ends it. */
+  const fileLines = (from: FrontMatter) => {
+    const part = lines.slice(from.line, next?.line);
+    if (next) part.push(lines[next.line]!.slice(0, next.column));
+    part[0] = part[0]!.slice(from.column);
+    return part;
+  };
 
   if (names.length <= 1) {
     const first = own ?? fronts[0];
-    if (first) return [lines[first.line]!.slice(first.column), ...lines.slice(first.line + 1)].join("\n");
+    if (first) return fileLines(first).join("\n");
     return lines.every((l) => !l.trim() || READ_ERROR.test(l)) ? "" : output;
   }
 
   // One of two front matters that fit a name can be an example inside another skill: nothing in the output says which.
   const unclear = new Set(names).size < names.length || names.some((n) => fronts.filter((f) => sameName(f.name, n)).length > 1);
   if (unclear || !own) return "";
-  const next = fronts.find((f) => f.line > own.line && names.some((n) => sameName(f.name, n)));
-  const part = lines.slice(own.line, next?.line);
-  // What stands before the next opening `---` is of this file: its last line, or the line break that ends it.
-  if (next) part.push(lines[next.line]!.slice(0, next.column));
-  part[0] = part[0]!.slice(own.column);
+  const part = fileLines(own);
   const whole = part.join("\n");
   const cut = CUT_MARK.exec(whole);
   if (cut) return whole.slice(0, cut.index);
   if (!next) return whole;
   // The lines that announce the next file are not of this one: `===== x/skill/SKILL.md`, or the count of `wc -c`.
-  const folder = `${names.find((n) => sameName(next.name, n))}/SKILL.md`;
+  const folder = `${names.find((n) => sameName(next.name, n)) ?? next.name}/SKILL.md`;
   let end = part.length;
   while (end > 0 && (!part[end - 1]!.trim() || part[end - 1]!.includes(folder))) end--;
   return end === part.length ? whole : `${part.slice(0, end).join("\n")}\n`;
@@ -566,7 +601,7 @@ function printedHashes(c: ToolCallItem, output: string, loads: readonly { name: 
   for (const name of names) {
     // A second one is an example or a second print. With none, `ownSkillText` gives "".
     if (fronts.filter((f) => sameName(f.name, name)).length > 1) return null;
-    const text = ownSkillText(c.name, c.result ?? "", { name }, names);
+    const text = ownSkillText(c.name, c.result ?? "", { name }, names, false);
     if (!fileSha(text)) return null;
     texts.push(text);
   }
