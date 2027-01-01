@@ -484,6 +484,20 @@ export class SkillChangeService {
     return rejected;
   }
 
+  /**
+   * The system takes back a waiting proposal, which is no rejection. Null when somebody decided before. Nothing is awaited
+   * before the UPDATE, so that a caller can check its reasons directly before this call.
+   */
+  withdrawProposal(proposalId: string, reason: string): Promise<SkillChangeProposal | null> {
+    return this.proposals.transitionProposal(proposalId, ["pending"], {
+      status: "stale",
+      decided_at_ms: this.now(),
+      decided_by: "",
+      result_version: 0,
+      decision_reason: reason,
+    });
+  }
+
   /** Mark pending proposals older than `olderThanMs` as expired. Returns how many changed. */
   async expirePending(olderThanMs: number): Promise<number> {
     const { items } = await this.proposals.listProposals({

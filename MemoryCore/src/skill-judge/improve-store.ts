@@ -88,6 +88,28 @@ const marks = (ids: readonly unknown[]) => ids.map(() => "?").join(", ");
 const SAME_USE = `s.user_id = u.user_id AND s.session_id = u.session_id AND s.team_id = u.team_id AND s.device_id = u.device_id
   AND s.stream_id = u.stream_id AND s.turn_id = u.turn_id AND s.item_key = u.item_key`;
 
+/** A suggestion that a call made, with the uses that its answer names. */
+export interface MadeSuggestion {
+  skillId: string;
+  proposalId: string;
+  named: number[];
+  teamId: string;
+  userId: string;
+}
+
+/** What names the load of a judgement, replaced or not. */
+export type NamedLoad = Pick<ImproveRow, "id" | "sessionId" | "deviceId" | "streamId" | "turnId" | "itemKey">;
+
+/** A row that ended without a call because a suggestion of its copy waited; none for the copy of an older row. */
+export interface PassedOver {
+  id: number;
+  skillId: string | null;
+  teamId: string;
+}
+
+/** A judged use that ends without a call keeps no `uses`: it can wait again. */
+const PASSED = "i.status = 'done' AND i.reason = 'open_suggestion' AND i.uses IS NULL";
+
 /** A judged use with what names its load, as a list of suggestions shows it. */
 export interface LiveUse {
   id: number;
@@ -196,9 +218,75 @@ export class ImproveStore {
   }
 
   /** `end` before a call: a row that another worker holds stays as it is. */
-  drop(judgementId: number, reason: string, more: { kind?: string; proposalId?: string } = {}): void {
-    this.db.prepare(`UPDATE ${TABLE} SET status = 'done', reason = ?, kind = ?, proposal_id = ?, fault_at = NULL WHERE ${FREE}`)
-      .run(reason, more.kind ?? null, more.proposalId ?? null, judgementId);
+  drop(judgementId: number, reason: string, more: { kind?: string; proposalId?: string; skillId?: string } = {}): void {
+    this.db.prepare(`UPDATE ${TABLE} SET status = 'done', reason = ?, kind = ?, proposal_id = ?, skill_id = COALESCE(?, skill_id), fault_at = NULL WHERE ${FREE}`)
+      .run(reason, more.kind ?? null, more.proposalId ?? null, more.skillId ?? null, judgementId);
+  }
+
+  /** The newest suggestion that a call of each copy made. */
+  suggestions(): MadeSuggestion[] {
+    const rows = this.db
+      .prepare(`SELECT i.skill_id AS skillId, i.proposal_id AS proposalId, i.uses, j.team_id AS teamId, j.user_id AS userId
+        FROM ${TABLE} i CROSS JOIN ${JUDGEMENTS} j ON j.id = i.judgement_id
+        WHERE i.skill_id IS NOT NULL AND i.uses IS NOT NULL AND i.proposal_id IS NOT NULL ORDER BY i.at DESC`)
+      .all() as unknown as (Omit<MadeSuggestion, "named"> & { uses: string })[];
+    const newest = new Map<string, MadeSuggestion>();
+    for (const { uses, ...row } of rows) if (!newest.has(row.skillId)) newest.set(row.skillId, { ...row, named: (JSON.parse(uses) as SeenUses).named });
+    return [...newest.values()];
+  }
+
+  /** True when one of these judgements was judged again. */
+  replacedAny(ids: readonly number[]): boolean {
+    return ids.length > 0 && !!this.db.prepare(`SELECT 1 FROM ${JUDGEMENTS} WHERE id IN (${marks(ids)}) AND replaced_at IS NOT NULL LIMIT 1`).get(...ids);
+  }
+
+  /** True when the user corrected the agent in one of these judgements. */
+  correctedAny(ids: readonly number[]): boolean {
+    return ids.length > 0 && !!this.db.prepare(`SELECT 1 FROM ${JUDGEMENTS} WHERE id IN (${marks(ids)}) AND correction IS NOT NULL LIMIT 1`).get(...ids);
+  }
+
+  /** True while one of these judged uses has a problem whose group is not found yet. */
+  ungrouped(ids: readonly number[]): boolean {
+    return ids.length > 0 && !!this.db
+      .prepare(`SELECT 1 FROM ${JUDGEMENTS} j LEFT JOIN ${LINKS} l ON l.judgement_id = j.id
+        WHERE j.id IN (${marks(ids)}) AND j.status = 'judged' AND j.problem_text IS NOT NULL AND (l.judgement_id IS NULL OR l.status = 'waiting') LIMIT 1`)
+      .get(...ids);
+  }
+
+  loadsOf(ids: readonly number[]): NamedLoad[] {
+    if (!ids.length) return [];
+    return this.db
+      .prepare(`SELECT id, session_id AS sessionId, device_id AS deviceId, stream_id AS streamId, turn_id AS turnId, item_key AS itemKey
+        FROM ${JUDGEMENTS} WHERE id IN (${marks(ids)})`)
+      .all(...ids) as unknown as NamedLoad[];
+  }
+
+  /**
+   * Changes with each judgement or link of this owner that is new, answered, grouped, replaced or waiting again. The counts and sums of the
+   * states are there because a change can carry the same time as the newest one.
+   */
+  ownerStamp(teamId: string, userId: string): string {
+    return Object.values(this.db
+      .prepare(`SELECT
+        (SELECT COUNT(*) || ':' || TOTAL(id) || ':' || IFNULL(MAX(id), 0) || ':' || TOTAL(status = 'judged') || ':' || TOTAL(status = 'waiting') || ':' || TOTAL(judged_at)
+          FROM ${JUDGEMENTS} WHERE user_id = ? AND team_id = ? AND replaced_at IS NULL)
+        || '/' ||
+        (SELECT COUNT(*) || ':' || TOTAL(l.${GROUPED}) || ':' || TOTAL(l.status = 'waiting') || ':' || TOTAL(l.group_id) || ':' || IFNULL(MAX(l.at), 0)
+          FROM ${LINKS} l CROSS JOIN ${JUDGEMENTS} j ON j.id = l.judgement_id AND j.replaced_at IS NULL WHERE j.user_id = ? AND j.team_id = ?)`)
+      .get(userId, teamId, userId, teamId) as Record<string, string>)[0]!;
+  }
+
+  /** The rows of live judgements that wait for a suggestion to end. */
+  passedOver(): PassedOver[] {
+    return this.db
+      .prepare(`SELECT i.judgement_id AS id, i.skill_id AS skillId, j.team_id AS teamId
+        FROM ${TABLE} i CROSS JOIN ${JUDGEMENTS} j ON j.id = i.judgement_id AND j.replaced_at IS NULL WHERE ${PASSED}`)
+      .all() as unknown as PassedOver[];
+  }
+
+  /** A row that made no call waits again at once. */
+  wake(judgementId: number, now: number): void {
+    this.db.prepare(`UPDATE ${TABLE} AS i SET status = 'waiting', reason = '', next_at = ? WHERE judgement_id = ? AND ${PASSED}`).run(now, judgementId);
   }
 
   /** True while a worker holds the row. */

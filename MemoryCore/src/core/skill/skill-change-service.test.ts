@@ -356,6 +356,20 @@ describe("proposals", () => {
       .toBe("SKILL_PROPOSAL_STATE_INVALID");
   });
 
+  it("withdraws a waiting proposal with its reason, and never one that a person decided", async () => {
+    h = createSkillHarness({ mode: "code" });
+    const { proposalId } = await proposeOnGlobal();
+    expect(await h.core.withdrawProposal(proposalId, "Không đủ căn cứ.")).toMatchObject({ status: "stale", decided_by: "", decision_reason: "Không đủ căn cứ." });
+    expect(await h.core.withdrawProposal(proposalId, "again")).toBeNull();
+
+    const other = await createGlobalManual("second-rules");
+    await h.core.update({ ...IDS, skill_id: other.skill_id, expected_version: 1, content: skillMd("second-rules", "Two."), ...EXTRACTED }).catch(() => undefined);
+    const [waiting] = (await h.core.listProposals({ team_id: IDS.team_id, status: ["pending"] })).items;
+    await h.core.rejectProposal({ proposal_id: waiting!.proposal_id, team_id: IDS.team_id, user_id: "r", reason: "Sai." });
+    expect(await h.core.withdrawProposal(waiting!.proposal_id, "too late")).toBeNull();
+    expect((await h.core.getProposal(waiting!.proposal_id, IDS.team_id))!.decision_reason).toBe("Sai.");
+  });
+
   it("a proposal of another team is not found", async () => {
     h = createSkillHarness({ mode: "code" });
     const { proposalId } = await proposeOnGlobal();
