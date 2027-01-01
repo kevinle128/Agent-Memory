@@ -1730,6 +1730,10 @@ export class MongoMetadataStore implements IMetadataStore {
     return await this.col("meta_team_memory_extraction").findOne({ team_id: teamId } as Document, PROJECT_NO_ID) as TeamMemoryExtractionEntity | null;
   }
 
+  async anyMemoryExtractionPeriod(): Promise<boolean> {
+    return !!(await this.col("meta_team_memory_extraction").findOne({ periods: { $ne: [] } } as Document, { projection: { _id: 1 } }));
+  }
+
   async upsertTeamMemoryExtraction(input: UpsertTeamMemoryExtractionInput): Promise<TeamMemoryExtractionEntity> {
     const conflict = () => new InstanceUpstreamWriteConflictError("version_mismatch", "the memory extraction switch was changed by someone else");
     const current = await this.getTeamMemoryExtraction(input.team_id);

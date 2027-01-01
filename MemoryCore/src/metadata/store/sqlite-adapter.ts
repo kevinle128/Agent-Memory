@@ -2190,6 +2190,10 @@ export class SqliteMetadataStore implements IMetadataStore {
       : null;
   }
 
+  anyMemoryExtractionPeriod(): boolean {
+    return this.all<{ periods: string }>("SELECT periods FROM meta_team_memory_extraction").some((row) => JSON.parse(row.periods).length > 0);
+  }
+
   upsertTeamMemoryExtraction(input: UpsertTeamMemoryExtractionInput): TeamMemoryExtractionEntity {
     return this.withImmediateTx(() => {
       const current = this.getTeamMemoryExtraction(input.team_id);

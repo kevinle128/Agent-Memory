@@ -1089,6 +1089,7 @@ export class TdaiCore {
      */
     checkpointLock?: import("../utils/checkpoint.js").CheckpointLockOptions,
     isMessageOn?: (teamId: string | undefined, userId: string, time: number) => boolean | Promise<boolean>,
+    anyMemoryExtractionPeriod?: () => boolean | Promise<boolean>,
   ): Promise<{ storedCount: number; creditUsed: number; hasMore: boolean; hasFullBacklog: boolean; profileScopes: string[] }> {
     const useStandaloneRunner = this.cfg.llm.enabled || this.hostAdapter.hostType !== "openclaw";
     const openclawConfig = (!useStandaloneRunner && this.hostAdapter.hostType === "openclaw")
@@ -1127,6 +1128,7 @@ export class TdaiCore {
       storage: storage ?? this.getStorage(),
       checkpointLock,
       isMessageOn,
+      anyMemoryExtractionPeriod,
     });
     const result = await runner({ sessionKey, msg: [], bg_msg: [] });
 
