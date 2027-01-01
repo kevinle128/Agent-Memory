@@ -191,7 +191,7 @@ function* longTextSteps(lines: readonly Line[], items: readonly TimelineItem[]):
  * three quarters of the limit, each long text gets half the space, and at last the oldest reports, then briefs, keep only a
  * mark and are fixed no more. A line is shown whole or not at all, and each gap says how many lines it holds.
  */
-function* cutHistorySteps(lines: Line[], mode: "plain" | "orchestrator", loadKey: string, long: Map<string, LongText[]>, outside = { before: 0, after: 0 }): Generator<void, { history: string; kept: Line[] }> {
+function* cutHistorySteps(lines: Line[], mode: "plain" | "orchestrator", loadKey: string, long: Map<string, LongText[]>, outside = { before: 0, after: 0 }): Generator<void, { history: string; kept: Line[]; leftOut: { before: number; after: number } }> {
   const load = lines.findIndex((l) => l.item.id === loadKey);
   if (load < 0) throw new NoLoadLine("the load of a skill has no history line");
   const request = requestLine(lines);
@@ -291,7 +291,10 @@ function* cutHistorySteps(lines: Line[], mode: "plain" | "orchestrator", loadKey
       }
     }
   }
-  return { history: assemble(kept), kept: lines.filter((_, i) => kept.has(i)) };
+  // The load is always kept, so no gap holds items of both sides of it.
+  const leftOut = { ...outside };
+  for (let i = 0; i < lines.length; i++) if (!kept.has(i)) leftOut[i < load ? "before" : "after"]++;
+  return { history: assemble(kept), kept: lines.filter((_, i) => kept.has(i)), leftOut };
 }
 
 type PacketInput = { skill: string; text: string; items: readonly TimelineItem[]; load: string; partial?: boolean; outside?: { before: number; after: number } };
@@ -316,8 +319,12 @@ function* packetSteps(use: PacketInput): Generator<void, PacketResult> {
   const lines = yield* historyLineSteps(items);
   const mode = lines.some((l) => l.role === "DELEGATE") ? "orchestrator" : "plain";
   const long = yield* longTextSteps(lines, use.items);
-  const { history, kept } = yield* cutHistorySteps(lines, mode, use.load, long, use.outside);
-  const text = `<skill name="${maskSecrets(use.skill)}">\n${skill.text}${notes}\n</skill>\n\n${history}`;
+  const { history, kept, leftOut } = yield* cutHistorySteps(lines, mode, use.load, long, use.outside);
+  // The judge can call a step missing only when the packet would show it, so the packet says what it does not show.
+  // Of the lines outside `items` only the number is known: one of them can be a thought.
+  const noThoughts = !use.outside?.before && !use.outside?.after && !lines.some((l) => l.role === "THINKING");
+  const unseen = `Items left out: ${leftOut.before} before the skill was loaded, ${leftOut.after} after it.\n${noThoughts ? "The thoughts of the agent are not recorded.\n" : ""}`;
+  const text = `<skill name="${maskSecrets(use.skill)}">\n${skill.text}${notes}\n</skill>\n\n${unseen}\n${history}`;
   return {
     text,
     meta: {

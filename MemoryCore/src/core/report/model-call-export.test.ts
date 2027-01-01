@@ -236,6 +236,19 @@ describe("the export of the calls of the skill judge", () => {
     }
   });
 
+  it("gives the same meta for a packet with the lines about left-out items and thoughts", () => {
+    const { id: _, ...use } = json(fixtures, "short-task.release-notes.input.json");
+    const { text, meta } = packet(use);
+    expect(text.slice(0, text.indexOf("<mode>"))).toContain("Items left out: 0 before the skill was loaded, 0 after it.\nThe thoughts of the agent are not recorded.\n");
+    keep({ stage: "skill_judge", prompt: text });
+
+    judge();
+
+    const [record] = judgeRecords() as [string];
+    const rebuilt = json(out, record, "packet.meta.json");
+    expect([Object.keys(rebuilt.lines), rebuilt.steps]).toEqual([Object.keys(meta.lines), meta.steps]);
+  });
+
   it("counts the places that only the mask of the store hides", () => {
     const { id: _, ...use } = json(fixtures, "short-task.release-notes.input.json");
     // The mask of Core takes a written escape as one character, so only the mask of the store finds a value of 6 here.

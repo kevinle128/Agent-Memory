@@ -84,7 +84,7 @@ describe("packets", () => {
     expect(history.length).toBeLessThanOrEqual(96_000);
     expect(history.length).toBeGreaterThan(94_000);
     expect(meta.steps).toEqual(["S1"]);
-    expect(text.slice(0, text.indexOf("<mode>")).length).toBeLessThan(12_100);
+    expect(text.slice(0, text.indexOf("</skill>")).length).toBeLessThan(12_100);
     expect(Object.keys(meta.lines)).toEqual([...text.matchAll(/^\[(t\d+)\] /gm)].map((m) => m[1]));
   });
 

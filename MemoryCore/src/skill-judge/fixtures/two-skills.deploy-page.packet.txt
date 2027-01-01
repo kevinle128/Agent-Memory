@@ -8,6 +8,9 @@ name: deploy-page
 [S3] - publish
 </skill>
 
+Items left out: 0 before the skill was loaded, 0 after it.
+The thoughts of the agent are not recorded.
+
 <mode>plain</mode>
 <history>
 ## Older items
