@@ -1404,7 +1404,14 @@ export class DeviceCaptureService {
       log.warn(`device-capture: a request stays out of its conversation device=${turn.deviceId} stream=${turn.streamId} turn=${turn.turnId} seq=${seq}: ${(e as Error).name}`);
       counts.left += 1;
     };
-    const rows = await store.listRowsOfTurn(turn, turn.startSeq);
+    let rows: ListedRow[];
+    try {
+      rows = await store.listRowsOfTurn(turn, turn.startSeq);
+    } catch (e) {
+      // A block of a turn that is gone would never be cleared.
+      if (e instanceof RowsGone && !store.turnOfKey(turn)) return true;
+      throw e;
+    }
     const own = new Set(rows.map((r) => r.seq));
     const stored = new Set<number>();
     for (const seq of store.storedCalls(turn.deviceId, turn.streamId, turn.startSeq, turn.endSeq)) {
@@ -2001,7 +2008,15 @@ export class DeviceCaptureService {
         // True while the next span is read from the rows and built.
         let building = true;
         try {
-          for await (const span of turnSpans(turn, await this.exchangesForTurn(turn))) {
+          const exchanges = await this.exchangesForTurn(turn);
+          const stored = store.turnOfKey(turn);
+          if (!stored) break;
+          if (stored.rev !== turn.rev) {
+            // A late chat request would go up under a name that it loses when it becomes a call. The next pass sends the turn.
+            building = false;
+            return (yield* post()) ?? false;
+          }
+          for await (const span of turnSpans(turn, exchanges)) {
             building = false;
             if (!packer.fits(span)) {
               const end = yield* post();

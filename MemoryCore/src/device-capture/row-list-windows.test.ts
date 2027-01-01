@@ -2,6 +2,7 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { archiving, back, call, cleanUp, cut, prove, rowSeqs, sql, textOf } from "./archive-test-support.js";
+import { turnTraceId } from "./langfuse-trace.js";
 import { AGENT, batch, DEV, mark, STREAM, T0, type Rig } from "./sessions-test-support.js";
 import { RowsGone, type CaptureRow, type CaptureTurnMark, type ListedRow, type TurnRecord } from "./store.js";
 import { wsMsgRow, wsOpenRow } from "./test-support.js";
@@ -16,7 +17,7 @@ afterEach(async () => {
 type Reader = "buildTimelineOf" | "addTurnCalls" | "exchangesForTurn" | "exchangesWithCalls";
 
 /**
- * Runs `act` in each pause of one list of rows: the next one, or the next one of `reader`. The list waits for the end of `act`.
+ * Runs `act` in each pause of one list of rows: the next one, or the next one of `reader` for the turn `big`. The list waits for the end of `act`.
  * `windows` holds the rows that each window gave.
  */
 function inPauses(h: Rig, act: (pause: number) => unknown, reader?: Reader) {
@@ -26,7 +27,7 @@ function inPauses(h: Rig, act: (pause: number) => unknown, reader?: Reader) {
   let armed = !reader;
   if (reader) {
     const read = service[reader]!.bind(service);
-    service[reader] = (...args) => ((armed = true), read(...args));
+    service[reader] = (...args) => ((armed = (args[0] as TurnRecord).turnId === "big"), read(...args));
   }
   const list = h.store.listRowsOfTurn.bind(h.store);
   h.store.listRowsOfTurn = async (turn, startSeq) => {
@@ -163,6 +164,7 @@ describe("rows that arrive between two windows", () => {
   for (const [form, turn, readers] of [
     ["with a conversation", claudeTurn(), ["buildTimelineOf", "addTurnCalls", "exchangesWithCalls"]],
     ["without a conversation", claudeTurn({}), ["buildTimelineOf", "addTurnCalls", "exchangesForTurn"]],
+    ["whose first chat call comes late", { ...claudeTurn({}), late: claudeTurn().late }, ["exchangesForTurn"]],
     ["of a Codex socket", codexTurn(), ["buildTimelineOf", "addTurnCalls", "exchangesWithCalls"]],
   ] as [string, Turn, Reader[]][]) {
     it(`are stored and sent once, as if they were there at the start, in a turn ${form}`, async () => {
@@ -183,6 +185,56 @@ describe("rows that arrive between two windows", () => {
       }
     });
   }
+
+  /** The turn `big` after an earlier turn of two rows, in one batch. */
+  const withEarlier = (h: Rig, t: Turn) => ingest(h, t.rows, [mark("first", 2), t.mark]);
+
+  it("leave the turn to the next pass, and the earlier turn of the same body goes up once", async () => {
+    const { h, lf } = await archiving();
+    const t = claudeTurn({});
+    const seen = inFirstPause(h, () => ingest(h, t.late), "exchangesForTurn");
+    await withEarlier(h, t);
+    await h.service.settle();
+    const names = new Map(h.store.turnsOf(DEV.userId, 10, 0).map((turn) => [turnTraceId(turn), turn.turnId]));
+    expect(seen.pauses).toBe(1);
+    expect(lf.bodies.map((body) => [...new Set(body.map((r) => names.get(r.traceId)))])).toEqual([["first"], ["big"]]);
+    expect(h.query(h.sessions, "SELECT DISTINCT langfuse_done FROM device_capture_turns")).toEqual([{ langfuse_done: 1 }]);
+  });
+
+  it("do not hide that Langfuse took no body of the earlier turn", async () => {
+    const { h, lf } = await archiving();
+    const t = claudeTurn({});
+    lf.sender.send = async () => ({ outcome: "down" });
+    inFirstPause(h, () => ingest(h, t.late), "exchangesForTurn");
+    await withEarlier(h, t);
+    await h.service.settle();
+    expect(h.store.blockCount()).toBe(1);
+  });
+
+  it("in three passes one after the other hold back no turn for good", async () => {
+    const { h, lf } = await archiving();
+    const t = claudeTurn({});
+    const passes = vi.spyOn(h.service, "exportPass");
+    const lists: [string, number][] = [];
+    const service = Object.getPrototypeOf(h.service) as { exchangesForTurn(turn: TurnRecord): unknown };
+    const list = service.exchangesForTurn;
+    vi.spyOn(service, "exchangesForTurn").mockImplementation(function (this: unknown, turn) {
+      lists.push([turn.turnId, passes.mock.calls.length]);
+      return list.call(this as never, turn);
+    });
+    const late = [...t.late];
+    const next = () => inFirstPause(h, async () => {
+      await ingest(h, [late.shift()!]);
+      if (late.length > 0) next();
+    }, "exchangesForTurn");
+    next();
+    await ingest(h, [...t.rows, ...call(END + 2, 1, {})], [t.mark, mark("next", END + 3)]);
+    await h.service.settle();
+    expect(lists).toEqual([["big", 1], ["big", 2], ["big", 3], ["big", 4], ["next", 4]]);
+    expect(h.query(h.sessions, "SELECT turn_id, langfuse_done, langfuse_tries FROM device_capture_turns ORDER BY turn_id")).toEqual(["big", "next"].map((turn_id) => ({ turn_id, langfuse_done: 1, langfuse_tries: 0 })));
+    expect(lf.records.size).toBe(PAIRS.length + 3);
+    expect(h.store.blockCount()).toBe(0);
+  });
 
   it("do not make the list longer when one arrives in every pause", async () => {
     const { h } = await archiving();
@@ -281,7 +333,7 @@ describe("a turn that changes between two windows", () => {
 
   it("is gone for every reader when it is deleted", async () => {
     const t = claudeTurn({});
-    for (const reader of [undefined, "rows", "buildTimelineOf", "exchangesForTurn"] as const) {
+    for (const reader of [undefined, "rows", "buildTimelineOf", "addTurnCalls", "exchangesForTurn"] as const) {
       const { h, lf } = await archiving();
       const turn = () => h.store.deleteTurn(turnNow(h));
       const named = reader === "rows" ? undefined : reader;
@@ -299,7 +351,7 @@ describe("a turn that changes between two windows", () => {
       await h.service.exportPass();
       expect(seen!.pauses).toBeGreaterThan(0);
       expect(h.query(h.sessions, "SELECT * FROM device_capture_items")).toEqual([]);
-      expect([marked.mock.calls.length, lf.bodies.length, rowSeqs(h)]).toEqual([0, 0, []]);
+      expect([reader, marked.mock.calls.length, lf.bodies.length, rowSeqs(h), h.store.blockCount()]).toEqual([reader, 0, 0, [], 0]);
     }
   });
 });
