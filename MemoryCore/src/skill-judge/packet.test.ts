@@ -395,7 +395,8 @@ describe("a long text", () => {
     const request = user(1, `Tidy notes ${repeated("request", 114)}`);
     const items = Array.from({ length: 72 }, (_, i) => tool(3 + i, "Write", { file_path: `/w/r${i}.md`, content: repeated("r", 1162) }));
     items.push(...Array.from({ length: 7 }, (_, i) => tool(75 + i, "Bash", { command: `cat /w/b${i}.md` }, { result: repeated("b", 470) })));
-    const out = made(items, { request }).text;
+    // The values are those of the packet without the lines before the history.
+    const out = made(items, { request }).text.replace(/Items left out: .*\nThe thoughts of the agent are not recorded\.\n\n/, "");
     expect(out).toHaveLength(71_573);
     expect(createHash("sha256").update(out).digest("hex")).toBe("5427ebeaa508335b072403bcb29679611e86717563547d6398048aea8223843a");
   });
@@ -432,9 +433,51 @@ describe("a long text", () => {
   });
 });
 
+describe("the two lines before the history", () => {
+  const thought = (id: number, text: string): TimelineItem => ({ id: `s${id}.0`, ts: 0, type: "reasoning", text });
+  const request = user(1, "Tidy the notes.");
+  const many = (from: number) => Array.from({ length: 150 }, (_, i) => say(from + i, "word ".repeat(400)));
+  const build = (items: TimelineItem[], outside?: { before: number; after: number }) => packet({ skill: "tidy", text: "1. sort", items, load: "s2.0", outside }).text;
+  /** What stands between the skill and the history. */
+  const head = (text: string) => text.slice(text.indexOf("</skill>\n\n") + "</skill>\n\n".length, text.indexOf("<mode>"));
+  const NO_THOUGHTS = "The thoughts of the agent are not recorded.\n";
+  const leftOut = (before: number, after: number) => `Items left out: ${before} before the skill was loaded, ${after} after it.\n`;
+
+  it("are there with 0 left out, and say that no thought is recorded", () => {
+    expect(head(build([request, loadItem, say(3, "Done.")]))).toBe(`${leftOut(0, 0)}${NO_THOUGHTS}\n`);
+  });
+
+  it.each([
+    ["the items of the task", undefined],
+    ["the lines of the session outside it", { before: 4, after: 7 }],
+  ])("give on each side of the load the sum of its gaps, with %s", (_name, outside) => {
+    const text = build([request, ...many(3).slice(0, 100), { ...loadItem, id: "s2.0" }, ...many(200)], outside);
+    const load = text.search(/^\[t\d+\] TOOL: Skill/m);
+    const gaps = (part: string) => [...part.matchAll(/^\((\d+) items left out\)$/gm)].reduce((sum, m) => sum + Number(m[1]), 0);
+    const [before, after] = [gaps(text.slice(0, load)), gaps(text.slice(load))];
+    expect(before).toBeGreaterThan(0);
+    expect(after).toBeGreaterThan(0);
+    expect(head(text)).toContain(leftOut(before, after));
+  });
+
+  it.each([{ before: 1, after: 0 }, { before: 0, after: 1 }])("do not speak of thoughts with %j lines outside, of which only the number is known", (outside) => {
+    expect(head(build([request, loadItem], outside))).toBe(`${leftOut(outside.before, outside.after)}\n`);
+  });
+
+  it("do not speak of thoughts when the task has one", () => {
+    expect(head(build([request, loadItem, thought(3, "Sort it by date.")]))).toBe(`${leftOut(0, 0)}\n`);
+  });
+
+  it("do not speak of thoughts when the only one is in a gap", () => {
+    const text = build([request, thought(3, "Sort it by date."), ...many(10), loadItem, say(500, "Done.")]);
+    expect(text).not.toContain("THINKING");
+    expect(head(text)).not.toContain(NO_THOUGHTS);
+  });
+});
+
 describe("the active prompt", () => {
-  it("is version 3.4, named by the sha256 of its text and of the form of the packet", () => {
-    expect(ACTIVE_PROMPT.version).toBe("f308cea25b05");
+  it("is version 3.5, named by the sha256 of its text and of the form of the packet", () => {
+    expect(ACTIVE_PROMPT.version).toBe("1830c4ffb74f");
     expect(readFileSync(ACTIVE_PROMPT.file, "utf8")).toContain("broken");
   });
 });

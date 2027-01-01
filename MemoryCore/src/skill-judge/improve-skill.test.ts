@@ -842,6 +842,8 @@ describe("one use is in at most one paid call", () => {
     ["a later version counts as seen", "a1b2c3d4e5f6", "broken", 1],
     ["the version that guessed saw as broken can start a call again", GUESSING_VERSION, "broken", 2],
     ["the version that guessed saw as full counts as seen", GUESSING_VERSION, "full", 1],
+    ["guide 3.4 saw as broken can start a call again", "f308cea25b05", "broken", 2],
+    ["guide 3.4 saw as full counts as seen", "f308cea25b05", "full", 1],
   ])("a new judgement of a use whose judgement of %s", async (_what, version, follow, calls) => {
     const a = await authoring();
     a.source.answering = (r) => reply(r, r.test ? "OK" : none);
@@ -854,6 +856,32 @@ describe("one use is in at most one paid call", () => {
     for (const id of ids(a)) a.db().prepare("UPDATE skill_use_judgements SET prompt_version = 'f6e5d4c3b2a1' WHERE id = ?").run(judgeAgain(a, id));
     await a.pass();
     expect(a.calls()).toHaveLength(calls);
+  });
+
+  it("keeps a waiting suggestion that names broken uses of guide 3.4, and starts no new call for the skill", async () => {
+    const a = await authoring();
+    await a.sessions(3);
+    a.db().prepare("UPDATE skill_use_judgements SET prompt_version = 'f308cea25b05'").run();
+    const named = ids(a);
+    const rows = a.rows();
+    const suggestions = await a.proposals();
+    expect(suggestions).toMatchObject([{ status: "pending" }]);
+
+    new JudgeStore(a.db()).recover(a.clock.now);
+    a.start();
+    // The judge answers "broken" again for each use.
+    a.db().prepare(`UPDATE skill_use_judgements AS n SET prompt_version = 'f6e5d4c3b2a1',
+      (status, goal, follow, note, problem_step, problem_text, correction, evidence, judged_at) =
+      (SELECT status, goal, follow, note, problem_step, problem_text, correction, evidence, judged_at FROM skill_use_judgements o WHERE o.stream_id = n.stream_id AND o.replaced_at IS NOT NULL)
+      WHERE n.status = 'waiting'`).run();
+    const again = ids(a).filter((id) => !named.includes(id));
+    for (const id of again) a.db().prepare("INSERT INTO skill_problem_links (judgement_id, group_id, status, next_at, at) VALUES (?, 1, 'grouped', 0, ?)").run(id, a.clock.now);
+    await a.pass();
+
+    expect(again).toHaveLength(3);
+    expect(a.calls()).toHaveLength(1);
+    expect(await a.proposals()).toEqual(suggestions);
+    expect(a.rows().filter((r) => named.includes(r.judgement_id as number))).toEqual(rows);
   });
 
   it("counts in one group a use of the version that guessed and a use of a later one", async () => {

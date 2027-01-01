@@ -595,6 +595,73 @@ describe("the negative judgements of the version that guessed at a start", () =>
   });
 });
 
+describe("the judgements of guide 3.4 at a start", () => {
+  const GUIDE_3_4 = "f308cea25b05";
+  /** `follow`, `reason`, version, whether the load read only a part, task, and the time a row became history. */
+  const ROWS = [
+    ["broken", "", GUIDE_3_4, 0, "task-0", null],
+    ["unknown", "", GUIDE_3_4, 0, "task-1", null],
+    ["unknown", "no_evidence", GUIDE_3_4, 0, "task-2", null],
+    ["full", "", GUIDE_3_4, 1, "task-3", null],
+    ["full", "", GUIDE_3_4, 0, "task-4", null],
+    ["not_used", "", GUIDE_3_4, 0, "task-5", null],
+    ["broken", "", ACTIVE_PROMPT.version, 0, "task-6", null],
+    ["broken", "", GUIDE_3_4, 0, null, null],
+    ["broken", "", GUIDE_3_4, 0, null, 5],
+  ] as const;
+
+  function seeded() {
+    const db = new DatabaseSync(":memory:");
+    createJudgeTable(db);
+    db.exec("CREATE TABLE device_capture_skill_loads (device_id TEXT, stream_id TEXT, turn_id TEXT, item_key TEXT, partial INTEGER)");
+    ROWS.forEach(([follow, reason, version, partial, task, replaced], i) => {
+      db.prepare(`INSERT INTO skill_use_judgements (team_id, user_id, session_id, device_id, stream_id, turn_id, item_key, task_id, digest, status, reason, next_at, follow, prompt_version, replaced_at)
+        VALUES ('team', 'user', 'session', 'dev', 'stream', 'turn', ?, ?, 'digest', 'judged', ?, 0, ?, ?, ?)`)
+        .run(`k${i}`, task, reason, follow, version, replaced);
+      db.prepare("INSERT INTO device_capture_skill_loads VALUES ('dev', 'stream', 'turn', ?, ?)").run(`k${i}`, partial);
+    });
+    return db;
+  }
+  const all = (db: DatabaseSync) => db.prepare("SELECT * FROM skill_use_judgements ORDER BY id").all() as Record<string, unknown>[];
+  const waiting = (db: DatabaseSync) => all(db).filter((r) => r.status === "waiting");
+  const started = () => {
+    const db = seeded();
+    const before = all(db);
+    new JudgeStore(db).recover(T0);
+    return { db, before };
+  };
+
+  it("makes a broken one history, and one new row waits for its use with the same task", () => {
+    const { db, before } = started();
+    expect(all(db)[0]).toEqual({ ...before[0], replaced_at: T0, task_id: null });
+    expect(waiting(db)).toEqual([expect.objectContaining({ item_key: "k0", task_id: "task-0", replaced_at: null, follow: null, prompt_version: null })]);
+    expect(all(db)).toHaveLength(ROWS.length + 1);
+  });
+
+  it("makes a broken one without a task history, and no row waits for it", () => {
+    const { db, before } = started();
+    expect(all(db)[7]).toEqual({ ...before[7], replaced_at: T0 });
+    expect(waiting(db).filter((r) => r.item_key === "k7")).toEqual([]);
+  });
+
+  it("keeps all other rows as they were, also a broken one that is history already", () => {
+    const { db, before } = started();
+    for (const i of [1, 2, 3, 4, 5, 6, 8]) expect(all(db)[i]).toEqual(before[i]);
+    expect(all(db).filter((r) => r.item_key === "k8")).toHaveLength(1);
+  });
+
+  it("changes nothing at a second start, before and after the new row is judged broken", () => {
+    const { db } = started();
+    const once = all(db);
+    new JudgeStore(db).recover(T0 + MINUTE);
+    expect(all(db)).toEqual(once);
+    db.prepare("UPDATE skill_use_judgements SET status = 'judged', follow = 'broken', prompt_version = ? WHERE status = 'waiting'").run(ACTIVE_PROMPT.version);
+    const judged = all(db);
+    new JudgeStore(db).recover(T0 + 2 * MINUTE);
+    expect(all(db)).toEqual(judged);
+  });
+});
+
 describe("the judge while a session runs", () => {
   const rev = (h: ReturnType<typeof judging>, turnId: string) => h.store.connection().prepare("UPDATE device_capture_turns SET rev = rev + 1 WHERE turn_id = ?").run(turnId);
   const sent = (h: ReturnType<typeof judging>) => h.source.asked().map((r) => r.user);

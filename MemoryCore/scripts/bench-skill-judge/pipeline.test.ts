@@ -37,7 +37,7 @@ describe("packets of own windows", () => {
     expect(row).toMatchObject({ window: "o1", skill: "review", item: "i1" });
     expect(text).toContain('<skill name="review">');
     expect(Object.keys(meta.lines)).toHaveLength(5);
-    expect(text).not.toContain("left out");
+    expect(text).not.toContain("items left out)");
   });
 
   it("says at each end how many items of the session the window does not hold, without ids", () => {

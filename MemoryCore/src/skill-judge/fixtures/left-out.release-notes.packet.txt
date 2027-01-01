@@ -18,6 +18,8 @@ Write the notes of a release.
 [S7] 2. check the text
 </skill>
 
+Items left out: 4 before the skill was loaded, 7 after it.
+
 <mode>plain</mode>
 <history>
 ## Older items

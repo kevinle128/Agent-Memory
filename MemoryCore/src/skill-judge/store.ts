@@ -101,6 +101,9 @@ export const FAULTY_VERSION = "6d16cc915bd3";
 /** The version whose judge saw no whole report and no brief, and called a step that was hidden from it a break. */
 export const GUESSING_VERSION = "c50234a9b32b";
 
+/** The version whose judge called a step broken that the packet could not show. */
+export const UNPROVEN_VERSION = "f308cea25b05";
+
 const LOADS = "device_capture_skill_loads";
 
 /** The file that has the loads: the one that takes the writes, else the attached one; every statement names it. */
@@ -110,14 +113,15 @@ function loadsFile(db: DatabaseSync): "main" | "other" | undefined {
 }
 
 /**
- * True for a judged row `row` whose answer is not kept: all of the faulty version, and of the guessing version those that
- * are negative, or are "full" for a skill that was read only in part. It is never NULL, so it can be turned round.
+ * True for a judged row `row` whose answer is not kept: all of the faulty version, of the guessing version those that
+ * are negative, or are "full" for a skill that was read only in part, and of the unproven version those that are "broken".
+ * It is never NULL, so it can be turned round.
  */
 export function notKept(db: DatabaseSync, row: string): string {
   const file = loadsFile(db);
   const ofLoad = LOAD.split(", ").map((column) => `l.${column} = ${row}.${column}`).join(" AND ");
   const partial = file ? ` OR (${row}.follow IS 'full' AND EXISTS (SELECT 1 FROM ${file}.${LOADS} l WHERE ${ofLoad} AND l.partial = 1))` : "";
-  return `(${row}.prompt_version IS '${FAULTY_VERSION}' OR (${row}.prompt_version IS '${GUESSING_VERSION}' AND (${row}.follow IS 'broken' OR ${row}.follow IS 'unknown'${partial})))`;
+  return `(${row}.prompt_version IS '${FAULTY_VERSION}' OR (${row}.prompt_version IS '${GUESSING_VERSION}' AND (${row}.follow IS 'broken' OR ${row}.follow IS 'unknown'${partial})) OR (${row}.prompt_version IS '${UNPROVEN_VERSION}' AND ${row}.follow IS 'broken'))`;
 }
 
 /** Each live judgement that is not kept becomes history, and a new row of the same use waits for the judge. */
