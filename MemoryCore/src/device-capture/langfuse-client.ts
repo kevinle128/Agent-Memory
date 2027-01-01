@@ -189,11 +189,12 @@ async function copiesOf(cfg: LangfuseConnection, traceId: string, id: string, ty
 }
 
 /** The text of a conversation without its closing "]}", and the call it reaches; null when Langfuse does not have it. */
-export async function readConversation(cfg: LangfuseConnection, q: { traceId: string; id: string }): Promise<{ cursor: number; text: Buffer } | null> {
-  // Two versions of a record can both come back: the one that reaches further counts.
-  const found = (await copiesOf(cfg, q.traceId, q.id)).sort((a, b) => Number(metaOf(b).cursor) - Number(metaOf(a).cursor))[0];
+export async function readConversation(cfg: LangfuseConnection, q: { traceId: string; id: string; proof?: string }): Promise<{ cursor: number; text: Buffer; proof: string } | null> {
+  // Two versions of a record can both come back: the one that reaches further counts, and of two that reach as far, the one with the asked proof.
+  const asked = (o: Record<string, unknown>) => Number(metaOf(o).proof === q.proof);
+  const found = (await copiesOf(cfg, q.traceId, q.id)).sort((a, b) => Number(metaOf(b).cursor) - Number(metaOf(a).cursor) || asked(b) - asked(a))[0];
   if (!found) return null;
-  return { cursor: Number(metaOf(found).cursor), text: Buffer.from(textOf(found.input).slice(0, -2)) };
+  return { cursor: Number(metaOf(found).cursor), text: Buffer.from(textOf(found.input).slice(0, -2)), proof: str(metaOf(found).proof) };
 }
 
 /**

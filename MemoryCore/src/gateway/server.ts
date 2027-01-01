@@ -82,6 +82,7 @@ import { createRedisCaptureBuffer, type CaptureBuffer } from "../device-capture/
 import { DeviceCaptureService } from "../device-capture/service.js";
 import { createIdentityResolver } from "../device-capture/identity.js";
 import { createProvisioner } from "../device-capture/default-agent.js";
+import { s3Store } from "../device-capture/s3-client.js";
 import { createLangfuseSender } from "../device-capture/langfuse-export.js";
 import { DeviceCaptureStore, captureDbPath } from "../device-capture/store.js";
 import { createEmbeddingService } from "../core/store/embedding.js";
@@ -226,7 +227,7 @@ function createConsoleLogger(): Logger {
  * triggered by the combination of env reads and the documented route
  * comments above.
  */
-import { resolveCaptureConversations, resolveCaptureConversationExport, resolveCaptureRowPieces, resolveCaptureSessionsFile, resolveMaxBodyBytes, resolvePanelBaseUrl, resolveSessionMaxBodyBytes } from "../utils/env-config.js";
+import { resolveCaptureArchive, resolveCaptureConversations, resolveCaptureConversationExport, resolveCaptureRowPieces, resolveCaptureSessionsFile, resolveMaxBodyBytes, resolvePanelBaseUrl, resolveSessionMaxBodyBytes } from "../utils/env-config.js";
 
 const MAX_BODY_BYTES = resolveMaxBodyBytes();
 const SESSION_MAX_BODY_BYTES = resolveSessionMaxBodyBytes();
@@ -1115,8 +1116,12 @@ export class TdaiGateway {
    * the instance (the one the proxy writes to), and the pipeline of L1 extraction is told as after any other L0 write.
    */
   private startDeviceCapture(dbPath: string, instanceId: string, buffer?: CaptureBuffer): DeviceCaptureService {
-    const store = new DeviceCaptureStore(captureDbPath(dbPath), { sessionsFile: resolveCaptureSessionsFile(), rowPieces: resolveCaptureRowPieces(), conversations: resolveCaptureConversations(), conversationExport: resolveCaptureConversationExport(), log: this.logger });
+    const conversationExport = resolveCaptureConversationExport();
+    const archive = resolveCaptureArchive(conversationExport);
+    const store = new DeviceCaptureStore(captureDbPath(dbPath), { sessionsFile: resolveCaptureSessionsFile(), rowPieces: resolveCaptureRowPieces(), conversations: resolveCaptureConversations(), conversationExport, sessionArchive: archive.move, log: this.logger });
     store.init();
+    // The text of a moved session is in the object store: without its values a chat of it would wait for ever.
+    if (!archive.store && store.hasArchivedSessions()) throw new Error("sessions have their text in the object store: set CAPTURE_ARCHIVE_ENDPOINT, _REGION, _BUCKET, _PREFIX, _ACCESS_KEY and _SECRET_KEY");
     if (this.config.memory.skillLoads.enabled) store.enableSkillLoads(Date.now());
     this.deviceCaptureStore = store;
     const l0Store = async () => {
@@ -1156,6 +1161,7 @@ export class TdaiGateway {
       now: Date.now,
       log: this.logger,
       buffer,
+      archive: archive.store && { objects: s3Store(archive.store), prefix: archive.store.prefix, move: archive.move, expiry: archive.expiry },
       // The history of a team goes to the Langfuse that the team connected, as it was received. No other turn is sent.
       langfuseTeams: async () => (await (await this.ensureMetadataService(instanceId)).listEnabledTeamLangfuse()).flatMap((row) => {
         const sender = createLangfuseSender({ enabled: true, host: row.host, publicKey: row.public_key, secretKey: row.secret_key });
@@ -1672,6 +1678,7 @@ export class TdaiGateway {
         // MetadataService 的进程内 LRU 短路。
         getMetadataService: (instanceId) => this.ensureMetadataService(instanceId),
         keepsModelCalls: this.config.memory.llmCallLog.keepTextStages.length > 0,
+        deleteSessionObjects: this.deviceCapture ? (...args) => this.deviceCapture!.deleteSessionObjects(...args) : undefined,
       };
 
       // Skill module deps — composed alongside V2RouterDeps so v2-router.ts

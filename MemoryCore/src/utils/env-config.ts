@@ -127,6 +127,38 @@ export function resolveCaptureConversationExport(): boolean {
   return (ENV.CAPTURE_CONVERSATION_EXPORT ?? "").trim().toLowerCase() === "on";
 }
 
+/**
+ * The archive of quiet sessions. `move` puts the text of a session that stayed quiet for a week into an object store
+ * (`CAPTURE_SESSION_ARCHIVE`, off by default); `expiry` deletes it there after 30 more days (`CAPTURE_ARCHIVE_EXPIRY`, off
+ * by default). `store` is set when all six `CAPTURE_ARCHIVE_*` values are there, also with both off: a text that moved
+ * comes back from it. Throws, with no value in the message, when a setting lacks what it needs. `exportOn` is
+ * `CAPTURE_CONVERSATION_EXPORT`.
+ */
+export function resolveCaptureArchive(exportOn: boolean): {
+  move: boolean;
+  expiry: boolean;
+  store?: { endpoint: string; region: string; bucket: string; prefix: string; accessKey: string; secretKey: string };
+} {
+  const on = (v: string | undefined) => (v ?? "").trim().toLowerCase() === "on";
+  const move = on(ENV.CAPTURE_SESSION_ARCHIVE);
+  const expiry = on(ENV.CAPTURE_ARCHIVE_EXPIRY);
+  const values = {
+    ENDPOINT: ENV.CAPTURE_ARCHIVE_ENDPOINT,
+    REGION: ENV.CAPTURE_ARCHIVE_REGION,
+    BUCKET: ENV.CAPTURE_ARCHIVE_BUCKET,
+    PREFIX: ENV.CAPTURE_ARCHIVE_PREFIX,
+    ACCESS_KEY: ENV.CAPTURE_ARCHIVE_ACCESS_KEY,
+    SECRET_KEY: ENV.CAPTURE_ARCHIVE_SECRET_KEY,
+  };
+  const missing = Object.entries(values).filter(([, v]) => !v?.trim()).map(([k]) => `CAPTURE_ARCHIVE_${k}`);
+  if (expiry && !move) throw new Error("CAPTURE_ARCHIVE_EXPIRY=on needs CAPTURE_SESSION_ARCHIVE=on");
+  if (move && !exportOn) throw new Error("CAPTURE_SESSION_ARCHIVE=on needs CAPTURE_CONVERSATION_EXPORT=on");
+  if (move && missing.length > 0) throw new Error(`CAPTURE_SESSION_ARCHIVE=on needs ${missing.join(", ")}`);
+  if (missing.length > 0) return { move, expiry };
+  const [endpoint, region, bucket, prefix, accessKey, secretKey] = Object.values(values).map((v) => v!.trim()) as [string, string, string, string, string, string];
+  return { move, expiry, store: { endpoint, region, bucket, prefix: prefix.replace(/\/+$/, ""), accessKey, secretKey } };
+}
+
 /** Address of the Panel service that makes a user's default agent. Empty when not set. Source: `PANEL_BASE_URL`. */
 export function resolvePanelBaseUrl(): string {
   return (ENV.PANEL_BASE_URL ?? "").trim();
