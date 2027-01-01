@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { sessionTurnsOfTeam } from "../device-capture/test-support.js";
 /** What the judge stores for a use, when it calls, and when a use waits. */
 import { describe, expect, it, vi } from "vitest";
 import { DEFAULT_LLM_CALL_LOG_CONFIG, keepModelCall, modelCallsWritten } from "../core/report/llm-call-recorder.js";
@@ -63,7 +64,7 @@ describe("a judged use", () => {
     await h.pass(0);
     const [row] = h.rows();
     const [task] = h.tasks();
-    const call = h.loadKey("c1");
+    const call = await h.loadKey("c1");
     expect(row).toMatchObject({
       status: "judged", reason: "", goal: "no", follow: "broken", tries: 0, asked_at: null, fault_at: null,
       source_name: "Test source", model: "model-a", thinking: "medium", prompt_version: ACTIVE_PROMPT.version, judged_at: h.clock.now,
@@ -108,7 +109,7 @@ describe("a judged use", () => {
     await h.turn("run it", [], { slash: bodyText("notes") });
     await h.due();
     await h.pass(0);
-    const load = h.store.skillLoadsOfSession("user-a", "team-1", "sess-ag1", h.store.teamSessionTurns("user-a", "team-1", "sess-ag1"))[0]!.load;
+    const load = h.store.skillLoadsOfSession("user-a", "team-1", "sess-ag1", await sessionTurnsOfTeam(h.store, "user-a", "team-1", "sess-ag1"))[0]!.load;
     const [sent] = h.source.asked();
     expect(sent!.user).toContain("[t2] USER: Base directory for this skill:");
     expect(JSON.parse(String(h.rows()[0]!.evidence))).toEqual([{ key: `dev-a/s1/${load.itemKey}`, deviceId: "dev-a", streamId: "s1", turnId: "t-1" }]);

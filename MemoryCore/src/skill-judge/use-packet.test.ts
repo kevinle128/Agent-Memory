@@ -9,7 +9,7 @@ import type { LangfuseConnection } from "../device-capture/langfuse-client.js";
 import { turnSpans } from "../device-capture/langfuse-trace.js";
 import { DeviceCaptureService, type CaptureRow, type CaptureTurnMark } from "../device-capture/service.js";
 import { DeviceCaptureStore, captureDbPath, type StoredSkillLoad, type TurnRecord } from "../device-capture/store.js";
-import { fakeLangfuse, httpRequest, httpResponse, sendJson, sse, type FakeRequest } from "../device-capture/test-support.js";
+import { fakeLangfuse, httpRequest, httpResponse, sendJson, sessionTurnsOfTeam, sse, type FakeRequest } from "../device-capture/test-support.js";
 import type { SessionItem } from "../skill-suggestions/worker.js";
 import { parseAnswer } from "./parse.js";
 import { buildUsePacket, type UsePacket } from "./use-packet.js";
@@ -74,7 +74,7 @@ async function capture(exchanges: any[], tool: Tool = "claude") {
   });
   await service.settle();
   const turn = store.turnsOf("user-a", 1, 0, { turnId: "t1" })[0]!;
-  const loads = store.skillLoadsOfSession("user-a", "team-1", "sess-1", store.teamSessionTurns("user-a", "team-1", "sess-1"));
+  const loads = store.skillLoadsOfSession("user-a", "team-1", "sess-1", await sessionTurnsOfTeam(store, "user-a", "team-1", "sess-1"));
   const stream = `${turn.deviceId}/${turn.streamId}`;
   const items: SessionItem[] = store.itemsOf(turn).map((item) => ({ ...item, call: `${stream}/${item.id.split(".")[0]}`, key: `${stream}/${item.id}`, turn: turn.turnId }));
   const stored = await store.rowsOfTurn(turn, turn.startSeq);

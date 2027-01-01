@@ -4,7 +4,7 @@ import { DeviceCaptureStore } from "../device-capture/store.js";
 import { bodyText, judged, oneTask, skillCall } from "../skill-judge/test-support.js";
 import { running, scripted, splitByQuestion } from "./run-test-support.js";
 import { T0 } from "./test-support.js";
-import { SkillSuggestionStore } from "./store.js";
+import { SkillSuggestionStore, type TurnRead } from "./store.js";
 
 const calls = () => Array.from({ length: 10 }, (_, i) => ({ id: `b${i}`, name: "Bash", input: { command: "ls" } }));
 
@@ -82,11 +82,18 @@ describe("split storage boundaries", () => {
       h.store.connection().prepare("DELETE FROM main.device_capture_turns WHERE device_id = ? AND stream_id = ? AND turn_id = ?").run("dev-a", "s1", otherTurnId);
       h.store.onTurnsChanged?.([{ userId: "user-a", sessionId: "sess-ag1", agentKey: "ag1", endedAt: T0 + 200 }]);
       if (oldRead) h.store.skillLoadsOfSession = ((userId, teamId, sessionId) => oldSkillLoadsOfSession(h.store, userId, teamId, sessionId)) as typeof h.store.skillLoadsOfSession;
+      const trace: string[] = [];
+      const readTurns = h.store.sessionTurns.bind(h.store);
+      h.store.sessionTurns = async (...args) => { trace.push("itemsBetween"); return readTurns(...args); };
+      const readLoads = h.store.skillLoadsOfSession.bind(h.store);
+      h.store.skillLoadsOfSession = ((...args) => { trace.push("loads"); return readLoads(...args); }) as typeof h.store.skillLoadsOfSession;
       const turn = h.store.turnsOf("user-a", 1, 0, { turnId: movedTurnId })[0]!;
       let teamCalls = 0;
       h.p.team = async () => {
         teamCalls += 1;
-        if (teamCalls === 1) {
+        trace.push(`team-${teamCalls}`);
+        if (teamCalls === 4) {
+          trace.push("change");
           await h.store.prepareMoves([turn]);
           h.store.setL0(turn, []);
           h.store.setTaskAndTeam(h.store.turnOfKey(turn)!, null, "team-1");
@@ -103,6 +110,9 @@ describe("split storage boundaries", () => {
         { turnId: movedTurnId, skill: "notes", task: "/notes" },
         { turnId: otherTurnId, skill: "pages", task: "/pages" },
       ]);
+      const changeAt = trace.indexOf("change");
+      expect(changeAt).toBeGreaterThan(trace.indexOf("itemsBetween"));
+      expect(changeAt).toBeLessThan(trace.lastIndexOf("loads"));
       return values;
     };
     expect(await run(false)).toEqual(await run(true));
@@ -157,13 +167,67 @@ describe("split storage boundaries", () => {
     await sameUsesAsEarlierRead([{ turnId, skill: "notes", task: "all" }], async (h) => {
       h.split.answer = oneTask;
       let teamCalls = 0;
+      const trace: string[] = [];
+      const readTurns = h.store.sessionTurns.bind(h.store);
+      h.store.sessionTurns = async (...args) => { trace.push("itemsBetween"); return readTurns(...args); };
+      const readLoads = h.store.skillLoadsOfSession.bind(h.store);
+      h.store.skillLoadsOfSession = ((...args) => { trace.push("loads"); return readLoads(...args); }) as typeof h.store.skillLoadsOfSession;
       h.p.team = async () => {
         teamCalls += 1;
-        if (teamCalls === 2) await h.turn("late slash", [], { slash: bodyText("notes"), at: T0 + 300, endedAt: T0 + 400, deviceTurnId: true });
+        trace.push(`team-${teamCalls}`);
+        if (teamCalls === 8) {
+          trace.push("change");
+          await h.turn("late slash", [], { slash: bodyText("notes"), at: T0 + 300, endedAt: T0 + 400, deviceTurnId: true });
+        }
         return { on: true, wasOn: () => true };
       };
       await h.turn("work", calls(), { at: T0, endedAt: T0 + 1000, deviceTurnId: true });
+      await h.due();
+      const changeAt = trace.indexOf("change");
+      expect(changeAt).toBeGreaterThan(trace.indexOf("itemsBetween"));
+      expect(changeAt).toBeLessThan(trace.lastIndexOf("loads"));
     });
+  });
+
+  it("keeps a slash use from the open stream-B task in the done stream-A part", async () => {
+    const slashTurnId = `sess-ag1:${T0 + 300}:00000001`;
+    const run = async (oldRead: boolean) => {
+      const h = judged();
+      if (oldRead) h.store.skillLoadsOfSession = ((userId, teamId, sessionId) => oldSkillLoadsOfSession(h.store, userId, teamId, sessionId)) as typeof h.store.skillLoadsOfSession;
+      let splitCount = 0;
+      h.use(scripted({ split: (p) => {
+        splitCount += 1;
+        const answer = JSON.parse(splitByQuestion(p.prompt)) as { tasks: { label: string; status: string; segments: string[]; parent_task: string; pattern: string; work_kind: string; continues?: string }[] };
+        answer.tasks[0]!.label = "work";
+        if (splitCount === 1) answer.tasks[0]!.status = "ongoing";
+        else {
+          answer.tasks[0]!.status = "done";
+          answer.tasks[0]!.continues = /^\[(k\d+)\] open: work /m.exec(p.prompt)?.[1] ?? "";
+        }
+        return JSON.stringify(answer);
+      } }));
+      await h.turn("/notes", calls(), { slash: bodyText("notes"), at: T0 + 300, endedAt: T0 + 400, stream: "b", deviceTurnId: true });
+      let slashRead!: TurnRead;
+      const firstSteps = h.h.handler;
+      h.h.handler = async (session) => {
+        slashRead = session.teams[0]!.read.find((turn) => turn.streamId === "b")!;
+        await firstSteps(session);
+      };
+      await h.due();
+      expect(h.tasks()[0]?.status).toBe("ongoing");
+      const steps = h.h.handler;
+      h.h.handler = async (session) => {
+        const team = session.teams[0]!;
+        const items = team.items.filter((item) => item.key.includes("/a/"));
+        await steps({ ...session, itemsBetween: async () => items, teams: [{ ...team, items, read: [slashRead] }] });
+      };
+      await h.turn("work", calls(), { at: T0, endedAt: T0 + 1000, stream: "a", deviceTurnId: true });
+      await h.due();
+      const values = useValues(h);
+      expect(values).toEqual([{ turnId: slashTurnId, skill: "notes", task: "work" }]);
+      return values;
+    };
+    expect(await run(false)).toEqual(await run(true));
   });
 
   it("passes each span turn once when its id contains a slash", async () => {

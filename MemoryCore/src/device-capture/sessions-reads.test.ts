@@ -3,6 +3,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { READ_ALL } from "./read-access.js";
+import { sessionTurnsOfTeam } from "./test-support.js";
 import type { CaptureRow, TurnRecord } from "./store.js";
 import { AGENT, batch, DEV, exchanges, mark, rig, rowFixtures, sha, STREAM, T0, type Rig } from "./sessions-test-support.js";
 
@@ -60,7 +61,7 @@ async function lists(h: Rig) {
     }),
     turnsOf: [0, 2, 4, 6].map((offset) => plain(store.turnsOf(user, 2, offset, { scope: READ_ALL }))),
     sessionTurns: await Promise.all(["session-1", "session-2"].map(async (s) => plain(await store.sessionTurns(user, s, 0, Number.MAX_SAFE_INTEGER)))),
-    teamSessionTurns: ["session-1", "session-2"].map((s) => plain(store.teamSessionTurns(user, "team-1", s))),
+    teamTurns: await Promise.all(["session-1", "session-2"].map(async (s) => plain(await sessionTurnsOfTeam(store, user, "team-1", s)))),
     teams: store.teamIdsOf(user),
     oldest: service.oldestTurnAt(user, READ_ALL),
     slice: service.gitBlobSlice(user, READ_ALL, { turnId: "t1", sha256: blobRef.sha256, offset: 6, length: 9 }),
@@ -193,6 +194,52 @@ describe("session turn reads", () => {
     ]);
     expect(turns.filter((t) => t.endedAt < T0 + 512)).toHaveLength(1024);
     expect(turns.filter((t) => t.endedAt >= T0 + 512)).toHaveLength(1024);
+  });
+
+  it("matches the old team session query for 1,040 rows across both files", async () => {
+    const h = make();
+    h.open(false);
+    const old = h.store.connection();
+    const insertOld = old.prepare("INSERT INTO device_capture_turns (device_id, stream_id, turn_id, user_id, session_id, tool, end_seq, ended_at, complete, team_id, resolved, rev) VALUES (?, ?, ?, ?, 'session-1', ?, ?, ?, 1, ?, 1, ?)");
+    old.exec("BEGIN");
+    for (let i = 0; i < 520; i++) {
+      const stream = i % 2 === 0 ? "stream-a" : "stream-b";
+      const team = i % 3 === 0 ? "team-2" : "team-1";
+      insertOld.run(DEV.deviceId, stream, i === 0 ? "moved" : `old-${i}`, DEV.userId, i % 4 === 0 ? "claude" : "cursor", i + 1, T0 + Math.floor(i / 2), team, 0);
+    }
+    old.exec("COMMIT");
+    h.open(true);
+    const sessions = h.store.connection();
+    const insertSessions = sessions.prepare("INSERT INTO device_capture_turns (device_id, stream_id, turn_id, user_id, session_id, tool, end_seq, ended_at, complete, team_id, resolved, rev) VALUES (?, ?, ?, ?, 'session-1', ?, ?, ?, 1, ?, 1, ?)");
+    sessions.exec("BEGIN");
+    for (let i = 0; i < 520; i++) {
+      const stream = i % 2 === 0 ? "stream-a" : "stream-b";
+      const team = i % 3 === 0 ? "team-2" : "team-1";
+      insertSessions.run(DEV.deviceId, stream, i === 0 ? "moved" : `sessions-${i}`, DEV.userId, i % 4 === 0 ? "claude" : "cursor", i + 1, T0 + 260 + Math.floor(i / 2), team, i === 0 ? 1 : 0);
+    }
+    sessions.exec("COMMIT");
+    expect(sessions.prepare("SELECT rev FROM main.device_capture_turns WHERE turn_id = 'moved'").get()).toEqual({ rev: 1 });
+    expect(sessions.prepare("SELECT rev FROM other.device_capture_turns WHERE turn_id = 'moved'").get()).toEqual({ rev: 0 });
+
+    const reference = sessions.prepare(`
+      SELECT turn_id, stream_id, end_seq, ended_at, tool, team_id
+      FROM main.device_capture_turns t INDEXED BY device_capture_turns_user_team
+      WHERE user_id = ? AND team_id = ? AND session_id = ? AND complete = 1
+        AND NOT EXISTS (SELECT 1 FROM other.device_capture_turns c
+          WHERE c.device_id = t.device_id AND c.stream_id = t.stream_id AND c.turn_id = t.turn_id AND c.rev > t.rev)
+      UNION ALL
+      SELECT turn_id, stream_id, end_seq, ended_at, tool, team_id
+      FROM other.device_capture_turns t INDEXED BY device_capture_turns_user_team
+      WHERE user_id = ? AND team_id = ? AND session_id = ? AND complete = 1
+        AND NOT EXISTS (SELECT 1 FROM main.device_capture_turns c
+          WHERE c.device_id = t.device_id AND c.stream_id = t.stream_id AND c.turn_id = t.turn_id AND c.rev >= t.rev)
+      ORDER BY ended_at, stream_id, end_seq
+    `).all(DEV.userId, "team-1", "session-1", DEV.userId, "team-1", "session-1") as { turn_id: string; stream_id: string; end_seq: number; ended_at: number; tool: string; team_id: string }[];
+    expect(reference).toHaveLength(692);
+    const actual = (await sessionTurnsOfTeam(h.store, DEV.userId, "team-1", "session-1"))
+      .map((turn) => ({ turn_id: turn.turnId, stream_id: turn.streamId, end_seq: turn.endSeq, ended_at: turn.endedAt, tool: turn.tool, team_id: turn.teamId }));
+    expect(actual).toEqual(reference);
+    expect(actual.at(-1)?.turn_id).toBe("sessions-518");
   });
 
   it("uses the lower window end from either file", async () => {

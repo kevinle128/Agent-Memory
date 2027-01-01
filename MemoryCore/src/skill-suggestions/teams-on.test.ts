@@ -677,10 +677,11 @@ describe("the skill uses of a session", () => {
     h.store.connection().prepare("UPDATE device_capture_turns SET rev = rev + 1 WHERE turn_id = 't-1'").run();
 
     await h.pass();
+    const [c1Key, c2Key, c3Key] = await Promise.all([h.loadKey("c1", "team-2"), h.loadKey("c2", "team-2"), h.loadKey("c3")]);
     expect(h.live().map((r) => [r.item_key, r.status, r.reason])).toEqual([
-      [h.loadKey("c1", "team-2"), "judged", ""],
-      [h.loadKey("c2", "team-2"), "judged", ""],
-      [h.loadKey("c3"), "judged", ""],
+      [c1Key, "judged", ""],
+      [c2Key, "judged", ""],
+      [c3Key, "judged", ""],
     ]);
   });
 
@@ -717,7 +718,7 @@ describe("the skill uses of a session", () => {
     await h.turn("write the notes", [skillCall("c1", "notes")], { endedAt: T0 + 100 });
     await h.turn("work after on", [skillCall("c2", "pages")], { at: T0 + 2000, endedAt: T0 + 2100 });
     await h.due();
-    expect(h.uses().map((r) => r.item_key)).toEqual([h.loadKey("c2")]);
+    expect(h.uses().map((r) => r.item_key)).toEqual([await h.loadKey("c2")]);
     expect(h.model.calls.map((c) => c.prompt).join()).not.toContain("write the notes");
   });
 });

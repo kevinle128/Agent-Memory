@@ -155,7 +155,7 @@ describe("on a capture database of realistic size", () => {
     expect(plans("skill_suggestion_tasks")).toContain("skill_suggestion_tasks_session");
   });
 
-  it("reads the tasks of a session for the page through the team index of the capture tables", async () => {
+  it("reads the tasks of a session for the page through bounded user windows", async () => {
     const own = new SkillSuggestionStore(store.connection());
     store.connection()
       .prepare("INSERT INTO skill_suggestion_tasks (task_id, team_id, user_id, session_id, root_session, label, item_ranges, status, work_kind) VALUES ('page-task', 'team-1', 'heavy', 'new', 'new', 'job', ?, 'done', 'kind')")
@@ -164,7 +164,13 @@ describe("on a capture database of realistic size", () => {
     report(`the page read of a session of 300 turns, ${HEAVY_TURNS} other turns of its user`, r.ms, r.sql);
     expect(r.out.tasks[0]!.items).toEqual([[1, 300 * ITEMS_PER_TURN]]);
     const captureReads = [...r.sql.keys()].filter((q) => /device_capture/i.test(q));
-    expect(captureReads.flatMap(plan).join(" | ")).toContain("device_capture_turns_user_team");
+    const turnReads = captureReads.filter((sql) => sql.includes("device_capture_turns"));
+    expect(turnReads.length).toBeGreaterThan(0);
+    expect(turnReads.flatMap(plan).join(" | ")).toContain("device_capture_turns_user_ended");
+    for (const sql of turnReads) {
+      expect(sql).toContain("ended_at >= ?");
+      expect(sql).not.toContain("device_capture_turns_user_team");
+    }
     for (const sql of captureReads) {
       for (const step of plan(sql).filter((p) => /device_capture_(turns|items)/.test(p))) expect(step.startsWith("SEARCH ")).toBe(true);
       expect(r.sql.get(sql)!.ms / r.sql.get(sql)!.runs).toBeLessThan(QUERY_TIMEOUT_MS);

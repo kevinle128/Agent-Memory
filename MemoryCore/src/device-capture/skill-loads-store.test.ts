@@ -7,7 +7,7 @@ import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DeviceCaptureService, type CaptureRow, type CaptureTurnMark } from "./service.js";
 import { DeviceCaptureStore, captureDbPath } from "./store.js";
-import { httpRequest, httpResponse, oldSkillLoadsOfSession, sse } from "./test-support.js";
+import { httpRequest, httpResponse, oldSkillLoadsOfSession, sessionTurnsOfTeam, sse } from "./test-support.js";
 
 const T0 = Date.parse("2026-12-09T04:00:00Z");
 const dirs: string[] = [];
@@ -70,9 +70,9 @@ function setup(since: number | null = T0, sessionsFile = true, { loadTables = tr
     });
     await service.settle();
   };
-  const loads = (agent = "ag1") => {
+  const loads = async (agent = "ag1") => {
     const session = `sess-${agent}`;
-    return store.skillLoadsOfSession("user-a", "team-1", session, store.teamSessionTurns("user-a", "team-1", session));
+    return store.skillLoadsOfSession("user-a", "team-1", session, await sessionTurnsOfTeam(store, "user-a", "team-1", session));
   };
   const rebuild = async (turn: string) => {
     store.connection().prepare("UPDATE device_capture_turns SET timeline_done = 0 WHERE turn_id = ?").run(turn);
@@ -103,7 +103,7 @@ describe("stored skill loads", () => {
   it("are written with the turn, and read with the user, team, session and tool of the turn", async () => {
     const h = setup();
     await h.send({ turn: "t1", agent: "ag1", rows: readTurn("alpha") });
-    const [stored] = h.loads();
+    const [stored] = await h.loads();
     expect(stored!.load).toMatchObject({ name: "alpha", how: "read", partial: false, edited: false, callId: "tu-alpha" });
     expect(stored!.turn).toMatchObject({ deviceId: "dev-a", streamId: "s1", turnId: "t1", userId: "user-a", teamId: "team-1", sessionId: "sess-ag1", tool: "claude" });
     expect(h.store.itemsOf(stored!.turn).map((i) => i.id)).toContain(stored!.load.itemKey);
@@ -112,7 +112,7 @@ describe("stored skill loads", () => {
   it("are not written while the setting is off", async () => {
     const h = setup(null);
     await h.send({ turn: "t1", agent: "ag1", rows: readTurn("alpha") });
-    expect(h.loads()).toEqual([]);
+    expect(await h.loads()).toEqual([]);
     expect(h.store.skillLoadsStartedAt()).toBeNull();
   });
 
@@ -128,8 +128,8 @@ describe("stored skill loads", () => {
     await h.send({ turn: "t2", agent: "ag1", rows: readTurn("beta"), endedAt: T0 + 3000 });
     await h.send({ turn: "t3", agent: "ag2", rows: readTurn("gamma"), endedAt: T0 + 3000 });
     await h.rebuild("t1");
-    expect(names(h.loads("ag1"))).toEqual(["beta"]);
-    expect(names(h.loads("ag2"))).toEqual(["gamma"]);
+    expect(names(await h.loads("ag1"))).toEqual(["beta"]);
+    expect(names(await h.loads("ag2"))).toEqual(["gamma"]);
   });
 
   it("of a turn that is built again replace the earlier ones", async () => {
@@ -137,7 +137,7 @@ describe("stored skill loads", () => {
     await h.send({ turn: "t1", agent: "ag1", rows: readTurn("alpha") });
     await h.rebuild("t1");
     await h.rebuild("t1");
-    expect(names(h.loads())).toEqual(["alpha"]);
+    expect(names(await h.loads())).toEqual(["alpha"]);
   });
 
   it("that cannot be written leave the timeline written and log why", async () => {
@@ -147,7 +147,7 @@ describe("stored skill loads", () => {
     const turn = h.store.turnsOf("user-a", 1, 0)[0]!;
     expect(h.store.itemsOf(turn).map((i) => i.type)).toEqual(["user_message", "tool_call", "assistant_message"]);
     expect(h.store.headTurns("timeline", 10)).toEqual([]);
-    expect(h.loads()).toEqual([]);
+    expect(await h.loads()).toEqual([]);
     expect(h.logs.join("\n")).toContain("skill loads of a turn were not stored");
     expect(h.logs.join("\n")).toContain("no room for loads");
   });
@@ -157,7 +157,7 @@ describe("stored skill loads", () => {
     await h.send({ turn: "t1", agent: "ag1", rows: readTurn("alpha") });
     await h.send({ turn: "t2", agent: "ag1", rows: readTurn("beta") });
     h.store.deleteTurn(h.store.turnsOf("user-a", 1, 0, { turnId: "t1" })[0]!);
-    expect(names(h.loads())).toEqual(["beta"]);
+    expect(names(await h.loads())).toEqual(["beta"]);
   });
 
   it("are not written for a turn that was removed while its timeline was built", async () => {
@@ -165,7 +165,7 @@ describe("stored skill loads", () => {
     await h.send({ turn: "t1", agent: "ag1", rows: readTurn("alpha") });
     await h.send({ turn: "t2", agent: "ag1", rows: readTurn("beta") });
     const [first, second] = ["t1", "t2"].map((turnId) => h.store.turnsOf("user-a", 1, 0, { turnId })[0]!);
-    const { load } = h.loads()[0]!;
+    const { load } = (await h.loads())[0]!;
     h.store.deleteTurn(first!);
     const stored = () => h.store.connection().prepare("SELECT turn_id, skill_name FROM device_capture_skill_loads ORDER BY turn_id").all().map((r) => `${r.turn_id}:${r.skill_name}`);
     expect(h.store.setTimeline(first!, [], undefined, [load])).toBeUndefined();
@@ -177,7 +177,7 @@ describe("stored skill loads", () => {
     const h = setup();
     await h.send({ turn: "t1", agent: "ag1", rows: readTurn("alpha") });
     await h.send({ turn: "t1", agent: "ag1", rows: readTurn("alpha"), stream: "s2" });
-    const stored = h.loads();
+    const stored = await h.loads();
     expect(stored.map((l) => [l.turn.streamId, l.turn.turnId])).toEqual([["s1", "t1"], ["s2", "t1"]]);
     expect(stored[0]!.load.itemKey).toBe(stored[1]!.load.itemKey);
   });
@@ -187,8 +187,8 @@ describe("stored skill loads", () => {
     await h.send({ turn: "t1", agent: "ag1", rows: readTurn("alpha") });
     await h.send({ turn: "t2", agent: "ag1", rows: readTurn("beta") });
     await h.send({ turn: "t3", agent: "ag2", rows: readTurn("alpha") });
-    expect(names(h.loads("ag1"))).toEqual(["alpha", "beta"]);
-    expect(names(h.loads("ag2"))).toEqual(["alpha"]);
+    expect(names(await h.loads("ag1"))).toEqual(["alpha", "beta"]);
+    expect(names(await h.loads("ag2"))).toEqual(["alpha"]);
   });
 
   it("of an agy read whose result comes with the next turn are added to the turn that made the call", async () => {
@@ -201,9 +201,9 @@ describe("stored skill loads", () => {
       { seq: 0, t: T0, kind: "res", ex, tool: "agy", raw: httpResponse(200, sse({ response: { candidates: [{ content: { role: "model", parts } }] } })).toString("base64") },
     ];
     await h.send({ turn: "t1", agent: "ag1", tool: "agy", rows: exchange("a", [human("read it")], [call]) });
-    expect(h.loads()).toEqual([]);
+    expect(await h.loads()).toEqual([]);
     await h.send({ turn: "t2", agent: "ag1", tool: "agy", rows: exchange("b", [human("read it"), { role: "model", parts: [call] }, { role: "user", parts: [answered] }, human("thanks")], [{ text: "ok" }]) });
-    expect(h.loads().map((l) => [l.turn.turnId, l.load.name])).toEqual([["t1", "alpha"]]);
+    expect((await h.loads()).map((l) => [l.turn.turnId, l.load.name])).toEqual([["t1", "alpha"]]);
   });
 
   it("are written without a read of another turn, and are looked up by their indexes", async () => {
@@ -244,7 +244,7 @@ describe("stored skill loads", () => {
   it("are not written, and no load table is made, while the sessions file is off", async () => {
     const h = setup(T0, false);
     await h.send({ turn: "t1", agent: "ag1", rows: readTurn("alpha") });
-    expect(h.loads()).toEqual([]);
+    expect(await h.loads()).toEqual([]);
     expect(h.store.skillLoadsByName("team-1", "alpha")).toEqual([]);
     expect(h.store.skillLoadsStartedAt()).toBeNull();
     expect(h.loadTablesOf("metadata.history.db")).toEqual([]);
@@ -258,7 +258,7 @@ describe("stored skill loads", () => {
     await h.send({ turn: "t1", agent: "ag1", rows: readTurn("alpha") });
     h.restart(false);
     await h.send({ turn: "t2", agent: "ag1", rows: readTurn("beta") });
-    expect(names(h.loads())).toEqual(["alpha"]);
+    expect(names(await h.loads())).toEqual(["alpha"]);
     expect(names(h.store.skillLoadsByName("team-1", "alpha"))).toEqual(["alpha"]);
     expect(h.store.skillLoadsByName("team-1", "beta")).toEqual([]);
     expect(h.store.skillLoadsStartedAt()).toBe(T0);
@@ -271,7 +271,7 @@ describe("stored skill loads", () => {
     const h = setup(null, true, { loadTables: false });
     await h.send({ turn: "t1", agent: "ag1", rows: readTurn("alpha") });
     h.restart(false);
-    expect(h.loads()).toEqual([]);
+    expect(await h.loads()).toEqual([]);
     expect(h.store.skillLoadsByName("team-1", "alpha")).toEqual([]);
     expect(h.store.skillLoadsStartedAt()).toBeNull();
   });
@@ -284,9 +284,9 @@ describe("stored skill loads", () => {
     await h.store.prepareMoves([turn]);
     // Moves the turn into the history file, which now takes the writes, with a higher rev and another team.
     h.store.setTaskAndTeam(turn, null, "team-2");
-    expect(h.loads()).toEqual([]);
+    expect(await h.loads()).toEqual([]);
     expect(h.store.skillLoadsByName("team-1", "alpha")).toEqual([]);
-    expect(names(h.store.skillLoadsOfSession("user-a", "team-2", "sess-ag1", h.store.teamSessionTurns("user-a", "team-2", "sess-ag1")))).toEqual(["alpha"]);
+    expect(names(h.store.skillLoadsOfSession("user-a", "team-2", "sess-ag1", await sessionTurnsOfTeam(h.store, "user-a", "team-2", "sess-ag1")))).toEqual(["alpha"]);
     expect(names(h.store.skillLoadsByName("team-2", "alpha"))).toEqual(["alpha"]);
   });
 
@@ -299,7 +299,7 @@ describe("stored skill loads", () => {
     await h.store.prepareMoves([first!, second!]);
     const load = { itemKey: "s1.0", callId: null, how: "read", name: "alpha", path: null, partial: false, edited: false, sha256: null, ts: T0 } as const;
     expect(h.store.setTimeline(second!, [], { turn: first!, items: [], loads: [load] }, [{ ...load, name: "beta", ts: T0 + 1 }])).toBeUndefined();
-    expect(h.loads().map((l) => [l.turn.turnId, l.load.name])).toEqual([["t1", "alpha"], ["t2", "beta"]]);
+    expect((await h.loads()).map((l) => [l.turn.turnId, l.load.name])).toEqual([["t1", "alpha"], ["t2", "beta"]]);
   });
 
   it("are written only for the turns after the start of a session that began in the other capture file", async () => {
@@ -308,8 +308,8 @@ describe("stored skill loads", () => {
     h.restart(true, T0 + 2000);
     await h.send({ turn: "t2", agent: "ag1", rows: readTurn("beta"), endedAt: T0 + 3000 });
     await h.send({ turn: "t3", agent: "ag2", rows: readTurn("gamma"), endedAt: T0 + 3000 });
-    expect(names(h.loads("ag1"))).toEqual(["beta"]);
-    expect(names(h.loads("ag2"))).toEqual(["gamma"]);
+    expect(names(await h.loads("ag1"))).toEqual(["beta"]);
+    expect(names(await h.loads("ag2"))).toEqual(["gamma"]);
   });
 
   it("are looked up by the key of their turn in both capture files", () => {
@@ -366,7 +366,7 @@ describe("stored skill loads", () => {
     await h.send({ turn: `${prefix}2:bbbbbbbb`, agent: "ag1", session: longA, rows: readTurn("delta") });
     await h.send({ turn: `${prefix}3:cccccccc`, agent: "ag1", session: longB, rows: readTurn("beta") });
     await h.send({ turn: "unusual-turn-id", agent: "ag1", session: longA, rows: readTurn("gamma") });
-    const known = h.store.teamSessionTurns("user-a", "team-1", longA);
+    const known = await sessionTurnsOfTeam(h.store, "user-a", "team-1", longA);
     const loads = h.store.skillLoadsOfSession("user-a", "team-1", longA, [known[0]!, known[0]!, known.at(-1)!]);
     expect(loads.map((l) => l.load.name).sort()).toEqual(["alpha", "delta", "gamma"]);
     expect(h.store.skillLoadsOfSession("user-a", "team-1", longA, [])).toEqual([]);

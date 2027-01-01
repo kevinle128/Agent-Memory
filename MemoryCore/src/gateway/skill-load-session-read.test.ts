@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { captureDbPath, DeviceCaptureStore, type TurnRecord } from "../device-capture/store.js";
+import { sessionTurnsOfTeam } from "../device-capture/test-support.js";
 import { makeSkillLoadRouteTable } from "./skill-load-handlers.js";
 
 const T = Date.parse("2026-12-09T04:00:00Z");
@@ -112,11 +113,12 @@ const ask = async (session: string) => {
 };
 
 /** The answer as the statements that the other readers use give it. */
-function expected(session: string) {
+async function expected(session: string) {
   const since = store.skillLoadsStartedAt();
+  const turns = await sessionTurnsOfTeam(store, "user-a", "team-1", session);
   return {
-    loads: store.skillLoadsOfSession("user-a", "team-1", session, store.teamSessionTurns("user-a", "team-1", session)).map((l) => [l.load.name, l.turn.turnId, l.turn.streamId]),
-    before: since !== null && store.teamSessionTurns("user-a", "team-1", session).some((t) => t.endedAt < since),
+    loads: store.skillLoadsOfSession("user-a", "team-1", session, turns).map((l) => [l.load.name, l.turn.turnId, l.turn.streamId]),
+    before: since !== null && turns.some((t) => t.endedAt < since),
   };
 }
 
@@ -139,8 +141,8 @@ function inFirstPause(fn: () => void) {
 
 /** Asks each session, and checks the answer, that other work ran while its turns were read, and that no statement read them all. */
 async function answersAsNow() {
-  const want = Object.fromEntries(SESSIONS.map((s) => [s, expected(s)]));
-  const whole = (["skillLoadsOfSession", "teamSessionTurns"] as const).map((m) => vi.spyOn(store, m));
+  const want = Object.fromEntries(await Promise.all(SESSIONS.map(async (s) => [s, await expected(s)] as const)));
+  const spy = vi.spyOn(store, "skillLoadsOfSession");
   oneTurnPerStep();
   let ran = 0;
   const other = setInterval(() => ran++, 1);
@@ -154,7 +156,7 @@ async function answersAsNow() {
   }
   clearInterval(other);
   expect(got).toEqual(want);
-  for (const spy of whole) expect(spy).not.toHaveBeenCalled();
+  expect(spy).not.toHaveBeenCalled();
   return want;
 }
 
