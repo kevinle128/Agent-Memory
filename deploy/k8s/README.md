@@ -174,6 +174,7 @@ Before you turn the move on:
 1. Give each Core its own area (`CAPTURE_ARCHIVE_PREFIX`). Do not start a Core on a copy of the data of another Core with the area of that Core: it deletes objects there.
 2. The bucket has no deletion rule, and its versioning is off. A rule deletes by the age of the object and does not know what Core still needs. With versioning on, a deletion only hides the object.
 3. No retention rule in Langfuse is shorter than the time that Core and the store keep a session. Core cannot tell a record that a rule removed from a record that was lost.
+4. Turn `CAPTURE_SESSION_ARCHIVE` on within 7 days after `CAPTURE_CONVERSATIONS=on`. If you do it later, the first run moves all sessions of the days between, one after the other.
 
 Before you turn `CAPTURE_ARCHIVE_EXPIRY` on, compare moved sessions of real users with their records in Langfuse.
 

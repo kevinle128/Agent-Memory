@@ -9,7 +9,7 @@
 import { hash } from "node:crypto";
 import { hashOfRows, openSession, packSession, proofOfPieces, type ArchivedRow, type SessionObject } from "./archive-object.js";
 import { conversationProof, type ProvedCall } from "./conversation-proof.js";
-import { readCallRecord, readConversation, type LangfuseConnection } from "./langfuse-client.js";
+import { readCallRecord, readCallRecords, readConversation, type LangfuseConnection } from "./langfuse-client.js";
 import { callRecordId, conversationRecordId, conversationTraceId, pause } from "./langfuse-trace.js";
 import { asRecord, parseJson, str } from "./parse.js";
 import type { ObjectStore } from "./s3-client.js";
@@ -24,6 +24,8 @@ const FIRST_WAIT_MS = 60_000;
 const MAX_WAIT_MS = 3_600_000;
 /** Conversations read at once by the daily look at the names in the store. */
 const PAGE = 500;
+/** Call records asked with one question. */
+const ASK_CALLS = 50;
 
 /** The day of `t`, as YYYYMMDD in Saigon. */
 export function dayOf(t: number): number {
@@ -42,21 +44,44 @@ const rowKey = (r: RowRef) => `${r.deviceId}\u0000${r.streamId}\u0000${r.seq}`;
 /** What must be equal between what went into an object and what comes out of it. */
 const contentOf = (o: Omit<SessionObject, "cursor">) => JSON.stringify([o.pieces.map((p) => [p.n, p.at, p.text.length]), proofOfPieces(o.pieces), hashOfRows(o.rows)]);
 
+const recordOf = (c: NumberedCall) => ({ traceId: c.traceId, id: callRecordId(c.traceId, c.seq) });
+
+/**
+ * The records of these calls that one question gives: a record starts near the end of the turn of its call, and a question
+ * with a time range is much faster than one without. A call without a turn is left out.
+ */
+async function nearTheirTurns(store: DeviceCaptureStore, connection: LangfuseConnection, calls: NumberedCall[]) {
+  const timed = calls.flatMap((c) => {
+    const turn = store.turnOfCall(c.deviceId, c.streamId, c.seq, c.traceId);
+    return turn ? [{ call: recordOf(c), end: turn.endedAt }] : [];
+  });
+  const ends = timed.map((t) => t.end);
+  const time = (t: number) => new Date(t).toISOString();
+  const found = ends.length === 0 ? [] : await readCallRecords(connection, timed.map((t) => t.call), time(Math.min(...ends) - DAY_MS), time(Math.max(...ends) + DAY_MS));
+  return new Map(found.flatMap((r) => (r ? [[r.id, r] as const] : [])));
+}
+
 /**
  * What Langfuse holds of a conversation that reaches the call `cursor`: its text, the hash that was sent with it, and each
  * of its call records. "newer" when the record reaches further. Null when one is not there or is of another number, or when
  * `asked` is not the hash of the record.
  */
-async function readRecords(connection: LangfuseConnection, key: ConversationKey, cursor: number, calls: NumberedCall[], asked?: string): Promise<{ text: Buffer; proof: string; calls: ProvedCall[] } | "newer" | null> {
+async function readRecords(store: DeviceCaptureStore, connection: LangfuseConnection, key: ConversationKey, cursor: number, calls: NumberedCall[], asked?: string): Promise<{ text: Buffer; proof: string; calls: ProvedCall[] } | "newer" | null> {
   const trace = conversationTraceId(key);
   const held = await readConversation(connection, { traceId: trace, id: conversationRecordId(trace), proof: asked });
   if (held && held.cursor > cursor) return "newer";
   if (!held || held.cursor !== cursor || (asked !== undefined && held.proof !== asked)) return null;
   const records: ProvedCall[] = [];
-  for (const c of calls) {
-    const r = await readCallRecord(connection, { traceId: c.traceId, id: callRecordId(c.traceId, c.seq) });
-    if (r?.n !== c.n) return null;
-    records.push({ n: c.n, ranges: r.ranges, sha256: r.sha256, answerSha256: hash("sha256", r.answer, "hex") });
+  for (let at = 0; at < calls.length; at += ASK_CALLS) {
+    const group = calls.slice(at, at + ASK_CALLS);
+    const near = await nearTheirTurns(store, connection, group);
+    for (const c of group) {
+      let r = near.get(callRecordId(c.traceId, c.seq)) ?? null;
+      // Only the question about one record, which names no time, may say that the record is not there.
+      if (r?.n !== c.n) r = await readCallRecord(connection, recordOf(c));
+      if (r?.n !== c.n) return null;
+      records.push({ n: c.n, ranges: r.ranges, sha256: r.sha256, answerSha256: hash("sha256", r.answer, "hex") });
+    }
   }
   return { text: held.text, proof: held.proof, calls: records };
 }
@@ -65,8 +90,8 @@ async function readRecords(connection: LangfuseConnection, key: ConversationKey,
  * What Langfuse has of a conversation and its calls, against what Core holds, or held when the session moved: exactly that,
  * a version that reaches further, or less, when a record is not there or has another content. No answer is an error.
  */
-async function inLangfuse(connection: LangfuseConnection, read: Pick<MoveCandidate, "key" | "cursor" | "calls">, proof: string): Promise<"held" | "newer" | "less"> {
-  const held = await readRecords(connection, read.key, read.cursor, read.calls, proof);
+async function inLangfuse(store: DeviceCaptureStore, connection: LangfuseConnection, read: Pick<MoveCandidate, "key" | "cursor" | "calls">, proof: string): Promise<"held" | "newer" | "less"> {
+  const held = await readRecords(store, connection, read.key, read.cursor, read.calls, proof);
   if (held === "newer") return held;
   return held && conversationProof(held.text, held.calls) === proof ? "held" : "less";
 }
@@ -193,7 +218,7 @@ export class SessionArchive {
   private async fromLangfuse(key: ConversationKey, cursor: number, calls: NumberedCall[]): Promise<SessionObject> {
     const connection = await this.d.connection(key.teamId);
     if (!connection) throw new Error("the team has no Langfuse");
-    const held = await readRecords(connection, key, cursor, calls);
+    const held = await readRecords(this.d.store, connection, key, cursor, calls);
     // The hash that was sent with the conversation is the only one that is left to check it with.
     if (!held || held === "newer" || conversationProof(held.text, held.calls) !== held.proof) throw new Error("Langfuse does not have the session as it was sent");
     // The whole text stands in the first piece, since every reader takes it whole. No raw row comes back.
@@ -263,7 +288,7 @@ export class SessionArchive {
     if (!away) return;
     const connection = await this.d.connection(away.key.teamId);
     if (!connection) throw new Error("the team has no Langfuse");
-    const found = await inLangfuse(connection, away, proof);
+    const found = await inLangfuse(this.d.store, connection, away, proof);
     // A newer version keeps it: an old text is never put over a newer one.
     if (found === "newer") throw new Error("Langfuse holds a newer version of the session");
     // Asked again: a chat removes the row.
@@ -315,7 +340,7 @@ export class SessionArchive {
     if (!held) return;
     const { read, pieces } = held;
     const proof = proofOfPieces(pieces);
-    if ((await inLangfuse(connection, read, proof)) !== "held") {
+    if ((await inLangfuse(this.d.store, connection, read, proof)) !== "held") {
       if (!(await this.d.locked(read.key, async () => store.giveUpProof(id, read.cursor)))) {
         log.warn(`device-capture: Langfuse does not hold conversation=${id} as Core does, and a request of it cannot be sent again: its text stays in Core`);
       }

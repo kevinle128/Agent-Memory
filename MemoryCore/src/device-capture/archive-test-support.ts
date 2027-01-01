@@ -12,7 +12,7 @@ import { openRow } from "./row-form.js";
 import type { ObjectStore } from "./s3-client.js";
 import { AGENT, batch, mark, rig, T0, type Rig } from "./sessions-test-support.js";
 import type { CaptureRow, CaptureStoreOptions } from "./store.js";
-import { claudeSse, fakeLangfuse, httpRequest, httpResponse, sendJson } from "./test-support.js";
+import { claudeSse, fakeLangfuse, httpRequest, httpResponse, sendJson, type FakeRequest } from "./test-support.js";
 
 export const MIN = 60_000;
 export const DAY = 86_400_000;
@@ -57,6 +57,8 @@ export interface Copy {
   id: string;
   traceId: string;
   name: string;
+  /** When the record starts: a question with a time range gives it only from inside the range. */
+  start: number;
   input?: string;
   output?: string;
   metadata: Record<string, string>;
@@ -76,6 +78,8 @@ export async function standInLangfuse() {
     down: false,
     /** Runs before an answer. */
     before: undefined as (() => Promise<void>) | undefined,
+    /** Every question, in the order they came. */
+    requests: [] as FakeRequest[],
     sender: undefined as unknown as LangfuseSender,
     connection: { host: "", publicKey: "pk", secretKey: "sk" },
     conversations: () => [...lf.records.values()].filter((c) => c.name === "conversation"),
@@ -83,12 +87,12 @@ export async function standInLangfuse() {
   };
   lf.sender = {
     send: async (json): Promise<SendOutcome> => {
-      type Span = { traceId: string; spanId: string; name: string; attributes: { key: string; value: { stringValue?: string } }[] };
+      type Span = { traceId: string; spanId: string; name: string; startTimeUnixNano: string; attributes: { key: string; value: { stringValue?: string } }[] };
       const spans = (JSON.parse(json) as { resourceSpans: { scopeSpans: { spans: Span[] }[] }[] }).resourceSpans[0]!.scopeSpans[0]!.spans;
       const body = spans.map((s): Copy => {
         const attr = (key: string) => s.attributes.find((a) => a.key === key)?.value.stringValue;
         return {
-          id: s.spanId, traceId: s.traceId, name: s.name,
+          id: s.spanId, traceId: s.traceId, name: s.name, start: Number(BigInt(s.startTimeUnixNano) / 1_000_000n),
           input: attr("langfuse.observation.input") ?? attr("langfuse.trace.input"), output: attr("langfuse.observation.output") ?? attr("langfuse.trace.output"),
           metadata: Object.fromEntries(s.attributes.filter((a) => a.key.startsWith(META)).map((a) => [a.key.slice(META.length), a.value.stringValue!])),
         };
@@ -102,12 +106,17 @@ export async function standInLangfuse() {
     await lf.before?.();
     if (lf.down) return void res.writeHead(503).end();
     const [filter] = JSON.parse(req.query.get("filter")!) as { value: string[] | string }[];
-    const found = [filter!.value].flat().flatMap((id) => [...(lf.records.has(id) ? [lf.records.get(id)!] : []), ...lf.unmerged.filter((c) => c.id === id)]);
+    const from = Date.parse(req.query.get("fromStartTime") ?? ""), to = Date.parse(req.query.get("toStartTime") ?? "");
+    const found = [filter!.value].flat()
+      .flatMap((id) => [...(lf.records.has(id) ? [lf.records.get(id)!] : []), ...lf.unmerged.filter((c) => c.id === id)])
+      // Without a bound the comparison with NaN is false.
+      .filter((c) => !(c.start < from || c.start >= to));
     const texts = req.query.get("fields")!.includes("io");
     sendJson(res, { data: found.map((c) => ({ id: c.id, traceId: c.traceId, metadata: c.metadata, endTime: c.endTime, ...(texts ? { input: c.input, output: c.output ?? null } : {}) })), meta: {} });
   });
   servers.push(server);
   lf.connection.host = server.url;
+  lf.requests = server.requests;
   return lf;
 }
 

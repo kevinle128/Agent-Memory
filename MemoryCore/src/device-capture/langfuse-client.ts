@@ -36,7 +36,7 @@ export interface RawCall {
 const PROJECT_TIMEOUT_MS = 5_000;
 const READ_TIMEOUT_MS = 30_000;
 const MAX_ANSWER_BYTES = 20 * 1024 * 1024;
-/** For the two reads of the form of the conversations: the text of one chat can be tens of megabytes. */
+/** For the reads of the form of the conversations: the text of one chat can be tens of megabytes, and Langfuse can work 45 s before it ends a page. */
 const RECORD_TIMEOUT_MS = 120_000;
 const MAX_RECORD_BYTES = 200 * 1024 * 1024;
 
@@ -154,6 +154,23 @@ export async function listCalls(cfg: LangfuseConnection, q: { sessionId?: string
   };
 }
 
+/**
+ * Every row of a question about records. Langfuse ends a page after a time limit: the page is then short or empty, and its
+ * cursor says that the answer is not finished. So only an answer without a cursor says that a record is not there.
+ */
+async function allRows(cfg: LangfuseConnection, query: Record<string, string>, timeoutMs: number, maxBytes?: number): Promise<Record<string, unknown>[]> {
+  const out: Record<string, unknown>[] = [];
+  let cursor = "";
+  do {
+    const body = await get(cfg, `/api/public/v2/observations?${new URLSearchParams({ ...query, ...(cursor && { cursor }) })}`, timeoutMs, maxBytes);
+    out.push(...rows(body));
+    cursor = str((body.meta as { cursor?: unknown } | undefined)?.cursor);
+  } while (cursor);
+  return out;
+}
+
+const withIds = (ids: string[]) => JSON.stringify([{ type: "stringOptions", column: "id", operator: "any of", value: ids }]);
+
 export interface LangfuseRecord {
   id: string;
   traceId: string;
@@ -165,16 +182,8 @@ export interface LangfuseRecord {
  * that Langfuse holds comes back. Langfuse cuts a metadata value at 200 characters here.
  */
 export async function askRecords(cfg: LangfuseConnection, ids: string[], fromStartTime: string, toStartTime: string): Promise<LangfuseRecord[]> {
-  const filter = JSON.stringify([{ type: "stringOptions", column: "id", operator: "any of", value: ids }]);
-  const out: LangfuseRecord[] = [];
-  let cursor = "";
-  do {
-    const query = new URLSearchParams({ fields: "core,metadata", limit: "1000", fromStartTime, toStartTime, filter, ...(cursor ? { cursor } : {}) });
-    const body = await get(cfg, `/api/public/v2/observations?${query}`, READ_TIMEOUT_MS);
-    for (const o of rows(body)) out.push({ id: str(o.id), traceId: str(o.traceId), metadata: (o.metadata ?? {}) as Record<string, unknown> });
-    cursor = str((body.meta as { cursor?: unknown } | undefined)?.cursor);
-  } while (cursor);
-  return out;
+  const found = await allRows(cfg, { fields: "core,metadata", limit: "1000", fromStartTime, toStartTime, filter: withIds(ids) }, RECORD_TIMEOUT_MS);
+  return found.map((o) => ({ id: str(o.id), traceId: str(o.traceId), metadata: metaOf(o) }));
 }
 
 const textOf = (v: unknown) => (typeof v === "string" ? v : v === null || v === undefined ? "" : JSON.stringify(v));
@@ -182,8 +191,7 @@ const textOf = (v: unknown) => (typeof v === "string" ? v : v === null || v === 
 /** Every copy of one record of a conversation or a call, with its texts. A call is a generation; a conversation is a span, so it is asked without a type. */
 async function copiesOf(cfg: LangfuseConnection, traceId: string, id: string, type?: "GENERATION"): Promise<Record<string, unknown>[]> {
   const filter = JSON.stringify([{ type: "string", column: "id", operator: "=", value: id }]);
-  const query = new URLSearchParams({ fields: "core,io,metadata", traceId, filter, ...(type && { type }) });
-  const found = rows(await get(cfg, `/api/public/v2/observations?${query}`, RECORD_TIMEOUT_MS, MAX_RECORD_BYTES));
+  const found = await allRows(cfg, { fields: "core,io,metadata", traceId, filter, ...(type && { type }) }, RECORD_TIMEOUT_MS, MAX_RECORD_BYTES);
   // Langfuse is not trusted to answer with the record that was asked for.
   return found.filter((o) => str(o.id) === id && str(o.traceId) === traceId);
 }
@@ -197,14 +205,7 @@ export async function readConversation(cfg: LangfuseConnection, q: { traceId: st
   return { cursor: Number(metaOf(found).cursor), text: Buffer.from(textOf(found.input).slice(0, -2)), proof: str(metaOf(found).proof) };
 }
 
-/**
- * The record of one call: which record it is, its number, the trace of its conversation, its ranges, the hash of its
- * request and its answer; null when it is not there, also for the id of the root record of a turn. A record of the old form
- * has no number, and its input is the request.
- */
-export async function readCallRecord(cfg: LangfuseConnection, q: { traceId: string; id: string }): Promise<{ id: string; traceId: string; n: number; conversation: string; ranges: string; sha256: string; answer: string; cut: boolean } | null> {
-  const found = latestCopies(await copiesOf(cfg, q.traceId, q.id, "GENERATION"))[0];
-  if (!found) return null;
+function callRecordOf(found: Record<string, unknown>) {
   const meta = metaOf(found);
   return {
     id: str(found.id), traceId: str(found.traceId), n: Number(meta.call), conversation: str(meta.conversation),
@@ -212,14 +213,35 @@ export async function readCallRecord(cfg: LangfuseConnection, q: { traceId: stri
   };
 }
 
+/**
+ * The record of one call: which record it is, its number, the trace of its conversation, its ranges, the hash of its
+ * request and its answer; null when it is not there, also for the id of the root record of a turn. A record of the old form
+ * has no number, and its input is the request.
+ */
+export async function readCallRecord(cfg: LangfuseConnection, q: { traceId: string; id: string }): Promise<ReturnType<typeof callRecordOf> | null> {
+  const found = latestCopies(await copiesOf(cfg, q.traceId, q.id, "GENERATION"))[0];
+  return found ? callRecordOf(found) : null;
+}
+
+/**
+ * The records of several calls with one question, in the order of the calls. The question holds only the records that start
+ * between the two times: a null says nothing about whether Langfuse has the record.
+ */
+export async function readCallRecords(cfg: LangfuseConnection, calls: { traceId: string; id: string }[], fromStartTime: string, toStartTime: string): Promise<(ReturnType<typeof callRecordOf> | null)[]> {
+  const query = { type: "GENERATION", fields: "core,io,metadata", limit: "1000", fromStartTime, toStartTime, filter: withIds(calls.map((c) => c.id)) };
+  const found = await allRows(cfg, query, RECORD_TIMEOUT_MS, MAX_RECORD_BYTES);
+  // Only a record of the trace of its call counts, as for a question about one record.
+  const traces = new Map(calls.map((c) => [c.id, c.traceId]));
+  const byId = new Map(latestCopies(found.filter((o) => traces.get(str(o.id)) === str(o.traceId))).map((o) => [str(o.id), o]));
+  return calls.map((c) => {
+    const o = byId.get(c.id);
+    return o ? callRecordOf(o) : null;
+  });
+}
+
 /** The request and response of one call; null when Langfuse does not have it. */
 export async function readCall(cfg: LangfuseConnection, q: { traceId: string; id: string }): Promise<{ id: string; traceId: string; request: string; response: string; cut: boolean } | null> {
-  const o = rows(await observations(cfg, {
-    fields: "core,io,metadata",
-    traceId: q.traceId,
-    filter: JSON.stringify([{ type: "string", column: "id", operator: "=", value: q.id }]),
-    limit: "1",
-  }))[0];
+  const o = latestCopies(await copiesOf(cfg, q.traceId, q.id, "GENERATION"))[0];
   if (!o) return null;
   return { id: str(o.id), traceId: str(o.traceId), request: textOf(o.input), response: textOf(o.output), cut: cutOf(o) };
 }
