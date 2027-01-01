@@ -330,9 +330,9 @@ export class ImproveStore {
   }
 
   /** The calls of a skill that got an answer, those of one row left out. */
-  callsOf(skillId: string, besides: number): { uses: SeenUses; at: number; proposalId: string | null }[] {
-    const rows = this.db.prepare(`SELECT uses, at, proposal_id AS proposalId FROM ${TABLE} WHERE skill_id = ? AND uses IS NOT NULL AND judgement_id != ?`)
-      .all(skillId, besides) as { uses: string; at: number; proposalId: string | null }[];
+  callsOf(skillId: string, besides: number): { uses: SeenUses; at: number; proposalId: string | null; version: number }[] {
+    const rows = this.db.prepare(`SELECT uses, at, version, proposal_id AS proposalId FROM ${TABLE} WHERE skill_id = ? AND uses IS NOT NULL AND judgement_id != ?`)
+      .all(skillId, besides) as { uses: string; at: number; proposalId: string | null; version: number }[];
     return rows.map((r) => ({ ...r, uses: JSON.parse(r.uses) as SeenUses }));
   }
 
@@ -346,6 +346,22 @@ export class ImproveStore {
       .prepare(`SELECT DISTINCT u.id FROM ${JUDGEMENTS} u JOIN ${JUDGEMENTS} s ON s.id IN (${marks(seen)}) AND ${SAME_USE}
         WHERE u.id IN (${marks(ids)}) AND NOT ${notKept(this.db, "s")}`)
       .all(...seen, ...ids) as { id: number }[];
+    return new Set(rows.map((r) => r.id));
+  }
+
+  /**
+   * The groups of the problem that a call saw: those of its judgements, and each group that the uses of these groups have
+   * now, since a new judging can put them into other groups.
+   */
+  problemOf(seen: readonly number[]): Set<number> {
+    if (!seen.length) return new Set();
+    const rows = this.db
+      .prepare(`WITH old AS (SELECT group_id FROM ${LINKS} WHERE judgement_id IN (${marks(seen)}) AND group_id IS NOT NULL)
+        SELECT group_id AS id FROM old
+        UNION SELECT n.group_id FROM ${LINKS} l CROSS JOIN ${JUDGEMENTS} s ON s.id = l.judgement_id
+          CROSS JOIN ${JUDGEMENTS} u ON ${SAME_USE} AND u.replaced_at IS NULL CROSS JOIN ${LINKS} n ON n.judgement_id = u.id
+          WHERE l.group_id IN (SELECT group_id FROM old) AND n.group_id IS NOT NULL`)
+      .all(...seen) as { id: number }[];
     return new Set(rows.map((r) => r.id));
   }
 

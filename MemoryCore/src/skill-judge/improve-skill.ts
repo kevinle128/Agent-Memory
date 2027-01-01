@@ -15,7 +15,7 @@ import { historyLinesAsync } from "../skill-suggestions/split.js";
 import { MAX_TRIES, SkillSuggestionStore } from "../skill-suggestions/store.js";
 import { itemsByTeam, type SessionItem } from "../skill-suggestions/worker.js";
 import type { SubscriptionFetch } from "../subscription-pool/providers/types.js";
-import { countProblems, judgedUses, usesByPerson, type Resolve, type SkillUse } from "./group-uses.js";
+import { countProblems, usesByPerson, type Resolve, type SkillUse } from "./group-uses.js";
 import { createImproveTable, ImproveStore, type ImproveRow, type MadeSuggestion, type UseDetail } from "./improve-store.js";
 import { GOOD_USES, IMPROVE_PROMPT, improveInput, readImproveAnswer, START_SESSIONS, type ImproveFacts } from "./improve.js";
 import { faultClass, stopReason } from "./judge.js";
@@ -218,31 +218,54 @@ export function improveSkill(deps: SkillImproveDeps): (row: ImproveRow, runtime:
     if (await waits(skills, row.teamId, skillId)) return { end: "open_suggestion", skillId } as Ended;
 
     const name = own.load.name.slice(own.load.name.indexOf(":") + 1);
-    const mine = (await judgedUses({ capture, resolve: skills.resolve }, row.teamId, name, found.skill)).filter((u) => u.userId === row.userId && u.version === version);
+    const onText = (await usesByPerson({ capture, resolve: skills.resolve }, row.teamId, name, found.skill, row.userId)).filter((u) => u.version === version);
+    const mine = onText.filter((u) => u.status === "judged");
     const ids = mine.map((u) => u.id);
     const { items: decided } = await skills.core.listProposals({ team_id: row.teamId, skill_id: skillId, status: ["rejected"], pagination: { limit: 100 } });
     const calls = rows.callsOf(skillId, row.id);
-    const ofThisText = (call: (typeof calls)[number]) => rows.sameUses(ids, call.uses.seen).size > 0;
-    // The newest rejection of this text: the call that made the suggestion saw uses of it.
-    const rejected = decided.filter((p) => calls.some((c) => c.proposalId === p.proposal_id && ofThisText(c))).sort((a, b) => b.decided_at_ms - a.decided_at_ms)[0];
+    // A call was on this text when the version that it was made on has this text. A version can be cleaned up, so a use of the
+    // call on this text shows it too: every use, also one that the judge has again.
+    const texts = new Map(calls.length ? (await allVersions(skills, row.teamId, skillId)).map((v) => [v.version, skillTextSha(v.content)]) : []);
+    const onLoads = new Set(onText.map((u) => loadId({ ...u.stored.turn, itemKey: u.stored.load.itemKey })));
+    const seenLoads = new Map(rows.loadsOf(calls.flatMap((c) => c.uses.seen)).map((l) => [l.id, l]));
+    const ofText = calls.filter((c) => texts.get(c.version) === version || c.uses.seen.some((id) => seenLoads.has(id) && onLoads.has(loadId(seenLoads.get(id)!))));
+    /** The groups that have a problem on this text now. */
+    const live = new Set(mine.filter((u) => u.problemText !== null).map((u) => u.groupId));
+    // The rejections of this text, the newest first: the call that made the suggestion saw uses of it. `problem` holds the
+    // groups of the rejected problem, and nothing when no group of it is left: then every problem counts as rejected.
+    const rejections = decided
+      .flatMap((p) => {
+        const call = ofText.find((c) => c.proposalId === p.proposal_id);
+        if (!call) return [];
+        const problem = rows.problemOf(call.uses.seen);
+        return [{ at: p.decided_at_ms, reason: p.decision_reason, problem: [...problem].some((g) => live.has(g)) ? problem : undefined }];
+      })
+      .sort((a, b) => b.at - a.at);
+    const rejected = rejections[0];
+    const since = rejected?.at ?? 0;
+    const isOf = (groupId: number | null, problem: Set<number> | undefined) => !problem || (groupId !== null && problem.has(groupId));
     const seen = rows.sameUses(ids, calls.flatMap((c) => c.uses.seen));
-    const since = rejected?.decided_at_ms ?? 0;
-    const bad = mine.filter((u) => (u.problemText !== null || u.correction !== null) && u.judgedAt > since && !seen.has(u.id));
+    /** The sessions that a call on this text saw, with each judgement of the call. */
+    const called = new Set(ofText.flatMap((c) => c.uses.seen).flatMap((id) => seenLoads.get(id)?.sessionId ?? []));
+    // A rejected problem counts only new judgements of sessions that no call saw, for as long as the text is this one.
+    // Another problem counts its earlier uses too.
+    const bad = mine.filter((u) => (u.problemText !== null || u.correction !== null) && !seen.has(u.id)
+      && rejections.every((r) => !isOf(u.groupId, r.problem) || (u.judgedAt > r.at && !called.has(u.sessionId))));
     const read = evidenceReader(search, row, team, current);
     // Before the choice only the corrections are read: whether one has a text decides what can start a call.
     const evidence = await read(rows.details(bad.filter((u) => u.correction !== null).map((u) => u.id)));
     if (!current()) return undefined;
 
-    // After a rejection, and until a call was made since, one correction is not enough: 3 sessions that no call saw.
-    if (rejected && !calls.some((c) => c.at > since && ofThisText(c))) {
-      const old = new Set(mine.filter((u) => seen.has(u.id)).map((u) => u.sessionId));
-      if (new Set(bad.filter((u) => !old.has(u.sessionId)).map((u) => u.sessionId)).size < START_SESSIONS) return { end: "not_yet" } as Ended;
-    }
+    // Until a call was made after a rejection, one correction alone starts nothing: it needs new judgements of 3 sessions
+    // that no call saw, and for the rejected problem the 3 must be its own.
+    const calledSince = !rejected || ofText.some((c) => c.at > since);
+    const fresh = new Set(bad.filter((u) => u.judgedAt > since && !called.has(u.sessionId)).map((u) => u.sessionId)).size >= START_SESSIONS;
+    const alone = (groupId: number | null) => calledSince || (fresh && !(rejected!.problem && isOf(groupId, rejected!.problem)));
     const corrected = (u: SkillUse) => evidence.get(u.id)?.correction !== undefined;
     const allowed = new Set(bad.map((u) => u.id));
     const chosen = countProblems(mine, (u) => allowed.has(u.id) && (u.problemText !== null || corrected(u)))
       .map((p) => ({ ...p, of: p.of!, corrected: p.of!.some(corrected) }))
-      .filter((p) => p.sessions >= START_SESSIONS || p.corrected)
+      .filter((p) => p.sessions >= START_SESSIONS || (p.corrected && alone(p.groupId)))
       // The highest rate first; a correction goes first at the same rate, then the newest use.
       .sort((a, b) => b.rate - a.rate || Number(b.corrected) - Number(a.corrected) || Math.max(...b.of.map((u) => u.judgedAt)) - Math.max(...a.of.map((u) => u.judgedAt)))[0];
     if (!chosen) return { end: "not_yet" } as Ended;
@@ -260,7 +283,7 @@ export function improveSkill(deps: SkillImproveDeps): (row: ImproveRow, runtime:
         ...evidence.get(d.id)!,
       })),
       good: rows.details(good.map((u) => u.id)).sort((a, b) => b.at - a.at),
-      ...(rejected?.decision_reason && { rejection: rejected.decision_reason }),
+      ...(rejected?.reason && { rejection: rejected.reason }),
     };
     return { facts, skillId, head, stamp, good: good.map((u) => u.id), sessionOf: new Map(mine.map((u) => [u.id, u.sessionId])) };
   }

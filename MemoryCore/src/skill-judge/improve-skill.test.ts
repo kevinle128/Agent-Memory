@@ -13,7 +13,7 @@ import { createGroupTable, GroupStore } from "./group-store.js";
 import { knownProblems, judgedUses } from "./group-uses.js";
 import { ImproveStore, type ImproveRow } from "./improve-store.js";
 import { improveSkill, startSkillImprove, type SkillImproveDeps } from "./improve-skill.js";
-import { FAULTY_VERSION, GUESSING_VERSION, JudgeStore } from "./store.js";
+import { FAULTY_VERSION, GUESSING_VERSION, JudgeStore, storeUses } from "./store.js";
 import { failed, fakeSource, judged, noNetwork, oneName, reply, RUNTIME, skillFile, timedOut, type Answering } from "./test-support.js";
 import { SkillJudgeWorker, type JudgeRuntime } from "./worker.js";
 
@@ -268,7 +268,7 @@ describe("when the step calls", () => {
     expect(named(a.calls()[1]!.user)).toEqual(["U1", "U2", "U3"]);
   });
 
-  it("starts no call for one correction after a rejection, and counts no use of another problem judged before it", async () => {
+  it("starts no call for one correction after a rejection, and 2 earlier sessions of another problem are too few", async () => {
     const a = await authoring();
     await a.use({ problem: TESTS });
     await a.use({ problem: TESTS });
@@ -1522,5 +1522,215 @@ describe("a suggestion that lost its proof", () => {
     change(a);
     await a.pass();
     expect(await statuses(a)).toEqual(["pending"]);
+  });
+});
+
+describe("after a rejection", () => {
+  const WHY = "Lệnh mới không đúng.";
+  const REASON_LINE = `Reason of the rejection of the earlier suggestion: ${WHY}`;
+  /** A suggestion for the build problem is made and rejected; `before` adds the uses that are judged before that. */
+  async function rejected(before: (a: Authoring) => Promise<void> = async () => {}) {
+    const a = await authoring();
+    const ids = await suggest(a);
+    await before(a);
+    await a.pass();
+    await a.reject(WHY);
+    a.clock.now += 1;
+    return { a, ids };
+  }
+  const uses = async (a: Authoring, count: number, u: Use) => {
+    for (let i = 0; i < count; i++) await a.use(u);
+  };
+
+  it("keeps the rejection when the answers of the judgements that its call saw are not kept any more", async () => {
+    const { a, ids } = await rejected();
+    a.db().prepare("UPDATE skill_use_judgements SET prompt_version = 'f308cea25b05'").run();
+    for (const id of ids) a.db().prepare("UPDATE skill_use_judgements SET prompt_version = 'f6e5d4c3b2a1' WHERE id = ?").run(rejudge(a, id, { problem: BUILD }));
+    await a.sessions(1);
+    expect(a.calls()).toHaveLength(1);
+    await a.sessions(2);
+    expect(a.calls()).toHaveLength(2);
+    expect(a.calls()[1]!.user).toContain(REASON_LINE);
+  });
+
+  it("calls at once for another problem that was passed over with 3 sessions", async () => {
+    const { a } = await rejected((a) => uses(a, 3, { problem: TESTS }));
+    await a.pass();
+    expect(a.calls()).toHaveLength(2);
+    expect(problemsIn(a.calls()[1]!.user)).toEqual([TESTS]);
+    expect(a.calls()[1]!.user).toContain(REASON_LINE);
+  });
+
+  it("counts the 2 earlier sessions of another problem with a third one", async () => {
+    const { a } = await rejected((a) => uses(a, 2, { problem: TESTS }));
+    await a.pass();
+    expect(a.calls()).toHaveLength(1);
+    await a.sessions(1, { problem: TESTS });
+    expect(a.calls()).toHaveLength(2);
+    expect(problemsIn(a.calls()[1]!.user)).toEqual([TESTS]);
+  });
+
+  it.each([
+    ["in one new group", [7, 7, 7], [7]],
+    ["in two new groups", [7, 7, 8], [7, 8]],
+    ["in a group with another problem", [2, 2, 2], [2]],
+  ])("knows the rejected problem when a new judging puts its uses %s", async (_how, groups, earlier) => {
+    // Uses of these groups that were judged before the rejection, and that no call saw.
+    const { a, ids } = await rejected(async (a) => {
+      for (const group of earlier) await uses(a, 3, { problem: TESTS, group });
+      await uses(a, 3, { problem: LINT, group: 3 });
+    });
+    ids.forEach((id, i) => rejudge(a, id, { problem: BUILD, group: groups[i] }));
+    // Only the problem that is none of the rejected one counts its earlier uses.
+    await a.pass();
+    expect(a.calls()).toHaveLength(2);
+    expect(problemsIn(a.calls()[1]!.user)).toEqual([LINT]);
+    await a.reject(WHY);
+    a.clock.now += 1;
+    await a.sessions(3, { problem: TESTS, group: earlier[0] });
+    expect(a.calls()).toHaveLength(3);
+  });
+
+  it("holds every problem to new judgements when no use of the rejected call has a problem any more", async () => {
+    const { a, ids } = await rejected((a) => uses(a, 3, { problem: TESTS }));
+    for (const id of ids) rejudge(a, id);
+    await a.pass();
+    expect(a.calls()).toHaveLength(1);
+    await a.sessions(3, { problem: TESTS });
+    expect(a.calls()).toHaveLength(2);
+  });
+
+  /** Rejected, then a call for another problem that gives no suggestion. */
+  async function otherCalled() {
+    const made = await rejected();
+    made.a.source.answering = (r) => reply(r, r.test ? "OK" : none);
+    await made.a.sessions(3, { problem: TESTS });
+    expect(made.a.calls()).toHaveLength(2);
+    return made;
+  }
+
+  it("still needs 3 new sessions of the rejected problem after a call for another one", async () => {
+    const { a, ids } = await otherCalled();
+    // The uses of the rejected call are judged again, and their old answers are not kept.
+    for (const id of ids) a.db().prepare("UPDATE skill_use_judgements SET prompt_version = 'f308cea25b05' WHERE id = ?").run(id);
+    for (const id of ids) a.db().prepare("UPDATE skill_use_judgements SET prompt_version = 'f6e5d4c3b2a1' WHERE id = ?").run(rejudge(a, id, { problem: BUILD }));
+    await a.pass();
+    expect(a.calls()).toHaveLength(2);
+    // Other tasks of the same sessions show it.
+    for (const session of [1, 2, 3]) await a.use({ problem: BUILD, session, question: `and now ship list ${session} to the team` });
+    await a.pass();
+    expect(a.calls()).toHaveLength(2);
+    await a.sessions(2);
+    expect(a.calls()).toHaveLength(2);
+    await a.sessions(1);
+    expect(a.calls()).toHaveLength(3);
+    expect(a.calls()[2]!.user.match(/^Note: note \d+$/gm)!.sort()).toEqual(["Note: note 10", "Note: note 11", "Note: note 12"]);
+  });
+
+  it("starts a call for a correction of the rejected problem after that only in a session that no call saw", async () => {
+    const { a } = await otherCalled();
+    await a.sessions(1, { problem: BUILD, corrected: true, session: 1, question: "and now ship the list to the team" });
+    expect(a.calls()).toHaveLength(2);
+    await a.sessions(1, { problem: BUILD, corrected: true });
+    expect(a.calls()).toHaveLength(3);
+  });
+
+  it.each(["waiting", "stopped"])("knows the rejection while the judgements that its call saw are %s", async (status) => {
+    const { a, ids } = await rejected((a) => uses(a, 3, { problem: BUILD }));
+    for (const id of ids) {
+      a.db().prepare("UPDATE skill_use_judgements SET status = ? WHERE id = ?").run(status, rejudge(a, id, { status: "waiting" }));
+    }
+    await a.pass();
+    expect(a.calls()).toHaveLength(1);
+    await a.sessions(3);
+    expect(a.calls()).toHaveLength(2);
+    expect(a.calls()[1]!.user).toContain(REASON_LINE);
+  });
+
+  it.each(["the sessions of its call are deleted", "a new split retires the uses of its call"])("keeps the rejection when %s", async (how) => {
+    const { a, ids } = await rejected((a) => uses(a, 3, { problem: BUILD }));
+    for (const [i, id] of ids.entries()) {
+      const sessionId = `sess-ag${i + 1}`;
+      if (how.includes("deleted")) {
+        for (const turn of await a.store.sessionTurns("user-a", sessionId, 0, Number.MAX_SAFE_INTEGER)) a.store.deleteTurn(turn);
+      } else {
+        const { task_id } = a.db().prepare("SELECT task_id FROM skill_use_judgements WHERE id = ?").get(id) as { task_id: string };
+        storeUses(a.db(), { teamId: TEAM, userId: "user-a", sessionId }, { ids: [task_id], renamed: [] }, [], true, a.clock.now);
+      }
+    }
+    await a.pass();
+    expect(a.calls()).toHaveLength(1);
+    await a.sessions(3);
+    expect(a.calls()).toHaveLength(2);
+    expect(a.calls()[1]!.user).toContain(REASON_LINE);
+  });
+
+  it("forgets the rejection once the version of its call has another text than the present one", async () => {
+    const { a } = await rejected();
+    const old = a.config.present;
+    await a.send("1. Run `make build`.\n2. Check.");
+    for (const n of [1, 2, 3]) a.versions.set(`sess-ag${n}`, old);
+    a.config.present = skillTextSha((await a.head()).content);
+    await a.sessions(1, { corrected: true, follow: "full" });
+    expect(a.calls()).toHaveLength(2);
+    expect(a.calls()[1]!.user).not.toContain("rejection");
+  });
+
+  it("keeps the rejection when the version of its call was cleaned up and its uses are of the present text", async () => {
+    const a = await authoring({ keptVersions: 1 });
+    await suggest(a);
+    await a.reject(WHY);
+    a.clock.now += 1;
+    // Two new versions that change another file only.
+    await a.send(BODY, "user-a", "second note");
+    await a.send(BODY, "user-a", "third note");
+    // The cleanup of old versions runs behind the write.
+    await new Promise((done) => setTimeout(done, 50));
+    expect((await a.skills.core.listVersions({ skill_id: a.copy, team_id: TEAM })).items.map((v) => v.version)).not.toContain(1);
+    // A correction alone would start a call for a copy that no rejection holds.
+    await a.sessions(1, { corrected: true, follow: "full" });
+    expect(a.calls()).toHaveLength(1);
+  });
+
+  it("reads the loads of all earlier calls in one query", async () => {
+    const a = await authoring();
+    a.source.answering = (r) => reply(r, r.test ? "OK" : none);
+    for (const u of [{ problem: BUILD }, { problem: TESTS }, { problem: LINT, group: 3 }]) await a.sessions(3, u);
+    expect(a.calls()).toHaveLength(3);
+    const reads = vi.spyOn(ImproveStore.prototype, "loadsOf");
+    // One row, which looks at the three calls.
+    await a.sessions(1);
+    expect(reads).toHaveBeenCalledTimes(1);
+  });
+
+  it("starts nothing for one correction, also of another problem", async () => {
+    const { a } = await rejected();
+    await a.sessions(1, { corrected: true, follow: "full" });
+    await a.sessions(1, { problem: TESTS, corrected: true });
+    expect(a.calls()).toHaveLength(1);
+  });
+
+  it("needs 3 new sessions of the rejected problem itself", async () => {
+    const { a } = await rejected();
+    await a.use({ problem: BUILD, corrected: true });
+    await a.sessions(2, { problem: TESTS });
+    expect(a.calls()).toHaveLength(1);
+    await a.sessions(2);
+    expect(a.calls()).toHaveLength(2);
+    expect(problemsIn(a.calls()[1]!.user)).toEqual([BUILD]);
+  });
+
+  it("does not bring back an earlier rejected problem when another problem is rejected", async () => {
+    const { a } = await rejected(async (a) => {
+      await uses(a, 3, { problem: BUILD });
+      await uses(a, 3, { problem: TESTS });
+    });
+    await a.pass();
+    expect(problemsIn(a.calls()[1]!.user)).toEqual([TESTS]);
+    await a.reject(WHY);
+    a.clock.now += 1;
+    await a.pass();
+    await a.sessions(1, { problem: LINT, group: 3 });
+    expect(a.calls()).toHaveLength(2);
   });
 });
