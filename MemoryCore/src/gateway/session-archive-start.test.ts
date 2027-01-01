@@ -81,4 +81,31 @@ describe("the start with sessions in the object store", () => {
     setStore(true);
     await expect(gatewayOf().start()).resolves.toBeUndefined();
   });
+
+  it("needs no values of the store for a session that left Core when it has no object and no chat waits for it", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "session-archive-start-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    stubGatewayEnv(dir);
+    for (const name of ["CAPTURE_SESSIONS_FILE", "CAPTURE_CONVERSATIONS", "CAPTURE_CONVERSATION_EXPORT", "CAPTURE_SESSION_ARCHIVE"]) vi.stubEnv(name, "on");
+    setStore(true);
+    const gatewayOf = () => {
+      const gateway = newGateway(dir);
+      cleanups.push(() => gateway.stop());
+      return gateway;
+    };
+    const first = gatewayOf();
+    await first.start();
+    await first.stop();
+
+    // The object was deleted for its age or by the user: the text stays away, and no day says that a chat waits for it.
+    const file = (readdirSync(dir, { recursive: true }) as string[]).find((f) => path.basename(f) === "sessions.db")!;
+    const db = new DatabaseSync(path.join(dir, file));
+    db.exec(`INSERT INTO device_capture_conversations (id, user_id, team_id, tool, session_id, subagent_id, started_at, current_cursor, langfuse_cursor, delete_day)
+      VALUES (1, 'user', '', 'tool', 'session', '', 1, 3, 3, NULL)`);
+    db.close();
+
+    vi.stubEnv("CAPTURE_SESSION_ARCHIVE", "");
+    setStore(false);
+    await expect(gatewayOf().start()).resolves.toBeUndefined();
+  });
 });

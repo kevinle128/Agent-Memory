@@ -3259,12 +3259,14 @@ export class DeviceCaptureStore {
   }
 
   /**
-   * True when a session has its text in the object store, or its text left Core without a row of its object: a chat ended
-   * its schedule and the text is not back yet. Core then needs the store to start.
+   * True when a session has its text in the object store, or a chat waits for a text that left Core and has no row of its
+   * object: the chat ended its schedule, and the text is not back yet. Core then needs the store to start. A session that
+   * lost its object for its age or by a deletion has a text outside Core too, and needs no store until a chat comes.
    */
   hasArchivedSessions(): boolean {
     return this.archiveFiles.some((f) => this.db.prepare(`SELECT 1 FROM ${f}.device_capture_archived LIMIT 1`).get() !== undefined
-      || this.db.prepare(`SELECT 1 FROM ${f}.device_capture_conversations c WHERE c.langfuse_cursor > 0
+      // The day is the one of `awaitsText`: a move leaves none, and a chat that comes afterwards sets one.
+      || this.db.prepare(`SELECT 1 FROM ${f}.device_capture_conversations c WHERE c.langfuse_cursor > 0 AND c.delete_day IS NOT NULL
         AND NOT EXISTS (SELECT 1 FROM ${f}.device_capture_conversation_pieces WHERE conversation = c.id) LIMIT 1`).get() !== undefined);
   }
 
