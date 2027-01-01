@@ -10,7 +10,7 @@ import { asRecord, jsonOf, parseJson, readHttp } from "../device-capture/parse.j
 import { ownSkillText, skillBodyParts, skillBodyText, skillTextSha, type SkillLoad } from "../device-capture/skill-loads.js";
 import type { CaptureRow, StoredSkillLoad, TurnCall, TurnRecord } from "../device-capture/store.js";
 import type { SessionItem } from "../skill-suggestions/worker.js";
-import { NoLoadLine, packet, readText, type PacketMeta } from "./packet.js";
+import { NoLoadLine, packetAsync, readText, type PacketMeta } from "./packet.js";
 
 export interface UsePacketInput {
   use: StoredSkillLoad;
@@ -199,7 +199,7 @@ export async function buildUsePacket(input: UsePacketInput): Promise<UsePacket> 
 
   try {
     // A row number is unique in its stream only, so the packet names each item by its key.
-    const made = packet({ skill: use.load.name, text, items: items.map((i) => ({ ...i, id: i.key })), load: line, partial: use.load.partial });
+    const made = await packetAsync({ skill: use.load.name, text, items: items.map((i) => ({ ...i, id: i.key })), load: line, partial: use.load.partial });
     return { state: "packet", ...made, loadOfBody };
   } catch (e) {
     if (e instanceof NoLoadLine) return NO_LINE;

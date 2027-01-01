@@ -1,10 +1,11 @@
+import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { TimelineItem } from "../device-capture/timeline.js";
 import { historyLines, renderHistory } from "../skill-suggestions/split.js";
 import type { SessionItem } from "../skill-suggestions/worker.js";
-import { packet } from "./packet.js";
+import { packet, packetAsync } from "./packet.js";
 import { parseAnswer } from "./parse.js";
 import { ACTIVE_PROMPT } from "./prompt.js";
 
@@ -20,6 +21,12 @@ describe("the packet of a use", () => {
     expect(`${JSON.stringify({ id, ...meta }, null, 2)}\n`).toBe(read(name, "packet.meta.json"));
   });
 
+  it.each(names)("has the same bytes when built in small steps for %s", async (name) => {
+    const { id, ...use } = JSON.parse(read(name, "input.json"));
+    await expect(packetAsync(use, () => 51)).resolves.toEqual(packet(use));
+    expect(id).toBeTypeOf("string");
+  });
+
   it("has the fixtures of all cases", () => {
     expect(names).toHaveLength(10);
   });
@@ -27,6 +34,11 @@ describe("the packet of a use", () => {
   it("refuses a use whose load has no history line", () => {
     const { id: _, ...use } = JSON.parse(read("short-task.release-notes", "input.json"));
     expect(() => packet({ ...use, load: "s99.0" })).toThrow("the load of a skill has no history line");
+  });
+
+  it("refuses a small-step use whose load has no history line", async () => {
+    const { id: _, ...use } = JSON.parse(read("short-task.release-notes", "input.json"));
+    await expect(packetAsync({ ...use, load: "s99.0" }, () => 51)).rejects.toThrow("the load of a skill has no history line");
   });
 });
 
@@ -66,6 +78,59 @@ const blocks = (text: string, tag: "full_text" | "file_text") =>
   Object.fromEntries([...text.matchAll(new RegExp(`^<${tag} of="(t\\d+)">\n([\\s\\S]*?)\n</${tag}>$`, "gm"))].map((m) => [m[1]!, m[2]!]));
 const reports = (text: string) => Object.values(blocks(text, "full_text"));
 const briefs = (text: string) => Object.values(blocks(text, "file_text"));
+const repeated = (word: string, length: number) => (word + " ").repeat(Math.ceil(length / (word.length + 1))).slice(0, length);
+
+describe("small-step packet preparation", () => {
+  const base = { skill: "tidy", text: "1. sort", items: [user(1, "Tidy the notes."), loadItem], load: "s2.0" };
+  const pauses = async (use: Parameters<typeof packetAsync>[0]) => {
+    const immediate = vi.spyOn(globalThis, "setImmediate");
+    let now = 0;
+    try {
+      await packetAsync(use, () => (now += 51));
+      return immediate.mock.calls.length;
+    } finally {
+      immediate.mockRestore();
+    }
+  };
+
+  it("pauses after every masked item and line", async () => {
+    expect(await pauses(base)).toBeGreaterThanOrEqual(18);
+  });
+
+  it("pauses after every rendered row", async () => {
+    expect(await pauses({ ...base, items: [...base.items, say(3, "Done.")] })).toBeGreaterThanOrEqual(22);
+  });
+
+  it("pauses after every long text", async () => {
+    expect(await pauses({ ...base, items: [...base.items, tool(3, "Write", { file_path: "/w/report.md", content: "Done." })] })).toBeGreaterThanOrEqual(23);
+  });
+
+  it("pauses after each item of each named brief path", async () => {
+    const request = user(1, "Read /w/brief.md and tidy the notes.");
+    const call = tool(3, "Bash", { command: "cat /w/brief.md" }, { result: "Sort by date." });
+    expect(await pauses({ ...base, items: [request, loadItem, call] })).toBeGreaterThanOrEqual(30);
+  });
+
+  it("pauses after each printed document of a named path call", async () => {
+    const request = user(1, "Read /w/a.md and tidy the notes.");
+    const call = tool(3, "Bash", { command: "cat /w/a.md /w/other.md" }, { result: "Sort by date." });
+    expect(await pauses({ ...base, items: [request, loadItem, call] })).toBeGreaterThanOrEqual(33);
+  });
+
+  it("pauses through every history cut round", async () => {
+    const content = "c ".repeat(15_000);
+    const reports = Array.from({ length: 97 }, (_, i) => tool(3 + i, "Write", { file_path: `/w/report-${i}.md`, content }));
+    expect(await pauses({ ...base, items: [...base.items, ...reports] })).toBeGreaterThanOrEqual(442);
+  });
+
+  it("pauses between later history size checks", async () => {
+    const request = user(1, "Read /w/brief.md and tidy the notes.");
+    const filler = Array.from({ length: 300 }, (_, i) => say(10 + i, "word ".repeat(300)));
+    const brief = tool(3, "Bash", { command: "cat /w/brief.md" }, { result: "Sort by date." });
+    const report = tool(5, "Write", { file_path: "/w/report.md", content: "Sorted." });
+    expect(await pauses({ ...base, items: [request, loadItem, brief, ...filler, report] })).toBeGreaterThanOrEqual(1837);
+  });
+});
 
 describe("a report of the agent", () => {
   it.each([
@@ -324,6 +389,15 @@ describe("a long text", () => {
     expect(text).toMatch(/<full_text of="t\d+">…\(\+3001\d\)<\/full_text>/);
     expect(text).not.toContain("report 0 c c");
     expect(meta.lines.t99).toBe("s99.0");
+  });
+
+  it("keeps the old cut when counted size fits but history stays crowded", () => {
+    const request = user(1, `Tidy notes ${repeated("request", 114)}`);
+    const items = Array.from({ length: 72 }, (_, i) => tool(3 + i, "Write", { file_path: `/w/r${i}.md`, content: repeated("r", 1162) }));
+    items.push(...Array.from({ length: 7 }, (_, i) => tool(75 + i, "Bash", { command: `cat /w/b${i}.md` }, { result: repeated("b", 470) })));
+    const out = made(items, { request }).text;
+    expect(out).toHaveLength(71_573);
+    expect(createHash("sha256").update(out).digest("hex")).toBe("5427ebeaa508335b072403bcb29679611e86717563547d6398048aea8223843a");
   });
 
   it("keeps the request, the load, the brief and the reports of a packet over the limit, and shows the gap", () => {

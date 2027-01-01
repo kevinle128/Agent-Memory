@@ -4,7 +4,7 @@ import type { ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { LangfuseConnection } from "../device-capture/langfuse-client.js";
 import { turnSpans } from "../device-capture/langfuse-trace.js";
 import { DeviceCaptureService, type CaptureRow, type CaptureTurnMark } from "../device-capture/service.js";
@@ -214,6 +214,23 @@ describe("the packet of a use has the bytes of the benchmark", () => {
     // Evidence that cites a body leads back to the key of its load.
     expect(Object.keys(p.loadOfBody)).toEqual(expect.arrayContaining(p.meta.bodies));
     for (const key of Object.values(p.loadOfBody)) expect(c.loads.map((l) => `${c.stream}/${l.load.itemKey}`)).toContain(key);
+  });
+
+  it("gives other Core work a turn while building the packet", async () => {
+    const calls = [skillCall("c1", "notes")];
+    const c = await capture([
+      exchange([say("go")], calls),
+      exchange([result("c1"), say(bodyText("notes", "- one"))], [say("done")], calls),
+    ]);
+    const immediate = vi.spyOn(globalThis, "setImmediate");
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => 51);
+    try {
+      expect((await build(c, c.loads[0]!)).state).toBe("packet");
+      expect(immediate).toHaveBeenCalled();
+    } finally {
+      clock.mockRestore();
+      immediate.mockRestore();
+    }
   });
 
   it.each(uses)("from Langfuse after the rows are gone: %s, %s", async (name, skill) => {
