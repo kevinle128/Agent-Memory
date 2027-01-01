@@ -30,6 +30,7 @@ export async function readSkillSuggestions(
 ): Promise<SessionSkillSuggestions> {
   // Read tasks first because a split stored during the turn wait could have lines this page did not read.
   const tasks = store.tasks(teamId, userId, sessionId);
+  const earlierState = store.runState(userId, sessionId, teamId);
   const turns = (await capture.sessionTurns(userId, sessionId, 0, Number.MAX_SAFE_INTEGER)).filter((turn) => turn.teamId === teamId);
   // The place of each item in the history of this team, numbered as the split read it.
   const places = new Map<string, number>();
@@ -44,7 +45,7 @@ export async function readSkillSuggestions(
       const [found] = await itemsByTeam(capture, turns, () => false, since, async () => own);
       (await historyLinesAsync(found?.items ?? [])).forEach((line, i) => places.set(line.item.key, i + 1));
     }
-    const state = store.runState(userId, sessionId, teamId)!;
+    const state = earlierState ?? store.runState(userId, sessionId, teamId)!;
     // A team learns from the state of the session only what concerns its own turns.
     if (!turns.some((t) => countsFor(own.wasOn, since, t.endedAt))) run = { status: "skipped", reason: "team_off", covered: false };
     // Such a row waits only for a team that is off: the turns of this team are all read.
