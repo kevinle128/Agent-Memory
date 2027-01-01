@@ -56,7 +56,7 @@ describe("the tasks of a session", () => {
     h.store.sessionTurns = async (...args) => {
       await new Promise<void>((resolve) => setImmediate(resolve));
       const turn = (await original(...args))[0]!;
-      const item = h.store.itemsOf(turn)[0]!.key;
+      const item = h.store.itemsOf(turn)[0]!.id;
       h.store.connection().prepare(`INSERT INTO skill_suggestion_tasks
         (task_id, team_id, user_id, session_id, root_session, label, item_ranges, status, work_kind, model_calls)
         VALUES (?, ?, ?, ?, ?, ?, ?, 'done', ?, 1)`).run(
@@ -96,6 +96,95 @@ describe("the tasks of a session", () => {
     } finally {
       clock.mockRestore();
     }
+  });
+
+  it("keeps the earlier run state when a split ends while turns are read", async () => {
+    const h = running();
+    h.p.team = async () => { throw new Error("switch unavailable"); };
+    await h.turns([[JOB, 10]]);
+    await h.due();
+
+    const original = h.store.sessionTurns.bind(h.store);
+    let entered!: () => void;
+    const enteredRead = new Promise<void>((resolve) => { entered = resolve; });
+    let release!: () => void;
+    const releaseRead = new Promise<void>((resolve) => { release = resolve; });
+    let first = true;
+    h.store.sessionTurns = async (...args) => {
+      if (first) {
+        first = false;
+        entered();
+        await releaseRead;
+      }
+      return original(...args);
+    };
+    h.p.team = async () => ({ on: true, wasOn: () => true });
+    const pending = read(h);
+    await enteredRead;
+    const update = h.due();
+    await update;
+    release();
+
+    const found = await pending;
+    expect(found.tasks).toEqual([]);
+    expect(found.run).toMatchObject({ status: "waiting", covered: false });
+    expect((await read(h)).tasks.map((task) => task.label)).toEqual([JOB]);
+    expect((await read(h)).run).toMatchObject({ status: "done", covered: true });
+  });
+
+  it("keeps the earlier run state when a split ends while the team is read", async () => {
+    const h = running();
+    h.p.team = async () => { throw new Error("switch unavailable"); };
+    await h.turns([[JOB, 10]]);
+    await h.due();
+
+    let entered!: () => void;
+    const enteredRead = new Promise<void>((resolve) => { entered = resolve; });
+    let release!: () => void;
+    const releaseRead = new Promise<void>((resolve) => { release = resolve; });
+    let first = true;
+    h.p.team = async () => {
+      if (first) {
+        first = false;
+        entered();
+        await releaseRead;
+      }
+      return { on: true, wasOn: () => true };
+    };
+    const pending = read(h);
+    await enteredRead;
+    const update = h.due();
+    await update;
+    release();
+
+    const found = await pending;
+    expect(found.tasks).toEqual([]);
+    expect(found.run).toMatchObject({ status: "waiting", covered: false });
+    expect((await read(h)).tasks.map((task) => task.label)).toEqual([JOB]);
+    expect((await read(h)).run).toMatchObject({ status: "done", covered: true });
+  });
+
+  it("falls back when a session starts while its turns are read", async () => {
+    const h = running();
+    const original = h.store.sessionTurns.bind(h.store);
+    let entered!: () => void;
+    const enteredRead = new Promise<void>((resolve) => { entered = resolve; });
+    let release!: () => void;
+    const releaseRead = new Promise<void>((resolve) => { release = resolve; });
+    let first = true;
+    h.store.sessionTurns = async (...args) => {
+      if (first) {
+        first = false;
+        entered();
+        await releaseRead;
+      }
+      return original(...args);
+    };
+    const pending = read(h);
+    await enteredRead;
+    await h.turns([[JOB, 10]]);
+    release();
+    await expect(pending).resolves.toBeDefined();
   });
 
   it("come with their seven steps, their scores, their places and the group as it is now", async () => {
