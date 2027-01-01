@@ -21,12 +21,16 @@ import { asRecord, codexAuxiliary, framesLast, jsonOf, parseJson, pathOf, readHt
 import { copiedBytes, unpackRow } from "./row-pack.js";
 import { YIELD_BYTES } from "./row-pieces.js";
 import { findSkillLoads } from "./skill-loads.js";
+import type { ObjectStore } from "./s3-client.js";
+import { dayOf, SessionArchive } from "./session-archive.js";
 import { buildTimeline, claudeCall, fillPendingFromNextTurn, GENERATE, isCompressedFrame, socketMessages, type TimelineItem } from "./timeline.js";
 import type { LangfuseSender } from "./langfuse-export.js";
 import type { IdentityResult, TaskClaim } from "./identity.js";
 import type { Provisioner } from "./default-agent.js";
 import { readScope, viewerScope, type ReadAccessDeps, type ReadScope, type Viewer, type ViewerDeps, type ViewerScope } from "./read-access.js";
 import { DEFAULT_TASK_SENTINEL } from "../metadata/types.js";
+import { rowMatchesIsolation } from "../core/store/isolation.js";
+import type { IsolationFilter, L0QueryRow, MaybePromise } from "../core/store/types.js";
 import { CopyPending, DeviceCaptureStore, type TurnKey, type ConversationKey, type KeptConversations, type ListedRow, GitBlobMissing, RowsGone, LANGFUSE_MAX_TRIES, mapGitBlobs, type CaptureRow, type CaptureTurnMark, type GapRecord, type GitBlob, type GitBlobChunk, type GitBlobRef, type GitMark, type LostMark, type PartsRef, type StreamRef, type TurnRecord, type SessionSummary, type TurnPosition } from "./store.js";
 
 export type { CaptureRow, CaptureTurnMark, LostMark, PartsRef } from "./store.js";
@@ -131,6 +135,8 @@ export interface DeviceCaptureDeps {
   langfuseTeams?(): Promise<{ teamId: string; sender: LangfuseSender; connection?: LangfuseConnection }[]>;
   /** Holds the pieces that arrive ahead of a hole. Without it they wait in this process only. */
   buffer?: CaptureBuffer;
+  /** The object store of quiet sessions. Given whenever its values are set, also with both settings off, so that what is there can be read. */
+  archive?: { objects: ObjectStore; prefix: string; move: boolean; expiry: boolean };
 }
 
 /** What a team keeps from pass to pass: until when its Langfuse is not asked, the kind of its next pass, and the turns that go up alone. */
@@ -395,10 +401,7 @@ function codexCall(headers: Record<string, string>, body: Record<string, unknown
 }
 
 /** The day, as YYYYMMDD in Saigon, a week after `t`: from then on the text of a session that stayed quiet may go. */
-function deleteDay(t: number): number {
-  const d = new Date(t + 7 * 3_600_000 + 7 * DAY_MS);
-  return d.getUTCFullYear() * 10_000 + (d.getUTCMonth() + 1) * 100 + d.getUTCDate();
-}
+const deleteDay = (t: number): number => dayOf(t + 7 * DAY_MS);
 
 /** Calls of one pass of the conversation step: added as ranges, kept whole in the conversation, or left as they are. */
 interface ConversationCounts {
@@ -513,6 +516,7 @@ export class DeviceCaptureService {
   private readonly langfuseState = new Map<string, LangfuseTeamState>();
   /** Set while the chats of the conversations go to Langfuse in their own form. */
   private readonly conversations: ConversationExport | undefined;
+  private readonly archive: SessionArchive | undefined;
   /** The drain that runs now, and whether it is asked for again while it runs. */
   private drainRun: Promise<void> | undefined;
   private drainAgain = false;
@@ -537,6 +541,20 @@ export class DeviceCaptureService {
         locked: (key, fn) => this.locked(conversationLock(key), fn),
         exchanges: (turn, calls, kept) => this.exchangesWithCalls(turn, calls, kept),
         wake: () => void this.exportPass().catch(() => undefined),
+        stopped: () => this.stopped,
+      });
+    }
+    if (d.archive) {
+      this.archive = new SessionArchive({
+        ...d.archive,
+        store: d.store,
+        now: d.now,
+        log: d.log,
+        connection: async (teamId) => (await d.langfuseTeams?.())?.find((t) => t.teamId === teamId)?.connection,
+        locked: (key, fn) => this.locked(conversationLock(key), fn),
+        wake: () => this.requestDrain(),
+        sends: this.conversations !== undefined,
+        expiry: d.archive.expiry,
         stopped: () => this.stopped,
       });
     }
@@ -1378,7 +1396,7 @@ export class DeviceCaptureService {
   }
 
   /** Each request row of a turn that is a call of a chat and has no number yet, in the order of the rows. */
-  private async addTurnCalls(turn: TurnRecord, counts: ConversationCounts): Promise<boolean> {
+  private async addTurnCalls(turn: TurnRecord, counts: ConversationCounts): Promise<boolean | string> {
     const { store, log } = this.d;
     const traceId = turnTraceId(turn);
     const open: OpenConversations = new Map();
@@ -1408,7 +1426,8 @@ export class DeviceCaptureService {
       }
       // The turn waits and goes on after the next start.
       if (this.stopped) return false;
-      await this.addCall(turn, traceId, row, call, open, counts);
+      const added = await this.addCall(turn, traceId, row, call, open, counts);
+      if (added !== true) return added;
       await pause();
     }
     store.clearDue(turn);
@@ -1484,13 +1503,24 @@ export class DeviceCaptureService {
     return out;
   }
 
-  private async addCall(turn: TurnRecord, traceId: string, row: CaptureRow, call: ChatCall, open: OpenConversations, counts: ConversationCounts): Promise<void> {
+  /**
+   * Not true when the call waits: the text of its session left Core, and nothing is cut against an empty one. False while
+   * the text comes back; why it cannot come back otherwise.
+   */
+  private async addCall(turn: TurnRecord, traceId: string, row: CaptureRow, call: ChatCall, open: OpenConversations, counts: ConversationCounts): Promise<boolean | string> {
     const { store } = this.d;
     const raw = Buffer.from(row.raw ?? "", "base64");
     const key: ConversationKey = { userId: turn.userId, teamId: turn.teamId ?? "", tool: turn.tool, sessionId: call.sessionId, subagentId: call.subagentId };
     const name = conversationLock(key);
-    await this.locked(name, async () => {
+    return this.locked(name, async () => {
       while (!store.keepCall(traceId, turn.deviceId, turn.streamId, row.seq)) {
+        const away = store.endSchedule(key, deleteDay(this.d.now()));
+        if (away !== undefined) {
+          if (!this.archive) return "the text of the session is not in Core and no object store is configured";
+          // The turn keeps waiting, and asks again at each pass until the text is back.
+          this.archive.comeBack(away);
+          return false;
+        }
         const cursor = store.conversationCursor(key);
         let held = open.get(name);
         if (held?.cursor !== cursor) held = { cursor, conversation: await Conversation.open(await store.conversationText(key, cursor)) };
@@ -1504,7 +1534,7 @@ export class DeviceCaptureService {
         const json = ranges && provenRanges(c.text, ranges, call.text);
         if (!ranges || !json) {
           counts.left += 1;
-          return;
+          return true;
         }
         const added = c.text.subarray(at);
         const head = raw.subarray(0, Math.max(raw.length - call.text.length, 0));
@@ -1530,8 +1560,9 @@ export class DeviceCaptureService {
         open.set(name, { cursor: cursor + 1, conversation: c });
         counts.added += 1;
         if (json !== JSON.stringify(ranges)) counts.whole += 1;
-        return;
+        break;
       }
+      return true;
     });
   }
 
@@ -1582,6 +1613,13 @@ export class DeviceCaptureService {
   /** Builds and stores one turn's timeline. Returns the count of exchanges it could not read. */
   private async buildTimelineOf(turn: TurnRecord): Promise<number> {
     const { store, log } = this.d;
+    // A build from what is left of a turn would replace its items, and its L0, with less.
+    const keep = async () => {
+      await this.moveTurn(turn);
+      store.setTimelineDone(turn);
+      return 0;
+    };
+    if (store.leftCore(turn)) return keep();
     let rows: CaptureRow[];
     try {
       rows = await this.rowsForTurn(turn);
@@ -1590,6 +1628,8 @@ export class DeviceCaptureService {
       log.warn(`device-capture: rows of a turn are unreadable device=${turn.deviceId} stream=${turn.streamId} turn=${turn.turnId}: ${(e as Error).name}`);
       const item: TimelineItem = { id: "s0.0", type: "error", ts: turn.endedAt, status: "unreadable", text: "unreadable request" };
       await this.moveTurn(turn);
+      // Asked again with nothing awaited before the store: a move can end while the rows are read.
+      if (store.leftCore(turn)) return keep();
       store.setTimeline(turn, [item]);
       return 1;
     }
@@ -1606,6 +1646,7 @@ export class DeviceCaptureService {
     const rewritten = before && filled ? { turn: before, items: filled, ...findSkillLoads("agy", filled) } : undefined;
     await this.moveTurn(turn);
     if (before && filled) await this.moveTurn(before);
+    if (store.leftCore(turn)) return keep();
     const notStored = store.setTimeline(turn, [...built.items, ...this.gapItems(turn, rows)], rewritten, built.loads);
     const loadFailure = notStored ?? built.loadError ?? rewritten?.loadError;
     if (loadFailure) log.warn(`device-capture: skill loads of a turn were not stored device=${turn.deviceId} stream=${turn.streamId} turn=${turn.turnId}: ${loadFailure}`);
@@ -1948,6 +1989,12 @@ export class DeviceCaptureService {
       const entry: BatchTurn = { turn, parts: 0 };
       // The export of the turn starts again from its first exchange when one of its listed rows is gone while the turn is not.
       for (;;) {
+        // Of a turn with a call that left Core, less than Langfuse holds would take the place of it.
+        if (store.leftCore(turn)) {
+          await this.moveTurn(turn);
+          store.setLangfuseDone(turn);
+          break;
+        }
         // True while the next span is read from the rows and built.
         let building = true;
         try {
@@ -1965,6 +2012,7 @@ export class DeviceCaptureService {
           if (!building) throw e;
           // The spans of the turn that did not go up leave the body.
           packer.drop(entry);
+          if (store.leftCore(turn)) continue;
           if (e instanceof RowsGone) {
             // Deleted: no mark. Moved or an earlier turn's rows deleted: listed again. A second send names the same spans.
             if (!store.turnOfKey(turn)) break;
@@ -2152,7 +2200,45 @@ export class DeviceCaptureService {
       ok = false;
     }
     if (parts > 0) this.d.log.info(`device-capture: dropped ${parts} staged parts that no batch used`);
+    await this.archive?.run().catch((error) => this.d.log.warn(`device-capture: the archive of quiet sessions failed (${(error as Error).name}); it runs again at the next step`));
     return { parts, ok };
+  }
+
+  /**
+   * A user deletes sessions, named by their turn marks: the object of each conversation that left Core and whose turns are
+   * all of them goes at once. Called before their messages go, which say the agent and the task of a turn.
+   */
+  async deleteSessionObjects(sessionIds: string[], scope: IsolationFilter | undefined, messages: (sessionId: string) => MaybePromise<L0QueryRow[]>): Promise<void> {
+    const { store, log } = this.d;
+    if (!this.archive) return;
+    // With the sessions file off, the rows of the moved sessions are in a file that is only read: nothing can be noted.
+    if (!store.keepsArchive && store.hasArchivedSessions()) {
+      log.warn("device-capture: a deletion does not remove the objects of moved sessions: the sessions file is off");
+      return;
+    }
+    const found = store.movedConversationsOfSessions(sessionIds, { userId: scope?.userId, teamId: scope?.teamId });
+    if (found.length === 0) return;
+    const rows = new Map<string, L0QueryRow>();
+    for (const sessionId of sessionIds) {
+      for (const r of await messages(sessionId)) rows.set(r.record_id, r);
+      // A store in this process reads without a break.
+      await pause();
+    }
+    for (const { id, key, turns } of found) {
+      let belongs = false;
+      const stays = turns.some((turn) => {
+        // A call whose turn is not found could be of another session.
+        if (!turn || !sessionIds.includes(turn.sessionId) || (scope?.userId !== undefined && turn.userId !== scope.userId) || (scope?.teamId !== undefined && (turn.teamId ?? "") !== scope.teamId)) return true;
+        // A turn without a message in the store does not say whose it is.
+        const said = store.l0IdsOfTurn(turn).flatMap((l0) => rows.get(l0) ?? []);
+        belongs ||= said.length > 0;
+        return said.some((r) => !rowMatchesIsolation(r, scope));
+      });
+      if (stays) continue;
+      if (belongs) this.archive.userDeletes(id, key);
+      else log.info(`device-capture: a deletion leaves the object of conversation=${id}: no message says whose it is`);
+      await pause();
+    }
   }
 
   /** The staged-part cleanup once at start and then every `everyMs` (a day); also finishes L0 that waited for an identity. */
@@ -2174,7 +2260,7 @@ export class DeviceCaptureService {
     this.timer = undefined;
     if (this.tickTimer) clearInterval(this.tickTimer);
     this.tickTimer = undefined;
-    await Promise.allSettled([this.drainRun, this.langfuseRun, ...this.locks.values()]);
+    await Promise.allSettled([this.drainRun, this.langfuseRun, this.archive?.idle(), ...this.locks.values()]);
     await this.buffer.close().catch(() => undefined);
   }
 }

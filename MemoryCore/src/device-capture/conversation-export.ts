@@ -6,6 +6,7 @@
 
 import { promisify } from "node:util";
 import { gunzip } from "node:zlib";
+import { conversationProof } from "./conversation-proof.js";
 import { askRecords, type LangfuseConnection, type LangfuseRecord } from "./langfuse-client.js";
 import type { LangfuseSender } from "./langfuse-export.js";
 import {
@@ -282,8 +283,20 @@ export class ConversationExport {
     // Not after a proof was lost while the rows were read: what was read can be the answer of before.
     if (store.lostProofs(id) === unproved) store.setAnswers(id, answers);
     const conversation = await conversationSpan({
-      traceId: trace, userId: v.key.userId, sessionId: v.key.sessionId, text, answer: last?.answer, cursor: v.n, startedAt: v.startedAt, endedAt: last?.endedAt ?? v.startedAt,
+      traceId: trace, userId: v.key.userId, sessionId: v.key.sessionId, text, answer: last?.answer, cursor: v.n, proof: await this.proof(id, v.n, text, answers), startedAt: v.startedAt, endedAt: last?.endedAt ?? v.startedAt,
     });
     return { n: v.n, spans, conversation, unproved };
+  }
+
+  /** The hash over all that Langfuse holds of the conversation once this version is there; none while an answer is unknown. */
+  private async proof(id: number, n: number, text: Buffer, answers: { n: number; sha256: string }[]): Promise<string | undefined> {
+    const sent = new Map(answers.map((a) => [a.n, a.sha256]));
+    const calls = [];
+    for (const c of this.d.store.provedCalls(id, n)) {
+      const answerSha256 = sent.get(c.n) ?? c.answerSha256;
+      if (!answerSha256) return undefined;
+      calls.push({ n: c.n, ranges: (await gunzipAsync(c.ranges)).toString("utf8"), sha256: c.sha256, answerSha256 });
+    }
+    return conversationProof(text, calls);
   }
 }

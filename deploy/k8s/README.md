@@ -113,9 +113,10 @@ Core keeps the captured sessions in SQLite files in the metadata folder of the i
 - `sessions.db`: make the copy at any time. Core continues to write. The `-wal` file holds all that Core writes during the copy, so the volume needs free space for it too. Core uses that space again, but the file does not become smaller while Core runs.
 - `metadata.history.db` while `CAPTURE_SESSIONS_FILE` is `on`: make the copy at any time after Core has started, because Core then only reads this file. During a start, Core can write to it one time: it rolls back a write that a crash cut off (`metadata.history.db-journal`).
 - `metadata.history.db` while the switch is `off`: stop Core before the copy. The copy holds a lock that blocks the writes of Core. While a write waits, Core answers no request, and after 5 seconds the write fails.
+- After a session moved to the object store, its text is not in these files (see "Move quiet sessions to an object store").
 - Do not copy `sessions.db` or `metadata.history.db` with `cp` while Core runs. `sessions.db` is in WAL mode, so a part of its data is in the `-wal` file beside it. `metadata.history.db` keeps its rollback journal, so a copy that is made during a write can be torn.
 
-`CAPTURE_SESSIONS_FILE` is `on` in `memory-core.yaml`. To go back, set it to `off`; Core then writes to `metadata.history.db` again and still reads `sessions.db`. After it was `on`, do not run a Core image older than `4f0cc42`: it does not know `sessions.db`.
+`CAPTURE_SESSIONS_FILE` is `on` in `memory-core.yaml`. To go back, set it to `off`; Core then writes to `metadata.history.db` again and still reads `sessions.db`. After it was `on`, do not run a Core image older than `4f0cc42`: it does not know `sessions.db`. While sessions have their text in an object store, keep it `on`: with it `off`, a user who deletes such a session does not remove its object.
 
 ## Large requests are stored in pieces
 
@@ -159,6 +160,37 @@ To turn it off: set it to `off`. At the next start, the turns that Langfuse is n
 
 - Before you turn `CAPTURE_SESSIONS_FILE` off, start Core once with only this switch off. Core cannot change the turns of `sessions.db` when the sessions file is off.
 - Before an upgrade of Langfuse, send one conversation three times and check that one record with the newest text remains. The update of a record depends on the table type of Langfuse.
+
+### Move quiet sessions to an object store
+
+`CAPTURE_SESSION_ARCHIVE` of Core: `on` moves the text of a session that got no new call for 7 days out of `sessions.db`, into one compressed object in an S3 store. When the chat of such a session goes on, Core brings the text back and the chat continues where it was. `off` (the default) moves nothing. It needs `CAPTURE_CONVERSATION_EXPORT=on`. It is not set in `memory-core.yaml`.
+
+`CAPTURE_ARCHIVE_EXPIRY` of Core: `on` deletes an object 30 days after its move. The record in Langfuse stays. `off` (the default) deletes no object for its age. It needs `CAPTURE_SESSION_ARCHIVE=on`.
+
+The store: `CAPTURE_ARCHIVE_ENDPOINT`, `_REGION`, `_BUCKET`, `_PREFIX`, `_ACCESS_KEY` and `_SECRET_KEY`. Core needs all six to turn the move on, and also with both switches off while a session has its text in the store. Without them it does not start.
+
+Before you turn the move on:
+
+1. Give each Core its own area (`CAPTURE_ARCHIVE_PREFIX`). Do not start a Core on a copy of the data of another Core with the area of that Core: it deletes objects there.
+2. The bucket has no deletion rule, and its versioning is off. A rule deletes by the age of the object and does not know what Core still needs. With versioning on, a deletion only hides the object.
+3. No retention rule in Langfuse is shorter than the time that Core and the store keep a session. Core cannot tell a record that a rule removed from a record that was lost.
+
+Before you turn `CAPTURE_ARCHIVE_EXPIRY` on, compare moved sessions of real users with their records in Langfuse.
+
+What it does:
+
+- Core does this work at its start and then once a day. A session moves only when Langfuse answers with the same text and every call.
+- Turns, their timeline items, messages and memories stay in Core. The text and the recorded requests of the session go into the object.
+- A chat that goes on gets the text back from the store. When the object is gone, it gets the text from Langfuse, without the recorded requests. While neither gives it, the new request waits. No chat starts again from zero.
+- Before Core deletes an object for its age, it compares the session with Langfuse. When Langfuse does not have the session as it was sent, the session comes back to Core, Core sends it again, and it moves again. This needs the move and the export of conversations on, and every recorded request of the session. When Core cannot do this, the object stays, and the log has a line each day.
+- When a user deletes a session, its object is deleted at once. When the store does not answer, the next daily run does it, also with `CAPTURE_ARCHIVE_EXPIRY=off`. Core tells from the stored messages whose a session is: the object of a session without any stored message stays until its days are over.
+
+Limits:
+
+- The export of the captured sessions (`export` of a device login) gives the turns of a moved session without the recorded requests and replies that went into the object. A session that came back from Langfuse has lost them for good.
+- `sessions.db` does not become smaller. It uses the free space again.
+- A session of about 5,000 calls or more can hold Core for about 0.3 s when it moves.
+- After a session moved, do not run a Core image that was built before the archive: it does not know that the text is in the store. Turn the switches `off` instead and keep the six values.
 
 ## Deploy path
 

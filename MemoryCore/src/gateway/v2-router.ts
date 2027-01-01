@@ -20,7 +20,7 @@ import { PROJECT_DIR, projectPersonaKey, projectSceneFilenamePrefix } from "../c
 import { createProjectScopedStorage } from "../core/storage/project-scoped-storage.js";
 import type http from "node:http";
 import { classifyError } from "./error-handler.js";
-import type { IMemoryStore, L0Record, ProfileSyncRecord } from "../core/store/types.js";
+import type { IMemoryStore, IsolationFilter, L0QueryRow, L0Record, MaybePromise, ProfileSyncRecord } from "../core/store/types.js";
 import { hasClientEmbedding, type EmbeddingService } from "../core/store/embedding.js";
 import { createScopedStorageAdapter, scopeProfileStorageView, type StorageAdapter } from "../core/storage/adapter.js";
 import { StoragePaths } from "../core/storage/types.js";
@@ -238,6 +238,8 @@ export interface V2RouterDeps {
   logger: Logger;
   /** A list of stages to keep is set, so a deletion makes its mark even before the first record. */
   keepsModelCalls?: boolean;
+  /** Removes what the object store holds of recorded sessions. Set when this node records sessions. */
+  deleteSessionObjects?: (sessionIds: string[], scope: IsolationFilter | undefined, messages: (sessionId: string) => MaybePromise<L0QueryRow[]>) => Promise<void>;
 
   /**
    * Deploy mode of the gateway. Controls behaviors that diverge between
@@ -1103,6 +1105,12 @@ async function handleConversationDelete(body: unknown, auth: V2AuthContext, requ
     await store.deleteModelCalls?.("session", session_ids, {
       userId: named ? iso?.userId : undefined, teamId: iso?.teamId, create: deps.keepsModelCalls === true,
     });
+  }
+
+  // Before the messages: they say whose a recorded turn is. The answer of this route does not depend on the object store.
+  if (session_ids.length > 0) {
+    await deps.deleteSessionObjects?.(session_ids, scope, (sessionId) => store.queryL0ForL1(sessionId, undefined, 100_000))
+      .catch((e) => deps.logger.warn(`[v2] the objects of the deleted sessions were not removed: ${(e as Error).message}`));
   }
 
   for (const id of message_ids) {

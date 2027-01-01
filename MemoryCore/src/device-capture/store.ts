@@ -19,6 +19,7 @@ import { turnTraceId } from "./langfuse-trace.js";
 import { isConversationRow, openConversationRow, packConversationRow, readConversationRow, type ConversationRow, type Range as CallRange, type StoredRequest } from "./conversation.js";
 import { buildProjectIdentity } from "./project-identity.js";
 import { READ_ALL, type ReadScope, type ViewerScope } from "./read-access.js";
+import type { ArchivedPiece, ArchivedRow } from "./archive-object.js";
 import { openRow, packSessionRow } from "./row-form.js";
 import { gzipPiece, isPieced, openPieces, packPieces, piecesOf, readPieces, type PiecedBody, type ReadBody } from "./row-pieces.js";
 import type { RowPack } from "./row-pack.js";
@@ -256,6 +257,8 @@ export interface CaptureStoreOptions {
    * turn. It needs `conversations`.
    */
   conversationExport?: boolean;
+  /** The text of a quiet session can move to an object store. It adds one table; off, the table is not made. It needs `conversations`. */
+  sessionArchive?: boolean;
   /** Gets one line with the time of each step of `init`. */
   log?: { info(message: string): void };
 }
@@ -372,6 +375,10 @@ const READ_STEP_BYTES = 4 * 1024 * 1024;
 const UNPACK_ROWS = 64;
 /** A step also yields after this time so other requests can run on a busy event loop. */
 const READ_STEP_MS = 50;
+/** How long one step of the raw rows of a session that moves or comes back holds the event loop. */
+const ROW_STEP_MS = 50;
+/** A step of rows that come back ends at this many bytes too, since its commit takes longer the more it writes. */
+const PUT_BACK_STEP_BYTES = 1 << 20;
 /** The size of a gzip body unpacked, from its last four bytes. */
 const unpackedSize = (gz: Uint8Array) => new DataView(gz.buffer, gz.byteOffset, gz.byteLength).getUint32(gz.byteLength - 4, true);
 
@@ -384,10 +391,51 @@ export interface ListedRow {
   kind: string;
 }
 
+/** A quiet conversation that may move, as it was read; the transaction of the move checks it again. */
+export interface MoveCandidate {
+  id: number;
+  key: ConversationKey;
+  day: number;
+  cursor: number;
+  /** How often the conversation had lost a proof. */
+  lostProofs: number;
+  calls: NumberedCall[];
+}
+
+/** One call of a conversation: its number, its request row, and the trace that Langfuse holds its record under. */
+export interface NumberedCall {
+  n: number;
+  seq: number;
+  deviceId: string;
+  streamId: string;
+  traceId: string;
+}
+
+export interface RowRef {
+  deviceId: string;
+  streamId: string;
+  seq: number;
+}
+
+/** The rows of one exchange or socket. */
+export interface ExchangeRows {
+  deviceId: string;
+  streamId: string;
+  rows: ListedRow[];
+}
+
+/** Where the text of a conversation is: in Core, in the object store, or only in Langfuse. */
+export type ConversationPlace = "core" | "s3" | "langfuse";
+
 /** A listed row is not there any more: its turn was deleted, or it moved to the other file. */
 export class RowsGone extends Error {}
 
 const TURN = "device_id = ? AND stream_id = ? AND turn_id = ?";
+const ROW = "device_id = ? AND stream_id = ? AND seq = ?";
+
+const keyOfRow = (c: Record<string, unknown>): ConversationKey => ({
+  userId: String(c.user_id), teamId: String(c.team_id), tool: String(c.tool), sessionId: String(c.session_id), subagentId: String(c.subagent_id),
+});
 /** What a turn gets when its rows changed after it was built: every step runs again, and a build that read the older rows does not mark it done. */
 const REOPEN = "timeline_done = 0, l0_done = 0, langfuse_done = 0, langfuse_failed = 0, langfuse_tries = 0, langfuse_next_at = 0, rev = rev + 1, recorded = 1";
 /** What a write that opens complete turns again returns for `onTurnsChanged`. */
@@ -608,6 +656,20 @@ function createSkillLoadTables(db: DatabaseSync): void {
   `);
 }
 
+/** One row for each conversation whose text is in the object store. `delete_day` is the day after which it goes there too. */
+function createArchiveTable(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS device_capture_archived (
+      conversation INTEGER PRIMARY KEY, path TEXT NOT NULL, hash TEXT NOT NULL,
+      -- Empty while raw rows of the move are still to be removed.
+      moved_at INTEGER, delete_day INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS device_capture_archived_delete_day ON device_capture_archived (delete_day);
+    -- Every read of stored rows asks whether a move is unfinished.
+    CREATE INDEX IF NOT EXISTS device_capture_archived_moving ON device_capture_archived (conversation) WHERE moved_at IS NULL;
+  `);
+}
+
 /** The tables of the conversations. Only the sessions file gets them, and only while they are on. */
 function createConversationTables(db: DatabaseSync): void {
   db.exec(`
@@ -686,6 +748,8 @@ export class DeviceCaptureStore {
   private conversations = false;
   /** The turns with a call in a conversation of their team go to Langfuse in the form of the conversations. */
   private conversationExport = false;
+  /** The files that have the table of the archive, as found at start. */
+  private archiveFiles: File[] = [];
   /** How often each conversation lost a proof since the start: a send that read it before counts for nothing. */
   private readonly proofsLost = new Map<number, number>();
   /** The file that takes no writes is attached as `other`. */
@@ -874,6 +938,7 @@ export class DeviceCaptureStore {
         this.db.exec("CREATE INDEX IF NOT EXISTS device_capture_conversations_unproved ON device_capture_conversations (team_id) WHERE current_cursor <> langfuse_cursor");
         // The turns that the form of the conversations took, for the look at a start with that form off.
         this.db.exec("CREATE INDEX IF NOT EXISTS device_capture_turns_taken ON device_capture_turns (device_id, stream_id, turn_id) WHERE langfuse_done = 2");
+        if (this.options.sessionArchive) createArchiveTable(this.db);
       }
       // Made last: its presence says that the schema is whole. The history file does not get it.
       this.db.exec("CREATE INDEX IF NOT EXISTS device_capture_turns_open ON device_capture_turns (device_id, stream_id, end_seq) WHERE complete = 0");
@@ -882,6 +947,7 @@ export class DeviceCaptureStore {
     this.attached = other !== null;
     if (other !== null) this.db.prepare("ATTACH DATABASE ? AS other").run(`${pathToFileURL(other).href}?mode=ro`);
     this.teamIndexed = new Set(this.files().filter((f) => this.db.prepare(`SELECT 1 FROM ${f}.sqlite_master WHERE type = 'index' AND name = ?`).get(TEAM_WAITING_INDEX) !== undefined));
+    this.archiveFiles = this.files().filter((f) => this.db.prepare(`SELECT 1 FROM ${f}.sqlite_master WHERE type = 'table' AND name = 'device_capture_archived'`).get() !== undefined);
     step("attach");
     this.giveBackUnproved();
     step("unproved");
@@ -2044,7 +2110,7 @@ export class DeviceCaptureStore {
    * The next listed rows that fit a step, each with its stored body. A row over the size of a step is a step of its own.
    * Null when one of them is gone. A step always takes at least one row.
    */
-  private stepOf(t: TurnRecord, listed: ListedRow[], next: number, bodyOf: Map<string, StatementSync>, kept: KeptConversations): ReadRow[] | null {
+  private stepOf(t: Pick<TurnRecord, "deviceId" | "streamId">, listed: ListedRow[], next: number, bodyOf: Map<string, StatementSync>, kept: KeptConversations): ReadRow[] | null {
     const bodies: ReadRow[] = [];
     const started = performance.now();
     for (let size = 0; next < listed.length; next++) {
@@ -2134,7 +2200,8 @@ export class DeviceCaptureStore {
    * them are unpacked at once than a step holds unpacked (see `unpackedSize`). Throws
    * `RowsGone` at a listed row that is gone. A caller that reads one turn in several calls gives each the same `kept`.
    */
-  async *readRows(t: TurnRecord, listed: ListedRow[], kept: KeptConversations = new Map()): AsyncGenerator<CaptureRow, void, void> {
+  async *readRows(t: Pick<TurnRecord, "deviceId" | "streamId">, listed: ListedRow[], kept: KeptConversations = new Map()): AsyncGenerator<CaptureRow, void, void> {
+    listed = this.openable(t, listed);
     const bodyOf = new Map<string, StatementSync>();
     for (let next = 0; next < listed.length; ) {
       if (next > 0) await new Promise<void>((r) => setImmediate(r));
@@ -2928,9 +2995,12 @@ export class DeviceCaptureStore {
   }
 
   /** Langfuse is no longer proved to hold call `n`: the calls from it on are sent and proved again. */
-  private unprove(conversation: number, n: number): void {
+  private unprove(conversation: number, n: number): boolean {
+    // Such a call cannot be sent again, and without its proof the conversation would look as taken apart.
+    if (this.archiveFiles.includes("main") && !this.canSendAgain(conversation, n)) return false;
     this.db.prepare("UPDATE main.device_capture_conversations SET langfuse_cursor = MIN(langfuse_cursor, ?) WHERE id = ?").run(n - 1, conversation);
     this.proofsLost.set(conversation, this.lostProofs(conversation) + 1);
+    return true;
   }
 
   /** The calls of a turn that was opened again: they are not proved, and what was sent as their answer may not be it. */
@@ -2940,8 +3010,7 @@ export class DeviceCaptureStore {
   }
 
   private unproveCallAt(conversation: number, n: number): void {
-    this.unprove(conversation, n);
-    this.db.prepare("UPDATE main.device_capture_conversation_pieces SET answer_sha256 = NULL WHERE conversation = ? AND n = ?").run(conversation, n);
+    if (this.unprove(conversation, n)) this.db.prepare("UPDATE main.device_capture_conversation_pieces SET answer_sha256 = NULL WHERE conversation = ? AND n = ?").run(conversation, n);
   }
 
   /** The call whose request is the row `seq` got more of its answer, as from a socket after the end of its turn. */
@@ -2957,7 +3026,8 @@ export class DeviceCaptureStore {
   keepCall(traceId: string, deviceId: string, streamId: string, seq: number): { id: number; key: ConversationKey } | undefined {
     const call = this.db.prepare("SELECT trace_id, conversation, n FROM main.device_capture_turn_calls WHERE device_id = ? AND stream_id = ? AND seq = ?").get(deviceId, streamId, seq) as { trace_id: string; conversation: number; n: number } | undefined;
     if (!call) return undefined;
-    if (call.trace_id !== traceId) {
+    // Of a conversation that left Core, the way back needs the trace that Langfuse holds the call under.
+    if (call.trace_id !== traceId && !this.moved("main", Number(call.conversation))) {
       // Langfuse holds the call under the trace of before, if at all.
       this.tx(() => {
         this.db.prepare("UPDATE main.device_capture_turn_calls SET trace_id = ? WHERE device_id = ? AND stream_id = ? AND seq = ?").run(traceId, deviceId, streamId, seq);
@@ -2988,21 +3058,14 @@ export class DeviceCaptureStore {
   async takeApart(id: number): Promise<boolean> {
     const calls = this.db.prepare("SELECT device_id, stream_id, seq FROM main.device_capture_turn_calls WHERE conversation = ? ORDER BY device_id, stream_id, seq").all(id) as { device_id: string; stream_id: string; seq: number }[];
     const at = (c: (typeof calls)[number]) => [c.device_id, c.stream_id, c.seq] as const;
-    const row = "device_id = ? AND stream_id = ? AND seq = ?";
-    const held = this.files().map((f) => this.db.prepare(`SELECT 1 FROM ${f}.device_capture_rows WHERE ${row}`));
-    if (!calls.every((c) => held.some((q) => q.get(...at(c))))) return false;
+    // While the raw rows of a move go, an exchange can have lost its reply and still have its request. So it is after a move
+    // that was cut by a new chat, until the text is back.
+    if (this.unfinishedMoves().some((m) => m.conversation === id) || this.awaitsText(id)) return false;
+    if (!calls.every((c) => this.requestInCore(c.device_id, c.stream_id, c.seq, id))) return false;
     const kept: KeptConversations = new Map();
     for (const c of calls) {
-      // Only a row of the write file is ever stored as ranges. A stop between two rows leaves rows that are read all the same.
-      const old = this.db.prepare(`SELECT body FROM main.device_capture_rows WHERE ${row}`).get(...at(c)) as { body: Uint8Array } | undefined;
-      if (!old || !isConversationRow(old.body)) continue;
-      const plain = await this.pack(await this.open(this.read("main", old.body, kept)));
-      this.tx(() => {
-        const pieced = "pieces" in plain ? plain : null;
-        this.db.prepare(`UPDATE main.device_capture_rows SET body = ? WHERE ${row}`).run(pieced ? pieced.body : (plain as Buffer), ...at(c));
-        if (pieced) this.keepPieces(pieced.pieces);
-      });
-      await new Promise<void>((r) => setImmediate(r));
+      // A stop between two rows leaves rows that are read all the same.
+      if (await this.plainRow(...at(c), kept)) await new Promise<void>((r) => setImmediate(r));
     }
     this.tx(() => {
       // The turn that holds each row now, by the key of the row.
@@ -3017,6 +3080,22 @@ export class DeviceCaptureStore {
       this.db.prepare("DELETE FROM main.device_capture_conversation_pieces WHERE conversation = ?").run(id);
       this.db.prepare("DELETE FROM main.device_capture_turn_calls WHERE conversation = ?").run(id);
       this.db.prepare("UPDATE main.device_capture_conversations SET langfuse_cursor = 0 WHERE id = ?").run(id);
+      // The text is in Core again: an object of this conversation has no row any more.
+      if (this.archiveFiles.includes("main")) this.db.prepare("DELETE FROM main.device_capture_archived WHERE conversation = ?").run(id);
+    });
+    return true;
+  }
+
+  /** Gives a request row that is stored as ranges its plain form back. True when the row had that form. */
+  async plainRow(deviceId: string, streamId: string, seq: number, kept: KeptConversations = new Map()): Promise<boolean> {
+    // Only a row of the write file is ever stored as ranges.
+    const old = this.db.prepare(`SELECT body FROM main.device_capture_rows WHERE ${ROW}`).get(deviceId, streamId, seq) as { body: Uint8Array } | undefined;
+    if (!old || !isConversationRow(old.body)) return false;
+    const plain = await this.pack(await this.open(this.read("main", old.body, kept)));
+    this.tx(() => {
+      const pieced = "pieces" in plain ? plain : null;
+      this.db.prepare(`UPDATE main.device_capture_rows SET body = ? WHERE ${ROW}`).run(pieced ? pieced.body : (plain as Buffer), deviceId, streamId, seq);
+      if (pieced) this.keepPieces(pieced.pieces);
     });
     return true;
   }
@@ -3122,5 +3201,407 @@ export class DeviceCaptureStore {
     const gaps = this.db.prepare("DELETE FROM device_capture_gaps WHERE state <> 'pending' AND closed_at < ?").run(cutoffMs) as { changes: number | bigint };
     const pieces = this.db.prepare("DELETE FROM device_capture_pieces WHERE received_at < ?").run(cutoffMs) as { changes: number | bigint };
     return Number(gaps.changes) + Number(pieces.changes);
+  }
+
+  // ── the archive of quiet sessions ────────────────────────────────────────────────────────────
+  // A conversation is moved when it is proved (cursor above 0) and has no piece at all: a conversation that was taken apart
+  // has cursor 0, and one that was built again can have pieces that all begin above its cursor.
+
+  private moved(file: File, conversation: number): boolean {
+    if (!this.archiveFiles.includes(file)) return false;
+    const sql = `SELECT 1 FROM ${file}.device_capture_conversations c WHERE c.id = ? AND c.langfuse_cursor > 0
+        AND NOT EXISTS (SELECT 1 FROM ${file}.device_capture_conversation_pieces WHERE conversation = c.id)`;
+    return this.db.prepare(sql).get(conversation) !== undefined;
+  }
+
+  /**
+   * False when the request row of a call is not stored, or holds only places in a text that left Core: nothing opens such a
+   * row. `file` is the file of the conversation.
+   */
+  private requestInCore(deviceId: string, streamId: string, seq: number, conversation: number, file: File = "main"): boolean {
+    for (const f of this.files()) {
+      const row = this.db.prepare(`SELECT substr(body, 1, 1) AS mark FROM ${f}.device_capture_rows WHERE ${ROW}`).get(deviceId, streamId, seq) as { mark: Uint8Array } | undefined;
+      if (row) return !(isConversationRow(row.mark) && this.moved(file, conversation));
+    }
+    return false;
+  }
+
+  private canSendAgain(conversation: number, n: number): boolean {
+    if (this.moved("main", conversation)) return false;
+    const call = this.db.prepare("SELECT device_id, stream_id, seq FROM main.device_capture_turn_calls WHERE conversation = ? AND n = ?").get(conversation, n) as { device_id: string; stream_id: string; seq: number } | undefined;
+    return !call || this.requestInCore(call.device_id, call.stream_id, Number(call.seq), conversation);
+  }
+
+  /**
+   * A request stored as ranges of a text that left Core cannot be opened: no reader gets it. That is so while the raw rows of
+   * a move go, and after a move that was cut until the text is back.
+   */
+  private openable(t: Pick<TurnRecord, "deviceId" | "streamId">, listed: ListedRow[]): ListedRow[] {
+    if (this.archiveFiles.length === 0) return listed;
+    const moved = this.archiveFiles.map((f) => ({
+      f,
+      query: this.db.prepare(`SELECT c.id FROM ${f}.device_capture_turn_calls t CROSS JOIN ${f}.device_capture_conversations c ON c.id = t.conversation
+        WHERE t.device_id = ? AND t.stream_id = ? AND t.seq = ? AND c.langfuse_cursor > 0
+          AND NOT EXISTS (SELECT 1 FROM ${f}.device_capture_conversation_pieces WHERE conversation = c.id)`),
+    }));
+    return listed.filter((r) => moved.every(({ f, query }) => {
+      const found = query.get(t.deviceId, t.streamId, r.seq) as { id: number } | undefined;
+      return !found || this.requestInCore(t.deviceId, t.streamId, r.seq, Number(found.id), f);
+    }));
+  }
+
+  /** True when a call of the turn left Core with its text: what is built from the rows of the turn now would lack it. */
+  leftCore(t: TurnKey & { sessionId: string }): boolean {
+    return this.archiveFiles.some((f) => {
+      const calls = this.db.prepare(`SELECT device_id, stream_id, seq, conversation FROM ${f}.device_capture_turn_calls WHERE trace_id = ?`).all(turnTraceId(t)) as { device_id: string; stream_id: string; seq: number; conversation: number }[];
+      return calls.some((c) => this.moved(f, Number(c.conversation)) || !this.requestInCore(c.device_id, c.stream_id, Number(c.seq), Number(c.conversation), f));
+    });
+  }
+
+  /** True when a session has its text in the object store: Core then needs the store to start. */
+  hasArchivedSessions(): boolean {
+    return this.archiveFiles.some((f) => this.db.prepare(`SELECT 1 FROM ${f}.device_capture_archived LIMIT 1`).get() !== undefined);
+  }
+
+  conversationPlace(id: number): ConversationPlace {
+    if (!this.moved("main", id)) return "core";
+    return this.db.prepare("SELECT 1 FROM main.device_capture_archived WHERE conversation = ?").get(id) ? "s3" : "langfuse";
+  }
+
+  /**
+   * A chat of a session: when its text left Core, the object in the store loses its schedule, the session gets the day
+   * `day`, and the conversation is returned so that its text is brought back. Undefined when the text is in Core.
+   */
+  endSchedule(k: ConversationKey, day: number): number | undefined {
+    const found = this.conversationOf(k);
+    if (!found || !this.moved("main", Number(found.id))) return undefined;
+    const id = Number(found.id);
+    this.tx(() => {
+      this.db.prepare("DELETE FROM main.device_capture_archived WHERE conversation = ?").run(id);
+      // Only the first ask sets it: the day counts from the chat, not from the last try to bring the text back.
+      this.db.prepare("UPDATE main.device_capture_conversations SET delete_day = ? WHERE id = ? AND delete_day IS NULL").run(day, id);
+    });
+    return id;
+  }
+
+  /** A move leaves no day; a chat that comes afterwards sets one. */
+  private awaitsText(id: number): boolean {
+    return this.moved("main", id) && this.db.prepare("SELECT 1 FROM main.device_capture_conversations WHERE id = ? AND delete_day IS NOT NULL").get(id) !== undefined;
+  }
+
+  /** A conversation whose text left Core, as its way back needs it. */
+  away(id: number): { key: ConversationKey; cursor: number; calls: NumberedCall[] } | undefined {
+    if (!this.moved("main", id)) return undefined;
+    const c = this.db.prepare("SELECT * FROM main.device_capture_conversations WHERE id = ?").get(id) as Record<string, unknown>;
+    const cursor = Number(c.langfuse_cursor);
+    return { key: keyOfRow(c), cursor, calls: this.callsOf(id, cursor) };
+  }
+
+  /** The calls of a conversation up to `cursor`, in the order of their numbers. */
+  private callsOf(conversation: number, cursor: number): NumberedCall[] {
+    const rows = this.db.prepare("SELECT n, seq, device_id, stream_id, trace_id FROM main.device_capture_turn_calls WHERE conversation = ? AND n <= ? ORDER BY n").all(conversation, cursor) as Record<string, unknown>[];
+    return rows.map((r) => ({ n: Number(r.n), seq: Number(r.seq), deviceId: String(r.device_id), streamId: String(r.stream_id), traceId: String(r.trace_id) }));
+  }
+
+  /**
+   * The first step of a return that no chat asked for. The row stays, since no chat ended the schedule, and says again that
+   * not all is done, since raw rows of the session come into Core. False when the row is gone or has another day.
+   */
+  beginReturn(conversation: number, day: number): boolean {
+    const marked = this.db.prepare("UPDATE main.device_capture_archived SET moved_at = NULL WHERE conversation = ? AND delete_day = ? AND moved_at IS NOT NULL").run(conversation, day);
+    return Number(marked.changes) > 0;
+  }
+
+  private returnGoesOn(conversation: number, day: number): boolean {
+    return this.db.prepare("SELECT 1 FROM main.device_capture_archived WHERE conversation = ? AND delete_day = ? AND moved_at IS NULL").get(conversation, day) !== undefined;
+  }
+
+  /** True when each call has its request row, among `rows` or in Core. A session that came back from Langfuse lost some. */
+  holdsRequests(conversation: number, calls: NumberedCall[], rows: ArchivedRow[]): boolean {
+    const there = new Set(rows.map((r) => JSON.stringify([r.deviceId, r.streamId, r.seq])));
+    return calls.every((c) => there.has(JSON.stringify([c.deviceId, c.streamId, c.seq])) || this.requestInCore(c.deviceId, c.streamId, c.seq, conversation));
+  }
+
+  /**
+   * The raw rows of a way back, as many as one short transaction takes: how many of `rows` are in Core now. Null, and nothing
+   * stored, when the conversation is no longer without the text of `cursor`, or when a return to send it again, named by the
+   * `day` of its row, is not to go on. A row that is there is not written over.
+   */
+  putBackRows(id: number, cursor: number, rows: ArchivedRow[], day?: number): number | null {
+    return this.tx(() => {
+      if (!this.awayAt(id, cursor) || (day !== undefined && !this.returnGoesOn(id, day))) return null;
+      const insert = this.db.prepare("INSERT OR IGNORE INTO main.device_capture_rows (device_id, stream_id, seq, user_id, kind, tool, ex, agent_key, pid, t, digest, body) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+      const started = performance.now();
+      let done = 0;
+      // At least one row, also a large one.
+      for (let bytes = 0; done < rows.length && (done === 0 || (bytes < PUT_BACK_STEP_BYTES && performance.now() - started < ROW_STEP_MS)); done++) {
+        const r = rows[done]!;
+        insert.run(r.deviceId, r.streamId, r.seq, r.userId, r.kind, r.tool, r.ex, r.agentKey, r.pid, r.t, r.digest, r.body);
+        bytes += r.body.length;
+      }
+      return done;
+    });
+  }
+
+  /**
+   * The text of a conversation is back, whole in one transaction: from then on it is not moved. False, and nothing stored,
+   * when the conversation is no longer without the text of `cursor`. With `again`, the text comes back to be sent again: in
+   * the same transaction it counts as not proved, the day of the conversation is today and the row of its object goes.
+   */
+  async takeBack(id: number, cursor: number, pieces: ArchivedPiece[], again?: { day: number; today: number }): Promise<boolean> {
+    const packed: { piece: ArchivedPiece; text: Buffer; ranges: Buffer }[] = [];
+    for (let from = 0; from < pieces.length; from += UNPACK_ROWS) {
+      packed.push(...(await Promise.all(pieces.slice(from, from + UNPACK_ROWS).map(async (piece) => ({
+        piece,
+        // A call that adds nothing to the text has an empty one, which is not a gzip.
+        text: piece.text.length > 0 ? await gzipAsync(piece.text) : Buffer.alloc(0),
+        ranges: await gzipAsync(piece.ranges),
+      })))));
+    }
+    return this.tx(() => {
+      if (!this.awayAt(id, cursor) || (again && !this.returnGoesOn(id, again.day))) return false;
+      const piece = this.db.prepare("INSERT INTO main.device_capture_conversation_pieces (conversation, n, at, length, text, ranges, sha256, answer_sha256) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+      for (const p of packed) piece.run(id, p.piece.n, p.piece.at, p.piece.text.length, p.text, p.ranges, p.piece.sha256, p.piece.answerSha256);
+      if (again) {
+        this.db.prepare("UPDATE main.device_capture_conversations SET langfuse_cursor = 0, delete_day = ? WHERE id = ?").run(again.today, id);
+        this.db.prepare("DELETE FROM main.device_capture_archived WHERE conversation = ?").run(id);
+      }
+      return true;
+    });
+  }
+
+  private awayAt(id: number, cursor: number): boolean {
+    return this.moved("main", id) && this.db.prepare("SELECT 1 FROM main.device_capture_conversations WHERE id = ? AND langfuse_cursor = ?").get(id, cursor) !== undefined;
+  }
+
+  /** True when the sessions file has the table of the archive. */
+  get keepsArchive(): boolean {
+    return this.archiveFiles.includes("main");
+  }
+
+  /** The next conversations after `after` whose text is in Core and that have no row for an object: no object of theirs is needed. */
+  sessionsWithText(after: number, limit: number): { id: number; key: ConversationKey }[] {
+    const sql = `SELECT c.* FROM main.device_capture_conversations c WHERE c.id > ?
+        AND NOT EXISTS (SELECT 1 FROM main.device_capture_archived WHERE conversation = c.id)
+        AND (c.langfuse_cursor = 0 OR EXISTS (SELECT 1 FROM main.device_capture_conversation_pieces WHERE conversation = c.id))
+      ORDER BY c.id LIMIT ?`;
+    return (this.db.prepare(sql).all(after, limit) as Record<string, unknown>[]).map((c) => ({ id: Number(c.id), key: keyOfRow(c) }));
+  }
+
+  /**
+   * The rows of the objects whose day is before `day`; a deletion that could not be done at once has the day 0. None of a
+   * move that is not finished: its object goes after its raw rows.
+   */
+  objectsDue(day: number): { conversation: number; path: string; hash: string; day: number }[] {
+    if (!this.keepsArchive) return [];
+    const rows = this.db.prepare("SELECT conversation, path, hash, delete_day FROM main.device_capture_archived WHERE delete_day < ? AND moved_at IS NOT NULL ORDER BY delete_day").all(day) as { conversation: number; path: string; hash: string; delete_day: number }[];
+    return rows.map((r) => ({ conversation: Number(r.conversation), path: r.path, hash: r.hash, day: Number(r.delete_day) }));
+  }
+
+  hasObjectRow(conversation: number, day: number): boolean {
+    return this.db.prepare("SELECT 1 FROM main.device_capture_archived WHERE conversation = ? AND delete_day = ?").get(conversation, day) !== undefined;
+  }
+
+  /** Removes the row of an object that is deleted; with `day`, only while the row still has that day. */
+  dropObjectRow(conversation: number, day?: number): void {
+    this.db.prepare("DELETE FROM main.device_capture_archived WHERE conversation = ? AND (? IS NULL OR delete_day = ?)").run(conversation, day ?? null, day ?? null);
+  }
+
+  /**
+   * The daily run is to delete the object of a row. A conversation without a row has none to note: a chat took it and
+   * brings the session back, or the object went already.
+   */
+  noteDeletion(conversation: number): void {
+    this.db.prepare("UPDATE main.device_capture_archived SET delete_day = 0 WHERE conversation = ?").run(conversation);
+  }
+
+  /**
+   * The conversations whose text left Core and that have a call in a turn of one of these sessions, of the user and the
+   * team when they are given; with each, every turn of its calls. The session ID is the one of the turn mark.
+   */
+  movedConversationsOfSessions(sessionIds: string[], scope: { userId?: string; teamId?: string }): { id: number; key: ConversationKey; turns: (TurnRecord | null)[] }[] {
+    if (!this.keepsArchive) return [];
+    const fits = (userId: string, teamId: string) => (scope.userId === undefined || userId === scope.userId) && (scope.teamId === undefined || teamId === scope.teamId);
+    // One pass for all the sessions of the request: the turns have no index by session.
+    const ofSessions = this.db.prepare(`SELECT * FROM main.device_capture_turns WHERE session_id IN (SELECT value FROM json_each(?))${scope.userId === undefined ? "" : " AND user_id = ?"}`);
+    const ofTrace = this.db.prepare("SELECT DISTINCT conversation FROM main.device_capture_turn_calls WHERE trace_id = ?");
+    const ids = new Set<number>();
+    const asked = JSON.stringify(sessionIds);
+    for (const r of ofSessions.all(...(scope.userId === undefined ? [asked] : [asked, scope.userId])) as Record<string, unknown>[]) {
+      for (const c of ofTrace.all(turnTraceId(this.turnOf(r))) as { conversation: number }[]) ids.add(Number(c.conversation));
+    }
+    return [...ids].flatMap((id) => {
+      const row = this.db.prepare("SELECT * FROM main.device_capture_conversations WHERE id = ?").get(id) as Record<string, unknown>;
+      const key = keyOfRow(row);
+      if (!fits(key.userId, key.teamId) || !this.moved("main", id)) return [];
+      // One call of each turn finds it.
+      const calls = this.db.prepare("SELECT device_id, stream_id, MIN(seq) AS seq, trace_id FROM main.device_capture_turn_calls WHERE conversation = ? GROUP BY trace_id").all(id) as { device_id: string; stream_id: string; seq: number; trace_id: string }[];
+      const turns = calls.map((c) => this.turnOfCall(c.device_id, c.stream_id, Number(c.seq), c.trace_id));
+      return [{ id, key, turns }];
+    });
+  }
+
+  /** The conversations whose day has passed and that Langfuse is proved to hold. */
+  moveCandidates(today: number): number[] {
+    const sql = "SELECT id FROM main.device_capture_conversations WHERE delete_day < ? AND current_cursor = langfuse_cursor AND langfuse_cursor > 0 ORDER BY delete_day";
+    return (this.db.prepare(sql).all(today) as { id: number }[]).map((r) => Number(r.id));
+  }
+
+  /**
+   * The conversation as it may move now: its day passed, proved up to its last call, its text still here, and each turn of
+   * its calls done with the step of the conversations and with its timeline, which cannot be built after the move.
+   */
+  moveCandidate(id: number, today: number): MoveCandidate | undefined {
+    const c = this.db.prepare("SELECT * FROM main.device_capture_conversations WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    const cursor = Number(c?.langfuse_cursor ?? 0);
+    if (!c || c.delete_day === null || Number(c.delete_day) >= today || cursor === 0 || Number(c.current_cursor) !== cursor) return undefined;
+    if (!this.db.prepare("SELECT 1 FROM main.device_capture_conversation_pieces WHERE conversation = ? LIMIT 1").get(id)) return undefined;
+    const calls = this.callsOf(id, cursor);
+    const built = this.db.prepare(`SELECT timeline_done FROM main.device_capture_turns WHERE ${TURN}`);
+    const settled = calls.every((call) => {
+      const turn = this.turnOfCall(call.deviceId, call.streamId, call.seq, call.traceId);
+      // A call whose row is there but whose turn is not found went to a turn that is still to be looked at.
+      if (!turn) return !this.requestInCore(call.deviceId, call.streamId, call.seq, id);
+      return !this.waitsForStep(turn) && Number((built.get(turn.deviceId, turn.streamId, turn.turnId) as { timeline_done: number }).timeline_done) === 1;
+    });
+    if (!settled) return undefined;
+    return { id, key: keyOfRow(c), day: Number(c.delete_day), cursor, lostProofs: this.lostProofs(id), calls };
+  }
+
+  /** The pieces up to `cursor`, their texts and ranges unzipped. */
+  async archivedPieces(conversation: number, cursor: number): Promise<ArchivedPiece[]> {
+    const rows = this.db.prepare("SELECT n, at, text, ranges, sha256, answer_sha256 FROM main.device_capture_conversation_pieces WHERE conversation = ? AND n <= ? ORDER BY n").all(conversation, cursor) as { n: number; at: number; text: Uint8Array; ranges: Uint8Array; sha256: string; answer_sha256: string | null }[];
+    const out: ArchivedPiece[] = [];
+    for (let from = 0; from < rows.length; from += UNPACK_ROWS) {
+      out.push(...(await Promise.all(rows.slice(from, from + UNPACK_ROWS).map(async (r) => ({
+        n: Number(r.n),
+        at: Number(r.at),
+        // A call that adds nothing to the text has an empty one, which is not a gzip.
+        text: r.text.length > 0 ? await gunzipAsync(r.text) : Buffer.alloc(0),
+        ranges: (await gunzipAsync(r.ranges)).toString("utf8"),
+        sha256: r.sha256,
+        answerSha256: r.answer_sha256,
+      })))));
+    }
+    return out;
+  }
+
+  /**
+   * Langfuse does not hold the conversation as Core does: its proof goes, so that all of it is sent and proved again. False,
+   * and nothing changed, when a request of it cannot be sent again.
+   */
+  giveUpProof(conversation: number, cursor: number): boolean {
+    return this.tx(() => {
+      const calls = this.db.prepare("SELECT device_id, stream_id, seq FROM main.device_capture_turn_calls WHERE conversation = ?").all(conversation) as { device_id: string; stream_id: string; seq: number }[];
+      if (!calls.every((c) => this.requestInCore(c.device_id, c.stream_id, Number(c.seq), conversation))) return false;
+      const set = this.db.prepare("UPDATE main.device_capture_conversations SET langfuse_cursor = 0 WHERE id = ? AND current_cursor = ? AND langfuse_cursor = ?").run(conversation, cursor, cursor);
+      if (Number(set.changes) > 0) this.proofsLost.set(conversation, this.lostProofs(conversation) + 1);
+      return true;
+    });
+  }
+
+  /** The exchange of a row; null when the row is gone or is of none. */
+  exchangeOf(deviceId: string, streamId: string, seq: number): string | null {
+    for (const f of this.files()) {
+      const row = this.db.prepare(`SELECT ex FROM ${f}.device_capture_rows WHERE ${ROW}`).get(deviceId, streamId, seq) as { ex: string | null } | undefined;
+      if (row) return row.ex;
+    }
+    return null;
+  }
+
+  /** Every row of one exchange or socket, in order, whichever turn holds it. */
+  rowsOfExchange(deviceId: string, streamId: string, ex: string): ListedRow[] {
+    const parts = this.files().map((f) => `SELECT '${f}' AS src, seq, length(body) AS bytes, ex, kind FROM ${f}.device_capture_rows INDEXED BY device_capture_rows_ex WHERE device_id = ? AND stream_id = ? AND ex = ?`);
+    return this.listed(`${parts.join(" UNION ALL ")} ORDER BY seq`, this.files().flatMap(() => [deviceId, streamId, ex]));
+  }
+
+  /** The conversation that the request row is a call of, and whether the row is stored as ranges. */
+  callAt(deviceId: string, streamId: string, seq: number): { conversation: number; n: number; ranges: boolean } | undefined {
+    const call = this.db.prepare(`SELECT conversation, n FROM main.device_capture_turn_calls WHERE ${ROW}`).get(deviceId, streamId, seq) as { conversation: number; n: number } | undefined;
+    if (!call) return undefined;
+    const row = this.db.prepare(`SELECT substr(body, 1, 1) AS mark FROM main.device_capture_rows WHERE ${ROW}`).get(deviceId, streamId, seq) as { mark: Uint8Array } | undefined;
+    return { conversation: Number(call.conversation), n: Number(call.n), ranges: !!row && isConversationRow(row.mark) };
+  }
+
+  /** A row as it goes into the object of a session: a row in pieces whole, since its pieces can be gone when it comes back. */
+  async archivedRow(deviceId: string, streamId: string, seq: number, kept: KeptConversations): Promise<ArchivedRow | undefined> {
+    const r = this.db.prepare(`SELECT user_id, kind, tool, ex, agent_key, pid, t, digest, body FROM main.device_capture_rows WHERE ${ROW}`).get(deviceId, streamId, seq) as Record<string, unknown> | undefined;
+    if (!r) return undefined;
+    const stored = r.body as Uint8Array;
+    const body = isPieced(stored) ? await packSessionRow(await this.open(this.read("main", stored, kept))) : Buffer.from(stored);
+    return {
+      deviceId, streamId, seq,
+      userId: String(r.user_id), kind: String(r.kind), tool: r.tool as string | null, ex: r.ex as string | null, agentKey: r.agent_key as string | null,
+      pid: r.pid === null ? null : Number(r.pid), t: Number(r.t), digest: r.digest as string | null, body,
+    };
+  }
+
+  /**
+   * The one transaction of a move: the row of the object comes and the text goes. False, and nothing changed, when the
+   * conversation, a turn of its calls or a row of an exchange that leaves is not as it was read.
+   */
+  moveToArchive(o: { read: MoveCandidate; today: number; path: string; proof: string; expiryDay: number; exchanges: ExchangeRows[] }): boolean {
+    return this.tx(() => {
+      const { id, day, cursor, lostProofs } = o.read;
+      const now = this.moveCandidate(id, o.today);
+      if (!now || now.day !== day || now.cursor !== cursor || now.lostProofs !== lostProofs) return false;
+      const numbers = (rows: ListedRow[]) => rows.map((r) => `${r.src}:${r.seq}`).join();
+      if (!o.exchanges.every((e) => numbers(this.rowsOfExchange(e.deviceId, e.streamId, e.rows[0]!.ex!)) === numbers(e.rows))) return false;
+      this.db.prepare("INSERT INTO main.device_capture_archived (conversation, path, hash, moved_at, delete_day) VALUES (?, ?, ?, NULL, ?)").run(id, o.path, o.proof, o.expiryDay);
+      this.db.prepare("DELETE FROM main.device_capture_conversation_pieces WHERE conversation = ?").run(id);
+      this.db.prepare("UPDATE main.device_capture_conversations SET delete_day = NULL WHERE id = ?").run(id);
+      return true;
+    });
+  }
+
+  /** The moves whose raw rows are not all removed, each with the day of its object. */
+  unfinishedMoves(): { conversation: number; cursor: number; path: string; day: number }[] {
+    if (!this.archiveFiles.includes("main")) return [];
+    const sql = "SELECT a.conversation, c.current_cursor, a.path, a.delete_day FROM main.device_capture_archived a JOIN main.device_capture_conversations c ON c.id = a.conversation WHERE a.moved_at IS NULL";
+    const rows = this.db.prepare(sql).all() as { conversation: number; current_cursor: number; path: string; delete_day: number }[];
+    return rows.map((r) => ({ conversation: Number(r.conversation), cursor: Number(r.current_cursor), path: r.path, day: Number(r.delete_day) }));
+  }
+
+  /** The request rows of the calls of a conversation up to `cursor`. */
+  requestRows(conversation: number, cursor: number): RowRef[] {
+    const rows = this.db.prepare("SELECT device_id, stream_id, seq FROM main.device_capture_turn_calls WHERE conversation = ? AND n <= ? ORDER BY n DESC").all(conversation, cursor) as { device_id: string; stream_id: string; seq: number }[];
+    return rows.map((r) => ({ deviceId: r.device_id, streamId: r.stream_id, seq: Number(r.seq) }));
+  }
+
+  /**
+   * One step of the removal of the raw rows of a move: groups of rows from the first one on, each group whole. The number of
+   * groups that went, or null when the move is over, as when a new chat took its row: then no row is removed.
+   */
+  deleteArchivedRows(conversation: number, groups: RowRef[][]): number | null {
+    return this.tx(() => {
+      if (!this.db.prepare("SELECT 1 FROM main.device_capture_archived WHERE conversation = ? AND moved_at IS NULL").get(conversation)) return null;
+      const started = performance.now();
+      const get = this.db.prepare(`SELECT body FROM main.device_capture_rows WHERE ${ROW}`);
+      const remove = this.db.prepare(`DELETE FROM main.device_capture_rows WHERE ${ROW}`);
+      let done = 0;
+      for (; done < groups.length && (done === 0 || performance.now() - started < ROW_STEP_MS); done++) {
+        for (const r of groups[done]!) {
+          const old = get.get(r.deviceId, r.streamId, r.seq) as { body: Uint8Array } | undefined;
+          if (old && isPieced(old.body)) this.dropPieces([old]);
+          remove.run(r.deviceId, r.streamId, r.seq);
+        }
+      }
+      return done;
+    });
+  }
+
+  setMoved(conversation: number, at: number): void {
+    this.db.prepare("UPDATE main.device_capture_archived SET moved_at = ? WHERE conversation = ? AND moved_at IS NULL").run(at, conversation);
+  }
+
+  /** Marks the timeline of a turn done and writes nothing else, unless a late reply opened the turn again since `t` was read. */
+  setTimelineDone(t: TurnRecord): void {
+    this.mark(t, (moved) => void this.db.prepare(`UPDATE device_capture_turns SET timeline_done = 1 WHERE ${TURN} AND rev = ?`).run(t.deviceId, t.streamId, t.turnId, t.rev + Number(moved)));
+  }
+
+  /** The calls of a conversation up to `n`, for the proof of its record. */
+  provedCalls(conversation: number, n: number): { n: number; ranges: Uint8Array; sha256: string; answerSha256: string | null }[] {
+    const rows = this.db.prepare("SELECT n, ranges, sha256, answer_sha256 FROM main.device_capture_conversation_pieces WHERE conversation = ? AND n <= ? ORDER BY n").all(conversation, n) as { n: number; ranges: Uint8Array; sha256: string; answer_sha256: string | null }[];
+    return rows.map((r) => ({ n: Number(r.n), ranges: r.ranges, sha256: r.sha256, answerSha256: r.answer_sha256 }));
   }
 }

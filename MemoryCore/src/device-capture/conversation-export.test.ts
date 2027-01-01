@@ -388,7 +388,7 @@ describe("the export of conversations: what goes up and when", () => {
     const conversation = lf.latest(conversationRecordId(trace))!;
     expect(conversation.input).toBe(`${text}]}`);
     expect(conversation.output).toBe(answerOf(3));
-    expect(conversation.metadata).toEqual({ cursor: "2" });
+    expect(conversation.metadata).toEqual({ cursor: "2", proof: expect.stringMatching(/^[0-9a-f]{64}$/) });
     // Each request comes back from what Langfuse got: the ranges of its record on the text of the conversation.
     for (const [seq, turn] of [[1, "t1"], [3, "t2"]] as const) {
       const record = lf.latest(callRecordId(traceOf(turn), seq))!;
@@ -899,7 +899,7 @@ describe("the export of conversations: the proof over everything", () => {
       const found = await readCallRecord(lf.connection, { traceId: r.trace_id, id: callRecordId(r.trace_id, r.seq) });
       if (found) calls.push({ n: found.n, ranges: found.ranges, sha256: found.sha256, answerSha256: sha(found.answer) });
     }
-    return { core, langfuse: conversation && conversationProof(conversation.text, calls), cursor: conversation?.cursor };
+    return { core, langfuse: conversation && conversationProof(conversation.text, calls), cursor: conversation?.cursor, said: conversation?.proof };
   }
 
   async function proved() {
@@ -914,6 +914,8 @@ describe("the export of conversations: the proof over everything", () => {
     const { h, lf } = await proved();
     const got = await proofs(h, lf);
     expect(got.langfuse).toBe(got.core);
+    // The record says the same hash, made when it was sent.
+    expect(got.said).toBe(got.core);
     expect(got.cursor).toBe(2);
   });
 
@@ -937,6 +939,14 @@ describe("the export of conversations: the proof over everything", () => {
     copies[0] = { ...copies[0]!, input: `${copies[0]!.input!.slice(0, 100)}]}` };
     const got = await proofs(h, lf);
     expect(got.langfuse).not.toBe(got.core);
+  });
+
+  it("reads, of two copies that reach as far, the one with the asked proof", async () => {
+    const lf = await langfuse();
+    const copy = (proof: string) => ({ id: "id", traceId: "trace", name: "conversation", input: `{"messages":["${proof}"]}`, metadata: { cursor: "3", proof }, json: "" });
+    lf.records.set("id", [copy("older"), copy("newer")]);
+    const found = await readConversation(lf.connection, { traceId: "trace", id: "id", proof: "newer" });
+    expect(found!.proof).toBe("newer");
   });
 
   it("reads a text that is larger than the limit of the other reads", async () => {

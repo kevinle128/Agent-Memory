@@ -95,6 +95,8 @@ export function rig(folder?: string) {
     /** Where the team of `sender` answers questions; `teams` replaces both for a test with more than one team. */
     connection: undefined as LangfuseConnection | undefined,
     teams: undefined as DeviceCaptureDeps["langfuseTeams"],
+    /** The object store of quiet sessions; read when the service is made. */
+    archive: undefined as DeviceCaptureDeps["archive"],
     now: T0,
 
     open(sessionsFile: boolean, options: Omit<CaptureStoreOptions, "sessionsFile" | "log"> = {}): void {
@@ -113,6 +115,7 @@ export function rig(folder?: string) {
           h.notices.push(n.key);
         },
         ...(h.teams ? { langfuseTeams: h.teams } : h.sender ? { langfuseTeams: oneTeam(h.sender, h.connection) } : {}),
+        ...(h.archive ? { archive: h.archive } : {}),
         now: () => h.now,
         log: { info: (m) => h.logs.push(m), warn: (m) => h.logs.push(m) },
         buffer: new RedisCaptureBuffer(redis, { warn: () => {} }),

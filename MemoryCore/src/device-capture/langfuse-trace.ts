@@ -637,8 +637,8 @@ export async function* conversationTurnSpans(
   if (o.rest) yield rootSpan(turn, trace, startMs, endMs);
 }
 
-/** The record of a whole conversation: the text with its end, and the last answer. Nothing of it is cut. */
-export async function conversationSpan(c: { traceId: string; userId: string; sessionId: string; text: Buffer; answer?: string; cursor: number; startedAt: number; endedAt: number }): Promise<TurnSpan> {
+/** The record of a whole conversation: the text with its end, and the last answer. Nothing of it is cut. `proof` covers all its calls up to `cursor`. */
+export async function conversationSpan(c: { traceId: string; userId: string; sessionId: string; text: Buffer; answer?: string; cursor: number; proof?: string; startedAt: number; endedAt: number }): Promise<TurnSpan> {
   // The text is put into the finished span, where an empty one stands: no other place can hold these quotes.
   const empty = JSON.stringify(str("langfuse.observation.input", ""));
   const json = JSON.stringify({
@@ -655,6 +655,7 @@ export async function conversationSpan(c: { traceId: string; userId: string; ses
       str("langfuse.observation.input", ""),
       ...(c.answer === undefined ? [] : [str("langfuse.observation.output", c.answer)]),
       str("langfuse.observation.metadata.cursor", String(c.cursor)),
+      ...(c.proof === undefined ? [] : [str("langfuse.observation.metadata.proof", c.proof)]),
     ],
     status: { code: 1 },
   });
