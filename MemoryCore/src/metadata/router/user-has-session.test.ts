@@ -51,7 +51,7 @@ describe("internal user/has-session", () => {
       userId: "usr-1",
       timeStartMs: Date.parse(since),
       timeEndMs: Date.parse(until),
-    });
+    }, 1);
     expect(JSON.stringify(result)).not.toMatch(/key_value|sk-mem-/);
   });
 
@@ -115,55 +115,62 @@ describe("internal user/has-session", () => {
 });
 
 describe("internal user/has-session against a real SQLite store", () => {
-  it("uses the timestamp window and returns 503 after the database is closed", async () => {
+  it("uses the inclusive timestamp window and preserves unavailable-store errors", async () => {
     const dir = mkdtempSync(join(tmpdir(), "l0-session-"));
     const store = new VectorStore(join(dir, "vectors.db"), 0);
     try {
       await store.init();
       const since = Date.parse("2026-11-15T02:00:00.000Z");
       const until = Date.parse("2026-11-20T02:00:00.000Z");
-      const row = (id: string, timestamp: number) => ({
+      const row = (id: string, userId: string, timestamp: number) => ({
         id,
         sessionKey: "sk-session",
         sessionId: "sid-session",
         role: "user",
         messageText: "hello",
-        userId: "usr-live",
+        userId,
         recordedAt: new Date(timestamp).toISOString(),
         timestamp,
       });
-      expect(await store.upsertL0(row("inside", since + 1_000))).toBe(true);
-      expect(await store.upsertL0(row("outside", since - 1_000))).toBe(true);
+      expect(await store.upsertL0(row("at-since", "usr-at-since", since))).toBe(true);
+      expect(await store.upsertL0(row("at-until", "usr-at-until", until))).toBe(true);
+      expect(await store.upsertL0(row("before-since", "usr-before", since - 1))).toBe(true);
+      expect(await store.upsertL0(row("after-until", "usr-after", until + 1))).toBe(true);
+      for (let i = 0; i < 5; i += 1) {
+        expect(await store.upsertL0(row(`outside-${i}`, "usr-many-outside", until + 10 + i))).toBe(true);
+      }
+      expect(await store.upsertL0(row("other-user", "usr-other", since))).toBe(true);
+      expect(await store.upsertL0(row("null-timestamp", "usr-null", since))).toBe(true);
+      store.getRawDb().prepare("UPDATE l0_conversations SET timestamp = NULL WHERE record_id = ?").run("null-timestamp");
 
-      const inside = await dispatch(
-        { user_id: "usr-live", since: new Date(since).toISOString(), until: new Date(until).toISOString() },
+      const check = async (userId: string, from: number, to: number) => dispatch(
+        { user_id: userId, since: new Date(from).toISOString(), until: new Date(to).toISOString() },
         undefined,
         async () => store,
       );
-      expect(inside.status).toBe(200);
-      expect(inside.result).toMatchObject({ code: 0, data: { has_session: true } });
-
-      expect(store.countL0Exact({ userId: "usr-live", timeStartMs: since, timeEndMs: until })).toBe(1);
-      const outside = await dispatch(
-        {
-          user_id: "usr-live",
-          since: new Date(until + 1).toISOString(),
-          until: new Date(until + 5_000).toISOString(),
-        },
-        undefined,
-        async () => store,
-      );
-      expect(outside.status).toBe(200);
-      expect(outside.result).toMatchObject({ code: 0, data: { has_session: false } });
+      for (const [label, userId, from, to, hasSession] of [
+        ["at since", "usr-at-since", since, until, true],
+        ["at until", "usr-at-until", since, until, true],
+        ["before since", "usr-before", since, until, false],
+        ["after until", "usr-after", since, until, false],
+        ["many messages outside", "usr-many-outside", since, until, false],
+        ["person without a message", "usr-missing", since, until, false],
+        ["only another person has messages", "usr-live", since, until, false],
+        ["NULL timestamp", "usr-null", since, until, false],
+      ] as const) {
+        const result = await check(userId, from, to);
+        expect(result.status, label).toBe(200);
+        expect(result.result, label).toMatchObject({ code: 0, data: { has_session: hasSession } });
+      }
 
       expect(store.isDegraded()).toBe(false);
       store.getRawDb().close();
       expect(store.isDegraded()).toBe(false);
-      expect(store.countL0({ userId: "usr-live" })).toBe(0);
-      expect(() => store.countL0Exact({ userId: "usr-live" })).toThrow(/not open/);
+      expect(store.countL0({ userId: "usr-at-since" })).toBe(0);
+      expect(() => store.countL0Exact({ userId: "usr-at-since" })).toThrow(/not open/);
 
       const closed = await dispatch(
-        { user_id: "usr-live", since: new Date(since).toISOString(), until: new Date(until).toISOString() },
+        { user_id: "usr-at-since", since: new Date(since).toISOString(), until: new Date(until).toISOString() },
         undefined,
         async () => store,
       );

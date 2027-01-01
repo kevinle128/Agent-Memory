@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { MongoMemoryStore } from "./mongodb/memory-store.js";
+import { VectorStore } from "./sqlite/memory-store.js";
 import { TcvdbMemoryStore } from "./tcvdb/memory-store.js";
+import type { L0CountFilter } from "./types.js";
 
 const since = Date.parse("2026-11-15T02:00:00.000Z");
 const until = Date.parse("2026-11-20T02:00:00.000Z");
@@ -45,7 +50,9 @@ describe("TCVDB session count", () => {
 });
 
 describe("MongoDB session count", () => {
-  function storeWith(countDocuments: (query: Record<string, unknown>) => Promise<number>): MongoMemoryStore {
+  function storeWith(
+    countDocuments: (query: Record<string, unknown>, options?: { limit?: number }) => Promise<number>,
+  ): MongoMemoryStore {
     const store = new MongoMemoryStore({ pool: {} as never, mongoConfig: {} as never });
     (store as unknown as { db: { collection: () => { countDocuments: typeof countDocuments } } }).db = {
       collection: () => ({ countDocuments }),
@@ -55,12 +62,18 @@ describe("MongoDB session count", () => {
 
   it("filters timestamp and propagates a failed read from both counts", async () => {
     let query: Record<string, unknown> = {};
-    const store = storeWith(async (value) => {
+    let options: { limit?: number } | undefined;
+    const store = storeWith(async (value, valueOptions) => {
       query = value;
+      options = valueOptions;
       return 1;
     });
-    await expect(store.countL0Exact(filter)).resolves.toBe(1);
+    await expect(store.countL0Exact(filter, 1)).resolves.toBe(1);
     expect(query).toEqual({ user_id: "usr-1", timestamp: { $gte: since, $lte: until } });
+    expect(options).toEqual({ limit: 1 });
+    options = undefined;
+    await expect(store.countL0Exact(filter)).resolves.toBe(1);
+    expect(options).toBeUndefined();
 
     const failing = storeWith(async () => {
       throw new Error("mongo timeout");
@@ -86,5 +99,117 @@ describe("MongoDB session count", () => {
     await (store as unknown as { ensureSupportingIndexes(db: unknown): Promise<void> }).ensureSupportingIndexes(fakeDb);
     const l0Indexes = createdByCollection.get("l0_conversations") ?? [];
     expect(l0Indexes).toContainEqual({ key: { user_id: 1, timestamp: 1 } });
+  });
+});
+
+describe("SQLite session count", () => {
+  function storeInTempDir(): { store: VectorStore; dir: string } {
+    const dir = mkdtempSync(join(tmpdir(), "l0-session-count-"));
+    return { dir, store: new VectorStore(join(dir, "vectors.db"), 0) };
+  }
+
+  function row(id: string, overrides: Record<string, unknown> = {}) {
+    return {
+      id,
+      sessionKey: "session-key",
+      sessionId: "session-id",
+      teamId: "team-id",
+      userId: "user-id",
+      agentId: "agent-id",
+      taskId: "task-id",
+      role: "user",
+      messageText: "hello",
+      recordedAt: "2026-11-15T02:00:00.000Z",
+      timestamp: since,
+      ...overrides,
+    };
+  }
+
+  it("applies each filter when a limit is used", async () => {
+    const { store, dir } = storeInTempDir();
+    try {
+      await store.init();
+      await store.upsertL0(row("matching"));
+      const cases: Array<[keyof L0CountFilter, string]> = [
+        ["sessionId", "session-id"],
+        ["teamId", "team-id"],
+        ["userId", "user-id"],
+        ["agentId", "agent-id"],
+        ["taskId", "task-id"],
+      ];
+      for (const [field, value] of cases) {
+        await store.upsertL0(row(`wrong-${field}`, { [field]: `other-${field}` }));
+        expect(store.countL0Exact({ [field]: value } as L0CountFilter, 1), field).toBe(1);
+        expect(store.countL0Exact({ [field]: `missing-${field}` } as L0CountFilter, 1), field).toBe(0);
+      }
+    } finally {
+      try { store.getRawDb().close(); } catch {}
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("stops at the limit while the unbounded count stays exact", async () => {
+    const { store, dir } = storeInTempDir();
+    try {
+      await store.init();
+      for (let i = 0; i < 3; i += 1) await store.upsertL0(row(`match-${i}`));
+      const filter = { userId: "user-id", timeStartMs: since, timeEndMs: until };
+      expect(store.countL0Exact(filter, 1)).toBe(1);
+      expect(store.countL0Exact(filter)).toBe(3);
+    } finally {
+      try { store.getRawDb().close(); } catch {}
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("uses the user and timestamp covering index for the limited query", async () => {
+    const { store, dir } = storeInTempDir();
+    try {
+      await store.init();
+      const db = store.getRawDb();
+      const originalPrepare = db.prepare;
+      const prepared: string[] = [];
+      db.prepare = function (sql) {
+        prepared.push(sql);
+        return originalPrepare.call(this, sql);
+      };
+      try {
+        store.countL0Exact({ userId: "user-id", timeStartMs: since, timeEndMs: until }, 1);
+      } finally {
+        db.prepare = originalPrepare;
+      }
+      expect(prepared).toHaveLength(1);
+      const statement = prepared[0];
+      expect(statement).toBeDefined();
+      const explain = () => store.getRawDb().prepare(`EXPLAIN QUERY PLAN ${statement}`).all() as Array<{ detail: string }>;
+      for (const plan of [explain(), (store.getRawDb().exec("ANALYZE"), explain())]) {
+        const details = plan.map((entry) => entry.detail).join("\n");
+        expect(details).toContain("USING COVERING INDEX idx_l0_user_timestamp");
+        expect(details).toContain("(user_id=? AND timestamp>? AND timestamp<?)");
+        expect(details).not.toContain("SCAN l0_conversations");
+        expect(details).not.toContain("USE TEMP B-TREE");
+      }
+    } finally {
+      try { store.getRawDb().close(); } catch {}
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("adds the session presence index to an existing database on init", async () => {
+    const { store, dir } = storeInTempDir();
+    const dbPath = join(dir, "vectors.db");
+    try {
+      await store.init();
+      store.getRawDb().exec("DROP INDEX idx_l0_user_timestamp");
+      store.getRawDb().close();
+      const reopened = new VectorStore(dbPath, 0);
+      await reopened.init();
+      const indexes = reopened.getRawDb().prepare("PRAGMA index_list(l0_conversations)").all() as Array<{ name: string }>;
+      expect(indexes.map((index) => index.name)).toContain("idx_l0_user_timestamp");
+      reopened.getRawDb().close();
+    } finally {
+      try { store.getRawDb().close(); } catch {}
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
