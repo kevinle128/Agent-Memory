@@ -277,6 +277,36 @@ describe("the list of a turn in windows", () => {
     store.close();
   });
 
+  it("reads the seqs of many pids once when nothing is written in the pauses", async () => {
+    const { store, db } = open();
+    const PIDS = 200;
+    const PER_PID = 128;
+    for (let i = 0; i < PIDS * PER_PID; i++) addRow(db, i + 1, "req", `e${i + 1}`, "a", String(i % PIDS));
+    let fetched = 0;
+    const prepare = db.prepare.bind(db);
+    let now = 0;
+    const spies = [
+      vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+        const s = prepare(sql);
+        if (!/ORDER BY seq LIMIT/.test(sql)) return s;
+        const all = s.all.bind(s);
+        return Object.assign(s, { all: (...args: never[]) => { const found = all(...args); fetched += found.length; return found; } });
+      }) as never),
+      // Every window is followed by a pause.
+      vi.spyOn(performance, "now").mockImplementation(() => (now += 50)),
+    ];
+    try {
+      const t = turn("a", null, PIDS * PER_PID);
+      const { rows, windows } = await windowsOf(store, () => store.listRowsOfTurn(t, 0));
+      expect(rows.map((r) => r.seq)).toEqual(Array.from({ length: PIDS * PER_PID }, (_, i) => i + 1));
+      expect(Math.max(...windows.map((w) => w.length))).toBeLessThanOrEqual(128);
+      expect(fetched).toBeLessThanOrEqual(2 * PIDS * PER_PID);
+    } finally {
+      for (const s of spies) s.mockRestore();
+    }
+    store.close();
+  });
+
   it("holds every reply of one exchange, in the turn and after its end", async () => {
     const { store, db } = open();
     addRow(db, 1, "req", "e1", "a", "0");

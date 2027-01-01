@@ -2306,6 +2306,11 @@ export class DeviceCaptureStore {
         WHERE q.device_id = ? AND q.stream_id = ? AND q.kind = 'req' AND q.seq > ? AND q.seq <= ? AND ${where("q")}) ${late})`];
     });
     const statement = this.db.prepare(this.oneRowEach(parts));
+    // The writes of this connection and the commits of other connections to each file: when none came in a pause, the seqs
+    // that the cursors hold are still all the rows, and they are not read again. Prepared at the first pause.
+    let writeCounts: StatementSync[] | undefined;
+    const writes = () => (writeCounts ??= [this.db.prepare("SELECT total_changes() AS n"), ...files.map((f) => this.db.prepare(`PRAGMA ${f}.data_version`))])
+      .map((s) => String(Object.values(s.get()!)[0])).join();
     const listed: ListedRow[] = [];
     let from = startSeq;
     let pausedAt = performance.now();
@@ -2365,10 +2370,12 @@ export class DeviceCaptureStore {
       if (from < t.endSeq && performance.now() - pausedAt >= READ_STEP_MS) {
         beforeLeft ??= this.leftCore(t);
         beforeTurn ??= this.turnOfKey(t) !== null;
+        const written = writes();
         await new Promise<void>((resolve) => setImmediate(resolve));
         pausedAt = performance.now();
-        // Rows can arrive in the pause, also between the seqs that the cursors hold: they read again from the end of the window.
-        for (const c of cursors) Object.assign(c, { seqs: [], at: 0, last: from, done: false });
+        // Rows can arrive in the pause, also between the seqs that the cursors hold: after a write they read again from the end
+        // of the window.
+        if (writes() !== written) for (const c of cursors) Object.assign(c, { seqs: [], at: 0, last: from, done: false });
       }
     }
     if (beforeLeft !== undefined && (this.leftCore(t) !== beforeLeft || (this.turnOfKey(t) !== null) !== beforeTurn)) throw new RowsGone();
