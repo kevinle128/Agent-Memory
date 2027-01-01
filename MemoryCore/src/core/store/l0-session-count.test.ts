@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { MongoMemoryStore } from "./mongodb/memory-store.js";
 import { VectorStore } from "./sqlite/memory-store.js";
 import { TcvdbMemoryStore } from "./tcvdb/memory-store.js";
-import type { L0CountFilter } from "./types.js";
+import type { L0CountFilter, SessionKey } from "./types.js";
 
 const since = Date.parse("2026-11-15T02:00:00.000Z");
 const until = Date.parse("2026-11-20T02:00:00.000Z");
@@ -162,32 +162,29 @@ describe("SQLite session count", () => {
     }
   });
 
-  it("uses the user and timestamp covering index for the limited query", async () => {
+  it("drops a stale session presence index without losing messages", async () => {
     const { store, dir } = storeInTempDir();
+    const dbPath = join(dir, "vectors.db");
     try {
       await store.init();
-      const db = store.getRawDb();
-      const originalPrepare = db.prepare;
-      const prepared: string[] = [];
-      db.prepare = function (sql) {
-        prepared.push(sql);
-        return originalPrepare.call(this, sql);
-      };
+      await store.upsertL0(row("first"));
+      await store.upsertL0(row("second", { timestamp: until }));
+      store.getRawDb().exec("CREATE INDEX idx_l0_user_timestamp ON l0_conversations(user_id, timestamp)");
+      store.getRawDb().close();
+
+      const reopened = new VectorStore(dbPath, 0);
       try {
-        store.countL0Exact({ userId: "user-id", timeStartMs: since, timeEndMs: until }, 1);
+        await reopened.init();
+        const indexes = reopened.getRawDb().prepare("PRAGMA index_list(l0_conversations)").all() as Array<{ name: string }>;
+        expect(indexes.map((index) => index.name)).not.toContain("idx_l0_user_timestamp");
+        expect(reopened.querySessionMessageIds({
+          teamId: "team-id",
+          userId: "user-id",
+          agentId: "agent-id",
+          sessionId: "session-id",
+        })).toEqual(["first", "second"]);
       } finally {
-        db.prepare = originalPrepare;
-      }
-      expect(prepared).toHaveLength(1);
-      const statement = prepared[0];
-      expect(statement).toBeDefined();
-      const explain = () => store.getRawDb().prepare(`EXPLAIN QUERY PLAN ${statement}`).all() as Array<{ detail: string }>;
-      for (const plan of [explain(), (store.getRawDb().exec("ANALYZE"), explain())]) {
-        const details = plan.map((entry) => entry.detail).join("\n");
-        expect(details).toContain("USING COVERING INDEX idx_l0_user_timestamp");
-        expect(details).toContain("(user_id=? AND timestamp>? AND timestamp<?)");
-        expect(details).not.toContain("SCAN l0_conversations");
-        expect(details).not.toContain("USE TEMP B-TREE");
+        try { reopened.getRawDb().close(); } catch {}
       }
     } finally {
       try { store.getRawDb().close(); } catch {}
@@ -195,18 +192,54 @@ describe("SQLite session count", () => {
     }
   });
 
-  it("adds the session presence index to an existing database on init", async () => {
+  it("does not create the session presence index on a fresh file", async () => {
     const { store, dir } = storeInTempDir();
-    const dbPath = join(dir, "vectors.db");
     try {
       await store.init();
-      store.getRawDb().exec("DROP INDEX idx_l0_user_timestamp");
+      const indexes = store.getRawDb().prepare("PRAGMA index_list(l0_conversations)").all() as Array<{ name: string }>;
+      expect(indexes.map((index) => index.name)).not.toContain("idx_l0_user_timestamp");
+    } finally {
+      try { store.getRawDb().close(); } catch {}
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("uses the user agent session index for session message ids", async () => {
+    const { store, dir } = storeInTempDir();
+    const dbPath = join(dir, "vectors.db");
+    const key: SessionKey = { teamId: "team-id", userId: "user-id", agentId: "agent-id", sessionId: "session-id" };
+    try {
+      await store.init();
+      await store.upsertL0(row("message"));
+      store.getRawDb().exec("CREATE INDEX idx_l0_user_timestamp ON l0_conversations(user_id, timestamp)");
       store.getRawDb().close();
+
       const reopened = new VectorStore(dbPath, 0);
-      await reopened.init();
-      const indexes = reopened.getRawDb().prepare("PRAGMA index_list(l0_conversations)").all() as Array<{ name: string }>;
-      expect(indexes.map((index) => index.name)).toContain("idx_l0_user_timestamp");
-      reopened.getRawDb().close();
+      try {
+        await reopened.init();
+        const db = reopened.getRawDb();
+        const originalPrepare = db.prepare;
+        const prepared: string[] = [];
+        db.prepare = function (sql) {
+          prepared.push(sql);
+          return originalPrepare.call(this, sql);
+        };
+        try {
+          expect(reopened.querySessionMessageIds(key)).toEqual(["message"]);
+        } finally {
+          db.prepare = originalPrepare;
+        }
+        expect(prepared).toHaveLength(1);
+        const statement = prepared[0];
+        expect(statement).toBeDefined();
+        const details = reopened.getRawDb()
+          .prepare(`EXPLAIN QUERY PLAN ${statement}`)
+          .all(key.sessionId, key.teamId, key.userId, key.agentId) as Array<{ detail: string }>;
+        expect(details.map((entry) => entry.detail).join("\n"))
+          .toContain("USING INDEX idx_l0_user_agent_session");
+      } finally {
+        try { reopened.getRawDb().close(); } catch {}
+      }
     } finally {
       try { store.getRawDb().close(); } catch {}
       rmSync(dir, { recursive: true, force: true });

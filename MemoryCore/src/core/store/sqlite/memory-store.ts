@@ -831,7 +831,8 @@ export class VectorStore implements IMemoryStore {
     // Isolation indexes (three-dim tenancy)
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_l0_user_agent_session ON l0_conversations(user_id, agent_id, session_id)");
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_l0_user_recorded  ON l0_conversations(user_id, recorded_at)");
-    this.db.exec("CREATE INDEX IF NOT EXISTS idx_l0_user_timestamp ON l0_conversations(user_id, timestamp)");
+    // Without statistics SQLite takes this index for session lists and reads all messages of a person for each session.
+    this.db.exec("DROP INDEX IF EXISTS idx_l0_user_timestamp");
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_l0_agent_recorded ON l0_conversations(agent_id, recorded_at)");
     this.fillIsolationColumns("l0_conversations");
 
