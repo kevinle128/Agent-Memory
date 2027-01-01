@@ -28,6 +28,8 @@ import { AccountAssigner, type AssignResult, type MoveResult } from "./assignmen
 import type { DeviceLoginStore, LoginAccount } from "./store.js";
 
 const SWEEP_MS = 15_000;
+// The plugin shows this notice for six hours, so retry one hour before it expires.
+const NO_ACCOUNT_REPEAT_MS = 5 * 60 * 60_000;
 /** A stored token good for longer than this is fresh enough: the Device that asked gets it as a `login` instead of a refresh. */
 const NEED_REFRESH_FRESH_MS = 60_000;
 /** Name of the Quota Window a Device report writes; a newer report of the same name replaces it. */
@@ -95,6 +97,8 @@ export class DeviceLoginService {
   private readonly sessionsKnown = new Set<string>();
   /** Per connected device, the login version it last confirmed for each account. A 401 report is about that login. */
   private readonly confirmed = new Map<string, Map<string, number>>();
+  /** Keeps the last successful none message so equal heartbeats stay silent. */
+  private readonly lastNoAccount = new Map<string, Map<ToolName, [string, number]>>();
   private sweep: NodeJS.Timeout | null = null;
 
   constructor(
@@ -248,6 +252,7 @@ export class DeviceLoginService {
     this.identities.delete(conn.deviceId);
     this.sessionsKnown.delete(conn.deviceId);
     this.confirmed.delete(conn.deviceId);
+    this.lastNoAccount.delete(conn.deviceId);
     this.coordinator.onDeviceGone(conn.deviceId);
     this.mirrorSessionsOf(conn.deviceId);
   }
@@ -609,6 +614,7 @@ export class DeviceLoginService {
    * acks its delivery id. The login goes first, so the device has the account when it switches.
    */
   sendUse(deviceId: string, tool: ToolName, account: LoginAccount, deliveryId?: string, requestId?: string): boolean {
+    this.lastNoAccount.get(deviceId)?.delete(tool);
     this.pushLoginTo(deviceId, account);
     return this.registry.send(deviceId, {
       type: "use", tool, account: account.id, email: account.email, version: account.version, delivery_id: deliveryId, request_id: requestId,
@@ -695,10 +701,19 @@ export class DeviceLoginService {
   private moveOffUnserved(deviceId: string, userId: string, tool: ToolName, oldAccountId: string, reason: string): void {
     if (this.hasValidPendingMove(deviceId, userId, tool)) return;
     const next = this.assigner.assign(deviceId, userId, tool);
-    if (next.kind === "use") this.sendUse(deviceId, tool, next.account, next.deliveryId);
-    else {
+    if (next.kind === "use") {
+      this.sendUse(deviceId, tool, next.account, next.deliveryId);
+    } else {
+      const last = this.lastNoAccount.get(deviceId)?.get(tool);
+      const current = `${oldAccountId}\0${reason}\0${next.reason}`;
       this.store.clearAssignment(deviceId, tool);
-      this.registry.send(deviceId, { type: "assign-none", tool, earliest_reset_at: next.earliestResetAt, reason: next.reason });
+      if (last?.[0] === current && Date.now() - last[1] < NO_ACCOUNT_REPEAT_MS) return;
+      const sent = this.registry.send(deviceId, { type: "assign-none", tool, earliest_reset_at: next.earliestResetAt, reason: next.reason });
+      if (sent) {
+        const repeats = this.lastNoAccount.get(deviceId) ?? new Map<ToolName, [string, number]>();
+        repeats.set(tool, [current, Date.now()]);
+        this.lastNoAccount.set(deviceId, repeats);
+      }
     }
     this.log.info(`device-logins: moved device=${deviceId} tool=${tool} off account=${oldAccountId} reason=${reason} to=${next.kind === "use" ? next.account.id : "none"}`);
   }
@@ -792,6 +807,10 @@ export class DeviceLoginService {
     accounts: Partial<Record<ToolName, string>> | undefined,
     applied: Partial<Record<ToolName, string>> | undefined,
   ): void {
+    const repeats = this.lastNoAccount.get(conn.deviceId);
+    if (repeats) {
+      for (const tool of repeats.keys()) if (!accounts?.[tool]) repeats.delete(tool);
+    }
     for (const [tool, id] of Object.entries(accounts ?? {}) as Array<[ToolName, string]>) {
       const a = this.served(id, conn.userId);
       // A device that still reports an account the provider refused for it is not bound to it again; it is moved off.
@@ -805,6 +824,8 @@ export class DeviceLoginService {
       const reason = this.unservedReason(id, conn.userId) ?? (refused ? "refused" : null);
       if (reason && this.toolsOf(conn.deviceId).includes(tool) && (!a || a.provider === tool)) {
         this.moveOffUnserved(conn.deviceId, conn.userId, tool, id, reason);
+      } else {
+        this.lastNoAccount.get(conn.deviceId)?.delete(tool);
       }
     }
     for (const deliveryId of Object.values(applied ?? {})) this.store.confirmMove(conn.deviceId, deliveryId);

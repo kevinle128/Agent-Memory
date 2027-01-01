@@ -686,6 +686,217 @@ describe("a device bound to an account that can no longer serve it", () => {
     expect(g.store.getAssignments(g.devices.a1)).toEqual([]);
   });
 
+  const noAccountFrames = (t: { frames: ServerMessage[] }) => t.frames.filter((f) => f.type === "assign-none");
+  const movedLogs = (t: { logs: string[] }) => t.logs.filter((line) => line.includes("moved device=") && line.includes("to=none"));
+  type ReportTool = "claude" | "codex" | "agy";
+  type ReportClient = { send(m: unknown): void; waitFor(type: string): Promise<ServerMessage> };
+  let reportId = 0;
+  const report = async (a1: ReportClient, account?: string | Partial<Record<ReportTool, string>>, tools: ReportTool[] = ["claude"]) => {
+    const accounts = typeof account === "string" ? { claude: account } : account ?? {};
+    a1.send({ type: "heartbeat", tools, accounts });
+    const request_id = `current-${++reportId}`;
+    a1.send({ type: "current", request_id });
+    expect(await a1.waitFor("current-result")).toMatchObject({ type: "current-result", request_id });
+  };
+
+  it("silences an equal no-account heartbeat and sends it again after a heartbeat names no account", async () => {
+    const t = await boundToOld();
+    removeFromPool(t, NEW);
+    removeFromPool(t, OLD);
+    await report(t.a1, OLD);
+    await report(t.a1, OLD);
+    expect(noAccountFrames(t.a1)).toHaveLength(1);
+    expect(movedLogs(t)).toHaveLength(1);
+    await report(t.a1);
+    await report(t.a1, OLD);
+    expect(noAccountFrames(t.a1)).toHaveLength(2);
+    expect(movedLogs(t)).toHaveLength(2);
+  });
+
+  it("sends no-account again after an account is found", async () => {
+    const t = await boundToOld();
+    removeFromPool(t, NEW);
+    removeFromPool(t, OLD);
+    await report(t.a1, OLD);
+    await report(t.a1, OLD);
+    expect(noAccountFrames(t.a1)).toHaveLength(1);
+    await t.seedLogin(t.a1, NEW);
+    await report(t.a1, OLD);
+    expect(uses(t.a1)).toHaveLength(1);
+    t.setAccount(NEW, { enabled: 0 });
+    await report(t.a1, OLD);
+    expect(noAccountFrames(t.a1)).toHaveLength(2);
+  });
+
+  it("clears no-account after an admin move finds an account", async () => {
+    const t = await boundToOld();
+    removeFromPool(t, NEW);
+    removeFromPool(t, OLD);
+    await report(t.a1, OLD);
+    await report(t.a1, OLD);
+    expect(noAccountFrames(t.a1)).toHaveLength(1);
+    await t.seedLogin(t.a1, NEW);
+    t.a1.send({ type: "move", tool: "claude", email: "new@x.com", request_id: "admin-move" });
+    expect(await t.a1.waitFor("use")).toMatchObject({ account: NEW, request_id: "admin-move" });
+    t.setAccount(NEW, { enabled: 0 });
+    await report(t.a1, OLD);
+    expect(noAccountFrames(t.a1)).toHaveLength(2);
+  });
+
+  it("sends no-account again after the machine connects again", async () => {
+    const t = await boundToOld();
+    removeFromPool(t, NEW);
+    removeFromPool(t, OLD);
+    await report(t.a1, OLD);
+    await report(t.a1, OLD);
+    expect(noAccountFrames(t.a1)).toHaveLength(1);
+    t.a1.ws.close();
+    await t.a1.closed;
+    const again = await t.connect(t.keys.a1.key_value, {}, { tools: null });
+    await report(again, OLD);
+    expect(noAccountFrames(again)).toHaveLength(1);
+  });
+
+  it("sends no-account again after the machine reports another account", async () => {
+    const t = await boundToOld();
+    removeFromPool(t, NEW);
+    removeFromPool(t, OLD);
+    await report(t.a1, OLD);
+    await report(t.a1, OLD);
+    expect(noAccountFrames(t.a1)).toHaveLength(1);
+    await t.seedLogin(t.a1, THIRD);
+    await report(t.a1, THIRD);
+    t.setAccount(THIRD, { enabled: 0 });
+    await report(t.a1, OLD);
+    expect(noAccountFrames(t.a1)).toHaveLength(2);
+  });
+
+  it("sends no-account again when the old-account reason changes", async () => {
+    const t = await setup();
+    const a1 = await t.connect(t.keys.a1.key_value);
+    await t.seedLogin(a1, OLD, "claude", { enabled: false });
+    t.store.setAssignment(t.devices.a1, "claude", OLD, Date.now());
+    await report(a1, OLD);
+    await report(a1, OLD);
+    expect(noAccountFrames(a1)).toHaveLength(1);
+    t.setAccount(OLD, { enabled: 1, status: "auth_error" });
+    await report(a1, OLD);
+    expect(noAccountFrames(a1)).toHaveLength(2);
+  });
+
+  it("sends no-account again when the next-account reason changes", async () => {
+    const t = await setup();
+    const a1 = await t.connect(t.keys.a1.key_value);
+    await t.seedLogin(a1, OLD, "claude", { enabled: false });
+    t.store.setAssignment(t.devices.a1, "claude", OLD, Date.now());
+    await report(a1, OLD);
+    await report(a1, OLD);
+    expect(noAccountFrames(a1)).toHaveLength(1);
+    await t.seedLogin(a1, NEW, "claude", { status: "exhausted", exhaustedUntil: Date.now() + HOUR });
+    await report(a1, OLD);
+    expect(noAccountFrames(a1)).toHaveLength(2);
+  });
+
+  it("does not remember a no-account message when its first send fails", async () => {
+    const t = await boundToOld();
+    removeFromPool(t, NEW);
+    removeFromPool(t, OLD);
+    const registry = (t.service as unknown as { registry: { send: (...args: never[]) => boolean } }).registry;
+    vi.spyOn(registry, "send").mockImplementationOnce(() => false);
+    await report(t.a1, OLD);
+    expect(noAccountFrames(t.a1)).toHaveLength(0);
+    await report(t.a1, OLD);
+    expect(noAccountFrames(t.a1)).toHaveLength(1);
+  });
+
+  it("sends no-account again when a failed send is retried after five hours", async () => {
+    const t = await boundToOld();
+    removeFromPool(t, NEW);
+    removeFromPool(t, OLD);
+    const registry = (t.service as unknown as { registry: { send: (...args: never[]) => boolean } }).registry;
+    const realNow = Date.now();
+    let now = realNow;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      await report(t.a1, OLD);
+      expect(noAccountFrames(t.a1)).toHaveLength(1);
+      now += 5 * 60 * 60_000;
+      vi.spyOn(registry, "send").mockImplementationOnce(() => false);
+      await report(t.a1, OLD);
+      expect(noAccountFrames(t.a1)).toHaveLength(1);
+      await report(t.a1, OLD);
+      expect(noAccountFrames(t.a1)).toHaveLength(2);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("sends no-account again after the old account is usable and then unusable", async () => {
+    const t = await setup();
+    const a1 = await t.connect(t.keys.a1.key_value);
+    await t.seedLogin(a1, OLD, "claude", { enabled: false });
+    t.store.setAssignment(t.devices.a1, "claude", OLD, Date.now());
+    await report(a1, OLD);
+    await report(a1, OLD);
+    expect(noAccountFrames(a1)).toHaveLength(1);
+    t.setAccount(OLD, { enabled: 1, status: "active" });
+    await report(a1, OLD);
+    t.setAccount(OLD, { enabled: 0 });
+    await report(a1, OLD);
+    expect(noAccountFrames(a1)).toHaveLength(2);
+  });
+
+  it("clears the assignment even when an equal no-account repeat is silent", async () => {
+    const t = await boundToOld();
+    removeFromPool(t, NEW);
+    removeFromPool(t, OLD);
+    await report(t.a1, OLD);
+    t.store.setAssignment(t.devices.a1, "claude", OLD, Date.now());
+    await report(t.a1, OLD);
+    expect(noAccountFrames(t.a1)).toHaveLength(1);
+    expect(t.store.getAssignments(t.devices.a1)).toEqual([]);
+  });
+
+  it("remembers no-account messages separately for two tools", async () => {
+    const t = await boundToOld();
+    const CODEX_OLD = "codex:old@x.com";
+    await t.seedLogin(t.a1, CODEX_OLD);
+    removeFromPool(t, NEW);
+    removeFromPool(t, OLD);
+    removeFromPool(t, CODEX_OLD);
+    const accounts = { claude: OLD, codex: CODEX_OLD } as const;
+    await report(t.a1, accounts, ["claude", "codex"]);
+    await report(t.a1, accounts, ["claude", "codex"]);
+    expect(noAccountFrames(t.a1)).toHaveLength(2);
+    await report(t.a1, { claude: OLD }, ["claude", "codex"]);
+    await report(t.a1, accounts, ["claude", "codex"]);
+    expect(noAccountFrames(t.a1)).toHaveLength(3);
+  });
+
+  it("resends an equal no-account message after five hours", async () => {
+    const t = await boundToOld();
+    removeFromPool(t, NEW);
+    removeFromPool(t, OLD);
+    const realNow = Date.now();
+    let now = realNow;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      await report(t.a1, OLD);
+      await report(t.a1, OLD);
+      expect(noAccountFrames(t.a1)).toHaveLength(1);
+      expect(movedLogs(t)).toHaveLength(1);
+      now += 5 * 60 * 60_000 - 1;
+      await report(t.a1, OLD);
+      expect(noAccountFrames(t.a1)).toHaveLength(1);
+      now += 1;
+      await report(t.a1, OLD);
+      expect(noAccountFrames(t.a1)).toHaveLength(2);
+      expect(movedLogs(t)).toHaveLength(2);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   describe.each([
     ["disabled", { enabled: 0 }],
     ["needs_login", { status: "auth_error" }],

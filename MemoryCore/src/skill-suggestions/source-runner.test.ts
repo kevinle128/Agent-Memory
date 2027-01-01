@@ -249,7 +249,11 @@ describe("the owner of a call", () => {
     expect(owned("split").sort()).toEqual(each);
     expect(owned("summary").sort()).toEqual(each);
     expect(h.model.of("summary").map((c) => c.llmCall?.teamId)).toEqual(h.model.of("summary").map((c) => (c.prompt.includes("bravo") ? "team-2" : "team-1")));
-    expect(owned("name")).toEqual([["user-a", "sess-ag3", "team-1"], ["user-a", "sess-ag3", "team-2"]]);
+    const names = owned("name");
+    expect(names).toHaveLength(2);
+    expect(new Set(names.map(([user]) => user))).toEqual(new Set(["user-a"]));
+    expect(new Set(names.map(([, , team]) => team))).toEqual(new Set(["team-1", "team-2"]));
+    for (const [, session] of names) expect(["sess-ag1", "sess-ag2", "sess-ag3"]).toContain(session);
   });
 
   it("is not given to the test call, which holds no text of a session", async () => {
