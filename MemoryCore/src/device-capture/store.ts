@@ -2272,24 +2272,23 @@ export class DeviceCaptureStore {
     });
     const active = files.flatMap((file, i) => pids[i]!.length ? [{ file, pids: pids[i]! }] : []);
     if (active.length === 0) return [];
-    const count = active.reduce((total, { pids: values }) => total + values.length, 0);
-    const perPid = Math.max(1, Math.floor(128 / count));
-    const bounds = active.map(({ file: f, pids: values }) => {
-      const { pids: sql, pidArgs } = rowsByKey(t, f, values);
-      const statement = t.agentKey
-        ? this.db.prepare(`${sql}SELECT MIN((SELECT seq FROM ${f}.device_capture_rows INDEXED BY device_capture_rows_key
-            WHERE device_id = ? AND stream_id = ? AND seq > ? AND agent_key = ? AND pid IS pids.pid
-            ORDER BY seq LIMIT 1 OFFSET ${perPid - 1})) AS seq FROM pids`)
-        : this.db.prepare(`SELECT MIN(seq) AS seq FROM (
-            SELECT seq FROM ${f}.device_capture_rows INDEXED BY device_capture_rows_key
-            WHERE device_id = ? AND stream_id = ? AND seq > ? AND agent_key IS NULL AND pid IS ?
-            ORDER BY seq LIMIT 1 OFFSET ${perPid - 1}
-          )`);
-      const args = t.agentKey
-        ? [...pidArgs, t.deviceId, t.streamId, t.agentKey]
-        : [t.deviceId, t.streamId, t.pid];
-      return { statement, args };
+    // A cursor for each pid of each file holds the next seqs of its rows, at most `WINDOW_ROWS` at a time. The end of a window
+    // is the 128th of all known seqs, and never above a seq that a cursor with more rows has not read yet: so a window holds
+    // at most 128 own rows whatever the number of pids, and each row is read by a cursor once.
+    const WINDOW_ROWS = 128;
+    const cursors = active.flatMap(({ file: f, pids: values }) => {
+      const next = this.db.prepare(`SELECT seq FROM ${f}.device_capture_rows INDEXED BY device_capture_rows_key
+        WHERE device_id = ? AND stream_id = ? AND seq > ? AND ${t.agentKey ? "agent_key = ?" : "agent_key IS NULL"} AND pid IS ?
+        ORDER BY seq LIMIT ${WINDOW_ROWS}`);
+      return values.map((pid) => ({ next, pid, seqs: [] as number[], at: 0, last: startSeq, done: false }));
     });
+    const fill = (c: (typeof cursors)[number]) => {
+      const found = (c.next.all(...(t.agentKey ? [t.deviceId, t.streamId, c.last, t.agentKey, c.pid] : [t.deviceId, t.streamId, c.last, c.pid])) as { seq: number }[]).map((r) => Number(r.seq));
+      c.seqs = found.filter((seq) => seq <= t.endSeq);
+      c.at = 0;
+      if (found.length > 0) c.last = found.at(-1)!;
+      c.done = found.length < WINDOW_ROWS || c.last >= t.endSeq;
+    };
     const parts = active.flatMap(({ file: f, pids: values }) => {
       const { pids: pidSql, from: fromRows, where } = rowsByKey(t, f, values);
       const asked = files
@@ -2313,8 +2312,20 @@ export class DeviceCaptureStore {
     let beforeLeft: boolean | undefined;
     let beforeTurn: boolean | undefined;
     while (from < t.endSeq) {
-      const ends = bounds.map(({ statement, args }) => Number((statement.get(...args.slice(0, -1), from, args.at(-1)!) as { seq: number | null }).seq ?? t.endSeq));
-      const upTo = Math.min(t.endSeq, ...ends);
+      let bound = t.endSeq;
+      const known: number[] = [];
+      for (const c of cursors) {
+        if (c.at >= c.seqs.length && !c.done) fill(c);
+        if (!c.done && c.seqs.length > 0) bound = Math.min(bound, c.seqs.at(-1)!);
+      }
+      for (const c of cursors) {
+        for (let i = c.at; i < c.seqs.length && c.seqs[i]! <= bound; i++) known.push(c.seqs[i]!);
+      }
+      known.sort((a, b) => a - b);
+      const upTo = known.length > WINDOW_ROWS ? known[WINDOW_ROWS - 1]! : bound;
+      for (const c of cursors) {
+        while (c.at < c.seqs.length && c.seqs[c.at]! <= upTo) c.at++;
+      }
       const args: (string | number | null)[] = [];
       for (const { file: f, pids: values } of active) {
         const { pidArgs } = rowsByKey(t, f, values);
