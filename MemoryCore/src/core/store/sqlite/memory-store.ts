@@ -831,6 +831,7 @@ export class VectorStore implements IMemoryStore {
     // Isolation indexes (three-dim tenancy)
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_l0_user_agent_session ON l0_conversations(user_id, agent_id, session_id)");
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_l0_user_recorded  ON l0_conversations(user_id, recorded_at)");
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_l0_user_timestamp ON l0_conversations(user_id, timestamp)");
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_l0_agent_recorded ON l0_conversations(agent_id, recorded_at)");
     this.fillIsolationColumns("l0_conversations");
 
@@ -2488,12 +2489,12 @@ export class VectorStore implements IMemoryStore {
   }
 
   /** countL0's query, but a closed database or degraded store throws instead of looking like zero rows. */
-  countL0Exact(filter?: L0CountFilter): number {
+  countL0Exact(filter?: L0CountFilter, limit?: number): number {
     if (this.degraded) throw new Error(`${TAG} countL0Exact refused: store is degraded`);
-    return this.queryL0Count(filter);
+    return this.queryL0Count(filter, limit);
   }
 
-  private queryL0Count(filter?: L0CountFilter): number {
+  private queryL0Count(filter?: L0CountFilter, limit?: number): number {
     const conditions: string[] = [];
     const params: SQLInputValue[] = [];
 
@@ -2527,9 +2528,12 @@ export class VectorStore implements IMemoryStore {
     }
 
     const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const statement = limit === undefined
+      ? `SELECT COUNT(*) AS cnt FROM l0_conversations ${where}`
+      : `SELECT COUNT(*) AS cnt FROM (SELECT 1 FROM l0_conversations ${where} LIMIT ?)`;
     const row = this.db
-      .prepare(`SELECT COUNT(*) AS cnt FROM l0_conversations ${where}`)
-      .get(...params) as { cnt: number } | undefined;
+      .prepare(statement)
+      .get(...(limit === undefined ? params : [...params, limit])) as { cnt: number } | undefined;
     const total = row?.cnt ?? 0;
     this.logger?.debug?.(`${TAG} [L0-count] total=${total}`);
     return total;

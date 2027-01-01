@@ -35,7 +35,7 @@ const TAG = "[META-V3-INTERNAL]";
 /** The slice of the memory store this route reads. countL0 can report 0 for a failed query, so this route uses countL0Exact. */
 interface SessionCountStore {
   isDegraded?: () => boolean;
-  countL0Exact?(filter?: { userId?: string; timeStartMs?: number; timeEndMs?: number }): number | Promise<number>;
+  countL0Exact?(filter?: { userId?: string; timeStartMs?: number; timeEndMs?: number }, limit?: number): number | Promise<number>;
 }
 
 export interface InternalMetaRouterDeps {
@@ -180,7 +180,7 @@ async function sessionPresence(
   }
   if (!store?.countL0Exact || store.isDegraded?.()) return errorEnvelope(503, STORE_UNAVAILABLE, requestId);
   try {
-    const count = await store.countL0Exact({ userId, timeStartMs: sinceMs, timeEndMs: untilMs });
+    const count = await store.countL0Exact({ userId, timeStartMs: sinceMs, timeEndMs: untilMs }, 1);
     if (!Number.isFinite(count) || count < 0) return errorEnvelope(503, STORE_UNAVAILABLE, requestId);
     return successEnvelope({ has_session: count > 0 }, requestId);
   } catch {

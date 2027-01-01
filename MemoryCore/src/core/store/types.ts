@@ -796,10 +796,11 @@ export interface IMemoryStore extends MemoryPromptStore, MemoryGenerationRefStor
   countL0(filter?: L0CountFilter): MaybePromise<number>;
   /**
    * Same window as countL0, including `timestamp` on every backend.
+   * When `limit` is set, the count may stop there; a store that cannot stop early returns the full count.
    * Throws when the store is degraded or the query fails. Session presence uses this
    * so a broken read is not reported as zero. countL0 stays fault-tolerant for older callers.
    */
-  countL0Exact?(filter?: L0CountFilter): MaybePromise<number>;
+  countL0Exact?(filter?: L0CountFilter, limit?: number): MaybePromise<number>;
   queryL0ForL1(sessionKey: string, afterRecordedAtMs?: number, limit?: number): MaybePromise<L0QueryRow[]>;
   queryL0GroupedBySessionId(sessionKey: string, afterRecordedAtMs?: number, limit?: number): MaybePromise<L0SessionGroup[]>;
   /**
