@@ -1047,7 +1047,7 @@ export const zhCN = {
   'member.copyKey.none': '没有有效的 API key',
   'member.copyKey.done': '已复制 {{name}} 的 API key',
   'member.copyKey.failed': '浏览器不允许写入剪贴板',
-  'member.copyKey.refused': '只有当该账号仅作为 service 账号使用、且所在团队都由你管理时，才能复制它的 key。',
+  'member.copyKey.refused': '你只能复制自己的 key，以及你管理的团队中成员的 key。',
   'member.role.creator': ' · 创建者',
   'member.me': ' （你）',
   'member.role.promote.confirm': '将 {{name}} 设为 {{team}} 的管理员？',

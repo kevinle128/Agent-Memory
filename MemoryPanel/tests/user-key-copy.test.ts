@@ -15,11 +15,11 @@ vi.mock('../web/src/pages/ChatMemoryPage/utils/memory-utils', () => ({
 const { canCopyMemberKey, copyUserKeyToClipboard, hasValidUserKey, copyKeyErrorTextKey } = await import('../web/src/lib/user-key-copy');
 
 describe('copy button visibility', () => {
-  it('shows to the System Admin and to an admin of the team, only on a service card', () => {
-    expect(canCopyMemberKey(true, false, 'service')).toBe(true);
-    expect(canCopyMemberKey(false, true, 'service')).toBe(true);
-    expect(canCopyMemberKey(false, false, 'service')).toBe(false);
-    for (const role of ['admin', 'member', 'reviewer']) expect(canCopyMemberKey(true, true, role)).toBe(false);
+  it('shows on every card to an admin, and on the own card to everyone', () => {
+    expect(canCopyMemberKey(true, false, false)).toBe(true);
+    expect(canCopyMemberKey(false, true, false)).toBe(true);
+    expect(canCopyMemberKey(false, false, true)).toBe(true);
+    expect(canCopyMemberKey(false, false, false)).toBe(false);
   });
 });
 

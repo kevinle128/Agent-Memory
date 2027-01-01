@@ -1156,71 +1156,38 @@ export class MetadataService {
   }
 
   /**
-   * The rule of `user-key/reveal`. A System Admin gets what `revealUserKey` gives. Any other caller gets a key only
-   * when all that the key opens is managed by the caller: the account has no outside sign-in, is not a System Admin
-   * or an internal account, is only a `service` member of its teams (one of them active at least), and the caller is an active admin of each
-   * of these teams. Every refusal reads the same, so it does not tell whether the account exists.
+   * The rule of `user-key/reveal`: a person gets their own key, a System Admin gets the key of any account but another
+   * System Admin, and an active admin of an active team gets the key of its active members, except System Admins
+   * and internal accounts. Every refusal reads the same, so it does not tell whether the account exists.
    */
   async revealUserKeyForCaller(userId: string, ctx: V3AuthContext): Promise<{ key_id: string; key_value: string }> {
-    if (ctx.isSystemAdmin) return this.revealUserKey(userId, ctx.userId);
-    if (!(await this.isServiceAccountManagedBy(userId, this.requireCallerId(ctx)))) {
-      throw new MetadataError(
-        "permission_denied",
-        "the key of this account can be shown only when it is used as a service only, in teams that you manage",
-      );
+    const callerId = this.requireCallerId(ctx);
+    if (userId !== callerId && !(await this.mayRevealKeyOf(userId, callerId, ctx.isSystemAdmin))) {
+      throw new MetadataError("permission_denied", "you can copy only your own key and the keys of members of a team that you manage");
     }
-    // A device key belongs to one computer of a person and opens the device login.
+    // A device key belongs to one computer, and the login with a key refuses it.
     return this.newestValidKey(userId, (key) => userKeyKind(key.metadata_json) !== "device");
   }
 
-  private async isServiceAccountManagedBy(userId: string, callerId: string): Promise<boolean> {
+  private async mayRevealKeyOf(userId: string, callerId: string, callerIsSystemAdmin: boolean): Promise<boolean> {
+    const user = await this.getUserById(userId);
+    if (!user || isSystemAdminUser(user)) return false;
+    if (callerIsSystemAdmin) return true;
     // Core generates the id of an ordinary account. An internal account has a fixed id and is in no team, so a
     // team admin could add it to their own team.
     if (!isGeneratedId(userId, ID_PREFIX.user)) return false;
-    const user = await this.getUserById(userId);
-    if (!user || isSystemAdminUser(user)) return false;
-    // A sign-in that was bound or that made the account writes another provider or external id: that is a person.
-    const noOutsideSignIn =
-      user.auth_provider === "api_key" ||
-      (user.auth_provider === DEFAULT_AUTH_PROVIDER && user.external_id === user.user_id);
-    if (!noOutsideSignIn) return false;
     const teams = await this.store.listTeamsByUser(userId, { limit: 1000, offset: 0 });
-    // A list that does not fit in one page is not judged on a part of it.
-    if (teams.total > teams.items.length || !teams.items.some((team) => team.status === "active")) return false;
     for (const team of teams.items) {
-      const target = await this.store.getTeamMember(team.team_id, userId);
-      if (target?.role !== "service") return false;
+      if (team.status !== "active") continue;
       const caller = await this.store.getTeamMember(team.team_id, callerId);
-      if (caller?.status !== "active" || caller.role !== "admin") return false;
+      if (caller?.status === "active" && caller.role === "admin") return true;
     }
-    return true;
-  }
-
-  /**
-   * Returns the full value of the newest key of a user that is still valid (active and not expired), for a System
-   * Admin. Only a user who is a `service` member of at least one team can be revealed. The key of another system
-   * admin is not revealed.
-   */
-  async revealUserKey(userId: string, callerUserId?: string): Promise<{ key_id: string; key_value: string }> {
-    const owner = await this.getUserById(userId);
-    if (!owner || (isSystemAdminUser(owner) && owner.user_id !== callerUserId)) {
-      throw new MetadataError("user_key_not_found", `user key not found for user: ${userId}`);
-    }
-    const teams = await this.store.listTeamsByUser(userId, { limit: 1000, offset: 0 });
-    let isService = false;
-    for (const team of teams.items) {
-      const member = await this.store.getTeamMember(team.team_id, userId);
-      if (member && member.status === "active" && member.role === "service") { isService = true; break; }
-    }
-    if (!isService) {
-      throw new MetadataError("permission_denied", "only the key of a service member can be revealed");
-    }
-    return this.newestValidKey(userId);
+    return false;
   }
 
   private async newestValidKey(
     userId: string,
-    permits: (key: UserKeyEntity) => boolean = () => true,
+    permits: (key: UserKeyEntity) => boolean,
   ): Promise<{ key_id: string; key_value: string }> {
     const now = Date.now();
     // Keys come newest first; a user has at most `maxActiveUserKeys` active keys, so one wide page is enough.
