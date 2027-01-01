@@ -4767,6 +4767,10 @@ export class MetadataService {
     };
   }
 
+  async anyMemoryExtractionPeriod(): Promise<boolean> {
+    return await this.store.anyMemoryExtractionPeriod();
+  }
+
   /** The members of a save of a team switch, each once. */
   private async switchMembers({ team_id, mode, user_ids }: { team_id: string; mode: TeamSwitchMode; user_ids: string[] }): Promise<string[]> {
     const ids = [...new Set(user_ids)];

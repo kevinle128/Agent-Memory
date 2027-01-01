@@ -3811,6 +3811,7 @@ export class TdaiGateway {
             }
             return (await state).wasOn(time, messageUserId);
           },
+          () => gateway.ensureMetadataService(instanceId).then((svc) => svc.anyMemoryExtractionPeriod()),
         );
 
         (task as any)._l2ProfileScopes = result.profileScopes;

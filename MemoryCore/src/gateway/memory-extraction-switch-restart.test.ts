@@ -5,6 +5,8 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { batch, exchanges, mark } from "../device-capture/sessions-test-support.js";
 import { SqliteMetadataStore } from "../metadata/store/sqlite-adapter.js";
+import { VectorStore } from "../core/store/sqlite/memory-store.js";
+import { LocalStateBackend } from "../core/state/local-backend.js";
 import { channel, inside, portOf, API_KEY, stubGatewayEnv } from "./server-lifecycle-test-support.js";
 import { TdaiGateway } from "./server.js";
 
@@ -157,6 +159,29 @@ describe("memory extraction switch", () => {
     expect(checkpoint.runner_states["switch-session"].last_l1_cursor).toBeGreaterThan(0);
     expect(checkpoint.runner_states["switch-session"].l1_replay_guard).toEqual([]);
     await second.stop();
+  }, 60_000);
+
+  it("skips a directly queued L1 task before the first switch and reads only the new chat after enabling", async () => {
+    const t = await prepare();
+    const gateway = await start(t.dir, t.model.baseUrl);
+    await add(gateway, t.keys.owner, OWNER, "old chat must stay out");
+    await vi.waitFor(() => expect(t.model.state.bodies).toHaveLength(0), { timeout: 2_000, interval: 100 });
+
+    const backend = (inside(gateway) as unknown as { stateBackend: LocalStateBackend }).stateBackend;
+    const query = vi.spyOn(VectorStore.prototype, "queryL0GroupedBySessionId");
+    query.mockClear();
+    await backend.enqueueTask({
+      id: "direct-l1-task", type: "L1", instanceId: "default", sessionId: "switch-session", teamId: TEAM, agentId: "agent-a",
+      priority: 0, data: { instanceId: "default", teamId: TEAM, agentId: "agent-a" }, createdAt: Date.now(),
+    });
+    await vi.waitFor(async () => expect((await readCheckpoint(t.dir)).runner_states["switch-session"].last_l1_cursor).toBeGreaterThan(0), { timeout: 5_000, interval: 100 });
+    expect(query).not.toHaveBeenCalled();
+
+    await save(gateway, t.keys.owner, "all");
+    await add(gateway, t.keys.owner, OWNER, "new chat may be extracted");
+    await waitForBodies(t.model, 1);
+    expect(t.model.state.bodies[0]).toContain("new chat may be extracted");
+    expect(t.model.state.bodies[0]).not.toContain("old chat must stay out");
   }, 60_000);
 
   it("extracts selected members first and extracts other members only after all is saved", async () => {

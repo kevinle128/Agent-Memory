@@ -659,6 +659,30 @@ describe("createL1Runner failure semantics", () => {
     expect(prompts).toHaveLength(3);
   });
 
+  it("takes the normal JSONL path when the message store is degraded", async () => {
+    const dataDir = await tmpDataDir();
+    const storageDir = await tmpDataDir();
+    const storage = new StorageAdapter(new LocalStorageBackend(storageDir));
+    const content = "degraded path chat";
+    await storage.writeFile("conversations/2023-11-14.jsonl", JSON.stringify({
+      sessionKey: "s-test", sessionId: "sess-A", teamId: "team-A", userId: "on-user", agentId: "agent-A", id: "degraded-row", role: "user", content,
+      recordedAt: new Date(CURSOR_MS).toISOString(), timestamp: CURSOR_MS,
+    }) + "\n");
+    const calls: string[] = [];
+    const runner = pf.createL1Runner({
+      pluginDataDir: dataDir, cfg: makeCfg(), openclawConfig: undefined,
+      vectorStore: { isDegraded: () => true } as unknown as IMemoryStore, embeddingService: undefined, logger,
+      storage, llmRunner: { run: async (params) => { calls.push(params.prompt); return "[]"; } },
+      anyMemoryExtractionPeriod: () => false,
+      isMessageOn: () => true,
+    });
+
+    await runner({ sessionKey: "s-test" });
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toContain(content);
+  });
+
   it("retries a later-group failure among 21 same-millisecond rows without replaying successful inputs", async () => {
     const dataDir = await tmpDataDir();
     const rows = Array.from({ length: 21 }, (_, index) => ({

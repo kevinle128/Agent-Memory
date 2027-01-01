@@ -216,6 +216,8 @@ export interface IMetadataStore {
   // ── Memory extraction switch of a team ──
   getTeamMemoryExtraction(teamId: string): MaybePromise<TeamMemoryExtractionEntity | null>;
   upsertTeamMemoryExtraction(input: UpsertTeamMemoryExtractionInput): MaybePromise<TeamMemoryExtractionEntity>;
+  /** True when a stored switch of any team has an on period. */
+  anyMemoryExtractionPeriod(): MaybePromise<boolean>;
 
   // ── Webhook（Plane workspace ↔ team 映射 + 会话推送目标）──
   /**

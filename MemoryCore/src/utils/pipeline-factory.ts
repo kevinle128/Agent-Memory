@@ -493,6 +493,8 @@ export function createL1Runner(opts: {
   checkpointLock?: import("./checkpoint.js").CheckpointLockOptions;
   /** Gateway policy for whether a message may be read for extraction. */
   isMessageOn?: (teamId: string | undefined, userId: string, time: number) => boolean | Promise<boolean>;
+  /** Gateway question that tells whether a stored switch of any team has an on period. */
+  anyMemoryExtractionPeriod?: () => boolean | Promise<boolean>;
 }): (params: { sessionKey: string }) => Promise<{
   processedCount: number;
   storedCount: number;
@@ -502,7 +504,7 @@ export function createL1Runner(opts: {
   hasFullBacklog: boolean;
   profileScopes: string[];
 }> {
-  const { pluginDataDir, cfg, openclawConfig, vectorStore, embeddingService, logger, getInstanceId, llmRunner, storage, checkpointLock, isMessageOn } = opts;
+  const { pluginDataDir, cfg, openclawConfig, vectorStore, embeddingService, logger, getInstanceId, llmRunner, storage, checkpointLock, isMessageOn, anyMemoryExtractionPeriod } = opts;
   const config = openclawConfig as Record<string, unknown> | undefined;
 
   return async ({ sessionKey }) => {
@@ -544,6 +546,20 @@ export function createL1Runner(opts: {
       // L1_BATCH_PROCESS / L1_BATCH_QUERY.
       type FlatMessage = ConversationMessage & { sessionId: string; teamId?: string; taskId?: string; userId: string; agentId: string; recordedAtMs: number };
       const vectorUsable = !!vectorStore && !vectorStore.isDegraded();
+      if (vectorUsable && anyMemoryExtractionPeriod) {
+        const mark = Date.now() - 1;
+        let neverOn = false;
+        try {
+          neverOn = !(await anyMemoryExtractionPeriod());
+        } catch (error) {
+          logger.warn?.(`${TAG} [l1] Could not read extraction switch history, reading L0: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        if (neverOn) {
+          // No stored switch of any team has an on period, so skip the expensive L0 read. The mark is one millisecond earlier to keep a same-ms first switch-on message.
+          await checkpoint.markL1ExtractionComplete(sessionKey, 0, mark, undefined, { replayGuard: [], failure: null });
+          return { processedCount: 0, storedCount: 0, hasMore: false, hasFullBacklog: false, profileScopes: [] };
+        }
+      }
       const readVectorPage = async (afterCursor: number, limit: number): Promise<FlatMessage[]> => {
         if (!vectorStore || vectorStore.isDegraded()) return [];
         const page: FlatMessage[] = [];

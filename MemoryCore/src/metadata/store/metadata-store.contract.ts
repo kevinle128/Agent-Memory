@@ -1146,6 +1146,16 @@ export function runMetadataStoreContract(
       const save = (teamId: string, mode: "off" | "some" | "all", user_ids: string[] = [], expected_version?: number) =>
         store.upsertTeamMemoryExtraction({ team_id: teamId, mode, user_ids, expected_version });
 
+      it("reports whether any team has ever switched memory extraction on", async () => {
+        expect(await store.anyMemoryExtractionPeriod()).toBe(false);
+        await save("t1", "off");
+        expect(await store.anyMemoryExtractionPeriod()).toBe(false);
+        await save("t2", "all");
+        expect(await store.anyMemoryExtractionPeriod()).toBe(true);
+        await save("t2", "off");
+        expect(await store.anyMemoryExtractionPeriod()).toBe(true);
+      });
+
       it("defaults to off and stores the selected members in periods", async () => {
         expect(await store.getTeamMemoryExtraction("t1")).toBeNull();
         const row = await save("t1", "some", ["u1"]);
