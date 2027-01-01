@@ -6,7 +6,7 @@ import type { DeviceCaptureStore } from "../device-capture/store.js";
 import { loadGatewayConfig } from "../gateway/config.js";
 import { TdaiGateway } from "../gateway/server.js";
 import { IDLE_MS, T0, USER, batch, claudeCall, mark, oneTurn, setup, toolLoop, userText } from "./test-support.js";
-import { FIRST_RUN_MS } from "./store.js";
+import { FIRST_RUN_MS, type SkillSuggestionStore } from "./store.js";
 import { modelCalls, startSkillSuggestions, type DueSession, type SkillSuggestionWorker } from "./worker.js";
 
 const open: { worker?: SkillSuggestionWorker | null; cleanup(): void }[] = [];
@@ -276,10 +276,22 @@ describe("running", () => {
     h.entry.worker = next;
     // A cut-off run counts one try, so it waits as after a failed one.
     h.clock.now += 120_000;
-    await next.runDue();
-    expect(h.runs.map((s) => s.sessionId).sort()).toEqual(agents.map((agent) => `sess-${agent}`));
-    expect(h.runs[0]!.sessionId).toBe("sess-ag4");
-    expect(statuses()).toEqual(["done", "done", "done", "done"]);
+    const workerStore = (next as unknown as { store: SkillSuggestionStore }).store;
+    const taken: string[] = [];
+    const realTakeDue = workerStore.takeDue.bind(workerStore);
+    const takeDue = vi.spyOn(workerStore, "takeDue").mockImplementation((...args) => {
+      const row = realTakeDue(...args);
+      if (row) taken.push(row.sessionId);
+      return row;
+    });
+    try {
+      await next.runDue();
+      expect(taken).toEqual(["sess-ag4", "sess-ag1", "sess-ag2", "sess-ag3"]);
+      expect(h.runs.map((s) => s.sessionId).sort()).toEqual(agents.map((agent) => `sess-${agent}`));
+      expect(statuses()).toEqual(["done", "done", "done", "done"]);
+    } finally {
+      takeDue.mockRestore();
+    }
   });
 
   it("retries a provider error with a growing wait, fails after three tries, and leaves capture and L1 running", async () => {
