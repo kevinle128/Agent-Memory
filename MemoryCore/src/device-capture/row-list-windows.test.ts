@@ -1,0 +1,305 @@
+/** The list of the rows of a turn is read in windows, and other work runs between two of them. What is stored and sent is as if the rows were all there at the start. */
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { archiving, back, call, cleanUp, cut, prove, rowSeqs, sql, textOf } from "./archive-test-support.js";
+import { AGENT, batch, DEV, mark, STREAM, T0, type Rig } from "./sessions-test-support.js";
+import { RowsGone, type CaptureRow, type CaptureTurnMark, type ListedRow, type TurnRecord } from "./store.js";
+import { wsMsgRow, wsOpenRow } from "./test-support.js";
+
+/** What failed in a pause: the service can catch the error of a list. */
+const failures: unknown[] = [];
+afterEach(async () => {
+  await cleanUp();
+  expect(failures.splice(0)).toEqual([]);
+});
+
+type Reader = "buildTimelineOf" | "addTurnCalls" | "exchangesForTurn" | "exchangesWithCalls";
+
+/**
+ * Runs `act` in each pause of one list of rows: the next one, or the next one of `reader`. The list waits for the end of `act`.
+ * `windows` holds the rows that each window gave.
+ */
+function inPauses(h: Rig, act: (pause: number) => unknown, reader?: Reader) {
+  const seen = { pauses: 0, windows: [] as ListedRow[][] };
+  const service = h.service as unknown as Record<string, (...args: unknown[]) => unknown>;
+  const store = h.store as unknown as { listed(...args: unknown[]): ListedRow[] };
+  let armed = !reader;
+  if (reader) {
+    const read = service[reader]!.bind(service);
+    service[reader] = (...args) => ((armed = true), read(...args));
+  }
+  const list = h.store.listRowsOfTurn.bind(h.store);
+  h.store.listRowsOfTurn = async (turn, startSeq) => {
+    if (!armed) return list(turn, startSeq);
+    armed = false;
+    if (reader) delete service[reader];
+    h.store.listRowsOfTurn = list;
+    const [wait, clock, listed] = [globalThis.setImmediate, performance.now.bind(performance), store.listed.bind(store)];
+    let acting = false;
+    let now = 0;
+    const spies = [
+      vi.spyOn(performance, "now").mockImplementation(() => (acting ? clock() : (now += 50))),
+      vi.spyOn(globalThis, "setImmediate").mockImplementation(((go: () => void) => {
+        if (acting) return wait(go);
+        acting = true;
+        return wait(async () => {
+          try {
+            await act(++seen.pauses);
+          } catch (e) {
+            failures.push(e);
+          }
+          acting = false;
+          go();
+        });
+      }) as never),
+    ];
+    store.listed = (...args) => {
+      const rows = listed(...args);
+      if (!acting) seen.windows.push(rows);
+      return rows;
+    };
+    try {
+      return await list(turn, startSeq);
+    } finally {
+      store.listed = listed;
+      for (const s of spies) s.mockRestore();
+    }
+  };
+  return seen;
+}
+
+/** Runs `act` in the first pause only. */
+const inFirstPause = (h: Rig, act: () => unknown, reader?: Reader) => inPauses(h, (pause) => (pause === 1 ? act() : undefined), reader);
+
+const END = 259;
+/** The request and the reply of one exchange in two windows, and the reply of the last request, after the end of the turn. */
+const LATE = [5, 202, END + 1];
+/** The numbers of the request and the reply of each exchange of a turn of three windows. */
+const PAIRS = [[5, 202], [END, END + 1]];
+for (let seq = 1, ask = 0; seq < END; seq++) {
+  if (LATE.includes(seq)) continue;
+  if (ask) PAIRS.push([ask, seq]);
+  ask = ask ? 0 : seq;
+}
+
+interface Turn {
+  rows: CaptureRow[];
+  late: CaptureRow[];
+  mark: CaptureTurnMark;
+}
+const turnOfRows = (rows: CaptureRow[], late: number[], end: CaptureTurnMark): Turn => ({ rows: rows.filter((r) => !late.includes(r.seq)), late: rows.filter((r) => late.includes(r.seq)), mark: end });
+
+/** With `headers` that name no session, no request is in a conversation. */
+const claudeTurn = (headers?: Record<string, string>) => turnOfRows(
+  PAIRS.flatMap(([ask, reply]) => {
+    const [request, response] = call(ask!, 1, headers);
+    return [request!, { ...response!, seq: reply!, t: T0 + reply! }];
+  }).sort((a, b) => a.seq - b.seq),
+  LATE,
+  mark("big", END),
+);
+
+/** One socket: its upgrade, then the same turn with a message for each row. */
+function codexTurn(): Turn {
+  const upgrade = Buffer.from("GET /backend-api/codex/responses HTTP/1.1\r\nsession-id: cx-1\r\n\r\n").toString("base64");
+  const ask = (seq: number) => wsMsgRow(seq, "c2s", { type: "response.create", model: "gpt", input: [{ type: "message", role: "user", content: [{ type: "input_text", text: `question ${seq}` }] }] });
+  const reply = (seq: number) => wsMsgRow(seq, "s2c", { type: "response.completed", response: { id: `r${seq}` } });
+  const rows = [{ ...wsOpenRow(1), req: upgrade }, ...PAIRS.flatMap(([a, b]) => [ask(a! + 1), reply(b! + 1)])].map((r) => ({ ...r, agent: AGENT, t: T0 + r.seq }) as CaptureRow);
+  // A message after the end is of the next turn.
+  return turnOfRows(rows.filter((r) => r.seq <= END + 1).sort((a, b) => a.seq - b.seq), [6, 203], { ...mark("big", END + 1), tool: "codex" });
+}
+
+// Without `settle`, which would wait for the list that waits for this batch.
+const ingest = (h: Rig, rows: CaptureRow[], marks: CaptureTurnMark[] = []) =>
+  h.service.ingest(DEV, batch(rows, marks, rows.length > 0 ? {} : { id: "mark", from: END + 2, to: END + 1 }), { userKey: "k", serviceId: "default" });
+const turnNow = (h: Rig): TurnRecord => h.store.turnOfKey({ deviceId: DEV.deviceId, streamId: STREAM, turnId: "big" } as TurnRecord)!;
+const listNow = (h: Rig) => h.store.listRowsOfTurn(turnNow(h), 0);
+const readNow = async (h: Rig) => (await h.store.rowsOfTurn(turnNow(h), 0)).map((r) => r.seq);
+const allSeqs = (t: Turn) => [...t.rows, ...t.late].map((r) => r.seq).sort((a, b) => a - b);
+
+type All = Awaited<ReturnType<typeof archiving>>;
+
+/** All that Core stored of the turn and all that Langfuse holds, when nothing is left to do. */
+async function result({ h, lf }: All, tool: string) {
+  for (let i = 0; i < 3; i++) {
+    await h.service.settle();
+    await h.drain();
+    await prove(h);
+  }
+  const calls = h.query<{ seq: number; n: number }>(h.sessions, "SELECT seq, n FROM device_capture_turn_calls ORDER BY seq");
+  return {
+    items: h.store.itemsOf(turnNow(h)),
+    l0: [...h.l0].sort(),
+    rows: await h.rows(),
+    done: h.query(h.sessions, "SELECT timeline_done, l0_done, langfuse_done FROM device_capture_turns"),
+    due: h.query(h.sessions, "SELECT * FROM device_capture_conversation_due"),
+    calls: calls.map((c) => c.seq),
+    numbers: calls.map((c) => c.n).sort((a, b) => a - b),
+    text: calls.length > 0 ? await textOf(h, "team-1", tool, tool === "codex" ? "cx-1" : "s-1") : "",
+    // The number of a call follows the order in which the calls came.
+    records: [...lf.records.values()].map(({ metadata: { call: _, proof: __, ...metadata }, ...r }) => ({ ...r, metadata })).sort((a, b) => a.id.localeCompare(b.id)),
+  };
+}
+
+/** The result of a turn that had all its rows before its end came. */
+async function whole(t: Turn) {
+  const all = await archiving();
+  await ingest(all.h, t.rows);
+  await ingest(all.h, t.late);
+  await ingest(all.h, [], [t.mark]);
+  return result(all, t.mark.tool);
+}
+
+/** The result of a turn whose late rows came after its first calls had their numbers: a later call is added at the end of the text. */
+async function numbered(t: Turn) {
+  const all = await archiving();
+  await ingest(all.h, t.rows, [t.mark]);
+  await all.h.service.settle();
+  await ingest(all.h, t.late);
+  return result(all, t.mark.tool);
+}
+
+describe("rows that arrive between two windows", () => {
+  for (const [form, turn, readers] of [
+    ["with a conversation", claudeTurn(), ["buildTimelineOf", "addTurnCalls", "exchangesWithCalls"]],
+    ["without a conversation", claudeTurn({}), ["buildTimelineOf", "addTurnCalls", "exchangesForTurn"]],
+    ["of a Codex socket", codexTurn(), ["buildTimelineOf", "addTurnCalls", "exchangesWithCalls"]],
+  ] as [string, Turn, Reader[]][]) {
+    it(`are stored and sent once, as if they were there at the start, in a turn ${form}`, async () => {
+      const want = await whole(turn);
+      expect(want.records.length).toBeGreaterThan(PAIRS.length - 2);
+      const after = want.calls.length > 0 ? await numbered(turn) : want;
+      expect({ ...after, text: "", records: after.records.map((r) => r.id) }).toEqual({ ...want, text: "", records: want.records.map((r) => r.id) });
+      for (const reader of readers) {
+        const all = await archiving();
+        const at: number[] = [];
+        const seen = inPauses(all.h, (pause) => (at.push(seen.windows.length), pause === 1 ? ingest(all.h, turn.late) : undefined), reader);
+        await ingest(all.h, turn.rows, [turn.mark]);
+        const got = await result(all, turn.mark.tool);
+        expect(at, reader).toEqual([1, 2]);
+        expect(seen.windows).toHaveLength(3);
+        const expected = reader === "buildTimelineOf" ? want : after;
+        for (const part of Object.keys(want) as (keyof typeof want)[]) expect(got[part], `${reader}: ${part}`).toEqual(expected[part]);
+      }
+    });
+  }
+
+  it("do not make the list longer when one arrives in every pause", async () => {
+    const { h } = await archiving();
+    const t = claudeTurn();
+    await ingest(h, t.rows, [t.mark]);
+    await h.service.settle();
+    const seen = inPauses(h, (pause) => (t.late[pause - 1] ? ingest(h, [t.late[pause - 1]!]) : undefined));
+    await listNow(h);
+    expect([seen.pauses, seen.windows.length]).toEqual([2, 3]);
+  });
+
+  it("are in the turn when they take the row ids of rows that were deleted", async () => {
+    const t = claudeTurn();
+    const want = await whole(t);
+    const all = await archiving();
+    const { h } = all;
+    const rowid = (stream: string) => h.query<{ id: number }>(h.sessions, "SELECT MAX(rowid) AS id FROM device_capture_rows WHERE stream_id = ?", stream)[0]!.id;
+    inFirstPause(h, async () => {
+      await h.service.ingest(DEV, batch(call(1, 1, {}), [mark("other", 2)], { stream: "stream-2" }), { userKey: "k", serviceId: "default" });
+      const newest = rowid("stream-2");
+      h.store.deleteTurn(h.store.turnOfKey({ deviceId: DEV.deviceId, streamId: "stream-2", turnId: "other" } as TurnRecord)!);
+      await ingest(h, t.late);
+      expect(h.query(h.sessions, "SELECT seq FROM device_capture_rows WHERE rowid = ?", newest)).toEqual([{ seq: t.late[1]!.seq }]);
+    }, "buildTimelineOf");
+    await ingest(h, t.rows, [t.mark]);
+    const got = await result(all, "claude");
+    expect(got.items).toEqual(want.items);
+    expect(got.rows).toEqual(want.rows);
+    expect(await readNow(h)).toEqual(allSeqs(t));
+  });
+});
+
+describe("a turn that changes between two windows", () => {
+  it("is not read on when the store is closed", async () => {
+    const { h } = await archiving();
+    const t = claudeTurn();
+    await ingest(h, t.rows, [t.mark]);
+    await h.service.settle();
+    const { store } = h;
+    const list = vi.spyOn(store, "listRowsOfTurn");
+    const seen = inFirstPause(h, () => h.close());
+    await expect(store.rowsOfTurn(turnNow(h), 0)).rejects.toThrow(/database is not open|statement has been finalized/);
+    expect([list.mock.calls.length, seen.windows.length]).toEqual([1, 1]);
+  });
+
+  /** The calls of the turn are proved. The late exchange is the newest call, so a move takes its rows first. */
+  async function proved(t: Turn, late: boolean) {
+    const all = await archiving();
+    await ingest(all.h, late ? t.rows : [...t.rows, ...t.late].sort((a, b) => a.seq - b.seq), [t.mark]);
+    await all.h.service.settle();
+    if (late) await ingest(all.h, t.late);
+    await all.h.service.settle();
+    await prove(all.h);
+    return all;
+  }
+  /** A new chat of the session brings its text and its rows back. */
+  async function chat(h: Rig) {
+    await ingest(h, call(END + 2, 1), [mark("next", END + 3)]);
+    await h.service.settle();
+    await back(h);
+  }
+
+  it("is not taken for whole when rows of a later window go to the archive", async () => {
+    const t = claudeTurn();
+    for (const reader of [undefined, "buildTimelineOf", "exchangesForTurn"] as const) {
+      const all = await proved(t, false);
+      const { h, lf } = all;
+      const items = h.store.itemsOf(turnNow(h));
+      const sent = lf.bodies.length;
+      const seen = inFirstPause(h, () => cut(all, 2), reader);
+      if (!reader) await expect(listNow(h)).rejects.toThrow(RowsGone);
+      // A session with a turn that waits for its timeline does not move, so the step is called for a turn that has one.
+      else if (reader === "buildTimelineOf") await h.service["buildTimelineOf"](turnNow(h));
+      else {
+        sql(h, "UPDATE device_capture_turns SET langfuse_done = 0");
+        await h.service.exportPass();
+      }
+      expect([reader, seen.pauses, rowSeqs(h).includes(END)]).toEqual([reader, 1, false]);
+      expect(h.store.itemsOf(turnNow(h))).toEqual(items);
+      expect(lf.bodies.length).toBe(sent);
+      await chat(h);
+      expect(await readNow(h)).toEqual(allSeqs(t));
+    }
+  });
+
+  it("is read whole when rows of an earlier window come back from the archive", async () => {
+    const t = claudeTurn();
+    const all = await proved(t, true);
+    const { h } = all;
+    await cut(all, 2);
+    expect(allSeqs(t).filter((seq) => !rowSeqs(h).includes(seq))).toEqual([5, 202]);
+    const seen = inFirstPause(h, () => chat(h));
+    expect(await readNow(h)).toEqual(allSeqs(t));
+    expect(seen.windows[0]!.map((r) => r.seq)).not.toContain(5);
+  });
+
+  it("is gone for every reader when it is deleted", async () => {
+    const t = claudeTurn({});
+    for (const reader of [undefined, "rows", "buildTimelineOf", "exchangesForTurn"] as const) {
+      const { h, lf } = await archiving();
+      const turn = () => h.store.deleteTurn(turnNow(h));
+      const named = reader === "rows" ? undefined : reader;
+      const seen = named ? inFirstPause(h, turn, named) : undefined;
+      await ingest(h, t.rows, [t.mark]);
+      const marked = vi.spyOn(h.store, "setLangfuseDone");
+      await h.service.settle();
+      if (!named) {
+        const direct = inFirstPause(h, turn);
+        if (reader) expect(await readNow(h)).toEqual([]);
+        else await expect(listNow(h)).rejects.toThrow(RowsGone);
+        expect(direct.pauses).toBeGreaterThan(0);
+        continue;
+      }
+      await h.service.exportPass();
+      expect(seen!.pauses).toBeGreaterThan(0);
+      expect(h.query(h.sessions, "SELECT * FROM device_capture_items")).toEqual([]);
+      expect([marked.mock.calls.length, lf.bodies.length, rowSeqs(h)]).toEqual([0, 0, []]);
+    }
+  });
+});

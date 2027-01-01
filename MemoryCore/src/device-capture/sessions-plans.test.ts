@@ -74,6 +74,8 @@ function badLines(h: Rig, sql: string): string[] {
     .map((p) => p.detail)
     .filter((d) => {
       if (/^SCAN /.test(d)) return !/^SCAN (\(subquery|pids\b|requests\b|CONSTANT ROW|[\w.]+ USING (COVERING )?INDEX (device_capture_turns_waiting_\w+|device_capture_l1_outbox_unsent)\b)/.test(d);
+      // The pids of one key, which the statement holds itself.
+      if (/^SEARCH pids\b/.test(d)) return false;
       // A search must name the stream, the user or the hash; a walk over streams is a page of its own.
       // The waiting turns of one team are a part of the index of all waiting turns, which the export may walk.
       if (/USING INDEX device_capture_turns_waiting_langfuse_team \(team_id=\?\)/.test(d)) return false;
@@ -112,11 +114,15 @@ describe("the statements on the history file", () => {
     expect(onHistory.flatMap((sql) => badLines(h, sql).map((line) => `${line} <- ${sql.replace(/\s+/g, " ").slice(0, 100)}`))).toEqual([]);
 
     // The list of the rows of a turn walks the requests of each file once, and that walk finds the late replies of both files.
-    const rowList = onHistory.filter((sql) => / late INDEXED BY /.test(sql));
-    expect(rowList).toHaveLength(1);
+    const rowLists = onHistory.filter((sql) => / late INDEXED BY /.test(sql));
+    expect(rowLists.length).toBeGreaterThan(0);
     const db = h.store.connection();
-    const plan = db.prepare(`EXPLAIN QUERY PLAN ${rowList[0]!}`).all(...Array<number>(rowList[0]!.split("?").length - 1).fill(1)) as { detail: string }[];
-    expect(plan.filter((p) => p.detail.startsWith("SEARCH q USING INDEX device_capture_rows_key "))).toHaveLength(2);
+    for (const sql of rowLists) {
+      const plan = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...Array<number>(sql.split("?").length - 1).fill(1)) as { detail: string }[];
+      // A file without a row of the turn is left out of the statement.
+      const walks = sql.split("requests(ex) AS MATERIALIZED").length - 1;
+      expect(plan.filter((p) => p.detail.startsWith("SEARCH q USING INDEX device_capture_rows_key "))).toHaveLength(walks);
+    }
   });
 
   it("finds a waiting head past 50,000 turns that moved", { timeout: 60_000 }, async () => {

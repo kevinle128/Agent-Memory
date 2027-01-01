@@ -418,7 +418,8 @@ describe("a read of the history file above the size of one step", () => {
     const turn = h.store.turnOfKey({ deviceId: DEV.deviceId, streamId: STREAM, turnId: "big", agentKey: AGENT } as never)!;
     try {
       const reading = h.store.rowsOfTurn(turn, turn.startSeq);
-      // What ran before the call gave the process back is the first step.
+      // What runs before other work can is the list and the first step.
+      await new Promise<void>((resolve) => setImmediate(resolve));
       expect(bodies).toBe(6);
       expect(await reading).toHaveLength(rows.length);
       expect(bodies).toBe(rows.length);

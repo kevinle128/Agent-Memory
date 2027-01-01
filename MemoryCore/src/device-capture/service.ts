@@ -1404,7 +1404,7 @@ export class DeviceCaptureService {
       log.warn(`device-capture: a request stays out of its conversation device=${turn.deviceId} stream=${turn.streamId} turn=${turn.turnId} seq=${seq}: ${(e as Error).name}`);
       counts.left += 1;
     };
-    const rows = store.listRowsOfTurn(turn, turn.startSeq);
+    const rows = await store.listRowsOfTurn(turn, turn.startSeq);
     const own = new Set(rows.map((r) => r.seq));
     const stored = new Set<number>();
     for (const seq of store.storedCalls(turn.deviceId, turn.streamId, turn.startSeq, turn.endSeq)) {
@@ -1748,7 +1748,10 @@ export class DeviceCaptureService {
    */
   private async exchangesWithCalls(turn: TurnRecord, calls: Set<number>, kept: KeptConversations): Promise<TurnExchange[]> {
     const { store } = this.d;
-    return (await this.listExchanges(turn, kept)).map((group) => {
+    const groups = await this.listExchanges(turn, kept);
+    // A late request would use another record name and leave that record behind.
+    if (store.turnOfKey(turn)?.rev !== turn.rev) throw new RowsGone();
+    return groups.map((group) => {
       const rows = () => store.readRows(turn, framesLast(group), kept);
       if (!group.some((r) => calls.has(r.seq))) return { rows };
       if (!group.some((r) => r.kind.startsWith("ws-"))) return { rows, all: rows };
@@ -1758,7 +1761,7 @@ export class DeviceCaptureService {
 
   private async listExchanges(turn: TurnRecord, kept: KeptConversations): Promise<ListedRow[][]> {
     const { store } = this.d;
-    const turnRows = store.listRowsOfTurn(turn, turn.startSeq);
+    const turnRows = await store.listRowsOfTurn(turn, turn.startSeq);
     const sockets: string[] = [];
     for (const frames of groupByExchange(turnRows.filter((r) => r.kind === "ws-frame"))) {
       for await (const r of store.readRows(turn, frames, kept)) {
