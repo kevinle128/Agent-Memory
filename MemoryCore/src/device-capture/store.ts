@@ -2274,7 +2274,7 @@ export class DeviceCaptureStore {
     if (active.length === 0) return [];
     // A cursor for each pid of each file holds the next seqs of its rows, at most `WINDOW_ROWS` at a time. The end of a window
     // is the 128th of all known seqs, and never above a seq that a cursor with more rows has not read yet: so a window holds
-    // at most 128 own rows whatever the number of pids, and each row is read by a cursor once.
+    // at most 128 own rows whatever the number of pids, and each row is read by a cursor once between two pauses.
     const WINDOW_ROWS = 128;
     const cursors = active.flatMap(({ file: f, pids: values }) => {
       const next = this.db.prepare(`SELECT seq FROM ${f}.device_capture_rows INDEXED BY device_capture_rows_key
@@ -2311,18 +2311,45 @@ export class DeviceCaptureStore {
     let pausedAt = performance.now();
     let beforeLeft: boolean | undefined;
     let beforeTurn: boolean | undefined;
+    // The cursors whose next seq is at most the bound, least next seq first: a window takes the next 128 seqs from them.
+    const heads: (typeof cursors)[number][] = [];
+    const less = (i: number, j: number) => heads[i]!.seqs[heads[i]!.at]! < heads[j]!.seqs[heads[j]!.at]!;
+    const swap = (i: number, j: number) => ([heads[i], heads[j]] = [heads[j]!, heads[i]!]);
+    const down = (i: number) => {
+      for (;;) {
+        const [l, r] = [2 * i + 1, 2 * i + 2];
+        let least = i;
+        if (l < heads.length && less(l, least)) least = l;
+        if (r < heads.length && less(r, least)) least = r;
+        if (least === i) return;
+        swap(i, least);
+        i = least;
+      }
+    };
     while (from < t.endSeq) {
       let bound = t.endSeq;
-      const known: number[] = [];
       for (const c of cursors) {
         if (c.at >= c.seqs.length && !c.done) fill(c);
         if (!c.done && c.seqs.length > 0) bound = Math.min(bound, c.seqs.at(-1)!);
       }
-      for (const c of cursors) {
-        for (let i = c.at; i < c.seqs.length && c.seqs[i]! <= bound; i++) known.push(c.seqs[i]!);
+      heads.length = 0;
+      for (const c of cursors) if (c.at < c.seqs.length && c.seqs[c.at]! <= bound) heads.push(c);
+      for (let i = (heads.length >> 1) - 1; i >= 0; i--) down(i);
+      // Takes the seqs in order until the 128th; with more known seqs up to the bound the window ends there, else at the bound.
+      let taken = 0;
+      let last = 0;
+      while (heads.length > 0 && taken < WINDOW_ROWS) {
+        const c = heads[0]!;
+        last = c.seqs[c.at++]!;
+        taken++;
+        if (c.at < c.seqs.length && c.seqs[c.at]! <= bound) down(0);
+        else {
+          heads[0] = heads.at(-1)!;
+          heads.pop();
+          if (heads.length > 0) down(0);
+        }
       }
-      known.sort((a, b) => a - b);
-      const upTo = known.length > WINDOW_ROWS ? known[WINDOW_ROWS - 1]! : bound;
+      const upTo = taken === WINDOW_ROWS && heads.length > 0 ? last : bound;
       for (const c of cursors) {
         while (c.at < c.seqs.length && c.seqs[c.at]! <= upTo) c.at++;
       }
@@ -2340,6 +2367,8 @@ export class DeviceCaptureStore {
         beforeTurn ??= this.turnOfKey(t) !== null;
         await new Promise<void>((resolve) => setImmediate(resolve));
         pausedAt = performance.now();
+        // Rows can arrive in the pause, also between the seqs that the cursors hold: they read again from the end of the window.
+        for (const c of cursors) Object.assign(c, { seqs: [], at: 0, last: from, done: false });
       }
     }
     if (beforeLeft !== undefined && (this.leftCore(t) !== beforeLeft || (this.turnOfKey(t) !== null) !== beforeTurn)) throw new RowsGone();
