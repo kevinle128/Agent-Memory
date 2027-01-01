@@ -131,7 +131,7 @@ describe("SQLite session count", () => {
     const statements = new Set<string>();
     db.prepare = function (sql) {
       const statement = prepare.call(this, sql);
-      if (/\bl0_conversations\b/i.test(sql) && /\bSELECT\b/i.test(sql)) statements.add(sql.trim());
+      if (/\bl0_conversations\b/i.test(sql) && /\b(SELECT|DELETE)\b/i.test(sql)) statements.add(sql.trim());
       return statement;
     };
     return { statements, restore: () => { db.prepare = prepare; } };
@@ -269,6 +269,16 @@ describe("SQLite session count", () => {
       ].sort());
 
       await store.init();
+      const db = store.getRawDb();
+      // SQLite has no statistics for this file. Add each new index here and compare the other
+      // read plans with and without it, as we do for the session question index below.
+      const indexes = db.prepare("PRAGMA index_list(l0_conversations)").all();
+      expect(indexes.filter((index) => index.origin !== "pk").map((index) => index.name).sort()).toEqual([
+        "idx_l0_agent_recorded", "idx_l0_project_hash", "idx_l0_recorded", "idx_l0_session",
+        "idx_l0_session_id", "idx_l0_session_question", "idx_l0_task", "idx_l0_team_agent",
+        "idx_l0_timestamp", "idx_l0_user_agent_session", "idx_l0_user_recorded",
+      ]);
+
       const scope = { teamId: "team-0", userId: "user-major", agentId: "agent-0", taskId: "task-0" };
       const session = { ...scope, sessionId: "session-0" };
       const isolation = { ...session, sessionKey: "session-key-0" };
@@ -318,7 +328,8 @@ describe("SQLite session count", () => {
       store.querySessionMessageIds(session);
       store.deleteL0("missing", scope);
       store.deleteL0BySession("missing");
-      store.deleteL0Expired("9999-01-01T00:00:00.000Z");
+      store.upsertL0(row("expired", { recordedAt: new Date(since - 1).toISOString() }), undefined);
+      expect(store.deleteL0Expired(new Date(since).toISOString())).toBe(1);
       store.clearMemoryContent({ teamId: "missing", agentId: "missing" });
       store.clearMemoryContent({ teamId: "missing", agentId: "missing", userId: "missing" });
 
@@ -331,7 +342,6 @@ describe("SQLite session count", () => {
       expect(limited.size).toBe(filters.length);
       for (const sql of limited) expect(sql).toContain("LIMIT ?");
       const statements = new Set([...other, ...limited]);
-      const db = store.getRawDb();
       const changed = new Set<string>();
       const counts: string[] = [];
       for (const analyze of [false, true]) {
