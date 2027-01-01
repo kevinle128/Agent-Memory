@@ -2521,8 +2521,8 @@ export class VectorStore implements IMemoryStore {
       conditions.push("task_id = ?");
       params.push(filter.taskId);
     }
-    // Only the limited count must match the indexed expression.
-    const time = limit === undefined ? "timestamp" : "+timestamp";
+    // Only the limited count of one person must match the indexed expression; without a person, idx_l0_timestamp keeps the range search.
+    const time = limit !== undefined && filter?.userId !== undefined ? "+timestamp" : "timestamp";
     if (filter?.timeStartMs !== undefined) {
       conditions.push(`${time} >= ?`);
       params.push(filter.timeStartMs);
