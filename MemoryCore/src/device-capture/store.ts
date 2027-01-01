@@ -718,12 +718,14 @@ const agentPids = (rows: string) => `WITH RECURSIVE pids(pid) AS (
  * How a statement reaches the rows of a turn's key, so that it reads only those rows. The index is named: left to choose,
  * SQLite can take the primary key and read every row of the range.
  */
-function rowsByKey(t: TurnRecord, file?: File) {
+function rowsByKey(t: TurnRecord, file?: File, knownPids?: (string | null)[]) {
   const table = file ? `${file}.device_capture_rows` : "device_capture_rows";
   const indexed = (a: string) => `${table} ${a} INDEXED BY device_capture_rows_key`;
-  return t.agentKey
-    ? { pids: agentPids(table), pidArgs: [t.deviceId, t.streamId, t.agentKey], key: t.agentKey, from: (a: string) => `pids CROSS JOIN ${indexed(a)}`, where: (a: string) => `${a}.agent_key = ? AND ${a}.pid IS pids.pid` }
-    : { pids: "", pidArgs: [], key: t.pid, from: indexed, where: (a: string) => `${a}.agent_key IS NULL AND ${a}.pid IS ?` };
+  if (!t.agentKey) return { pids: "", pidArgs: [], key: t.pid, from: indexed, where: (a: string) => `${a}.agent_key IS NULL AND ${a}.pid IS ?` };
+  const pids = knownPids === undefined
+    ? agentPids(table)
+    : knownPids.length > 0 ? `WITH pids(pid) AS (VALUES ${knownPids.map(() => "(?)").join(", ")}) ` : "WITH pids(pid) AS (SELECT NULL WHERE 0) ";
+  return { pids, pidArgs: knownPids === undefined ? [t.deviceId, t.streamId, t.agentKey] : knownPids, key: t.agentKey, from: (a: string) => `pids CROSS JOIN ${indexed(a)}`, where: (a: string) => `${a}.agent_key = ? AND ${a}.pid IS pids.pid` };
 }
 
 export class DeviceCaptureStore {
@@ -2223,17 +2225,17 @@ export class DeviceCaptureStore {
   }
 
   /**
-   * The rows that `list` names, in its order. The list itself is one query, so it holds the event loop and grows with the number of rows.
+   * The rows that `list` names, in its order. The list runs in bounded windows, so a long turn gives the event loop a chance to run.
    * `list` gives for each row `src`, the database that holds it (a fixed text of the
    * statement, never a value from outside), `seq` and the stored size. The bodies are then read by `readRows`, and other work
    * of the process runs between steps. A listed row that is gone means a turn was deleted meanwhile: the read begins again,
    * so a part of a turn is never returned.
    */
-  private async readInSteps(t: TurnRecord, list: () => ListedRow[]): Promise<CaptureRow[]> {
+  private async readInSteps(t: TurnRecord, list: () => ListedRow[] | Promise<ListedRow[]>): Promise<CaptureRow[]> {
     read: for (;;) {
-      const listed = list();
       const rows: CaptureRow[] = [];
       try {
+        const listed = await list();
         for await (const row of this.readRows(t, listed)) rows.push(row);
       } catch (error) {
         if (error instanceof RowsGone) continue read;
@@ -2252,42 +2254,102 @@ export class DeviceCaptureStore {
   }
 
   /** The rows of `rowsOfTurn` without their bodies. */
-  listRowsOfTurn(t: TurnRecord, startSeq: number): ListedRow[] {
-    const parts: string[] = [];
-    const args: (string | number | null)[] = [];
-    // The rows of a turn can lie in both files, and a request in one with its reply in the other.
-    for (const f of this.files()) {
-      const { pids, pidArgs, key, from, where } = rowsByKey(t, f);
-      const asked = this.files()
+  async listRowsOfTurn(t: TurnRecord, startSeq: number): Promise<ListedRow[]> {
+    const files = this.files();
+    const pids = files.map((f) => {
+      if (!t.agentKey) {
+        const found = this.db.prepare(`SELECT 1 FROM ${f}.device_capture_rows INDEXED BY device_capture_rows_key
+          WHERE device_id = ? AND stream_id = ? AND seq > ? AND seq <= ? AND agent_key IS NULL AND pid IS ? LIMIT 1`)
+          .get(t.deviceId, t.streamId, startSeq, t.endSeq, t.pid);
+        return found ? [t.pid === null ? null : String(t.pid)] : [];
+      }
+      const { pids: sql, pidArgs } = rowsByKey(t, f);
+      // Read pids as text because 64-bit SQLite integers do not fit in a JavaScript number.
+      return (this.db.prepare(`${sql}SELECT CAST(pid AS TEXT) AS pid FROM pids
+        WHERE EXISTS (SELECT 1 FROM ${f}.device_capture_rows r INDEXED BY device_capture_rows_key
+          WHERE r.device_id = ? AND r.stream_id = ? AND r.seq > ? AND r.seq <= ? AND r.agent_key = ? AND r.pid IS pids.pid)`)
+        .all(...pidArgs, t.deviceId, t.streamId, startSeq, t.endSeq, t.agentKey) as { pid: string | null }[]).map((r) => r.pid);
+    });
+    const active = files.flatMap((file, i) => pids[i]!.length ? [{ file, pids: pids[i]! }] : []);
+    if (active.length === 0) return [];
+    const count = active.reduce((total, { pids: values }) => total + values.length, 0);
+    const perPid = Math.max(1, Math.floor(128 / count));
+    const bounds = active.map(({ file: f, pids: values }) => {
+      const { pids: sql, pidArgs } = rowsByKey(t, f, values);
+      const statement = t.agentKey
+        ? this.db.prepare(`${sql}SELECT MIN((SELECT seq FROM ${f}.device_capture_rows INDEXED BY device_capture_rows_key
+            WHERE device_id = ? AND stream_id = ? AND seq > ? AND agent_key = ? AND pid IS pids.pid
+            ORDER BY seq LIMIT 1 OFFSET ${perPid - 1})) AS seq FROM pids`)
+        : this.db.prepare(`SELECT MIN(seq) AS seq FROM (
+            SELECT seq FROM ${f}.device_capture_rows INDEXED BY device_capture_rows_key
+            WHERE device_id = ? AND stream_id = ? AND seq > ? AND agent_key IS NULL AND pid IS ?
+            ORDER BY seq LIMIT 1 OFFSET ${perPid - 1}
+          )`);
+      const args = t.agentKey
+        ? [...pidArgs, t.deviceId, t.streamId, t.agentKey]
+        : [t.deviceId, t.streamId, t.pid];
+      return { statement, args };
+    });
+    const parts = active.flatMap(({ file: f, pids: values }) => {
+      const { pids: pidSql, from: fromRows, where } = rowsByKey(t, f, values);
+      const asked = files
         .map((g) => `EXISTS (SELECT 1 FROM ${g}.device_capture_rows q INDEXED BY device_capture_rows_ex WHERE q.device_id = r.device_id AND q.stream_id = r.stream_id AND q.ex = r.ex AND q.kind = 'req' AND q.seq <= ?)`)
         .join(" OR ");
-      parts.push(`SELECT * FROM (${pids}SELECT '${f}' AS src, r.seq AS seq, length(r.body) AS bytes, r.ex AS ex, r.kind AS kind FROM ${from("r")}
+      const own = `SELECT * FROM (${pidSql}SELECT '${f}' AS src, r.seq AS seq, length(r.body) AS bytes, r.ex AS ex, r.kind AS kind FROM ${fromRows("r")}
         WHERE r.device_id = ? AND r.stream_id = ? AND r.seq > ? AND r.seq <= ? AND ${where("r")}
-          AND NOT (r.kind = 'res' AND (${asked})))`);
-      args.push(...pidArgs, t.deviceId, t.streamId, startSeq, t.endSeq, key, ...this.files().map(() => startSeq));
-      // The replies after the turn can lie in either file. One walk of this file's requests feeds the lookup of both, so a
-      // large turn is not walked once more for each file.
-      const late = this.files()
+          AND NOT (r.kind = 'res' AND (${asked})))`;
+      const late = files
         .map((g) => `SELECT '${g}' AS src, late.seq AS seq, length(late.body) AS bytes, late.ex AS ex, late.kind AS kind FROM requests
           CROSS JOIN ${g}.device_capture_rows late INDEXED BY device_capture_rows_ex ON late.device_id = ? AND late.stream_id = ? AND late.ex = requests.ex
           WHERE late.kind = 'res' AND late.seq > ?`)
         .join(" UNION ALL ");
-      parts.push(`SELECT * FROM (${pids ? `${pids.trimEnd()}, ` : "WITH "}requests(ex) AS MATERIALIZED (SELECT q.ex FROM ${from("q")}
-        WHERE q.device_id = ? AND q.stream_id = ? AND q.kind = 'req' AND q.seq > ? AND q.seq <= ? AND ${where("q")}) ${late})`);
-      args.push(...pidArgs, t.deviceId, t.streamId, startSeq, t.endSeq, key, ...this.files().flatMap(() => [t.deviceId, t.streamId, t.endSeq]));
+      return [own, `SELECT * FROM (${pidSql ? `${pidSql.trimEnd()}, ` : "WITH "}requests(ex) AS MATERIALIZED (SELECT q.ex FROM ${fromRows("q")}
+        WHERE q.device_id = ? AND q.stream_id = ? AND q.kind = 'req' AND q.seq > ? AND q.seq <= ? AND ${where("q")}) ${late})`];
+    });
+    const statement = this.db.prepare(this.oneRowEach(parts));
+    const listed: ListedRow[] = [];
+    let from = startSeq;
+    let pausedAt = performance.now();
+    let beforeLeft: boolean | undefined;
+    let beforeTurn: boolean | undefined;
+    while (from < t.endSeq) {
+      const ends = bounds.map(({ statement, args }) => Number((statement.get(...args.slice(0, -1), from, args.at(-1)!) as { seq: number | null }).seq ?? t.endSeq));
+      const upTo = Math.min(t.endSeq, ...ends);
+      const args: (string | number | null)[] = [];
+      for (const { file: f, pids: values } of active) {
+        const { pidArgs } = rowsByKey(t, f, values);
+        args.push(...pidArgs, t.deviceId, t.streamId, from, upTo, t.agentKey ? t.agentKey : t.pid, ...files.map(() => startSeq));
+        args.push(...pidArgs, t.deviceId, t.streamId, from, upTo, t.agentKey ? t.agentKey : t.pid, ...files.flatMap(() => [t.deviceId, t.streamId, t.endSeq]));
+      }
+      // One by one: a window can have more late replies than a call can have arguments.
+      for (const row of this.listed(statement, args)) listed.push(row);
+      from = upTo;
+      if (from < t.endSeq && performance.now() - pausedAt >= READ_STEP_MS) {
+        beforeLeft ??= this.leftCore(t);
+        beforeTurn ??= this.turnOfKey(t) !== null;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        pausedAt = performance.now();
+      }
     }
-    return this.listed(this.oneRowEach(parts), args);
+    if (beforeLeft !== undefined && (this.leftCore(t) !== beforeLeft || (this.turnOfKey(t) !== null) !== beforeTurn)) throw new RowsGone();
+    if (!this.attached) return listed.sort((a, b) => a.seq - b.seq);
+    const unique = new Map<number, ListedRow>();
+    for (const row of listed) {
+      const previous = unique.get(row.seq);
+      if (!previous || row.src < previous.src) unique.set(row.seq, row);
+    }
+    return [...unique.values()].sort((a, b) => a.seq - b.seq);
   }
 
   /**
    * The rows of a list statement, kept small: a turn can hold some hundred thousand of them. The object that SQLite returns is
    * several times the size of a plain one, and it holds its own copy of each text, so a plain object with shared texts is kept.
    */
-  private listed(sql: string, args: (string | number | null)[]): ListedRow[] {
+  private listed(statement: StatementSync, args: (string | number | null)[]): ListedRow[] {
     const texts = new Map<string, string>();
     const shared = (s: string) => texts.get(s) ?? (texts.set(s, s), s);
     const rows: ListedRow[] = [];
-    for (const r of this.db.prepare(sql).iterate(...args) as Iterable<ListedRow>) {
+    for (const r of statement.iterate(...args) as Iterable<ListedRow>) {
       rows.push({ src: shared(r.src), seq: r.seq, bytes: r.bytes, ex: r.ex === null ? null : shared(r.ex), kind: shared(r.kind) });
     }
     return rows;
@@ -2315,7 +2377,8 @@ export class DeviceCaptureStore {
     const keyed = t.agentKey ? "agent_key = ?" : "agent_key IS NULL AND pid IS ?";
     // Without the hint SQLite walks the key's whole stream up to `upToSeq` to skip the ORDER BY sort.
     const parts = this.files().map((f) => `SELECT '${f}' AS src, seq, length(body) AS bytes, ex, kind FROM ${f}.device_capture_rows INDEXED BY device_capture_rows_ex WHERE device_id = ? AND stream_id = ? AND seq <= ? AND ex IN (${marks}) AND ${keyed}`);
-    return this.listed(this.oneRowEach(parts), this.files().flatMap(() => [t.deviceId, t.streamId, upToSeq, ...exchanges, t.agentKey ? t.agentKey : t.pid]));
+    const statement = this.db.prepare(this.oneRowEach(parts));
+    return this.listed(statement, this.files().flatMap(() => [t.deviceId, t.streamId, upToSeq, ...exchanges, t.agentKey ? t.agentKey : t.pid]));
   }
 
   /** Returns the `rev` of the completed turn. */
@@ -3532,7 +3595,8 @@ export class DeviceCaptureStore {
   /** Every row of one exchange or socket, in order, whichever turn holds it. */
   rowsOfExchange(deviceId: string, streamId: string, ex: string): ListedRow[] {
     const parts = this.files().map((f) => `SELECT '${f}' AS src, seq, length(body) AS bytes, ex, kind FROM ${f}.device_capture_rows INDEXED BY device_capture_rows_ex WHERE device_id = ? AND stream_id = ? AND ex = ?`);
-    return this.listed(`${parts.join(" UNION ALL ")} ORDER BY seq`, this.files().flatMap(() => [deviceId, streamId, ex]));
+    const statement = this.db.prepare(`${parts.join(" UNION ALL ")} ORDER BY seq`);
+    return this.listed(statement, this.files().flatMap(() => [deviceId, streamId, ex]));
   }
 
   /** The conversation that the request row is a call of, and whether the row is stored as ranges. */

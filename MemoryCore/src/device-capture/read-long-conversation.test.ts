@@ -76,7 +76,7 @@ async function longTurn() {
   h.open(true, { conversations: true });
   const expected = converse(h, "message", 0);
   const turn = h.store.turnsOf(DEV.userId, 1, 0)[0]!;
-  const requests = () => h.store.listRowsOfTurn(turn, turn.startSeq).filter((r) => r.kind === "req");
+  const requests = async () => (await h.store.listRowsOfTurn(turn, turn.startSeq)).filter((r) => r.kind === "req");
   counted.unzips = 0;
   return { h, turn, requests, expected };
 }
@@ -87,7 +87,7 @@ describe("a turn of a long conversation", () => {
   it("is read with each piece unzipped once", async () => {
     const { h, turn, requests, expected } = await longTurn();
     const rows: CaptureRow[] = [];
-    for await (const row of h.store.readRows(turn, requests())) rows.push(row);
+    for await (const row of h.store.readRows(turn, await requests())) rows.push(row);
     expect(byNumber(rows)).toEqual(expected);
     expect(counted.unzips).toBe(CALLS);
   });
@@ -107,13 +107,13 @@ describe("a turn of a long conversation", () => {
     expect(await h.store.takeApart(1)).toBe(true);
     expect(counted.unzips).toBe(CALLS);
     const rows: CaptureRow[] = [];
-    for await (const row of h.store.readRows(turn, requests())) rows.push(row);
+    for await (const row of h.store.readRows(turn, await requests())) rows.push(row);
     expect(byNumber(rows)).toEqual(expected);
   });
 
   it("gives the new text to the rows that are read after the conversation was built again", async () => {
     const { h, turn, requests, expected } = await longTurn();
-    const read = h.store.readRows(turn, requests());
+    const read = h.store.readRows(turn, await requests());
     const rows = [(await read.next()).value!];
     // The first step is read. The conversation is built again with new numbers and a shorter text, so that the rows to come reach
     // no further than what was read before.
