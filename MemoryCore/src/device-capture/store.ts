@@ -2533,12 +2533,6 @@ export class DeviceCaptureStore {
     return turns;
   }
 
-  /** The complete turns of one session that belong to one team, oldest first. The index on (user, team, end time) bounds it. */
-  teamSessionTurns(userId: string, teamId: string, sessionId: string): TurnRecord[] {
-    const q = this.turnSelect("user_id = ? AND team_id = ? AND session_id = ? AND complete = 1", [userId, teamId, sessionId], { index: "device_capture_turns_user_team" });
-    return (this.db.prepare(`${q.sql} ORDER BY ended_at, stream_id, end_seq`).all(...q.args) as Record<string, unknown>[]).map((r) => this.turnOf(r));
-  }
-
   /** The items of a turn in order. */
   itemsOf(t: Pick<TurnRecord, "deviceId" | "streamId" | "turnId">): TimelineItem[] {
     return (this.db.prepare(`SELECT item FROM ${this.fileOfTurn(t)}.device_capture_items WHERE device_id = ? AND stream_id = ? AND turn_id = ? ORDER BY idx`).all(t.deviceId, t.streamId, t.turnId) as { item: string }[]).map((r) => JSON.parse(r.item) as TimelineItem);

@@ -5,8 +5,13 @@ import type { DatabaseSync } from "node:sqlite";
 import type { RedisBinary } from "./capture-buffer.js";
 import type { LangfuseConnection } from "./langfuse-client.js";
 import type { LangfuseSender } from "./langfuse-export.js";
-import type { DeviceCaptureStore, SkillLoadHow, StoredSkillLoad, TurnRecord } from "./store.js";
+import type { DeviceCaptureStore, StoredSkillLoad, TurnRecord } from "./store.js";
+import type { SkillLoadHow } from "./skill-loads.js";
 import { brotliCompressSync, constants, createDeflateRaw, deflateRawSync, gzipSync } from "node:zlib";
+
+export async function sessionTurnsOfTeam(store: DeviceCaptureStore, userId: string, teamId: string, sessionId: string): Promise<TurnRecord[]> {
+  return (await store.sessionTurns(userId, sessionId, 0, Number.MAX_SAFE_INTEGER)).filter((turn) => turn.teamId === teamId);
+}
 
 // ── builders: what the recorder keeps, byte for byte ─────────────────────────────────────────────
 

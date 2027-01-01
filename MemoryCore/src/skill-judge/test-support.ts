@@ -2,7 +2,7 @@
 import type { LangfuseConnection } from "../device-capture/langfuse-client.js";
 import { turnSpans } from "../device-capture/langfuse-trace.js";
 import type { StoredSkillLoad } from "../device-capture/store.js";
-import { fakeLangfuse, sendJson } from "../device-capture/test-support.js";
+import { fakeLangfuse, sendJson, sessionTurnsOfTeam } from "../device-capture/test-support.js";
 import { cleanups, providers, running, scripted, splitByQuestion } from "../skill-suggestions/run-test-support.js";
 import { SkillSuggestionStore } from "../skill-suggestions/store.js";
 import { T0, batch, claudeCall, mark, userText, type setup, USER } from "../skill-suggestions/test-support.js";
@@ -71,7 +71,7 @@ export function judged(o: { setup?: Parameters<typeof setup>[0] } = {}) {
 
   const uses = () => h.store.connection().prepare("SELECT * FROM skill_use_judgements ORDER BY id").all() as Row[];
   const live = () => uses().filter((r) => r.replaced_at == null);
-  const loadKey = (callId: string, teamId = "team-1") => h.store.skillLoadsOfSession("user-a", teamId, "sess-ag1", h.store.teamSessionTurns("user-a", teamId, "sess-ag1")).find((l) => l.load.callId === callId)!.load.itemKey;
+  const loadKey = async (callId: string, teamId = "team-1") => h.store.skillLoadsOfSession("user-a", teamId, "sess-ag1", await sessionTurnsOfTeam(h.store, "user-a", teamId, "sess-ag1")).find((l) => l.load.callId === callId)!.load.itemKey;
   const taskOf = (label: string, teamId = "team-1") => h.tasks(teamId).find((t) => t.label === label)!.taskId;
   /** A judged answer in the place of a call. */
   const answer = (id: unknown) => h.store.connection().prepare("UPDATE skill_use_judgements SET status = 'judged', goal = 'yes', follow = 'full' WHERE id = ?").run(id as number);

@@ -44,7 +44,7 @@ describe("the waiting use that the judge takes", () => {
     await h.turn("write the notes", [read("c1", "notes"), read("c2", "pages")]);
     await h.due();
     await Promise.all([h.judge.runDue(), h.judge.runDue()]);
-    expect(h.keys()).toEqual([h.loadKey("c1"), h.loadKey("c2")]);
+    expect(h.keys()).toEqual([await h.loadKey("c1"), await h.loadKey("c2")]);
     expect(most).toBe(1);
   });
 
@@ -58,7 +58,7 @@ describe("the waiting use that the judge takes", () => {
     expect(h.uses()).toEqual([expect.objectContaining({ status: "waiting", tries: 0 })]);
     h.team.on = true;
     await h.judge.runDue();
-    expect(h.keys()).toEqual([h.loadKey("c1")]);
+    expect(h.keys()).toEqual([await h.loadKey("c1")]);
   });
 
   it("takes the uses of the team that is on, past those of a team that went off", async () => {
@@ -111,7 +111,7 @@ describe("the waiting use that the judge takes", () => {
     expect(h.uses()).toEqual([expect.objectContaining({ status: "waiting", tries: 0 })]);
     h.state[model] = "ready";
     await h.judge.runDue();
-    expect(h.keys()).toEqual([h.loadKey("c1")]);
+    expect(h.keys()).toEqual([await h.loadKey("c1")]);
   });
 
   it("goes on while the models of the search are only stopped", async () => {
@@ -121,7 +121,7 @@ describe("the waiting use that the judge takes", () => {
     h.state.pair = "stopped";
     h.state.embedding = "stopped";
     await h.judge.runDue();
-    expect(h.keys()).toEqual([h.loadKey("c1")]);
+    expect(h.keys()).toEqual([await h.loadKey("c1")]);
   });
 
   it("leaves out a team whose switch cannot be read, and takes the uses of the other teams", async () => {
@@ -153,7 +153,7 @@ describe("the waiting use that the judge takes", () => {
     await h.turn("write the notes", [read("c1", "notes"), read("c2", "pages")]);
     await h.due();
     await h.judge.runDue();
-    expect(h.keys()).toEqual([h.loadKey("c1")]);
+    expect(h.keys()).toEqual([await h.loadKey("c1")]);
   });
 
   it("takes a use of a slash command like any other", async () => {

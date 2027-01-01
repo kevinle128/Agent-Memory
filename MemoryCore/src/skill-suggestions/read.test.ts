@@ -3,7 +3,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { StorageAdapter } from "../core/storage/adapter.js";
 import { LocalStorageBackend } from "../core/storage/local-backend.js";
 import { VectorStore } from "../core/store/sqlite/memory-store.js";
@@ -48,6 +48,56 @@ async function call(route: "list" | "get", deps: object, session?: { user_id: st
 }
 
 describe("the tasks of a session", () => {
+  it("does not show a task stored while the turns are being read without its lines", async () => {
+    const h = running();
+    await oneEach(h, ["ag1"]);
+    const original = h.store.sessionTurns.bind(h.store);
+    let splitStored = false;
+    h.store.sessionTurns = async (...args) => {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const turn = (await original(...args))[0]!;
+      const item = h.store.itemsOf(turn)[0]!.key;
+      h.store.connection().prepare(`INSERT INTO skill_suggestion_tasks
+        (task_id, team_id, user_id, session_id, root_session, label, item_ranges, status, work_kind, model_calls)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'done', ?, 1)`).run(
+        "late-task", "team-1", USER.userId, "sess-ag1", "sess-ag1", "stored during read", JSON.stringify([[item, item]]), "work",
+      );
+      splitStored = true;
+      return [turn];
+    };
+
+    const found = await read(h);
+
+    expect(splitStored).toBe(true);
+    expect(found.tasks.map((task) => task.label)).toEqual([JOB]);
+    expect(found.tasks.map((task) => task.items)).toEqual([[[1, expect.any(Number)]]]);
+  });
+
+  it("lets the event loop run between windows of a route read", async () => {
+    const h = running();
+    const db = h.store.connection();
+    const insert = db.prepare(`INSERT INTO device_capture_turns
+      (device_id, stream_id, turn_id, user_id, session_id, tool, end_seq, ended_at, complete, team_id, resolved)
+      VALUES (?, ?, ?, ?, ?, 'claude', ?, ?, 1, 'team-1', 1)`);
+    db.exec("BEGIN");
+    for (let i = 0; i < 1_024; i++) insert.run("dev-a", "paced", `paced-${i}`, USER.userId, "paced", i + 1, i + 1);
+    db.exec("COMMIT");
+    let now = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => (now += 50));
+    let fired = false;
+    setImmediate(() => { fired = true; });
+
+    try {
+      const found = await readSkillSuggestions(reader(h), USER.userId, "team-1", "paced");
+
+      expect(fired).toBe(true);
+      expect(found.tools).toEqual(["claude"]);
+      expect(found.tasks).toEqual([]);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("come with their seven steps, their scores, their places and the group as it is now", async () => {
     const h = running();
     await oneEach(h, ["ag1", "ag2", "ag3"]);

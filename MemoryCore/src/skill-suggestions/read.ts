@@ -28,8 +28,9 @@ function reasonOf(stored: string): { reason: string; provider?: string } {
 export async function readSkillSuggestions(
   { capture, store, team }: SkillReader, userId: string, teamId: string, sessionId: string,
 ): Promise<SessionSkillSuggestions> {
-  const turns = capture.teamSessionTurns(userId, teamId, sessionId);
+  // Read tasks first because a split stored during the turn wait could have lines this page did not read.
   const tasks = store.tasks(teamId, userId, sessionId);
+  const turns = (await capture.sessionTurns(userId, sessionId, 0, Number.MAX_SAFE_INTEGER)).filter((turn) => turn.teamId === teamId);
   // The place of each item in the history of this team, numbered as the split read it.
   const places = new Map<string, number>();
   // The state of a run is one for all teams of the session, so it says nothing to a team that has no captured turn in it.

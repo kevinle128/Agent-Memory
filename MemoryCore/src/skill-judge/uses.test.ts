@@ -2,6 +2,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { splitByQuestion } from "../skill-suggestions/run-test-support.js";
 import { T0 } from "../skill-suggestions/test-support.js";
+import { sessionTurnsOfTeam } from "../device-capture/test-support.js";
 import { bodyText, edit, judged, oneTask, read, skillCall } from "./test-support.js";
 
 describe("the uses of a stored split", () => {
@@ -10,7 +11,7 @@ describe("the uses of a stored split", () => {
     await h.turn("write the notes", [read("c1", "notes"), read("c2", "notes")]);
     await h.due();
     expect(h.uses()).toEqual([
-      expect.objectContaining({ team_id: "team-1", user_id: "user-a", session_id: "sess-ag1", item_key: h.loadKey("c1"), task_id: h.taskOf("write the notes"), status: "waiting", tries: 0, replaced_at: null }),
+      expect.objectContaining({ team_id: "team-1", user_id: "user-a", session_id: "sess-ag1", item_key: await h.loadKey("c1"), task_id: h.taskOf("write the notes"), status: "waiting", tries: 0, replaced_at: null }),
     ]);
   });
 
@@ -20,8 +21,8 @@ describe("the uses of a stored split", () => {
     await h.turn("explain the release", [read("c2", "notes")]);
     await h.due();
     expect(h.uses().map((r) => [r.item_key, r.task_id])).toEqual([
-      [h.loadKey("c1"), h.taskOf("write the notes")],
-      [h.loadKey("c2"), h.taskOf("explain the release")],
+      [await h.loadKey("c1"), h.taskOf("write the notes")],
+      [await h.loadKey("c2"), h.taskOf("explain the release")],
     ]);
   });
 
@@ -29,7 +30,7 @@ describe("the uses of a stored split", () => {
     const h = judged();
     await h.turn("work", [read("c1", "mail"), edit("c2", "mail"), read("c3", "pages", { limit: 5 }), read("c4", "$name"), read("c5", "50%")]);
     await h.due();
-    expect(h.uses().map((r) => r.item_key)).toEqual([h.loadKey("c3")]);
+    expect(h.uses().map((r) => r.item_key)).toEqual([await h.loadKey("c3")]);
   });
 
   it("takes no load from a time when the team was off, and the first load after it", async () => {
@@ -40,7 +41,7 @@ describe("the uses of a stored split", () => {
     await h.turn("write more", [read("c3", "notes")], { at: T0 + 1000, endedAt: T0 + 1100 });
     h.split.answer = oneTask;
     await h.due();
-    expect(h.uses().map((r) => r.item_key)).toEqual([h.loadKey("c3")]);
+    expect(h.uses().map((r) => r.item_key)).toEqual([await h.loadKey("c3")]);
   });
 
   it("puts a Skill call and a slash command each into the task that holds it", async () => {
@@ -48,9 +49,9 @@ describe("the uses of a stored split", () => {
     await h.turn("first question", [skillCall("c1", "notes")]);
     await h.turn("second question", [], { slash: bodyText("pages") });
     await h.due();
-    const slash = h.store.skillLoadsOfSession("user-a", "team-1", "sess-ag1", h.store.teamSessionTurns("user-a", "team-1", "sess-ag1")).find((l) => l.load.name === "pages")!.load;
+    const slash = h.store.skillLoadsOfSession("user-a", "team-1", "sess-ag1", await sessionTurnsOfTeam(h.store, "user-a", "team-1", "sess-ag1")).find((l) => l.load.name === "pages")!.load;
     expect(h.uses().map((r) => [r.item_key, r.task_id])).toEqual([
-      [h.loadKey("c1"), h.taskOf("first question")],
+      [await h.loadKey("c1"), h.taskOf("first question")],
       [slash.itemKey, h.taskOf("second question")],
     ]);
   });
@@ -157,7 +158,7 @@ describe("a new split of a session that has rows", () => {
     await h.due();
     const [old, now] = h.uses();
     expect(old).toMatchObject({ status: "judged", goal: "yes", follow: "full", task_id: null, replaced_at: expect.any(Number) });
-    expect(now).toMatchObject({ status: "waiting", goal: null, item_key: h.loadKey("c1"), task_id: h.taskOf("all"), replaced_at: null });
+    expect(now).toMatchObject({ status: "waiting", goal: null, item_key: await h.loadKey("c1"), task_id: h.taskOf("all"), replaced_at: null });
     expect(now!.digest).not.toBe(old!.digest);
   });
 
@@ -191,7 +192,7 @@ describe("a new split of a session that has rows", () => {
     h.team.on = true;
     await h.turn("work again", [read("c3", "mail")], { at: T0 + 2000, endedAt: T0 + 2100 });
     await h.due();
-    expect(h.live().map((r) => [r.item_key, r.status])).toEqual([[h.loadKey("c1"), "judged"], [h.loadKey("c3"), "waiting"]]);
+    expect(h.live().map((r) => [r.item_key, r.status])).toEqual([[await h.loadKey("c1"), "judged"], [await h.loadKey("c3"), "waiting"]]);
   });
 });
 

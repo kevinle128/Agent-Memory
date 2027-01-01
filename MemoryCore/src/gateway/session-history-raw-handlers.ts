@@ -39,7 +39,7 @@ function rawRoute<T extends Session>(schema: ZodType<T>, run: (data: T, found: F
     if (!row?.enabled) return errorEnvelope(409, "LANGFUSE_NOT_ENABLED", requestId);
     const store = deps.getCaptureStore?.();
     if (!store) return errorEnvelope(503, "Store not available", requestId);
-    const turns = store.teamSessionTurns(user_id, team_id, session_id);
+    const turns = (await store.sessionTurns(user_id, session_id, 0, Number.MAX_SAFE_INTEGER)).filter((turn) => turn.teamId === team_id);
     const found: Found = {
       connection: { host: row.host, publicKey: row.public_key, secretKey: row.secret_key },
       store,

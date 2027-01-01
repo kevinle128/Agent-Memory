@@ -7,11 +7,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import type { AddressInfo, Server } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { DeviceCaptureService, type CaptureRow, type CaptureTurnMark } from "../device-capture/service.js";
 import { turnTraceId } from "../device-capture/langfuse-trace.js";
-import { DeviceCaptureStore } from "../device-capture/store.js";
+import { DeviceCaptureStore, type TurnRecord } from "../device-capture/store.js";
 import { claudeExchangeRows, fakeLangfuse, sendJson, type FakeRequest } from "../device-capture/test-support.js";
 import type { TeamLangfuseEntity } from "../metadata/types.js";
 import type { MetadataService } from "../metadata/service/metadata-service.js";
@@ -95,6 +95,24 @@ async function call(route: "raw-calls" | "raw-call", over: Record<string, unknow
 }
 
 describe("the list of the raw calls", () => {
+  it("keeps the team rows from a long session in their old order", async () => {
+    const all = Array.from({ length: 514 }, (_, i) => ({
+      deviceId: i < 257 ? "dev-old" : "dev-sessions", streamId: "s1", turnId: `long-${i}`, userId: "user-a", sessionId: "sess-1",
+      tool: "claude", agentKey: "ag1", pid: null, startSeq: i * 3, endSeq: i * 3 + 2, endedAt: T0 + i,
+      injected: null, project: null, complete: true, l0Done: true, recorded: true, taskClaim: null, taskClaimKind: "absent",
+      taskId: null, teamId: i % 2 === 0 ? "team-a" : "team-b", resolved: true, l0Rounds: 0, rev: 0,
+    })) as TurnRecord[];
+    const expected = all.filter((turn) => turn.teamId === "team-a").sort((a, b) => b.endedAt - a.endedAt || (a.turnId < b.turnId ? 1 : -1));
+    const read = vi.spyOn(store, "sessionTurns").mockResolvedValue(all);
+    pages = { "": { ids: expected.map((turn, i) => [`o${i}`, turnTraceId(turn)]) } };
+
+    const reply = await call("raw-calls");
+
+    expect(reply.data.calls.map((row: { trace_id: string }) => row.trace_id)).toEqual(expected.map(turnTraceId));
+    expect(reply.data.calls.length).toBe(257);
+    expect(read).toHaveBeenCalledWith("user-a", "sess-1", 0, Number.MAX_SAFE_INTEGER);
+  });
+
   it("lists only the calls of turns of this team, user and session", async () => {
     const reply = await call("raw-calls");
     expect(reply.code).toBe(0);

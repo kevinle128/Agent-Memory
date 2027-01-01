@@ -109,7 +109,8 @@ describe("the word of the person about a finished task", () => {
     await h.turns([["A fix the failing build", 10]], "ag3", other);
     await h.due();
     const before = taskOf(h, "A").taskId;
-    const [judgedRow] = h.live().filter((r) => r.item_key === h.loadKey("c1"));
+    const c1Key = await h.loadKey("c1");
+    const [judgedRow] = h.live().filter((r) => r.item_key === c1Key);
     h.answer(judgedRow!.id);
     const others = () => storedOf(h, [taskOf(h, "B").taskId, taskOf(h, "C").taskId]);
     const othersBefore = others();
@@ -138,8 +139,9 @@ describe("the word of the person about a finished task", () => {
     expect(taskOf(h, "D").parentTaskId).toBe(after);
     expect(others()).toBe(othersBefore);
     expect(h.uses().find((r) => r.id === judgedRow!.id)).toMatchObject({ status: "judged", replaced_at: expect.any(Number) });
-    expect(h.live().filter((r) => r.item_key === h.loadKey("c1"))).toEqual([expect.objectContaining({ task_id: after, status: "waiting" })]);
-    expect(h.live().filter((r) => r.item_key === h.loadKey("c2"))).toEqual([expect.objectContaining({ task_id: after, status: "waiting" })]);
+    const [c1AfterKey, c2AfterKey] = await Promise.all([h.loadKey("c1"), h.loadKey("c2")]);
+    expect(h.live().filter((r) => r.item_key === c1AfterKey)).toEqual([expect.objectContaining({ task_id: after, status: "waiting" })]);
+    expect(h.live().filter((r) => r.item_key === c2AfterKey)).toEqual([expect.objectContaining({ task_id: after, status: "waiting" })]);
     expect(h.astray()).toEqual([]);
     const asked = h.p.audit.slice(audited).map((r) => [r.evidence.task_id, r.evidence.other_task_id]);
     expect(asked.flat()).toContain(after);

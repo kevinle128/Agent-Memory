@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { DeviceCaptureService, type CaptureRow } from "./service.js";
 import { DeviceCaptureStore, captureDbPath } from "./store.js";
 import type { SkillLoad } from "./skill-loads.js";
-import { httpRequest, httpResponse } from "./test-support.js";
+import { httpRequest, httpResponse, sessionTurnsOfTeam } from "./test-support.js";
 
 const T = Date.parse("2026-12-09T04:00:00Z");
 const dirs: string[] = [];
@@ -52,7 +52,7 @@ function setup() {
     await service.settle();
   };
   const sql = (query: string) => store.connection().prepare(query).all() as Record<string, unknown>[];
-  const loadsOf = (session: string) => store.skillLoadsOfSession("user-a", "team-1", session, store.teamSessionTurns("user-a", "team-1", session)).map((l) => [l.turn.turnId, l.load.name]).sort();
+  const loadsOf = async (session: string) => (store.skillLoadsOfSession("user-a", "team-1", session, await sessionTurnsOfTeam(store, "user-a", "team-1", session))).map((l) => [l.turn.turnId, l.load.name]).sort();
   const turnOf = (turnId: string) => store.turnsOf("user-a", 1, 0, { turnId })[0]!;
   return { get store() { return store; }, restart, send, sql, loadsOf, turnOf };
 }
@@ -77,7 +77,7 @@ describe("skill loads by the end of their turn", () => {
     await h.send(readTurn("alpha"), { turn: "t1", session: "s", endedAt: T - 1 });
     await h.send(readTurn("beta"), { turn: "t2", session: "s", endedAt: T });
     await h.send(readTurn("gamma"), { turn: "t3", session: "s", endedAt: T + 1000 });
-    expect(h.loadsOf("s")).toEqual([["t2", "beta"], ["t3", "gamma"]]);
+    expect(await h.loadsOf("s")).toEqual([["t2", "beta"], ["t3", "gamma"]]);
   });
 
   it("are not stored for a turn from before the start that a late reply builds again", async () => {
@@ -88,7 +88,7 @@ describe("skill loads by the end of their turn", () => {
     await h.send(rows.slice(3));
     expect(h.turnOf("t1").rev).toBeGreaterThan(rev);
     expect(h.store.itemsOf(h.turnOf("t1")).map((i) => i.type)).toContain("assistant_message");
-    expect(h.loadsOf("s")).toEqual([]);
+    expect(await h.loadsOf("s")).toEqual([]);
   });
 
   it("go by the end of each turn when one write builds a turn and the turn before it", async () => {
@@ -99,9 +99,9 @@ describe("skill loads by the end of their turn", () => {
     const write = (turn: string, previous: string) =>
       h.store.setTimeline(h.turnOf(turn), [], { turn: h.turnOf(previous), items: [], loads: [{ ...LOAD, name: `of-${previous}` }] }, [{ ...LOAD, name: `of-${turn}` }]);
     expect(write("t2", "t1")).toBeUndefined();
-    expect(h.loadsOf("s")).toEqual([["t2", "of-t2"], ["t3", "gamma"]]);
+    expect(await h.loadsOf("s")).toEqual([["t2", "of-t2"], ["t3", "gamma"]]);
     expect(write("t3", "t2")).toBeUndefined();
-    expect(h.loadsOf("s")).toEqual([["t2", "of-t2"], ["t3", "of-t3"]]);
+    expect(await h.loadsOf("s")).toEqual([["t2", "of-t2"], ["t3", "of-t3"]]);
   });
 
   it("go by the turn on a database that has the old list of sessions, which keeps its rows", async () => {
@@ -120,7 +120,7 @@ describe("skill loads by the end of their turn", () => {
     await h.send(readTurn("alpha"), { turn: "t1", session: "s", endedAt: T - 1000 });
     await h.send(readTurn("beta"), { turn: "t2", session: "s", endedAt: T + 1000 });
     await h.send(readTurn("gamma"), { turn: "t3", session: "other", endedAt: T - 1000 });
-    expect(h.loadsOf("s")).toEqual([["t2", "beta"]]);
+    expect(await h.loadsOf("s")).toEqual([["t2", "beta"]]);
     expect(h.sql("SELECT session_id FROM device_capture_skill_loads_old_sessions ORDER BY session_id").map((r) => r.session_id)).toEqual(["other", "s"]);
     expect(h.sql("SELECT gen, done FROM device_capture_skill_loads_fill")).toEqual([{ gen: 1, done: 1 }]);
     expect(h.sql("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'device_capture_skill_loads_old_session'")).toHaveLength(1);
