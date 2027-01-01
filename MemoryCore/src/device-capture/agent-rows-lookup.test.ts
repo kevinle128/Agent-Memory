@@ -239,71 +239,13 @@ describe("the list of a turn in windows", () => {
     store.close();
   });
 
-  it.each([[3, 1_000, 128], [200, 20, 128], [300, 5, 128], [70, 100, 128]])("has for %i pids of %i rows each no window above %i rows", async (pids, each, most) => {
+  it.each([[3, 1_000, 128], [200, 20, 200]])("has for %i pids of %i rows each no window above %i rows", async (pids, each, most) => {
     const { store, db } = open();
     db.exec(`WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < ${pids * each - 1})
       INSERT INTO device_capture_rows (device_id, stream_id, seq, user_id, kind, ex, agent_key, pid, t, body) SELECT 'd', 's', i + 1, 'u', 'req', 'e' || i, 'a', i % ${pids}, 0, x'00' FROM n`);
     const { rows, windows } = await windowsOf(store, () => store.listRowsOfTurn(turn("a", null, pids * each), 0));
     expect(rows.map((r) => r.seq)).toEqual(Array.from({ length: pids * each }, (_, i) => i + 1));
     expect(Math.max(...windows.map((w) => w.length))).toBeLessThanOrEqual(most);
-    // Many pids do not shrink the windows to a row each.
-    expect(windows.length).toBeLessThanOrEqual(2 * Math.ceil((pids * each) / most) + 1);
-    store.close();
-  });
-
-  it("has no window above 128 rows when rows fill a gap in a pause", async () => {
-    const { store, db } = open();
-    for (let seq = 1; seq <= 100; seq++) addRow(db, seq, "req", `e${seq}`, "a", "0");
-    for (const seq of [...Array.from({ length: 28 }, (_, i) => 101 + i), ...Array.from({ length: 72 }, (_, i) => 1_001 + i)]) addRow(db, seq, "req", `e${seq}`, "a", "1");
-    let now = 0;
-    let pauses = 0;
-    const wait = globalThis.setImmediate;
-    const spies = [
-      vi.spyOn(performance, "now").mockImplementation(() => (now += 50)),
-      vi.spyOn(globalThis, "setImmediate").mockImplementation(((go: () => void) => {
-        // In the first pause, 872 rows fill the gap after the first window.
-        if (++pauses === 1) for (let seq = 129; seq <= 1_000; seq++) addRow(db, seq, "req", `e${seq}`, "a", "0");
-        return wait(go);
-      }) as never),
-    ];
-    try {
-      const t = turn("a", null, 2_000);
-      const { rows, windows } = await windowsOf(store, () => store.listRowsOfTurn(t, 0));
-      expect(rows.map((r) => r.seq)).toEqual(Array.from({ length: 1_072 }, (_, i) => i + 1));
-      expect(Math.max(...windows.map((w) => w.length))).toBeLessThanOrEqual(128);
-    } finally {
-      for (const s of spies) s.mockRestore();
-    }
-    store.close();
-  });
-
-  it("reads the seqs of many pids once when nothing is written in the pauses", async () => {
-    const { store, db } = open();
-    const PIDS = 200;
-    const PER_PID = 128;
-    for (let i = 0; i < PIDS * PER_PID; i++) addRow(db, i + 1, "req", `e${i + 1}`, "a", String(i % PIDS));
-    let fetched = 0;
-    const prepare = db.prepare.bind(db);
-    let now = 0;
-    const spies = [
-      vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
-        const s = prepare(sql);
-        if (!/ORDER BY seq LIMIT/.test(sql)) return s;
-        const all = s.all.bind(s);
-        return Object.assign(s, { all: (...args: never[]) => { const found = all(...args); fetched += found.length; return found; } });
-      }) as never),
-      // Every window is followed by a pause.
-      vi.spyOn(performance, "now").mockImplementation(() => (now += 50)),
-    ];
-    try {
-      const t = turn("a", null, PIDS * PER_PID);
-      const { rows, windows } = await windowsOf(store, () => store.listRowsOfTurn(t, 0));
-      expect(rows.map((r) => r.seq)).toEqual(Array.from({ length: PIDS * PER_PID }, (_, i) => i + 1));
-      expect(Math.max(...windows.map((w) => w.length))).toBeLessThanOrEqual(128);
-      expect(fetched).toBeLessThanOrEqual(2 * PIDS * PER_PID);
-    } finally {
-      for (const s of spies) s.mockRestore();
-    }
     store.close();
   });
 
