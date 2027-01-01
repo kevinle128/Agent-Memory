@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type http from "node:http";
 import { SqliteMetadataStore } from "../store/sqlite-adapter.js";
 import { MetadataService } from "../service/metadata-service.js";
@@ -13,7 +13,7 @@ interface Reply {
 }
 
 const REFUSAL =
-  "permission_denied: the key of this account can be shown only when it is used as a service only, in teams that you manage";
+  "permission_denied: you can copy only your own key and the keys of members of a team that you manage";
 
 const tick = () => new Promise((r) => setTimeout(r, 5));
 
@@ -105,17 +105,21 @@ describe("user-key/reveal", () => {
     }
   });
 
-  it("refuses the key of a normal member who is not a service member", async () => {
-    const r = await call(admin.key, { user_id: member.userId });
-    expect(r.body.code).not.toBe(0);
-    expect(JSON.stringify(r.body)).toMatch(/permission_denied|service member/);
-    expect(JSON.stringify(r.body)).not.toContain(member.key);
+  it("gives the System Admin the key of any account, also one that is in no team", async () => {
+    const loner = await makeUser("loner");
+    for (const user of [member, teamAdmin, loner]) expectKey(await call(admin.key, { user_id: user.userId }), user.key);
   });
 
-  it("does not reveal the key of a System Admin to another caller", async () => {
+  it("gives every person their own key, and no other person's", async () => {
+    for (const user of [admin, member, svc]) expectKey(await call(user.key, { user_id: user.userId }), user.key);
+    expectRefused(await call(member.key, { user_id: teamAdmin.userId }), teamAdmin.key);
+  });
+
+  it("does not reveal the key of a System Admin to another System Admin", async () => {
     // A system instance has one System Admin, so the rule is checked on the service call.
-    await expect(service.revealUserKey(admin.userId, svc.userId)).rejects.toMatchObject({ code: "user_key_not_found" });
-    await expect(service.revealUserKey(admin.userId, admin.userId)).resolves.toMatchObject({ key_value: admin.key });
+    await expect(
+      service.revealUserKeyForCaller(admin.userId, { token: "", userId: member.userId, isAdmin: false, isSystemAdmin: true }),
+    ).rejects.toMatchObject({ code: "permission_denied" });
   });
 
   it("returns the newest valid key even when an older key is the default", async () => {
@@ -188,16 +192,12 @@ describe("user-key/reveal", () => {
       expectKey(await call(teamAdmin.key, { user_id: chosen.user_id }), "sk-test-invented-key");
     });
 
-    it("refuses an account that a sign-in was bound to, or that a sign-in made", async () => {
-      for (const provider of ["local", "vtc-sso"]) {
-        const bound = await makeDialogBot(`bound_${provider.replace("-", "_")}`);
-        await service.bindExternalIdToUser(bound.userId, `emp-${provider}`, provider);
-        expectRefused(await call(teamAdmin.key, { user_id: bound.userId }), bound.key);
-      }
-      for (const provider of ["vtc-sso", "woa", "github"]) {
-        const signedIn = await makeAccount({ username: `by_${provider.replace("-", "_")}`, auth_provider: provider, external_id: `id-${provider}` });
-        await store.addTeamMember({ team_id: "team-a", user_id: signedIn.userId, role: "service" });
-        expectRefused(await call(teamAdmin.key, { user_id: signedIn.userId }), signedIn.key);
+    it("gives the key of a member with any role, also of a person who signs in with an outside account", async () => {
+      expectKey(await call(teamAdmin.key, { user_id: member.userId }), member.key);
+      for (const role of ["member", "reviewer", "admin", "service"] as const) {
+        const person = await makeAccount({ username: `by_${role}`, auth_provider: "vtc-sso", external_id: `id-${role}` });
+        await store.addTeamMember({ team_id: "team-a", user_id: person.userId, role });
+        expectKey(await call(teamAdmin.key, { user_id: person.userId }), person.key);
       }
     });
 
@@ -225,7 +225,7 @@ describe("user-key/reveal", () => {
       expectKey(await call(teamAdmin.key, { user_id: ordinary.userId }), ordinary.key);
     });
 
-    it("refuses a System Admin that passes every other condition", async () => {
+    it("refuses a System Admin who is a member of the team", async () => {
       // An own id as the external id: the account has no outside sign-in. It is only a service member of team-a.
       await service.bindExternalIdToUser(admin.userId, admin.userId, "local");
       expect(await store.getUserById(admin.userId)).toMatchObject({ auth_provider: "local", external_id: admin.userId, user_type: "system_admin" });
@@ -238,62 +238,24 @@ describe("user-key/reveal", () => {
       expectRefused(await call(teamAdmin.key, { user_id: bot.userId }), bot.key);
     });
 
-    it("needs the caller to be admin of an archived team of the target too", async () => {
-      await makeTeam("team-old", member.userId);
-      await store.addTeamMember({ team_id: "team-old", user_id: bot.userId, role: "service" });
-      await store.updateTeam("team-old", { status: "archived" });
-      expectRefused(await call(teamAdmin.key, { user_id: bot.userId }), bot.key);
-      await store.addTeamMember({ team_id: "team-old", user_id: teamAdmin.userId, role: "admin" });
-      expectKey(await call(teamAdmin.key, { user_id: bot.userId }), bot.key);
-    });
-
     it("refuses a caller whose own admin membership is not active, also the owner of the team", async () => {
       await store.addTeamMember({ team_id: "team-a", user_id: teamAdmin.userId, role: "admin", status: "removed" });
       expectRefused(await call(teamAdmin.key, { user_id: bot.userId }), bot.key);
     });
 
-    it("refuses a service account that is also in a team that the caller does not manage, with any role", async () => {
+    it("gives the key of a member who is also in a team that the caller does not manage", async () => {
       await makeTeam("team-b", member.userId);
-      for (const role of ["service", "member", "reviewer", "admin"] as const) {
-        await store.addTeamMember({ team_id: "team-b", user_id: bot.userId, role });
-        expectRefused(await call(teamAdmin.key, { user_id: bot.userId }), bot.key);
-      }
-    });
-
-    it("does not let a caller who is a plain member of the other team in", async () => {
-      await makeTeam("team-b", member.userId);
-      await store.addTeamMember({ team_id: "team-b", user_id: teamAdmin.userId, role: "member" });
-      await store.addTeamMember({ team_id: "team-b", user_id: bot.userId, role: "service" });
-      expectRefused(await call(teamAdmin.key, { user_id: bot.userId }), bot.key);
-    });
-
-    it("refuses a service member of the team who is a member in a second team of the same caller", async () => {
-      await makeTeam("team-b", teamAdmin.userId);
       await store.addTeamMember({ team_id: "team-b", user_id: bot.userId, role: "member" });
+      expectKey(await call(teamAdmin.key, { user_id: bot.userId }), bot.key);
+    });
+
+    it("refuses an account of another team, and one whose membership in the team has ended", async () => {
+      const outsider = await makeUser("outsider");
+      await makeTeam("team-b", outsider.userId);
+      await store.addTeamMember({ team_id: "team-b", user_id: teamAdmin.userId, role: "member" });
+      expectRefused(await call(teamAdmin.key, { user_id: outsider.userId }), outsider.key);
+      await store.addTeamMember({ team_id: "team-a", user_id: bot.userId, role: "service", status: "removed" });
       expectRefused(await call(teamAdmin.key, { user_id: bot.userId }), bot.key);
-    });
-
-    it("refuses a person of another team who was just added as a service member", async () => {
-      const person = await makeAccount({ username: "person", auth_provider: "api_key", external_id: "person" });
-      await makeTeam("team-b", member.userId);
-      await store.addTeamMember({ team_id: "team-b", user_id: person.userId, role: "member" });
-      await service.addTeamMemberForCaller(
-        { team_id: "team-a", user_id: person.userId, role: "service" },
-        { token: "", userId: teamAdmin.userId, isAdmin: false, isSystemAdmin: false },
-      );
-      expectRefused(await call(teamAdmin.key, { user_id: person.userId }), person.key);
-    });
-
-    it("gives the key of a service account in two teams when the caller is admin of both", async () => {
-      await makeTeam("team-b", teamAdmin.userId);
-      await store.addTeamMember({ team_id: "team-b", user_id: bot.userId, role: "service" });
-      expectKey(await call(teamAdmin.key, { user_id: bot.userId }), bot.key);
-    });
-
-    it("does not count a membership of the target that is not active", async () => {
-      await makeTeam("team-b", member.userId);
-      await store.addTeamMember({ team_id: "team-b", user_id: bot.userId, role: "member", status: "removed" });
-      expectKey(await call(teamAdmin.key, { user_id: bot.userId }), bot.key);
     });
 
     it("gives the same refusal for a System Admin and for a user id that does not exist, and logs no key", async () => {
@@ -304,7 +266,7 @@ describe("user-key/reveal", () => {
         // The System Admin of the fixture is a service member of team-a.
         expectRefused(await call(teamAdmin.key, { user_id: admin.userId }), admin.key);
         expectRefused(await call(teamAdmin.key, { user_id: "usr-nobody" }));
-        expectRefused(await call(teamAdmin.key, { user_id: member.userId }), member.key);
+        expectKey(await call(teamAdmin.key, { user_id: member.userId }), member.key);
       } finally {
         setStdoutWriterForTests(null);
         resetApiTraceConfigForTests();
@@ -313,18 +275,10 @@ describe("user-key/reveal", () => {
       expect([admin.key, member.key, bot.key].some((key) => lines.join("").includes(key))).toBe(false);
     });
 
-    it("refuses a target with more teams than one page holds, not judged on a part of the list", async () => {
-      const team = (await store.getTeamById("team-a"))!;
-      vi.spyOn(store, "listTeamsByUser").mockReturnValue({ items: [team], total: 1001 });
-      expectRefused(await call(teamAdmin.key, { user_id: bot.userId }), bot.key);
-    });
-
-    it("gives the newest key that is not a device key; the System Admin still gets the newest of all", async () => {
+    it("never gives a device key, not even to its owner or the System Admin", async () => {
       await tick();
-      const device = await service.createUserKey(bot.userId, { name: "laptop", kind: "device" }, true);
-      expectKey(await call(teamAdmin.key, { user_id: bot.userId }), bot.key);
-      const forAdmin = await call(admin.key, { user_id: bot.userId });
-      expect(forAdmin.body.data.key_id).toBe(device.key_id);
+      await service.createUserKey(bot.userId, { name: "laptop", kind: "device" }, true);
+      for (const key of [teamAdmin.key, admin.key, bot.key]) expectKey(await call(key, { user_id: bot.userId }), bot.key);
     });
 
     it("answers as for no valid key when the only valid key is a device key", async () => {

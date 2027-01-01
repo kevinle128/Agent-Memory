@@ -62,7 +62,7 @@ export function MemberSection({
   const [keyState, setKeyState] = useState<Record<string, boolean>>({});
   const isAdminOfTeam = isTeamAdmin(team, currentUser);
   // Core refuses the key list of another user to a team admin, so only the System Admin checks for a valid key.
-  const memberIds = team.members.filter((m) => isSystemAdmin && canCopyMemberKey(isSystemAdmin, false, m.role)).map((m) => m.user_id).join(',');
+  const memberIds = team.members.filter((m) => isSystemAdmin && isServiceRole(m.role)).map((m) => m.user_id).join(',');
   useEffect(() => {
     if (!memberIds) return;
     let cancelled = false;
@@ -172,7 +172,7 @@ export function MemberSection({
               canRemove={canRemove}
               removing={removing === m.user_id}
               onRemove={() => void handleRemove(m.user_id)}
-              showCopyKey={canCopyMemberKey(isSystemAdmin, isAdminOfTeam, m.role)}
+              showCopyKey={canCopyMemberKey(isSystemAdmin, isAdminOfTeam, m.user_id === currentUser)}
               hasValidKey={keyState[m.user_id] !== false}
               onCopyKey={() => void handleCopyKey(m.user_id, m.username?.trim() || m.user_id)}
               canChangeRole={canChangeRole}

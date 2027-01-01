@@ -1312,19 +1312,16 @@ One model call for each use answers two questions: did the task get done (`goal`
 | `POST /user-key/get` | 按 key_id 查（脱敏） |
 | `POST /user-key/revoke` | 吊销 |
 | `POST /user-key/update` | 更新 name/expires_at |
-| `POST /user-key/reveal` | system_admin 或 team admin：返回某 service 用户最新且仍有效（未吊销、未过期）的完整 key |
+| `POST /user-key/reveal` | 本人、system_admin 或 team admin：返回该用户最新且仍有效（未吊销、未过期）的完整非设备 key |
 
 **reveal**：请求 `{ user_id }`，响应 `{ key_id, key_value }`。用户没有可给出的有效 key 时返回 `user_key_not_found`（404）。key 的选择不看 `is_default`，取 `created_at` 最新的有效 key。list/get 仍只返回脱敏结果。
 
-- 调用者是 system_admin：目标用户不是任何 team 的 `service` 成员时返回 `permission_denied`；不返回另一个 system_admin 的 key（`user_key_not_found`）。
-- 调用者不是 system_admin：以下条件全部满足才返回 key，否则一律返回同一个 `permission_denied`（目标用户不存在时也一样）：
-  1. 目标用户至少在一个 `active` team 中有有效成员关系，且其全部有效成员关系（含 `archived` team）的角色都是 `service`；
-  2. 调用者在这些 team 中（含 `archived`）都是有效的 `admin`（仅作为 `owner_user_id` 不算）；
-  3. 目标账号没有外部登录：`auth_provider` 为 `api_key`，或为 `local` 且 `external_id` 等于自身 `user_id`；
-  4. 目标不是 system_admin；
-  5. 目标不是内部账号：`user_id` 必须是 Core 生成的完整形式 `usr-` 加 10 个 `a-z`/`0-9` 字符（如 `knowledge-service`、`usr-sys-…` 这样的固定 id 一律拒绝）。
+- 调用者是本人：返回自己的 key。
+- 调用者是 system_admin：返回任意用户的 key，另一个 system_admin 除外。
+- 调用者是某个 `active` team 的有效 `admin`（仅作为 `owner_user_id` 不算）：返回该 team 有效成员的 key，但不包括 system_admin 和内部账号（`user_id` 不是 Core 生成的 `usr-` 加 10 个 `a-z`/`0-9` 字符的形式）。
+- 其他情况一律返回同一个 `permission_denied`，目标用户不存在时也一样。
 
-  另外不给出设备 key（`metadata_json.kind` = `device`），取最新的非设备有效 key。
+从不给出设备 key（`metadata_json.kind` = `device`）：它属于一台电脑，不能用于 key 登录。
 
 **create 请求体**：`user_id?`、`name?`(≤128)、`expires_at?`。
 

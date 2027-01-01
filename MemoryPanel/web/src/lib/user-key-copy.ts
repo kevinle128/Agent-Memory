@@ -17,12 +17,12 @@ export function hasValidUserKey(keys: UserKey[], now: number = Date.now()): bool
   return keys.some((key) => isValidUserKey(key, now));
 }
 
-/** The System Admin and an admin of the open team see the copy button, only on the card of a service member. */
-export function canCopyMemberKey(isSystemAdmin: boolean, isAdminOfTeam: boolean, role: string): boolean {
-  return (isSystemAdmin || isAdminOfTeam) && role === 'service';
+/** Everyone sees the copy button on their own card; the System Admin and an admin of the open team see it on every card. */
+export function canCopyMemberKey(isSystemAdmin: boolean, isAdminOfTeam: boolean, isMe: boolean): boolean {
+  return isSystemAdmin || isAdminOfTeam || isMe;
 }
 
-/** The text of a failed copy that a team admin gets instead of the error of Core; null keeps the error. */
+/** The text of a failed copy that anyone but the System Admin gets instead of the error of Core; null keeps the error. */
 export function copyKeyErrorTextKey(err: unknown): 'member.copyKey.refused' | 'member.copyKey.none' | null {
   const message = (err as { rawMessage?: string } | null | undefined)?.rawMessage ?? '';
   if (/^permission_denied\b/.test(message)) return 'member.copyKey.refused';

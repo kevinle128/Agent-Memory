@@ -1084,7 +1084,7 @@ export const enUS = {
   'member.copyKey.none': 'No active API key',
   'member.copyKey.done': 'API key of {{name}} copied',
   'member.copyKey.failed': 'The browser did not allow copying to the clipboard',
-  'member.copyKey.refused': 'This key can be copied only when the account is used as a service only, in teams that you manage.',
+  'member.copyKey.refused': 'You can copy only your own key and the keys of members of a team that you manage.',
   'member.role.creator': ' · Creator',
   'member.me': ' (you)',
   'member.role.promote.confirm': 'Make {{name}} an admin of {{team}}?',
