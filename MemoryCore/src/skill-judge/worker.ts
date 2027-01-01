@@ -45,6 +45,8 @@ export interface SkillJudgeOptions<Row = UseRow> {
   models: () => Promise<Record<string, { state: string }>>;
   /** Null while the judge has no source that can be used. */
   runtime: () => Promise<JudgeRuntime | null>;
+  /** Done in each pass before the rows are taken; it needs no model. `current` turns false once the worker stopped. */
+  beforeRows?: (current: () => boolean) => Promise<void>;
   /** Judges one use. `current` turns false once the worker stopped. It moves the row: judged, stopped or due later. */
   judge: (use: Row, runtime: JudgeRuntime, current: () => boolean) => Promise<void>;
   /** The fetch of the test call of a stopped source. */
@@ -89,6 +91,12 @@ export class SkillJudgeWorker<Row = UseRow> {
     this.busy = true;
     try {
       this.store.takeOver?.(this.o.now());
+      try {
+        await this.o.beforeRows?.(() => !this.stopped);
+      } catch (e) {
+        // The rows of this pass are taken all the same.
+        this.o.log.warn(`skill-${this.key}: the look before the rows failed: ${failureReason(e)}`);
+      }
       await this.reopenStopped();
       /** The teams that this pass already warned of. */
       const unread = new Set<string>();

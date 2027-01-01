@@ -798,6 +798,11 @@ export class SkillCore {
     });
   }
 
+  /** See `SkillChangeService.withdrawProposal`. */
+  withdrawProposal(proposalId: string, reason: string): Promise<SkillChangeProposal | null> {
+    return this.changes.withdrawProposal(proposalId, reason);
+  }
+
   async rejectProposal(input: DecideProposalInput): Promise<SkillChangeProposal> {
     try {
       return await this.changes.rejectProposal({

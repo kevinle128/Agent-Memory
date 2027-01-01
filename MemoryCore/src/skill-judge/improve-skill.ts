@@ -1,4 +1,7 @@
-/** Writes a suggestion for a private synced copy when a problem of its owner repeats: at most one call for a row, and it never applies. */
+/**
+ * Writes a suggestion for a private synced copy when a problem of its owner repeats: at most one call for a row, and it never
+ * applies. It withdraws a suggestion whose problem is no longer found in enough sessions.
+ */
 
 import { readFileSync } from "node:fs";
 import type { ModelCallRecord } from "../core/report/llm-call-types.js";
@@ -12,8 +15,8 @@ import { historyLinesAsync } from "../skill-suggestions/split.js";
 import { MAX_TRIES, SkillSuggestionStore } from "../skill-suggestions/store.js";
 import { itemsByTeam, type SessionItem } from "../skill-suggestions/worker.js";
 import type { SubscriptionFetch } from "../subscription-pool/providers/types.js";
-import { countProblems, judgedUses, type Resolve, type SkillUse } from "./group-uses.js";
-import { createImproveTable, ImproveStore, type ImproveRow, type UseDetail } from "./improve-store.js";
+import { countProblems, judgedUses, usesByPerson, type Resolve, type SkillUse } from "./group-uses.js";
+import { createImproveTable, ImproveStore, type ImproveRow, type MadeSuggestion, type UseDetail } from "./improve-store.js";
 import { GOOD_USES, IMPROVE_PROMPT, improveInput, readImproveAnswer, START_SESSIONS, type ImproveFacts } from "./improve.js";
 import { faultClass, stopReason } from "./judge.js";
 import { callSource, SourceCallError, type SourceAnswer } from "./source-call.js";
@@ -26,12 +29,14 @@ const MAX_OUTPUT_TOKENS = 16_000;
 const WAIT_MS = 10 * 60_000;
 /** Versions of one skill that one read gives. */
 const VERSION_PAGE = 100;
+/** The owner reads it in the Panel as the reason of the end of a suggestion. */
+const WITHDRAWN_REASON = "Hệ thống đã tự rút gợi ý này: sau khi chấm lại, lỗi chỉ còn ở dưới 3 phiên chat nên không đủ căn cứ để sửa skill.";
 
 type Switch = Awaited<ReturnType<SkillImproveDeps["team"]>>;
 
 /** What the step reads of the stored skills of one team. */
 export interface TeamSkills {
-  core: Pick<SkillCore, "listVersions" | "listProposals" | "suggestForSyncedCopy">;
+  core: Pick<SkillCore, "listVersions" | "listProposals" | "suggestForSyncedCopy" | "withdrawProposal">;
   resolve: Resolve;
   asset: (skillId: string) => Promise<{ owner_user_id: string; visibility: string } | null>;
 }
@@ -52,31 +57,105 @@ export interface SkillImproveDeps {
 type Ended = { end: "not_covered" | "not_yet" } | { end: "open_suggestion"; skillId: string };
 type Evidence = { correction?: string; items: string[] };
 
+/** The present head of the skill when it is a private synced copy of this person. */
+async function ownCopy({ core, asset }: TeamSkills, teamId: string, userId: string, skillId: string): Promise<Skill | undefined> {
+  const of = await asset(skillId);
+  if (of?.owner_user_id !== userId || of.visibility !== "private") return undefined;
+  // The version list, not `get`: the step is no use of the skill and must not count as an access of it.
+  const [head] = (await core.listVersions({ skill_id: skillId, team_id: teamId, pagination: { limit: 1 } })).items;
+  return head?.origin === SYNCED_ORIGIN ? head : undefined;
+}
+
+const waits = async ({ core }: TeamSkills, teamId: string, skillId: string) =>
+  (await core.listProposals({ team_id: teamId, skill_id: skillId, status: ["pending"], pagination: { limit: 1 } })).total > 0;
+
+async function allVersions({ core }: TeamSkills, teamId: string, skillId: string) {
+  const all: Skill[] = [];
+  for (let total = 1; all.length < total; ) {
+    const page = await core.listVersions({ skill_id: skillId, team_id: teamId, pagination: { limit: VERSION_PAGE, offset: all.length } });
+    if (!page.items.length) break;
+    all.push(...page.items);
+    total = page.total;
+  }
+  return all;
+}
+
+/**
+ * Looks at the waiting suggestions and at the rows that waited behind one. A suggestion is withdrawn when all that belongs
+ * to its uses is judged and grouped again, and its problem is found in fewer than `START_SESSIONS` sessions.
+ */
+function lookAgain(deps: SkillImproveDeps): (current: () => boolean) => Promise<void> {
+  const { capture, now } = deps;
+  /** Suggestions that keep their proof are not read in full again before this time: the read goes over all loads of a skill. */
+  const readAgainAt = new Map<string, number>();
+
+  async function withdraw(rows: ImproveStore, suggestion: MadeSuggestion, current: () => boolean): Promise<void> {
+    const { skillId, proposalId, named, teamId, userId } = suggestion;
+    // By key only, for each pass: without a use that was judged again the proof stands.
+    if (!rows.replacedAny(named)) return;
+    const skills = await deps.skills(teamId);
+    const pending = (await skills.core.listProposals({ team_id: teamId, skill_id: skillId, status: ["pending"] })).items.find((p) => p.proposal_id === proposalId);
+    if (!pending || rows.correctedAny(named)) return;
+    if (!(await deps.team(teamId, userId)).on) return;
+    const head = await ownCopy(skills, teamId, userId, skillId);
+    // Another end than this one takes a suggestion of an old version.
+    if (!head || head.version !== pending.base_version || (readAgainAt.get(proposalId) ?? 0) > now() || !current()) return;
+
+    const stamp = rows.ownerStamp(teamId, userId);
+    const version = skillTextSha(head.content);
+    const uses = (await usesByPerson({ capture, resolve: skills.resolve }, teamId, head.name, { kind: "core", skill_id: skillId }, userId)).filter((u) => u.version === version);
+    const keep = () => void readAgainAt.set(proposalId, now() + WAIT_MS);
+    const byLoad = new Map(uses.map((u) => [loadId({ ...u.stored.turn, itemKey: u.stored.load.itemKey }), u]));
+    /** The named uses as they are judged now, and the sessions of those that cannot be read any more: these keep their vote. */
+    const again: SkillUse[] = [];
+    const gone = new Set<string>();
+    for (const load of rows.loadsOf(named)) {
+      const use = byLoad.get(loadId(load));
+      if (use) again.push(use);
+      else if (!capture.skillLoadsOfSession(userId, teamId, load.sessionId, [load]).some((l) => loadId({ ...l.turn, itemKey: l.load.itemKey }) === loadId(load))) gone.add(load.sessionId);
+    }
+    // A use that waits can turn out to have this problem.
+    if (uses.some((u) => u.status === "waiting") || again.some((u) => u.status === "stopped") || rows.ungrouped(uses.map((u) => u.id))) return keep();
+    const sessionsOf = (groupId: number) => new Set([...gone, ...uses.filter((u) => u.status === "judged" && u.groupId === groupId).map((u) => u.sessionId)]).size;
+    // From the judgements, not from the uses that can be read: the group of a deleted one counts too.
+    const stands = gone.size >= START_SESSIONS || rows.liveUses(named).some((u) => u.groupId !== null && sessionsOf(u.groupId) >= START_SESSIONS);
+    if (stands) return keep();
+    // A judgement came in during the read: the next pass counts again. Nothing is awaited from here to the UPDATE.
+    if (!current() || rows.ownerStamp(teamId, userId) !== stamp) return;
+    await skills.core.withdrawProposal(proposalId, WITHDRAWN_REASON);
+  }
+
+  return async (current) => {
+    const rows = new ImproveStore(capture.connection());
+    /** One copy that cannot be read does not hold the others. */
+    const guarded = async (teamId: string, work: () => Promise<void>) => {
+      if (!current()) return;
+      try {
+        await work();
+      } catch (e) {
+        deps.log.warn(`skill-author: a suggestion cannot be looked at team=${teamId}: ${failureReason(e)}`);
+      }
+    };
+    for (const suggestion of rows.suggestions()) await guarded(suggestion.teamId, () => withdraw(rows, suggestion, current));
+
+    /** True while the copy of a row has a suggestion, by copy. */
+    const waiting = new Map<string, boolean>();
+    for (const { id, skillId, teamId } of rows.passedOver()) {
+      await guarded(teamId, async () => {
+        // A row of an older build names no copy: it waits again, and its step finds the copy.
+        if (skillId !== null) {
+          let open = waiting.get(skillId);
+          if (open === undefined) waiting.set(skillId, (open = await waits(await deps.skills(teamId), teamId, skillId)));
+          if (open) return;
+        }
+        if (current()) rows.wake(id, now());
+      });
+    }
+  };
+}
+
 export function improveSkill(deps: SkillImproveDeps): (row: ImproveRow, runtime: JudgeRuntime, current: () => boolean) => Promise<void> {
   const { capture, now } = deps;
-
-  /** The present head of the skill when it is a private synced copy of this person. */
-  async function ownCopy({ core, asset }: TeamSkills, teamId: string, userId: string, skillId: string): Promise<Skill | undefined> {
-    const of = await asset(skillId);
-    if (of?.owner_user_id !== userId || of.visibility !== "private") return undefined;
-    // The version list, not `get`: the step is no use of the skill and must not count as an access of it.
-    const [head] = (await core.listVersions({ skill_id: skillId, team_id: teamId, pagination: { limit: 1 } })).items;
-    return head?.origin === SYNCED_ORIGIN ? head : undefined;
-  }
-
-  const waits = async ({ core }: TeamSkills, teamId: string, skillId: string) =>
-    (await core.listProposals({ team_id: teamId, skill_id: skillId, status: ["pending"], pagination: { limit: 1 } })).total > 0;
-
-  async function allVersions({ core }: TeamSkills, teamId: string, skillId: string) {
-    const all: Skill[] = [];
-    for (let total = 1; all.length < total; ) {
-      const page = await core.listVersions({ skill_id: skillId, team_id: teamId, pagination: { limit: VERSION_PAGE, offset: all.length } });
-      if (!page.items.length) break;
-      all.push(...page.items);
-      total = page.total;
-    }
-    return all;
-  }
 
   /**
    * A reader of the correction and the cited items of uses, as the judge read them; a session that is gone gives none. Each
@@ -220,7 +299,7 @@ export function improveSkill(deps: SkillImproveDeps): (row: ImproveRow, runtime:
     if (!made) return wait("task_changed");
     if ("end" in made) {
       if (made.end === "open_suggestion" && (await takeBack(rows, skills, row, made.skillId))) return;
-      return rows.drop(row.id, made.end);
+      return rows.drop(row.id, made.end, made.end === "open_suggestion" ? { skillId: made.skillId } : {});
     }
 
     // Directly before the call: the reads above can take long.
@@ -321,14 +400,14 @@ export function improveSkill(deps: SkillImproveDeps): (row: ImproveRow, runtime:
 }
 
 /** Starts the step with the grouping, whose groups it reads. Without the grouping, or without its table, there is nothing to do. */
-export function startSkillImprove(grouping: boolean, o: Omit<SkillJudgeOptions<ImproveRow>, "queue" | "stop">): SkillJudgeWorker<ImproveRow> | null {
+export function startSkillImprove(grouping: boolean, o: Omit<SkillJudgeOptions<ImproveRow>, "queue" | "stop" | "beforeRows"> & SkillImproveDeps): SkillJudgeWorker<ImproveRow> | null {
   if (!grouping) return null;
   if (!o.capture.mayKeep("skill_improvements")) {
     o.log.warn("skill-author: not started: the capture sessions file is off and the history file has no table of the suggestions");
     return null;
   }
   createImproveTable(o.capture.connection());
-  const worker = new SkillJudgeWorker<ImproveRow>({ ...o, queue: new ImproveStore(o.capture.connection()), stop: "author" });
+  const worker = new SkillJudgeWorker<ImproveRow>({ ...o, beforeRows: lookAgain(o), queue: new ImproveStore(o.capture.connection()), stop: "author" });
   worker.start();
   return worker;
 }

@@ -9,7 +9,7 @@ import type { StoredSkillLoad, TurnRecord } from "../device-capture/store.js";
 import { cleanups } from "../skill-suggestions/run-test-support.js";
 import { SkillSuggestionStore } from "../skill-suggestions/store.js";
 import { batch, claudeCall, mark, OTHER_USER, T0, USER, userText } from "../skill-suggestions/test-support.js";
-import { createGroupTable } from "./group-store.js";
+import { createGroupTable, GroupStore } from "./group-store.js";
 import { knownProblems, judgedUses } from "./group-uses.js";
 import { ImproveStore, type ImproveRow } from "./improve-store.js";
 import { improveSkill, startSkillImprove, type SkillImproveDeps } from "./improve-skill.js";
@@ -1033,5 +1033,494 @@ describe("a use that is gone, and a clock that goes back", () => {
     a.clock.now += 3 * 60 * 60_000;
     await a.pass();
     expect(a.rows()).toHaveLength(2);
+  });
+});
+
+const WITHDRAWN = "Hệ thống đã tự rút gợi ý này: sau khi chấm lại, lỗi chỉ còn ở dưới 3 phiên chat nên không đủ căn cứ để sửa skill.";
+const LINT = "the linter was not run";
+
+type Authoring = Awaited<ReturnType<typeof authoring>>;
+interface Again {
+  /** "waiting": the judge has no answer yet. */
+  status?: "waiting" | "judged";
+  follow?: string;
+  problem?: string;
+  group?: number;
+  /** The link waits for its group. */
+  ungrouped?: boolean;
+  corrected?: boolean;
+}
+
+/** Judges a use again: its row is replaced by one with the same load and the new answer. Gives the id of the new one. */
+function rejudge(a: Authoring, id: number, o: Again = {}) {
+  const db = a.db();
+  const old = db.prepare("SELECT * FROM skill_use_judgements WHERE id = ?").get(id) as Row;
+  db.prepare("UPDATE skill_use_judgements SET replaced_at = ? WHERE id = ?").run(a.clock.now, id);
+  const columns = Object.keys(old).filter((c) => c !== "id" && c !== "replaced_at");
+  db.prepare(`INSERT INTO skill_use_judgements (${columns.join(", ")}) SELECT ${columns.join(", ")} FROM skill_use_judgements WHERE id = ?`).run(id);
+  const next = (db.prepare("SELECT MAX(id) AS id FROM skill_use_judgements").get() as { id: number }).id;
+  const waiting = o.status === "waiting";
+  db.prepare("UPDATE skill_use_judgements SET status = ?, follow = ?, problem_step = ?, problem_text = ?, correction = ?, judged_at = ? WHERE id = ?").run(
+    o.status ?? "judged", waiting ? null : (o.follow ?? (o.problem ? "broken" : "full")),
+    o.problem ? JSON.stringify({ id: "S1", line: "1. Run `make build`." }) : null, o.problem ?? null,
+    o.corrected ? (old.correction as string | null) : null, waiting ? null : a.clock.now, next);
+  if (o.problem && !waiting) {
+    db.prepare("INSERT INTO skill_problem_links (judgement_id, group_id, status, next_at, at) VALUES (?, ?, ?, 0, ?)")
+      .run(next, o.ungrouped ? null : (o.group ?? (o.problem === BUILD ? 1 : 2)), o.ungrouped ? "waiting" : "grouped", a.clock.now);
+  }
+  return next;
+}
+/** `count` sessions with one problem, then one pass; gives the ids of their judgements. */
+async function suggest(a: Authoring, count = 3, u: Use = { problem: BUILD }) {
+  const ids: number[] = [];
+  for (let i = 0; i < count; i++) ids.push(await a.use(u));
+  await a.pass();
+  return ids;
+}
+const statuses = async (a: Authoring) => (await a.proposals()).map((p) => p.status);
+/** The rows that ended because a suggestion waits, without a call of their own. */
+const passedOver = (a: Authoring) => a.rows().filter((r) => r.reason === "open_suggestion" && r.uses === null);
+const problemsIn = (user: string) => [BUILD, TESTS, LINT].filter((p) => user.includes(p));
+
+describe("a suggestion that lost its proof", () => {
+  it("is withdrawn when the named uses are judged again and the problem is gone, and that is no rejection", async () => {
+    const a = await authoring();
+    const [one, two, three] = await suggest(a);
+    rejudge(a, one!);
+    rejudge(a, two!, { problem: TESTS });
+    rejudge(a, three!, { follow: "unknown" });
+    await a.pass();
+    expect(await a.proposals()).toMatchObject([{ status: "stale", decision_reason: WITHDRAWN, decided_by: "" }]);
+    expect(a.calls()).toHaveLength(1);
+    // No rule of a rejection starts: new sessions call without its reason.
+    await a.sessions(3);
+    expect(a.calls()).toHaveLength(2);
+    expect(a.calls()[1]!.user).not.toContain("Reason of the rejection");
+  });
+
+  it("stays while its problem is still found in 3 sessions", async () => {
+    const a = await authoring();
+    for (const id of await suggest(a)) rejudge(a, id, { problem: BUILD });
+    await a.pass();
+    expect(await statuses(a)).toEqual(["pending"]);
+    expect(a.calls()).toHaveLength(1);
+  });
+
+  it("stays with one named use left when the group has 5 sessions, and a bigger passed-over problem waits on", async () => {
+    const a = await authoring();
+    const [one, two, three] = await suggest(a);
+    for (let i = 0; i < 6; i++) await a.use({ problem: TESTS });
+    for (let i = 0; i < 4; i++) await a.use({ problem: BUILD });
+    await a.pass();
+    rejudge(a, one!, { problem: BUILD });
+    rejudge(a, two!);
+    rejudge(a, three!, { follow: "unknown" });
+    await a.pass();
+    expect(await statuses(a)).toEqual(["pending"]);
+    expect(a.calls()).toHaveLength(1);
+    expect(passedOver(a).length).toBeGreaterThanOrEqual(6);
+  });
+
+  it("is withdrawn with one named use left in its group, and a passed-over problem gets one call", async () => {
+    const a = await authoring();
+    const [one, two, three] = await suggest(a);
+    for (let i = 0; i < 10; i++) await a.use({ problem: TESTS });
+    await a.pass();
+    rejudge(a, one!, { problem: BUILD });
+    rejudge(a, two!);
+    rejudge(a, three!);
+    await a.pass();
+    expect(a.calls()).toHaveLength(2);
+    expect(problemsIn(a.calls()[1]!.user)).toEqual([TESTS]);
+    expect((await statuses(a)).sort()).toEqual(["pending", "stale"]);
+  });
+
+  it.each(["a named use", "another use of the copy"])("waits while %s waits for the judge", async (who) => {
+    const a = await authoring();
+    const ids = await suggest(a);
+    const other = who === "a named use" ? undefined : await a.use({ problem: TESTS });
+    let open = 0;
+    if (other === undefined) {
+      rejudge(a, ids[0]!);
+      rejudge(a, ids[1]!);
+      open = rejudge(a, ids[2]!, { status: "waiting" });
+    } else {
+      for (const id of ids) rejudge(a, id);
+      a.db().prepare("UPDATE skill_use_judgements SET status = 'waiting' WHERE id = ?").run(other);
+      open = other;
+    }
+    await a.pass();
+    expect(await statuses(a)).toEqual(["pending"]);
+    a.db().prepare("UPDATE skill_use_judgements SET status = 'judged', follow = 'full', problem_step = NULL, problem_text = NULL, judged_at = ? WHERE id = ?").run(a.clock.now, open);
+    await a.pass();
+    expect(await statuses(a)).toEqual(["stale"]);
+  });
+
+  it.each([
+    ["a named use", "pending"],
+    ["another use of the copy", "stale"],
+  ])("counts %s that the judge gave up on as the end of it only when no suggestion names it", async (who, status) => {
+    const a = await authoring();
+    const ids = await suggest(a);
+    const other = who === "a named use" ? undefined : await a.use({ problem: TESTS });
+    const again = ids.map((id) => rejudge(a, id));
+    a.db().prepare("UPDATE skill_use_judgements SET status = 'stopped', follow = NULL WHERE id = ?").run(other ?? again[2]!);
+    await a.pass();
+    expect(await statuses(a)).toEqual([status]);
+  });
+
+  it("waits while a judged problem has no group yet, and then the count decides", async () => {
+    const a = await authoring();
+    const [one, two, three] = await suggest(a);
+    const open = rejudge(a, one!, { problem: BUILD, ungrouped: true });
+    rejudge(a, two!);
+    rejudge(a, three!);
+    await a.pass();
+    expect(await statuses(a)).toEqual(["pending"]);
+    a.db().prepare("UPDATE skill_problem_links SET group_id = 1, status = 'grouped', at = ? WHERE judgement_id = ?").run(a.clock.now, open);
+    await a.pass();
+    expect(await statuses(a)).toEqual(["stale"]);
+  });
+
+  it("stays when it came from a correction of the user, also after the correction is judged away", async () => {
+    const a = await authoring();
+    const [id] = await suggest(a, 1, { corrected: true, follow: "full" });
+    rejudge(a, id!);
+    await a.pass();
+    expect(await statuses(a)).toEqual(["pending"]);
+  });
+
+  it("is withdrawn for the copy that lost its proof only, and only its passed-over rows wait again", async () => {
+    const a = await authoring();
+    const copyB = await a.send(BODY, "user-b", "notes of user b");
+    expect(copyB).not.toBe(a.copy);
+    a.config.assets.set(copyB, { owner_user_id: "user-b", visibility: "private" });
+    a.config.copies.set("user-b", copyB);
+    const ids: number[] = [];
+    for (let i = 0; i < 3; i++) ids.push(await a.use({ problem: BUILD }));
+    for (let i = 0; i < 3; i++) await a.use({ problem: BUILD, who: OTHER_USER });
+    await a.pass();
+    for (let i = 0; i < 3; i++) await a.use({ problem: TESTS });
+    for (let i = 0; i < 3; i++) await a.use({ problem: TESTS, who: OTHER_USER });
+    await a.pass();
+    expect(a.calls()).toHaveLength(2);
+    for (const id of ids) rejudge(a, id);
+    await a.pass();
+    expect(a.calls()).toHaveLength(3);
+    const byCopy = Object.fromEntries((await a.proposals()).filter((p) => p.status === "pending").map((p) => [p.skill_id, true]));
+    expect(Object.keys(byCopy).sort()).toEqual([a.copy, copyB].sort());
+    // Two rows of the first pass and the three of the second problem.
+    expect(passedOver(a).filter((r) => r.skill_id === copyB)).toHaveLength(5);
+  });
+
+  it.each([
+    ["a suggestion", undefined, 2],
+    ["\"no common cause\"", () => none, 3],
+  ] as const)("looks at the passed-over problems again with one call at a time, after %s", async (_what, answer, calls) => {
+    const a = await authoring();
+    const ids = await suggest(a);
+    for (let i = 0; i < 3; i++) await a.use({ problem: TESTS });
+    for (let i = 0; i < 4; i++) await a.use({ problem: LINT, group: 3 });
+    await a.pass();
+    if (answer) a.source.answering = (r) => reply(r, r.test ? "OK" : answer());
+    for (const id of ids) rejudge(a, id);
+    await a.pass();
+    expect(a.calls()).toHaveLength(calls);
+    expect(problemsIn(a.calls()[1]!.user)).toEqual([LINT]);
+    if (answer) expect(problemsIn(a.calls()[2]!.user)).toEqual([TESTS]);
+    expect(a.rows().filter((r) => r.status === "waiting")).toEqual([]);
+  });
+
+  it.each(["approve", "reject"] as const)("keeps a decision to %s that the owner took while the uses were read", async (decision) => {
+    const a = await authoring();
+    const ids = await suggest(a);
+    for (const id of ids) rejudge(a, id);
+    const [waiting] = await a.proposals();
+    const withdraw = a.skills.core.withdrawProposal.bind(a.skills.core);
+    vi.spyOn(a.skills.core, "withdrawProposal").mockImplementationOnce(async (...args) => {
+      // The owner approves a suggestion for a synced copy with the new text of their machine.
+      if (decision === "approve") await a.send(BODY.replace("make build", "make all"));
+      else await a.skills.core.rejectProposal({ proposal_id: waiting!.proposal_id, team_id: TEAM, user_id: "user-a", reason: "Tôi quyết." });
+      return withdraw(...args);
+    });
+    await a.pass();
+    expect(await a.proposals()).toMatchObject([{ status: decision === "approve" ? "approved" : "rejected", decided_by: "user-a", decision_reason: decision === "approve" ? "" : "Tôi quyết." }]);
+  });
+
+  it("cannot be approved after it was withdrawn, and the answer says why", async () => {
+    const a = await authoring();
+    for (const id of await suggest(a)) rejudge(a, id);
+    await a.pass();
+    const [gone] = await a.proposals();
+    await expect(a.skills.core.approveProposal({ proposal_id: gone!.proposal_id, team_id: TEAM, user_id: "user-a" })).rejects.toThrow("is stale");
+    expect((await a.head()).version).toBe(1);
+  });
+
+  it.each([
+    ["a use is judged", "UPDATE skill_use_judgements SET judged_at = ? WHERE id = ?"],
+    ["a use gets its group", "UPDATE skill_problem_links SET at = ? WHERE judgement_id = ?"],
+  ])("is not withdrawn in a pass in which %s during the read", async (_what, change) => {
+    const a = await authoring();
+    const [one, two, three] = await suggest(a);
+    rejudge(a, one!);
+    rejudge(a, two!);
+    const grouped = rejudge(a, three!, { problem: TESTS });
+    const load = a.store.skillLoadsByName.bind(a.store);
+    vi.spyOn(a.store, "skillLoadsByName").mockImplementationOnce((...args) => {
+      const loads = load(...args);
+      a.db().prepare(change).run(a.clock.now + 1, grouped);
+      return loads;
+    });
+    await a.pass();
+    expect(await statuses(a)).toEqual(["pending"]);
+    // A changed stamp keeps no wait: the next pass counts again.
+    await a.pass(1000);
+    expect(await statuses(a)).toEqual(["stale"]);
+  });
+
+  it("is not withdrawn when a use gets its group during the read at the time of the newest link", async () => {
+    const a = await authoring();
+    const [one, , three] = await suggest(a);
+    const open = rejudge(a, three!, { problem: BUILD, ungrouped: true });
+    const at = a.clock.now;
+    a.db().prepare("UPDATE skill_problem_links SET at = NULL WHERE judgement_id = ?").run(open);
+    a.db().prepare("UPDATE skill_problem_links SET at = ? WHERE judgement_id = ?").run(at, one!);
+    // The version of a load is asked after its judgement was read.
+    vi.spyOn(a.versions, "get").mockImplementation((session) => {
+      if (session === "sess-ag3") new GroupStore(a.db()).group(open, 1, { sourceName: "s", model: "m", promptVersion: "p" }, at);
+      return undefined;
+    });
+    await a.pass();
+    expect(await statuses(a)).toEqual(["pending"]);
+  });
+
+  it.each([
+    ["judgement", {}, "UPDATE skill_use_judgements SET status = 'stopped', source_name = 'prior', follow = NULL, judged_at = NULL WHERE id = ?"],
+    ["link", { problem: TESTS }, "UPDATE skill_problem_links SET status = 'stopped', source_name = 'prior', group_id = NULL, at = NULL WHERE judgement_id = ?"],
+  ])("is not withdrawn when a stopped %s waits again during the read", async (what, u, stop) => {
+    const a = await authoring();
+    const ids = await suggest(a);
+    for (const id of ids) rejudge(a, id);
+    a.db().prepare(stop).run(await a.use(u));
+    // The version of a load is asked after its judgement was read.
+    vi.spyOn(a.versions, "get").mockImplementation((session) => {
+      const by = { sourceName: "other", model: "other", thinking: "low" };
+      if (session === "sess-ag4") (what === "link" ? new GroupStore(a.db()) : new JudgeStore(a.db())).reopen(by, a.clock.now);
+      return undefined;
+    });
+    await a.pass();
+    expect(await statuses(a)).toEqual(["pending"]);
+  });
+
+  it("that expired lets the passed-over problems wait again, and no seen use is paid again", async () => {
+    const a = await authoring();
+    await suggest(a);
+    for (let i = 0; i < 3; i++) await a.use({ problem: TESTS });
+    await a.pass();
+    await a.pass(31 * 24 * 60 * 60_000);
+    expect(await statuses(a)).toContain("expired");
+    expect(a.calls()).toHaveLength(2);
+    expect(problemsIn(a.calls()[1]!.user)).toEqual([TESTS]);
+  });
+
+  it("changes nothing and calls nothing in a second pass, also after a restart", async () => {
+    const a = await authoring();
+    const ids = await suggest(a);
+    for (let i = 0; i < 3; i++) await a.use({ problem: TESTS });
+    await a.pass();
+    for (const id of ids) rejudge(a, id);
+    await a.pass();
+    const now = async () => ({ rows: a.rows(), proposals: await a.proposals(), calls: a.calls().length });
+    const before = await now();
+    await a.pass();
+    const restarted = a.start();
+    a.clock.now += 60 * 60_000;
+    await restarted.runDue();
+    expect(await now()).toEqual(before);
+  });
+
+  it("reads the loads of the skill only after a judgement was replaced, and then at most once in 10 minutes", async () => {
+    const a = await authoring();
+    const ids = await suggest(a);
+    for (let i = 0; i < 3; i++) await a.use({ problem: TESTS });
+    await a.pass();
+    const load = vi.spyOn(a.store, "skillLoadsByName");
+    await a.pass();
+    expect(load).not.toHaveBeenCalled();
+    for (const id of ids) rejudge(a, id, { problem: BUILD });
+    await a.pass();
+    load.mockClear();
+    await a.pass(1000);
+    expect(load).not.toHaveBeenCalled();
+    await a.pass(11 * 60_000);
+    expect(load).toHaveBeenCalledTimes(1);
+  });
+
+  /** The session of a use is deleted, as a person deletes it. */
+  const deleteSession = async (a: Authoring, n: number) => {
+    for (const turn of await a.store.sessionTurns("user-a", `sess-ag${n}`, 0, Number.MAX_SAFE_INTEGER)) a.store.deleteTurn(turn);
+  };
+
+  it("stays when a session of a named use was deleted and nothing was judged again", async () => {
+    const a = await authoring();
+    await suggest(a);
+    await deleteSession(a, 1);
+    await a.pass();
+    expect(await statuses(a)).toEqual(["pending"]);
+  });
+
+  it.each([
+    ["stays when the two others still have the problem", [{ problem: BUILD }, { problem: BUILD }], "pending"],
+    ["is withdrawn when only one other still has the problem", [{ problem: BUILD }, {}], "stale"],
+  ] as const)("keeps the vote of a deleted session: it %s", async (_what, again, status) => {
+    const a = await authoring();
+    const ids = await suggest(a);
+    await deleteSession(a, 1);
+    rejudge(a, ids[1]!, again[0]);
+    rejudge(a, ids[2]!, again[1]);
+    await a.pass();
+    expect(await statuses(a)).toEqual([status]);
+  });
+
+  it("counts the group of a deleted session, also when no use that can be read is left in it", async () => {
+    const a = await authoring();
+    const ids = await suggest(a);
+    for (let i = 0; i < 2; i++) await a.use({ problem: BUILD });
+    await a.pass();
+    await deleteSession(a, 1);
+    rejudge(a, ids[1]!);
+    rejudge(a, ids[2]!);
+    await a.pass();
+    expect(await statuses(a)).toEqual(["pending"]);
+  });
+
+  it.each([
+    ["stays with its vote", 1, "pending"],
+    ["is withdrawn when the votes are too few", 0, "stale"],
+  ] as const)("lets a deleted use without a judged problem vote for the group of the others: it %s", async (_what, more, status) => {
+    const a = await authoring();
+    const ids = await suggest(a);
+    for (let i = 0; i < more; i++) await a.use({ problem: BUILD });
+    await a.pass();
+    await deleteSession(a, 1);
+    rejudge(a, ids[0]!);
+    rejudge(a, ids[1]!, { problem: BUILD });
+    rejudge(a, ids[2]!);
+    await a.pass();
+    expect(await statuses(a)).toEqual([status]);
+  });
+
+  it("counts a session once that has a deleted use and a live use of the same group", async () => {
+    const a = await authoring();
+    const ids = await suggest(a);
+    await a.use({ problem: BUILD, session: 1, question: "and now ship the list to the team" });
+    await a.pass();
+    const [first] = await a.store.sessionTurns("user-a", "sess-ag1", 0, Number.MAX_SAFE_INTEGER);
+    a.store.deleteTurn(first!);
+    rejudge(a, ids[1]!, { problem: BUILD });
+    rejudge(a, ids[2]!);
+    await a.pass();
+    expect(await statuses(a)).toEqual(["stale"]);
+  });
+
+  it("is withdrawn while the author model is missing", async () => {
+    const a = await authoring();
+    for (const id of await suggest(a)) rejudge(a, id);
+    a.config.missing = true;
+    await a.pass();
+    expect(await statuses(a)).toEqual(["stale"]);
+  });
+
+  it("looks at the newest suggestion of a copy after an earlier one was withdrawn", async () => {
+    const a = await authoring();
+    for (const id of await suggest(a)) rejudge(a, id);
+    await a.pass();
+    for (const id of await suggest(a)) rejudge(a, id);
+    await a.pass();
+    expect(await statuses(a)).toEqual(["stale", "stale"]);
+  });
+
+  it("does not wait for a link that the grouping gave up on", async () => {
+    const a = await authoring();
+    const ids = await suggest(a);
+    await a.use({ problem: TESTS });
+    await a.pass();
+    a.db().prepare("UPDATE skill_problem_links SET status = 'stopped', group_id = NULL WHERE judgement_id = (SELECT MAX(judgement_id) FROM skill_problem_links)").run();
+    for (const id of ids) rejudge(a, id);
+    await a.pass();
+    expect(await statuses(a)).toEqual(["stale"]);
+  });
+
+  it("stays when the sessions of all named uses were deleted", async () => {
+    const a = await authoring();
+    const ids = await suggest(a);
+    for (const n of [1, 2, 3]) await deleteSession(a, n);
+    for (const id of ids) rejudge(a, id);
+    await a.pass();
+    expect(await statuses(a)).toEqual(["pending"]);
+  });
+
+  it("takes up a passed-over row of an older build once, and ends it again while the suggestion waits", async () => {
+    const a = await authoring();
+    await suggest(a);
+    await a.sessions(1, { problem: TESTS });
+    a.db().prepare("UPDATE skill_improvements SET skill_id = NULL WHERE reason = 'open_suggestion' AND uses IS NULL").run();
+    await a.pass();
+    expect(passedOver(a).map((r) => [r.status, r.skill_id])).toEqual(Array(3).fill(["done", a.copy]));
+    const load = vi.spyOn(a.store, "skillLoadsByName");
+    await a.pass();
+    expect(load).not.toHaveBeenCalled();
+    expect(a.calls()).toHaveLength(1);
+  });
+
+  it("never wakes a row that paid a call, when its answer found another suggestion waiting", async () => {
+    const a = await authoring();
+    a.source.answering = ((r) => {
+      if (r.test) return reply(r, "OK");
+      return a.head().then(async (head) => {
+        await a.skills.core.suggestForSyncedCopy({ skill_id: a.copy, team_id: TEAM, base_version: head.version, content: head.content.replace("Run the tests", "Run all tests"), reason: "Khác.", kind: "unclear_text" });
+        return reply(r, change(named(r.user)));
+      });
+    }) as Answering;
+    await suggest(a);
+    expect(a.rows()[0]).toMatchObject({ status: "done", reason: "open_suggestion", uses: expect.any(String) });
+    await a.reject();
+    await a.pass();
+    await a.pass();
+    expect(a.calls()).toHaveLength(1);
+  });
+
+  it("logs a fault while the suggestions are read, and the pass goes on with its rows", async () => {
+    const a = await authoring();
+    for (const id of await suggest(a)) rejudge(a, id);
+    for (let i = 0; i < 3; i++) await a.use({ problem: TESTS });
+    vi.spyOn(a.skills.core, "listProposals").mockRejectedValueOnce(new Error("store down"));
+    await a.pass();
+    expect(a.logs.join("\n")).toContain("a suggestion cannot be looked at");
+    expect(a.rows().filter((r) => r.status === "waiting")).toEqual([]);
+    await a.pass();
+    expect(await statuses(a)).toContain("stale");
+  });
+
+  it("is not withdrawn on a newer version of the copy than the one it changes", async () => {
+    const a = await authoring();
+    for (const id of await suggest(a)) rejudge(a, id);
+    // The write of a new version ends the suggestion; here this step is taken away, as when it fails.
+    vi.spyOn(a.skills.core.changes as unknown as { staleSiblings: () => Promise<void> }, "staleSiblings").mockResolvedValue(undefined);
+    await a.send(BODY, "user-a", "another note");
+    expect((await a.head()).version).toBe(2);
+    await a.pass();
+    expect(await statuses(a)).toEqual(["pending"]);
+  });
+
+  it.each([
+    ["the owner is off", (a: Authoring) => { a.team.on = false; }],
+    ["the copy got shared", (a: Authoring) => { a.config.assets.set(a.copy, { owner_user_id: "user-a", visibility: "team" }); }],
+  ])("is not withdrawn while %s", async (_what, change) => {
+    const a = await authoring();
+    for (const id of await suggest(a)) rejudge(a, id);
+    change(a);
+    await a.pass();
+    expect(await statuses(a)).toEqual(["pending"]);
   });
 });
