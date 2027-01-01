@@ -251,6 +251,32 @@ describe("the list of a turn in windows", () => {
     store.close();
   });
 
+  it("has no window above 128 rows when rows fill a gap in a pause", async () => {
+    const { store, db } = open();
+    for (let seq = 1; seq <= 100; seq++) addRow(db, seq, "req", `e${seq}`, "a", "0");
+    for (const seq of [...Array.from({ length: 28 }, (_, i) => 101 + i), ...Array.from({ length: 72 }, (_, i) => 1_001 + i)]) addRow(db, seq, "req", `e${seq}`, "a", "1");
+    let now = 0;
+    let pauses = 0;
+    const wait = globalThis.setImmediate;
+    const spies = [
+      vi.spyOn(performance, "now").mockImplementation(() => (now += 50)),
+      vi.spyOn(globalThis, "setImmediate").mockImplementation(((go: () => void) => {
+        // In the first pause, 872 rows fill the gap after the first window.
+        if (++pauses === 1) for (let seq = 129; seq <= 1_000; seq++) addRow(db, seq, "req", `e${seq}`, "a", "0");
+        return wait(go);
+      }) as never),
+    ];
+    try {
+      const t = turn("a", null, 2_000);
+      const { rows, windows } = await windowsOf(store, () => store.listRowsOfTurn(t, 0));
+      expect(rows.map((r) => r.seq)).toEqual(Array.from({ length: 1_072 }, (_, i) => i + 1));
+      expect(Math.max(...windows.map((w) => w.length))).toBeLessThanOrEqual(128);
+    } finally {
+      for (const s of spies) s.mockRestore();
+    }
+    store.close();
+  });
+
   it("holds every reply of one exchange, in the turn and after its end", async () => {
     const { store, db } = open();
     addRow(db, 1, "req", "e1", "a", "0");
