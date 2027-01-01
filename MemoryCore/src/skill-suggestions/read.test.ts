@@ -183,8 +183,11 @@ describe("the tasks of a session", () => {
     const pending = read(h);
     await enteredRead;
     await h.turns([[JOB, 10]]);
+    await h.due();
     release();
-    await expect(pending).resolves.toBeDefined();
+    const found = await pending;
+    expect(found.tasks.map((task) => task.label)).toEqual([JOB]);
+    expect(found.run).toMatchObject({ status: "done", covered: true });
   });
 
   it("come with their seven steps, their scores, their places and the group as it is now", async () => {

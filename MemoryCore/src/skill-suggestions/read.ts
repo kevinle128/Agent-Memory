@@ -26,8 +26,9 @@ function reasonOf(stored: string): { reason: string; provider?: string } {
 }
 
 export async function readSkillSuggestions(
-  { capture, store, team }: SkillReader, userId: string, teamId: string, sessionId: string,
+  reader: SkillReader, userId: string, teamId: string, sessionId: string, retried = false,
 ): Promise<SessionSkillSuggestions> {
+  const { capture, store, team } = reader;
   // Read tasks first because a split stored during the turn wait could have lines this page did not read.
   const tasks = store.tasks(teamId, userId, sessionId);
   const earlierState = store.runState(userId, sessionId, teamId);
@@ -40,6 +41,8 @@ export async function readSkillSuggestions(
   const startedAt = store.firstStartedAt();
   const since = startedAt ?? 0;
   if (span) {
+    // The session started during the turn wait, so its run state is newer than the tasks: read both again together.
+    if (!earlierState && !retried) return readSkillSuggestions(reader, userId, teamId, sessionId, true);
     const own = await team(teamId, userId);
     if (tasks.length) {
       const [found] = await itemsByTeam(capture, turns, () => false, since, async () => own);
