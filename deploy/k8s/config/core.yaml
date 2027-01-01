@@ -35,6 +35,10 @@ memory:
   storeBackend: sqlite
   embedding:
     provider: none
+  # The word table for the sparse vectors of a TencentDB store. SQLite searches with its own FTS5 index and never reads it, but
+  # its one 200 MB object makes each full garbage collection stop the server for about 0.6 s. A TencentDB store needs it on.
+  bm25:
+    enabled: false
   capture:
     enabled: true
   # Stores which skills each captured turn loaded. No model call. Needs CAPTURE_SESSIONS_FILE=on.
