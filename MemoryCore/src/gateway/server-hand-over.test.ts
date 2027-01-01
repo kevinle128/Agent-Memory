@@ -164,6 +164,7 @@ describe("hand-over under load", () => {
     let running = true;
     const waits: Wait[] = [];
     const failures: string[] = [];
+    const failedRequests: { message: string; at: number; end: number }[] = [];
     const written: string[] = [];
     const turns: { id: string; seqs: number[] }[] = [];
     const keepAlive = new http.Agent({ keepAlive: true });
@@ -174,7 +175,10 @@ describe("hand-over under load", () => {
         try {
           await one(n);
         } catch (err) {
-          failures.push(`${what} #${n} at ${at}: ${(err as Error).message}`);
+          const end = Date.now();
+          const message = `${what} #${n} at ${at}: ${(err as Error).message}`;
+          failures.push(message);
+          failedRequests.push({ message, at, end });
         }
         waits.push({ what, at, ms: Date.now() - at });
         await pause(every);
@@ -237,16 +241,24 @@ describe("hand-over under load", () => {
     await old.ended;
     front.close();
 
+    const duringOf = (at: number, ms: number) => handOvers.findIndex((h) => at + ms >= h.term - PRE_STOP_MS && at <= h.open);
     const longest = waits.reduce((a, b) => (b.ms > a.ms ? b : a));
-    const during = handOvers.findIndex((h) => longest.at + longest.ms >= h.term - PRE_STOP_MS && longest.at <= h.open);
+    const during = duringOf(longest.at, longest.ms);
     const byTime = handOvers.map((h) => h.open - h.term).sort((a, b) => a - b);
+    const failureDetails = failedRequests.map((failure) => {
+      const during = duringOf(failure.at, failure.end - failure.at);
+      const handOver = handOvers[during];
+      return handOver
+        ? `${failure.message}\n  hand-over ${during + 1}, request start ${failure.at - handOver.term} ms from TERM, end ${failure.end - handOver.term} ms from TERM\n  ${handOver.parts}`
+        : `${failure.message}\n  outside all hand-overs, request start ${failure.at} ms, end ${failure.end} ms`;
+    }).join("\n");
     process.stdout.write(
       `hand-overs=${HAND_OVERS} block=${BLOCK_MS} requests=${waits.length} writes=${written.length} turns=${turns.length} failed=${failures.length}\n` +
         `TERM to open: median ${byTime[byTime.length >> 1]} ms, worst ${byTime.at(-1)} ms\n` +
         `longest wait ${longest.ms} ms (${longest.what}), hand-over ${during + 1}: ${handOvers[during]?.parts ?? "outside a hand-over"}\n`,
     );
 
-    expect(failures).toEqual([]);
+    expect(failures, failureDetails).toEqual([]);
     expect(device.closes.filter((c) => c === 1001).length).toBeGreaterThanOrEqual(HAND_OVERS);
     expect(written.length).toBeGreaterThan(HAND_OVERS);
     expect(turns.length).toBeGreaterThan(HAND_OVERS);
