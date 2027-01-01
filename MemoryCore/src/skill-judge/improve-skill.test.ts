@@ -1106,6 +1106,17 @@ describe("a suggestion that lost its proof", () => {
     expect(a.calls()).toHaveLength(1);
   });
 
+  it("stays when every named use lost the problem but 3 other sessions still show it in its group", async () => {
+    const a = await authoring();
+    const ids = await suggest(a);
+    for (let i = 0; i < 3; i++) await a.use({ problem: BUILD });
+    await a.pass();
+    for (const id of ids) rejudge(a, id);
+    await a.pass();
+    expect(await statuses(a)).toEqual(["pending"]);
+    expect(a.calls()).toHaveLength(1);
+  });
+
   it("stays with one named use left when the group has 5 sessions, and a bigger passed-over problem waits on", async () => {
     const a = await authoring();
     const [one, two, three] = await suggest(a);

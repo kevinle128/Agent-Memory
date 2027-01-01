@@ -117,8 +117,10 @@ function lookAgain(deps: SkillImproveDeps): (current: () => boolean) => Promise<
     // A use that waits can turn out to have this problem.
     if (uses.some((u) => u.status === "waiting") || again.some((u) => u.status === "stopped") || rows.ungrouped(uses.map((u) => u.id))) return keep();
     const sessionsOf = (groupId: number) => new Set([...gone, ...uses.filter((u) => u.status === "judged" && u.groupId === groupId).map((u) => u.sessionId)]).size;
-    // From the judgements, not from the uses that can be read: the group of a deleted one counts too.
-    const stands = gone.size >= START_SESSIONS || rows.liveUses(named).some((u) => u.groupId !== null && sessionsOf(u.groupId) >= START_SESSIONS);
+    // From the judgements, not from the uses that can be read: the group of a deleted one counts too. The groups that the named
+    // uses had count as well: other sessions can still show the problem when every named use lost it.
+    const groups = new Set([...rows.groupsOf(named), ...rows.liveUses(named).flatMap((u) => u.groupId ?? [])]);
+    const stands = gone.size >= START_SESSIONS || [...groups].some((g) => sessionsOf(g) >= START_SESSIONS);
     if (stands) return keep();
     // A judgement came in during the read: the next pass counts again. Nothing is awaited from here to the UPDATE.
     if (!current() || rows.ownerStamp(teamId, userId) !== stamp) return;
