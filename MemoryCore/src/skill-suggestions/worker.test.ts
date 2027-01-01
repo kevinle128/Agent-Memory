@@ -257,27 +257,29 @@ describe("finding work", () => {
 describe("running", () => {
   it("keeps every waiting session over a restart and runs a cut-off run again", async () => {
     const h = running();
-    let cut: (() => void) | undefined;
-    h.h.handler = () => new Promise<void>((resolve) => (cut = resolve));
-    await h.ingest(oneTurn("t1", "ag1", 1));
-    await h.ingest(oneTurn("t2", "ag2", 4, { ended_at: T0 + 2000 }));
-    h.clock.now = T0 + 2000 + IDLE_MS;
+    const cuts: (() => void)[] = [];
+    h.h.handler = () => new Promise<void>((resolve) => void cuts.push(resolve));
+    const agents = ["ag1", "ag2", "ag3", "ag4"];
+    for (const [i, agent] of agents.entries()) await h.ingest(oneTurn(`t${i + 1}`, agent, 1 + i * 3, { ended_at: T0 + (i + 1) * 1000 }));
+    h.clock.now = T0 + 4000 + IDLE_MS;
     const pass = h.worker.runDue();
-    await expect.poll(() => h.state("sess-ag1")!.status).toBe("running");
-    await expect.poll(() => cut).toBeDefined();
+    // Three sessions are read at once; the fourth waits for a place.
+    await expect.poll(() => cuts.length).toBe(3);
     h.worker.stop();
-    cut!();
+    for (const cut of cuts) cut();
     await pass;
-    expect([h.state("sess-ag1")!.status, h.state("sess-ag2")!.status]).toEqual(["running", "waiting"]);
+    const statuses = () => agents.map((agent) => h.state(`sess-${agent}`)!.status);
+    expect(statuses()).toEqual(["running", "running", "running", "waiting"]);
 
     h.h.handler = async (s) => void h.runs.push(s);
     const next = h.start();
     h.entry.worker = next;
-    // The cut-off run counts one try, so it waits as after a failed one.
+    // A cut-off run counts one try, so it waits as after a failed one.
     h.clock.now += 120_000;
     await next.runDue();
-    expect(h.runs.map((s) => s.sessionId)).toEqual(["sess-ag2", "sess-ag1"]);
-    expect([h.state("sess-ag1")!.status, h.state("sess-ag2")!.status]).toEqual(["done", "done"]);
+    expect(h.runs.map((s) => s.sessionId).sort()).toEqual(agents.map((agent) => `sess-${agent}`));
+    expect(h.runs[0]!.sessionId).toBe("sess-ag4");
+    expect(statuses()).toEqual(["done", "done", "done", "done"]);
   });
 
   it("retries a provider error with a growing wait, fails after three tries, and leaves capture and L1 running", async () => {

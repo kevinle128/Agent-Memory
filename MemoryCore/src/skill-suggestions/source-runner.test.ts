@@ -245,8 +245,9 @@ describe("the owner of a call", () => {
 
     const owned = (step: "split" | "summary" | "name") => h.model.of(step).map((c) => [c.userId, c.sessionId, c.llmCall?.teamId]);
     const each = ["ag1", "ag2", "ag3"].flatMap((agent) => ["team-1", "team-2"].map((team) => ["user-a", `sess-${agent}`, team]));
-    expect(owned("split")).toEqual(each);
-    expect(owned("summary")).toEqual(each);
+    // The sessions are read at once, so their calls are in no fixed order.
+    expect(owned("split").sort()).toEqual(each);
+    expect(owned("summary").sort()).toEqual(each);
     expect(h.model.of("summary").map((c) => c.llmCall?.teamId)).toEqual(h.model.of("summary").map((c) => (c.prompt.includes("bravo") ? "team-2" : "team-1")));
     expect(owned("name")).toEqual([["user-a", "sess-ag3", "team-1"], ["user-a", "sess-ag3", "team-2"]]);
   });

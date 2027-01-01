@@ -211,7 +211,9 @@ export function providerGuard({ store, session, teamId, test, now }: GuardDeps):
     }
     try {
       const out = await call();
-      if (session.current()) store.answered(provider, now());
+      // A stop that stood before this call was ended or obeyed above, so one that is here now was set by another call during
+      // this one, and it stays.
+      if (session.current() && !store.stopOf(provider)) store.answered(provider, now());
       return out;
     } catch (e) {
       if (e instanceof WaitError && session.current()) {

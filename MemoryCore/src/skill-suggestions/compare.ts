@@ -8,6 +8,7 @@ import type { ModelCallSession } from "../core/report/llm-call-types.js";
 import { callError, CallError, WaitError } from "./model.js";
 import type { Judge } from "./judge.js";
 import { internalNames } from "./names.js";
+import { nextPass } from "./next-pass.js";
 import { rootKey, SAME_KIND, type SkillSuggestionStore, type StepRecord, type Task, type TaskRef, type Vectors } from "./store.js";
 
 /** Owner limits: the average of the two similarities from which a task is a candidate, and how many are kept. */
@@ -16,6 +17,7 @@ export const NEIGHBOURS = 8;
 /** A group holds no pair below this, so that a chain of loosely related tasks does not become one group. */
 const MIN_LINK = 0.25;
 const PAIRS_PER_CALL = 6;
+const CALLS_AT_ONCE = 3;
 
 export const PAIR_QUESTION = (n: number) =>
   `Are the two tasks of pair ${n} the same kind of work, so that one short how-to guide, more specific than general software practice, ` +
@@ -87,7 +89,7 @@ export async function findSimilar(
   const peers = store.peers(task, model);
   for (let i = 0; i < peers.length; i++) {
     // The scoring runs on the gateway thread: a large team must not hold the requests of the agents.
-    if (i % 500 === 499) await new Promise((resolve) => setImmediate(resolve));
+    if (i % 500 === 499) await nextPass();
     const peer = peers[i]!;
     const score = (cosine(vectors.workKind, peer.vectors.workKind) + cosine(vectors.summary, peer.vectors.summary)) / 2;
     if (score >= MIN_SCORE) scored.push({ taskId: peer.taskId, score });
@@ -104,36 +106,49 @@ type Pair = readonly [TaskRef, TaskRef];
 /** The record of the step for answers of this model. */
 type PairRecord = (model: string) => StepRecord;
 
-/** Asks about pairs, a few per call, and stores the answers of each call before the next one. */
-async function askPairs(
+/**
+ * Asks one wave: at most `CALLS_AT_ONCE` calls at the same time, each about a few pairs. The answers of a call are stored when
+ * it ends. A failure is thrown after all calls ended, a wait before any other, so that a refused call costs no try. `kept`
+ * clears the noted faults, so it is told only when every call was good.
+ */
+async function askWave(
   store: SkillSuggestionStore, judge: Judge, pairs: readonly Pair[], record: PairRecord, current: () => boolean, kept: () => void,
 ): Promise<void> {
-  for (let i = 0; i < pairs.length && current(); i += PAIRS_PER_CALL) {
-    const batch = pairs.slice(i, i + PAIRS_PER_CALL);
+  const calls: Pair[][] = [];
+  for (let i = 0; i < pairs.length && calls.length < CALLS_AT_ONCE; i += PAIRS_PER_CALL) calls.push(pairs.slice(i, i + PAIRS_PER_CALL));
+  const results = await Promise.allSettled(calls.map(async (batch) => {
     const { probabilities, model } = await judge(
       "skill-suggestion-pair/v1",
       { pairs: batch.map(([a, b], index) => ({ index, task_a: sides(a), task_b: sides(b) })) },
       batch.map(([a, b], n) => ({ id: `pair_${n}`, instructions: PAIR_QUESTION(n), evidence: { task_id: a.taskId, other_task_id: b.taskId } })),
       sessionsOf(batch.flat()),
     );
-    if (!current()) return;
-    store.recordAnswers(batch.map(([a, b], n) => ({ a: a.taskId, b: b.taskId, probability: probabilities[n]! })), record(model));
-    kept();
-  }
+    if (current()) store.recordAnswers(batch.map(([a, b], n) => ({ a: a.taskId, b: b.taskId, probability: probabilities[n]! })), record(model));
+  }));
+  const failures = results.flatMap((r) => (r.status === "rejected" ? [r.reason as unknown] : []));
+  if (failures.length) throw failures.find((e) => e instanceof WaitError) ?? failures[0];
+  if (current()) kept();
 }
 
-const answerOf = (store: SkillSuggestionStore, [a, b]: Pair): number | undefined =>
-  store.step(a.taskId, 5)?.data.answers?.find((x) => x.taskId === b.taskId)?.probability;
+/**
+ * The answers that are stored on a task, by the other task of the pair. A task can hold many, so they are read once for all
+ * its pairs. Only what stands on this task counts: an answer that stands on the other one only is still missing.
+ */
+const answersOf = (store: SkillSuggestionStore, taskId: string): Map<string, number> =>
+  new Map(store.step(taskId, 5)?.data.answers?.map((a) => [a.taskId, a.probability]));
 
 /** Asks about each candidate of the task that has no answer yet. */
 export async function judgeCandidates(
   store: SkillSuggestionStore, judge: Judge, task: TaskRef, record: PairRecord, current: () => boolean, kept: () => void,
 ): Promise<void> {
+  const answered = answersOf(store, task.taskId);
   const pairs = (store.step(task.taskId, 4)?.data.candidates ?? [])
     .flatMap((c) => store.ref(c.taskId) ?? [])
-    .map((other): Pair => [task, other])
-    .filter((pair) => answerOf(store, pair) === undefined);
-  await askPairs(store, judge, pairs, record, current, kept);
+    .filter((other) => !answered.has(other.taskId))
+    .map((other): Pair => [task, other]);
+  for (let i = 0; i < pairs.length && current(); i += PAIRS_PER_CALL * CALLS_AT_ONCE) {
+    await askWave(store, judge, pairs.slice(i), record, current, kept);
+  }
 }
 
 /**
@@ -152,17 +167,34 @@ export async function groupTask(
     return group ? store.members(group) : [t];
   };
   for (const { taskId } of yes) {
-    const other = store.ref(taskId);
-    if (!other || other.teamId !== task.teamId) continue;
-    const group = store.groupOf(task.taskId);
-    if (group && group === store.groupOf(taskId)) continue;
-    const theirs = groupOf(other);
-    const cross = groupOf(task).flatMap((a) => theirs.filter((b) => rootKey(a) !== rootKey(b)).map((b): Pair => [a, b]));
-    await askPairs(store, judge, cross.filter((pair) => answerOf(store, pair) === undefined), record, current, kept);
-    if (!current()) return;
-    const known = cross.map((pair) => answerOf(store, pair) ?? 0);
-    if (known.length && known.reduce((sum, p) => sum + p, 0) / known.length >= SAME_KIND && Math.min(...known) >= MIN_LINK) {
-      store.join(task.teamId, task.taskId, taskId, at());
+    // A split of another session can renew a task, and a parent link can move it under another root, while this waits. So
+    // both groups are read again after each wave, and there is no wait between the last read and the merge.
+    for (;;) {
+      // Many merges can be decided by stored answers alone: each round lets other work of Core in before it reads.
+      await nextPass();
+      if (!current()) return;
+      const mine = store.ref(task.taskId);
+      const other = store.ref(taskId);
+      if (!mine || !other || other.teamId !== mine.teamId) break;
+      const group = store.groupOf(task.taskId);
+      if (group && group === store.groupOf(taskId)) break;
+      const theirs = groupOf(other);
+      const cross = groupOf(mine).flatMap((a) => {
+        const answered = answersOf(store, a.taskId);
+        return theirs.filter((b) => rootKey(a) !== rootKey(b)).map((b) => ({ pair: [a, b] as Pair, answer: answered.get(b.taskId) }));
+      });
+      // One pair that far apart refuses the merge, whatever the others answer: no further call is needed.
+      if (cross.some(({ answer }) => answer !== undefined && answer < MIN_LINK)) break;
+      const open = cross.filter(({ answer }) => answer === undefined).map(({ pair }) => pair);
+      if (open.length) {
+        await askWave(store, judge, open, record, current, kept);
+        continue;
+      }
+      const known = cross.map(({ answer }) => answer!);
+      if (known.length && known.reduce((sum, p) => sum + p, 0) / known.length >= SAME_KIND) {
+        store.join(mine.teamId, task.taskId, taskId, at());
+      }
+      break;
     }
   }
   store.settleGrouping(task.taskId, at());

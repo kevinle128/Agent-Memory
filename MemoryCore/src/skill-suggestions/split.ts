@@ -6,6 +6,7 @@
 import { redactSecrets } from "../core/report/llm-error-classifier.js";
 import { ask, CallError, jsonObject, type Model } from "./model.js";
 import { productNames } from "./names.js";
+import { nextPass } from "./next-pass.js";
 import { SPLIT_KNOWN, SPLIT_PROMPT, SPLIT_SKILL, WORK_KIND_PROMPT } from "./prompts.js";
 import type { SessionItem } from "./worker.js";
 
@@ -13,6 +14,8 @@ import type { SessionItem } from "./worker.js";
 export const MAX_ITEMS = 500;
 /** How many known tasks one call shows. */
 const MAX_KNOWN = 50;
+/** Fifty milliseconds keeps long preparation loops fair to other Core work. */
+const CORE_YIELD_MS = 50;
 const MAX_ATTEMPTS = 3;
 /** The newest lines keep more of their text. */
 const RECENT_LINES = 60;
@@ -80,23 +83,49 @@ function argSummary(args: unknown): string {
   return key ? shortArg(fields[key]) : "";
 }
 
+function lineOf(item: SessionItem, id: number): Line | undefined {
+  let role: Role;
+  let text: string;
+  if (item.type === "tool_call") {
+    const summary = argSummary(item.args);
+    if (DELEGATE_TOOLS.has(item.name)) [role, text] = ["DELEGATE", `${item.name}: ${summary}`];
+    else if (SUBAGENT_TOOLS.has(item.name)) [role, text] = ["INTERNAL SUBAGENT", `${item.name}: ${summary}`];
+    else [role, text] = ["TOOL", `${summary ? `${item.name}(${summary})` : item.name || "tool"}${item.status === "failed" ? " [failed]" : ""}`];
+  } else if (item.type === "user_message" || item.type === "assistant_message" || item.type === "reasoning") {
+    text = CONTEXT_BLOCKS.reduce((t, block) => t.replace(block, ""), item.text).trim();
+    if (item.type !== "user_message") role = item.type === "assistant_message" ? "ASSISTANT" : "THINKING";
+    else role = AGENT_START.test(text) || AGENT_TAG.test(text) ? "AGENT" : "USER";
+  } else return undefined;
+  return text ? { id: `t${id}`, role, text: redactSecrets(text), item } : undefined;
+}
+
 /** The messages, reasoning and tool calls of a history, in order. An item with no text of its own is left out. */
 export function historyLines(items: readonly SessionItem[]): Line[] {
   const lines: Line[] = [];
   for (const item of items) {
-    let role: Role;
-    let text: string;
-    if (item.type === "tool_call") {
-      const summary = argSummary(item.args);
-      if (DELEGATE_TOOLS.has(item.name)) [role, text] = ["DELEGATE", `${item.name}: ${summary}`];
-      else if (SUBAGENT_TOOLS.has(item.name)) [role, text] = ["INTERNAL SUBAGENT", `${item.name}: ${summary}`];
-      else [role, text] = ["TOOL", `${summary ? `${item.name}(${summary})` : item.name || "tool"}${item.status === "failed" ? " [failed]" : ""}`];
-    } else if (item.type === "user_message" || item.type === "assistant_message" || item.type === "reasoning") {
-      text = CONTEXT_BLOCKS.reduce((t, block) => t.replace(block, ""), item.text).trim();
-      if (item.type !== "user_message") role = item.type === "assistant_message" ? "ASSISTANT" : "THINKING";
-      else role = AGENT_START.test(text) || AGENT_TAG.test(text) ? "AGENT" : "USER";
-    } else continue;
-    if (text) lines.push({ id: `t${lines.length + 1}`, role, text: redactSecrets(text), item });
+    const line = lineOf(item, lines.length + 1);
+    if (line) lines.push(line);
+  }
+  return lines;
+}
+
+export function yieldToCore(now: () => number = () => performance.now()): () => Promise<void> {
+  let pausedAt = Number.NEGATIVE_INFINITY; // The first call yields so work before the loop is not counted.
+  return async () => {
+    if (now() - pausedAt < CORE_YIELD_MS) return;
+    await nextPass();
+    pausedAt = now();
+  };
+}
+
+/** Prepares a long history in small steps so other Core work can run between items. */
+export async function historyLinesAsync(items: readonly SessionItem[], now: () => number = () => performance.now()): Promise<Line[]> {
+  const lines: Line[] = [];
+  const pause = yieldToCore(now);
+  for (const item of items) {
+    const line = lineOf(item, lines.length + 1);
+    if (line) lines.push(line);
+    await pause();
   }
   return lines;
 }

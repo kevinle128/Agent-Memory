@@ -55,22 +55,37 @@ async function nameGroup(model: Model, listing: string, members: readonly TaskRe
   return { title: row.title.trim(), why: typeof row.why === "string" ? row.why.trim() : "", skill: typeof row.skill === "string" ? row.skill : "" };
 }
 
-/** Checks the group of a task and writes the result on the group and on each of its tasks. */
+const enough = (members: readonly TaskRef[]): boolean => new Set(members.map(rootKey)).size >= MIN_GROUP_SESSIONS;
+const asKey = (members: readonly TaskRef[]): string => JSON.stringify(members.map((m) => [m.taskId, m.userId, m.root]));
+
+/**
+ * Checks the group of a task and writes the result on the group and on each of its tasks. A split of another session can change
+ * the group while a call is open: then the check starts again, so that a result is of the members of now.
+ */
 export async function checkGroup(deps: CheckDeps, groupId: string, teamId: string, current: () => boolean): Promise<void> {
   const members = deps.store.members(groupId);
-  if (new Set(members.map(rootKey)).size < MIN_GROUP_SESSIONS) return;
+  if (!enough(members)) return;
+  const was = asKey(members);
+  const changed = () => asKey(deps.store.members(groupId)) !== was;
+  const again = () => checkGroup(deps, deps.store.groupOf(deps.taskId) ?? groupId, teamId, current);
   const entries = await deps.catalog(teamId);
   if (!entries) throw new WaitError("provider_missing", "catalog", "skill_catalog");
   if (!current()) return;
+  if (changed()) return again();
   const listing = entries.map((e) => (e.description ? `${e.name}: ${e.description.slice(0, 220)}` : e.name)).join("\n");
   const digest = createHash("sha256").update(JSON.stringify([members.map((m) => m.summary), listing])).digest("hex");
   let name: GroupName | undefined = members.map((m) => deps.store.step(m.taskId, 7)?.data.name).find((kept) => kept?.digest === digest);
   if (!name) {
     name = await nameGroup(deps.model, listing, members);
     if (!current()) return;
-    const data = { ...deps.store.step(deps.taskId, 7)?.data, name: { digest, ...name } };
-    deps.store.recordStep(deps.taskId, 7, { ...deps.record("waiting", ""), data });
-    deps.kept();
+    // The paid name is kept also when the group changed: it is used again when the summaries are the same. A group that is too
+    // small now holds no record of the check.
+    if (enough(deps.store.members(groupId))) {
+      const data = { ...deps.store.step(deps.taskId, 7)?.data, name: { digest, ...name } };
+      deps.store.recordStep(deps.taskId, 7, { ...deps.record("waiting", ""), data });
+      deps.kept();
+    }
+    if (changed()) return again();
   }
   // A name that is not in the catalog is no skill.
   const skill = entries.find((e) => e.name === name.skill);
@@ -84,6 +99,8 @@ export async function checkGroup(deps: CheckDeps, groupId: string, teamId: strin
   ];
   const { probabilities: answers, model, guideMin } = await deps.judge("skill-suggestion-group/v1", { tasks: members.map((m, index) => ({ index, ...sides(m) })) }, questions, sessionsOf(members));
   if (!current()) return;
+  // No wait from here to the write.
+  if (changed()) return again();
 
   const guide = answers[0]!;
   const fits = answers.slice(1, members.length + 1);

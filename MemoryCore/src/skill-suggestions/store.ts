@@ -416,18 +416,21 @@ export class SkillSuggestionStore {
 
   /**
    * The session that has been due the longest, now marked running. A row without a part gets one: from the oldest turn that no
-   * run has taken to the newest turn. A row that kept its part runs it again.
+   * run has taken to the newest turn. A row that kept its part runs it again. `split` names the sessions whose split is
+   * stored, as JSON of user and session: with `ofSplit` only one of those is taken, without it only another one.
    */
-  takeDue(now: number): SessionRow | undefined {
+  takeDue(now: number, split: readonly string[] = [], ofSplit = false): SessionRow | undefined {
     const r = this.db
       .prepare(`UPDATE skill_suggestion_sessions SET status = 'running',
           part_from = CASE WHEN part_end IS NULL THEN COALESCE(unread_from, first_turn_end) ELSE part_from END,
           unread_from = CASE WHEN part_end IS NULL THEN NULL ELSE unread_from END,
           part_end = COALESCE(part_end, last_turn_end)
         WHERE rowid = (
-          SELECT rowid FROM skill_suggestion_sessions INDEXED BY skill_suggestion_sessions_due WHERE status = 'waiting' AND next_at <= ? ORDER BY next_at LIMIT 1
+          SELECT rowid FROM skill_suggestion_sessions INDEXED BY skill_suggestion_sessions_due WHERE status = 'waiting' AND next_at <= ?
+            AND (user_id, session_id) ${ofSplit ? "IN" : "NOT IN"} (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?))
+          ORDER BY next_at LIMIT 1
         ) RETURNING user_id, session_id, agent_key, first_turn_end, last_turn_end, part_from, part_end, tries`)
-      .get(now) as { user_id: string; session_id: string; agent_key: string | null; first_turn_end: number; last_turn_end: number; part_from: number; part_end: number; tries: number } | undefined;
+      .get(now, JSON.stringify(split)) as { user_id: string; session_id: string; agent_key: string | null; first_turn_end: number; last_turn_end: number; part_from: number; part_end: number; tries: number } | undefined;
     if (!r) return undefined;
     return {
       userId: r.user_id, sessionId: r.session_id, agentKey: r.agent_key, firstTurnEnd: Number(r.first_turn_end), lastTurnEnd: Number(r.last_turn_end),
@@ -438,6 +441,14 @@ export class SkillSuggestionStore {
   /** False once the run has ended. A turn that arrives during a run leaves it running: the next part takes the turn. */
   isRunning(s: Pick<SessionRow, "userId" | "sessionId">): boolean {
     return !!this.db.prepare("SELECT 1 FROM skill_suggestion_sessions WHERE user_id = ? AND session_id = ? AND status = 'running'").get(s.userId, s.sessionId);
+  }
+
+  /** The end of the part that a waiting row keeps; undefined when the row does not wait or has no part. */
+  waitingPart(s: Pick<SessionRow, "userId" | "sessionId">): number | undefined {
+    const r = this.db.prepare("SELECT part_end FROM skill_suggestion_sessions WHERE user_id = ? AND session_id = ? AND status = 'waiting'").get(s.userId, s.sessionId) as
+      | { part_end: number | null }
+      | undefined;
+    return r?.part_end ?? undefined;
   }
 
   /** The writes of a run change only a row that is still `running`. False when the run no longer owns the row. */
@@ -1003,11 +1014,12 @@ export class SkillSuggestionStore {
     });
   }
 
-  /** Each answer about a pair is kept on both of its tasks. */
+  /** Each answer about a pair is kept on both of its tasks, but not on one that a later split replaced during the call. */
   recordAnswers(pairs: readonly { a: string; b: string; probability: number }[], record: StepRecord): void {
     this.tx(() => {
       for (const { a, b, probability } of pairs) {
         for (const [taskId, other] of [[a, b], [b, a]] as const) {
+          if (!this.ref(taskId)) continue;
           const have = this.step(taskId, 5);
           const answers = [...(have?.data.answers ?? []).filter((x) => x.taskId !== other), { taskId: other, probability, model: record.model }];
           const yes = answers.some((x) => x.probability >= SAME_KIND);

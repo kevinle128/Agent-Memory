@@ -5,7 +5,7 @@
 
 import type { DeviceCaptureStore } from "../device-capture/store.js";
 import type { SessionSkillSuggestions } from "../gateway/session-history-schemas.js";
-import { historyLines } from "./split.js";
+import { historyLinesAsync } from "./split.js";
 import type { SessionStatus, SkillSuggestionStore } from "./store.js";
 import { countsFor, itemsByTeam } from "./worker.js";
 
@@ -41,7 +41,7 @@ export async function readSkillSuggestions(
     const own = await team(teamId, userId);
     if (tasks.length) {
       const [found] = await itemsByTeam(capture, turns, () => false, since, async () => own);
-      historyLines(found?.items ?? []).forEach((line, i) => places.set(line.item.key, i + 1));
+      (await historyLinesAsync(found?.items ?? [])).forEach((line, i) => places.set(line.item.key, i + 1));
     }
     const state = store.runState(userId, sessionId, teamId)!;
     // A team learns from the state of the session only what concerns its own turns.

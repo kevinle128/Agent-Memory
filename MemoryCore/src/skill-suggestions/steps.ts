@@ -19,7 +19,8 @@ import { judgeWith, textJudge, type Judge } from "./judge.js";
 import { ask, CallError, failureReason, providerGuard, WaitError, type Guard, type Model, type Provider } from "./model.js";
 import { childAgents } from "./parent-links.js";
 import { NAME_PROMPT, PAIR_PROMPT, SUMMARY_PROMPT } from "./prompts.js";
-import { historyLines, MAX_ITEMS, splitHistory, splitPrompt, type Line, type PartTask, type Split } from "./split.js";
+import { nextPass } from "./next-pass.js";
+import { historyLinesAsync, MAX_ITEMS, splitHistory, splitPrompt, type Line, type PartTask, type Split, yieldToCore } from "./split.js";
 import { SAME_KIND, type SkillSuggestionStore, type StepRecord, type Task, type TaskWrite, type TeamSplit } from "./store.js";
 import { summarizeTask } from "./summary.js";
 import { countsFor, MIN_MODEL_CALLS, modelCalls, type DueSession, type TurnItem } from "./worker.js";
@@ -40,7 +41,17 @@ const PAIR_VERSION = version(PAIR_TEXT);
 
 const key = (line: Line) => line.item.key;
 /** The item keys and the text of a history: a split is kept for this history only. */
-const digestOf = (lines: readonly Line[]) => createHash("sha256").update(JSON.stringify(lines.map((l) => [key(l), l.text]))).digest("hex");
+export async function digestOf(lines: readonly Line[], now: () => number = () => performance.now()): Promise<string> {
+  const hash = createHash("sha256");
+  const pause = yieldToCore(now);
+  hash.update("[");
+  for (const [i, line] of lines.entries()) {
+    if (i) hash.update(",");
+    hash.update(JSON.stringify([key(line), line.text]));
+    await pause();
+  }
+  return hash.update("]").digest("hex");
+}
 
 export interface StepDeps {
   store: SkillSuggestionStore;
@@ -66,6 +77,7 @@ interface PartSplit {
   teamId: string;
   items: readonly TurnItem[];
   lines: readonly Line[];
+  tables: PartTables;
   read: TeamSplit["read"];
   known: readonly Task[];
   split: Split;
@@ -74,10 +86,18 @@ interface PartSplit {
   span: readonly TurnItem[];
 }
 
-/** The lines of each new task as runs. A run ends where a line that was read before lies, so that it takes no other line in. */
-function newRuns(ids: readonly string[], lines: readonly Line[], items: readonly TurnItem[]): [string, string][] {
-  const at = new Map(lines.map((l, i) => [l.id, i]));
-  const withLine = new Set<unknown>(lines.map((l) => l.item));
+interface PartTables {
+  lineAt: ReadonlyMap<string, number>;
+  apart: ReadonlySet<unknown>;
+}
+
+function partTables(lines: readonly Line[], items: readonly TurnItem[]): PartTables {
+  const lineAt = new Map<string, number>();
+  const withLine = new Set<unknown>();
+  for (const [i, line] of lines.entries()) {
+    lineAt.set(line.id, i);
+    withLine.add(line.item);
+  }
   const apart = new Set<unknown>();
   let passed = false;
   for (const item of items) {
@@ -86,32 +106,34 @@ function newRuns(ids: readonly string[], lines: readonly Line[], items: readonly
     if (passed) apart.add(item);
     passed = false;
   }
+  return { lineAt, apart };
+}
+
+/** The lines of each new task as runs. A run ends where a line that was read before lies, so that it takes no other line in. */
+function newRuns(ids: readonly string[], lines: readonly Line[], { lineAt, apart }: PartTables): [string, string][] {
   const runs: Line[][] = [];
   for (const id of ids) {
-    const i = at.get(id)!;
+    const i = lineAt.get(id)!;
     const run = runs.at(-1);
-    if (run && at.get(run.at(-1)!.id) === i - 1 && !apart.has(lines[i]!.item)) run.push(lines[i]!);
+    if (run && lineAt.get(run.at(-1)!.id) === i - 1 && !apart.has(lines[i]!.item)) run.push(lines[i]!);
     else runs.push([lines[i]!]);
   }
   return runs.map((run) => [key(run[0]!), key(run.at(-1)!)]);
 }
 
-const endsOf = (t: PartTask, lines: readonly Line[]) => {
-  const own = new Set(t.ids);
-  // The lines of a part are built from its items, which know when their turns ended.
-  return lines.filter((l) => own.has(l.id)).map((l) => (l.item as TurnItem).endedAt);
-};
+// The lines of a part are built from its items, which know when their turns ended.
+const endsOf = (t: PartTask, lines: readonly Line[], lineAt: ReadonlyMap<string, number>) => t.ids.map((id) => (lines[lineAt.get(id)!]!.item as TurnItem).endedAt);
 
 /** A task that is finished now and was not, or whose content the user spoke about: its skill uses are looked at. */
 const judgedNow = (t: PartTask, known: readonly Task[]) => t.status === "done" && (t.known === null || known[t.known]!.status !== "done" || t.byUser);
 
 /** The turn ends from which the items of the tasks of a split are needed; null when no task needs more than its new lines. */
-function spanOf({ split, known, lines }: PartSplit): { from: number | null } | null {
+function spanOf({ split, known, lines, tables }: PartSplit): { from: number | null } | null {
   let from: number | null = Number.MAX_SAFE_INTEGER;
   let needed = false;
   for (const t of split.tasks) {
     const old = t.known === null ? undefined : known[t.known]!;
-    const ends = endsOf(t, lines);
+    const ends = endsOf(t, lines, tables.lineAt);
     // New lines that end no later than the task can lie inside one of its runs.
     const inside = !!old && (old.lastAt === null || ends.some((end) => end <= old.lastAt!));
     if (!inside && !judgedNow(t, known)) continue;
@@ -123,7 +145,7 @@ function spanOf({ split, known, lines }: PartSplit): { from: number | null } | n
 }
 
 /** The tasks of a split as they are stored: the runs they had and the new ones, the parent by its place or its id. */
-function taskWrites({ split, known, lines, items, span, record }: PartSplit, rows: ReadonlyMap<string, Task>): TaskWrite[] {
+function taskWrites({ split, known, lines, tables, items, span, record }: PartSplit, rows: ReadonlyMap<string, Task>): TaskWrite[] {
   const at = new Map(span.map((item, i) => [item.key, i]));
   // A split that was kept although it fails checks says which, on every task of it.
   const codes = [...new Set(split.errors.map((e) => e.code))];
@@ -131,8 +153,8 @@ function taskWrites({ split, known, lines, items, span, record }: PartSplit, row
   return split.tasks.map((t) => {
     const old = t.known === null ? undefined : rows.get(known[t.known]!.taskId)!;
     const inside = ([a, b]: [string, string]) => old!.itemRanges.some(([x, y]) => at.get(x)! <= at.get(a)! && at.get(b)! <= at.get(y)!);
-    const runs = newRuns(t.ids, lines, items);
-    const ends = endsOf(t, lines);
+    const runs = newRuns(t.ids, lines, tables);
+    const ends = endsOf(t, lines, tables.lineAt);
     // A place in two tasks goes to the later task, as the skill uses do.
     const itemRanges = old ? [...old.itemRanges, ...runs.filter((run) => !inside(run))] : runs;
     // The times of a task of an earlier version are not known, and stay so.
@@ -153,9 +175,8 @@ function taskWrites({ split, known, lines, items, span, record }: PartSplit, row
 }
 
 /** The lines of a task: everything from the first to the last item of each of its runs. */
-function linesOf(task: Task, lines: readonly Line[]): Line[] {
-  const at = new Map(lines.map((l, i) => [key(l), i]));
-  return task.itemRanges.flatMap(([a, b]) => lines.slice(at.get(a) ?? lines.length, (at.get(b) ?? -1) + 1));
+function linesOf(task: Task, lines: readonly Line[], lineAt: ReadonlyMap<string, number>): Line[] {
+  return task.itemRanges.flatMap(([a, b]) => lines.slice(lineAt.get(a) ?? lines.length, (lineAt.get(b) ?? -1) + 1));
 }
 
 /** The models that the calls of now go to. A name that cannot be read is null: it counts as not changed. */
@@ -260,7 +281,7 @@ class Run {
     return { status, reason, at: this.deps.now(), model, promptVersion: prompt && version(prompt) };
   }
 
-  async task(teamId: string, taskId: string, lines: readonly Line[]): Promise<void> {
+  async task(teamId: string, taskId: string, lines: readonly Line[], lineAt: ReadonlyMap<string, number>): Promise<void> {
     const { store } = this.deps;
     const { session } = this;
     this.teamId = teamId;
@@ -271,7 +292,7 @@ class Run {
     // What the record of a failure says about the call that failed.
     let by = { model: "", prompt: "" };
     try {
-      const own = linesOf(task, lines);
+      const own = linesOf(task, lines, lineAt);
       if (!task.steps.get(FILTER)) {
         const calls = modelCalls(own.map((l) => l.item));
         store.recordModelCalls(taskId, calls, calls >= MIN_MODEL_CALLS ? this.record("passed", "") : this.record("stopped", "too_few_model_calls"));
@@ -362,8 +383,11 @@ export function skillSuggestionSteps(deps: StepDeps): (session: DueSession) => P
     const splits: PartSplit[] = [];
     for (const { teamId, items, read } of session.teams) {
       if (!session.current()) return;
-      const lines = historyLines(items);
-      const part = { teamId, items, lines, read, known: [], split: { tasks: [], errors: [] }, record: run.record("passed", ""), span: [] };
+      const lines = await historyLinesAsync(items);
+      if (!session.current()) return;
+      const part = {
+        teamId, items, lines, tables: partTables(lines, items), read, known: [], split: { tasks: [], errors: [] }, record: run.record("passed", ""), span: [],
+      };
       if (!lines.length) {
         // New items with no line are read with nothing to split.
         if (read.length) splits.push(part);
@@ -373,7 +397,9 @@ export function skillSuggestionSteps(deps: StepDeps): (session: DueSession) => P
       const prompt = splitPrompt();
       // A kept answer is of one window: with another window size it is of other lines.
       const splitVersion = version(`${MAX_ITEMS}\n${prompt}`);
-      const work = store.openWork(session, teamId, digestOf(lines), splitVersion);
+      const digest = await digestOf(lines);
+      if (!session.current()) return;
+      const work = store.openWork(session, teamId, digest, splitVersion);
       if (work.stored) continue;
       run.teamId = teamId;
       try {
@@ -394,6 +420,10 @@ export function skillSuggestionSteps(deps: StepDeps): (session: DueSession) => P
     for (const part of splits) {
       const span = spanOf(part);
       if (span) part.span = await session.itemsBetween(part.teamId, span.from, session.partEnd);
+    }
+    if (splits.length) {
+      // One waiting session goes on in each pass, so Core can answer between two stores while this SQLite switch read has no real wait.
+      await nextPass();
     }
     // Each switch for itself: the split of a team that is off or cannot be read is not stored, and its answers stay.
     const switches = await Promise.all(splits.map(({ teamId }) => deps.team(teamId, userId).catch((e: unknown) => void run.leave(teamId, e))));
@@ -419,6 +449,7 @@ export function skillSuggestionSteps(deps: StepDeps): (session: DueSession) => P
       return [{ teamId, tasks, read, on: true }];
     });
     if (stored.length && !store.storeSplits(session, stored, deps.now())) return;
+    if (session.splitOnly) return;
 
     let wait: WaitError | undefined;
     for (const { teamId } of session.teams) {
@@ -427,12 +458,14 @@ export function skillSuggestionSteps(deps: StepDeps): (session: DueSession) => P
       const reading = open.filter(needsLines);
       const from = reading.some((t) => t.firstAt === null) ? null : Math.min(...reading.map((t) => t.firstAt!));
       const to = reading.some((t) => t.lastAt === null) ? session.partEnd : Math.max(...reading.map((t) => t.lastAt!));
-      const lines = reading.length ? historyLines(await session.itemsBetween(teamId, from, to)) : [];
+      const lines = reading.length ? await historyLinesAsync(await session.itemsBetween(teamId, from, to)) : [];
+      const lineAt = new Map<string, number>();
+      for (const [i, line] of lines.entries()) lineAt.set(key(line), i);
       for (const { taskId } of open) {
         if (run.left.has(teamId)) break;
         if (!session.current()) return;
         try {
-          await run.task(teamId, taskId, lines);
+          await run.task(teamId, taskId, lines, lineAt);
         } catch (e) {
           if (e instanceof TeamLeft) continue;
           if (!(e instanceof WaitError)) throw e;
