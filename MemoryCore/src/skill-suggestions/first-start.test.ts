@@ -285,7 +285,8 @@ describe("a session of the earlier version after the first start", () => {
     h.clock.now = NOW + 3 * HOUR;
     await worker.runDue();
 
-    expect(h.runs.map((r) => r.teams.map((t) => t.items.map((i) => (i as { text: string }).text)))).toEqual([[["came after"]]]);
+    // The task of the earlier version has open steps, so a second run does them; only the read is looked at here.
+    expect(h.runs.filter((r) => r.splitOnly).map((r) => r.teams.map((t) => t.items.map((i) => (i as { text: string }).text)))).toEqual([[["came after"]]]);
   });
 });
 

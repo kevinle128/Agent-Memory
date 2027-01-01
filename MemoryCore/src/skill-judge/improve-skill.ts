@@ -8,7 +8,7 @@ import { SYNCED_ORIGIN, type Skill } from "../core/skill/types.js";
 import { skillTextSha } from "../device-capture/skill-loads.js";
 import type { DeviceCaptureStore } from "../device-capture/store.js";
 import { failureReason, pause } from "../skill-suggestions/model.js";
-import { historyLines } from "../skill-suggestions/split.js";
+import { historyLinesAsync } from "../skill-suggestions/split.js";
 import { MAX_TRIES, SkillSuggestionStore } from "../skill-suggestions/store.js";
 import { itemsByTeam, type SessionItem } from "../skill-suggestions/worker.js";
 import type { SubscriptionFetch } from "../subscription-pool/providers/types.js";
@@ -98,7 +98,7 @@ export function improveSkill(deps: SkillImproveDeps): (row: ImproveRow, runtime:
             if (!current()) return new Map();
             items = (await itemsByTeam(capture, turns, () => !current(), since, async () => team))[0]?.items ?? [];
           }
-          texts.set(use.sessionId, (of = new Map(historyLines(items.map((i) => ({ ...i, id: i.key }) as SessionItem)).map((l) => [l.item.id, l.text]))));
+          texts.set(use.sessionId, (of = new Map((await historyLinesAsync(items.map((i) => ({ ...i, id: i.key }) as SessionItem))).map((l) => [l.item.id, l.text]))));
         }
         const correction = use.correction ? of.get(use.correction) : undefined;
         // The load of a skill body is no line here, so it is left out: the skill is in the input.

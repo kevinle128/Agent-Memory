@@ -1,14 +1,18 @@
 /**
- * Runs the sessions that are due, one at a time, on a timer of its own. It is never part of the capture drain: a slow or failing
- * run delays only the search.
+ * Runs the sessions that are due on a timer of its own: up to `READS_AT_ONCE` of them are read and split at the same time,
+ * and the steps after the read run for one session at a time, because they write to tasks of other sessions. It is never part
+ * of the capture drain: a slow or failing run delays only the search.
  */
 
 import type { DeviceCaptureStore, TurnRecord } from "../device-capture/store.js";
 import type { TimelineItem } from "../device-capture/timeline.js";
 import { CallError, failureReason, HeldError, PROVIDER_WAIT_MS, WaitError, type Provider } from "./model.js";
+import { nextPass } from "./next-pass.js";
 import { FIRST_RUN_MS, MAX_TRIES, RUN_EVERY_MS, SkillSuggestionStore, type SessionRow, type TurnRead } from "./store.js";
 
 const TICK_MS = 60_000;
+/** A read holds its place for the model calls of its split only, so that a long step run does not make other sessions late. */
+const READS_AT_ONCE = 3;
 /** The wait for our own write of a turn's history, not for the person. */
 const HISTORY_WAIT_MS = 10 * 60_000;
 /** A session with a team whose switch cannot be read is looked at again after this long. */
@@ -68,6 +72,8 @@ export interface DueSession {
   current: () => boolean;
   /** A failure of this run is not tried again. */
   lastTry: () => boolean;
+  /** The run ends when the split is stored: the steps run later, one session at a time. */
+  splitOnly: boolean;
 }
 
 /**
@@ -99,6 +105,13 @@ export class SkillSuggestionWorker {
   private startedAt = 0;
   private busy = false;
   private stopped = false;
+  /** Ends the wait of the pass for a run to end, so that it looks for due sessions again. */
+  private wake: (() => void) | undefined;
+  /**
+   * The sessions whose split is stored and whose steps are left, each with the time its read took it. It is in memory only:
+   * after a restart such a session goes through a read once more, which asks nothing, and only its next read comes later.
+   */
+  private readonly split = new Map<string, { partEnd: number; readAt: number }>();
 
   constructor(private readonly o: SkillSuggestionOptions) {
     this.store = new SkillSuggestionStore(o.capture.connection());
@@ -121,26 +134,70 @@ export class SkillSuggestionWorker {
     this.o.capture.onTurnsChanged = undefined;
   }
 
-  /** Runs every session that is due. A call while one runs does nothing. */
+  /**
+   * Runs every session that is due, and ends when no run is active and nothing is due. A call during a pass only makes the
+   * pass look for due sessions again, so that a free place does not wait for the run that holds another one.
+   */
   async runDue(): Promise<void> {
-    if (this.busy) return;
+    if (this.busy) return this.wake?.();
     this.busy = true;
+    /** The active runs, each with whether it holds the step place. */
+    const runs = new Map<Promise<void>, boolean>();
+    // The models and the owed teams are looked at when the pass starts and when a tick wakes it, never because a run ended:
+    // that look can make a row due again at once, and the pass would then go round without a pause.
+    let tick = true;
     try {
+      for (;;) {
+        // Made before the fill: a tick that comes during it is not lost.
+        const woken = new Promise<void>((resolve) => (this.wake = () => ((tick = true), resolve())));
+        const look = tick;
+        tick = false;
+        try {
+          await this.fill(runs, look);
+        } catch (e) {
+          this.warnStopped(e);
+        }
+        if (!runs.size) break;
+        await Promise.race([woken, ...runs.keys()]);
+      }
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  /** Takes due sessions into the free places; with `look`, first makes due what a changed model or team switch allows again. */
+  private async fill(runs: Map<Promise<void>, boolean>, look: boolean): Promise<void> {
+    if (this.stopped) return;
+    if (look) {
       const models = await this.o.models?.();
       if (models && !this.stopped) this.store.noteModels(models, this.o.now());
       // While a model is missing no session is made due or taken: the work waits for it.
       if (!(await this.modelMissing()) && !this.stopped) await this.reopenOwed();
-      while (!this.stopped) {
-        if ((await this.modelMissing()) || this.stopped) break;
-        const row = this.store.takeDue(this.o.now());
-        if (!row) break;
-        await this.runOne(row);
-      }
-    } catch (e) {
-      this.o.log.warn(`skill-suggestions: the worker stopped a pass: ${failureReason(e)}`);
-    } finally {
-      this.busy = false;
     }
+    if (this.stopped || (await this.modelMissing()) || this.stopped) return;
+    const take = (ofSplit: boolean): boolean => {
+      const row = this.store.takeDue(this.o.now(), [...this.split.keys()], ofSplit);
+      if (!row) return false;
+      const run: Promise<void> = this.runPlaced(row).catch((e: unknown) => this.warnStopped(e)).finally(() => runs.delete(run));
+      runs.set(run, ofSplit);
+      return true;
+    };
+    const steps = () => [...runs.values()].filter(Boolean).length;
+    while (runs.size - steps() < READS_AT_ONCE && take(false));
+    if (!steps()) take(true);
+  }
+
+  /** A step run counts its next read from the time its split was read, and an entry stays while the row waits with that split. */
+  private async runPlaced(row: SessionRow): Promise<void> {
+    const key = JSON.stringify([row.userId, row.sessionId]);
+    const stored = this.split.get(key);
+    await this.runOne(stored ? { ...row, takenAt: stored.readAt } : row, !stored);
+    const entry = this.split.get(key);
+    if (entry && !this.stopped && this.store.waitingPart(row) !== entry.partEnd) this.split.delete(key);
+  }
+
+  private warnStopped(fault: unknown): void {
+    this.o.log.warn(`skill-suggestions: the worker stopped a pass: ${failureReason(fault)}`);
   }
 
   private async modelMissing(): Promise<boolean> {
@@ -206,7 +263,7 @@ export class SkillSuggestionWorker {
     this.o.log.warn(`skill-suggestions: the switch of a team cannot be read team=${teamId}: ${failureReason(fault)}`);
   }
 
-  private async runOne(row: SessionRow): Promise<void> {
+  private async runOne(row: SessionRow, splitOnly: boolean): Promise<void> {
     const { capture, now } = this.o;
     const since = this.startedAt;
     try {
@@ -260,9 +317,15 @@ export class SkillSuggestionWorker {
           },
           current: () => !this.stopped && this.store.isRunning(row),
           lastTry: () => this.store.tries(row) + 1 >= MAX_TRIES,
+          splitOnly,
         });
       }
       if (this.stopped) return;
+      const stepsLeft = (teamId: string) => !off.has(teamId) && !unread.has(teamId) && this.store.openTasks(teamId, row.userId, row.sessionId).length > 0;
+      if (splitOnly && teams.some((t) => stepsLeft(t.teamId))) {
+        this.split.set(JSON.stringify([row.userId, row.sessionId]), { partEnd: row.partEnd, readAt: row.takenAt });
+        return this.store.defer(row, now());
+      }
       if (unread.size) this.store.wait(row, "team_switch_unread", now() + SWITCH_WAIT_MS);
       else if (off.size) this.store.finishOff(row, [...off]);
       else if (teams.length || this.store.hasWork(row)) this.store.finish(row);
@@ -304,7 +367,7 @@ export async function itemsByTeam(
     if (!own) switches.set(turn.teamId, (own = await team(turn.teamId)));
     if (!countsFor(own.wasOn, since, turn.endedAt)) continue;
     // One turn for each pass of the event loop: a long session must not hold the requests of the agents.
-    await new Promise((resolve) => setImmediate(resolve));
+    await nextPass();
     if (stopped()) break;
     let items = teams.get(turn.teamId);
     if (!items) teams.set(turn.teamId, (items = []));

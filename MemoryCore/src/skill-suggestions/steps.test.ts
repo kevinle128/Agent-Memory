@@ -1,6 +1,7 @@
 /** The first three steps of a run, on captured turns, with a model that answers from a script. */
 
 import { describe, expect, it, vi } from "vitest";
+import { createHash } from "node:crypto";
 import { StandaloneHostAdapter } from "../adapters/standalone/host-adapter.js";
 import { parseConfig } from "../config.js";
 import { TdaiCore } from "../core/tdai-core.js";
@@ -8,15 +9,106 @@ import type { DeviceCaptureService } from "../device-capture/service.js";
 import type { DeviceCaptureStore } from "../device-capture/store.js";
 import { TdaiGateway } from "../gateway/server.js";
 import { quotaWaitMs, type ModelStep } from "./model.js";
-import { cleanups, KIND, records, running, scripted, splitByQuestion, SUMMARY, type SplitTaskReply } from "./run-test-support.js";
-import type { Task } from "./store.js";
+import {
+  captured, cleanups, KIND, records, rebuildTurn, running, scripted, splitByQuestion, SUMMARY,
+  type SplitTaskReply,
+} from "./run-test-support.js";
+import { digestOf } from "./steps.js";
+import type { Line } from "./split.js";
+import { SkillSuggestionStore, type Task } from "./store.js";
 import { batch, mark, setup, toolLoop, T0 } from "./test-support.js";
 import { MIN_MODEL_CALLS, type SkillSuggestionWorker } from "./worker.js";
 
 /** A text that must reach no log, record or state row. */
 const MARKER = "MARKER-7f3a";
 
+const digestLine = (key: string, text: string): Line => ({ id: key, role: "USER", text, item: { key } as Line["item"] });
+
+describe("paced line digests", () => {
+  it.each([
+    [[] as Line[], false],
+    [[digestLine("one", 'quote " and line\nbreak'),], true],
+    [[digestLine("one", "first"), digestLine("two", "half\ud800"), digestLine("three", "last")], true],
+  ])("keeps the exact digest bytes for %s", async (lines, shouldYield) => {
+    const expected = createHash("sha256").update(JSON.stringify(lines.map((line) => [line.item.key, line.text]))).digest("hex");
+    let now = 0;
+    let turns = 0;
+    let active = true;
+    const tick = () => {
+      if (!active) return;
+      turns++;
+      setImmediate(tick);
+    };
+    setImmediate(tick);
+
+    await expect(digestOf(lines, () => (now += 51))).resolves.toBe(expected);
+    active = false;
+    if (shouldYield) expect(turns).toBeGreaterThan(0);
+  });
+});
+
 describe("the first three steps", () => {
+  it("keeps apart ranges, times, omitted lines and missing stored ranges", async () => {
+    const model = scripted({
+      split: (params) => {
+        const prompt = params.prompt;
+        const answer = JSON.parse(splitByQuestion(prompt)) as { tasks: SplitTaskReply[] };
+        if (!prompt.includes("[k")) {
+          answer.tasks[0]!.status = "ongoing";
+          answer.tasks[0]!.segments = ["t1-t1"];
+          answer.tasks[1]!.status = "ongoing";
+          answer.tasks[1]!.segments = ["t12-t12"];
+          return JSON.stringify(answer);
+        }
+
+        const a = answer.tasks.filter((task) => task.label.startsWith("A "));
+        const c = answer.tasks.find((task) => task.label === "C first")!;
+        answer.tasks = [
+          { ...a[0]!, label: "A first", segments: [a[0]!.segments[0]!, a[1]!.segments[0]!, a[1]!.segments[0]!], continues: "" },
+          { ...c, label: "C first", segments: [c.segments[0]!.split("-", 1)[0]! + "-" + c.segments[0]!.split("-", 1)[0]!] },
+        ];
+        return JSON.stringify(answer);
+      },
+    });
+    const h = running(model);
+    await h.turns([["A first", 10], ["B first", 10]]);
+    await h.due();
+
+    const before = h.tasks();
+    const oldB = before.find((task) => task.label === "B first")!;
+    h.store.connection().prepare("UPDATE skill_suggestion_tasks SET item_ranges = ? WHERE task_id = ?")
+      .run(JSON.stringify([["missing/item", "missing/item"]]), oldB.taskId);
+    rebuildTurn(h, "t-1", (items) => [
+      ...items.slice(0, 3),
+      captured("new-a.0", "A inserted"),
+      ...items.slice(3, 6),
+      captured("new-a.1", "A after"),
+      ...items.slice(6),
+    ], T0 + 1_000);
+    await h.turns([["C first", 10]]);
+    await h.due();
+    h.store.connection().prepare("UPDATE skill_suggestion_tasks SET status = 'done', item_ranges = ? WHERE task_id = ?")
+      .run(JSON.stringify([[oldB.itemRanges[0]![0], "missing/item"]]), oldB.taskId);
+    h.store.connection().prepare("DELETE FROM skill_suggestion_steps WHERE task_id = ?").run(oldB.taskId);
+    h.store.connection().prepare("UPDATE skill_suggestion_sessions SET status = 'waiting', next_at = 0 WHERE session_id = ?").run("sess-ag1");
+    await h.due();
+
+    const now = h.tasks();
+    const a = now.find((task) => task.label === "A first")!;
+    const b = now.find((task) => task.taskId === oldB.taskId)!;
+    const c = now.find((task) => task.label === "C first")!;
+    expect(a.itemRanges).toEqual([
+      ["dev-a/s1/s2.0", "dev-a/s1/s2.0"],
+      ["dev-a/s1/new-a.0", "dev-a/s1/new-a.0"],
+      ["dev-a/s1/new-a.1", "dev-a/s1/new-a.1"],
+    ]);
+    expect([a.firstAt, a.lastAt]).toEqual([T0 + 100, T0 + 1_000]);
+    expect(b.itemRanges).toEqual([[oldB.itemRanges[0]![0], "missing/item"]]);
+    expect(c.itemRanges).toEqual([["dev-a/s1/s62.0", "dev-a/s1/s62.0"]]);
+    expect([c.firstAt, c.lastAt]).toEqual([T0 + 6_100, T0 + 6_100]);
+    expect(h.model.of("summary")).toHaveLength(0);
+  });
+
   it("gives each task of a session its early result, with the reason of each step", async () => {
     const h = running();
     await h.turns([["what changed?", 1], ["fix the failing build", 10], ["fix the leaky worker", 10], ["add a page", 9]]);
@@ -257,6 +349,61 @@ describe("the first three steps", () => {
     answer!();
     await run;
     expect(h.tasks().map((t) => t.label)).toEqual(["first job"]);
+  });
+
+  it("stops before digesting when the run row is lost while lines are prepared", async () => {
+    const h = running();
+    await h.turns([["first job", 10]]);
+    const openWork = vi.spyOn(SkillSuggestionStore.prototype, "openWork");
+    let clockCalls = 0;
+    let lineCalls = 0;
+    const runSteps = h.h.handler;
+    h.h.handler = async (session) => {
+      lineCalls = session.teams[0]!.items.length + 1;
+      const clock = vi.spyOn(performance, "now").mockImplementation(() => {
+        clockCalls++;
+        if (clockCalls === 1) h.worker.stop();
+        return 0;
+      });
+      cleanups.push(() => clock.mockRestore());
+      await runSteps(session);
+    };
+    cleanups.push(() => openWork.mockRestore());
+
+    await h.due();
+
+    expect(clockCalls).toBe(lineCalls);
+    expect(openWork).not.toHaveBeenCalled();
+  });
+
+  it("stops before opening work when the run row is lost while the digest is prepared", async () => {
+    const h = running();
+    await h.turns([["first job", 10]]);
+    const openWork = vi.spyOn(SkillSuggestionStore.prototype, "openWork");
+    let clockCalls = 0;
+    let stopAt = 0;
+    let stopped = false;
+    const runSteps = h.h.handler;
+    h.h.handler = async (session) => {
+      stopAt = session.teams[0]!.items.length + 2;
+      const clock = vi.spyOn(performance, "now").mockImplementation(() => {
+        clockCalls++;
+        if (clockCalls === stopAt) {
+          stopped = true;
+          h.worker.stop();
+        }
+        return 0;
+      });
+      cleanups.push(() => clock.mockRestore());
+      await runSteps(session);
+    };
+    cleanups.push(() => openWork.mockRestore());
+
+    await h.due();
+
+    expect(stopped).toBe(true);
+    expect(clockCalls).toBeGreaterThan(stopAt);
+    expect(openWork).not.toHaveBeenCalled();
   });
 });
 

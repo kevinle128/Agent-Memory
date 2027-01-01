@@ -7,7 +7,7 @@ import { STAGES } from "./model.js";
 import { internalNames, productNames } from "./names.js";
 import { SPLIT_PROMPT, SPLIT_SKILL, WORK_KIND_PROMPT } from "./prompts.js";
 import { captureTurn, running, scripted, splitByQuestion } from "./run-test-support.js";
-import { checkSplit, historyLines, renderHistory, runsOf, splitHistory, type Checked, type KnownTask } from "./split.js";
+import { checkSplit, historyLines, historyLinesAsync, renderHistory, runsOf, splitHistory, type Checked, type KnownTask } from "./split.js";
 import type { SessionItem } from "./worker.js";
 
 const KIND = "Diagnose a failing build: read the logs, find the root cause, patch the code and verify; most effort: tracing the cause across two modules";
@@ -75,6 +75,57 @@ describe("the history the model reads", () => {
       "t6 INTERNAL SUBAGENT: Agent: search the code",
       "t7 TOOL: Read(not json)",
     ]);
+  });
+
+  it("prepares the same lines in the same order without exposing secrets", async () => {
+    const items = [
+      text("user_message", "question https://example.test/?api_key=secret-text <system-reminder>hidden</system-reminder>"),
+      text("assistant_message", "answer"),
+      text("reasoning", "thinking"),
+      text("user_message", '<paseo-message kind="agent-message" message-id="m1" source-agent-id="a1" source-agent-title="Run" length="3"/>'),
+      text("system_message", "not shown"),
+      call("Bash", { command: "tool --token secret-value" }),
+      call("create_agent", { title: "helper" }),
+      call("Agent", { description: "search" }),
+    ];
+
+    await expect(historyLinesAsync(items, () => 51)).resolves.toEqual(historyLines(items));
+    const texts = (await historyLinesAsync(items, () => 51)).map((line) => line.text).join("\n");
+    expect(texts).not.toContain("secret-text");
+    expect(texts).not.toContain("secret-value");
+  });
+
+  it("gives other Core work a turn while preparing lines", async () => {
+    let turns = 0;
+    let active = true;
+    const tick = () => {
+      if (!active) return;
+      turns++;
+      setImmediate(tick);
+    };
+    setImmediate(tick);
+
+    await historyLinesAsync(Array.from({ length: 4 }, (_, i) => text("user_message", `line ${i}`)), () => 0);
+    active = false;
+
+    expect(turns).toBeGreaterThan(0);
+  });
+
+  it("gives other Core work more than one turn as line preparation passes 50 ms", async () => {
+    let now = 0;
+    let turns = 0;
+    let active = true;
+    const tick = () => {
+      if (!active) return;
+      turns++;
+      setImmediate(tick);
+    };
+    setImmediate(tick);
+
+    await historyLinesAsync(Array.from({ length: 4 }, (_, i) => text("user_message", `line ${i}`)), () => (now += 51));
+    active = false;
+
+    expect(turns).toBeGreaterThan(1);
   });
 
   it("keeps less text of an older line than of a recent one, and most of a recent question", () => {
@@ -245,6 +296,13 @@ describe("a part with known tasks", () => {
     const { split, codes } = await part(two(), [known("older"), open("fix the build")], [entry("fix the build", ["t1-t2"], { work_kind: NEW_KIND })]);
     expect(codes).toEqual([]);
     expect(split.tasks).toEqual([{ known: 1, label: "fix the build", ids: ["t1", "t2"], status: "done", workKind: NEW_KIND, parent: null, byUser: true }]);
+  });
+
+  it("joins an open task by its exact name when continues names an unknown id", async () => {
+    const { calls, split, codes } = await part(two(), [open("fix the build")], [entry("fix the build", ["t1-t2"], { continues: "k9" })]);
+    expect(calls).toHaveLength(3);
+    expect(split.tasks[0]).toMatchObject({ known: 0, label: "fix the build" });
+    expect(codes).toContain("continues_unknown");
   });
 
   it("leads a task under a joined task to the known task", async () => {
