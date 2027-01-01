@@ -48,7 +48,7 @@ describe("the uses of a stored split", () => {
     await h.turn("first question", [skillCall("c1", "notes")]);
     await h.turn("second question", [], { slash: bodyText("pages") });
     await h.due();
-    const slash = h.store.skillLoadsOfSession("user-a", "team-1", "sess-ag1").find((l) => l.load.name === "pages")!.load;
+    const slash = h.store.skillLoadsOfSession("user-a", "team-1", "sess-ag1", h.store.teamSessionTurns("user-a", "team-1", "sess-ag1")).find((l) => l.load.name === "pages")!.load;
     expect(h.uses().map((r) => [r.item_key, r.task_id])).toEqual([
       [h.loadKey("c1"), h.taskOf("first question")],
       [slash.itemKey, h.taskOf("second question")],

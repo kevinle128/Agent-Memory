@@ -115,7 +115,7 @@ const ask = async (session: string) => {
 function expected(session: string) {
   const since = store.skillLoadsStartedAt();
   return {
-    loads: store.skillLoadsOfSession("user-a", "team-1", session).map((l) => [l.load.name, l.turn.turnId, l.turn.streamId]),
+    loads: store.skillLoadsOfSession("user-a", "team-1", session, store.teamSessionTurns("user-a", "team-1", session)).map((l) => [l.load.name, l.turn.turnId, l.turn.streamId]),
     before: since !== null && store.teamSessionTurns("user-a", "team-1", session).some((t) => t.endedAt < since),
   };
 }

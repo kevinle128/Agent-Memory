@@ -125,7 +125,7 @@ export function improveSkill(deps: SkillImproveDeps): (row: ImproveRow, runtime:
 
   /** The facts of the call for the problem that starts one now, or why the row ends without a call. */
   async function prepare(rows: ImproveStore, search: SkillSuggestionStore, row: ImproveRow, team: Switch, skills: TeamSkills, current: () => boolean) {
-    const own = capture.skillLoadsOfSession(row.userId, row.teamId, row.sessionId).find(({ turn, load }) => loadId({ ...turn, itemKey: load.itemKey }) === loadId(row));
+    const own = capture.skillLoadsOfSession(row.userId, row.teamId, row.sessionId, [row]).find(({ turn, load }) => loadId({ ...turn, itemKey: load.itemKey }) === loadId(row));
     if (!own) return undefined;
     const found = await skills.resolve(own);
     const skillId = (found.skill as { kind: string; skill_id?: string }).skill_id;

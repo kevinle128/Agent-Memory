@@ -76,7 +76,7 @@ async function session() {
     const turn = h.store.turnsOf(DEV.userId, 1, 0, { turnId: "t1" })[0]!;
     const stored = h.store.itemsOf(turn);
     const items = stored.map((item) => ({ ...item, call: `${turn.deviceId}/${turn.streamId}/${item.id.split(".")[0]}`, key: `${turn.deviceId}/${turn.streamId}/${item.id}`, turn: turn.turnId }));
-    const loads = h.store.skillLoadsOfSession(DEV.userId, "team-1", "session-1");
+    const loads = h.store.skillLoadsOfSession(DEV.userId, "team-1", "session-1", h.store.teamSessionTurns(DEV.userId, "team-1", "session-1"));
     const packets = [];
     for (const use of loads) packets.push(await buildUsePacket({ use, items, loads, rowsForTurn: (t) => h.service.rowsForTurn(t), turnCalls: (t) => h.store.turnCalls(t), langfuse: lf.connection }));
     const listed = ((await ask("raw-calls")).calls as { id: string; trace_id: string }[]).filter((c) => c.trace_id === TRACE);

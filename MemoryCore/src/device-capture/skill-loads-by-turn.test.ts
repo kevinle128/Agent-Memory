@@ -52,7 +52,7 @@ function setup() {
     await service.settle();
   };
   const sql = (query: string) => store.connection().prepare(query).all() as Record<string, unknown>[];
-  const loadsOf = (session: string) => store.skillLoadsOfSession("user-a", "team-1", session).map((l) => [l.turn.turnId, l.load.name]).sort();
+  const loadsOf = (session: string) => store.skillLoadsOfSession("user-a", "team-1", session, store.teamSessionTurns("user-a", "team-1", session)).map((l) => [l.turn.turnId, l.load.name]).sort();
   const turnOf = (turnId: string) => store.turnsOf("user-a", 1, 0, { turnId })[0]!;
   return { get store() { return store; }, restart, send, sql, loadsOf, turnOf };
 }

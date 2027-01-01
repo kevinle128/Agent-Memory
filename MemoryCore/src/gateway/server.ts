@@ -1209,7 +1209,7 @@ export class TdaiGateway {
         return core ? teamCatalog(core, await this.ensureMetadataService(instanceId), teamId) : null;
       },
       team: async (teamId, userId) => (await this.ensureMetadataService(instanceId)).teamAnalysis(teamId, userId),
-      loads: (userId, teamId, sessionId) => store.skillLoadsOfSession(userId, teamId, sessionId),
+      loads: (userId, teamId, sessionId, turns) => store.skillLoadsOfSession(userId, teamId, sessionId, turns),
       now: Date.now,
     };
     const analysisModels = async () => (await this.ensureMetadataService(instanceId)).skillAnalysisModels();

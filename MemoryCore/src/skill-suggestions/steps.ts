@@ -9,7 +9,7 @@
 
 import { createHash } from "node:crypto";
 import type { RunDecisionDeps } from "../core/decision/decision-runner.js";
-import type { StoredSkillLoad } from "../device-capture/store.js";
+import type { StoredSkillLoad, TurnKey } from "../device-capture/store.js";
 import { loadId } from "../skill-judge/store.js";
 import { usesOfTasks } from "../skill-judge/uses.js";
 import type { CatalogEntry } from "./catalog.js";
@@ -68,7 +68,7 @@ export interface StepDeps {
   /** The switch of a team for the judge: `on` now, and whether it was on at a time. */
   team: (teamId: string, userId: string) => Promise<{ on: boolean; wasOn: (time: number) => boolean }>;
   /** The stored skill loads of one session of one team. */
-  loads: (userId: string, teamId: string, sessionId: string) => StoredSkillLoad[];
+  loads: (userId: string, teamId: string, sessionId: string, turns: readonly TurnKey[]) => StoredSkillLoad[];
   now: () => number;
 }
 
@@ -444,7 +444,20 @@ export function skillSuggestionSteps(deps: StepDeps): (session: DueSession) => P
       const counts = ({ turn, load }: StoredSkillLoad) =>
         turn.endedAt <= session.partEnd && (rowed.has(loadId({ ...turn, itemKey: load.itemKey })) || countsFor(team.wasOn, session.since, turn.endedAt));
       const judged = tasks.filter((_, j) => judgedNow(split.tasks[j]!, known));
-      const uses = usesOfTasks(judged.map((t) => t.itemRanges), span, judged.length ? deps.loads(userId, teamId, sessionId) : [], counts);
+      const turns = new Map<string, TurnKey>();
+      const addTurn = (turn: TurnKey) => turns.set(`${turn.deviceId}\u0000${turn.streamId}\u0000${turn.turnId}`, turn);
+      part.read.forEach(addTurn);
+      for (const item of span) {
+        const stream = item.key.slice(0, -(item.id.length + 1));
+        const deviceAt = stream.indexOf("/");
+        const at = item.turn.lastIndexOf("@");
+        addTurn({ deviceId: stream.slice(0, deviceAt), streamId: stream.slice(deviceAt + 1), turnId: item.turn.slice(stream.length + 1, at) });
+      }
+      for (const id of rowed) {
+        const [deviceId, streamId, turnId] = JSON.parse(id) as [string, string, string, string];
+        addTurn({ deviceId, streamId, turnId });
+      }
+      const uses = usesOfTasks(judged.map((t) => t.itemRanges), span, judged.length ? deps.loads(userId, teamId, sessionId, [...turns.values()]) : [], counts);
       judged.forEach((t, j) => (t.uses = uses[j]!));
       return [{ teamId, tasks, read, on: true }];
     });

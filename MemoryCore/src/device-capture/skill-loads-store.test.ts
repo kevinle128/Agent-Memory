@@ -7,7 +7,7 @@ import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DeviceCaptureService, type CaptureRow, type CaptureTurnMark } from "./service.js";
 import { DeviceCaptureStore, captureDbPath } from "./store.js";
-import { httpRequest, httpResponse, sse } from "./test-support.js";
+import { httpRequest, httpResponse, oldSkillLoadsOfSession, sse } from "./test-support.js";
 
 const T0 = Date.parse("2026-12-09T04:00:00Z");
 const dirs: string[] = [];
@@ -58,7 +58,7 @@ function setup(since: number | null = T0, sessionsFile = true, { loadTables = tr
   let batches = 0;
   const ends = new Map<string, number>();
   /** One finished turn, sent as the next batch of its stream. */
-  const send = async (o: { turn: string; agent: string; rows: CaptureRow[]; stream?: string; tool?: CaptureTurnMark["tool"]; endedAt?: number }) => {
+  const send = async (o: { turn: string; agent: string; rows: CaptureRow[]; stream?: string; tool?: CaptureTurnMark["tool"]; endedAt?: number; session?: string }) => {
     const stream = o.stream ?? "s1";
     const from = (ends.get(stream) ?? 0) + 1;
     const rows = o.rows.map((r, i) => ({ ...r, seq: from + i, agent: o.agent, pid: null }));
@@ -66,11 +66,14 @@ function setup(since: number | null = T0, sessionsFile = true, { loadTables = tr
     ends.set(stream, end);
     await service.ingest({ deviceId: "dev-a", userId: "user-a" }, {
       batch_id: `b${++batches}`, stream_id: stream, from_seq: from, to_seq: end, rows,
-      turns: [{ turn_id: o.turn, session_id: `sess-${o.agent}`, tool: o.tool ?? "claude", key: { agent: o.agent, pid: null }, end_seq: end, ended_at: o.endedAt ?? T0 + 1000, injected: null }],
+      turns: [{ turn_id: o.turn, session_id: o.session ?? `sess-${o.agent}`, tool: o.tool ?? "claude", key: { agent: o.agent, pid: null }, end_seq: end, ended_at: o.endedAt ?? T0 + 1000, injected: null }],
     });
     await service.settle();
   };
-  const loads = (agent = "ag1") => store.skillLoadsOfSession("user-a", "team-1", `sess-${agent}`);
+  const loads = (agent = "ag1") => {
+    const session = `sess-${agent}`;
+    return store.skillLoadsOfSession("user-a", "team-1", session, store.teamSessionTurns("user-a", "team-1", session));
+  };
   const rebuild = async (turn: string) => {
     store.connection().prepare("UPDATE device_capture_turns SET timeline_done = 0 WHERE turn_id = ?").run(turn);
     await service.buildTimelines();
@@ -236,7 +239,6 @@ describe("stored skill loads", () => {
       return (prepare(`EXPLAIN QUERY PLAN ${last}`).all(...Array(last.split("?").length - 1).fill("x")) as { detail: string }[]).map((r) => r.detail).join("\n");
     };
     expect(planOf(() => h.store.skillLoadsByName("team-1", "alpha"))).toContain("USING INDEX device_capture_skill_loads_name");
-    expect(planOf(() => h.store.skillLoadsOfSession("user-a", "team-1", "sess-ag1"))).toMatch(/USING INDEX device_capture_turns_user_team \(user_id=\? AND team_id=\?/);
   });
 
   it("are not written, and no load table is made, while the sessions file is off", async () => {
@@ -284,7 +286,7 @@ describe("stored skill loads", () => {
     h.store.setTaskAndTeam(turn, null, "team-2");
     expect(h.loads()).toEqual([]);
     expect(h.store.skillLoadsByName("team-1", "alpha")).toEqual([]);
-    expect(names(h.store.skillLoadsOfSession("user-a", "team-2", "sess-ag1"))).toEqual(["alpha"]);
+    expect(names(h.store.skillLoadsOfSession("user-a", "team-2", "sess-ag1", h.store.teamSessionTurns("user-a", "team-2", "sess-ag1")))).toEqual(["alpha"]);
     expect(names(h.store.skillLoadsByName("team-2", "alpha"))).toEqual(["alpha"]);
   });
 
@@ -323,5 +325,68 @@ describe("stored skill loads", () => {
     expect(plan.match(/SEARCH t USING INDEX sqlite_autoindex_device_capture_turns_1 \(device_id=\? AND stream_id=\? AND turn_id=\?\)/g)).toHaveLength(2);
     expect(plan).toContain("USING INDEX device_capture_skill_loads_name");
     expect(plan).not.toContain("SCAN t");
+  });
+
+  it("matches the earlier session query when every session turn is known", async () => {
+    const h = setup();
+    const first = `sess-equal:${T0}:00000001`;
+    const second = `sess-equal:${T0}:00000002`;
+    await h.send({ turn: first, agent: "ag1", stream: "s1", session: "sess-equal", rows: readTurn("alpha") });
+    await h.send({ turn: second, agent: "ag1", stream: "s1", session: "sess-equal", rows: readTurn("beta") });
+    await h.send({ turn: `sess-equal:${T0}:00000003`, agent: "ag1", stream: "s1", session: "sess-equal", rows: readTurn("gamma") });
+    await h.send({ turn: `sess-equal:${T0}:00000004`, agent: "ag1", stream: "s1", session: "sess-equal", rows: readTurn("delta") });
+    await h.send({ turn: `sess-other:${T0}:00000001`, agent: "ag1", stream: "s1", session: "sess-other", rows: readTurn("epsilon") });
+    let db = h.store.connection();
+    db.prepare("UPDATE main.device_capture_turns SET user_id = 'user-b' WHERE turn_id = ?").run(`sess-equal:${T0}:00000003`);
+    h.store.setTaskAndTeam(h.turnOf(`sess-equal:${T0}:00000004`), null, "team-2");
+    h.restart(false);
+    await h.store.prepareMoves([h.turnOf(first), h.turnOf(second)]);
+    h.restart(true);
+    await h.store.prepareMoves([h.turnOf(second)]);
+    h.store.setTaskAndTeam(h.turnOf(second), null, "team-1");
+    const old = oldSkillLoadsOfSession(h.store, "user-a", "team-1", "sess-equal").map(({ turn, load }) => ({
+      device_id: turn.deviceId, stream_id: turn.streamId, turn_id: turn.turnId, item_key: load.itemKey, call_id: load.callId, loaded_at: load.ts,
+    }));
+    expect(old).toHaveLength(2);
+    const got = h.store.skillLoadsOfSession("user-a", "team-1", "sess-equal", [
+      { deviceId: "dev-a", streamId: "s1", turnId: first },
+      { deviceId: "dev-a", streamId: "s1", turnId: second },
+    ]).map(({ turn, load }) => ({
+      device_id: turn.deviceId, stream_id: turn.streamId, turn_id: turn.turnId, item_key: load.itemKey, call_id: load.callId, loaded_at: load.ts,
+    }));
+    expect(got).toEqual(old);
+  });
+
+  it("reads each known turn once, including stream ranges and an unknown-form id", async () => {
+    const h = setup();
+    const longA = `${"a".repeat(70)}A`;
+    const longB = `${"a".repeat(70)}B`;
+    const prefix = `${"a".repeat(70)}:`;
+    await h.send({ turn: `${prefix}abc`, agent: "ag1", session: longA, rows: readTurn("alpha") });
+    await h.send({ turn: `${prefix}2:bbbbbbbb`, agent: "ag1", session: longA, rows: readTurn("delta") });
+    await h.send({ turn: `${prefix}3:cccccccc`, agent: "ag1", session: longB, rows: readTurn("beta") });
+    await h.send({ turn: "unusual-turn-id", agent: "ag1", session: longA, rows: readTurn("gamma") });
+    const known = h.store.teamSessionTurns("user-a", "team-1", longA);
+    const loads = h.store.skillLoadsOfSession("user-a", "team-1", longA, [known[0]!, known[0]!, known.at(-1)!]);
+    expect(loads.map((l) => l.load.name).sort()).toEqual(["alpha", "delta", "gamma"]);
+    expect(h.store.skillLoadsOfSession("user-a", "team-1", longA, [])).toEqual([]);
+  });
+
+  it("uses the load and turn primary keys for known ranges", async () => {
+    const h = setup();
+    await h.send({ turn: "sess-ag1:1:aaaaaaaa", agent: "ag1", rows: readTurn("alpha") });
+    h.restart(false);
+    h.restart(true);
+    const db = h.store.connection();
+    const prepare = db.prepare.bind(db);
+    const sql: string[] = [];
+    vi.spyOn(db, "prepare").mockImplementation((s) => (sql.push(s), prepare(s)));
+    h.store.skillLoadsOfSession("user-a", "team-1", "sess-ag1", [{ deviceId: "dev-a", streamId: "s1", turnId: "sess-ag1:1:aaaaaaaa" }]);
+    vi.restoreAllMocks();
+    const statement = sql.at(-1)!;
+    const plan = (prepare(`EXPLAIN QUERY PLAN ${statement}`).all(...Array(statement.split("?").length - 1).fill("x")) as { detail: string }[]).map((r) => r.detail).join("\n");
+    expect(plan).not.toMatch(/SCAN (t|l)/);
+    expect(plan).toMatch(/SEARCH l USING (COVERING )?INDEX sqlite_autoindex_device_capture_skill_loads_1/);
+    expect(plan.match(/SEARCH t USING (COVERING )?INDEX sqlite_autoindex_device_capture_turns_1/g)).toHaveLength(2);
   });
 });

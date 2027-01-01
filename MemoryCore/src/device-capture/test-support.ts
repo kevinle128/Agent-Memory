@@ -1,9 +1,11 @@
 /** Builders for the capture tests: what the recorder keeps of an exchange, byte for byte. */
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import type { DatabaseSync } from "node:sqlite";
 import type { RedisBinary } from "./capture-buffer.js";
 import type { LangfuseConnection } from "./langfuse-client.js";
 import type { LangfuseSender } from "./langfuse-export.js";
+import type { DeviceCaptureStore, SkillLoadHow, StoredSkillLoad, TurnRecord } from "./store.js";
 import { brotliCompressSync, constants, createDeflateRaw, deflateRawSync, gzipSync } from "node:zlib";
 
 // ── builders: what the recorder keeps, byte for byte ─────────────────────────────────────────────
@@ -187,3 +189,39 @@ export function sendJson(res: ServerResponse, body: unknown, status = 200): void
 
 /** The export of a harness with one team, `team-1`, on one sender. */
 export const oneTeam = (sender: LangfuseSender, connection?: LangfuseConnection) => async () => [{ teamId: "team-1", sender, ...(connection ? { connection } : {}) }];
+
+/** The session load read from before known-turn ranges, kept as a reference for equality tests. */
+export function oldSkillLoadsOfSession(
+  store: Pick<DeviceCaptureStore, "connection" | "turnOfKey">,
+  userId: string,
+  teamId: string,
+  sessionId: string,
+): StoredSkillLoad[] {
+  const db = store.connection() as DatabaseSync;
+  const files = (db.prepare("SELECT name FROM pragma_database_list").all() as { name: string }[]).map((row) => row.name);
+  const turnFiles = files.filter((file) => db.prepare(`SELECT 1 FROM ${file}.sqlite_master WHERE type = 'table' AND name = 'device_capture_turns'`).get());
+  const loadFile = files.find((file) => db.prepare(`SELECT 1 FROM ${file}.sqlite_master WHERE type = 'table' AND name = 'device_capture_skill_loads'`).get());
+  if (!loadFile) return [];
+  const sql = turnFiles.map((file) => {
+    const other = turnFiles.find((candidate) => candidate !== file);
+    const current = other === undefined
+      ? "1"
+      : `NOT EXISTS (SELECT 1 FROM ${other}.device_capture_turns c WHERE c.device_id = t.device_id AND c.stream_id = t.stream_id AND c.turn_id = t.turn_id AND c.rev ${file === "main" ? ">" : ">="} t.rev)`;
+    return `SELECT t.device_id, t.stream_id, t.turn_id, l.item_key, l.call_id, l.how, l.skill_name, l.skill_path, l.partial, l.edited, l.sha256, l.loaded_at
+      FROM ${file}.device_capture_turns t INDEXED BY device_capture_turns_user_team
+      CROSS JOIN ${loadFile}.device_capture_skill_loads l ON l.device_id = t.device_id AND l.stream_id = t.stream_id AND l.turn_id = t.turn_id
+      WHERE t.user_id = ? AND t.team_id = ? AND t.session_id = ? AND ${current}`;
+  }).join(" UNION ALL ");
+  const rows = db.prepare(`SELECT * FROM (${sql}) ORDER BY loaded_at, stream_id, item_key`).all(...turnFiles.flatMap(() => [userId, teamId, sessionId])) as Record<string, unknown>[];
+  return rows.map((row) => {
+    const turn = store.turnOfKey({ deviceId: String(row.device_id), streamId: String(row.stream_id), turnId: String(row.turn_id) } as TurnRecord);
+    if (!turn) throw new Error("reference load has no turn");
+    return {
+      turn,
+      load: {
+        itemKey: String(row.item_key), callId: (row.call_id as string | null) ?? null, how: row.how as SkillLoadHow, name: String(row.skill_name),
+        path: (row.skill_path as string | null) ?? null, partial: !!row.partial, edited: !!row.edited, sha256: (row.sha256 as string | null) ?? null, ts: Number(row.loaded_at),
+      },
+    };
+  });
+}

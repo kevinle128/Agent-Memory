@@ -91,13 +91,24 @@ describe("a judged use", () => {
     expect(JSON.parse(String(h.rows()[0]!.evidence))).toEqual([expect.objectContaining({ deviceId: "dev-a", streamId: "pane/1", turnId })]);
   });
 
+  it("puts a second stream skill in the same judge packet", async () => {
+    const h = judging();
+    h.split.answer = oneTask;
+    await h.turn("work for notes", [], { slash: bodyText("notes"), stream: "s1" });
+    await h.turn("continue for pages", [], { slash: bodyText("pages"), stream: "pane/1" });
+    await h.due();
+    await h.pass(0);
+    expect(h.source.asked()[0]!.user).toContain('<skill name="notes">');
+    expect(h.source.asked()[0]!.user).toContain("Base directory for this skill: /work/skills/pages");
+  });
+
   it("stores the body that the evidence cites as the key of its load", async () => {
     const h = judging();
     h.source.answering = (r) => reply(r, judgement({ evidence: ["t2"] }));
     await h.turn("run it", [], { slash: bodyText("notes") });
     await h.due();
     await h.pass(0);
-    const load = h.store.skillLoadsOfSession("user-a", "team-1", "sess-ag1")[0]!.load;
+    const load = h.store.skillLoadsOfSession("user-a", "team-1", "sess-ag1", h.store.teamSessionTurns("user-a", "team-1", "sess-ag1"))[0]!.load;
     const [sent] = h.source.asked();
     expect(sent!.user).toContain("[t2] USER: Base directory for this skill:");
     expect(JSON.parse(String(h.rows()[0]!.evidence))).toEqual([{ key: `dev-a/s1/${load.itemKey}`, deviceId: "dev-a", streamId: "s1", turnId: "t-1" }]);
@@ -673,6 +684,18 @@ describe("the judge while a session runs", () => {
     await oneUse(h);
     await h.turn("another job");
     rev(h, "t-1");
+
+    await h.pass(0);
+
+    expect(h.rows()).toEqual([expect.objectContaining({ status: "judged" })]);
+  });
+
+  it("finds the own load when its turn is outside the task time range", async () => {
+    const h = judging();
+    await h.turn("before");
+    await oneUse(h);
+    const taskId = h.uses()[0]!.task_id;
+    h.store.connection().prepare("UPDATE skill_suggestion_tasks SET first_at = ?, last_at = ? WHERE task_id = ?").run(T0 + 100, T0 + 100, taskId);
 
     await h.pass(0);
 
