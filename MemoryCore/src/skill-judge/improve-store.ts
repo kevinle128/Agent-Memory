@@ -2,7 +2,7 @@
 
 import type { DatabaseSync } from "node:sqlite";
 import { MAX_TRIES } from "../skill-suggestions/store.js";
-import { memberParams, notKept, ofMembers, type Member } from "./store.js";
+import { memberParams, notKept, ofMembers, taskFinished, type Member } from "./store.js";
 
 const TABLE = "skill_improvements";
 const LINKS = "skill_problem_links";
@@ -223,16 +223,20 @@ export class ImproveStore {
       .run(reason, more.kind ?? null, more.proposalId ?? null, more.skillId ?? null, judgementId);
   }
 
-  /** The newest suggestion that a call of each copy made. */
-  suggestions(): MadeSuggestion[] {
+  /** The suggestions that the calls of each copy made. Which one waits is not told by their times: a clock can go back. */
+  suggestions(): MadeSuggestion[][] {
     const rows = this.db
       .prepare(`SELECT i.skill_id AS skillId, i.proposal_id AS proposalId, i.uses, j.team_id AS teamId, j.user_id AS userId
         FROM ${TABLE} i CROSS JOIN ${JUDGEMENTS} j ON j.id = i.judgement_id
-        WHERE i.skill_id IS NOT NULL AND i.uses IS NOT NULL AND i.proposal_id IS NOT NULL ORDER BY i.at DESC`)
+        WHERE i.skill_id IS NOT NULL AND i.uses IS NOT NULL AND i.proposal_id IS NOT NULL`)
       .all() as unknown as (Omit<MadeSuggestion, "named"> & { uses: string })[];
-    const newest = new Map<string, MadeSuggestion>();
-    for (const { uses, ...row } of rows) if (!newest.has(row.skillId)) newest.set(row.skillId, { ...row, named: (JSON.parse(uses) as SeenUses).named });
-    return [...newest.values()];
+    const copies = new Map<string, MadeSuggestion[]>();
+    for (const { uses, ...row } of rows) {
+      const made = copies.get(row.skillId) ?? [];
+      copies.set(row.skillId, made);
+      made.push({ ...row, named: (JSON.parse(uses) as SeenUses).named });
+    }
+    return [...copies.values()];
   }
 
   /** True when one of these judgements was judged again. */
@@ -243,6 +247,15 @@ export class ImproveStore {
   /** True when the user corrected the agent in one of these judgements. */
   correctedAny(ids: readonly number[]): boolean {
     return ids.length > 0 && !!this.db.prepare(`SELECT 1 FROM ${JUDGEMENTS} WHERE id IN (${marks(ids)}) AND correction IS NOT NULL LIMIT 1`).get(...ids);
+  }
+
+  judgeable(ids: readonly number[]): boolean {
+    return ids.length > 0 && !!this.db.prepare(`SELECT 1 FROM ${JUDGEMENTS} j WHERE j.id IN (${marks(ids)}) AND ${taskFinished("j")} LIMIT 1`).get(...ids);
+  }
+
+  /** The suggestion of this call was withdrawn, so that the uses that it saw can count again. */
+  markWithdrawn(skillId: string, proposalId: string): void {
+    this.db.prepare(`UPDATE ${TABLE} SET reason = 'withdrawn' WHERE skill_id = ? AND uses IS NOT NULL AND proposal_id = ?`).run(skillId, proposalId);
   }
 
   /** True while one of these judged uses has a problem whose group is not found yet. */
@@ -330,9 +343,9 @@ export class ImproveStore {
   }
 
   /** The calls of a skill that got an answer, those of one row left out. */
-  callsOf(skillId: string, besides: number): { uses: SeenUses; at: number; proposalId: string | null; version: number }[] {
-    const rows = this.db.prepare(`SELECT uses, at, version, proposal_id AS proposalId FROM ${TABLE} WHERE skill_id = ? AND uses IS NOT NULL AND judgement_id != ?`)
-      .all(skillId, besides) as { uses: string; at: number; proposalId: string | null; version: number }[];
+  callsOf(skillId: string, besides: number): { uses: SeenUses; at: number; proposalId: string | null; version: number; reason: string }[] {
+    const rows = this.db.prepare(`SELECT uses, at, version, reason, proposal_id AS proposalId FROM ${TABLE} WHERE skill_id = ? AND uses IS NOT NULL AND judgement_id != ?`)
+      .all(skillId, besides) as { uses: string; at: number; proposalId: string | null; version: number; reason: string }[];
     return rows.map((r) => ({ ...r, uses: JSON.parse(r.uses) as SeenUses }));
   }
 
