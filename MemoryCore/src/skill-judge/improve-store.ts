@@ -349,6 +349,14 @@ export class ImproveStore {
     return new Set(rows.map((r) => r.id));
   }
 
+  /** The groups that these judgements were put into, also when they were judged again since. */
+  groupsOf(ids: readonly number[]): Set<number> {
+    if (!ids.length) return new Set();
+    const rows = this.db.prepare(`SELECT DISTINCT group_id AS id FROM ${LINKS} WHERE judgement_id IN (${marks(ids)}) AND group_id IS NOT NULL`)
+      .all(...ids) as { id: number }[];
+    return new Set(rows.map((r) => r.id));
+  }
+
   /**
    * The groups of the problem that a call saw: those of its judgements, and each group that the uses of these groups have
    * now, since a new judging can put them into other groups.
