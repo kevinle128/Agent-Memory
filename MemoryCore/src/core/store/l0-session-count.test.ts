@@ -229,6 +229,30 @@ describe("SQLite session count", () => {
     }
   });
 
+  it("keeps the timestamp range search for a limited count without a person", async () => {
+    const { store, dir } = storeInTempDir();
+    try {
+      await store.init();
+      const db = store.getRawDb();
+      expect(store.insertL0Batch(Array.from({ length: 100 }, (_, i) =>
+        row(`message-${i}`, { userId: `usr-${i % 10}`, timestamp: since + i }),
+      ))).toBe(100);
+      const capture = captureReads(store);
+      expect(store.countL0Exact({ timeStartMs: since, timeEndMs: until }, 1)).toBe(1);
+      expect(store.countL0Exact({ timeStartMs: until + 1, timeEndMs: until + 2 }, 1)).toBe(0);
+      capture.restore();
+      expect(capture.statements.size).toBe(1);
+      const [sql] = capture.statements;
+      for (const analyze of [false, true]) {
+        if (analyze) db.exec("ANALYZE");
+        expect(explain(db, sql)).toContain("SEARCH l0_conversations USING COVERING INDEX idx_l0_timestamp (timestamp>? AND timestamp<?)");
+      }
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("keeps the session question index away from other L0 reads", async () => {
     const { store, dir } = storeInTempDir(2);
     const capture = captureReads(store);
@@ -280,7 +304,8 @@ describe("SQLite session count", () => {
         expect(store.listSessionHistory({ teamId: scope.teamId, ...fields, limit: 100, offset: 0 }).length).toBeGreaterThan(0);
       }
       for (const fields of combinations(isolation)) {
-        expect(store.searchL0Fts("hello", 10, fields).length).toBeGreaterThan(0);
+        // Node builds without FTS5 return no keyword results; the other plan checks still run.
+        if (store.isFtsAvailable()) expect(store.searchL0Fts("hello", 10, fields).length).toBeGreaterThan(0);
         expect(store.searchL0Vector(vector, 10, undefined, fields)).toHaveLength(1);
       }
       for (const cursor of [undefined, since]) {
