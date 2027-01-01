@@ -230,12 +230,10 @@ export interface Judgement {
 const RETRY_BACKOFF_MS = 2 * 60_000;
 const USE_ROW = `id, team_id AS teamId, user_id AS userId, session_id AS sessionId, device_id AS deviceId, stream_id AS streamId,
   turn_id AS turnId, item_key AS itemKey, task_id AS taskId, digest, tries, reason, fault_at AS faultAt`;
-/**
- * A row that a call holds is not due: `asked_at` is set before the call and cleared after it. A task that is not finished is
- * not judged.
- */
-const DUE = `status = 'waiting' AND replaced_at IS NULL AND asked_at IS NULL AND next_at <= ?
-  AND NOT EXISTS (SELECT 1 FROM skill_suggestion_tasks t WHERE t.task_id = ${TABLE}.task_id AND t.status <> 'done')`;
+/** The judge can take a use of this row, now or later: a task that is not finished is not judged. */
+export const taskFinished = (row: string) => `NOT EXISTS (SELECT 1 FROM skill_suggestion_tasks t WHERE t.task_id = ${row}.task_id AND t.status <> 'done')`;
+/** A row that a call holds is not due: `asked_at` is set before the call and cleared after it. */
+const DUE = `status = 'waiting' AND replaced_at IS NULL AND asked_at IS NULL AND next_at <= ? AND ${taskFinished(TABLE)}`;
 /** Only a row that still waits takes a change: a new split can replace it at any time. */
 const WAITS = "id = ? AND status = 'waiting' AND replaced_at IS NULL";
 

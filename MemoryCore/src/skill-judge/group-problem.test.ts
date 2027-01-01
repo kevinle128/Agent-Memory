@@ -105,6 +105,19 @@ const judgeAgain = (h: Harness, id: unknown) => {
 };
 
 describe("the step", () => {
+  it("makes no call for a problem whose session is deleted while the worker pauses", async () => {
+    const h = grouping();
+    await h.judgeUses(["Lệnh build không còn", "Thiếu quyền ghi", "Không chạy test"]);
+    const last = (h.db().prepare("SELECT turn_id FROM skill_use_judgements ORDER BY id DESC LIMIT 1").get() as { turn_id: string }).turn_id;
+    const turns = h.store.turnsOf("user-a", 1, 0, { turnId: last });
+    h.g.answer = (r) => {
+      setImmediate(() => turns.forEach((turn) => h.store.deleteTurn(turn)));
+      return reply(r, '{"same": "new"}');
+    };
+    await h.pass();
+    expect(h.asked()).toHaveLength(1);
+  });
+
   it("gives the first problem of a skill its own group without a call", async () => {
     const h = grouping();
     await h.judgeUses(["Lệnh build không còn"]);

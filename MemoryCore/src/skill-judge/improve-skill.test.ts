@@ -1168,9 +1168,9 @@ describe("a suggestion that lost its proof", () => {
   });
 
   it.each([
-    ["a named use", "pending"],
+    ["a named use", "stale"],
     ["another use of the copy", "stale"],
-  ])("counts %s that the judge gave up on as the end of it only when no suggestion names it", async (who, status) => {
+  ])("does not wait for %s that the judge gave up on", async (who, status) => {
     const a = await authoring();
     const ids = await suggest(a);
     const other = who === "a named use" ? undefined : await a.use({ problem: TESTS });
@@ -1256,6 +1256,7 @@ describe("a suggestion that lost its proof", () => {
     });
     await a.pass();
     expect(await a.proposals()).toMatchObject([{ status: decision === "approve" ? "approved" : "rejected", decided_by: "user-a", decision_reason: decision === "approve" ? "" : "Tôi quyết." }]);
+    expect(a.rows().filter((r) => r.reason === "withdrawn")).toEqual([]);
   });
 
   it("cannot be approved after it was withdrawn, and the answer says why", async () => {
@@ -1449,6 +1450,55 @@ describe("a suggestion that lost its proof", () => {
     for (const id of await suggest(a)) rejudge(a, id);
     await a.pass();
     expect(await statuses(a)).toEqual(["stale", "stale"]);
+  });
+
+  it.each(["withdrawn", "rejected"])("looks at the pending suggestion whatever the time of its call, after a %s one", async (first) => {
+    for (const later of [0, -60 * 60_000, 60 * 60_000]) {
+      const a = await authoring();
+      const ids = await suggest(a);
+      if (first === "rejected") await a.reject();
+      else {
+        for (const id of ids) rejudge(a, id);
+        await a.pass();
+      }
+      a.clock.now += 1;
+      const second = await suggest(a);
+      const [pending] = (await a.proposals()).filter((p) => p.status === "pending");
+      a.db().prepare("UPDATE skill_improvements SET at = (SELECT MIN(at) FROM skill_improvements WHERE uses IS NOT NULL) + ? WHERE proposal_id = ?").run(later, pending!.proposal_id);
+      // The uses of a rejected suggestion still count for its group.
+      for (const id of first === "rejected" ? [...ids, ...second] : second) rejudge(a, id);
+      await a.pass();
+      expect((await statuses(a)).sort(), `second call ${later} ms later`).toEqual([first === "rejected" ? "rejected" : "stale", "stale"].sort());
+    }
+  });
+
+  it.each([
+    ["during the read", "pending"],
+    ["before the read", "pending"],
+    ["never", "stale"],
+  ])("gives the session of a named use its vote when it is deleted %s", async (when, status) => {
+    const a = await authoring();
+    const ids = await suggest(a);
+    rejudge(a, ids[0]!);
+    waitsIn(a, ids[1]!, "ongoing");
+    rejudge(a, ids[2]!, { problem: BUILD });
+    // The read of the loads lets other work run after each 100 of them.
+    const columns = "device_id, stream_id, turn_id, call_id, how, skill_name, skill_path, partial, edited, sha256, loaded_at";
+    const copy = a.db().prepare(`INSERT INTO device_capture_skill_loads (${columns}, item_key) SELECT ${columns}, item_key || '-' || ? FROM device_capture_skill_loads WHERE turn_id = 't-3' LIMIT 1`);
+    for (let i = 0; i < 100; i++) copy.run(i);
+    const turns = await a.store.sessionTurns("user-a", "sess-ag1", 0, Number.MAX_SAFE_INTEGER);
+    const remove = () => turns.forEach((turn) => a.store.deleteTurn(turn));
+    if (when === "before the read") remove();
+    if (when === "during the read") {
+      const load = a.store.skillLoadsByName.bind(a.store);
+      vi.spyOn(a.store, "skillLoadsByName").mockImplementationOnce((...args) => {
+        const loads = load(...args);
+        setImmediate(remove);
+        return loads;
+      });
+    }
+    await a.pass();
+    expect(await statuses(a)).toEqual([status]);
   });
 
   it("does not wait for a link that the grouping gave up on", async () => {
@@ -1743,5 +1793,287 @@ describe("after a rejection", () => {
     await a.pass();
     await a.sessions(1, { problem: LINT, group: 3 });
     expect(a.calls()).toHaveLength(2);
+  });
+});
+
+const taskIs = (a: Authoring, id: number, status: string) =>
+  void a.db().prepare("UPDATE skill_suggestion_tasks SET status = ? WHERE task_id = (SELECT task_id FROM skill_use_judgements WHERE id = ?)").run(status, id);
+const waitsIn = (a: Authoring, id: number, task: string) => {
+  const next = rejudge(a, id, { status: "waiting" });
+  taskIs(a, next, task);
+  return next;
+};
+const tenPasses = async (a: Authoring) => {
+  for (let i = 0; i < 10; i++) await a.pass();
+};
+const AGAIN = "and now ship the list to the team";
+
+describe("a use that waits for a task that is not finished", () => {
+  async function oneOpen() {
+    const a = await authoring();
+    const ids = await suggest(a);
+    const other = await a.use({ problem: TESTS });
+    for (const id of ids) rejudge(a, id);
+    a.db().prepare("UPDATE skill_use_judgements SET status = 'waiting' WHERE id = ?").run(other);
+    return { a, other };
+  }
+
+  it.each([
+    ["is not finished", "stale"],
+    ["is done", "pending"],
+    ["has no row", "pending"],
+  ])("holds the withdrawal only when the judge can take it: the task %s", async (task, status) => {
+    const { a, other } = await oneOpen();
+    if (task === "has no row") a.db().prepare("DELETE FROM skill_suggestion_tasks").run();
+    else taskIs(a, other, task === "is done" ? "done" : "ongoing");
+    await a.pass();
+    expect(await statuses(a)).toEqual([status]);
+    if (status === "stale") return;
+    a.db().prepare("UPDATE skill_use_judgements SET status = 'judged', follow = 'full', problem_step = NULL, problem_text = NULL, judged_at = ? WHERE id = ?").run(a.clock.now, other);
+    await a.pass();
+    expect(await statuses(a)).toEqual(["stale"]);
+  });
+
+  it.each([
+    ["waits for a later time", "next_at"],
+    ["is in a call", "asked_at"],
+  ])("holds the withdrawal while a use with a finished task %s", async (_what, column) => {
+    const { a, other } = await oneOpen();
+    a.db().prepare(`UPDATE skill_use_judgements SET ${column} = ? WHERE id = ?`).run(a.clock.now + 24 * 60 * 60_000, other);
+    await a.pass();
+    expect(await statuses(a)).toEqual(["pending"]);
+  });
+
+  it("holds the withdrawal when the task is finished during the read", async () => {
+    const { a, other } = await oneOpen();
+    taskIs(a, other, "ongoing");
+    // The version of a load is asked after its judgement was read.
+    vi.spyOn(a.versions, "get").mockImplementation((session) => {
+      if (session === "sess-ag4") taskIs(a, other, "done");
+      return undefined;
+    });
+    await a.pass();
+    expect(await statuses(a)).toEqual(["pending"]);
+  });
+
+  it.each([
+    ["is withdrawn when the two others are fine", [{}, {}], "stale"],
+    ["stays when the two others are broken", [{ problem: BUILD }, { problem: BUILD }], "pending"],
+  ] as const)("gives the session of a named use that waits its vote: it %s", async (_what, again, status) => {
+    const a = await authoring();
+    const ids = await suggest(a);
+    waitsIn(a, ids[0]!, "ongoing");
+    rejudge(a, ids[1]!, again[0]);
+    rejudge(a, ids[2]!, again[1]);
+    await a.pass();
+    expect(await statuses(a)).toEqual([status]);
+  });
+
+  it("gives two named uses of one session one vote", async () => {
+    const a = await authoring();
+    const ids: number[] = [];
+    for (let i = 0; i < 3; i++) ids.push(await a.use({ problem: BUILD }));
+    ids.push(await a.use({ problem: BUILD, session: 1, question: AGAIN }));
+    await a.pass();
+    waitsIn(a, ids[0]!, "ongoing");
+    waitsIn(a, ids[3]!, "ongoing");
+    rejudge(a, ids[1]!, { problem: BUILD });
+    rejudge(a, ids[2]!);
+    await a.pass();
+    expect(await statuses(a)).toEqual(["stale"]);
+  });
+});
+
+describe("a named use that the judge gave up on", () => {
+  it.each([
+    ["is withdrawn with one such use and two fine ones", 1, [{}, {}], "stale"],
+    ["stays with two such uses and one broken one", 2, [{ problem: BUILD }], "pending"],
+  ] as const)("keeps the vote of its session: the suggestion %s", async (_what, stopped, again, status) => {
+    const a = await authoring();
+    const ids = await suggest(a);
+    const next = ids.map((id, i) => rejudge(a, id, i < stopped ? {} : again[i - stopped]));
+    for (const id of next.slice(0, stopped)) a.db().prepare("UPDATE skill_use_judgements SET status = 'stopped', follow = NULL WHERE id = ?").run(id);
+    await a.pass();
+    expect(await statuses(a)).toEqual([status]);
+  });
+});
+
+describe("after a withdrawal", () => {
+  const WHY = "Lệnh mới không đúng.";
+  const REASON_LINE = `Reason of the rejection of the earlier suggestion: ${WHY}`;
+  const notes = (user: string) => user.match(/^Note: note \d+$/gm)!.sort();
+
+  async function withdrawn() {
+    const a = await authoring();
+    const ids = await suggest(a);
+    const next = [rejudge(a, ids[0]!), rejudge(a, ids[1]!, { problem: BUILD }), rejudge(a, ids[2]!, { problem: BUILD })];
+    await a.pass();
+    expect(await statuses(a)).toEqual(["stale"]);
+    return { a, ids: next };
+  }
+
+  it("counts the uses that only the withdrawn call saw, once the old session shows the problem again", async () => {
+    const { a } = await withdrawn();
+    await a.sessions(1, { problem: BUILD, session: 1, question: AGAIN });
+    expect(a.calls()).toHaveLength(2);
+    expect(notes(a.calls()[1]!.user)).toEqual(["Note: note 2", "Note: note 3", "Note: note 4"]);
+  });
+
+  it("does not call for 2 sessions, and calls with the third one", async () => {
+    const { a } = await withdrawn();
+    await tenPasses(a);
+    expect(a.calls()).toHaveLength(1);
+    await a.sessions(1);
+    expect(a.calls()).toHaveLength(2);
+  });
+
+  it("holds the uses of both withdrawn calls in a third call, and keeps them seen after its answer \"none\"", async () => {
+    const { a, ids } = await withdrawn();
+    const more = [await a.use({ problem: BUILD }), await a.use({ problem: BUILD })];
+    await a.pass();
+    expect(a.calls()).toHaveLength(2);
+    rejudge(a, ids[1]!);
+    rejudge(a, more[0]!);
+    await a.pass();
+    expect(await statuses(a)).toEqual(["stale", "stale"]);
+    a.source.answering = (r) => reply(r, r.test ? "OK" : none);
+    await a.sessions(1);
+    expect(a.calls()).toHaveLength(3);
+    expect(notes(a.calls()[2]!.user)).toEqual(["Note: note 3", "Note: note 5", "Note: note 6"]);
+    rejudge(a, ids[2]!, { problem: BUILD });
+    await tenPasses(a);
+    expect(a.calls()).toHaveLength(3);
+  });
+
+  async function notNamed() {
+    const a = await authoring();
+    const others = (user: string) => user.split(/^(?=U\d+:$)/m).filter((b) => /^U\d+:/.test(b) && !/^Note: note 4$/m.test(b)).map((b) => b.match(/^U\d+/)![0]);
+    a.source.answering = (r) => reply(r, r.test ? "OK" : change(others(r.user)));
+    const ids: number[] = [];
+    for (let i = 0; i < 3; i++) ids.push(await a.use({ problem: BUILD }));
+    ids.push(await a.use({ problem: BUILD, corrected: true }));
+    await a.pass();
+    expect(await statuses(a)).toEqual(["pending"]);
+    return { a, ids };
+  }
+
+  it("starts nothing alone for a correction that a withdrawn call saw", async () => {
+    const { a, ids } = await notNamed();
+    for (const id of ids.slice(0, 3)) rejudge(a, id);
+    await a.pass();
+    expect(await statuses(a)).toEqual(["stale"]);
+    await a.pass();
+    expect(a.calls()).toHaveLength(1);
+    rejudge(a, ids[3]!, { problem: BUILD, corrected: true });
+    await a.pass();
+    expect(a.calls()).toHaveLength(1);
+    await a.sessions(1, { problem: BUILD, corrected: true });
+    expect(a.calls()).toHaveLength(2);
+  });
+
+  it("lets a seen correction start one call when the judgement that the call saw is not kept", async () => {
+    const { a, ids } = await notNamed();
+    a.db().prepare("UPDATE skill_use_judgements SET prompt_version = 'f308cea25b05' WHERE id = ?").run(ids[3]!);
+    a.db().prepare("UPDATE skill_use_judgements SET prompt_version = 'f6e5d4c3b2a1' WHERE id = ?").run(rejudge(a, ids[3]!, { problem: BUILD, corrected: true }));
+    for (const id of ids.slice(0, 3)) rejudge(a, id);
+    a.source.answering = (r) => reply(r, r.test ? "OK" : none);
+    await a.pass();
+    await tenPasses(a);
+    expect(a.calls()).toHaveLength(2);
+  });
+
+  it("needs only the third of the 3 new sessions of a rejection that a withdrawn call saw", async () => {
+    const a = await authoring();
+    const first = await suggest(a);
+    await a.reject(WHY);
+    a.clock.now += 1;
+    const ids = await suggest(a);
+    expect(a.calls()).toHaveLength(2);
+    for (const id of [...first, ...ids]) rejudge(a, id);
+    await a.pass();
+    expect(await statuses(a)).toContain("stale");
+    a.clock.now += 1;
+    const live = () => a.db().prepare("SELECT MAX(id) AS id FROM skill_use_judgements").get() as { id: number };
+    const again = (id: number) => {
+      const old = a.db().prepare("SELECT id FROM skill_use_judgements WHERE turn_id = (SELECT turn_id FROM skill_use_judgements WHERE id = ?) AND replaced_at IS NULL").get(id) as { id: number };
+      rejudge(a, old.id, { problem: BUILD });
+      return live().id;
+    };
+    again(ids[0]!);
+    again(ids[1]!);
+    await a.pass();
+    expect(a.calls()).toHaveLength(2);
+    again(ids[2]!);
+    await a.pass();
+    expect(a.calls()).toHaveLength(3);
+    expect(a.calls()[2]!.user).toContain(REASON_LINE);
+  });
+
+  it.each([0, 101])("holds a rejection of the withdrawn suggestion, also behind %i rejected proposals that were made later", async (later) => {
+    const a = await authoring();
+    const ids = await suggest(a);
+    const next = ids.map((id) => rejudge(a, id));
+    await a.pass();
+    const [gone] = await a.proposals();
+    expect(gone!.status).toBe("stale");
+    await a.skills.core.rejectProposal({ proposal_id: gone!.proposal_id, team_id: TEAM, user_id: "user-a", reason: WHY });
+    for (let i = 0; i < later; i++) await a.skills.store.insertProposal({ ...gone!, proposal_id: `later-${i}`, status: "rejected", created_at_ms: gone!.created_at_ms + 1 + i });
+    a.clock.now += 1;
+    for (const id of next) rejudge(a, id, { problem: BUILD });
+    await a.pass();
+    expect(a.calls()).toHaveLength(1);
+    await a.sessions(3);
+    expect(a.calls()).toHaveLength(2);
+    expect(a.calls()[1]!.user).toContain(REASON_LINE);
+  });
+
+  it.each([
+    ["an approval that never finished", "A duyệt."],
+    ["an approval with the words of a withdrawal that never finished", WITHDRAWN],
+    ["a new version with the same SKILL.md", undefined],
+  ])("keeps the uses of a suggestion seen when it ended by %s", async (_how, reason) => {
+    const a = await authoring();
+    const ids = await suggest(a);
+    const [waiting] = await a.proposals();
+    if (reason === undefined) await a.send(BODY, "user-a", "second note");
+    else await a.skills.store.transitionProposal(waiting!.proposal_id, ["pending"], { status: "approved", decided_at_ms: a.clock.now, decided_by: "user-a", result_version: 0, decision_reason: reason });
+    await a.pass();
+    expect(await statuses(a)).toEqual(["stale"]);
+    for (const id of ids) rejudge(a, id, { problem: BUILD });
+    await tenPasses(a);
+    expect(a.calls()).toHaveLength(1);
+  });
+});
+
+describe("what changes while the worker pauses before a row", () => {
+  it("makes no call for a row whose session is deleted", async () => {
+    const a = await authoring();
+    for (let i = 0; i < 2; i++) await a.use({ corrected: true, follow: "full" });
+    const turns = await a.store.sessionTurns("user-a", "sess-ag2", 0, Number.MAX_SAFE_INTEGER);
+    a.source.answering = (r) => {
+      if (!r.test) setImmediate(() => turns.forEach((turn) => a.store.deleteTurn(turn)));
+      return reply(r, r.test ? "OK" : none);
+    };
+    await a.pass();
+    expect(a.calls()).toHaveLength(1);
+    expect(a.rows()[1]).toMatchObject({ status: "waiting", reason: "task_changed" });
+  });
+
+  it("shows the decision of the owner to a due row at once, and to a passed-over row in the next pass", async () => {
+    const a = await authoring();
+    await suggest(a);
+    for (let i = 0; i < 3; i++) await a.use({ problem: TESTS });
+    const drop = ImproveStore.prototype.drop;
+    vi.spyOn(ImproveStore.prototype, "drop").mockImplementationOnce(function (this: ImproveStore, ...args) {
+      drop.apply(this, args);
+      setImmediate(() => void a.reject());
+    });
+    a.source.answering = (r) => reply(r, r.test ? "OK" : none);
+    await a.pass();
+    expect(a.calls()).toHaveLength(2);
+    const first = a.rows()[3]!;
+    expect(first).toMatchObject({ status: "done", reason: "open_suggestion" });
+    await a.pass();
+    expect(a.rows()[3]).not.toMatchObject({ reason: "open_suggestion" });
   });
 });

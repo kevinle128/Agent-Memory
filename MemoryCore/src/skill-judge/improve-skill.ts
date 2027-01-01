@@ -27,8 +27,8 @@ import { SkillJudgeWorker, type JudgeRuntime, type SkillJudgeOptions } from "./w
 const MAX_OUTPUT_TOKENS = 16_000;
 /** A row that waits for its load, the skill store or the switch of its team is looked at again after this long. */
 const WAIT_MS = 10 * 60_000;
-/** Versions of one skill that one read gives. */
-const VERSION_PAGE = 100;
+/** Versions or proposals of one skill that one read gives. */
+const PAGE = 100;
 /** The owner reads it in the Panel as the reason of the end of a suggestion. */
 const WITHDRAWN_REASON = "Hệ thống đã tự rút gợi ý này: sau khi chấm lại, lỗi chỉ còn ở dưới 3 phiên chat nên không đủ căn cứ để sửa skill.";
 
@@ -69,10 +69,10 @@ async function ownCopy({ core, asset }: TeamSkills, teamId: string, userId: stri
 const waits = async ({ core }: TeamSkills, teamId: string, skillId: string) =>
   (await core.listProposals({ team_id: teamId, skill_id: skillId, status: ["pending"], pagination: { limit: 1 } })).total > 0;
 
-async function allVersions({ core }: TeamSkills, teamId: string, skillId: string) {
-  const all: Skill[] = [];
+async function allPages<T>(read: (pagination: { limit: number; offset: number }) => Promise<{ items: T[]; total: number }>): Promise<T[]> {
+  const all: T[] = [];
   for (let total = 1; all.length < total; ) {
-    const page = await core.listVersions({ skill_id: skillId, team_id: teamId, pagination: { limit: VERSION_PAGE, offset: all.length } });
+    const page = await read({ limit: PAGE, offset: all.length });
     if (!page.items.length) break;
     all.push(...page.items);
     total = page.total;
@@ -80,22 +80,30 @@ async function allVersions({ core }: TeamSkills, teamId: string, skillId: string
   return all;
 }
 
+const allVersions = ({ core }: TeamSkills, teamId: string, skillId: string) =>
+  allPages((pagination) => core.listVersions({ skill_id: skillId, team_id: teamId, pagination }));
+
 /**
- * Looks at the waiting suggestions and at the rows that waited behind one. A suggestion is withdrawn when all that belongs
- * to its uses is judged and grouped again, and its problem is found in fewer than `START_SESSIONS` sessions.
+ * Looks at the waiting suggestions and at the rows that waited behind one. A suggestion is withdrawn when its problem is
+ * found in fewer than `START_SESSIONS` sessions, and nothing that the judge or the grouping can still do is open.
  */
 function lookAgain(deps: SkillImproveDeps): (current: () => boolean) => Promise<void> {
   const { capture, now } = deps;
   /** Suggestions that keep their proof are not read in full again before this time: the read goes over all loads of a skill. */
   const readAgainAt = new Map<string, number>();
 
-  async function withdraw(rows: ImproveStore, suggestion: MadeSuggestion, current: () => boolean): Promise<void> {
-    const { skillId, proposalId, named, teamId, userId } = suggestion;
+  async function withdraw(rows: ImproveStore, made: MadeSuggestion[], current: () => boolean): Promise<void> {
     // By key only, for each pass: without a use that was judged again the proof stands.
-    if (!rows.replacedAny(named)) return;
+    const judgedAgain = made.filter((m) => rows.replacedAny(m.named));
+    if (!judgedAgain.length) return;
+    const { skillId, teamId } = judgedAgain[0]!;
     const skills = await deps.skills(teamId);
-    const pending = (await skills.core.listProposals({ team_id: teamId, skill_id: skillId, status: ["pending"] })).items.find((p) => p.proposal_id === proposalId);
-    if (!pending || rows.correctedAny(named)) return;
+    const { items } = await skills.core.listProposals({ team_id: teamId, skill_id: skillId, status: ["pending"] });
+    const pending = items.find((p) => judgedAgain.some((m) => m.proposalId === p.proposal_id));
+    const suggestion = judgedAgain.find((m) => m.proposalId === pending?.proposal_id);
+    if (!pending || !suggestion) return;
+    const { proposalId, named, userId } = suggestion;
+    if (rows.correctedAny(named)) return;
     if (!(await deps.team(teamId, userId)).on) return;
     const head = await ownCopy(skills, teamId, userId, skillId);
     // Another end than this one takes a suggestion of an old version.
@@ -106,25 +114,27 @@ function lookAgain(deps: SkillImproveDeps): (current: () => boolean) => Promise<
     const uses = (await usesByPerson({ capture, resolve: skills.resolve }, teamId, head.name, { kind: "core", skill_id: skillId }, userId)).filter((u) => u.version === version);
     const keep = () => void readAgainAt.set(proposalId, now() + WAIT_MS);
     const byLoad = new Map(uses.map((u) => [loadId({ ...u.stored.turn, itemKey: u.stored.load.itemKey }), u]));
-    /** The named uses as they are judged now, and the sessions of those that cannot be read any more: these keep their vote. */
-    const again: SkillUse[] = [];
-    const gone = new Set<string>();
+    /** The sessions of the named uses that have no new answer: these keep their vote. */
+    const votes = new Set<string>();
     for (const load of rows.loadsOf(named)) {
       const use = byLoad.get(loadId(load));
-      if (use) again.push(use);
-      else if (!capture.skillLoadsOfSession(userId, teamId, load.sessionId, [load]).some((l) => loadId({ ...l.turn, itemKey: l.load.itemKey }) === loadId(load))) gone.add(load.sessionId);
+      // Asked also for a use of the list: its session can be deleted while the list is read. Without an answer is not lost
+      // proof either: the judge gave up, or the task is not finished.
+      if ((use && use.status !== "judged") || !capture.skillLoadsOfSession(userId, teamId, load.sessionId, [load]).some((l) => loadId({ ...l.turn, itemKey: l.load.itemKey }) === loadId(load))) votes.add(load.sessionId);
     }
-    // A use that waits can turn out to have this problem.
-    if (uses.some((u) => u.status === "waiting") || again.some((u) => u.status === "stopped") || rows.ungrouped(uses.map((u) => u.id))) return keep();
-    const sessionsOf = (groupId: number) => new Set([...gone, ...uses.filter((u) => u.status === "judged" && u.groupId === groupId).map((u) => u.sessionId)]).size;
+    // A use that the judge can still take can turn out to have this problem. The state of its task is in no stamp, so it is
+    // read here, after the last wait.
+    if (rows.judgeable(uses.filter((u) => u.status === "waiting").map((u) => u.id)) || rows.ungrouped(uses.map((u) => u.id))) return keep();
+    const sessionsOf = (groupId: number) => new Set([...votes, ...uses.filter((u) => u.status === "judged" && u.groupId === groupId).map((u) => u.sessionId)]).size;
     // From the judgements, not from the uses that can be read: the group of a deleted one counts too. The groups that the named
     // uses had count as well: other sessions can still show the problem when every named use lost it.
     const groups = new Set([...rows.groupsOf(named), ...rows.liveUses(named).flatMap((u) => u.groupId ?? [])]);
-    const stands = gone.size >= START_SESSIONS || [...groups].some((g) => sessionsOf(g) >= START_SESSIONS);
+    const stands = votes.size >= START_SESSIONS || [...groups].some((g) => sessionsOf(g) >= START_SESSIONS);
     if (stands) return keep();
     // A judgement came in during the read: the next pass counts again. Nothing is awaited from here to the UPDATE.
     if (!current() || rows.ownerStamp(teamId, userId) !== stamp) return;
-    await skills.core.withdrawProposal(proposalId, WITHDRAWN_REASON);
+    // Null: somebody decided before, and the uses of that call stay seen.
+    if ((await skills.core.withdrawProposal(proposalId, WITHDRAWN_REASON)) && current()) rows.markWithdrawn(skillId, proposalId);
   }
 
   return async (current) => {
@@ -138,7 +148,7 @@ function lookAgain(deps: SkillImproveDeps): (current: () => boolean) => Promise<
         deps.log.warn(`skill-author: a suggestion cannot be looked at team=${teamId}: ${failureReason(e)}`);
       }
     };
-    for (const suggestion of rows.suggestions()) await guarded(suggestion.teamId, () => withdraw(rows, suggestion, current));
+    for (const made of rows.suggestions()) await guarded(made[0]!.teamId, () => withdraw(rows, made, current));
 
     /** True while the copy of a row has a suggestion, by copy. */
     const waiting = new Map<string, boolean>();
@@ -223,7 +233,8 @@ export function improveSkill(deps: SkillImproveDeps): (row: ImproveRow, runtime:
     const onText = (await usesByPerson({ capture, resolve: skills.resolve }, row.teamId, name, found.skill, row.userId)).filter((u) => u.version === version);
     const mine = onText.filter((u) => u.status === "judged");
     const ids = mine.map((u) => u.id);
-    const { items: decided } = await skills.core.listProposals({ team_id: row.teamId, skill_id: skillId, status: ["rejected"], pagination: { limit: 100 } });
+    // All of them: they come in the order in which they were made, and an old one can be rejected late.
+    const decided = await allPages((pagination) => skills.core.listProposals({ team_id: row.teamId, skill_id: skillId, status: ["rejected"], pagination }));
     const calls = rows.callsOf(skillId, row.id);
     // A call was on this text when the version that it was made on has this text. A version can be cleaned up, so a use of the
     // call on this text shows it too: every use, also one that the judge has again.
@@ -246,9 +257,15 @@ export function improveSkill(deps: SkillImproveDeps): (row: ImproveRow, runtime:
     const rejected = rejections[0];
     const since = rejected?.at ?? 0;
     const isOf = (groupId: number | null, problem: Set<number> | undefined) => !problem || (groupId !== null && problem.has(groupId));
-    const seen = rows.sameUses(ids, calls.flatMap((c) => c.uses.seen));
+    // The uses that only a withdrawn suggestion rests on count again. Once the owner rejected it, it is a rejected one.
+    const rejectedIds = new Set(decided.map((p) => p.proposal_id));
+    const holds = (c: (typeof calls)[number]) => c.reason !== "withdrawn" || rejectedIds.has(c.proposalId!);
+    const seenBy = (of: typeof calls) => rows.sameUses(ids, of.flatMap((c) => c.uses.seen));
+    const holding = calls.filter(holds);
+    const seen = seenBy(holding);
+    const everSeen = new Set([...seen, ...seenBy(calls.filter((c) => !holds(c)))]);
     /** The sessions that a call on this text saw, with each judgement of the call. */
-    const called = new Set(ofText.flatMap((c) => c.uses.seen).flatMap((id) => seenLoads.get(id)?.sessionId ?? []));
+    const called = new Set(ofText.filter(holds).flatMap((c) => c.uses.seen).flatMap((id) => seenLoads.get(id)?.sessionId ?? []));
     // A rejected problem counts only new judgements of sessions that no call saw, for as long as the text is this one.
     // Another problem counts its earlier uses too.
     const bad = mine.filter((u) => (u.problemText !== null || u.correction !== null) && !seen.has(u.id)
@@ -267,7 +284,8 @@ export function improveSkill(deps: SkillImproveDeps): (row: ImproveRow, runtime:
     const allowed = new Set(bad.map((u) => u.id));
     const chosen = countProblems(mine, (u) => allowed.has(u.id) && (u.problemText !== null || corrected(u)))
       .map((p) => ({ ...p, of: p.of!, corrected: p.of!.some(corrected) }))
-      .filter((p) => p.sessions >= START_SESSIONS || (p.corrected && alone(p.groupId)))
+      // A correction that any call saw starts nothing alone: else it is paid again without a new session.
+      .filter((p) => p.sessions >= START_SESSIONS || (p.of.some((u) => corrected(u) && !everSeen.has(u.id)) && alone(p.groupId)))
       // The highest rate first; a correction goes first at the same rate, then the newest use.
       .sort((a, b) => b.rate - a.rate || Number(b.corrected) - Number(a.corrected) || Math.max(...b.of.map((u) => u.judgedAt)) - Math.max(...a.of.map((u) => u.judgedAt)))[0];
     if (!chosen) return { end: "not_yet" } as Ended;

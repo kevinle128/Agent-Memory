@@ -6,6 +6,7 @@
 
 import type { DeviceCaptureStore } from "../device-capture/store.js";
 import { failureReason, pause } from "../skill-suggestions/model.js";
+import { nextPass } from "../skill-suggestions/next-pass.js";
 import { SkillSuggestionStore } from "../skill-suggestions/store.js";
 import type { SubscriptionFetch } from "../subscription-pool/providers/types.js";
 import { faultClass, stopReason } from "./judge.js";
@@ -102,6 +103,10 @@ export class SkillJudgeWorker<Row = UseRow> {
       const unread = new Set<string>();
       // The switch and the models are read again before each use: either can change while a call runs.
       while (!this.stopped) {
+        // A row can end without any wait, so other work gets its turn here. Nothing that was read before is used after it.
+        await nextPass();
+        // Before the next read: a stop can close the database.
+        if (this.stopped) break;
         const next = await this.next(unread);
         if (!next || this.stopped) break;
         await this.o.judge(next.use, next.runtime, () => !this.stopped);
