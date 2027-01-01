@@ -50,4 +50,35 @@ describe("the start with sessions in the object store", () => {
     setStore(true);
     await expect(gatewayOf().start()).resolves.toBeUndefined();
   });
+
+  it("is refused without the values of the store while the text of a chat that went on is not back", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "session-archive-start-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    stubGatewayEnv(dir);
+    for (const name of ["CAPTURE_SESSIONS_FILE", "CAPTURE_CONVERSATIONS", "CAPTURE_CONVERSATION_EXPORT", "CAPTURE_SESSION_ARCHIVE"]) vi.stubEnv(name, "on");
+    setStore(true);
+    const gatewayOf = () => {
+      const gateway = newGateway(dir);
+      cleanups.push(() => gateway.stop());
+      return gateway;
+    };
+    const first = gatewayOf();
+    await first.start();
+    await first.stop();
+
+    // A chat ended the schedule of the object, and Core stopped before the text came back: no row of the object is left.
+    const file = (readdirSync(dir, { recursive: true }) as string[]).find((f) => path.basename(f) === "sessions.db")!;
+    const db = new DatabaseSync(path.join(dir, file));
+    db.exec(`INSERT INTO device_capture_conversations (id, user_id, team_id, tool, session_id, subagent_id, started_at, current_cursor, langfuse_cursor, delete_day)
+      VALUES (1, 'user', '', 'tool', 'session', '', 1, 3, 3, 20990101)`);
+    db.close();
+
+    vi.stubEnv("CAPTURE_SESSION_ARCHIVE", "");
+    setStore(false);
+    const refused = gatewayOf();
+    await expect(refused.start()).rejects.toThrow("CAPTURE_ARCHIVE_ENDPOINT");
+    await refused.stop();
+    setStore(true);
+    await expect(gatewayOf().start()).resolves.toBeUndefined();
+  });
 });

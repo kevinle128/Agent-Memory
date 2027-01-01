@@ -3258,9 +3258,14 @@ export class DeviceCaptureStore {
     });
   }
 
-  /** True when a session has its text in the object store: Core then needs the store to start. */
+  /**
+   * True when a session has its text in the object store, or its text left Core without a row of its object: a chat ended
+   * its schedule and the text is not back yet. Core then needs the store to start.
+   */
   hasArchivedSessions(): boolean {
-    return this.archiveFiles.some((f) => this.db.prepare(`SELECT 1 FROM ${f}.device_capture_archived LIMIT 1`).get() !== undefined);
+    return this.archiveFiles.some((f) => this.db.prepare(`SELECT 1 FROM ${f}.device_capture_archived LIMIT 1`).get() !== undefined
+      || this.db.prepare(`SELECT 1 FROM ${f}.device_capture_conversations c WHERE c.langfuse_cursor > 0
+        AND NOT EXISTS (SELECT 1 FROM ${f}.device_capture_conversation_pieces WHERE conversation = c.id) LIMIT 1`).get() !== undefined);
   }
 
   conversationPlace(id: number): ConversationPlace {
