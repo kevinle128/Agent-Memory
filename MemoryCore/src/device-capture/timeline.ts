@@ -168,9 +168,9 @@ export function claudeCall(req: HttpMessage, injected: string | null) {
   return { agent: "", main: { all, slice, results, user, internal: !user && results.length === 0 && !requestClass } };
 }
 
-function claudeExchange(c: Collector, group: CaptureRow[], ctx: TimelineContext): void {
+async function claudeExchange(c: Collector, group: CaptureRow[], ctx: TimelineContext): Promise<void> {
   const reqRow = lastOf(group, "req");
-  const req = readHttp(bytes(reqRow));
+  const req = await readHttp(bytes(reqRow));
   if (!reqRow || !req) return;
   // A subagent's own requests are left out; its call and result in the main loop stay.
   const call = claudeCall(req, ctx.injected)?.main;
@@ -187,7 +187,7 @@ function claudeExchange(c: Collector, group: CaptureRow[], ctx: TimelineContext)
   for (const r of results) c.result(str(r.tool_use_id), textOf(r.content), r.is_error === true);
 
   const resRow = lastOf(group, "res");
-  const res = readHttp(bytes(resRow));
+  const res = await readHttp(bytes(resRow));
   if (!resRow || !res) return;
   const status = statusOf(res);
   const text = res.body.toString("utf8");
@@ -344,16 +344,16 @@ async function codexSocket(c: Collector, group: CaptureRow[], ctx: TimelineConte
   if (current.length > 0) flush();
 }
 
-function codexHttp(c: Collector, group: CaptureRow[], ctx: TimelineContext): void {
+async function codexHttp(c: Collector, group: CaptureRow[], ctx: TimelineContext): Promise<void> {
   const reqRow = lastOf(group, "req");
-  const req = readHttp(bytes(reqRow));
+  const req = await readHttp(bytes(reqRow));
   if (!reqRow || !req || !/^POST /.test(req.start) || pathOf(req) !== "/backend-api/codex/responses") return;
   const body = jsonOf(req);
   if (!body) throw new Error("unreadable request body");
   if (!Array.isArray(body.input) || codexAuxiliary(req.headers, body)) return;
   codexInput(c, body.input, reqRow.seq, reqRow.t, ctx);
   const resRow = lastOf(group, "res");
-  const res = readHttp(bytes(resRow));
+  const res = await readHttp(bytes(resRow));
   if (!resRow || !res) return;
   if (statusOf(res) >= 400) return c.error(resRow.seq, resRow.t, statusOf(res), res.body.toString("utf8"));
   codexOutput(c, sseEvents(res.body.toString("utf8")), resRow.seq, resRow.t);
@@ -377,12 +377,12 @@ async function agyRequests(groups: CaptureRow[][], unreadable: (group: CaptureRo
   for (const [i, group] of groups.entries()) {
     if (i > 0) await pause();
     let row: CaptureRow | undefined;
-    let req: ReturnType<typeof readHttp>;
+    let req: HttpMessage | null;
     let body: Record<string, unknown> | null;
     try {
       row = lastOf(group, "req");
       const raw = bytes(row);
-      req = readHttp(raw);
+      req = await readHttp(raw);
       if (!row || !raw) continue;
       // A model request whose framing or compression cannot be read is unreadable, not skipped: its start line still names it.
       const start = req ? req.start : raw.subarray(0, Math.max(raw.indexOf("\r\n"), 0)).toString("latin1");
@@ -463,7 +463,7 @@ async function agyProducer(requests: AgyRequest[], history: Record<string, unkno
     const resRow = lastOf(r.group, "res");
     if (!resRow) continue;
     await pause();
-    const res = readHttp(bytes(resRow));
+    const res = await readHttp(bytes(resRow));
     if (res && isDeepStrictEqual(agyAnswerKey(agyReplyParts(res.body)), want)) found.push(resRow);
   }
   return found.length === 1 ? found[0] : undefined;
@@ -515,7 +515,7 @@ async function agyTurn(c: Collector, groups: CaptureRow[][], ctx: TimelineContex
   }
 
   const resRow = lastOf(best.group, "res");
-  const res = readHttp(bytes(resRow));
+  const res = await readHttp(bytes(resRow));
   if (!resRow || !res) return;
   const status = statusOf(res);
   if (status >= 400) return c.error(resRow.seq, resRow.t, status, res.body.toString("utf8"));

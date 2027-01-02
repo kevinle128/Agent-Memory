@@ -2618,8 +2618,9 @@ export class DeviceCaptureStore {
 
   /**
    * The turn's items replace any earlier ones, in one transaction; `previous` rewrites the items of the turn before it. The turn
-   * stays pending when a late reply reopened it since `t` was read: the next drain builds it again from all its rows. Other work
-   * runs while the items are built, so a turn can be deleted meanwhile: nothing is stored for a turn that is gone.
+   * stays pending when a late reply or late rows reopened it since `t` was read: the next drain builds it again from all its rows,
+   * and `previous` is left to that build. Other work runs while the items are built, so a turn can be deleted meanwhile: nothing
+   * is stored for a turn that is gone.
    * The skill loads of each turn replace its earlier ones too. Returns why they could not be stored; the items are stored then.
    */
   setTimeline(t: TurnRecord, items: TimelineItem[], previous?: { turn: TurnRecord; items: TimelineItem[]; loads?: SkillLoad[] }, loads: SkillLoad[] = []): string | undefined {
@@ -2632,10 +2633,12 @@ export class DeviceCaptureStore {
       if (!this.hasTurn(t)) return undefined;
       if (previous) this.move(previous.turn);
       this.replaceItems(t, items);
-      const keptPrevious = previous && this.hasTurn(previous.turn);
+      const done = this.db.prepare(`UPDATE device_capture_turns SET timeline_done = 1 WHERE ${TURN} AND rev = ?`).run(t.deviceId, t.streamId, t.turnId, rev);
+      // A turn that was reopened was built without some of its rows. A call that such a build filled in the turn before would
+      // keep that result, because no later build fills a call that has one.
+      const keptPrevious = previous && Number(done.changes) > 0 && this.hasTurn(previous.turn);
       if (keptPrevious) this.replaceItems(previous.turn, previous.items);
       if (this.sessions) this.sessionsTimeline?.(t, items);
-      this.db.prepare(`UPDATE device_capture_turns SET timeline_done = 1 WHERE ${TURN} AND rev = ?`).run(t.deviceId, t.streamId, t.turnId, rev);
       if (writes.length === 0) return undefined;
       this.db.exec("SAVEPOINT skill_loads");
       let failure: string | undefined;

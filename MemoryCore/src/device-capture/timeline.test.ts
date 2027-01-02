@@ -1,4 +1,4 @@
-import { gzipSync } from "node:zlib";
+import { gzipSync, zstdCompressSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import type { CaptureRow } from "./store.js";
 import { buildTimeline, fillPendingFromNextTurn, type TimelineItem, type ToolCallItem } from "./timeline.js";
@@ -307,6 +307,17 @@ describe("codex", () => {
       { seq: 2, t: T, kind: "res", ex: "h1", tool: "codex", raw: res.toString("base64") },
     ];
     expect(shape((await buildTimeline("codex", rows, ctx)).items)).toEqual(["user_message:hello over http", "assistant_message:Hi there."]);
+  });
+
+  it("the HTTP path reads a request that is packed with zstd", async () => {
+    const body = Buffer.from(JSON.stringify({ model: "gpt", input: [userItem("hello packed")] }));
+    const req = httpRequest("/backend-api/codex/responses", null, { "content-encoding": "zstd" }, zstdCompressSync(body));
+    const rows: CaptureRow[] = [
+      { seq: 1, t: T, kind: "req", ex: "z1", tool: "codex", raw: req.toString("base64") },
+      { seq: 2, t: T, kind: "res", ex: "z1", tool: "codex", raw: httpResponse(200, sse(...answerEvents("Hi there."))).toString("base64") },
+    ];
+    const out = await buildTimeline("codex", rows, ctx);
+    expect([shape(out.items), out.failed, out.unreadable]).toEqual([["user_message:hello packed", "assistant_message:Hi there."], 0, []]);
   });
 });
 

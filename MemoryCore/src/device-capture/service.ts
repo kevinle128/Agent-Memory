@@ -367,8 +367,8 @@ interface TurnRequest {
  * The call of a chat that an HTTP request holds; null when it is none, as for a title; "unknown" when nothing says for certain
  * which conversation it is of, or its body cannot be read. Such a row stays as it is.
  */
-function httpCall(turn: TurnRecord, raw: Buffer): ChatCall | null | "unknown" {
-  const req = readHttp(raw);
+async function httpCall(turn: TurnRecord, raw: Buffer): Promise<ChatCall | null | "unknown"> {
+  const req = await readHttp(raw);
   if (!req) return "unknown";
   if (turn.tool === "claude") {
     const call = claudeCall(req, turn.injected);
@@ -1454,7 +1454,7 @@ export class DeviceCaptureService {
       }
       let request: TurnRequest | undefined;
       try {
-        for await (const row of store.readRows(turn, [listed])) request = { row, call: httpCall(turn, Buffer.from(row.raw ?? "", "base64")) };
+        for await (const row of store.readRows(turn, [listed])) request = { row, call: await httpCall(turn, Buffer.from(row.raw ?? "", "base64")) };
       } catch (e) {
         unreadable(listed.seq, e);
       }
@@ -1475,7 +1475,7 @@ export class DeviceCaptureService {
         const socket: CaptureRow[] = [];
         for await (const r of store.readRows(turn, store.listRowsOfExchanges(turn, [ex], turn.endSeq))) socket.push(r);
         const upgrade = socket.find((r) => r.kind === "ws-open")?.req;
-        const headers = (upgrade ? readHttp(Buffer.from(upgrade, "base64"))?.headers : undefined) ?? {};
+        const headers = (upgrade ? (await readHttp(Buffer.from(upgrade, "base64")))?.headers : undefined) ?? {};
         const at = new Map(socket.map((r) => [r.seq, r]));
         const answers = new Map<string, Answer>();
         let items: Buffer[] = [];
