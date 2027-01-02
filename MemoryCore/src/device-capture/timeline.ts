@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { agyUserMessage, codexUserMessage, extractContentText, extractCurrentTurnUserMessage, isAgySystemNotice } from "./l0-extract.js";
 import { groupByExchange } from "./langfuse-trace.js";
-import { asArray, asRecord, codexAuxiliary, jsonOf, parseJson, pathOf, readHttp, sseEvents, str, wsMessagesRaw, type HttpMessage } from "./parse.js";
+import { asArray, asRecord, codexAuxiliary, jsonOf, parseJson, pathOf, readHead, readHttp, sseEvents, str, wsMessagesRaw, type HttpMessage } from "./parse.js";
 import { findSkillLoads, skillBodyParts, type SkillBodyPart, type SkillLoad } from "./skill-loads.js";
 import type { CaptureRow } from "./store.js";
 
@@ -85,20 +85,14 @@ export const isCompressedFrame = (r: CaptureRow): boolean => !!r.raw && ((Buffer
 
 /** One exchange of a large turn can take long to parse: a pause before the next one lets other work of the process run. */
 const pause = () => new Promise<void>((r) => setImmediate(r));
-/**
- * The start line and headers of a raw request that `readHttp` could not read, with no body: they stay readable when the body
- * does not, so the rules on headers can still leave the request out. A head that is not whole gives its whole lines only.
- */
-const headOf = (raw: Buffer): HttpMessage => {
-  const end = raw.indexOf("\r\n\r\n");
-  const lines = raw.subarray(0, end < 0 ? Math.max(raw.lastIndexOf("\r\n"), 0) : end).toString("latin1").split("\r\n");
-  const headers: Record<string, string> = {};
-  for (const line of lines.slice(1)) {
-    const i = line.indexOf(":");
-    if (i > 0) headers[line.slice(0, i).trim().toLowerCase()] = line.slice(i + 1).trim();
-  }
-  return { start: lines[0] ?? "", headers, body: Buffer.alloc(0) };
-};
+
+/** As `readHttp`, but a request with only an unreadable body comes with an empty one: its head still says what call it is. */
+async function readRequest(raw: Buffer | undefined): Promise<HttpMessage | null> {
+  const req = await readHttp(raw);
+  if (req || !raw) return req;
+  const head = readHead(raw);
+  return head && { ...head, body: Buffer.alloc(0) };
+}
 
 class Collector {
   readonly items: TimelineItem[] = [];
@@ -184,18 +178,8 @@ export function claudeCall(req: HttpMessage, injected: string | null) {
 
 async function claudeExchange(c: Collector, group: CaptureRow[], ctx: TimelineContext): Promise<void> {
   const reqRow = lastOf(group, "req");
-  const raw = bytes(reqRow);
-  const req = await readHttp(raw);
-  if (!reqRow || !raw) return;
-  // A model request whose framing or compression cannot be read is unreadable, not skipped.
-  if (!req) {
-    const head = headOf(raw);
-    const requestClass = head.headers["x-claude-code-request-class"];
-    // A subagent's request and a title or other side request are left out by their headers, as `claudeCall` does.
-    const main = !head.headers["x-claude-code-agent-id"] && (!requestClass || requestClass === "main");
-    if (/^POST /.test(head.start) && pathOf(head) === "/v1/messages" && main) throw new Error("unreadable request");
-    return;
-  }
+  const req = await readRequest(bytes(reqRow));
+  if (!reqRow || !req) return;
   // A subagent's own requests are left out; its call and result in the main loop stay.
   const call = claudeCall(req, ctx.injected)?.main;
   if (!call) return;
@@ -370,20 +354,13 @@ async function codexSocket(c: Collector, group: CaptureRow[], ctx: TimelineConte
 
 async function codexHttp(c: Collector, group: CaptureRow[], ctx: TimelineContext): Promise<void> {
   const reqRow = lastOf(group, "req");
-  const raw = bytes(reqRow);
-  const req = await readHttp(raw);
-  if (!reqRow || !raw) return;
-  // A model request whose framing or compression cannot be read is unreadable, not skipped.
-  if (!req) {
-    const head = headOf(raw);
-    // A memory or other auxiliary request is left out by its headers, as a readable one is.
-    if (/^POST /.test(head.start) && pathOf(head) === "/backend-api/codex/responses" && !codexAuxiliary(head.headers, {})) throw new Error("unreadable request");
-    return;
-  }
-  if (!/^POST /.test(req.start) || pathOf(req) !== "/backend-api/codex/responses") return;
+  const req = await readRequest(bytes(reqRow));
+  if (!reqRow || !req || !/^POST /.test(req.start) || pathOf(req) !== "/backend-api/codex/responses") return;
   const body = jsonOf(req);
+  // A side request that the headers name stays out also when its body cannot be read.
+  if (codexAuxiliary(req.headers, body ?? {})) return;
   if (!body) throw new Error("unreadable request body");
-  if (!Array.isArray(body.input) || codexAuxiliary(req.headers, body)) return;
+  if (!Array.isArray(body.input)) return;
   codexInput(c, body.input, reqRow.seq, reqRow.t, ctx);
   const resRow = lastOf(group, "res");
   const res = await readHttp(bytes(resRow));
