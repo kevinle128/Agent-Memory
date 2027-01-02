@@ -89,9 +89,8 @@ async function unzstd(body: Buffer): Promise<Buffer> {
   return Buffer.concat(parts);
 }
 
-/** A raw HTTP/1.1 message with its body unchunked and uncompressed. Null when it cannot be read. */
-export async function readHttp(raw: Buffer | undefined): Promise<HttpMessage | null> {
-  if (!raw) return null;
+/** The start line and headers of a raw HTTP/1.1 message, with its body as it was sent. Null when the header block is not whole. */
+export function readHead(raw: Buffer): HttpMessage | null {
   const end = raw.indexOf("\r\n\r\n");
   if (end < 0) return null;
   const lines = raw.subarray(0, end).toString("latin1").split("\r\n");
@@ -100,7 +99,15 @@ export async function readHttp(raw: Buffer | undefined): Promise<HttpMessage | n
     const i = line.indexOf(":");
     if (i > 0) headers[line.slice(0, i).trim().toLowerCase()] = line.slice(i + 1).trim();
   }
-  let body: Buffer = raw.subarray(end + 4);
+  return { start: lines[0] ?? "", headers, body: raw.subarray(end + 4) };
+}
+
+/** A raw HTTP/1.1 message with its body unchunked and uncompressed. Null when it cannot be read. */
+export async function readHttp(raw: Buffer | undefined): Promise<HttpMessage | null> {
+  const head = raw && readHead(raw);
+  if (!head) return null;
+  const { headers } = head;
+  let { body } = head;
   try {
     if (/chunked/i.test(headers["transfer-encoding"] ?? "")) body = dechunk(body);
     const enc = (headers["content-encoding"] ?? "").toLowerCase();
@@ -111,7 +118,7 @@ export async function readHttp(raw: Buffer | undefined): Promise<HttpMessage | n
   } catch {
     return null;
   }
-  return { start: lines[0] ?? "", headers, body };
+  return { ...head, body };
 }
 
 export const pathOf = (m: HttpMessage) => (m.start.split(" ")[1] ?? "").split("?")[0] ?? "";

@@ -666,3 +666,47 @@ describe("other work during a build", () => {
     expect(await turnsOfOtherWork(() => fillPendingFromNextTurn(first, next))).toBeGreaterThanOrEqual(2);
   });
 });
+
+// ── requests whose body cannot be read ───────────────────────────────────────────────────────────
+
+describe.each([
+  ["zstd", zstdCompressSync],
+  ["gzip", gzipSync],
+])("a %s request whose body cannot be read", (encoding, pack) => {
+  const request = (path: string, headers: Record<string, string>, body: Buffer) => httpRequest(path, null, { ...headers, "content-encoding": encoding }, body);
+  const cutBody = (path: string, headers: Record<string, string> = {}) => request(path, headers, pack(Buffer.from("{}")).subarray(0, 8));
+  /** The start line and the headers are there, the blank line that ends them is not. */
+  const cutHead = (path: string) => cutBody(path).subarray(0, cutBody(path).indexOf("\r\n\r\n"));
+  const bad = (tool: "claude" | "codex", raw: Buffer): CaptureRow => ({ seq: 1, t: T, kind: "req", ex: "bad", tool, raw: raw.toString("base64") });
+  const items = (failed: number, question: string, answer: string) => [...(failed ? ["error:unreadable:unreadable request"] : []), `user_message:${question}`, `assistant_message:${answer}`];
+
+  const messages = "/v1/messages?beta=true";
+  it.each([
+    ["a main call", cutBody(messages, { "x-claude-code-request-class": "main" }), 1],
+    ["a call with no class header", cutBody(messages), 1],
+    ["a call of a subagent", cutBody(messages, { "x-claude-code-agent-id": "a1" }), 0],
+    ["a title call", cutBody(messages, { "x-claude-code-request-class": "title" }), 0],
+    ["a compaction call", cutBody(messages, { "x-claude-code-request-class": "compaction" }), 0],
+    ["a request whose header block is cut", cutHead(messages), 0],
+    ["a main call whose bytes are plain text under a packing header", request(messages, {}, Buffer.from(JSON.stringify({ messages: [userText("never read")] }))), 1],
+  ])("of Claude Code: %s", async (_case, raw, failed) => {
+    const out = await buildTimeline("claude", [bad("claude", raw), ...claudeRows(2, "ok", [userText("hi")], [{ type: "text", text: "hello" }])], ctx);
+    expect([shape(out.items), out.failed]).toEqual([items(failed, "hi", "hello"), failed]);
+  });
+
+  const responses = "/backend-api/codex/responses";
+  it.each([
+    ["a model call", cutBody(responses), 1],
+    ["a memory call, by its header", cutBody(responses, { "x-openai-memgen-request": "true" }), 0],
+    ["a title thread, by its header", cutBody(responses, { "x-codex-turn-metadata": JSON.stringify({ thread_source: "thread_title" }) }), 0],
+    ["a memory call whose text is not JSON", request(responses, { "x-openai-memgen-request": "true" }, pack(Buffer.from("{"))), 0],
+    ["a request whose header block is cut", cutHead(responses), 0],
+  ])("of Codex: %s", async (_case, raw, failed) => {
+    const good: CaptureRow[] = [
+      { seq: 2, t: T, kind: "req", ex: "ok", tool: "codex", raw: httpRequest(responses, { model: "gpt", input: [userItem("hello after")] }).toString("base64") },
+      { seq: 3, t: T, kind: "res", ex: "ok", tool: "codex", raw: httpResponse(200, sse(...answerEvents("Hi there."))).toString("base64") },
+    ];
+    const out = await buildTimeline("codex", [bad("codex", raw), ...good], ctx);
+    expect([shape(out.items), out.failed]).toEqual([items(failed, "hello after", "Hi there."), failed]);
+  });
+});
