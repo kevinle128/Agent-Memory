@@ -1978,7 +1978,7 @@ export class DeviceCaptureStore {
   }
 
   /** The number of the request row of an exchange, or null. */
-  private requestSeq(dev: string, st: string, ex: string): number | null {
+  requestSeq(dev: string, st: string, ex: string): number | null {
     const seqs = this.files()
       .map((f) => (this.db.prepare(`SELECT MIN(seq) AS s FROM ${f}.device_capture_rows INDEXED BY device_capture_rows_ex WHERE device_id = ? AND stream_id = ? AND ex = ? AND kind = 'req'`).get(dev, st, ex) as { s: number | null }).s)
       .filter((s): s is number => s !== null);
