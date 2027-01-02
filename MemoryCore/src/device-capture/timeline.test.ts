@@ -158,6 +158,18 @@ describe("claude", () => {
     expect(shape(out.items)).toEqual(["error:unreadable:unreadable request", "user_message:hi", "assistant_message:hello"]);
     expect(out.failed).toBe(1);
   });
+
+  it("a corrupt zstd request of a subagent or of a title is left out by its headers, not reported", async () => {
+    const corrupt = (headers: Record<string, string>) =>
+      httpRequest("/v1/messages", null, { ...headers, "content-encoding": "zstd" }, zstdCompressSync(Buffer.from("{}")).subarray(0, 8));
+    const rows: CaptureRow[] = [
+      { seq: 1, t: T, kind: "req", ex: "agent", tool: "claude", raw: corrupt({ "x-claude-code-agent-id": "a1" }).toString("base64") },
+      { seq: 2, t: T, kind: "req", ex: "title", tool: "claude", raw: corrupt({ "x-claude-code-request-class": "title" }).toString("base64") },
+      ...claudeRows(3, "e3", [userText("hi")], [{ type: "text", text: "hello" }]),
+    ];
+    const out = await buildTimeline("claude", rows, ctx);
+    expect([shape(out.items), out.failed]).toEqual([["user_message:hi", "assistant_message:hello"], 0]);
+  });
 });
 
 // ── codex ────────────────────────────────────────────────────────────────────────────────────────
@@ -343,6 +355,17 @@ describe("codex", () => {
     ];
     const out = await buildTimeline("codex", rows, ctx);
     expect([shape(out.items), out.failed]).toEqual([["error:unreadable:unreadable request", "user_message:hello after", "assistant_message:Hi there."], 1]);
+  });
+
+  it("the HTTP path leaves out a corrupt zstd request that its headers mark as auxiliary", async () => {
+    const corrupt = (headers: Record<string, string>) =>
+      httpRequest("/backend-api/codex/responses", null, { ...headers, "content-encoding": "zstd" }, zstdCompressSync(Buffer.from("{}")).subarray(0, 8));
+    const rows: CaptureRow[] = [
+      { seq: 1, t: T, kind: "req", ex: "z1", tool: "codex", raw: corrupt({ "x-openai-memgen-request": "true" }).toString("base64") },
+      { seq: 2, t: T, kind: "req", ex: "z2", tool: "codex", raw: corrupt({ "x-codex-turn-metadata": JSON.stringify({ thread_source: "thread_title" }) }).toString("base64") },
+    ];
+    const out = await buildTimeline("codex", rows, ctx);
+    expect([shape(out.items), out.failed]).toEqual([[], 0]);
   });
 });
 
