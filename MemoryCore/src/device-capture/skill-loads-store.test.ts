@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { gzipSync } from "node:zlib";
+import { gzipSync, zstdCompressSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DeviceCaptureService, type CaptureRow, type CaptureTurnMark } from "./service.js";
 import { DeviceCaptureStore, captureDbPath } from "./store.js";
@@ -204,6 +204,42 @@ describe("stored skill loads", () => {
     expect(await h.loads()).toEqual([]);
     await h.send({ turn: "t2", agent: "ag1", tool: "agy", rows: exchange("b", [human("read it"), { role: "model", parts: [call] }, { role: "user", parts: [answered] }, human("thanks")], [{ text: "ok" }]) });
     expect((await h.loads()).map((l) => [l.turn.turnId, l.load.name])).toEqual([["t1", "alpha"]]);
+  });
+
+  it("of an agy read are added from all rows when a request of the next turn arrives while that turn is built", async () => {
+    const h = setup();
+    const q = (text: string) => ({ role: "user", parts: [{ text: `<USER_REQUEST>\n${text}\n</USER_REQUEST>` }] });
+    const call = { functionCall: { name: "read_file", args: { Path: "/home/u1/.gemini/skills/alpha/SKILL.md" } } };
+    const answered = (response: Record<string, unknown>) => [{ role: "model", parts: [call] }, { role: "user", parts: [{ functionResponse: { name: "read_file", response } }] }];
+    const output = "Showing lines 1-1 of 1\n1: # Text";
+    // The same call is run again, so only a request that ends with the first result gives the result of the turn before.
+    const first = [q("read it"), ...answered({ output }), q("go on")];
+    const again = [...first, ...answered({ error: "no such file" })];
+    const exchange = (seq: number, ex: string, contents: unknown[], parts: unknown[]): CaptureRow[] => [
+      { seq, t: T0, kind: "req", ex, tool: "agy", agent: "ag1", pid: null, raw: httpRequest("/v1internal:streamGenerateContent", null, { "content-encoding": "zstd" }, zstdCompressSync(JSON.stringify({ request: { contents } }))).toString("base64") },
+      { seq: seq + 1, t: T0, kind: "res", ex, tool: "agy", agent: "ag1", pid: null, status: 200, raw: httpResponse(200, sse({ response: { candidates: [{ content: { role: "model", parts } }] } })).toString("base64") },
+    ];
+    await h.send({ turn: "t1", agent: "ag1", tool: "agy", rows: exchange(0, "a1", [q("read it")], [call]) });
+
+    const late = exchange(3, "a2", first, [call]);
+    let stored = 0;
+    const read = h.store.itemsOf.bind(h.store);
+    // The rows arrive at the first pause of the build of the second turn, after the items of the first turn were read.
+    vi.spyOn(h.store, "itemsOf").mockImplementationOnce((t) => {
+      setImmediate(() => (stored = h.store.insertBatch({ deviceId: "dev-a", userId: "user-a", streamId: "s1", batchId: "late", fromSeq: 3, toSeq: 4, rows: late, bodies: late.map((r) => gzipSync(JSON.stringify(r))), marks: [], now: T0 }).stored));
+      return read(t);
+    });
+    const gap: CaptureRow = { seq: 3, t: T0, kind: "gap", gap_to: 4, reason: "not_in_queue" };
+    await h.service.ingest({ deviceId: "dev-a", userId: "user-a" }, {
+      batch_id: "second", stream_id: "s1", from_seq: 3, to_seq: 8, rows: [gap, ...exchange(5, "a3", again, [{ text: "ok" }]), ...exchange(7, "a4", again, [{ text: "ok" }])],
+      turns: [{ turn_id: "t2", session_id: "sess-ag1", tool: "agy", key: { agent: "ag1", pid: null }, end_seq: 8, ended_at: T0 + 1000, injected: null }],
+    });
+    await h.service.settle();
+    await h.service.buildTimelines();
+
+    expect(stored).toBe(2);
+    expect({ call: h.store.itemsOf(h.turnOf("t1")).find((i) => i.type === "tool_call"), loads: (await h.loads()).map((l) => [l.turn.turnId, l.load.name]) })
+      .toMatchObject({ call: { status: "ok", result: output }, loads: [["t1", "alpha"]] });
   });
 
   it("are written without a read of another turn, and are looked up by their indexes", async () => {

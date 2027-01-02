@@ -3,7 +3,8 @@
  * per-provider timeline is built from them in `timeline.ts`; the raw export at the end gives the bodies as received.
  */
 
-import { brotliDecompressSync, constants, createInflateRaw, gunzipSync, inflateSync } from "node:zlib";
+import { promisify } from "node:util";
+import { brotliDecompressSync, constants, createInflateRaw, gunzipSync, inflateSync, zstdDecompress } from "node:zlib";
 import type { CaptureRow } from "./store.js";
 
 // ── HTTP ─────────────────────────────────────────────────────────────────────────────────────────
@@ -34,8 +35,62 @@ function dechunk(raw: Buffer): Buffer {
 /** Largest body a compressed message may expand to: a small upload must not inflate to gigabytes. */
 const MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024;
 
+const ZSTD_MAGIC = 0xfd2fb528;
+/** A frame whose magic number is one of the 16 from here on holds no text, and says its length. */
+const ZSTD_SKIPPABLE_MAGIC = 0x184d2a50;
+/** Each unpacked frame keeps a buffer of at least 16 KiB until the last one, so a body of very many small frames is refused. */
+const MAX_ZSTD_FRAMES = 1000;
+
+/**
+ * Where the zstd frame that starts at `at` ends, by its own lengths (RFC 8878, 3.1.1); -1 when it is not whole. Node unpacks a
+ * cut frame without an error, only with less text, so the end is looked for here.
+ */
+function zstdFrameEnd(body: Buffer, at: number): number {
+  if (body.length >= at + 8 && (body.readUInt32LE(at) & 0xfffffff0) === ZSTD_SKIPPABLE_MAGIC) {
+    const end = at + 8 + body.readUInt32LE(at + 4);
+    return end <= body.length ? end : -1;
+  }
+  if (body.length < at + 5 || body.readUInt32LE(at) !== ZSTD_MAGIC) return -1;
+  const header = body[at + 4]!;
+  const single = (header >> 5) & 1;
+  // The window, the dictionary id and the size of the content, each as long as the header says.
+  let end = at + 5 + (single ? 0 : 1) + [0, 1, 2, 4][header & 3]! + [single, 2, 4, 8][header >> 6]!;
+  for (let last = 0; !last; ) {
+    if (end + 3 > body.length) return -1;
+    const block = body.readUIntLE(end, 3);
+    last = block & 1;
+    // A block of one repeated byte (type 1) holds that byte only.
+    end += 3 + (((block >> 1) & 3) === 1 ? 1 : block >> 3);
+  }
+  if (header & 4) end += 4;
+  return end <= body.length ? end : -1;
+}
+
+const zstdFrame = promisify(zstdDecompress);
+
+/** The text of a zstd body of one or more frames. Throws when the body is not whole, too large or of too many frames. */
+async function unzstd(body: Buffer): Promise<Buffer> {
+  const parts: Buffer[] = [];
+  let size = 0;
+  let at = 0;
+  let frames = 0;
+  do {
+    const end = zstdFrameEnd(body, at);
+    if (end < 0 || ++frames > MAX_ZSTD_FRAMES) throw new Error("zstd body not whole or of too many frames");
+    if (body.readUInt32LE(at) === ZSTD_MAGIC) {
+      // One byte more than what is left: the empty frame after a text of the full size asks for a limit above zero.
+      const part = await zstdFrame(body.subarray(at, end), { maxOutputLength: MAX_DECOMPRESSED_BYTES - size + 1 });
+      size += part.length;
+      if (size > MAX_DECOMPRESSED_BYTES) throw new Error("zstd body too large");
+      parts.push(part);
+    }
+    at = end;
+  } while (at < body.length);
+  return Buffer.concat(parts);
+}
+
 /** A raw HTTP/1.1 message with its body unchunked and uncompressed. Null when it cannot be read. */
-export function readHttp(raw: Buffer | undefined): HttpMessage | null {
+export async function readHttp(raw: Buffer | undefined): Promise<HttpMessage | null> {
   if (!raw) return null;
   const end = raw.indexOf("\r\n\r\n");
   if (end < 0) return null;
@@ -52,6 +107,7 @@ export function readHttp(raw: Buffer | undefined): HttpMessage | null {
     if (enc === "gzip") body = gunzipSync(body, { maxOutputLength: MAX_DECOMPRESSED_BYTES });
     else if (enc === "br") body = brotliDecompressSync(body, { maxOutputLength: MAX_DECOMPRESSED_BYTES });
     else if (enc === "deflate") body = inflateSync(body, { maxOutputLength: MAX_DECOMPRESSED_BYTES });
+    else if (enc === "zstd") body = await unzstd(body);
   } catch {
     return null;
   }
@@ -265,9 +321,9 @@ export function exchangeReader(fromSeq: number) {
   const flags = new Set<string>();
   const sockets: Partial<Record<"c2s" | "s2c", ReturnType<typeof wsReader>>> = {};
   let deflated = false;
-  const body = (raw: string): Buffer | null => {
+  const body = async (raw: string): Promise<Buffer | null> => {
     const buf = Buffer.from(raw, "base64");
-    const msg = readHttp(buf);
+    const msg = await readHttp(buf);
     if (msg) return msg.body;
     // A body that cannot be unpacked is kept as it came. Without the end of the head there is no body to give.
     flags.add("body_undecoded");
@@ -279,7 +335,7 @@ export function exchangeReader(fromSeq: number) {
     if (r.retry) flags.add("retry");
     if (r.truncated) flags.add("truncated");
     if ((r.kind === "req" || r.kind === "res") && r.raw) {
-      const b = body(r.raw);
+      const b = await body(r.raw);
       if (b) return { to: r.kind === "req" ? "input" : "output", part: partOf(b), seq: r.seq };
     } else if (r.kind === "ws-open") {
       deflated = /permessage-deflate/i.test(r.res ? Buffer.from(r.res, "base64").toString("latin1") : "");

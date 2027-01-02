@@ -1,6 +1,6 @@
 /** One conversation per session in the capture files: what the setting changes and what it leaves. */
 
-import { gunzipSync, gzipSync } from "node:zlib";
+import { constants, gunzipSync, gzipSync, zstdCompressSync } from "node:zlib";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { turnTraceId } from "./langfuse-trace.js";
@@ -288,9 +288,12 @@ const create = (input: unknown[], more: Record<string, unknown> = {}) => ({ type
 const inputOf = async (h: Rig, tool: string) => JSON.parse(`${await textOf(h, { ...KEY, tool })}]}`) as { input?: unknown[]; contents?: unknown[] };
 const codexMark = (turnId: string, endSeq: number) => ({ ...mark(turnId, endSeq), tool: "codex" as const });
 
-/** One Codex exchange over HTTP. */
-function codexCall(seq: number, input: unknown[], headers: Record<string, string> = { "session-id": "s-1" }) {
-  const request = httpRequest("/backend-api/codex/responses", { model: "m", input }, headers);
+/** One Codex exchange over HTTP. With `pack`, the request body is sent as zstd. */
+function codexCall(seq: number, input: unknown[], headers: Record<string, string> = { "session-id": "s-1" }, pack?: (body: Buffer) => Buffer) {
+  const path = "/backend-api/codex/responses";
+  const request = pack
+    ? httpRequest(path, null, { ...headers, "content-encoding": "zstd" }, pack(Buffer.from(JSON.stringify({ model: "m", input }))))
+    : httpRequest(path, { model: "m", input }, headers);
   return [
     { seq, t: T0 + seq, kind: "req", ex: `c${seq}`, tool: "codex" as const, agent: AGENT, pid: null, raw: request.toString("base64") },
     { seq: seq + 1, t: T0 + seq, kind: "res", ex: `c${seq}`, tool: "codex" as const, agent: AGENT, pid: null, status: 200, raw: httpResponse(200, sse({ type: "response.completed" })).toString("base64") },
@@ -328,6 +331,30 @@ describe("one conversation per session: Codex and agy", () => {
     expect(h.logs).toContain("device-capture: conversation calls added=2 kept_whole=0 left_as_they_are=1");
     for (const [request] of [one, two]) expect((await h.store.rawOf("dev-a", STREAM, request!.seq))!.toString("base64")).toBe(request!.raw);
   });
+
+  /** At this level the encoder leaves a small text as it is, so the packed body ends with the text itself. */
+  const packedUnchanged = (body: Buffer) => {
+    const packed = zstdCompressSync(body, { params: { [constants.ZSTD_c_compressionLevel]: -1000 } });
+    expect(packed.subarray(-body.length).equals(body)).toBe(true);
+    return packed;
+  };
+  for (const [what, pack, form] of [
+    // The packed bytes do not end with the text, so each row keeps its own form.
+    ["packed with zstd", (body: Buffer) => zstdCompressSync(body), "1F"],
+    ["in zstd that ends with the text itself", packedUnchanged, "03"],
+  ] as const) {
+    it(`adds the calls of Codex whose requests are ${what}, the text once, and gives their rows back`, async () => {
+      const h = make();
+      h.open(true, on);
+      const one = codexCall(1, [item(long("first"))], { "session-id": "s-1" }, pack);
+      const two = codexCall(3, [item(long("first")), ANSWER, item(long("second"))], { "session-id": "s-1" }, pack);
+      await h.send(batch([...one, ...two], [codexMark("t1", 4)]));
+      expect(records(h)).toMatchObject([{ session_id: "s-1", current_cursor: 2 }]);
+      expect((await inputOf(h, "codex")).input).toEqual([item(long("first")), ANSWER, item(long("second"))]);
+      expect(forms(h, h.sessions)).toEqual([form, form]);
+      for (const [request] of [one, two]) expect((await h.store.rawOf("dev-a", STREAM, request!.seq))!.toString("base64")).toBe(request!.raw);
+    });
+  }
 
   it("adds the messages of a socket, each partial one after the answer it goes on from", async () => {
     const h = make();

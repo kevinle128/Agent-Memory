@@ -62,14 +62,16 @@ function partOf(requests: unknown[], load: SkillLoad): string | undefined {
 }
 
 /** The requests in the rows of a turn at the time of the load, without those of a subagent. */
-function requestsOfRows(rows: CaptureRow[], at: number): unknown[] {
-  return rows.flatMap((r) => {
-    if (r.kind !== "req" || !r.raw || r.t !== at) return [];
-    const http = readHttp(Buffer.from(r.raw, "base64"));
+async function requestsOfRows(rows: CaptureRow[], at: number): Promise<unknown[]> {
+  const requests: unknown[] = [];
+  for (const r of rows) {
+    if (r.kind !== "req" || !r.raw || r.t !== at) continue;
+    const http = await readHttp(Buffer.from(r.raw, "base64"));
     const body = http && !http.headers["x-claude-code-agent-id"] ? jsonOf(http) : null;
     // A row whose request cannot be read counts as gone.
-    return body ? [body] : [];
-  });
+    if (body) requests.push(body);
+  }
+  return requests;
 }
 
 /**
@@ -119,7 +121,7 @@ async function allCallsThere(cfg: LangfuseConnection, turn: TurnRecord, calls: T
 async function bodyOf({ turn, load }: StoredSkillLoad, input: UsePacketInput, reads: LangfuseReads): Promise<string | Unmade> {
   // Rows that are gone or cannot be opened are the same here: Langfuse has the turn or nothing has.
   const rows = await input.rowsForTurn(turn).catch(() => []);
-  const requests = requestsOfRows(rows, load.ts);
+  const requests = await requestsOfRows(rows, load.ts);
   if (requests.length > 0) return partOf(requests, load) ?? NO_TEXT;
   if (!input.langfuse) return { state: "wait", reason: "langfuse_not_connected" };
   const calls = input.turnCalls?.(turn) ?? [];
