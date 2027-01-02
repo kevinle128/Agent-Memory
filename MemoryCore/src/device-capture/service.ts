@@ -433,8 +433,12 @@ function validatePack(r: CaptureRow, b: { from_seq: number; to_seq: number }, ba
   validateRow({ ...r.pack!.row, d: r.d }, b, bad);
 }
 
-/** A `POST /api/event_logging...` request; 32 base64 characters hold its request line that far. */
-const isTelemetry = (r: CaptureRow) => r.kind === "req" && typeof r.raw === "string" && Buffer.from(r.raw.slice(0, 32), "base64").toString("latin1").startsWith("POST /api/event_logging");
+/** A `POST /api/event_logging...` request, or the usage report of Codex on its exact path; 64 base64 characters hold both request lines that far. */
+const isTelemetry = (r: CaptureRow) => {
+  if (r.kind !== "req" || typeof r.raw !== "string") return false;
+  const line = Buffer.from(r.raw.slice(0, 64), "base64").toString("latin1");
+  return line.startsWith("POST /api/event_logging") || (r.tool === "codex" && /^POST \/backend-api\/codex\/analytics-events\/events[ ?]/.test(line));
+};
 
 /** The socket takes a batch whose rows cover `from_seq..to_seq` one after the other, a gap marker standing for the numbers it names. */
 function checkOrdered(b: CaptureBatch): void {
@@ -917,13 +921,16 @@ export class DeviceCaptureService {
 
   /**
    * The telemetry of a coding tool is not kept: the request and its reply become rows of kind `dropped`, which hold their numbers
-   * and digests only. A reply can come in a later batch than its request.
+   * and digests only. A reply can come in a later batch than its request. The recorder can give two exchanges one id, so a reply
+   * is dropped only when no request of its id is kept, in this batch or in a file.
    */
   private dropTelemetry(id: string, stream: string, rows: CaptureRow[]): CaptureRow[] {
     const requests = new Set(rows.filter(isTelemetry));
     const exchanges = new Set([...requests].map((r) => r.ex));
+    const kept = new Set(rows.filter((r) => r.kind === "req" && !requests.has(r)).map((r) => r.ex));
+    const { store } = this.d;
     return rows.map((r) => {
-      const reply = r.kind === "res" && !!r.ex && (exchanges.has(r.ex) || this.d.store.isDroppedExchange(id, stream, r.ex));
+      const reply = r.kind === "res" && !!r.ex && (exchanges.has(r.ex) || store.isDroppedExchange(id, stream, r.ex)) && !kept.has(r.ex) && store.requestSeq(id, stream, r.ex) === null;
       return reply || requests.has(r) ? { seq: r.seq, t: r.t, kind: "dropped", ex: r.ex, tool: r.tool, host: r.host, agent: r.agent, pid: r.pid, d: r.d, reason: "telemetry" } : r;
     });
   }

@@ -51,8 +51,8 @@ const seededBytes = (seed: number, length: number) => {
   return out;
 };
 const OLD = "POST /v1/messages HTTP/1.1\r\n\r\n" + "the conversation so far ".repeat(400);
-const whole = (seq: number, text: string): CaptureRow => {
-  const row = { seq, t: 900, kind: "req", ex: `e${seq}`, tool: "claude" as const, raw: Buffer.from(text).toString("base64"), agent: "ag1", pid: null };
+const whole = (seq: number, text: string, tool: CaptureRow["tool"] = "claude"): CaptureRow => {
+  const row = { seq, t: 900, kind: "req", ex: `e${seq}`, tool, raw: Buffer.from(text).toString("base64"), agent: "ag1", pid: null };
   return { ...row, d: sha(JSON.stringify(row)) };
 };
 /** `r` as it goes up packed: everything of `base` except its last byte is copied. */
@@ -230,5 +230,32 @@ describe("packed rows", () => {
       h.close();
       rmSync(h.dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("a model request of Codex that is packed against a usage report", () => {
+  const head = (path: string) => `POST ${path} HTTP/1.1\r\n\r\n`;
+  const REPORT = head("/backend-api/codex/analytics-events/events");
+  const CALL = head("/backend-api/codex/responses");
+  const SHARED = "text that both requests carry ".repeat(400);
+  const report = whole(1, REPORT + SHARED, "codex");
+  const call = whole(2, `${CALL}${SHARED}and a new question`, "codex");
+  // It keeps its own request line and copies the shared text out of the report.
+  const copied = packed(call, report, { ops: [[CALL.length, REPORT.length, SHARED.length]], data: brotliCompressSync(`${CALL}and a new question`).toString("base64") });
+  const small = { seq: 1, t: 900, kind: "dropped", ex: "e1", tool: "codex", agent: "ag1", pid: null, d: report.d, reason: "telemetry" };
+
+  it("is stored whole when both are in one batch, and the report is not", async () => {
+    const h = setup();
+    expect(await send(h, batch("b1", [report, copied]))).toMatchObject({ status: 200, data: { stored_through: 2 } });
+    expect(h.rows()).toEqual([small, call]);
+  });
+
+  it("is refused when the report came in an earlier batch, and is taken when it comes whole", async () => {
+    const h = setup();
+    await send(h, batch("b1", [report]));
+    expect(await send(h, batch("b2", [copied]))).toMatchObject({ status: 400, code: "invalid_param" });
+    expect(h.rows()).toEqual([small]);
+    expect(await send(h, batch("b3", [call]))).toMatchObject({ status: 200, data: { stored_through: 2 } });
+    expect(h.rows()).toEqual([small, call]);
   });
 });
