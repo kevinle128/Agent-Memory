@@ -85,6 +85,11 @@ export const isCompressedFrame = (r: CaptureRow): boolean => !!r.raw && ((Buffer
 
 /** One exchange of a large turn can take long to parse: a pause before the next one lets other work of the process run. */
 const pause = () => new Promise<void>((r) => setImmediate(r));
+/** Whether a raw request that `readHttp` could not read is a POST to a path that `path` matches: its start line still names it. */
+const unreadPost = (raw: Buffer, path: (p: string) => boolean) => {
+  const start = raw.subarray(0, Math.max(raw.indexOf("\r\n"), 0)).toString("latin1");
+  return /^POST /.test(start) && path((start.split(" ")[1] ?? "").split("?")[0] ?? "");
+};
 
 class Collector {
   readonly items: TimelineItem[] = [];
@@ -170,8 +175,14 @@ export function claudeCall(req: HttpMessage, injected: string | null) {
 
 async function claudeExchange(c: Collector, group: CaptureRow[], ctx: TimelineContext): Promise<void> {
   const reqRow = lastOf(group, "req");
-  const req = await readHttp(bytes(reqRow));
-  if (!reqRow || !req) return;
+  const raw = bytes(reqRow);
+  const req = await readHttp(raw);
+  if (!reqRow || !raw) return;
+  // A model request whose framing or compression cannot be read is unreadable, not skipped.
+  if (!req) {
+    if (unreadPost(raw, (p) => p === "/v1/messages")) throw new Error("unreadable request");
+    return;
+  }
   // A subagent's own requests are left out; its call and result in the main loop stay.
   const call = claudeCall(req, ctx.injected)?.main;
   if (!call) return;
@@ -346,8 +357,15 @@ async function codexSocket(c: Collector, group: CaptureRow[], ctx: TimelineConte
 
 async function codexHttp(c: Collector, group: CaptureRow[], ctx: TimelineContext): Promise<void> {
   const reqRow = lastOf(group, "req");
-  const req = await readHttp(bytes(reqRow));
-  if (!reqRow || !req || !/^POST /.test(req.start) || pathOf(req) !== "/backend-api/codex/responses") return;
+  const raw = bytes(reqRow);
+  const req = await readHttp(raw);
+  if (!reqRow || !raw) return;
+  // A model request whose framing or compression cannot be read is unreadable, not skipped.
+  if (!req) {
+    if (unreadPost(raw, (p) => p === "/backend-api/codex/responses")) throw new Error("unreadable request");
+    return;
+  }
+  if (!/^POST /.test(req.start) || pathOf(req) !== "/backend-api/codex/responses") return;
   const body = jsonOf(req);
   if (!body) throw new Error("unreadable request body");
   if (!Array.isArray(body.input) || codexAuxiliary(req.headers, body)) return;
