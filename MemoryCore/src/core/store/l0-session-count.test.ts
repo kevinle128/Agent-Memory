@@ -704,6 +704,9 @@ describe("SQLite session count", () => {
       vi.spyOn(performance, "now").mockImplementation(() => (clock += lessThanAPauseMs));
       const changed: boolean[] = [];
       setImmediate(() => {
+        changed.push(store.upsertL0(
+          row("a1", { sessionId: "a", timestamp: since + 21, messageText: "asked too late", projectHash: "late" }), undefined,
+        ));
         changed.push(...lost.map((id) => store.deleteL0(id)));
         changed.push(...kept.map((id) => store.upsertL0(
           row(id, { sessionId: "b", timestamp: since + 11, messageText: question, projectHash: project }), undefined,
@@ -712,9 +715,9 @@ describe("SQLite session count", () => {
 
       const page = await list(store);
 
-      expect(changed).toEqual([...lost, ...kept].map(() => true));
-      expect(page[1]).toMatchObject({ first_user_message: question });
-      if (name === "listL0Sessions") expect(page[1]).toMatchObject({ project_hash: project });
+      expect(changed).toEqual(["a1", ...lost, ...kept].map(() => true));
+      expect(page.map((session) => session.first_user_message)).toEqual(["hello", question]);
+      if (name === "listL0Sessions") expect(page).toMatchObject([{ project_hash: "" }, { project_hash: project }]);
       expect(page.map(({ session_id, first_ts, last_ts, message_count }) => ({ session_id, first_ts, last_ts, message_count }))).toEqual([
         { session_id: "a", first_ts: since + 21, last_ts: since + 22, message_count: 2 },
         { session_id: "b", first_ts: since + 11, last_ts: since + 12, message_count: 2 },
