@@ -270,7 +270,7 @@ describe("the move of a session that ran over a socket", () => {
     expect(bodies(h).filter((r) => r.body[0] === 3)).toEqual([]);
 
     // A late reply for a call of the moved conversation: its cursor stays, or the next chat would begin from zero.
-    h.store.unproveCall(DEV.deviceId, STREAM, 2);
+    expect(h.store.unproveCall(DEV.deviceId, STREAM, 2)).toBe(false);
     expect(h.store.keepCall("another-trace", DEV.deviceId, STREAM, 2)).toBeDefined();
     expect(h.query(h.sessions, "SELECT COUNT(*) AS n FROM device_capture_turn_calls WHERE trace_id = 'another-trace'")).toEqual([{ n: 0 }]);
     expect(h.store.conversationPlace(1)).toBe("s3");

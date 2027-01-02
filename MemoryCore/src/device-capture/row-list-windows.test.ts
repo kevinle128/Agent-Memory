@@ -3,7 +3,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { archiving, back, call, cleanUp, cut, prove, rowSeqs, sql, textOf } from "./archive-test-support.js";
 import { turnTraceId } from "./langfuse-trace.js";
-import { AGENT, batch, DEV, mark, STREAM, T0, type Rig } from "./sessions-test-support.js";
+import { AGENT, batch, DEV, mark, rig, STREAM, T0, type Rig } from "./sessions-test-support.js";
 import { RowsGone, type CaptureRow, type CaptureTurnMark, type ListedRow, type TurnRecord } from "./store.js";
 import { wsMsgRow, wsOpenRow } from "./test-support.js";
 
@@ -352,6 +352,194 @@ describe("a turn that changes between two windows", () => {
       expect(seen!.pauses).toBeGreaterThan(0);
       expect(h.query(h.sessions, "SELECT * FROM device_capture_items")).toEqual([]);
       expect([reader, marked.mock.calls.length, lf.bodies.length, rowSeqs(h), h.store.blockCount()]).toEqual([reader, 0, 0, [], 0]);
+    }
+  });
+});
+
+describe("the list of a whole socket", () => {
+  afterEach(() => void vi.restoreAllMocks());
+
+  const upgrade = Buffer.from("GET /backend-api/codex/responses HTTP/1.1\r\nsession-id: cx-1\r\n\r\n").toString("base64");
+  const ofAgent = (r: CaptureRow) => ({ ...r, agent: AGENT, t: T0 + r.seq }) as CaptureRow;
+  /** Rows `from`..`to`: two of each three are messages of the socket `sock`, the third is of another socket. */
+  const mixed = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => from + i)
+    .map((seq) => ofAgent(wsMsgRow(seq, "s2c", { type: "response.output_text.delta", delta: `piece ${seq}` }, { ex: seq % 3 === 0 ? "other" : "sock" }) as CaptureRow));
+  const ofSock = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => from + i).filter((seq) => seq % 3 !== 0);
+  /** The mark of a turn of the socket that ends at `end`. */
+  const ends = (turnId: string, end: number) => ({ ...mark(turnId, end), tool: "codex" as const });
+  const whole = (h: Rig) => h.store.listRowsOfExchange(turnNow(h), "sock");
+  const read = async (h: Rig, list: ListedRow[]) => {
+    const seqs: number[] = [];
+    for await (const r of h.store.readRows(turnNow(h), list)) seqs.push(r.seq);
+    return seqs;
+  };
+
+  /** A socket of some windows, its first rows in the history file and the rest in the sessions file. */
+  async function inTwoFiles() {
+    const h = rig();
+    h.open(false);
+    await h.send(batch([ofAgent({ ...wsOpenRow(1), req: upgrade }), ...mixed(2, 1600)]));
+    h.open(true, { conversations: true });
+    await h.send(batch(mixed(1601, 3400), [ends("big", 3400)]));
+    return h;
+  }
+
+  /** Runs `act` in pause `at` of the next list, which then pauses after each window. */
+  function inSocketPause(act: () => unknown, at = 1) {
+    const wait = globalThis.setImmediate;
+    const seen = { pauses: 0 };
+    let now = 0;
+    let acting = false;
+    vi.spyOn(performance, "now").mockImplementation(() => (now += 50));
+    vi.spyOn(globalThis, "setImmediate").mockImplementation(((go: () => void) => wait(async () => {
+      if (!acting && ++seen.pauses === at) {
+        acting = true;
+        try {
+          await act();
+        } catch (e) {
+          failures.push(e);
+        }
+        acting = false;
+      }
+      go();
+    })) as never);
+    return seen;
+  }
+
+  it("has the rows of one list over both files in their order, and no row of another socket", async () => {
+    const h = await inTwoFiles();
+    try {
+      const list = await whole(h);
+      expect(list.map((r) => r.seq)).toEqual([1, ...ofSock(2, 3400)]);
+      expect(list).toEqual(h.store.listRowsOfExchanges(turnNow(h), ["sock"], Number.MAX_SAFE_INTEGER));
+      expect(new Set(list.map((r) => r.src))).toEqual(new Set(["main", "other"]));
+    } finally {
+      h.remove();
+    }
+  });
+
+  it("fails, and gives no short list, when the second file goes between two windows", async () => {
+    for (const [change, act] of [
+      ["the store is closed", (h: Rig) => h.store.close()],
+      ["the file is detached", (h: Rig) => h.store.connection().exec("DETACH DATABASE other")],
+    ] as const) {
+      const h = await inTwoFiles();
+      try {
+        const seen = inSocketPause(() => act(h));
+        const outcome = await whole(h).then((list) => `${list.length} rows`, () => "error");
+        vi.restoreAllMocks();
+        expect([change, seen.pauses, outcome]).toEqual([change, 1, "error"]);
+      } finally {
+        h.remove();
+      }
+    }
+  });
+
+  it("is the list of its start, or gone, when the rows change between two windows", async () => {
+    for (const [change, act] of [
+      ["rows arrive", (h: Rig) => h.service.ingest(DEV, batch(mixed(3401, 3700)), { userKey: "k", serviceId: "default" })],
+      ["rows are copied to the other file", (h: Rig) => h.store.connection().exec("INSERT OR IGNORE INTO main.device_capture_rows (device_id, stream_id, seq, user_id, kind, tool, ex, agent_key, pid, t, digest, body) SELECT device_id, stream_id, seq, user_id, kind, tool, ex, agent_key, pid, t, digest, body FROM other.device_capture_rows")],
+    ] as const) {
+      const h = await inTwoFiles();
+      try {
+        const before = await read(h, await whole(h));
+        const seen = inSocketPause(() => act(h));
+        const list = await whole(h);
+        vi.restoreAllMocks();
+        expect([change, seen.pauses > 0, await read(h, list)]).toEqual([change, true, before]);
+      } finally {
+        h.remove();
+      }
+    }
+  });
+
+  it("is gone when its turn is deleted between two windows", async () => {
+    const h = await inTwoFiles();
+    try {
+      const turn = turnNow(h);
+      const seen = inSocketPause(() => h.store.deleteTurn(turn));
+      await expect(h.store.listRowsOfExchange(turn, "sock")).rejects.toThrow(RowsGone);
+      expect(seen.pauses).toBe(1);
+    } finally {
+      h.remove();
+    }
+  });
+
+  it("is not read short when a row that was listed goes in a later window", async () => {
+    const h = await inTwoFiles();
+    try {
+      // Row 1700 is listed by the second window.
+      inSocketPause(() => h.store.connection().exec("DELETE FROM main.device_capture_rows WHERE seq = 1700"), 2);
+      const list = await whole(h);
+      vi.restoreAllMocks();
+      expect(list.map((r) => r.seq)).toContain(1700);
+      await expect(read(h, list)).rejects.toThrow(RowsGone);
+    } finally {
+      h.remove();
+    }
+  });
+
+  describe("has a call before a turn", () => {
+    const create = { type: "response.create", model: "gpt", input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "asked" }] }] };
+    const title = { ...create, client_metadata: { thread_source: "thread_title" } };
+    const open = (seq = 1) => ofAgent({ ...wsOpenRow(seq), req: upgrade });
+    const sent = (seq: number, message: object) => ofAgent(wsMsgRow(seq, "c2s", message) as CaptureRow);
+    const got = (seq: number) => ofAgent(wsMsgRow(seq, "s2c", { type: "response.completed", response: { id: `r${seq}` } }) as CaptureRow);
+    const asks = (h: Rig) => (h.service as unknown as { hasEarlierCalls(t: TurnRecord, ex: string): boolean }).hasEarlierCalls(h.store.turnOfKey({ deviceId: DEV.deviceId, streamId: STREAM, turnId: "next" } as TurnRecord)!, "sock");
+
+    /** A turn with `first` on the socket, then a turn `next`. */
+    async function twoTurns(first: object, o: { history?: boolean; waits?: boolean } = {}) {
+      const h = rig();
+      if (o.history) {
+        // The request is stored before the sessions file is on, so its row stays in the history file.
+        h.open(false);
+        await h.send(batch([open(), sent(2, first)]));
+      }
+      h.open(true, { conversations: true });
+      if (o.waits) vi.spyOn(h.store, "dueTurns").mockReturnValue([]);
+      await h.send(batch([...(o.history ? [] : [open(), sent(2, first)]), got(3)], [ends("first", 3)]));
+      await h.send(batch([sent(4, title), got(5)], [ends("next", 5)]));
+      return h;
+    }
+
+    it("asks about the rows of its own process only, when two processes have a socket of the same name", async () => {
+      const h = rig();
+      try {
+        h.open(true, { conversations: true });
+        const of = (pid: number) => (r: CaptureRow) => ({ ...r, agent: null, pid }) as CaptureRow;
+        const mine = (turnId: string, end: number, pid: number) => ({ ...ends(turnId, end), key: { pid } });
+        const turn = (turnId: string) => h.store.turnOfKey({ deviceId: DEV.deviceId, streamId: STREAM, turnId } as TurnRecord)!;
+        const answer = (turnId: string, upTo: number) => {
+          const listed = h.store.listRowsOfExchanges(turn(turnId), ["sock"], upTo).map((r) => r.seq);
+          return [listed, h.store.exchangeStart(turn(turnId), "sock", upTo)];
+        };
+        // Process 8 asks for a chat; process 7 asks for a title, which is no call.
+        await h.send(batch([of(8)(open(1)), of(7)(open(2)), of(8)(sent(3, create)), of(8)(got(4)), of(7)(sent(5, title)), of(7)(got(6))], [mine("other", 4, 8), mine("first", 6, 7)]));
+        expect(answer("first", 6)).toEqual([[2, 5, 6], { first: 2, call: false }]);
+        expect(answer("other", 6)).toEqual([[1, 3, 4], { first: 1, call: true }]);
+        await h.send(batch([of(7)(sent(7, create)), of(7)(got(8))], [mine("next", 8, 7)]));
+        expect(answer("next", 8)).toEqual([[2, 5, 6, 7, 8], { first: 2, call: true }]);
+        expect((await h.store.listRowsOfExchange(turn("next"), "sock")).map((r) => r.seq)).toEqual([2, 5, 6, 7, 8]);
+      } finally {
+        h.remove();
+      }
+    });
+
+    for (const [what, first, o, want] of [
+      ["in the sessions file", create, {}, true],
+      ["in the history file", create, { history: true }, true],
+      ["when only a turn that waits for the step holds a row", title, { waits: true }, true],
+      ["when no earlier request is one", title, {}, false],
+    ] as const) {
+      it(`${want ? "says yes" : "says no"}: ${what}`, async () => {
+        const h = await twoTurns(first, o);
+        try {
+          if ("history" in o) expect(h.query(h.sessions, "SELECT seq FROM device_capture_rows WHERE seq = 2")).toEqual([]);
+          expect(asks(h)).toBe(want);
+        } finally {
+          h.remove();
+        }
+      });
     }
   });
 });

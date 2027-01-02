@@ -16,7 +16,7 @@ import { resolveCaptureBodyLimits } from "../utils/env-config.js";
 import { ConversationExport } from "./conversation-export.js";
 import { Conversation, memberOf, provenRanges } from "./conversation.js";
 import type { LangfuseConnection } from "./langfuse-client.js";
-import { bodyPacker, groupByExchange, pause, turnSpans, turnTraceId, type TurnExchange } from "./langfuse-trace.js";
+import { bodyPacker, groupByExchange, pause, socketOf, turnSpans, turnTraceId, type LastSocket, type TurnExchange } from "./langfuse-trace.js";
 import { asRecord, codexAuxiliary, framesLast, jsonOf, parseJson, pathOf, readHttp, str } from "./parse.js";
 import { copiedBytes, unpackRow } from "./row-pack.js";
 import { YIELD_BYTES } from "./row-pieces.js";
@@ -501,6 +501,9 @@ const conversationLock = (key: ConversationKey) => `conversation\u0000${JSON.str
 
 const turnKey = (t: TurnRecord) => `${t.deviceId}\u0000${t.streamId}\u0000${t.turnId}`;
 
+/** One socket of one agent: `listRowsOfExchange` gives the same rows for each turn with this name. */
+const socketKey = (t: TurnRecord, ex: string) => JSON.stringify([t.deviceId, t.streamId, t.agentKey || null, t.agentKey ? null : t.pid, ex]);
+
 /** The id of the message at this place of a turn: the same for every write of the turn. */
 export const l0Id = (device: string, stream: string, session: string, turn: string, index: number) =>
   `l0-${createHash("sha256").update(`${device}\u0000${stream}\u0000${session}\u0000${turn}\u0000${index}`).digest("hex").slice(0, 40)}`;
@@ -546,7 +549,7 @@ export class DeviceCaptureService {
         now: d.now,
         log: d.log,
         locked: (key, fn) => this.locked(conversationLock(key), fn),
-        exchanges: (turn, calls, kept) => this.exchangesWithCalls(turn, calls, kept),
+        exchanges: (turn, calls, kept, last) => this.exchangesWithCalls(turn, calls, kept, last),
         wake: () => void this.exportPass().catch(() => undefined),
         stopped: () => this.stopped,
       });
@@ -1761,35 +1764,52 @@ export class DeviceCaptureService {
 
   /**
    * The exchanges of a turn for the form of the conversations; a socket with a call of `calls` also with its later rows.
-   * `kept` is shared by all reads of one version, so each piece of a conversation is unzipped once.
+   * `kept` is shared by all reads of one version, so each piece of a conversation is unzipped once. With `last`, which is
+   * shared too, the turns on one socket also share one list of its rows and one read of them.
    */
-  private async exchangesWithCalls(turn: TurnRecord, calls: Set<number>, kept: KeptConversations): Promise<TurnExchange[]> {
+  private async exchangesWithCalls(turn: TurnRecord, calls: Set<number>, kept: KeptConversations, last?: LastSocket): Promise<TurnExchange[]> {
     const { store } = this.d;
-    const groups = await this.listExchanges(turn, kept);
+    const groups = await this.listExchanges(turn, kept, last);
     // A late request would use another record name and leave that record behind.
     if (store.turnOfKey(turn)?.rev !== turn.rev) throw new RowsGone();
     return groups.map((group) => {
       const rows = () => store.readRows(turn, framesLast(group), kept);
       const own = group.some((r) => calls.has(r.seq));
       if (!group.some((r) => r.kind.startsWith("ws-"))) return own ? { rows, all: rows } : { rows };
-      if (!own && !this.hasEarlierCalls(turn, group[0]!.ex!)) return { rows };
-      return { rows, all: () => store.readRows(turn, framesLast(store.listRowsOfExchanges(turn, [group[0]!.ex!], Number.MAX_SAFE_INTEGER)), kept) };
+      const ex = group[0]!.ex!;
+      if (!own && !this.hasEarlierCalls(turn, ex)) return { rows };
+      const key = socketKey(turn, ex);
+      return { rows, key, all: () => this.wholeSocket(turn, ex, socketOf(last ?? {}, key), kept) };
     });
+  }
+
+  /** All rows of a socket of the agent of `turn`, also those after the turn. */
+  private async *wholeSocket(turn: TurnRecord, ex: string, held: LastSocket, kept: KeptConversations): AsyncGenerator<CaptureRow, void, void> {
+    yield* this.d.store.readRows(turn, framesLast(await this.heldList(turn, ex, held)), kept);
+  }
+
+  /** The list of the rows of a socket, made once while `held` has this socket. */
+  private async heldList(turn: TurnRecord, ex: string, held: LastSocket): Promise<ListedRow[]> {
+    if (!held.list) {
+      const at = { deviceId: turn.deviceId, streamId: turn.streamId, ex };
+      // The list ends at this number too: nothing runs between the two.
+      const head = this.d.store.socketHead(at);
+      held.grew = () => this.d.store.socketHead(at) > head;
+      held.list = await this.d.store.listRowsOfExchange(turn, ex);
+    }
+    return held.list;
   }
 
   /** True when a request of the socket before the turn is a call of a conversation, or its turn still waits for the step. */
   private hasEarlierCalls(turn: TurnRecord, ex: string): boolean {
     const { store } = this.d;
-    const before = store.listRowsOfExchanges(turn, [ex], turn.startSeq);
-    if (before.length === 0) return false;
-    const first = before[0]!.seq;
-    const calls = new Set(store.storedCalls(turn.deviceId, turn.streamId, first - 1, turn.startSeq));
+    const earlier = store.exchangeStart(turn, ex, turn.startSeq);
     // A reply of a turn that waits goes up with the same bytes without this read. The read lets the log count each such
     // reply, and it is made only while an earlier turn waits.
-    return before.some((r) => calls.has(r.seq)) || store.rowsWaitForStep(turn, first, turn.startSeq);
+    return !!earlier && (earlier.call || store.rowsWaitForStep(turn, earlier.first, turn.startSeq));
   }
 
-  private async listExchanges(turn: TurnRecord, kept: KeptConversations): Promise<ListedRow[][]> {
+  private async listExchanges(turn: TurnRecord, kept: KeptConversations, last?: LastSocket): Promise<ListedRow[][]> {
     const { store } = this.d;
     const turnRows = await store.listRowsOfTurn(turn, turn.startSeq);
     const sockets: string[] = [];
@@ -1800,8 +1820,14 @@ export class DeviceCaptureService {
         break;
       }
     }
-    const earlier = store.listRowsOfExchanges(turn, sockets, turn.startSeq);
-    return groupByExchange([...earlier, ...turnRows]);
+    if (!last) return groupByExchange([...store.listRowsOfExchanges(turn, sockets, turn.startSeq), ...turnRows]);
+    // The same rows, from the list of the whole socket: a list for each turn costs the socket again each time.
+    const earlier: ListedRow[] = [];
+    for (const ex of sockets) {
+      const held = socketOf(last, socketKey(turn, ex));
+      for (const r of await this.heldList(turn, ex, held)) if (r.seq <= turn.startSeq) earlier.push(r);
+    }
+    return groupByExchange([...earlier.sort((a, b) => a.seq - b.seq), ...turnRows]);
   }
 
   /** True when the turn's L0 is written; the reason when it cannot be now; false when it is left for the next pass (reopened meanwhile). */

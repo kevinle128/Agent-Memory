@@ -11,7 +11,7 @@ import { askRecords, type LangfuseConnection, type LangfuseRecord } from "./lang
 import type { LangfuseSender } from "./langfuse-export.js";
 import {
   bodyPacker, callRecordId, conversationRecordId, conversationSpan, conversationTraceId, conversationTurnSpans, pause,
-  type CallRef, type ConversationSpan, type TurnExchange, type TurnSpan,
+  type CallRef, type ConversationSpan, type LastSocket, type TurnExchange, type TurnSpan,
 } from "./langfuse-trace.js";
 import { RowsGone, type ConversationKey, type ConversationVersion, type DeviceCaptureStore, type KeptConversations, type TurnRecord } from "./store.js";
 
@@ -40,8 +40,8 @@ export interface ConversationExportDeps {
   log: { info(msg: string): void; warn(msg: string): void };
   /** Runs `fn` alone with the other work on the conversation of this key. */
   locked<T>(key: ConversationKey, fn: () => Promise<T>): Promise<T>;
-  /** The exchanges of a turn; one that holds a row of `calls` comes with all its rows. All reads of a version share `kept`. */
-  exchanges(turn: TurnRecord, calls: Set<number>, kept: KeptConversations): Promise<TurnExchange[]>;
+  /** The exchanges of a turn; one that holds a row of `calls` comes with all its rows. All reads of a version share `kept` and `last`. */
+  exchanges(turn: TurnRecord, calls: Set<number>, kept: KeptConversations, last?: LastSocket): Promise<TurnExchange[]>;
   /** Asks for a pass of the export. */
   wake(): void;
   stopped(): boolean;
@@ -311,15 +311,27 @@ export class ConversationExport {
     }
     const unproved = store.lostProofs(id, v.n);
     const kept: KeptConversations = new Map();
+    const socket: LastSocket = {};
     const spans: Built["spans"] = [];
     const answers: { n: number; sha256: string }[] = [];
     let last: ConversationSpan["call"];
     // Replies that this version holds while the turn of their request waits for the step.
     let early = 0;
+    // The hash of the reply in each record that this build made, by the row of its request.
+    const made = new Map<string, string>();
     for (const { turn, calls } of found) {
+      const request = (seq: number) => `${turn.deviceId} ${turn.streamId} ${seq}`;
+      const lost = (seq: number) => store.unproveCall(turn.deviceId, turn.streamId, seq);
+      // A turn on a socket that was read already can be built without a wait of its own.
+      await pause();
       const inCall = (seq: number, answerSha256: string): boolean => {
         // No turn waits for another: the reply goes up here and the call keeps its proof. Its tokens can count twice later.
-        if (!store.rowsWaitForStep(turn, seq)) return store.callTakesReply(turn.deviceId, turn.streamId, seq, answerSha256);
+        if (!store.rowsWaitForStep(turn, seq)) {
+          if (!store.callTakesReply(turn.deviceId, turn.streamId, seq, answerSha256)) return false;
+          // The record of this build can hold less of the reply: the call must not be proved with it.
+          if ((made.get(request(seq)) ?? answerSha256) !== answerSha256) lost(seq);
+          return true;
+        }
         early += 1;
         return false;
       };
@@ -336,14 +348,15 @@ export class ConversationExport {
         if (s.held?.get(c.n) === c.answer && c.n !== v.n) continue;
         refs.set(c.seq, { n: c.n, conversation: trace, ranges: (await gunzipAsync(c.ranges)).toString("utf8"), sha256: c.sha256 });
       }
-      const exchanges = await this.d.exchanges(turn, new Set([...here.keys(), ...own]), kept);
+      const exchanges = await this.d.exchanges(turn, new Set([...here.keys(), ...own]), kept, socket);
       // A call of another conversation goes with that one.
       const call = (seq: number) => refs.get(seq) ?? (own.has(seq) ? null : undefined);
-      for await (const span of conversationTurnSpans(turn, exchanges, { sessionId: v.key.sessionId, call, rest, inCall, heldTo })) {
+      for await (const span of conversationTurnSpans(turn, exchanges, { sessionId: v.key.sessionId, call, rest, inCall, heldTo, lost, last: socket })) {
         spans.push({ owner: calls[0]!.traceId, span });
         if (!span.call) continue;
         const { n } = here.get(span.call.seq)!;
         answers.push({ n, sha256: span.call.answerSha256 });
+        made.set(request(span.call.seq), span.call.answerSha256);
         if (n === v.n) last = span.call;
       }
     }

@@ -196,7 +196,8 @@ describe("rows in pieces", () => {
   });
 
   it("a damaged or missing piece is an error, never a wrong row", async () => {
-    const packed = (await packPieces(row(1, randomBytes(200_000)), () => undefined))!;
+    const packed = (await packPieces(row(1, seededBytes(1, 200_000)), () => undefined))!;
+    expect(packed.pieces.length).toBeGreaterThan(1);
     await expect(openPieces(readPieces(packed.body, () => () => undefined))).rejects.toThrow("missing");
     await expect(openPieces(readPieces(packed.body, () => () => packed.pieces[0]!.packed))).rejects.toThrow("damaged");
   });

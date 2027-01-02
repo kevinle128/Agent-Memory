@@ -373,6 +373,8 @@ type ReadRow = ReadBody & { src: string; request?: { stored: ConversationRow; ra
 
 /** The stored bytes of a turn that one step of a read takes. */
 const READ_STEP_BYTES = 4 * 1024 * 1024;
+/** The rows that one window of the list of a socket takes at most from each file. */
+const LIST_ROWS = 1000;
 /** Small rows unpacked at once by a read that keeps none: each one takes memory of its own, and more are not faster. */
 const UNPACK_ROWS = 64;
 /** A step also yields after this time so other requests can run on a busy event loop. */
@@ -2382,15 +2384,63 @@ export class DeviceCaptureStore {
     return this.readInSteps(t, () => this.listRowsOfExchanges(t, exchanges, upToSeq));
   }
 
-  /** The rows of `rowsOfExchanges` without their bodies. */
-  listRowsOfExchanges(t: TurnRecord, exchanges: string[], upToSeq: number): ListedRow[] {
+  /** The rows of `rowsOfExchanges` without their bodies, those after `after` only. */
+  listRowsOfExchanges(t: TurnRecord, exchanges: string[], upToSeq: number, after = 0): ListedRow[] {
     if (exchanges.length === 0 || upToSeq <= 0) return [];
     const marks = exchanges.map(() => "?").join(", ");
     const keyed = t.agentKey ? "agent_key = ?" : "agent_key IS NULL AND pid IS ?";
     // Without the hint SQLite walks the key's whole stream up to `upToSeq` to skip the ORDER BY sort.
-    const parts = this.files().map((f) => `SELECT '${f}' AS src, seq, length(body) AS bytes, ex, kind FROM ${f}.device_capture_rows INDEXED BY device_capture_rows_ex WHERE device_id = ? AND stream_id = ? AND seq <= ? AND ex IN (${marks}) AND ${keyed}`);
+    const parts = this.files().map((f) => `SELECT '${f}' AS src, seq, length(body) AS bytes, ex, kind FROM ${f}.device_capture_rows INDEXED BY device_capture_rows_ex WHERE device_id = ? AND stream_id = ? AND seq > ? AND seq <= ? AND ex IN (${marks}) AND ${keyed}`);
     const statement = this.db.prepare(this.oneRowEach(parts));
-    return this.listed(statement, this.files().flatMap(() => [t.deviceId, t.streamId, upToSeq, ...exchanges, t.agentKey ? t.agentKey : t.pid]));
+    return this.listed(statement, this.files().flatMap(() => [t.deviceId, t.streamId, after, upToSeq, ...exchanges, t.agentKey ? t.agentKey : t.pid]));
+  }
+
+  /**
+   * All rows of one exchange (socket) of a turn's key, listed in windows so that other work runs between them. The list
+   * ends at the last row that the exchange has when it begins.
+   */
+  async listRowsOfExchange(t: TurnRecord, ex: string): Promise<ListedRow[]> {
+    const rows = this.files().map((f) => `SELECT seq FROM ${f}.device_capture_rows INDEXED BY device_capture_rows_ex WHERE device_id = ? AND stream_id = ? AND ex = ?`);
+    const last = this.socketHead({ deviceId: t.deviceId, streamId: t.streamId, ex });
+    const ends = rows.map((sql) => this.db.prepare(`${sql} AND seq > ? ORDER BY seq LIMIT 1 OFFSET ${LIST_ROWS - 1}`));
+    const state = () => [this.leftCore(t), this.turnOfKey(t)?.rev];
+    const listed: ListedRow[] = [];
+    let before: ReturnType<typeof state> | undefined;
+    let pausedAt = performance.now();
+    for (let from = 0; from < last; ) {
+      const upTo = Math.min(last, ...ends.map((end) => Number((end.get(t.deviceId, t.streamId, ex, from) as { seq: number } | undefined)?.seq ?? last)));
+      for (const row of this.listRowsOfExchanges(t, [ex], upTo, from)) listed.push(row);
+      from = upTo;
+      if (from < last && performance.now() - pausedAt >= READ_STEP_MS) {
+        before ??= state();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        pausedAt = performance.now();
+      }
+    }
+    if (before && state().some((now, i) => now !== before[i])) throw new RowsGone();
+    return listed;
+  }
+
+  /**
+   * Of the rows that `listRowsOfExchanges` gives for one exchange up to `upToSeq`: the number of the first one, and whether
+   * one of them is the request of a call of a conversation. Undefined when there is none. Asked without a list: a socket
+   * can hold hundreds of thousands of rows.
+   */
+  exchangeStart(t: TurnRecord, ex: string, upToSeq: number): { first: number; call: boolean } | undefined {
+    const keyed = t.agentKey ? "r.agent_key = ?" : "r.agent_key IS NULL AND r.pid IS ?";
+    const key = t.agentKey ? t.agentKey : t.pid;
+    const files = this.files();
+    const firsts = files.flatMap((f) => {
+      const row = this.db.prepare(`SELECT r.seq AS seq FROM ${f}.device_capture_rows r INDEXED BY device_capture_rows_ex WHERE r.device_id = ? AND r.stream_id = ? AND r.ex = ? AND r.seq <= ? AND ${keyed} ORDER BY r.seq LIMIT 1`)
+        .get(t.deviceId, t.streamId, ex, upToSeq, key) as { seq: number } | undefined;
+      return row ? [Number(row.seq)] : [];
+    });
+    if (firsts.length === 0) return undefined;
+    const first = Math.min(...firsts);
+    const here = files.map((f) => `EXISTS (SELECT 1 FROM ${f}.device_capture_rows r WHERE r.device_id = c.device_id AND r.stream_id = c.stream_id AND r.seq = c.seq AND r.ex = ? AND ${keyed})`).join(" OR ");
+    const call = this.db.prepare(`SELECT 1 FROM main.device_capture_turn_calls c WHERE c.device_id = ? AND c.stream_id = ? AND c.seq >= ? AND c.seq <= ? AND (${here}) LIMIT 1`)
+      .get(t.deviceId, t.streamId, first, upToSeq, ...files.flatMap(() => [ex, key]));
+    return { first, call: call !== undefined };
   }
 
   /** Returns the `rev` of the completed turn. */
@@ -3118,14 +3168,19 @@ export class DeviceCaptureStore {
     for (const c of calls) this.unproveCallAt(Number(c.conversation), Number(c.n));
   }
 
-  private unproveCallAt(conversation: number, n: number): void {
-    if (this.unprove(conversation, n)) this.db.prepare("UPDATE main.device_capture_conversation_pieces SET answer_sha256 = NULL WHERE conversation = ? AND n = ?").run(conversation, n);
+  private unproveCallAt(conversation: number, n: number): boolean {
+    const taken = this.unprove(conversation, n);
+    if (taken) this.db.prepare("UPDATE main.device_capture_conversation_pieces SET answer_sha256 = NULL WHERE conversation = ? AND n = ?").run(conversation, n);
+    return taken;
   }
 
-  /** The call whose request is the row `seq` got more of its answer, as from a socket after the end of its turn. */
-  unproveCall(deviceId: string, streamId: string, seq: number): void {
+  /**
+   * The call whose request is the row `seq` got more of its answer, as from a socket after the end of its turn. False when
+   * there is no proof to take: the request has no call, or the call cannot be sent again.
+   */
+  unproveCall(deviceId: string, streamId: string, seq: number): boolean {
     const call = this.db.prepare("SELECT conversation, n FROM main.device_capture_turn_calls WHERE device_id = ? AND stream_id = ? AND seq = ?").get(deviceId, streamId, seq) as { conversation: number; n: number } | undefined;
-    if (call) this.tx(() => this.unproveCallAt(Number(call.conversation), Number(call.n)));
+    return !!call && this.tx(() => this.unproveCallAt(Number(call.conversation), Number(call.n)));
   }
 
   /**
@@ -3670,6 +3725,11 @@ export class DeviceCaptureStore {
       userId: String(r.user_id), kind: String(r.kind), tool: r.tool as string | null, ex: r.ex as string | null, agentKey: r.agent_key as string | null,
       pid: r.pid === null ? null : Number(r.pid), t: Number(r.t), digest: r.digest as string | null, body,
     };
+  }
+
+  /** The number of the last row of a socket, over the files and all agents. */
+  socketHead(s: { deviceId: string; streamId: string; ex: string }): number {
+    return Math.max(0, ...this.files().map((f) => Number((this.db.prepare(`SELECT MAX(seq) AS m FROM ${f}.device_capture_rows INDEXED BY device_capture_rows_ex WHERE device_id = ? AND stream_id = ? AND ex = ?`).get(s.deviceId, s.streamId, s.ex) as { m: number | null }).m ?? 0)));
   }
 
   /**
