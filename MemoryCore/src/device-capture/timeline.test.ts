@@ -146,6 +146,18 @@ describe("claude", () => {
     expect(shape(out.items)).toEqual(["error:unreadable:unreadable request", "user_message:hi", "assistant_message:hello"]);
     expect(out.failed).toBe(1);
   });
+
+  it("a model request with a corrupt zstd body gives one unreadable item, and a corrupt non-model request is skipped", async () => {
+    const corrupt = (path: string) => httpRequest(path, null, { "content-encoding": "zstd" }, zstdCompressSync(Buffer.from("{}")).subarray(0, 8));
+    const rows: CaptureRow[] = [
+      { seq: 1, t: T, kind: "req", ex: "bad", tool: "claude", raw: corrupt("/v1/messages?beta=true").toString("base64") },
+      { seq: 2, t: T, kind: "req", ex: "other", tool: "claude", raw: corrupt("/api/event_logging/batch").toString("base64") },
+      ...claudeRows(3, "e3", [userText("hi")], [{ type: "text", text: "hello" }]),
+    ];
+    const out = await buildTimeline("claude", rows, ctx);
+    expect(shape(out.items)).toEqual(["error:unreadable:unreadable request", "user_message:hi", "assistant_message:hello"]);
+    expect(out.failed).toBe(1);
+  });
 });
 
 // ── codex ────────────────────────────────────────────────────────────────────────────────────────
@@ -318,6 +330,19 @@ describe("codex", () => {
     ];
     const out = await buildTimeline("codex", rows, ctx);
     expect([shape(out.items), out.failed, out.unreadable]).toEqual([["user_message:hello packed", "assistant_message:Hi there."], 0, []]);
+  });
+
+  it("the HTTP path gives one unreadable item for a model request with a corrupt zstd body, and reads the next one", async () => {
+    const corrupt = (path: string) => httpRequest(path, null, { "content-encoding": "zstd" }, zstdCompressSync(Buffer.from("{}")).subarray(0, 8));
+    const good = httpRequest("/backend-api/codex/responses", { model: "gpt", input: [userItem("hello after")] });
+    const rows: CaptureRow[] = [
+      { seq: 1, t: T, kind: "req", ex: "z1", tool: "codex", raw: corrupt("/backend-api/codex/responses").toString("base64") },
+      { seq: 2, t: T, kind: "req", ex: "z2", tool: "codex", raw: corrupt("/backend-api/other").toString("base64") },
+      { seq: 3, t: T, kind: "req", ex: "z3", tool: "codex", raw: good.toString("base64") },
+      { seq: 4, t: T, kind: "res", ex: "z3", tool: "codex", raw: httpResponse(200, sse(...answerEvents("Hi there."))).toString("base64") },
+    ];
+    const out = await buildTimeline("codex", rows, ctx);
+    expect([shape(out.items), out.failed]).toEqual([["error:unreadable:unreadable request", "user_message:hello after", "assistant_message:Hi there."], 1]);
   });
 });
 
