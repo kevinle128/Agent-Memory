@@ -340,6 +340,9 @@ function nextCall(h: Rig) {
   return batch(call(2 * k + 1, 2 * k + 1), [mark(`t${k + 1}`, 2 * k + 2)]);
 }
 
+/** The rows and the mark of one call of the chat of another session. */
+const otherChat = (seq: number, sessionId: string) => batch(call(seq, 1, { "x-claude-code-session-id": sessionId }), [mark(sessionId, seq + 1)]);
+
 /** A call that comes while a pass runs. Not with `h.send`: that one waits for the pass that runs. */
 async function callDuringPass(h: Rig) {
   const k = cursors(h)[0]![0]!;
@@ -502,7 +505,7 @@ describe("the export of conversations: what goes up and when", () => {
   });
 
   for (const failed of [{ outcome: "down", status: 503 }, { outcome: "transient", status: 503 }, { outcome: "broken", error: "TimeoutError" }] as const) {
-    it(`starts the session again from its first POST after the wait of the team, when a POST is ${failed.outcome}`, async () => {
+    it(`starts the session again from its first POST after its wait, when a POST is ${failed.outcome}`, async () => {
       const { h, lf } = await exporting();
       await h.send(batch(call(1, 1), [mark("t1", 2)]));
       // The records of the calls are taken, the conversation is not.
@@ -513,7 +516,8 @@ describe("the export of conversations: what goes up and when", () => {
       h.now += MIN;
       await pass(h);
       expect([posts, lf.conversations()]).toEqual([2, []]);
-      h.now += 2 * MIN;
+      // After a broken connection the session also has a wait of its own, as after a refusal.
+      h.now += (failed.outcome === "broken" ? 15 : 2) * MIN;
       await pass(h);
       h.now += MIN;
       await pass(h);
@@ -1709,9 +1713,6 @@ describe("the export of conversations: which calls go up again", () => {
     return (r: FakeRequest) => r.query.get("filter")!.includes(id);
   }
 
-  /** The rows and the mark of one call of the chat of another session. */
-  const otherChat = (seq: number, sessionId: string) => batch(call(seq, 1, { "x-claude-code-session-id": sessionId }), [mark(sessionId, seq + 1)]);
-
   it("does not send a version whose question came due while another question ran", async () => {
     const { h, lf } = await exporting();
     const began = h.now;
@@ -1790,5 +1791,208 @@ describe("the export of conversations: which calls go up again", () => {
     await passAt(64 * MIN);
     expect(lf.requests.filter((r) => first(r) || third(r)).map((r) => (first(r) ? "first" : "third"))).toEqual(["first", "first", "third"]);
     expect(cursors(h)[0]).toEqual([1, 1]);
+  });
+});
+
+describe("the export of conversations: a chat whose send fails", () => {
+  const SENT: SendOutcome = { outcome: "sent" };
+  const TIMEOUT: SendOutcome = { outcome: "broken", error: "TimeoutError" };
+  const HTTP_504: SendOutcome = { outcome: "transient", status: 504 };
+  const traceOfChat = (sessionId: string) => conversationTraceId({ userId: "user-a", teamId: "team-1", tool: "claude", sessionId, subagentId: "" });
+
+  /** A Core with a chat of one call for each session, in this order in the list. `tried` holds the chat of each POST that failed. */
+  async function ready(...sessions: string[]) {
+    const { h, lf } = await exporting();
+    for (const [i, id] of sessions.entries()) await h.send(otherChat(2 * i + 1, id));
+    await h.drain();
+    const tried: string[] = [];
+    /** From now on each POST of these chats gets `outcome`. Each POST of a chat names its conversation. */
+    const fails = (outcome: SendOutcome, ...failing: string[]) => {
+      lf.answer = (json) => {
+        const id = failing.find((f) => json.includes(traceOfChat(f)));
+        if (!id) return SENT;
+        tried.push(id);
+        return outcome;
+      };
+    };
+    const passAfter = async (minutes: number) => {
+      h.now += minutes * MIN;
+      await pass(h);
+    };
+    const up = () => lf.conversations().map((c) => c.traceId);
+    return { h, lf, tried, fails, passAfter, up };
+  }
+
+  it("sends the other chats when each POST of the first one gets a timeout", async () => {
+    const { h, tried, fails, passAfter } = await ready("a", "b", "c");
+    fails(TIMEOUT, "a");
+    for (const minutes of [31, 3, 3]) await passAfter(minutes);
+    expect([cursors(h), tried]).toEqual([[[1, 0], [1, 1], [1, 1]], ["a"]]);
+    await passAfter(15);
+    expect(tried).toEqual(["a", "a"]);
+  });
+
+  for (const [what, answer] of [
+    ["gets HTTP 504", (json: string) => (json.includes(traceOfChat("a")) ? HTTP_504 : SENT)],
+    // The records of its calls are taken, and then Langfuse does not pass its health check before the conversation.
+    ["finds Langfuse down after its first POST", (json: string): SendOutcome => (json.includes(traceOfChat("a")) && json.includes('"name":"conversation"') ? { outcome: "down", status: 503 } : SENT)],
+  ] as const) {
+    it(`sends the other chats when the first one ${what} each time`, async () => {
+      const { h, lf, passAfter } = await ready("a", "b", "c");
+      lf.answer = answer;
+      for (const minutes of [31, 3, 3]) await passAfter(minutes);
+      expect(cursors(h)).toEqual([[1, 0], [1, 1], [1, 1]]);
+    });
+  }
+
+  it("gives two chats that always fail a turn each, and sends the others", async () => {
+    const { h, tried, fails, passAfter } = await ready("a", "b", "c", "d");
+    fails(HTTP_504, "a", "b");
+    await passAfter(31);
+    for (let round = 0; round < 6; round++) await passAfter(3);
+    expect(cursors(h)).toEqual([[1, 0], [1, 0], [1, 1], [1, 1]]);
+    expect(tried).toEqual(["a", "b", "a", "b", "a", "b", "a"]);
+  });
+
+  it("sends a chat that failed once before a chat that came after the failure", async () => {
+    const { h, fails, passAfter, up } = await ready("a");
+    fails(HTTP_504, "a");
+    await passAfter(31);
+    // The new chat comes in the stop of the team, and is ready 30 minutes later.
+    h.now += MIN;
+    await h.send(otherChat(3, "new"));
+    await h.drain();
+    fails(HTTP_504, "new");
+    await passAfter(31);
+    expect(up()).toEqual([traceOfChat("a")]);
+  });
+
+  it("puts a chat that got a timeout behind the chats that are in the list", async () => {
+    const { h, fails, passAfter, up } = await ready("a");
+    await passAfter(29);
+    await h.send(otherChat(3, "b"));
+    await h.drain();
+    fails(TIMEOUT, "a");
+    await passAfter(2);
+    // The wait of the first chat is over when the second one is ready.
+    await passAfter(29);
+    expect(up()).toEqual([traceOfChat("b")]);
+  });
+
+  it("keeps the order of the sends after a failed question", async () => {
+    const { lf, passAfter, up } = await ready("a", "b");
+    lf.drop = () => true;
+    await passAfter(31);
+    lf.drop = () => false;
+    // The question about the first chat fails once.
+    lf.refuses = () => true;
+    await passAfter(1);
+    lf.refuses = () => false;
+    await passAfter(15);
+    expect(up().slice(2)).toEqual([traceOfChat("a"), traceOfChat("b")]);
+  });
+
+  it("keeps the order of the questions after a POST that stops the team", async () => {
+    const { lf, fails, passAfter } = await ready("a", "b");
+    lf.drop = () => true;
+    await passAfter(31);
+    fails(HTTP_504, "a");
+    await passAfter(15);
+    const from = lf.requests.length;
+    await passAfter(3);
+    const chatOf = (r: FakeRequest) => (r.query.get("filter")!.includes(conversationRecordId(traceOfChat("a"))) ? "a" : "b");
+    expect(lf.requests.slice(from).map(chatOf)).toEqual(["a", "b"]);
+  });
+
+  it("proves a chat that failed twice, once Langfuse takes it", async () => {
+    const { h, lf, tried, fails, passAfter, up } = await ready("a");
+    fails(HTTP_504, "a");
+    await passAfter(31);
+    await passAfter(3);
+    lf.answer = () => SENT;
+    await passAfter(3);
+    await passAfter(1);
+    expect([tried, cursors(h), lf.calls().map((c) => c.metadata.call), up()]).toEqual([["a", "a"], [[1, 1]], ["1"], [traceOfChat("a")]]);
+  });
+
+  for (const [what, outcome] of [["HTTP 504", HTTP_504], ["a timeout", TIMEOUT]] as const) {
+    it(`asks and sends nothing of the team for 2 minutes after a POST that stops it with ${what}`, async () => {
+      const { h, lf, tried, fails, passAfter } = await ready("c");
+      h.now += 2 * MIN;
+      await h.send(otherChat(3, "a"));
+      await h.send(otherChat(5, "b"));
+      await h.drain();
+      // Langfuse keeps nothing of the first chat, so that it is asked again.
+      lf.drop = () => true;
+      await passAfter(29);
+      lf.drop = () => false;
+      fails(outcome, "a");
+      await passAfter(1.5);
+      const [asked, posted] = [lf.requests.length, lf.bodies.length];
+      // A turn that goes the old way.
+      await h.send(batch(call(7, 3, {}), [mark("old", 8)]));
+      await h.drain();
+      await passAfter(1);
+      expect([lf.requests.length - asked, lf.bodies.length - posted, tried]).toEqual([0, 0, ["a"]]);
+      await passAfter(1.5);
+      expect(lf.requests.length).toBeGreaterThan(asked);
+      expect(lf.bodies.flat().some((c) => c.traceId === traceOf("old"))).toBe(true);
+    });
+  }
+
+  it("waits longer after each timeout, up to a day, and starts with the normal wait again after a proof", async () => {
+    const { h, lf, tried, fails, passAfter } = await ready("a");
+    const anotherCall = async (seq: number, turns: number) => {
+      await h.send(batch(call(seq, turns, { "x-claude-code-session-id": "a" }), [mark(`a${seq}`, seq + 1)]));
+      await h.drain();
+    };
+    fails(TIMEOUT, "a");
+    await passAfter(31);
+    let posts = 1;
+    for (const minutes of [15, 30, 60, 120, 240, 480, 960, 1440, 1440]) {
+      let passed = 0;
+      // A new call in a wait does not make it shorter.
+      if (minutes === 60) {
+        h.now += (passed = 10) * MIN;
+        await anotherCall(3, 3);
+      }
+      await passAfter(minutes - 1 - passed);
+      expect(tried).toHaveLength(posts);
+      await passAfter(1);
+      expect(tried).toHaveLength(++posts);
+    }
+    lf.answer = () => SENT;
+    await passAfter(1440);
+    await passAfter(1);
+    expect(cursors(h)).toEqual([[2, 2]]);
+    await anotherCall(5, 5);
+    fails(TIMEOUT, "a");
+    await passAfter(31);
+    await passAfter(15);
+    expect(tried).toHaveLength(posts + 2);
+  });
+
+  it("sends a chat again right after the stop of the team when it got HTTP 504", async () => {
+    const { lf, fails, passAfter, up } = await ready("a");
+    fails(HTTP_504, "a");
+    await passAfter(31);
+    lf.answer = () => SENT;
+    await passAfter(1);
+    expect(lf.bodies).toHaveLength(0);
+    await passAfter(1);
+    expect(up()).toEqual([traceOfChat("a")]);
+  });
+
+  it("lets the old export go on after each stop while a chat fails each time", async () => {
+    const { h, lf, tried, fails, passAfter } = await ready("a");
+    fails(HTTP_504, "a");
+    await passAfter(31);
+    for (const [i, turn] of ["old-1", "old-2"].entries()) {
+      await h.send(batch(call(3 + 2 * i, 3, {}), [mark(turn, 4 + 2 * i)]));
+      await h.drain();
+      await passAfter(3);
+      expect(lf.bodies.flat().some((c) => c.traceId === traceOf(turn))).toBe(true);
+    }
+    expect(tried).toEqual(["a", "a", "a"]);
   });
 });

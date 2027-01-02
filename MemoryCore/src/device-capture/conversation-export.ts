@@ -71,7 +71,9 @@ interface Pending {
   wait: number;
   warned?: boolean;
   /** The place in the queue of the questions: the lowest one is asked first. */
-  place: number;
+  askPlace: number;
+  /** The place in the queue of the sends, which is another one: the lowest one is sent first. */
+  sendPlace: number;
 }
 
 /** When a session that is not on the way is sent, or asked for. */
@@ -88,14 +90,14 @@ interface Built {
 export class ConversationExport {
   private readonly sessions = new Map<number, Pending>();
   private readonly timers = new Set<NodeJS.Timeout>();
-  /** The last place that was given in the queue of the questions. */
+  /** The last place that was given, in either queue. */
   private places = 0;
 
   constructor(private readonly d: ConversationExportDeps) {
     for (const c of d.store.unprovedConversations()) {
       // Also `latest`, so that new calls do not put off the question after a start.
       const at = d.now() + RESTART_MS;
-      this.sessions.set(c.id, { teamId: c.teamId, due: at, latest: at, askFirst: true, wait: AGAIN_MS, place: ++this.places });
+      this.sessions.set(c.id, { teamId: c.teamId, due: at, latest: at, askFirst: true, wait: AGAIN_MS, askPlace: ++this.places, sendPlace: ++this.places });
     }
   }
 
@@ -115,7 +117,7 @@ export class ConversationExport {
 
   private unsent(teamId: string): Pending {
     const now = this.d.now();
-    return { teamId, due: now + QUIET_MS, latest: now + LONGEST_MS, askFirst: false, wait: AGAIN_MS, place: ++this.places };
+    return { teamId, due: now + QUIET_MS, latest: now + LONGEST_MS, askFirst: false, wait: AGAIN_MS, askPlace: ++this.places, sendPlace: ++this.places };
   }
 
   /** The sessions of one team whose time has come, one at a time. `hold` is the wait of the team, for both exports. */
@@ -131,7 +133,7 @@ export class ConversationExport {
       if (!team) return;
       const answered = await this.ask(teamId, team.connection);
       yield;
-      for (const [id, s] of [...this.sessions]) {
+      for (const [id, s] of [...this.sessions].sort((a, b) => a[1].sendPlace - b[1].sendPlace)) {
         if (this.d.stopped() || this.d.now() < hold.blockedUntil) return;
         if (s.teamId !== teamId) continue;
         // A version on the way goes again only after an answer to its own question in this pass: Langfuse may hold it.
@@ -163,7 +165,7 @@ export class ConversationExport {
       // A proof that one of these calls loses after this point counts against the answer.
       else asked.push({ id, s, v, trace: conversationTraceId(v.key), unproved: s.sent?.unproved ?? store.lostProofs(id, v.n) });
     }
-    asked.sort((a, b) => a.s.place - b.s.place);
+    asked.sort((a, b) => a.s.askPlace - b.s.askPlace);
     const records = new Map<string, LangfuseRecord[]>();
     const answered: typeof asked = [];
     const to = new Date(now + DAY_MS).toISOString();
@@ -185,7 +187,7 @@ export class ConversationExport {
         if (a.s.sent) a.s.sent.askAt = until;
         a.s.wait = Math.min(a.s.wait * 2, MAX_WAIT_MS);
         // Behind each session that is in the list now, and before each one that comes later: none waits for ever.
-        a.s.place = ++this.places;
+        a.s.askPlace = ++this.places;
         log.warn(`device-capture: Langfuse question for conversations failed: ${(e as Error).message}`);
         break;
       }
@@ -243,6 +245,10 @@ export class ConversationExport {
       else {
         hold.blockedUntil = this.d.now() + BACKOFF_MS;
         log.warn(`device-capture: Langfuse export waits (${why.trim()})`);
+        // Behind each session that is in the list now, and before each later one: none waits for ever for its turn.
+        s.sendPlace = ++this.places;
+        // Langfuse can keep a body whose answer did not come, so the same one does not go again soon.
+        if (r.outcome === "broken") this.later(id, s, why.trim(), size);
       }
       return false;
     };
