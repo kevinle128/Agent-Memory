@@ -47,8 +47,8 @@ function mixed() {
   ]) {
     const [full] = signed([{ ...row, seq } as CaptureRow]);
     sent.push(full!);
-    const { t, kind, ex, tool, host, agent, pid, d } = full!;
-    stored.set(seq, { seq, t, kind: "dropped", ex, tool, host, agent, pid, d, reason: "telemetry", of: kind as "req" | "res" });
+    const { t, kind: _, ex, tool, host, agent, pid, d } = full!;
+    stored.set(seq, { seq, t, kind: "dropped", ex, tool, host, agent, pid, d, reason: "telemetry" });
     seq++;
   }
   for (let i = 0; i < 70; i++) add(plain(0, { ex: `after${i}` }));
