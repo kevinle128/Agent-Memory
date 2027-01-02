@@ -1530,6 +1530,28 @@ describe("the export of conversations: a reply over a socket goes up once", () =
     expect(outputs(lf, [["c2", 8]])).toEqual([reply("r2", "begins two", "ends two")]);
   });
 
+  it("reads a socket again when a later turn holds the first frame of a reply whose last frame came after the read", async () => {
+    /** A raw frame of the server, not masked; `op` 0 goes on with the message before it. */
+    const frame = (seq: number, op: number, fin: boolean, payload: Buffer): CaptureRow => {
+      const head = payload.length < 126 ? Buffer.from([(fin ? 0x80 : 0) | op, payload.length]) : Buffer.from([(fin ? 0x80 : 0) | op, 126, payload.length >> 8, payload.length & 255]);
+      return { ...wsFrameRow(seq, "s2c", Buffer.concat([head, payload])), t: T0 + seq, agent: AGENT };
+    };
+    const rows = await asRawFrames([create("one"), started("r1"), part("begins one"), done("r1")]);
+    const ends = Buffer.from(JSON.stringify(part("ends one")));
+    const half = ends.length >> 1;
+    const { h, lf } = await exporting();
+    await h.send(batch([upgrade(1), ...numbered(2, rows.slice(0, 3))], [codex("c1", 4)]));
+    // The later turn has its own call over HTTP, and of the socket only the first frame of the rest of the reply.
+    await h.send(batch([frame(5, 1, false, ends.subarray(0, half)), ...http(6, { session: "cx-1" })], [codex("c2", 7)]));
+    // Its last frame comes after the first turn read the socket, and no turn holds it. No later mark comes.
+    inBuild(h, "c2", () => ingest(h, batch([frame(8, 0, true, ends.subarray(half)), rows[3]!(9)])));
+    await sendAndProve(h);
+    // The call lost its proof in the build, so the next version sends it with the whole reply.
+    await sendAndProve(h);
+    await settled(h, lf);
+    expect(outputs(lf, [["c1", 2]])).toEqual([reply("r1", "begins one", "ends one")]);
+  });
+
   for (const [what, o] of [["", {}], [", with compressed frames", { deflate: true }]] as const) {
     const b = { ...o, ex: "sock-b" };
     it(`sends the end of a reply when the last turn of the build lies on another socket${what}`, async () => {

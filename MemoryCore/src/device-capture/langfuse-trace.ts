@@ -491,6 +491,8 @@ interface ExchangeRead {
   /** The number and the time of each row, and whether it is a reply over HTTP. */
   rows: { seq: number; t: number; res: boolean }[];
   flags: string[];
+  /** The first frame of a reply over a socket that has no last frame yet: no message shows it. */
+  open?: number;
 }
 
 /** What a build holds of the socket that it read last: the list of its rows and what they say. */
@@ -524,9 +526,15 @@ async function readWhole(rows: CaptureRow[] | AsyncIterable<CaptureRow>): Promis
   const messages: Message[] = [];
   const times: ExchangeRead["rows"] = [];
   let ex: string | undefined;
+  let open: number | undefined;
   for await (const row of Array.isArray(rows) ? framesLast(rows) : rows) {
     ex ??= row.ex;
     times.push({ seq: row.seq, t: row.t, res: row.kind === "res" });
+    if (row.kind === "ws-frame" && row.dir !== "c2s" && row.raw) {
+      // The first byte holds the last-frame bit and the opcode; a control frame does not end or start a message.
+      const head = Buffer.from(row.raw.slice(0, 4), "base64")[0] ?? 0;
+      if ((head & 0xf) < 8) open = head & 0x80 ? undefined : (head & 0xf) !== 0 ? row.seq : (open ?? row.seq);
+    }
     const found = await reader.read(row);
     if (!found) continue;
     const request = found.to === "input" && (row.kind === "req" || rec(tryJson(found.part.text)).type === "response.create");
@@ -541,7 +549,7 @@ async function readWhole(rows: CaptureRow[] | AsyncIterable<CaptureRow>): Promis
     if (m.request) current = m;
     else if (m.to === "output" && current) replies.get(current)!.push(m);
   }
-  return { ex, messages, replies, rows: times, flags: reader.flags() };
+  return { ex, messages, replies, rows: times, flags: reader.flags(), open };
 }
 
 /**
@@ -655,9 +663,13 @@ export async function* conversationTurnSpans(
     // turn that holds that request or a row of its reply, and also when nothing was read from its list. No wait may come
     // between this and the use.
     const newest = held?.read && [...held.read.replies].at(-1);
-    // Of that request and its reply rows, the last one up to the end of the turn.
-    const row = newest && newest[0].seq <= turn.endSeq ? (newest[1].findLast((m) => m.seq <= turn.endSeq) ?? newest[0]) : undefined;
-    if (held?.list && (!held.read || (row && ofTurn(row.seq))) && held.grew?.()) {
+    // Of that request and its reply rows, the last one up to the end of the turn. The first frame of a reply that had no
+    // last frame when the socket was read counts as a row of the reply too: its end can be among the rows that came since.
+    const open = held?.read?.open;
+    const row = newest && newest[0].seq <= turn.endSeq
+      ? Math.max((newest[1].findLast((m) => m.seq <= turn.endSeq) ?? newest[0]).seq, open !== undefined && open <= turn.endSeq ? open : 0)
+      : undefined;
+    if (held?.list && (!held.read || (row !== undefined && ofTurn(row))) && held.grew?.()) {
       // Such a read takes the whole socket, so a build makes two at most. After them the call loses its proof without a
       // read, and the next version makes it new. With no proof to take, nothing would send the rows: the socket is read.
       if (!held.read || (held.again = (held.again ?? 0) + 1) <= 2 || !o.lost(newest![0].seq)) held.list = held.read = undefined;
