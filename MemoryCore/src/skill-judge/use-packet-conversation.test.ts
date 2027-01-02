@@ -207,6 +207,22 @@ describe("a turn whose records are not all there", () => {
   });
 });
 
+describe("a turn with a compaction call of Claude Code", () => {
+  it("waits for the record of that call before it says that no call holds the text", async () => {
+    const calls = chat(2, { 2: "notes" });
+    const before = calls[1]!;
+    const messages = [...before.messages!, { role: "assistant", content: before.reply }, { role: "user", content: "write a summary" }];
+    calls.push({ headers: { "x-claude-code-request-class": "compaction" }, messages, reply: [{ type: "text", text: "a summary of the work" }] });
+    const c = await captured(calls);
+    const use = c.loads[0]!;
+    const other = { ...use, load: { ...use.load, sha256: "0".repeat(64) } };
+    expect(await fromLangfuse(c, other, { loads: [other] })).toEqual(NO_TEXT);
+    const record = [...c.records.values()].find((r) => r.type === "generation" && r.output?.includes("a summary of the work"))!;
+    c.records.delete(record.id);
+    expect(await fromLangfuse(c, other, { loads: [other] })).toEqual(NOT_READY);
+  });
+});
+
 /** The second call of the turn of `three`, as the export of the old form sends it. */
 async function oldForm(c: Captured, ex: string): Promise<Stored> {
   const groups = new Map<string, CaptureRow[]>();

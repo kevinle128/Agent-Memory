@@ -1996,3 +1996,25 @@ describe("the export of conversations: a chat whose send fails", () => {
     expect(tried).toEqual(["a", "a", "a"]);
   });
 });
+
+describe("the export of conversations: a compaction call of Claude Code", () => {
+  it("sends it as a small record with its answer and tokens, and the version is proved", async () => {
+    const { h, lf } = await exporting();
+    const instruction = "write a summary of this chat ".repeat(30);
+    const [req, res] = call(3, 0, { ...SESSION, "x-claude-code-request-class": "compaction" }, [...chat(3), { role: "user", content: instruction }]);
+    const answer = JSON.stringify({ content: [{ type: "text", text: "a summary of the work" }], usage: { input_tokens: 4321, output_tokens: 87 } });
+    await h.send(batch([...call(1, 3), req!, { ...res!, raw: httpResponse(200, answer, { type: "application/json" }).toString("base64") }], [mark("t1", 4)]));
+    await sendAndProve(h);
+    const record = lf.latest(callRecordId(traceOf("t1"), 3))!;
+    const { trace } = await conversationText(h);
+    const text = Buffer.from(lf.latest(conversationRecordId(trace))!.input!);
+    const request = rebuild(JSON.parse(record.input!) as Range[], (at, length) => text.subarray(at, at + length));
+    expect(sha(request.toString())).toBe(record.metadata.sha256);
+    expect(request).toEqual(Buffer.from(req!.raw!, "base64").subarray(-request.length));
+    expect(record.output).toContain("a summary of the work");
+    expect(JSON.parse(attr(JSON.parse(record.json) as Span, "langfuse.observation.usage_details") ?? "null")).toEqual({ input: 4321, output: 87, total: 4408 });
+    // Only the record of the conversation holds the words of the request.
+    expect(lf.bodies.flat().filter((c) => c.name !== "conversation" && c.input?.includes(instruction))).toEqual([]);
+    expect(cursors(h)).toEqual([[2, 2]]);
+  });
+});

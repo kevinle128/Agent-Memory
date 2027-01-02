@@ -99,6 +99,20 @@ describe("claude", () => {
     expect((await buildTimeline("claude", rows, ctx)).items).toEqual([]);
   });
 
+  it("a compaction call adds no item to its turn", async () => {
+    const main = claudeRows(1, "e1", [userText("list the files")], [{ type: "text", text: "a.txt" }]);
+    const compaction = claudeRows(3, "e2", [userText("list the files"), userText("write a summary")], [{ type: "text", text: "a summary" }], { headers: { "x-claude-code-request-class": "compaction" } });
+    const without = (await buildTimeline("claude", main, ctx)).items;
+    expect((await buildTimeline("claude", [...main, ...compaction], ctx)).items).toEqual(without);
+  });
+
+  it("a compaction request that cannot be read gives no item, also no error item", async () => {
+    const headers = { "x-claude-code-request-class": "compaction" };
+    const [req, res] = claudeRows(1, "e1", [], [{ type: "text", text: "a summary" }], { headers });
+    const unreadable = { ...req!, raw: httpRequest("/v1/messages?beta=true", null, headers, Buffer.from("{not json")).toString("base64") };
+    expect((await buildTimeline("claude", [unreadable, res!], ctx)).items).toEqual([]);
+  });
+
   it("a main request with no human text still keeps its tool loop, reply and later results", async () => {
     const agentPrompt = { role: "user", content: [{ type: "text", text: "<paseo-system>wake up</paseo-system>" }] };
     const main = { "x-claude-code-request-class": "main" };
