@@ -433,11 +433,14 @@ function validatePack(r: CaptureRow, b: { from_seq: number; to_seq: number }, ba
   validateRow({ ...r.pack!.row, d: r.d }, b, bad);
 }
 
-/** A `POST /api/event_logging...` request, or the usage report of Codex on its exact path; 64 base64 characters hold both request lines that far. */
+/**
+ * A `POST /api/event_logging...` request, or, on their exact paths, the usage report and the model list of Codex. Codex asks for
+ * the same large list again and again, and Core does not read it. 64 base64 characters hold each of these request lines that far.
+ */
 const isTelemetry = (r: CaptureRow) => {
   if (r.kind !== "req" || typeof r.raw !== "string") return false;
   const line = Buffer.from(r.raw.slice(0, 64), "base64").toString("latin1");
-  return line.startsWith("POST /api/event_logging") || (r.tool === "codex" && /^POST \/backend-api\/codex\/analytics-events\/events[ ?]/.test(line));
+  return line.startsWith("POST /api/event_logging") || (r.tool === "codex" && /^(POST \/backend-api\/codex\/analytics-events\/events|GET \/backend-api\/codex\/models)[ ?]/.test(line));
 };
 
 /** The socket takes a batch whose rows cover `from_seq..to_seq` one after the other, a gap marker standing for the numbers it names. */
