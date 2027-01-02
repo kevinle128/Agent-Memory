@@ -1,4 +1,4 @@
-/** The telemetry and the usage reports of a coding tool are dropped on receipt: their numbers are held by small rows, and no reader shows them. */
+/** The telemetry, the usage reports and the model lists of a coding tool are dropped on receipt: their numbers are held by small rows, and no reader shows them. */
 
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -46,16 +46,19 @@ function setup() {
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 const signed = (rows: CaptureRow[]) => rows.map((r) => ({ ...r, d: sha(JSON.stringify(r)) }));
 
-type Report = { name: string; tool: "claude" | "codex"; host?: string; path: string };
+type Report = { name: string; tool: "claude" | "codex"; host?: string; method?: "GET"; path: string };
 const CLAUDE: Report = { name: "Claude", tool: "claude", host: "api.anthropic.com", path: "/api/event_logging/v2/batch?x=1" };
 const CODEX: Report = { name: "Codex", tool: "codex", path: "/backend-api/codex/analytics-events/events" };
-const REPORTS = [CLAUDE, CODEX, { ...CODEX, name: "Codex, with a query", path: `${CODEX.path}?x=1` }];
+const MODELS: Report = { name: "Codex, its model list", tool: "codex", method: "GET", path: "/backend-api/codex/models" };
+const REPORTS = [CLAUDE, CODEX, { ...CODEX, name: "Codex, with a query", path: `${CODEX.path}?x=1` }, MODELS, { ...MODELS, name: "Codex, its model list with a query", path: `${MODELS.path}?x=1` }];
 
 /** The rows of one report exchange: the request and its reply. */
-function telemetry(seq: number, { tool, host, path }: Report = CLAUDE): CaptureRow[] {
+function telemetry(seq: number, { tool, host, method, path }: Report = CLAUDE): CaptureRow[] {
   const base = { ex: "tel", tool, agent: "ag1", pid: null };
+  // A GET has no body.
+  const request = method ? Buffer.from(`${method} ${path} HTTP/1.1\r\nhost: example\r\n\r\n`) : httpRequest(path, { events: [] });
   return signed([
-    { ...base, seq, t: T0 + 500, kind: "req", ...(host ? { host } : {}), raw: httpRequest(path, { events: [] }).toString("base64") },
+    { ...base, seq, t: T0 + 500, kind: "req", ...(host ? { host } : {}), raw: request.toString("base64") },
     { ...base, seq: seq + 1, t: T0 + 900, kind: "res", status: 200, raw: httpResponse(200, "{}", { type: "application/json" }).toString("base64") },
   ]);
 }
@@ -128,6 +131,19 @@ describe.each(REPORTS)("a report of $name on receipt", (report) => {
     expect(telemetryAnswer).toEqual(modelAnswer);
   });
 
+  it("drops a reply that went up as parts, and asks for the parts again when the batch comes again", async () => {
+    const h = setup();
+    const [req, res] = telemetry(1, report);
+    const first = batch("b1", [req!, asParts(h, res!)]);
+    expect(await send(h, first)).toMatchObject({ status: 200, data: { through: 2, stored_through: 2 } });
+    expect(await send(h, first)).toMatchObject({ status: 409, code: "parts_missing", data: { missing: [0] } });
+    asParts(h, res!);
+    expect(await send(h, first)).toMatchObject({ status: 200, data: { duplicate: true, through: 2 } });
+    await h.service.settle();
+    expect(h.rows()).toEqual([small(req!), small(res!)]);
+    expect(h.gaps()).toEqual([]);
+  });
+
   it("drops the reply that comes in a later batch, and answers the same batch again as a duplicate", async () => {
     const h = setup();
     const [req, res] = telemetry(1, report);
@@ -161,7 +177,11 @@ describe("telemetry on receipt", () => {
     ["codex", "POST /backend-api/codex/analytics-events/events/x"],
     ["codex", "POST /backend-api/codex/analytics-events"],
     ["codex", "POST /backend-api/codex/responses"],
-    ["codex", "GET /backend-api/codex/models"],
+    ["codex", "POST /backend-api/codex/models"],
+    ["codex", "GET /backend-api/codex/models2"],
+    ["codex", "GET /backend-api/codex/models/x"],
+    ["claude", "GET /backend-api/codex/models"],
+    ["agy", "GET /backend-api/codex/models"],
     ["codex", "GET /backend-api/wham/settings/user"],
   ] as const)("keeps the exchange of %s whole: %s", async (tool, line) => {
     const h = setup();
@@ -189,6 +209,7 @@ describe("telemetry on receipt", () => {
   it.each([
     { report: CLAUDE, call: model },
     { report: CODEX, call: codexModel },
+    { report: MODELS, call: codexModel },
   ])("gives the timeline and the Langfuse payload of a turn of $report.name without its report, and exports the small rows", async ({ report, call }) => {
     // The recorder also writes an `open` row for the exchange; it is not a request or a reply, so it stays.
     const open = signed([{ seq: 4, t: T0, kind: "open", ex: "tel", tool: report.tool, agent: "ag1" }]);
@@ -224,6 +245,7 @@ const inOrder = (rows: CaptureRow[]) => signed(rows.map(({ d: _, ...row }, i) =>
 describe.each([
   { report: CLAUDE, call: model },
   { report: CODEX, call: codexModel },
+  { report: MODELS, call: codexModel },
 ])("a report and a model call of $report.name under one exchange id", ({ report, call }) => {
   const [R, r] = telemetry(1, report) as [CaptureRow, CaptureRow];
   const [o, q, s] = call(1, "tel") as [CaptureRow, CaptureRow, CaptureRow];
