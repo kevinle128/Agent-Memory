@@ -472,7 +472,10 @@ export interface CallRef {
 export interface TurnExchange {
   /** The rows as the old way reads them. */
   rows: () => CaptureRow[] | AsyncIterable<CaptureRow>;
-  /** Set when a request of the turn here is in a conversation of its team: every row of the exchange, also after the turn. */
+  /**
+   * Every row of the exchange, also before and after the turn. Set when a request of the turn here is in a conversation of
+   * its team, and for a socket when a reply in the turn can be of a request of an earlier one that has such a record.
+   */
   all?: () => CaptureRow[] | AsyncIterable<CaptureRow>;
 }
 
@@ -566,11 +569,15 @@ async function callSpan(turn: TurnRecord, trace: Attr[], call: CallRef, ex: stri
  * What goes up of one turn in the new form. Each request that `call` names gets a small record with its own answer. With
  * `rest` the turn also gets all that is in no conversation of its team, whole as the old way sends it, and then its turn
  * record without a request and an answer. `call` gives null for a request of a conversation whose record is not sent now.
+ *
+ * A reply over a socket goes up once. `inCall` says that the reply to a request of an earlier turn, `answerSha256` for the
+ * whole of it, goes with the record of that call; else it goes with the turn that holds its rows. A row after `heldTo` is
+ * in no complete turn, so the turn of its request sends it.
  */
 export async function* conversationTurnSpans(
   turn: TurnRecord,
   exchanges: TurnExchange[],
-  o: { sessionId: string; call: (seq: number) => CallRef | null | undefined; rest: boolean },
+  o: { sessionId: string; call: (seq: number) => CallRef | null | undefined; rest: boolean; inCall: (seq: number, answerSha256: string) => boolean; heldTo: number },
 ): AsyncGenerator<ConversationSpan, void, void> {
   const trace = traceAttrs(turn, o.sessionId);
   const ofTurn = (seq: number) => seq > turn.startSeq && seq <= turn.endSeq;
@@ -623,16 +630,25 @@ export async function* conversationTurnSpans(
     }
     if (!o.rest) continue;
     ran(from, to);
-    // Left: such requests with their replies, and what the tool sent that is no request.
+    const own = mine.some((r) => o.call(r.seq) !== undefined);
+    // Left: what the tool sent that no record of a call holds, and the replies that go with this turn.
     const left = [
-      ...messages.filter((m) => m.to === "input" && ofTurn(m.seq) && (!m.request || o.call(m.seq) === undefined)),
-      ...mine.filter((r) => o.call(r.seq) === undefined).flatMap((r) => replies.get(r)!),
+      // A reply without any stored request is of the turn that holds it.
+      ...messages.filter((m) => ofTurn(m.seq) && (m.to === "input" ? !m.request || o.call(m.seq) === undefined : requests.length === 0)),
+      ...[...replies].flatMap(([request, list]) => {
+        const asked = ofTurn(request.seq);
+        const here = list.filter((m) => ofTurn(m.seq) || (own && asked && m.seq > o.heldTo));
+        if (here.length === 0) return [];
+        const taken = asked ? o.call(request.seq) !== undefined : o.inCall(request.seq, sha(wholeValue(list.map((m) => m.part)) ?? ""));
+        return taken ? [] : here;
+      }),
     ].sort((a, b) => a.seq - b.seq);
     const collected = collector();
     for (const m of left) collected.add(m.to, m.part);
     const said = collected.done(reader.flags());
-    // An id of its own: it holds a part of the exchange only, and must not take the place of a record that holds all of it.
-    if (said) yield { json: generationJson(turn, trace, `rest:${ex}`, said, Math.min(...left.map((m) => m.t)), Math.max(...left.map((m) => m.t))), root: false };
+    // With a call in the turn, an id of its own: a part of the exchange must not take the place of a record that holds all of it.
+    const times = own ? left.map((m) => m.t) : [from, to];
+    if (said) yield { json: generationJson(turn, trace, `${own ? "rest" : "ex"}:${ex}`, said, Math.min(...times), Math.max(...times)), root: false };
   }
   if (o.rest) yield rootSpan(turn, trace, startMs, endMs);
 }

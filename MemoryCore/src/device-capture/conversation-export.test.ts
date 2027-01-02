@@ -7,6 +7,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { gunzipSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ARCHIVE, back, fakeObjects, weekLater } from "./archive-test-support.js";
 import { conversationProof, type ProvedCall } from "./conversation-proof.js";
 import { rebuild, type Range } from "./conversation.js";
 import { readCallRecord, readConversation } from "./langfuse-client.js";
@@ -14,7 +15,7 @@ import type { LangfuseSender, SendOutcome } from "./langfuse-export.js";
 import { callRecordId, conversationRecordId, conversationTraceId, turnTraceId } from "./langfuse-trace.js";
 import { AGENT, batch, DEV, mark, rig, STREAM, T0, type Rig } from "./sessions-test-support.js";
 import { DeviceCaptureStore, type CaptureRow, type CaptureStoreOptions } from "./store.js";
-import { claudeSse, fakeLangfuse, httpRequest, httpResponse, sendJson, wsMsgRow, wsOpenRow, type FakeRequest } from "./test-support.js";
+import { claudeSse, fakeLangfuse, httpRequest, httpResponse, sendJson, sse, wsFrameRow, wsFrames, wsMsgRow, wsOpenRow, type FakeRequest } from "./test-support.js";
 
 const rigs: Rig[] = [];
 const servers: { close(): Promise<void> }[] = [];
@@ -760,6 +761,501 @@ describe("the export of conversations: a socket", () => {
     await sendAndProve(h);
     expect(answers(lf)[1]!.split("response.completed")).toHaveLength(2);
     expect(cursors(h)).toEqual([[3, 3]]);
+  });
+});
+
+describe("the export of conversations: a reply over a socket goes up once", () => {
+  const OTHER = "agent-b";
+  const TURNS = ["c0", "c1", "c2", "c3", "c4"];
+
+  const create = (text: string, source?: string) => ({ type: "response.create", model: "gpt", input: [{ type: "message", role: "user", content: [{ type: "input_text", text }] }], ...(source ? { client_metadata: { thread_source: source } } : {}) });
+  /** A request that is in no conversation. */
+  const title = (text: string) => create(text, "thread_title");
+  const started = (id: string) => ({ type: "response.created", response: { id } });
+  const part = (text: string) => ({ type: "response.output_item.done", item: { type: "message", role: "assistant", content: [{ type: "output_text", text }] } });
+  const done = (id: string) => ({ type: "response.completed", response: { id, usage: { input_tokens: 100, output_tokens: 20 } } });
+  /** From the tool, and no request. */
+  const note = { type: "response.processed", note: "said by the tool alone" };
+
+  const codex = (turn: string, end: number, agent = AGENT) => ({ turn_id: turn, session_id: "session-1", tool: "codex" as const, key: { agent }, end_seq: end, ended_at: T0 + end * 10 });
+
+  interface Socket {
+    ex?: string;
+    agent?: string;
+    session?: string;
+    deflate?: boolean;
+  }
+  const upgrade = (seq = 1, o: Socket = {}): CaptureRow => ({
+    ...wsOpenRow(seq, { ex: o.ex, deflate: o.deflate }), t: T0 + seq, agent: o.agent ?? AGENT,
+    req: Buffer.from(`GET /backend-api/codex/responses HTTP/1.1\r\nsession-id: ${o.session ?? "cx-1"}\r\n\r\n`).toString("base64"),
+  });
+  /** The messages of a socket from row `from`, one for each row. */
+  const ws = (from: number, messages: { type: string }[], o: Socket = {}): CaptureRow[] =>
+    messages.map((m, i) => {
+      const seq = from + i;
+      const dir = m.type === "response.create" || m.type === "response.processed" ? "c2s" : "s2c";
+      const row = o.deflate ? wsFrameRow(seq, dir, wsFrames([JSON.stringify(m)], { masked: dir === "c2s", deflate: true })[0]!, { ex: o.ex }) : wsMsgRow(seq, dir, m, { ex: o.ex });
+      return { ...row, t: T0 + seq, agent: o.agent ?? AGENT };
+    });
+  /** One exchange over HTTP, by default of another chat than the one of the socket, with no count of tokens. */
+  const http = (seq: number, o: { session?: string; agent?: string; reply?: unknown[] } = {}): CaptureRow[] => {
+    const row = { ex: `h${seq}`, tool: "codex" as const, agent: o.agent ?? AGENT, pid: null };
+    const request = httpRequest("/backend-api/codex/responses", create(`asked over http ${seq}`), { "session-id": o.session ?? "cx-2" });
+    const reply = o.reply ?? [part(`answered over http ${seq}`), { type: "response.completed", response: { id: `h${seq}` } }];
+    return [
+      { ...row, seq, t: T0 + seq, kind: "req", raw: request.toString("base64") },
+      { ...row, seq: seq + 1, t: T0 + seq + 1, kind: "res", status: 200, raw: httpResponse(200, sse(...reply)).toString("base64") },
+    ];
+  };
+
+  /** The tokens that Langfuse counts: those of the last copy of each record. */
+  const tokens = (lf: Langfuse) =>
+    [...lf.records.values()].reduce((sum, copies) => {
+      const usage = (JSON.parse(copies.at(-1)!.json) as Span).attributes.find((a) => a.key === "langfuse.observation.usage_details")?.value.stringValue;
+      return sum + (usage ? (JSON.parse(usage) as { total: number }).total : 0);
+    }, 0);
+  /** Each generation that ever went up with `text`: its turn, and whether it is the record of a call. */
+  const holders = (lf: Langfuse, text: string, field: "output" | "input" = "output") => {
+    const found = lf.bodies.flat().filter((c) => c.name !== "conversation" && c.name !== "device-turn" && c[field]?.includes(text));
+    return [...new Set(found.map((c) => `${TURNS.find((t) => traceOf(t) === c.traceId)}:${c.metadata.call ? "call" : "other"}`))].sort();
+  };
+  const ofTurn = (lf: Langfuse, turn: string) => lf.bodies.flat().filter((c) => c.traceId === traceOf(turn));
+  const requests = (h: Rig) => h.query<{ seq: number }>(h.sessions, "SELECT seq FROM device_capture_turn_calls ORDER BY seq").map((r) => r.seq);
+  /** Nothing is sent any more, and nothing is left unproved. */
+  async function settled(h: Rig, lf: Langfuse) {
+    const sent = lf.bodies.length;
+    await sendAndProve(h);
+    expect(lf.bodies).toHaveLength(sent);
+    expect(cursors(h).filter(([current, proved]) => current !== proved)).toEqual([]);
+  }
+
+  /** The first turn asks, and its reply ends in the second one, which has a call of another chat. */
+  async function lateEnd(o: Socket = {}) {
+    const { h, lf } = await exporting();
+    await h.send(batch([upgrade(1, o), ...ws(2, [create("one"), started("r1"), part("begins one")], o)], [codex("c1", 4)]));
+    await h.send(batch([...ws(5, [part("ends one"), done("r1")], o), ...http(7)], [codex("c2", 8)]));
+    await sendAndProve(h);
+    return { h, lf };
+  }
+
+  it("counts the tokens of a reply that came in the next turn once, in the record of its request", async () => {
+    const { h, lf } = await exporting();
+    await h.send(batch([upgrade(), ...ws(2, [create("one")])], [codex("c1", 2)]));
+    await h.send(batch([...ws(3, [started("r1"), part("reply one"), done("r1")]), ...http(6)], [codex("c2", 7)]));
+    await sendAndProve(h);
+    expect([holders(lf, "reply one"), tokens(lf)]).toEqual([["c1:call"], 120]);
+    // The record of the request goes up once: what the later turn reads is the reply that it was sent with.
+    expect(lf.records.get(callRecordId(traceOf("c1"), 2))).toHaveLength(1);
+    await settled(h, lf);
+  });
+
+  for (const [what, o] of [["", {}], [", with compressed frames", { deflate: true }]] as const) {
+    it(`sends a reply that begins in one turn and ends in the next once and whole${what}`, async () => {
+      const { h, lf } = await lateEnd(o);
+      expect([holders(lf, "begins one"), holders(lf, "ends one"), tokens(lf)]).toEqual([["c1:call"], ["c1:call"], 120]);
+      expect(lf.records.get(callRecordId(traceOf("c1"), 2))).toHaveLength(1);
+      await settled(h, lf);
+    });
+
+    it(`keeps each agent of one stream to its own replies${what}`, async () => {
+      const { h, lf } = await exporting();
+      const one = { ...o }, two = { ...o, ex: "sock-b", agent: OTHER, session: "cx-3" };
+      await h.send(batch([upgrade(1, one), ...ws(2, [create("one"), started("r1"), part("begins one")], one), upgrade(5, two), ...ws(6, [create("other"), started("r2"), part("begins other")], two)], [codex("c1", 4), codex("c3", 8, OTHER)]));
+      await h.send(batch([...ws(9, [part("ends one"), done("r1")], one), ...ws(11, [part("ends other"), done("r2")], two), ...http(13), ...http(15, { session: "cx-4", agent: OTHER })], [codex("c2", 14), codex("c4", 16, OTHER)]));
+      await sendAndProve(h);
+      expect([holders(lf, "ends one"), holders(lf, "ends other"), tokens(lf)]).toEqual([["c1:call"], ["c3:call"], 240]);
+      await settled(h, lf);
+    });
+  }
+
+  it("sends the late part of a reply to no chat with its own turn, once, when the first turn has another call in the socket", async () => {
+    const { h, lf } = await exporting();
+    await h.send(batch([upgrade(), ...ws(2, [create("one"), started("r1"), part("reply one"), done("r1"), title("name it"), started("r2"), part("begins title")])], [codex("c1", 8)]));
+    await h.send(batch([...ws(9, [part("ends title"), done("r2")]), ...http(11)], [codex("c2", 12)]));
+    await sendAndProve(h);
+    expect([holders(lf, "reply one"), holders(lf, "begins title"), holders(lf, "ends title"), tokens(lf)]).toEqual([["c1:call"], ["c1:other"], ["c2:other"], 240]);
+    await settled(h, lf);
+  });
+
+  it("sends the late part of a reply to no chat with its own turn when the first turn has no call in the socket", async () => {
+    const { h, lf } = await exporting();
+    await h.send(batch([upgrade(), ...ws(2, [title("name it"), started("r1"), part("begins title")]), ...http(5, { session: "cx-3" })], [codex("c1", 6)]));
+    await h.send(batch([...ws(7, [part("ends title"), done("r1")]), ...http(9)], [codex("c2", 10)]));
+    await sendAndProve(h);
+    expect([holders(lf, "begins title"), holders(lf, "ends title"), tokens(lf)]).toEqual([["c1:other"], ["c2:other"], 120]);
+    await settled(h, lf);
+  });
+
+  it("sends each reply once when the next turn has a request of its own in the socket", async () => {
+    const { h, lf } = await exporting();
+    await h.send(batch([upgrade(), ...ws(2, [create("one"), started("r1"), part("begins one")])], [codex("c1", 4)]));
+    await h.send(batch(ws(5, [part("ends one"), done("r1"), create("two"), started("r2"), part("reply two"), done("r2")]), [codex("c2", 10)]));
+    await sendAndProve(h);
+    expect([holders(lf, "ends one"), holders(lf, "reply two"), tokens(lf)]).toEqual([["c1:call"], ["c2:call"], 240]);
+    await settled(h, lf);
+  });
+
+  it("sends a message of the tool with its own turn, without the reply that came beside it", async () => {
+    const { h, lf } = await exporting();
+    await h.send(batch([upgrade(), ...ws(2, [create("one"), started("r1"), part("begins one")])], [codex("c1", 4)]));
+    await h.send(batch([...ws(5, [part("ends one"), done("r1"), note]), ...http(8)], [codex("c2", 9)]));
+    await sendAndProve(h);
+    expect([holders(lf, note.note, "input"), holders(lf, "ends one"), tokens(lf)]).toEqual([["c2:other"], ["c1:call"], 120]);
+    // The id of the record of the whole exchange: it takes the place of one that was sent before.
+    expect(ofTurn(lf, "c2").map((c) => c.id)).toContain(sha(`${traceOf("c2")}:ex:sock`).slice(0, 16));
+    await settled(h, lf);
+  });
+
+  it("does not send a reply again with a later turn when the old way sent its turn and the call went up afterwards", async () => {
+    const { h, lf } = await exporting();
+    h.open(true, OFF);
+    await h.send(batch([upgrade(), ...ws(2, [create("one"), started("r1"), part("begins one")])], [codex("c1", 4)]));
+    h.open(true, ON);
+    await h.send(batch([...ws(5, [part("ends one"), done("r1")]), ...http(7)], [codex("c2", 8)]));
+    h.now += 2 * MIN;
+    await pass(h);
+    h.now += MIN;
+    await pass(h);
+    await sendAndProve(h);
+    expect([holders(lf, "ends one"), tokens(lf)]).toEqual([["c1:call"], 120]);
+  });
+
+  it("sends the late part of a reply to no chat once, with the rest of the turn that has its own call in the socket", async () => {
+    const { h, lf } = await exporting();
+    await h.send(batch([upgrade(), ...ws(2, [title("name it"), started("r1"), part("begins title")])], [codex("c1", 4)]));
+    await h.send(batch(ws(5, [part("ends title"), done("r1"), create("two"), started("r2"), part("reply two"), done("r2")]), [codex("c2", 10)]));
+    await sendAndProve(h);
+    expect([holders(lf, "begins title"), holders(lf, "ends title"), holders(lf, "reply two"), tokens(lf)]).toEqual([["c1:other"], ["c2:other"], ["c2:call"], 240]);
+    await settled(h, lf);
+  });
+
+  it("sends a reply over HTTP that came after its turn with the turn of its request", async () => {
+    const { h, lf } = await exporting();
+    const [request, reply] = http(1, { session: "cx-1", reply: [part("late over http"), done("h1")] });
+    await h.send(batch([request!], [codex("c1", 1)]));
+    await h.send(batch(http(2, { session: "cx-1" }), [codex("c2", 3)]));
+    await h.send(batch([{ ...reply!, seq: 4, t: T0 + 4 }]));
+    await h.drain();
+    await sendAndProve(h);
+    expect([holders(lf, "late over http"), tokens(lf)]).toEqual([["c1:call"], 120]);
+    await settled(h, lf);
+  });
+
+  it("sends a call again for a reply that came after it went up, and the later turn without that reply", async () => {
+    const { h, lf } = await exporting();
+    await h.send(batch([upgrade(), ...ws(2, [create("one"), started("r1"), part("begins one")])], [codex("c1", 4)]));
+    await sendAndProve(h);
+    await h.send(batch([...ws(5, [part("ends one"), done("r1")]), ...http(7)], [codex("c2", 8)]));
+    await h.drain();
+    await sendAndProve(h);
+    await sendAndProve(h);
+    expect([holders(lf, "ends one"), tokens(lf)]).toEqual([["c1:call"], 120]);
+    await settled(h, lf);
+  });
+
+  it("sends a call again once when the later turn has a call of the same chat", async () => {
+    const { h, lf } = await exporting();
+    await h.send(batch([upgrade(), ...ws(2, [create("one"), started("r1"), part("begins one")])], [codex("c1", 4)]));
+    await sendAndProve(h);
+    await h.send(batch([...ws(5, [part("ends one"), done("r1")]), ...http(7, { session: "cx-1" })], [codex("c2", 8)]));
+    await h.drain();
+    await sendAndProve(h);
+    await sendAndProve(h);
+    expect([holders(lf, "ends one"), tokens(lf)]).toEqual([["c1:call"], 120]);
+    // Without and then with the end of its reply: what is built with it takes no proof back again.
+    expect(lf.records.get(callRecordId(traceOf("c1"), 2))).toHaveLength(2);
+    await settled(h, lf);
+  });
+
+  it("does not hold a turn back for a request before it that still waits and has no reply in it", async () => {
+    const { h, lf } = await exporting();
+    // The first turn holds a request that is in no chat, and one over HTTP whose reply comes late.
+    const [request, reply] = http(5, { session: "cx-1" });
+    await h.send(batch([upgrade(), ...ws(2, [title("name it"), started("r1"), done("r1")]), request!], [codex("c1", 5)]));
+    await h.send(batch(ws(6, [create("two"), started("r2"), part("begins two")]), [codex("c2", 8)]));
+    await h.send(batch([...ws(9, [part("ends two"), done("r2")]), ...http(11)], [codex("c3", 12)]));
+    const due = h.store.dueTurns.bind(h.store);
+    const stop = vi.spyOn(h.store, "dueTurns").mockImplementation((limit, o) => due(limit, o).filter((t) => t.turnId !== "c1"));
+    await h.send(batch([{ ...reply!, seq: 13, t: T0 + 13 }]));
+    expect(h.query(h.sessions, "SELECT turn_id FROM device_capture_conversation_due")).toEqual([{ turn_id: "c1" }]);
+    await sendAndProve(h);
+    expect([ofTurn(lf, "c3").some((c) => c.metadata.call !== undefined), holders(lf, "ends two")]).toEqual([true, []]);
+    stop.mockRestore();
+    await h.drain();
+    await sendAndProve(h);
+    await sendAndProve(h);
+    expect(holders(lf, "ends two")).toEqual(["c2:call"]);
+    await settled(h, lf);
+  });
+
+  it("does not hold a turn back while the chat of a reply in it is built again, and the reply then goes up with its request too", async () => {
+    const { h, lf } = await exporting();
+    await h.send(batch([upgrade(), ...ws(2, [create("one"), started("r1"), part("begins one")])], [codex("c1", 4)]));
+    await h.send(batch([...ws(5, [part("ends one"), done("r1")]), ...http(7)], [codex("c2", 8)]));
+    expect(await h.store.takeApart(1)).toBe(true);
+    // A start that comes before the step of the first turn.
+    h.open(true, ON);
+    const due = h.store.dueTurns.bind(h.store);
+    const stop = vi.spyOn(h.store, "dueTurns").mockImplementation((limit, o) => due(limit, o).filter((t) => t.turnId !== "c1"));
+    await h.drain();
+    await sendAndProve(h);
+    expect([requests(h), holders(lf, "ends one")]).toEqual([[7], ["c2:other"]]);
+    stop.mockRestore();
+    await h.drain();
+    await sendAndProve(h);
+    await sendAndProve(h);
+    // The tokens count twice: the limit of a reply that goes up before its request has a number.
+    expect([holders(lf, "ends one"), tokens(lf)]).toEqual([["c1:call", "c2:other"], 240]);
+    await settled(h, lf);
+  });
+
+  /**
+   * The chat of team-1 on a socket can leave Core. A chat of team-2, which has no Langfuse, is on the same socket and stays:
+   * so the rows of the socket stay. `before` are the turns of team-1 until the move.
+   */
+  async function away(before: (h: Rig) => Promise<void>) {
+    const { h, lf } = await exporting();
+    h.archive = { objects: fakeObjects(), prefix: "area", move: true, expiry: false };
+    h.open(true, ARCHIVE);
+    h.team = "team-2";
+    await h.send(batch([upgrade(), ...ws(2, [create("zero"), started("r0"), part("reply zero"), done("r0")])], [codex("c0", 5)]));
+    h.team = "team-1";
+    await before(h);
+    await sendAndProve(h);
+    await weekLater(h);
+    expect([h.store.conversationPlace(1), h.store.conversationPlace(2)]).toEqual(["core", "s3"]);
+    return { h, lf };
+  }
+  const oneRequest = (h: Rig) => h.send(batch(ws(6, [create("one"), started("r1"), part("begins one")]), [codex("c1", 8)])).then(() => {});
+  const comeBack = async (h: Rig) => {
+    h.service["archive"]!.comeBack(2);
+    await back(h);
+    expect(h.store.conversationPlace(2)).toBe("core");
+  };
+
+  it("sends a reply with its own turn when the chat of its request left Core", async () => {
+    const { h, lf } = await away(oneRequest);
+    await h.send(batch([...ws(9, [part("ends one"), done("r1")]), ...http(11)], [codex("c2", 12)]));
+    await sendAndProve(h);
+    expect([holders(lf, "begins one"), holders(lf, "ends one"), tokens(lf)]).toEqual([["c1:call"], ["c2:other"], 120]);
+  });
+
+  it("sends the call again, and not the later turn, when the chat came back before that turn went up", async () => {
+    const { h, lf } = await away(oneRequest);
+    await h.send(batch([...ws(9, [part("ends one"), done("r1")]), ...http(11)], [codex("c2", 12)]));
+    await comeBack(h);
+    await sendAndProve(h);
+    await sendAndProve(h);
+    expect([holders(lf, "ends one"), tokens(lf)]).toEqual([["c1:call"], 120]);
+    expect(ofTurn(lf, "c2").filter((c) => c.metadata.call !== undefined).length).toBeGreaterThan(0);
+  });
+
+  it("does not take the record of before for the call with its late reply, when an earlier call lost its proof and Core starts again", async () => {
+    const { h, lf } = await away(async (h) => {
+      await h.send(batch(http(6, { session: "cx-1" }), [codex("c1", 7)]));
+      await h.send(batch(ws(8, [create("one"), started("r1"), part("begins one")]), [codex("c2", 10)]));
+      await h.send(batch(http(11, { session: "cx-1" }), [codex("c3", 12)]));
+    });
+    await h.send(batch([...ws(13, [part("ends one"), done("r1")]), ...http(15)], [codex("c4", 16)]));
+    await comeBack(h);
+    h.store.unproveCall(DEV.deviceId, STREAM, 6);
+    h.now += 31 * MIN;
+    await pass(h);
+    // The later turn went up, and the chat of the socket did not yet.
+    expect([ofTurn(lf, "c4").some((c) => c.metadata.call !== undefined), holders(lf, "ends one")]).toEqual([true, []]);
+    h.open(true, ARCHIVE);
+    await h.drain();
+    await sendAndProve(h);
+    await sendAndProve(h);
+    expect([holders(lf, "ends one"), tokens(lf)]).toEqual([["c2:call"], 120]);
+  });
+
+  // ── no reply is left out ─────────────────────────────────────────────────────────────────────
+
+  const titled = [upgrade(), ...ws(2, [create("one"), started("r1"), part("reply one"), done("r1"), title("name it"), started("r2"), part("begins title")])];
+  const titleEnd = ws(9, [part("ends title"), done("r2")]);
+
+  it("sends the late part of a reply to no chat with the turn of its request when no turn follows before the send", async () => {
+    const { h, lf } = await exporting();
+    await h.send(batch(titled, [codex("c1", 8)]));
+    await h.send(batch(titleEnd, [], { id: "more", from: 9, to: 10 }));
+    await sendAndProve(h);
+    expect([holders(lf, "ends title"), tokens(lf)]).toEqual([["c1:other"], 240]);
+  });
+
+  it("sends the late part of a reply to no chat with the next turn when that turn comes before the send", async () => {
+    const { h, lf } = await exporting();
+    await h.send(batch(titled, [codex("c1", 8)]));
+    await h.send(batch([...titleEnd, ...http(11)], [codex("c2", 12)]));
+    await sendAndProve(h);
+    expect([holders(lf, "begins title"), holders(lf, "ends title"), tokens(lf)]).toEqual([["c1:other"], ["c2:other"], 240]);
+    await settled(h, lf);
+  });
+
+  it("does not send, before a next turn, the late part of a reply to no chat that came after the send", async () => {
+    const { h, lf } = await exporting();
+    await h.send(batch(titled, [codex("c1", 8)]));
+    await sendAndProve(h);
+    await h.send(batch(titleEnd, [], { id: "more", from: 9, to: 10 }));
+    await h.drain();
+    await sendAndProve(h);
+    expect(holders(lf, "ends title")).toEqual([]);
+    await h.send(batch(http(11), [codex("c2", 12)]));
+    await sendAndProve(h);
+    expect([holders(lf, "ends title"), tokens(lf)]).toEqual([["c2:other"], 240]);
+  });
+
+  it("leaves a row after a turn with no call in the socket to the turn that holds it", async () => {
+    const { h, lf } = await exporting();
+    await h.send(batch([upgrade(), ...ws(2, [create("one"), started("r1"), part("reply one"), done("r1")])], [codex("c1", 5)]));
+    await h.send(batch([...ws(6, [title("name it"), started("r2"), part("begins title")]), ...http(9)], [codex("c2", 10)]));
+    await h.send(batch(ws(11, [part("ends title"), done("r2")]), [], { id: "more", from: 11, to: 12 }));
+    await sendAndProve(h);
+    await h.send(batch(http(13), [codex("c3", 14)]));
+    await sendAndProve(h);
+    expect([holders(lf, "begins title"), holders(lf, "ends title"), tokens(lf)]).toEqual([["c2:other"], ["c3:other"], 240]);
+    await settled(h, lf);
+  });
+
+  it("sends a reply whose request is lost once, as a reply of the request before it", async () => {
+    const { h, lf } = await exporting();
+    await h.send(batch([upgrade(), ...ws(2, [create("one"), started("r1"), part("reply one"), done("r1")])], [codex("c1", 5)]));
+    const lost = { seq: 6, t: T0 + 6, kind: "gap", gap_to: 6, reason: "not_in_queue" } as CaptureRow;
+    await h.send(batch([lost, ...ws(7, [started("r2"), part("reply two"), done("r2")]), ...http(10)], [codex("c2", 11)]));
+    await sendAndProve(h);
+    await sendAndProve(h);
+    expect([holders(lf, "reply two"), tokens(lf)]).toEqual([["c1:call"], 240]);
+    await settled(h, lf);
+  });
+
+  for (const [what, waits] of [["", false], [", also while an earlier turn of the socket waits", true]] as const) {
+    it(`sends a reply of a socket without any stored request with the turn that holds it${what}`, async () => {
+      const { h, lf } = await exporting();
+      const [request, reply] = http(2, { session: "cx-3" });
+      await h.send(batch([upgrade(), request!, reply!], [codex("c1", 3)]));
+      await h.send(batch([...ws(4, [started("r9"), part("nobody asked"), done("r9")]), ...http(7)], [codex("c2", 8)]));
+      if (waits) {
+        // A second reply of the first turn opens it again, and its step does not run.
+        const due = h.store.dueTurns.bind(h.store);
+        vi.spyOn(h.store, "dueTurns").mockImplementation((limit, o) => due(limit, o).filter((t) => t.turnId !== "c1"));
+        await h.send(batch([{ ...reply!, seq: 9, t: T0 + 9 }]));
+        expect(h.query(h.sessions, "SELECT turn_id FROM device_capture_conversation_due")).toEqual([{ turn_id: "c1" }]);
+      }
+      await sendAndProve(h);
+      expect([holders(lf, "nobody asked"), tokens(lf)]).toEqual([["c2:other"], 120]);
+    });
+  }
+
+  // ── no turn waits for another, and an unfinished turn holds no row ───────────────────────────
+
+  /** The replies that Langfuse holds in the generations of a turn: those of the last copy of each record. */
+  const replies = (lf: Langfuse, turn: string) =>
+    [...lf.records.values()].map((copies) => copies.at(-1)!).filter((c) => c.traceId === traceOf(turn) && c.name !== "conversation" && c.name !== "device-turn").map((c) => c.output);
+  /** The bytes of a reply that is these messages. */
+  const said = (...messages: object[]) => `[${messages.map((m) => JSON.stringify(m)).join(",")}]`;
+  const BEGINS = [started("r1"), part("begins one")];
+  const ENDS = [part("ends one"), done("r1")];
+  /** The log lines for replies that a built version holds while the turn of their request waits. */
+  const counted = (h: Rig) => h.logs.filter((l) => l.includes("the built version holds replies="));
+  /** One such line for one reply: counts only. */
+  const ONE_REPLY = ["device-capture: the built version holds replies=1 whose request is in a turn that still waits for the step"];
+
+  /**
+   * The first turn holds the start of a reply and two lost rows, the next one the end of the reply and a chat of its own. Then
+   * the lost rows come: a call of a chat that left Core, while the object store does not answer. So the step of the first turn waits.
+   */
+  async function storeDown(asked: { type: string }) {
+    const { h, lf } = await exporting();
+    const objects = fakeObjects();
+    h.archive = { objects, prefix: "area", move: true, expiry: false };
+    h.open(true, ARCHIVE);
+    await h.send(batch(http(1, { session: "cx-old" }), [codex("c0", 2)]));
+    await sendAndProve(h);
+    await weekLater(h);
+    expect(h.store.conversationPlace(1)).toBe("s3");
+    const lost = { seq: 7, t: T0 + 7, kind: "gap", gap_to: 8, reason: "not_in_queue" } as CaptureRow;
+    await h.send(batch([upgrade(3), ...ws(4, [asked, ...BEGINS]), lost], [codex("c1", 8)], { to: 8 }));
+    await h.send(batch([...ws(9, ENDS), ...http(11, { session: "cx-b" })], [codex("c2", 12)]));
+    await h.drain();
+    objects.before = (what) => {
+      if (what === "get") throw new Error("the store does not answer");
+    };
+    await h.send(batch(http(7, { session: "cx-old" })));
+    await h.drain();
+    await back(h);
+    expect(h.query(h.sessions, "SELECT turn_id FROM device_capture_conversation_due")).toEqual([{ turn_id: "c1" }]);
+    return { h, lf, objects };
+  }
+
+  /** The object store answers again: the step of the first turn runs, and what it changed goes up. */
+  async function storeAnswers(h: Rig, objects: ReturnType<typeof fakeObjects>) {
+    objects.before = undefined;
+    h.now += 24 * 60 * MIN;
+    await h.drain();
+    await back(h);
+    await h.drain();
+    await sendAndProve(h);
+    await sendAndProve(h);
+    expect(h.query(h.sessions, "SELECT turn_id FROM device_capture_conversation_due")).toEqual([]);
+  }
+
+  for (const [what, restart] of [["", false], [", also after a new start", true]] as const) {
+    it(`sends the end of a reply to no chat with its own turn while the step of the first turn waits for the object store${what}`, async () => {
+      const { h, lf, objects } = await storeDown(title("name it"));
+      if (restart) h.open(true, ARCHIVE);
+      await sendAndProve(h);
+      expect(replies(lf, "c2")).toContain(said(...ENDS));
+      expect(counted(h)).toEqual(ONE_REPLY);
+      await storeAnswers(h, objects);
+      expect([replies(lf, "c1").includes(said(...BEGINS)), replies(lf, "c2").includes(said(...ENDS))]).toEqual([true, true]);
+      expect([holders(lf, "begins one"), holders(lf, "ends one")]).toEqual([["c1:other"], ["c2:other"]]);
+      await settled(h, lf);
+    });
+
+    it(`sends the end of a reply to a call with the later turn while the step of the first turn waits, and then with its call too${what}`, async () => {
+      const { h, lf, objects } = await storeDown(create("one"));
+      expect(requests(h)).toContain(4);
+      if (restart) h.open(true, ARCHIVE);
+      await sendAndProve(h);
+      expect(replies(lf, "c2")).toContain(said(...ENDS));
+      expect(counted(h)).toEqual(ONE_REPLY);
+      await storeAnswers(h, objects);
+      expect([replies(lf, "c1").includes(said(...BEGINS, ...ENDS)), replies(lf, "c2").includes(said(...ENDS))]).toEqual([true, true]);
+      expect(holders(lf, "ends one")).toEqual(["c1:call", "c2:other"]);
+      await settled(h, lf);
+    });
+  }
+
+  it("sends the whole reply with its request while the next turn is not complete, and loses no byte when it completes", async () => {
+    const { h, lf } = await exporting();
+    await h.send(batch(titled, [codex("c1", 8)]));
+    // The next turn ends at 12, and its last two rows do not come.
+    await h.send(batch(titleEnd, [codex("c2", 12)]));
+    await sendAndProve(h);
+    const whole = said(started("r2"), part("begins title"), part("ends title"), done("r2"));
+    expect(replies(lf, "c1")).toContain(whole);
+    expect(marks(h).some((m) => m.startsWith("c2:"))).toBe(true);
+    await h.send(batch(http(11, { session: "cx-b" })));
+    await h.drain();
+    await sendAndProve(h);
+    expect(replies(lf, "c1")).toContain(whole);
+    expect(replies(lf, "c2")).toContain(said(part("ends title"), done("r2")));
+    await settled(h, lf);
+  });
+
+  it("leaves the end of a reply on a socket without a call in its first turn to the turn that holds it", async () => {
+    const { h, lf } = await exporting();
+    const y = { ex: "sock-y" };
+    await h.send(batch([upgrade(), ...ws(2, [create("one"), started("r1"), part("reply one"), done("r1")]), upgrade(6, y), ...ws(7, [title("name it"), started("r2"), part("begins title")], y)], [codex("c1", 9)]));
+    await h.send(batch(ws(10, [part("ends title"), done("r2")], y), [codex("c2", 13)]));
+    await sendAndProve(h);
+    expect(replies(lf, "c1")).toContain(said(started("r2"), part("begins title")));
+    expect(holders(lf, "ends title")).toEqual([]);
+    await h.send(batch(http(12, { session: "cx-b" })));
+    await h.drain();
+    await sendAndProve(h);
+    expect(replies(lf, "c2")).toContain(said(part("ends title"), done("r2")));
+    await settled(h, lf);
   });
 });
 

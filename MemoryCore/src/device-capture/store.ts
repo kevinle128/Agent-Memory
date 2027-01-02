@@ -2105,6 +2105,13 @@ export class DeviceCaptureStore {
     return Math.max(...ends);
   }
 
+  /** The last row that a complete turn of the key of `t` holds. */
+  heldTo(t: TurnRecord): number {
+    const key = t.agentKey ? "agent_key = ?" : "agent_key IS NULL AND pid IS ?";
+    const ends = this.files().map((f) => (this.db.prepare(`SELECT MAX(end_seq) AS m FROM ${f}.device_capture_turns WHERE device_id = ? AND stream_id = ? AND ${key} AND complete = 1`).get(t.deviceId, t.streamId, t.agentKey ? t.agentKey : t.pid) as { m: number | null }).m ?? 0);
+    return Math.max(...ends);
+  }
+
   /** True when the stream holds at least one row of the turn's key in `(startSeq, endSeq]`. */
   hasRowsOfKey(t: TurnRecord, startSeq: number): boolean {
     return this.files().some((f) => {
@@ -3077,6 +3084,15 @@ export class DeviceCaptureStore {
     return this.db.prepare(`SELECT 1 FROM main.device_capture_conversation_due WHERE ${TURN}`).get(t.deviceId, t.streamId, t.turnId) !== undefined;
   }
 
+  /** True while a turn of the agent of `t` that holds a row from `first` to `last` still waits for the step. */
+  rowsWaitForStep(t: TurnRecord, first: number, last = first): boolean {
+    const key = t.agentKey ? "p.agent_key = ?" : "p.agent_key IS NULL AND p.pid IS ?";
+    const sql = `SELECT 1 FROM main.device_capture_conversation_due d CROSS JOIN main.device_capture_turns p
+        ON p.device_id = d.device_id AND p.stream_id = d.stream_id AND p.turn_id = d.turn_id
+      WHERE d.device_id = ? AND d.stream_id = ? AND p.end_seq >= ? AND p.start_seq < ? AND ${key}`;
+    return this.db.prepare(sql).get(t.deviceId, t.streamId, first, last, t.agentKey ? t.agentKey : t.pid) !== undefined;
+  }
+
   /** The turn of a call: the one of its stream that holds the row of the request and has the trace id of the list. */
   turnOfCall(deviceId: string, streamId: string, seq: number, traceId: string): TurnRecord | null {
     const sql = "SELECT * FROM main.device_capture_turns WHERE device_id = ? AND stream_id = ? AND end_seq >= ? AND start_seq < ? ORDER BY end_seq";
@@ -3110,6 +3126,25 @@ export class DeviceCaptureStore {
   unproveCall(deviceId: string, streamId: string, seq: number): void {
     const call = this.db.prepare("SELECT conversation, n FROM main.device_capture_turn_calls WHERE device_id = ? AND stream_id = ? AND seq = ?").get(deviceId, streamId, seq) as { conversation: number; n: number } | undefined;
     if (call) this.tx(() => this.unproveCallAt(Number(call.conversation), Number(call.n)));
+  }
+
+  /**
+   * Whether the reply with the hash `answerSha256` to the request row `seq` goes with the record of its call. Not when the
+   * text of the conversation left Core: that call does not go up again. Not when the request has no number. A call that
+   * was sent with another reply loses its proof and so goes up again.
+   */
+  callTakesReply(deviceId: string, streamId: string, seq: number, answerSha256: string): boolean {
+    const sql = `SELECT c.conversation, c.n, p.answer_sha256 FROM main.device_capture_turn_calls c
+        LEFT JOIN main.device_capture_conversation_pieces p ON p.conversation = c.conversation AND p.n = c.n
+      WHERE c.device_id = ? AND c.stream_id = ? AND c.seq = ?`;
+    const call = this.db.prepare(sql).get(deviceId, streamId, seq) as { conversation: number; n: number; answer_sha256: string | null } | undefined;
+    if (!call) return false;
+    const conversation = Number(call.conversation), n = Number(call.n);
+    if (this.archiveFiles.includes("main") && !this.canSendAgain(conversation, n)) return false;
+    const sent = call.answer_sha256;
+    // Also a call that is not proved: the old hash must not let a question at a start take the old record for the new one.
+    if (sent && sent !== answerSha256) this.tx(() => this.unproveCallAt(conversation, n));
+    return true;
   }
 
   /**

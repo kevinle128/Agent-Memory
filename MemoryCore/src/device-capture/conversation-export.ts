@@ -314,7 +314,17 @@ export class ConversationExport {
     const spans: Built["spans"] = [];
     const answers: { n: number; sha256: string }[] = [];
     let last: ConversationSpan["call"];
+    // Replies that this version holds while the turn of their request waits for the step.
+    let early = 0;
     for (const { turn, calls } of found) {
+      const inCall = (seq: number, answerSha256: string): boolean => {
+        // No turn waits for another: the reply goes up here and the call keeps its proof. Its tokens can count twice later.
+        if (!store.rowsWaitForStep(turn, seq)) return store.callTakesReply(turn.deviceId, turn.streamId, seq, answerSha256);
+        early += 1;
+        return false;
+      };
+      // A turn that is not complete may never go up, so it holds no row.
+      const heldTo = store.heldTo(turn);
       // The turn record and what is in no conversation go with the turn that this form took. Never with the conversation of
       // another user or team, also when that one could not be taken apart.
       const rest = store.exportMark(turn) === 2 && turn.userId === v.key.userId && (turn.teamId ?? "") === v.key.teamId;
@@ -329,7 +339,7 @@ export class ConversationExport {
       const exchanges = await this.d.exchanges(turn, new Set([...here.keys(), ...own]), kept);
       // A call of another conversation goes with that one.
       const call = (seq: number) => refs.get(seq) ?? (own.has(seq) ? null : undefined);
-      for await (const span of conversationTurnSpans(turn, exchanges, { sessionId: v.key.sessionId, call, rest })) {
+      for await (const span of conversationTurnSpans(turn, exchanges, { sessionId: v.key.sessionId, call, rest, inCall, heldTo })) {
         spans.push({ owner: calls[0]!.traceId, span });
         if (!span.call) continue;
         const { n } = here.get(span.call.seq)!;
@@ -337,6 +347,7 @@ export class ConversationExport {
         if (n === v.n) last = span.call;
       }
     }
+    if (early > 0) this.d.log.info(`device-capture: the built version holds replies=${early} whose request is in a turn that still waits for the step`);
     const text = await store.conversationText(v.key, v.n);
     // Not after a proof was lost while the rows were read: what was read can be the answer of before.
     if (store.lostProofs(id, v.n) === unproved) store.setAnswers(id, answers);

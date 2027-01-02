@@ -41,7 +41,7 @@ async function spans(iterable: AsyncIterable<{ json: string }>): Promise<Span[]>
 }
 
 const newForm = (turn: TurnRecord, exchanges: TurnExchange[], calls: Map<number, CallRef | null>, rest = true) =>
-  spans(conversationTurnSpans(turn, exchanges, { sessionId: "harness-1", call: (seq) => calls.get(seq), rest }) as AsyncIterable<ConversationSpan>);
+  spans(conversationTurnSpans(turn, exchanges, { sessionId: "harness-1", call: (seq) => calls.get(seq), rest, inCall: () => false, heldTo: turn.endSeq }) as AsyncIterable<ConversationSpan>);
 
 const http = (seq: number, question: string, answer: string) => claudeExchangeRows(seq, "ag", question, answer, 1_700_000_000_000 + seq, `e${seq}`) as CaptureRow[];
 const whole = (rows: CaptureRow[]): TurnExchange => ({ rows: () => rows });
