@@ -1552,6 +1552,28 @@ describe("the export of conversations: a reply over a socket goes up once", () =
     expect(outputs(lf, [["c1", 2]])).toEqual([reply("r1", "begins one", "ends one")]);
   });
 
+  it("reads a socket again for the first frame of a reply when a newer request of the tool lies between its two frames", async () => {
+    /** A raw frame of the server, not masked; `op` 0 goes on with the message before it. */
+    const frame = (seq: number, op: number, fin: boolean, payload: Buffer): CaptureRow => {
+      const head = payload.length < 126 ? Buffer.from([(fin ? 0x80 : 0) | op, payload.length]) : Buffer.from([(fin ? 0x80 : 0) | op, 126, payload.length >> 8, payload.length & 255]);
+      return { ...wsFrameRow(seq, "s2c", Buffer.concat([head, payload])), t: T0 + seq, agent: AGENT };
+    };
+    const rows = await asRawFrames([create("one"), started("r1"), part("begins one"), create("two")]);
+    const ends = Buffer.from(JSON.stringify(part("ends one")));
+    const half = ends.length >> 1;
+    const { h, lf } = await exporting();
+    await h.send(batch([upgrade(1), ...numbered(2, rows.slice(0, 3))], [codex("c1", 4)]));
+    // The later turn holds the first frame of the rest of the reply; a newer request of the tool comes after it, in no turn.
+    await h.send(batch([frame(5, 1, false, ends.subarray(0, half)), ...http(6, { session: "cx-1" }), rows[3]!(8)], [codex("c2", 7)]));
+    // The last frame of the reply comes after the first turn read the socket. A row after it would be of the newer request.
+    inBuild(h, "c2", () => ingest(h, batch([frame(9, 0, true, ends.subarray(half))])));
+    await sendAndProve(h);
+    // The call lost its proof in the build, so the next version sends it with the whole reply.
+    await sendAndProve(h);
+    await settled(h, lf);
+    expect(outputs(lf, [["c1", 2]])).toEqual([said(started("r1"), part("begins one"), part("ends one"))]);
+  });
+
   for (const [what, o] of [["", {}], [", with compressed frames", { deflate: true }]] as const) {
     const b = { ...o, ex: "sock-b" };
     it(`sends the end of a reply when the last turn of the build lies on another socket${what}`, async () => {

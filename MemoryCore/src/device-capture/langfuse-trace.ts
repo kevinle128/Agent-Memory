@@ -663,16 +663,20 @@ export async function* conversationTurnSpans(
     // turn that holds that request or a row of its reply, and also when nothing was read from its list. No wait may come
     // between this and the use.
     const newest = held?.read && [...held.read.replies].at(-1);
-    // Of that request and its reply rows, the last one up to the end of the turn. The first frame of a reply that had no
-    // last frame when the socket was read counts as a row of the reply too: its end can be among the rows that came since.
+    // Of that request and its reply rows, the last one up to the end of the turn.
+    const row = newest && newest[0].seq <= turn.endSeq ? (newest[1].findLast((m) => m.seq <= turn.endSeq) ?? newest[0]) : undefined;
+    // The first frame of a reply that had no last frame when the socket was read: its end can be among the rows that came
+    // since. It is of the request before it, which need not be the newest one; undefined when the socket holds no request.
     const open = held?.read?.open;
-    const row = newest && newest[0].seq <= turn.endSeq
-      ? Math.max((newest[1].findLast((m) => m.seq <= turn.endSeq) ?? newest[0]).seq, open !== undefined && open <= turn.endSeq ? open : 0)
-      : undefined;
-    if (held?.list && (!held.read || (row !== undefined && ofTurn(row))) && held.grew?.()) {
-      // Such a read takes the whole socket, so a build makes two at most. After them the call loses its proof without a
+    const asked = held?.read ? [...held.read.replies.keys()] : [];
+    const opener = open === undefined ? undefined : (asked.findLast((r) => r.seq < open) ?? asked[0]);
+    // The requests whose replies this turn may hold unfinished.
+    const due = [...new Set([...(row && ofTurn(row.seq) ? [newest![0].seq] : []), ...(open !== undefined && ofTurn(open) ? [opener?.seq] : [])])];
+    if (held?.list && (!held.read || due.length > 0) && held.grew?.()) {
+      // Such a read takes the whole socket, so a build makes two at most. After them each such call loses its proof without a
       // read, and the next version makes it new. With no proof to take, nothing would send the rows: the socket is read.
-      if (!held.read || (held.again = (held.again ?? 0) + 1) <= 2 || !o.lost(newest![0].seq)) held.list = held.read = undefined;
+      const kept = () => due.map((seq) => seq === undefined || !o.lost(seq)).some(Boolean);
+      if (!held.read || (held.again = (held.again ?? 0) + 1) <= 2 || kept()) held.list = held.read = undefined;
       else held.grew = undefined;
     }
     const read = held?.read ?? (await readWhole(exchange.all()));
