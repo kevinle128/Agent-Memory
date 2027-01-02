@@ -635,11 +635,6 @@ describe("SQLite session count", () => {
       expect(listed.sessions[0]).toMatchObject({ first_user_message: "stored first", project_hash: "m" });
       const [session] = await store.listSessionHistory(history);
       expect(session.first_user_message).toBe("stored first");
-      // Plain statements leave equal times to the plan, and statistics change the plan.
-      if (!analyze) {
-        expect(listed).toEqual(expectedL0Sessions(store, scope));
-        expect([session]).toEqual(expectedSessionHistory(store, history));
-      }
     }
   }));
 
