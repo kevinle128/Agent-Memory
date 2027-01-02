@@ -769,3 +769,33 @@ describe("one conversation per session: a second answer for the team of a turn",
     await readsBack(h, rows);
   });
 });
+
+describe("one conversation per session: very many calls that are not proved", () => {
+  const on = { conversations: true };
+
+  it("gives the state of the chat, with the earliest time of its request rows, and 0 when one of them is gone", async () => {
+    const h = make();
+    h.open(true, on);
+    await h.send(batch(call(1, 1), [mark("t1", 2)]));
+    await h.drain();
+    h.close();
+    const db = new DatabaseSync(h.sessions);
+    // 150,000 more calls of the chat, each with its request row. One of the rows is older than the chat.
+    const more = "WITH RECURSIVE c(i) AS (SELECT 2 UNION ALL SELECT i + 1 FROM c WHERE i <= 150000)";
+    db.exec(`${more} INSERT INTO device_capture_turn_calls (device_id, stream_id, seq, trace_id, conversation, n) SELECT 'dev-a', '${STREAM}', 10 + i, 't', 1, i FROM c`);
+    db.exec(`${more} INSERT INTO device_capture_conversation_pieces (conversation, n, at, length, text, ranges, sha256) SELECT 1, i, 0, 0, x'', x'', '' FROM c`);
+    db.exec(`${more} INSERT INTO device_capture_rows (device_id, stream_id, seq, user_id, kind, t, body) SELECT 'dev-a', '${STREAM}', 10 + i, 'user-a', 'req', CASE WHEN i = 70000 THEN ${T0 - 5} ELSE ${T0} + i END, x'' FROM c`);
+    db.exec("UPDATE device_capture_conversations SET current_cursor = 150001");
+    db.close();
+    h.open(true, on);
+    const state = () => {
+      const { n, calls, earliest } = h.store.conversationVersion(1)!;
+      return [n, calls.length, earliest];
+    };
+    expect(state()).toEqual([150_001, 150_001, T0 - 5]);
+    const again = new DatabaseSync(h.sessions);
+    again.exec("DELETE FROM device_capture_rows WHERE seq = 80010");
+    again.close();
+    expect(state()).toEqual([150_001, 150_001, 0]);
+  });
+});
