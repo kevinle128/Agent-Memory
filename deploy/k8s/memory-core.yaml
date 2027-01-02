@@ -55,6 +55,9 @@ spec:
             # New large captured rows are stored in shared pieces. To go back, set "off": rows in pieces stay readable. Keep an
             # image from caa6aed or later: an older one cannot read them.
             - { name: CAPTURE_ROW_PIECES, value: "on" }
+            # The requests of one session are stored as one text that only grows. To go back, set "off": the stored rows stay
+            # readable. Keep an image from 8c61b19 or later: an older one cannot read them.
+            - { name: CAPTURE_CONVERSATIONS, value: "on" }
             # Replaces the 1536 MB of the image: captured turns can be hundreds of MB, and all agents need this process.
             - { name: NODE_OPTIONS, value: "--max-old-space-size=3072" }
             - name: TDAI_GATEWAY_API_KEY
