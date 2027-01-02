@@ -1070,7 +1070,8 @@ async function privateCopies(
       const asset = await (await deps.getMetadataService!(auth.serviceId)).getAssetById(skillId);
       if (asset?.visibility !== "team") found.add(skillId);
     } catch (e) {
-      // The mark is a hint for the page: without it the list still answers.
+      // A page offers a decision for a row with no mark, so a copy with an unknown visibility gets the mark.
+      found.add(skillId);
       obsLogger.warn("skill.privateCopies.failed", { skill_id: skillId, error: e instanceof Error ? e.message : String(e) });
     }
   }

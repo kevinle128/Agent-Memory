@@ -1460,20 +1460,25 @@ describe("the proposals of a copy in the list", () => {
     },
   );
 
-  // The mark is a hint for the page, so a read of an asset that fails takes only the mark away.
-  it("answers a team admin with every row and no mark when the asset of a copy cannot be read", async () => {
+  it.each([
+    ["the owner", "an", 1],
+    ["a team admin", "lead-1", 0],
+  ])("keeps the mark of a copy for %s when its asset cannot be read", async (_who, userKey, readRuleReads) => {
     const { copy, ordinary } = await proposals();
     const warn = vi.spyOn(obsLogger, "warn");
-    vi.spyOn(assets, "get").mockImplementation(() => {
+    const read = Map.prototype.get.bind(assets);
+    let good = readRuleReads;
+    vi.spyOn(assets, "get").mockImplementation((id) => {
+      if (good-- > 0) return read(id);
       throw new Error("metadata is down");
     });
 
-    const res = await ask(handleProposalsList, "lead-1", { user_id: "lead-1" });
+    const res = await ask(handleProposalsList, userKey, { user_id: userKey });
 
     expect(res.code).toBe(0);
-    const items = (res.data as { items: Array<{ skill_id: string }> }).items;
+    const items = (res.data as { items: Array<{ skill_id: string; decide_in_skill_hub?: boolean }> }).items;
     expect(items.map((p) => p.skill_id).sort()).toEqual([copy, ordinary].sort());
-    expect(items.filter((p) => "decide_in_skill_hub" in p)).toEqual([]);
+    expect(items.filter((p) => "decide_in_skill_hub" in p)).toMatchObject([{ skill_id: copy, decide_in_skill_hub: true }]);
     expect(warn).toHaveBeenCalledWith("skill.privateCopies.failed", { skill_id: copy, error: "metadata is down" });
     warn.mockRestore();
   });
