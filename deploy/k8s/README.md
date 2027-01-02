@@ -128,7 +128,7 @@ Core keeps the captured sessions in SQLite files in the metadata folder of the i
 
 ## One conversation for each session
 
-`CAPTURE_CONVERSATIONS` of Core: `on` also keeps the requests of one session of a coding tool as one text that only grows. Each request adds only what is new, and its stored row then names the places in that text. Core gives the same bytes back when it reads the row. `off` (the default) changes no table and no row. It is not set in `memory-core.yaml`.
+`CAPTURE_CONVERSATIONS` of Core: `on` also keeps the requests of one session of a coding tool as one text that only grows. Each request adds only what is new, and its stored row then names the places in that text. Core gives the same bytes back when it reads the row. `off` (the default) changes no table and no row. It is on in `memory-core.yaml`.
 
 - It needs `CAPTURE_SESSIONS_FILE=on`. Without it Core does not start.
 - A conversation belongs to one user, one team, one tool, one session ID of that tool and, for Claude Code, one subagent. Only `sessions.db` holds the conversations.
