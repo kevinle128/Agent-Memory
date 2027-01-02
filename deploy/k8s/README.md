@@ -139,7 +139,7 @@ Core keeps the captured sessions in SQLite files in the metadata folder of the i
 
 ### Send each conversation to Langfuse
 
-`CAPTURE_CONVERSATION_EXPORT` of Core: `on` sends each conversation to the Langfuse of its team as one record that holds the whole chat, and a small record for each call. `off` (the default) sends each call whole, as before. It needs `CAPTURE_CONVERSATIONS=on`; without it Core does not start. It is not set in `memory-core.yaml`.
+`CAPTURE_CONVERSATION_EXPORT` of Core: `on` sends each conversation to the Langfuse of its team as one record that holds the whole chat, and a small record for each call. `off` (the default) sends each call whole, as before. It needs `CAPTURE_CONVERSATIONS=on`; without it Core does not start. It is on in `memory-core.yaml`.
 
 Turn it on only when all four are true:
 

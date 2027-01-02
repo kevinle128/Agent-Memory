@@ -58,6 +58,9 @@ spec:
             # The requests of one session are stored as one text that only grows. To go back, set "off": the stored rows stay
             # readable. Keep an image from 8c61b19 or later: an older one cannot read them.
             - { name: CAPTURE_CONVERSATIONS, value: "on" }
+            # Each conversation goes to Langfuse as one record. It needs final = 1 in ClickHouse and 5 ingestion jobs in the
+            # worker; keep both after this was on. To go back, set "off": the records that are in Langfuse stay.
+            - { name: CAPTURE_CONVERSATION_EXPORT, value: "on" }
             # Replaces the 1536 MB of the image: captured turns can be hundreds of MB, and all agents need this process.
             - { name: NODE_OPTIONS, value: "--max-old-space-size=3072" }
             - name: TDAI_GATEWAY_API_KEY
