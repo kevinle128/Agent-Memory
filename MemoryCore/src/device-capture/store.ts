@@ -2932,8 +2932,9 @@ export class DeviceCaptureStore {
     return {
       key: { userId: String(c.user_id), teamId: String(c.team_id), tool: String(c.tool), sessionId: String(c.session_id), subagentId: String(c.subagent_id) },
       startedAt: Number(c.started_at),
-      // Number(null) is 0: with a request row gone, no start can be ruled out.
-      earliest: Math.min(Number(c.started_at), ...calls.map((r) => Number(r.request_t))),
+      // Number(null) is 0: with a request row gone, no start can be ruled out. Not spread: a long chat has more calls than a
+      // function can take arguments.
+      earliest: calls.reduce((earliest, r) => Math.min(earliest, Number(r.request_t)), Number(c.started_at)),
       from,
       n: to,
       calls: calls.map((r) => ({
