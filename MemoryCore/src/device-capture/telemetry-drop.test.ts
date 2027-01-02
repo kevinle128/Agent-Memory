@@ -74,7 +74,7 @@ function codexModel(seq: number, ex = `e${seq}`): CaptureRow[] {
   ]);
 }
 
-const small = (r: CaptureRow) => ({ seq: r.seq, t: r.t, kind: "dropped", ex: r.ex, tool: r.tool, ...(r.host ? { host: r.host } : {}), agent: r.agent, pid: r.pid, d: r.d, reason: "telemetry" });
+const small = (r: CaptureRow) => ({ seq: r.seq, t: r.t, kind: "dropped", ex: r.ex, tool: r.tool, ...(r.host ? { host: r.host } : {}), agent: r.agent, pid: r.pid, d: r.d, reason: "telemetry", of: r.kind });
 
 const mark = (endSeq: number, tool: Report["tool"] = "claude"): CaptureTurnMark => ({ turn_id: "t1", session_id: "sess-1", tool, key: { agent: "ag1", pid: null }, end_seq: endSeq, ended_at: T0 + 1000, injected: null });
 const batch = (id: string, rows: CaptureRow[], turns: CaptureTurnMark[] = []): CaptureBatch => ({ batch_id: id, stream_id: "s1", from_seq: rows[0]!.seq, to_seq: rows.at(-1)!.seq, rows, turns });
@@ -220,6 +220,15 @@ describe("telemetry on receipt", () => {
 /** The rows under the numbers they have in this order. */
 const inOrder = (rows: CaptureRow[]) => signed(rows.map(({ d: _, ...row }, i) => ({ ...row, seq: i + 1 })));
 
+/** Sends the rows of the batches under the numbers they have in this order, and returns them. */
+async function sendAll(h: ReturnType<typeof setup>, batches: CaptureRow[][]): Promise<CaptureRow[]> {
+  const rows = inOrder(batches.flat());
+  let from = 0;
+  for (const [i, b] of batches.entries()) expect(await send(h, batch(`b${i}`, rows.slice(from, (from += b.length))))).toMatchObject({ status: 200 });
+  await h.service.settle();
+  return rows;
+}
+
 // The recorder makes an exchange id from a few random bytes and a counter, so a model call can get the id of a report.
 describe.each([
   { report: CLAUDE, call: model },
@@ -236,15 +245,39 @@ describe.each([
     ["the model call first, all in one batch", [[o, q, s, R, r]]],
     ["the model call first, the report in a second batch", [[o, q, s], [R, r]]],
     ["the model call first, the report reply alone in the last batch", [[o, q, s, R], [r]]],
-    ["a report while the model answers, the model reply alone in the last batch", [[o, q], [R, r], [s]]],
   ])("keeps the model reply and drops the report reply: %s", async (_, batches) => {
     const h = setup();
     const named = batches.flat();
-    const rows = inOrder(named);
-    let from = 0;
-    for (const [i, b] of batches.entries()) expect(await send(h, batch(`b${i}`, rows.slice(from, (from += b.length))))).toMatchObject({ status: 200 });
-    await h.service.settle();
+    const rows = await sendAll(h, batches);
     expect(h.rows()).toEqual(rows.map((row, i) => (named[i] === R || named[i] === r ? small(row) : row)));
+  });
+
+  // While the model call waits, a reply cannot be told from the other: both replies are kept, the report request is dropped.
+  it.each([
+    ["the model reply first, all in one batch", [[o, q, R, s, r]]],
+    ["the report reply first, all in one batch", [[o, q, R, r, s]]],
+    ["the model reply first, the replies in a second batch", [[o, q, R], [s, r]]],
+    ["the report reply first, the replies in a second batch", [[o, q, R], [r, s]]],
+    ["the model reply first, each reply in a batch of its own", [[o, q, R], [s], [r]]],
+    ["a report while the model answers, the model reply alone in the last batch", [[o, q], [R, r], [s]]],
+  ])("keeps both replies when the report comes while the model call waits: %s", async (_, batches) => {
+    const h = setup();
+    const named = batches.flat();
+    const rows = await sendAll(h, batches);
+    expect(h.rows()).toEqual(rows.map((row, i) => (named[i] === R ? small(row) : row)));
+  });
+
+  // A second report request of the id, after one that got no reply: the reply is the report's, in one batch or in a later one.
+  const R2 = { ...R };
+  it.each([
+    ["all in one batch", [[o, q, s, R, R2, r]]],
+    ["the report reply in a later batch", [[o, q, s, R, R2], [r]]],
+    ["each report row in a batch of its own", [[o, q, s], [R], [R2], [r]]],
+  ])("drops the reply of a report after a report that got no reply: %s", async (_, batches) => {
+    const h = setup();
+    const named = batches.flat();
+    const rows = await sendAll(h, batches);
+    expect(h.rows()).toEqual(rows.map((row, i) => ([R, R2, r].includes(named[i]!) ? small(row) : row)));
   });
 
   it("gives the model call the same Langfuse output and end time as a turn without the report, the model call first", async () => {
@@ -276,9 +309,9 @@ describe.each([
       expect(await store("b2", 2, 4)).toMatchObject({ status: 200 });
       expect(await store("b3", 4, 5)).toMatchObject({ status: 200, data: { stored_through: 5 } });
       expect((await h.store.rawOf(A.deviceId, "s1", 5))?.toString("base64")).toBe(rows[4]!.raw);
-      // The report request and its reply are still dropped: no text is stored under their numbers.
+      // The report request is still dropped: no text is stored under its number. Its reply came while the model call waited, so it is kept.
       expect(await h.store.rawOf(A.deviceId, "s1", 3)).toBeNull();
-      expect(await h.store.rawOf(A.deviceId, "s1", 4)).toBeNull();
+      expect((await h.store.rawOf(A.deviceId, "s1", 4))?.toString("base64")).toBe(rows[3]!.raw);
     } finally {
       h.close();
       rmSync(h.dir, { recursive: true, force: true });

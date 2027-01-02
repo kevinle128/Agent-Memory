@@ -31,7 +31,7 @@ import { readScope, viewerScope, type ReadAccessDeps, type ReadScope, type Viewe
 import { DEFAULT_TASK_SENTINEL } from "../metadata/types.js";
 import { rowMatchesIsolation } from "../core/store/isolation.js";
 import type { IsolationFilter, L0QueryRow, MaybePromise } from "../core/store/types.js";
-import { CopyPending, DeviceCaptureStore, type TurnKey, type ConversationKey, type KeptConversations, type ListedRow, GitBlobMissing, RowsGone, LANGFUSE_MAX_TRIES, mapGitBlobs, type CaptureRow, type CaptureTurnMark, type GapRecord, type GitBlob, type GitBlobChunk, type GitBlobRef, type GitMark, type LostMark, type PartsRef, type StreamRef, type TurnRecord, type SessionSummary, type TurnPosition } from "./store.js";
+import { CopyPending, countExchangeRow, DeviceCaptureStore, type OpenRequests, type TurnKey, type ConversationKey, type KeptConversations, type ListedRow, GitBlobMissing, RowsGone, LANGFUSE_MAX_TRIES, mapGitBlobs, type CaptureRow, type CaptureTurnMark, type GapRecord, type GitBlob, type GitBlobChunk, type GitBlobRef, type GitMark, type LostMark, type PartsRef, type StreamRef, type TurnRecord, type SessionSummary, type TurnPosition } from "./store.js";
 
 export type { CaptureRow, CaptureTurnMark, LostMark, PartsRef } from "./store.js";
 
@@ -843,7 +843,7 @@ export class DeviceCaptureService {
         marks = marks.map((m) => (m.injected && typeof m.injected === "object" ? { ...m, injected: text } : m));
       }
     }
-    rows = this.dropTelemetry(id, batch.stream_id, await this.unpack(id, batch.stream_id, rows, named));
+    rows = await this.dropTelemetry(id, batch.stream_id, await this.unpack(id, batch.stream_id, rows, named));
     // A few rows at a time: each compression holds its own memory until it ends, and thousands at once stall the process.
     const PACK_GROUP = 64;
     const bodies: Awaited<ReturnType<typeof store.pack>>[] = [];
@@ -921,29 +921,34 @@ export class DeviceCaptureService {
 
   /**
    * The telemetry of a coding tool is not kept: the request and its reply become rows of kind `dropped`, which hold their numbers
-   * and digests only. A reply can come in a later batch than its request. The recorder can give two exchanges one id, so a reply
-   * is dropped when it is the first reply of its id after a dropped request, or when no request of its id is kept, in this batch
-   * or in a file. A kept reply of a dropped request would be read as a reply of the kept request of its id.
+   * and digests only. A reply can come in a later batch than its request. The recorder can give two exchanges one id, so the
+   * requests of an id that wait for a reply are counted over the stored rows and this batch (`countExchangeRow`): a reply is
+   * dropped when only dropped requests of its id wait, and kept when a kept one waits too, since it may be the reply of the model
+   * call. A reply that finds no waiting request is dropped when no request of its id is kept, in this batch or in a file.
    */
-  private dropTelemetry(id: string, stream: string, rows: CaptureRow[]): CaptureRow[] {
+  private async dropTelemetry(id: string, stream: string, rows: CaptureRow[]): Promise<CaptureRow[]> {
     const requests = new Set(rows.filter(isTelemetry));
     const exchanges = new Set([...requests].map((r) => r.ex));
     const kept = new Set(rows.filter((r) => r.kind === "req" && !requests.has(r)).map((r) => r.ex));
     const { store } = this.d;
-    // Per id: whether its last request in this batch was dropped and no reply came after it.
-    const open = new Map<string, boolean>();
-    return rows.map((r) => {
+    // Per id that has a dropped request: the requests that wait for a reply. Null for an id without one.
+    const open = new Map<string, OpenRequests | null>();
+    const out: CaptureRow[] = [];
+    for (const r of rows) {
       let reply = false;
-      if (r.kind === "req" && r.ex) open.set(r.ex, requests.has(r));
-      else if (r.kind === "res" && r.ex) {
-        if (exchanges.has(r.ex) || store.isDroppedExchange(id, stream, r.ex)) {
-          const afterDropped = open.get(r.ex) ?? store.isDroppedRequestOpen(id, stream, r.ex, r.seq);
-          reply = afterDropped || (!kept.has(r.ex) && store.requestSeq(id, stream, r.ex) === null);
+      if ((r.kind === "req" || r.kind === "res") && r.ex) {
+        if (!open.has(r.ex)) open.set(r.ex, exchanges.has(r.ex) || store.isDroppedExchange(id, stream, r.ex) ? await store.openRequests(id, stream, r.ex, r.seq) : null);
+        const o = open.get(r.ex);
+        if (o && r.kind === "req") countExchangeRow(o, requests.has(r) ? "dropped" : "kept");
+        else if (o) {
+          const waiting = o.kept + o.dropped > 0;
+          reply = countExchangeRow(o, "res") || (!waiting && !kept.has(r.ex) && store.requestSeq(id, stream, r.ex) === null);
         }
-        open.set(r.ex, false);
       }
-      return reply || requests.has(r) ? { seq: r.seq, t: r.t, kind: "dropped", ex: r.ex, tool: r.tool, host: r.host, agent: r.agent, pid: r.pid, d: r.d, reason: "telemetry" } : r;
-    });
+      const of = requests.has(r) ? "req" : reply ? "res" : undefined;
+      out.push(of ? { seq: r.seq, t: r.t, kind: "dropped", ex: r.ex, tool: r.tool, host: r.host, agent: r.agent, pid: r.pid, d: r.d, reason: "telemetry", of } : r);
+    }
+    return out;
   }
 
   private queueJobs(device: { userId: string }, caller: CaptureCaller | undefined, completed: TurnRecord[]): void {
