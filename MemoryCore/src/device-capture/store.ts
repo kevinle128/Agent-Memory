@@ -754,8 +754,11 @@ export class DeviceCaptureStore {
   private conversationExport = false;
   /** The files that have the table of the archive, as found at start. */
   private archiveFiles: File[] = [];
-  /** How often each conversation lost a proof since the start: a send that read it before counts for nothing. */
-  private readonly proofsLost = new Map<number, number>();
+  /**
+   * How often each conversation lost a proof since the start, by the number of the call (0: all calls): a send or question
+   * that read one of these calls before counts for nothing.
+   */
+  private readonly proofsLost = new Map<number, Map<number, number>>();
   /** The file that takes no writes is attached as `other`. */
   private attached = false;
   /** The files that have the index of the waiting turns of a team, as found at start. */
@@ -2997,8 +3000,16 @@ export class DeviceCaptureStore {
     });
   }
 
-  lostProofs(conversation: number): number {
-    return this.proofsLost.get(conversation) ?? 0;
+  /** The proofs that the calls up to `upTo` lost; those of the whole conversation without it. */
+  lostProofs(conversation: number, upTo = Infinity): number {
+    let lost = 0;
+    for (const [n, times] of this.proofsLost.get(conversation) ?? []) if (n <= upTo) lost += times;
+    return lost;
+  }
+
+  private loseProof(conversation: number, n: number): void {
+    const calls = this.proofsLost.get(conversation) ?? new Map<number, number>();
+    this.proofsLost.set(conversation, calls.set(n, (calls.get(n) ?? 0) + 1));
   }
 
   /**
@@ -3077,7 +3088,7 @@ export class DeviceCaptureStore {
     // Such a call cannot be sent again, and without its proof the conversation would look as taken apart.
     if (this.archiveFiles.includes("main") && !this.canSendAgain(conversation, n)) return false;
     this.db.prepare("UPDATE main.device_capture_conversations SET langfuse_cursor = MIN(langfuse_cursor, ?) WHERE id = ?").run(n - 1, conversation);
-    this.proofsLost.set(conversation, this.lostProofs(conversation) + 1);
+    this.loseProof(conversation, n);
     return true;
   }
 
@@ -3580,7 +3591,7 @@ export class DeviceCaptureStore {
       const calls = this.db.prepare("SELECT device_id, stream_id, seq FROM main.device_capture_turn_calls WHERE conversation = ?").all(conversation) as { device_id: string; stream_id: string; seq: number }[];
       if (!calls.every((c) => this.requestInCore(c.device_id, c.stream_id, Number(c.seq), conversation))) return false;
       const set = this.db.prepare("UPDATE main.device_capture_conversations SET langfuse_cursor = 0 WHERE id = ? AND current_cursor = ? AND langfuse_cursor = ?").run(conversation, cursor, cursor);
-      if (Number(set.changes) > 0) this.proofsLost.set(conversation, this.lostProofs(conversation) + 1);
+      if (Number(set.changes) > 0) this.loseProof(conversation, 0);
       return true;
     });
   }

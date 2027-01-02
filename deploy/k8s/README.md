@@ -150,7 +150,7 @@ Turn it on only when all four are true:
 
 What it does:
 
-- A session is sent when it got no new call for 30 minutes. Core then asks Langfuse for it. A version that is not there after 15 minutes goes again, then after twice the time, up to a day. There is no last try.
+- A session is sent when it got no new call for 30 minutes, and at the latest 3 hours after its first call that was not sent. Core then asks Langfuse for it. A version that is not there after 15 minutes goes again, then after twice the time, up to a day. There is no last try. The 3 hours do not hold while an earlier version is not proved, or while a session waits after an error of Langfuse for it; a new call does not end that wait.
 - The requests of a turn that have no conversation stay whole, as before.
 - At the first switch-on the sessions that have a conversation already are sent from their first call. The records of before stay in Langfuse, so a call of before has two records, and its tokens count twice. Turn `CAPTURE_CONVERSATIONS` and this switch on close together.
 - A team without a Langfuse connection gets nothing. When it connects, its conversations are sent.
