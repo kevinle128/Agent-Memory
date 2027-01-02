@@ -197,6 +197,20 @@ describe("the export of conversations: what Langfuse is proved to hold", () => {
     expect(cursors(h)).toEqual([[2, 0]]);
   });
 
+  it("counts a lost proof for its call, and one of the whole conversation for each call", async () => {
+    const h = make();
+    h.open(true, ON);
+    await h.send(batch(call(1, 1), [mark("t1", 2)]));
+    await h.send(batch([call(3, 3)[0]!], [mark("t2", 3)]));
+    const lost = () => [h.store.lostProofs(1, 1), h.store.lostProofs(1, 2), h.store.lostProofs(1)];
+    await h.send(batch([call(3, 3)[1]!]));
+    await h.drain();
+    expect(lost()).toEqual([0, 1, 1]);
+    proved(h);
+    expect(h.store.giveUpProof(1, 2)).toBe(true);
+    expect(lost()).toEqual([1, 2, 2]);
+  });
+
   for (const [form, options] of [["on", ON], ["off", OFF]] as const) {
     it(`goes back before a call of a socket that got more of its reply after the end of its turn, with the form ${form}`, async () => {
       const h = make();
@@ -319,6 +333,43 @@ const conversationText = async (h: Rig, teamId = "team-1", sessionId = "s-1") =>
 };
 const traceOf = (turnId: string, sessionId = "session-1") => turnTraceId({ deviceId: "dev-a", streamId: STREAM, sessionId, turnId });
 const answerOf = (seq: number) => claudeSse(`answer ${seq}`);
+
+/** The next call of the session of `call`, in a turn of its own. */
+function nextCall(h: Rig) {
+  const k = cursors(h)[0]?.[0] ?? 0;
+  return batch(call(2 * k + 1, 2 * k + 1), [mark(`t${k + 1}`, 2 * k + 2)]);
+}
+
+/** A call that comes while a pass runs. Not with `h.send`: that one waits for the pass that runs. */
+async function callDuringPass(h: Rig) {
+  const k = cursors(h)[0]![0]!;
+  await h.service.ingest(DEV, nextCall(h));
+  await vi.waitFor(() => expect(cursors(h)[0]![0]).toBe(k + 1), { timeout: 20_000 });
+}
+
+/**
+ * The clock, one minute in each step, with a pass in each. In the minutes that `talks` names, a call is added after the
+ * pass. `sent` holds the steps in which a conversation record went up.
+ */
+function minutes(h: Rig, lf: Langfuse, talks: (minute: number) => boolean = (m) => m % 10 === 0) {
+  const began = h.now;
+  const sent: number[] = [];
+  let next = 0;
+  return {
+    sent,
+    now: () => (h.now - began) / MIN,
+    /** Goes on up to and with the step `last`. */
+    async to(last: number) {
+      for (; next <= last; next++) {
+        h.now = Math.max(h.now, began + next * MIN);
+        const count = lf.conversations().length;
+        await pass(h);
+        if (talks(next)) await h.send(nextCall(h));
+        if (lf.conversations().length > count) sent.push(next);
+      }
+    },
+  };
+}
 
 describe("the export of conversations: the read of the waiting turns", () => {
   it("still uses the index of the team, and looks a waiting turn up by its key", async () => {
@@ -825,20 +876,147 @@ describe("the export of conversations: two teams", () => {
     });
   }
 
-  it("takes no proof for a conversation whose list is empty, and sends no record for it", async () => {
-    const { h, lf } = await exporting();
-    await first(h);
-    vi.spyOn(h.store, "addCall").mockImplementation(() => {
-      throw new Error("stopped");
+  for (const restart of [false, true]) {
+    it(`takes no proof for a conversation whose list is empty, and sends its next call once${restart ? ", also after a start" : ""}`, async () => {
+      const { h, lf } = await exporting();
+      await first(h);
+      const add = vi.spyOn(h.store, "addCall").mockImplementation(() => {
+        throw new Error("stopped");
+      });
+      await lateMark(h);
+      // The turns do not wait any more, as if the step had found nothing to add.
+      sql(h, "DELETE FROM device_capture_conversation_due");
+      expect(h.store.proveConversation(1, 2)).toBe(false);
+      // An empty text must not take the place of the record that Langfuse has.
+      await sendAndProve(h);
+      expect([lf.conversations(), lf.calls(), lf.questions]).toEqual([[], [], 0]);
+      expect(cursors(h)).toEqual([[2, 0]]);
+      add.mockRestore();
+      h.team = "team-1";
+      h.now += 4 * 60 * MIN;
+      await pass(h);
+      if (restart) h.open(true, ON);
+      await h.send(batch(call(5, 3), [mark("next", 6)]));
+      // It may go at once, since its 3 hours can be over. It goes once.
+      for (let m = 0; m < 240; m++) {
+        h.now += MIN;
+        await pass(h);
+      }
+      expect([lf.conversations().length, cursors(h)]).toEqual([1, [[3, 3]]]);
     });
-    await lateMark(h);
-    // The turns do not wait any more, as if the step had found nothing to add.
-    sql(h, "DELETE FROM device_capture_conversation_due");
-    expect(h.store.proveConversation(1, 2)).toBe(false);
-    // An empty text must not take the place of the record that Langfuse has.
-    await sendAndProve(h);
-    expect([lf.conversations(), lf.calls(), lf.questions]).toEqual([[], [], 0]);
-    expect(cursors(h)).toEqual([[2, 0]]);
+  }
+
+  /** A turn of two calls, the `k`-th one; its rows are 4k-1 to 4k+2. */
+  const twoCalls = (h: Rig, k: number) => h.send(batch([...call(4 * k - 1, 4 * k - 1), ...call(4 * k + 1, 4 * k + 1)], [mark(`t${k + 1}`, 4 * k + 2)]));
+  /** A late mark gives the first call of that turn to the other team: the conversation is taken apart. */
+  const takeAway = async (h: Rig, k: number) => {
+    h.team = "team-2";
+    await h.send(batch([], [mark(`early${k}`, 4 * k)], { id: `late${k}`, from: 4 * k + 3, to: 4 * k + 2 }));
+    h.team = "team-1";
+  };
+  /** Only the turns of the late marks are looked at, so a conversation that is taken apart stays so. */
+  const holdRebuild = (h: Rig) => {
+    const due = h.store.dueTurns.bind(h.store);
+    return vi.spyOn(h.store, "dueTurns").mockImplementation((limit, o) => due(limit, o).filter((t) => t.turnId.startsWith("early")));
+  };
+
+  it("sends the call that stays within 3 hours while late marks keep taking newer calls away", async () => {
+    const { h, a } = await twoTeams();
+    await h.send(batch(call(1, 1), [mark("t1", 2)]));
+    const began = h.now;
+    let sentAt: number | undefined;
+    let slow: { mockRestore(): void } | undefined;
+    for (let m = 1; m <= 360 && sentAt === undefined; m++) {
+      h.now = began + m * MIN;
+      await pass(h);
+      if (m % 10 === 0) await twoCalls(h, m / 10);
+      // The conversation waits past its 3 hours to be built again.
+      if (m === 170) slow = holdRebuild(h);
+      if (m % 170 === 0) await takeAway(h, m / 10);
+      if (m === 185) {
+        slow!.mockRestore();
+        await h.drain();
+        // The drain does not wait for the export.
+        await pass(h);
+      }
+      if (a.conversations().length > 0) sentAt = m;
+    }
+    expect(sentAt).toBe(185);
+    expect((await conversationOf(h, a, "team-1")).input).toContain("invented message 0 ");
+  });
+
+  it("keeps the 3 hours of a chat when a late mark takes its conversation apart while a version is on the way", async () => {
+    const { h, a } = await twoTeams();
+    await h.send(batch(call(1, 1), [mark("t1", 2)]));
+    const began = h.now;
+    const sent: number[] = [];
+    // The version of minute 180 is not there, so it is still on the way at the late mark.
+    a.drop = (c) => c.name === "conversation" && h.now - began < 200 * MIN;
+    let slow: { mockRestore(): void } | undefined;
+    for (let m = 1; m <= 380; m++) {
+      h.now = began + m * MIN;
+      const count = a.conversations().length;
+      await pass(h);
+      if (m % 10 === 0) await twoCalls(h, m / 10);
+      if (m === 190) {
+        slow = holdRebuild(h);
+        await takeAway(h, 19);
+      }
+      if (m === 195) {
+        slow!.mockRestore();
+        await h.drain();
+        await pass(h);
+      }
+      if (a.conversations().length > count) sent.push(m);
+    }
+    // 3 hours after the call of minute 180, the first one that the version on the way did not hold.
+    expect(sent).toEqual([180, 360]);
+  });
+
+  /**
+   * The version of minute 30 is not shown, calls keep coming, and a late mark at minute 210 takes the conversation apart
+   * until minute 215. The minutes up to `last` at which a POST goes to the first team.
+   */
+  async function builtAgainInAWait(h: Rig, a: Langfuse, last: number) {
+    await h.send(batch(call(1, 1), [mark("t1", 2)]));
+    const began = h.now;
+    const posted = new Set<number>();
+    a.drop = (c) => c.name === "conversation";
+    a.during = async (what) => void (what === "send" && posted.add((h.now - began) / MIN));
+    let turns = 0;
+    let slow: { mockRestore(): void } | undefined;
+    for (let m = 1; m <= last; m++) {
+      h.now = began + m * MIN;
+      await pass(h);
+      if (m === 31 || (m > 31 && m % 10 === 0)) await twoCalls(h, ++turns);
+      if (m === 210) {
+        slow = holdRebuild(h);
+        await takeAway(h, turns);
+      }
+      if (m === 215) {
+        slow!.mockRestore();
+        await h.drain();
+        await pass(h);
+      }
+    }
+    return [...posted];
+  }
+
+  it("keeps the wait after a refused POST when a late mark takes the conversation apart", async () => {
+    const { h, a } = await twoTeams();
+    const began = h.now;
+    // The version of minute 30 is taken; each later POST is refused.
+    a.answer = () => (h.now - began > 30 * MIN ? { outcome: "permanent", status: 413 } : { outcome: "sent" });
+    // Waits of 15, 30, 60 and 120 minutes, also past the mark.
+    expect(await builtAgainInAWait(h, a, 300)).toEqual([30, 45, 60, 90, 150, 270]);
+  });
+
+  it("keeps the wait after a failed question when a late mark takes the conversation apart", async () => {
+    const { h, a } = await twoTeams();
+    const began = h.now;
+    a.refuses = () => h.now - began > 30 * MIN;
+    // The wait that holds at the mark ends at minute 256.
+    expect(await builtAgainInAWait(h, a, 250)).toEqual([30]);
   });
 
   it("sends no call whole to another team, also when a conversation cannot be built again", async () => {
@@ -1128,5 +1306,254 @@ describe("the export of conversations: a record that starts before the conversat
     expect(cursors(h)).toEqual([[2, 2], [1, 1]]);
     await hours(h, 48);
     expect(lf.bodies).toHaveLength(sent);
+  });
+});
+
+describe("the export of conversations: a chat that never rests", () => {
+  it("goes up 3 hours after its first call that was not sent, and not before", async () => {
+    const { h, lf } = await exporting();
+    const clock = minutes(h, lf);
+    await clock.to(420);
+    // The call of minute 180 is the first that the first version does not hold.
+    expect(clock.sent).toEqual([180, 360]);
+  });
+
+  it("goes up 30 minutes after its last call when it stops, not earlier and not later", async () => {
+    const { h, lf } = await exporting();
+    const clock = minutes(h, lf, (m) => m === 0);
+    await clock.to(60);
+    expect(clock.sent).toEqual([30]);
+  });
+
+  it("counts the 3 hours of a call that comes while the bodies go up from the start of that send", async () => {
+    const { h, lf } = await exporting();
+    const clock = minutes(h, lf);
+    let once = true;
+    lf.during = async (what) => {
+      if (what !== "send" || !once) return;
+      once = false;
+      await callDuringPass(h);
+      // The send takes five minutes.
+      h.now += 5 * MIN;
+    };
+    await clock.to(420);
+    expect(clock.sent).toEqual([180, 360]);
+  });
+
+  it("gives a call that comes while a version is on the way its own 3 hours", async () => {
+    const { h, lf } = await exporting();
+    const clock = minutes(h, lf, (m) => m === 0 || (m >= 100 && m % 10 === 0));
+    // The first version is not there until it goes again at minute 135.
+    lf.drop = (c) => c.name === "conversation" && clock.now() < 100;
+    await clock.to(300);
+    expect(clock.sent).toEqual([30, 45, 75, 135, 280]);
+  });
+
+  it("counts the 3 hours of a proved session that lost its proof without a new call from when it is found", async () => {
+    const { h, lf } = await exporting();
+    await h.send(batch(call(1, 1), [mark("t1", 2)]));
+    await h.send(batch([call(3, 3)[0]!], [mark("t2", 3)]));
+    await sendAndProve(h);
+    await h.send(batch([call(3, 3)[1]!]));
+    const clock = minutes(h, lf, (m) => m > 0 && m % 10 === 0);
+    await clock.to(200);
+    expect(clock.sent).toEqual([180]);
+  });
+
+  it("goes up after the wait of the team when Langfuse is down at its time, not 3 hours later", async () => {
+    const { h, lf } = await exporting();
+    const clock = minutes(h, lf);
+    let posts = 0;
+    lf.answer = () => (++posts === 1 ? { outcome: "down", status: 503 } : { outcome: "sent" });
+    await clock.to(200);
+    expect(clock.sent).toEqual([182]);
+  });
+
+  /** The minutes at which a POST that Langfuse refuses is tried. */
+  function refused(h: Rig, lf: Langfuse, talks: (minute: number) => boolean) {
+    const clock = minutes(h, lf, talks);
+    const tries: number[] = [];
+    lf.answer = () => {
+      tries.push(clock.now());
+      return { outcome: "permanent", status: 413 };
+    };
+    return { clock, tries };
+  }
+
+  it("tries a session that Langfuse refuses once at the end of each wait, and the waits grow", async () => {
+    const { h, lf } = await exporting();
+    const { clock, tries } = refused(h, lf, (m) => m % 10 === 0);
+    await clock.to(420);
+    expect(tries).toEqual([180, 195, 225, 285, 405]);
+  });
+
+  it("does not try a refused session before its wait is over when a call comes in the wait", async () => {
+    const { h, lf } = await exporting();
+    const { clock, tries } = refused(h, lf, (m) => m === 0 || m === 90);
+    await clock.to(140);
+    expect(tries).toEqual([30, 45, 75, 135]);
+  });
+
+  /** A call that went up and is not proved, then a start of Core and two minutes in which nothing runs. */
+  async function sentAndStartedAgain() {
+    const { h, lf } = await exporting();
+    await h.send(batch(call(1, 1), [mark("t1", 2)]));
+    h.now += 31 * MIN;
+    await pass(h);
+    h.open(true, ON);
+    return { h, lf };
+  }
+
+  /** The minutes at which Langfuse is asked. */
+  function asking(h: Rig, lf: Langfuse, talks: (minute: number) => boolean) {
+    const clock = minutes(h, lf, talks);
+    const asked: number[] = [];
+    lf.during = async (what) => void (what === "question" && asked.push(clock.now()));
+    return { clock, asked };
+  }
+
+  for (const [when, talks, last, expected] of [
+    ["calls keep coming", (m: number) => m % 10 === 0, 240, [1, 16, 46, 106, 226]],
+    ["one call comes in a wait", (m: number) => m === 60, 110, [1, 16, 46, 106]],
+  ] as const) {
+    it(`asks again at the end of each wait for a question without an answer after a start, when ${when}`, async () => {
+      const { h, lf } = await sentAndStartedAgain();
+      lf.refuses = () => true;
+      const { clock, asked } = asking(h, lf, talks);
+      await clock.to(last);
+      expect(asked).toEqual(expected);
+    });
+  }
+
+  it("asks Langfuse one minute after a start also when calls keep coming, and sends what is missing", async () => {
+    const { h, lf } = await sentAndStartedAgain();
+    const { clock, asked } = asking(h, lf, (m) => m % 10 === 0);
+    await clock.to(5);
+    expect([asked[0], clock.sent]).toEqual([1, [1]]);
+    // The call that Langfuse held does not go again.
+    expect(lf.calls().map((c) => c.metadata.call)).toEqual(["1", "2"]);
+  });
+
+  for (const [when, talks, expected] of [
+    ["after its own 30 minutes", () => false, [30]],
+    ["3 hours after the question at the latest, when more calls come", (m: number) => m > 0 && m % 10 === 0, [180]],
+  ] as const) {
+    it(`sends a call that comes during the question which proves the version before it ${when}`, async () => {
+      const { h, lf } = await sentAndStartedAgain();
+      h.now += 2 * MIN;
+      const clock = minutes(h, lf, talks);
+      let once = true;
+      lf.during = async (what) => {
+        if (what !== "question" || !once) return;
+        once = false;
+        await callDuringPass(h);
+        // The question takes five minutes; the 3 hours count from its start.
+        h.now += 5 * MIN;
+      };
+      await clock.to(200);
+      expect(clock.sent).toEqual(expected);
+    });
+  }
+
+  it("sends no newer version before the one on the way is proved, and the next one then at once", async () => {
+    const { h, lf } = await exporting();
+    const clock = minutes(h, lf);
+    lf.drop = (c) => c.name === "conversation" && clock.now() < 400;
+    await clock.to(406);
+    expect(clock.sent).toEqual([180, 195, 225, 285, 405, 406]);
+    expect(lf.conversations().map((c) => c.metadata.cursor)).toEqual(["18", "18", "18", "18", "18", "41"]);
+  });
+
+  /** Call 1 in a stream of its own, its request only; `reply` brings the rest of it. */
+  const halfCall = (h: Rig, stream: string, turnId: string, messages: number) =>
+    h.send(batch([call(1, messages)[0]!], [mark(turnId, 1)], { stream }));
+  const reply = (stream: string, messages: number) => batch([call(1, messages)[1]!], [], { stream, id: `reply-${stream}` });
+  const firstRecord = (lf: Langfuse) => lf.latest(callRecordId(traceOf("t1"), 1))!;
+
+  it("proves the version on the way when a late reply changes a newer call", async () => {
+    const { h } = await exporting();
+    await h.send(batch(call(1, 1), [mark("t1", 2)]));
+    h.now += 31 * MIN;
+    await pass(h);
+    await h.send(batch([call(3, 3)[0]!], [mark("t2", 3)]));
+    await h.send(batch([call(3, 3)[1]!]));
+    h.now += MIN;
+    await pass(h);
+    expect(cursors(h)).toEqual([[2, 1]]);
+  });
+
+  it("proves a version that goes again after late replies changed a call inside it and a newer one", async () => {
+    const { h, lf } = await exporting();
+    await halfCall(h, STREAM, "t1", 1);
+    let drops = 1;
+    lf.drop = (c) => c.name === "conversation" && drops-- > 0;
+    h.now += 31 * MIN;
+    await pass(h);
+    await halfCall(h, "stream-2", "t2", 3);
+    await h.send(reply(STREAM, 1));
+    await h.send(reply("stream-2", 3));
+    h.now += 15 * MIN;
+    await pass(h);
+    h.now += MIN;
+    await pass(h);
+    expect(cursors(h)).toEqual([[2, 1]]);
+    expect(firstRecord(lf).output).toBe(answerOf(1));
+  });
+
+  for (const restart of [false, true]) {
+    it(`takes no proof of an old answer when a late reply comes during the question${restart ? " after a start" : ""}`, async () => {
+      const { h, lf } = await exporting();
+      await halfCall(h, STREAM, "t1", 1);
+      // The call after it, so that the changed one is not the last of the version.
+      await h.send(batch(call(1, 3), [mark("t2", 2)], { stream: "stream-2", id: "whole-2" }));
+      h.now += 31 * MIN;
+      await pass(h);
+      if (restart) h.open(true, ON);
+      let once = true;
+      lf.during = async (what) => {
+        if (what !== "question" || !once) return;
+        once = false;
+        await h.service.ingest(DEV, reply(STREAM, 1));
+        await vi.waitFor(() => expect(h.query(h.sessions, "SELECT turn_id FROM device_capture_conversation_due")).toEqual([]), { timeout: 20_000 });
+      };
+      h.now += 2 * MIN;
+      await pass(h);
+      expect(cursors(h)).toEqual([[2, 0]]);
+      // After a start the pass that asked sends the new answer; a version on the way goes again at its time.
+      if (!restart) {
+        h.now += 15 * MIN;
+        await pass(h);
+      }
+      expect(firstRecord(lf).output).toBe(answerOf(1));
+      await sendAndProve(h);
+      expect(cursors(h)).toEqual([[2, 2]]);
+    });
+  }
+
+  it("does not let newer calls wait after a version is proved during a wait", async () => {
+    const { h, lf } = await exporting();
+    const clock = minutes(h, lf, (m) => m === 0 || m === 100);
+    // The first version is taken, and Langfuse shows it only at minute 160. Until then each later POST is refused.
+    const hidden: Copy[] = [];
+    lf.drop = (c) => clock.now() < 160 && hidden.push(c) > 0;
+    lf.answer = () => (clock.now() > 30 && clock.now() < 160 ? { outcome: "permanent", status: 413 } : { outcome: "sent" });
+    await clock.to(159);
+    for (const c of hidden) lf.records.set(c.id, [c]);
+    await clock.to(200);
+    expect(clock.sent).toEqual([30, 160]);
+  });
+
+  it("does not send a held call again when a late reply came before the question after a start", async () => {
+    const { h, lf } = await exporting();
+    await h.send(batch(call(1, 1), [mark("t1", 2)]));
+    await h.send(batch([call(3, 3)[0]!], [mark("t2", 3)]));
+    h.now += 31 * MIN;
+    await pass(h);
+    h.open(true, ON);
+    // The reply changes call 2 before Langfuse is asked.
+    await h.send(batch([call(3, 3)[1]!]));
+    h.now += 2 * MIN;
+    await pass(h);
+    expect(lf.calls().map((c) => c.metadata.call)).toEqual(["1", "2", "2"]);
   });
 });
