@@ -3,6 +3,7 @@
 import { constants, gunzipSync, gzipSync, zstdCompressSync } from "node:zlib";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { langfuseStandIn } from "./conversation-test-support.js";
 import { turnTraceId } from "./langfuse-trace.js";
 import { AGENT, batch, DEV, exchanges, mark, rig, STREAM, T0, type Rig } from "./sessions-test-support.js";
 import { DeviceCaptureStore, type CaptureRow } from "./store.js";
@@ -797,5 +798,104 @@ describe("one conversation per session: very many calls that are not proved", ()
     again.exec("DELETE FROM device_capture_rows WHERE seq = 80010");
     again.close();
     expect(state()).toEqual([150_001, 150_001, 0]);
+  });
+});
+
+describe("one conversation per session: the compaction calls of Claude Code", () => {
+  const COMPACTION = { ...SESSION, "x-claude-code-request-class": "compaction" };
+  const INSTRUCTION = words("write a summary of this chat");
+  const SUMMARY = { role: "user", content: words("summary of the chat") };
+  const body = (messages: unknown[]) => ({ model: "m", max_tokens: 100, messages });
+  /** One exchange with a request of these messages. */
+  const ask = (seq: number, messages: unknown[], headers: Record<string, string> = SESSION) => call(seq, 0, headers, body(messages));
+  const toolUse = (id: string) => ({ role: "assistant", content: [{ type: "tool_use", id, name: "Bash", input: { command: "ls" } }] });
+  const result = (id: string) => ({ type: "tool_result", tool_use_id: id, content: words(`result ${id}`) });
+
+  it("takes the call as a call of the chat, in the order of the rows, and holds each message once", async () => {
+    const h = make();
+    h.open(true, on);
+    const instruction = { role: "user", content: INSTRUCTION };
+    const after = [SUMMARY, { role: "assistant", content: words("turn after") }, { role: "user", content: words("go on") }];
+    const rows = [...call(1, 1), ...call(3, 3), ...ask(5, [...chat(4), instruction], COMPACTION), ...ask(7, after.slice(0, 1)), ...ask(9, after)];
+    await h.send(batch(rows.slice(0, 6), [mark("t1", 6)]));
+    await h.send(batch(rows.slice(6), [mark("t2", 10)]));
+    await h.drain();
+    expect(records(h)).toMatchObject([{ session_id: "s-1", subagent_id: "", current_cursor: 5 }]);
+    expect(calls(h)).toEqual([1, 3, 5, 7, 9].map((seq, i) => ({ n: i + 1, seq })));
+    const text = await textOf(h);
+    for (const m of [...chat(4), instruction, ...after]) expect(count(text, m.content)).toBe(1);
+    await readsBack(h, rows);
+  });
+
+  it("adds no more than the last message for a second compaction with words that are in the text", async () => {
+    const h = make();
+    h.open(true, on);
+    const instruction = { type: "text", text: INSTRUCTION };
+    const go = { role: "user", content: words("go") };
+    const first = [go, toolUse("u1"), { role: "user", content: [result("u1")] }];
+    const second = [SUMMARY, toolUse("u2"), { role: "user", content: [result("u2")] }];
+    const last = { role: "user", content: [result("u2"), instruction] };
+    const rows = [
+      ...ask(1, first),
+      ...ask(3, [...first.slice(0, 2), { role: "user", content: [result("u1"), instruction] }], COMPACTION),
+      ...ask(5, second),
+      ...ask(7, [...second.slice(0, 2), last], COMPACTION),
+    ];
+    await h.send(batch(rows.slice(0, 6), [mark("t1", 6)]));
+    await h.drain();
+    const before = Buffer.byteLength(await textOf(h));
+    await h.send(batch(rows.slice(6), [mark("t2", 8)]));
+    await h.drain();
+    expect(calls(h)).toEqual([1, 3, 5, 7].map((seq, i) => ({ n: i + 1, seq })));
+    // The last result and the instruction are both in the text already: at most the whole message comes again.
+    expect(Buffer.byteLength(await textOf(h)) - before).toBeLessThanOrEqual(Buffer.byteLength(JSON.stringify(last)) + 1);
+    await readsBack(h, rows);
+  });
+
+  it("gives a call whose row arrives after a later call the next number, and the new version is proved", async () => {
+    const lf = await langfuseStandIn();
+    try {
+      const h = make();
+      h.sender = lf.sender;
+      h.connection = lf.connection;
+      h.open(true, { ...on, conversationExport: true });
+      const first = call(1, 1);
+      const late = ask(3, [...chat(2), { role: "user", content: INSTRUCTION }], COMPACTION);
+      const next = call(5, 3);
+      await h.send(batch([...first, { seq: 3, t: T0, kind: "gap", gap_to: 4, reason: "damaged_line" }, ...next], [mark("t1", 6)]));
+      await h.drain();
+      expect(calls(h)).toEqual([{ n: 1, seq: 1 }, { n: 2, seq: 5 }]);
+      await h.send(batch(late, [], { from: 3, to: 4 }));
+      await h.drain();
+      expect(calls(h)).toEqual([{ n: 1, seq: 1 }, { n: 2, seq: 5 }, { n: 3, seq: 3 }]);
+      await readsBack(h, [...first, ...late, ...next]);
+      h.now += 31 * 60_000;
+      await h.service.exportPass();
+      h.now += 60_000;
+      await h.service.exportPass();
+      expect(h.query(h.sessions, "SELECT current_cursor, langfuse_cursor FROM device_capture_conversations")).toEqual([{ current_cursor: 3, langfuse_cursor: 3 }]);
+    } finally {
+      await lf.server.close();
+    }
+  });
+
+  it("keeps the call of a subagent in the chat of that subagent", async () => {
+    const h = make();
+    h.open(true, on);
+    await h.send(batch(call(1, 3, { ...COMPACTION, "x-claude-code-agent-id": "sub-1" }), [mark("t1", 2)]));
+    expect(records(h).map((r) => [r.subagent_id, r.current_cursor])).toEqual([["sub-1", 1]]);
+  });
+
+  it("leaves a call without a session or without messages, and a class that only looks alike, as they are", async () => {
+    const h = make();
+    h.open(true, on);
+    const nameless = call(1, 1, { "x-claude-code-request-class": "compaction" });
+    const input = call(3, 0, COMPACTION, { model: "m", input: [] });
+    const contents = call(5, 0, COMPACTION, { model: "m", contents: [] });
+    const alike = call(7, 1, { ...SESSION, "x-claude-code-request-class": "compaction_summary" });
+    await h.send(batch([...nameless, ...input, ...contents, ...alike], [mark("t1", 8)]));
+    expect(records(h)).toEqual([]);
+    expect(forms(h, h.sessions)).toEqual(["1F", "1F", "1F", "1F"]);
+    expect(waiting(h)).toEqual([]);
   });
 });

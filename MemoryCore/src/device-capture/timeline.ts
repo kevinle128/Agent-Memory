@@ -152,7 +152,7 @@ class Collector {
 /**
  * Which chat a request of Claude Code is a call of: the one of a subagent (`agent`), the one of the main agent (`main`, with
  * what the timeline reads of it), or none, as for a title or a ping. A call that is marked `internal` is a prompt of the tool
- * itself and no part of the chat.
+ * itself and no part of the chat. A compaction call has the whole chat, so it is a call of the chat, with nothing for the timeline.
  */
 export function claudeCall(req: HttpMessage, injected: string | null) {
   if (!/^POST /.test(req.start) || pathOf(req) !== "/v1/messages") return null;
@@ -160,6 +160,8 @@ export function claudeCall(req: HttpMessage, injected: string | null) {
   const agent = req.headers["x-claude-code-agent-id"];
   if (agent) return { agent, main: undefined };
   const requestClass = req.headers["x-claude-code-request-class"];
+  // A body that cannot be read leaves the call outside, with no error in the timeline.
+  if (requestClass === "compaction") return Array.isArray(jsonOf(req)?.messages) ? { agent: "", main: undefined } : null;
   if (requestClass && requestClass !== "main") return null;
   const body = jsonOf(req);
   if (!body) throw new Error("unreadable request body");
