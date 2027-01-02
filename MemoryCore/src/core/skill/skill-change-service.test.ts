@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { StorageAdapter } from "../storage/adapter.js";
 import { AUTO_SUMMARY_PREFIX } from "./skill-change-service.js";
 import { SkillApprovalRequiredError, SkillCoreError } from "./skill-errors.js";
 import {
@@ -331,6 +332,44 @@ describe("proposals", () => {
     expect(await h.core.changes.repairStuckApprovals()).toBe(1);
     expect((await h.core.getProposal("prp-old", IDS.team_id))?.status).toBe("stale");
     expect((await h.core.getProposal("prp-done", IDS.team_id))?.status).toBe("approved");
+  });
+
+  it("keeps an approval whose version is written when the move of its files fails, and copies the files", async () => {
+    h = createSkillHarness({ mode: "code" });
+    const g = await createGlobalManual();
+    await h.core.writeFiles({ ...IDS, skill_id: g.skill_id, expected_version: 1, files: [{ path: "a.txt", content: "a", encoding: "utf-8" }] });
+    await h.core.update({ ...IDS, skill_id: g.skill_id, expected_version: 2, content: skillMd("team-rules", "Suggested."), ...EXTRACTED })
+      .catch(() => undefined);
+    const [proposal] = (await h.core.listProposals({ team_id: IDS.team_id, status: ["pending"] })).items;
+    const real = StorageAdapter.prototype.copyTree;
+    const copy = vi.spyOn(StorageAdapter.prototype, "copyTree").mockImplementation(function (this: StorageAdapter, src, dst, opts) {
+      return src.includes(".stage-") ? Promise.reject(new Error("the disk is full")) : real.call(this, src, dst, opts);
+    });
+
+    await expect(h.core.approveProposal({ proposal_id: proposal!.proposal_id, team_id: IDS.team_id, user_id: "a" })).rejects.toThrow("disk");
+    copy.mockRestore();
+
+    expect(await h.core.getProposal(proposal!.proposal_id)).toMatchObject({ status: "approved", result_version: 3 });
+    expect((await h.core.readFile({ ...IDS, skill_id: g.skill_id, path: "a.txt" })).content).toBe("a");
+  });
+
+  it("repairs a claimed approval whose version is written as approved, not stale", async () => {
+    let t = 1_000_000;
+    h = createSkillHarness({ mode: "code", coreOptions: { now: () => t } });
+    const { proposalId } = await proposeOnGlobal();
+    const real = h.store.transitionProposal.bind(h.store);
+    const note = vi.spyOn(h.store, "transitionProposal").mockImplementation(async (id, from, update) => {
+      if (update.result_version > 0) throw new Error("the database is busy");
+      return real(id, from, update);
+    });
+    await expect(h.core.approveProposal({ proposal_id: proposalId, team_id: IDS.team_id, user_id: "a" })).rejects.toThrow("busy");
+    note.mockRestore();
+    expect(await h.core.getProposal(proposalId)).toMatchObject({ status: "approved", result_version: 0 });
+    t += 6 * 60 * 1000;
+
+    expect(await h.core.changes.repairStuckApprovals()).toBe(1);
+
+    expect(await h.core.getProposal(proposalId)).toMatchObject({ status: "approved", result_version: 2, decided_by: "a" });
   });
 
   it("the list sweep expires old pending proposals", async () => {

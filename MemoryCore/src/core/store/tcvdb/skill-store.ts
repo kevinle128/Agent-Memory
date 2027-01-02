@@ -1175,15 +1175,28 @@ export class TcvdbSkillStore implements ISkillStore {
     const limit = Math.min(Math.max(opts.limit ?? 50, 1), 1000);
     const offset = Math.max(opts.offset ?? 0, 0);
 
-    const total = await this.client.count(this.proposalsCollection, filter);
-    const resp = await this.client.query(this.proposalsCollection, {
-      ...(filter ? { filter } : {}),
-      limit,
-      offset,
-      outputFields: PROPOSAL_OUTPUT_FIELDS,
-      sort: [{ fieldName: "created_at_ms", direction: "desc" }],
-    });
-    return { items: (resp.documents ?? []).map((d) => this._docToProposal(d)), total };
+    const page = async (pageLimit: number, pageOffset: number) => {
+      const resp = await this.client.query(this.proposalsCollection, {
+        ...(filter ? { filter } : {}),
+        limit: pageLimit,
+        offset: pageOffset,
+        outputFields: PROPOSAL_OUTPUT_FIELDS,
+        sort: [{ fieldName: "created_at_ms", direction: "desc" }],
+      });
+      return (resp.documents ?? []).map((d) => this._docToProposal(d));
+    };
+    if (opts.result_version === undefined) {
+      const total = await this.client.count(this.proposalsCollection, filter);
+      return { items: await page(limit, offset), total };
+    }
+    // The collection has no index for the result version: read every page and keep the matches.
+    const matches: SkillChangeProposal[] = [];
+    for (let at = 0; ; at += 1000) {
+      const items = await page(1000, at);
+      matches.push(...items.filter((p) => p.result_version === opts.result_version));
+      if (items.length < 1000) break;
+    }
+    return { items: matches.slice(offset, offset + limit), total: matches.length };
   }
 
   async transitionProposal(

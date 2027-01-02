@@ -1268,7 +1268,7 @@ describe("who a route answers about a personal copy", () => {
     expect(answers.map(([label, res]) => [label, res.code])).toEqual([
       ...READS.map(([label]) => [label, 0]),
       ...WRITES.map(([label]) => [label, 40001]),
-      ["proposal approve", 40001],
+      ["proposal approve", userKey === "an" ? 0 : 40001],
       // Only the owner rejects a suggestion for a personal copy, and needs a reason; this request has none.
       ["proposal reject", userKey === "an" ? 40001 : 40301],
       ["extracted edit", 40001],

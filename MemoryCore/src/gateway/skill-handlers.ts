@@ -860,17 +860,21 @@ export async function handleRollback(body: unknown, auth: V2AuthContext, request
   const pre = await precheckWrite(rollbackRequestSchema, body, auth, deps, requestId);
   if (!pre.ok) { obsLogger.warn("skill.handleRollback.done", { req_id: requestId, code: pre.envelope.code, dur_ms: Date.now() - t0, reason: "precheck" }); return pre.envelope; }
 
-  if (deps.quotaManager) {
-    const check = await deps.quotaManager.checkMemoryQuota(auth.serviceId, 1);
-    if (!check.allowed) {
-      obsLogger.warn("skill.handleRollback.done", { req_id: requestId, code: 4291, dur_ms: Date.now() - t0, reason: "quota", current: check.current, limit: check.limit });
-      return errorEnvelope(4291, `Memory limit exceeded (current=${check.current}, limit=${check.limit})`, requestId);
-    }
-  }
-
   try {
-    const r = await pre.core.rollback({
-      user_id: pre.data.user_id,
+    const teamId = await pre.core.syncedCopyTeam(pre.data.skill_id);
+    let owner: string | undefined;
+    const userKey = (body as { user_key?: unknown }).user_key;
+    if (teamId !== null && (pre.data.team_id ?? teamId) === teamId && typeof userKey === "string") {
+      const caller = await resolveCatalogUser(userKey, auth, deps, requestId);
+      if (!caller.ok) return caller.envelope;
+      const asset = await caller.meta.getAssetById(pre.data.skill_id);
+      if (asset?.visibility !== "team" && asset?.owner_user_id === caller.userId) owner = caller.userId;
+    }
+    let full: ApiResponseEnvelope | undefined;
+    const mayWrite = async () => !(full = await overQuota(deps, auth, requestId, "skill.handleRollback.done", t0));
+    if (!owner && !(await mayWrite())) return full!;
+    const input = {
+      user_id: owner ?? pre.data.user_id,
       team_id: pre.data.team_id,
       agent_id: pre.data.agent_id,
       task_id: pre.data.task_id,
@@ -878,7 +882,11 @@ export async function handleRollback(body: unknown, auth: V2AuthContext, request
       target_version: pre.data.target_version,
       reason: pre.data.reason,
       expected_version: pre.data.expected_version,
-    });
+    };
+    const r = owner
+      ? await pre.core.undoSyncedCopy({ ...input, team_id: teamId!, agent_id: undefined }, mayWrite)
+      : await pre.core.rollback(input);
+    if (!r) return full!;
     try { trace.report("skill.rollback", { skill_id: r.skill_id, team_id: r.team_id, agent_id: r.owner_agent_id, name: r.name, version: r.version, target_version: pre.data.target_version }); } catch { /* noop */ }
     obsLogger.info("skill.handleRollback.done", { req_id: requestId, code: 0, dur_ms: Date.now() - t0, skill_id: r.skill_id, version: r.version, target_version: pre.data.target_version });
     return successEnvelope(toSummary(r), requestId);
@@ -1096,6 +1104,15 @@ async function listDecidableProposals(
   return { items: visible.slice(offset, offset + limit), total: visible.length };
 }
 
+async function overQuota(
+  deps: SkillRouterDeps, auth: V2AuthContext, requestId: string, event: string, t0: number,
+): Promise<ApiResponseEnvelope | undefined> {
+  const check = await deps.quotaManager?.checkMemoryQuota(auth.serviceId, 1);
+  if (!check || check.allowed) return undefined;
+  obsLogger.warn(event, { req_id: requestId, code: 4291, dur_ms: Date.now() - t0, reason: "quota", current: check.current, limit: check.limit });
+  return errorEnvelope(4291, `Memory limit exceeded (current=${check.current}, limit=${check.limit})`, requestId);
+}
+
 type ProposalDecision = "approve" | "reject";
 
 async function handleProposalDecision(
@@ -1120,20 +1137,21 @@ async function handleProposalDecision(
       return errorEnvelope(40401, "SKILL_PROPOSAL_NOT_FOUND: proposal not found", requestId);
     }
     const synced = (await pre.core.syncedCopyTeam(proposal.skill_id)) !== null;
-    // The user of the key when it rejects a suggestion for a private copy: only the owner does, and `user_id` is a claim.
+    // The user of the key when it owns this private copy: only the owner rejects or applies its suggestion, and `user_id` is a claim.
     let owner: string | undefined;
-    if (synced && decision === "reject") {
+    if (synced) {
       // The request passed the read rule of the copy, so it has a key that Core accepts.
       const caller = await resolveCatalogUser((body as { user_key: string }).user_key, auth, deps, requestId);
       if (!caller.ok) return caller.envelope;
       const asset = await caller.meta.getAssetById(proposal.skill_id);
       if (asset?.visibility !== "team") {
-        if (asset?.owner_user_id !== caller.userId) {
+        if (asset?.owner_user_id === caller.userId) {
+          if (decision === "reject" && !reason?.trim()) return errorEnvelope(40001, "SKILL_CHANGE_INVALID: a rejection of this suggestion needs a reason", requestId);
+          owner = caller.userId;
+        } else if (decision === "reject") {
           obsLogger.warn(event, { req_id: requestId, code: 40301, dur_ms: Date.now() - t0, proposal_id, reason: "forbidden" });
           return errorEnvelope(40301, "SKILL_NOT_OWNER: only the owner of this copy rejects its suggestion", requestId);
         }
-        if (!reason?.trim()) return errorEnvelope(40001, "SKILL_CHANGE_INVALID: a rejection of this suggestion needs a reason", requestId);
-        owner = caller.userId;
       }
     }
     if (!owner) {
@@ -1150,9 +1168,9 @@ async function handleProposalDecision(
       return successEnvelope({ proposal: toProposalView(rejected) }, requestId);
     }
 
-    // The service refuses the write to a synced copy after its claim, so a suggestion that could be applied is refused
+    // The service refuses the write of another caller to a synced copy after its claim, so a suggestion that could be applied is refused
     // before it. One for an older version keeps the answer of a stale one.
-    if (synced && proposal.status === "pending") {
+    if (synced && !owner && proposal.status === "pending") {
       const [head] = (await pre.core.listVersions({ skill_id: proposal.skill_id, team_id, pagination: { limit: 1 } })).items;
       if (head?.version === proposal.base_version) {
         obsLogger.info(event, { req_id: requestId, code: 40001, dur_ms: Date.now() - t0, proposal_id, reason: "synced_copy" });
@@ -1160,14 +1178,13 @@ async function handleProposalDecision(
       }
     }
     // Approving creates a version, so it counts against the quota like an update.
-    if (deps.quotaManager) {
-      const check = await deps.quotaManager.checkMemoryQuota(auth.serviceId, 1);
-      if (!check.allowed) {
-        obsLogger.warn(event, { req_id: requestId, code: 4291, dur_ms: Date.now() - t0, reason: "quota", current: check.current, limit: check.limit });
-        return errorEnvelope(4291, `Memory limit exceeded (current=${check.current}, limit=${check.limit})`, requestId);
-      }
-    }
-    const result = await pre.core.approveProposal({ proposal_id, team_id, user_id, reason });
+    let full: ApiResponseEnvelope | undefined;
+    const mayWrite = async () => !(full = await overQuota(deps, auth, requestId, event, t0));
+    if (!owner && !(await mayWrite())) return full!;
+    const result = owner
+      ? await pre.core.approveSyncedCopy({ proposal_id, team_id, user_id: owner, reason }, mayWrite)
+      : await pre.core.approveProposal({ proposal_id, team_id, user_id, reason });
+    if (!result) return full!;
     if (result.status === "stale") {
       obsLogger.info(event, { req_id: requestId, code: 40901, dur_ms: Date.now() - t0, proposal_id, reason: "stale", current_version: result.current_version });
       return errorEnvelope(
@@ -1185,6 +1202,7 @@ async function handleProposalDecision(
     );
   } catch (e) {
     obsLogger.error(event, { req_id: requestId, dur_ms: Date.now() - t0, proposal_id }, e instanceof Error ? e : undefined);
+    if (e instanceof TeamCatalogError || e instanceof SkillResourceError) return catalogFailure(e, requestId, deps);
     return mapCoreError(e, requestId);
   }
 }

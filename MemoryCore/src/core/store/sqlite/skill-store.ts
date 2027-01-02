@@ -1047,6 +1047,7 @@ export class SqliteSkillStore implements ISkillStore, LocalSkillInventoryStore, 
       args.push(...opts.status);
     }
     if (opts.created_before_ms !== undefined) { where.push("created_at_ms < ?"); args.push(opts.created_before_ms); }
+    if (opts.result_version !== undefined) { where.push("result_version=?"); args.push(opts.result_version); }
     const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
     const limit = Math.min(Math.max(opts.limit ?? 50, 1), 1000);
     const offset = Math.max(opts.offset ?? 0, 0);

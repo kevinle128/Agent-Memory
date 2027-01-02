@@ -292,6 +292,9 @@ export function runSkillStoreContract(harness: SkillStoreContractHarness): void 
 
         expect((await store.listProposals({ team_id: "team-a", status: ["pending"] })).total).toBe(1);
         expect((await store.listProposals({ team_id: "team-a", status: ["pending", "approved"] })).total).toBe(2);
+        const unwritten = await store.listProposals({ team_id: "team-a", status: ["pending", "approved"], result_version: 0, limit: 1 });
+        expect(unwritten.items.map((i) => i.result_version)).toEqual([0]);
+        expect((await store.listProposals({ team_id: "team-a", result_version: 7 })).total).toBe(0);
       } finally {
         await harness.disposeStore(store);
       }

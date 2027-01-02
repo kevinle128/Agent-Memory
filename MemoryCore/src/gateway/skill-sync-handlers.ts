@@ -115,7 +115,7 @@ export async function handleSkillSyncList(
     const own = owner_user_id === caller.userId && (await activeCatalogTeamIds(caller.meta, caller.userId)).includes(team_id);
     const admin = !own && (await isActiveTeamAdmin(caller.meta, team_id, caller.userId));
     if (!own && !admin) return readRefused(requestId);
-    const items = await loaded.core.listSyncedSkills({ team_id, user_id: owner_user_id }, syncedCopyAssets(caller.meta));
+    const items = await loaded.core.listSyncedSkills({ team_id, user_id: owner_user_id }, syncedCopyAssets(caller.meta), own);
     const names = await readableMachineNames({ own, admin }, caller.meta, parsed.data, auth, requestId, deps);
     const listed: ListedSkill[] = items.map((item) => ({
       ...item,

@@ -99,8 +99,9 @@ export interface SkillChange {
   placement?: ChangePlacement;
   /** Older version to restore (kind `rollback`). */
   restore_from?: Skill;
-  /** Folder hash of the version that a machine sent (source `machine_sync`). */
+  /** Folder hash of the files of the version: of a send, and of a write of the owner on the server. */
   folder_hash?: string;
+  owner_of_copy?: boolean;
 }
 
 export type SubmitResult =
@@ -309,21 +310,58 @@ export class SkillChangeService {
 
   /**
    * An `approved` proposal with `result_version` 0 means the claim happened but the
-   * apply (or its bookkeeping) did not finish. Treat it as stale: nobody can
-   * approve it again, and a person can still reject it.
+   * apply (or its bookkeeping) did not finish. A written version is noted on it. Without
+   * one, treat it as stale: nobody can approve it again, and a person can still reject it.
    */
   async repairStuckApprovals(): Promise<number> {
     const cutoff = this.now() - STUCK_APPROVAL_MS;
-    const { items } = await this.proposals.listProposals({ status: ["approved"], limit: 1000 });
+    const unfinished: SkillChangeProposal[] = [];
+    for (let offset = 0; ; offset += 1000) {
+      const { items } = await this.proposals.listProposals({ status: ["approved"], result_version: 0, limit: 1000, offset });
+      unfinished.push(...items);
+      if (items.length < 1000) break;
+    }
     let repaired = 0;
-    for (const p of items) {
-      if (p.result_version !== 0 || p.decided_at_ms >= cutoff) continue;
-      const r = await this.proposals.transitionProposal(p.proposal_id, ["approved"], {
-        status: "stale", decided_at_ms: this.now(), decided_by: "", result_version: 0,
-      });
-      if (r) repaired++;
+    for (const p of unfinished) {
+      if (p.decided_at_ms >= cutoff) continue;
+      try {
+        const written = await this.approvedVersion(p);
+        if (written) {
+          if (await this.noteApproval(p, written.version, p.decided_by)) repaired++;
+          await this.completeApproved(p, written);
+          continue;
+        }
+        const r = await this.proposals.transitionProposal(p.proposal_id, ["approved"], {
+          status: "stale", decided_at_ms: this.now(), decided_by: "", result_version: 0,
+        });
+        if (r) repaired++;
+      } catch (err) {
+        this.logger?.warn(`${TAG} proposal ${p.proposal_id}: not repaired: ${err instanceof Error ? err.message : String(err)}`);
+      }
     }
     return repaired;
+  }
+
+  /** A version row as it is stored: also an expired one, and with no access notice. */
+  async storedVersion(skillId: string, version: number, teamId: string): Promise<Skill | undefined> {
+    return (await this.store.getByVersion(skillId, version, teamId)) ?? undefined;
+  }
+
+  async approvedVersion(p: SkillChangeProposal): Promise<Skill | undefined> {
+    // An approval always writes base_version + 1, so its proof is read by number.
+    const next = await this.storedVersion(p.skill_id, p.base_version + 1, p.team_id);
+    return next?.proposal_id === p.proposal_id ? next : undefined;
+  }
+
+  noteApproval(p: SkillChangeProposal, version: number, by: string): Promise<SkillChangeProposal | null> {
+    return this.proposals.transitionProposal(p.proposal_id, ["approved"], {
+      status: "approved", decided_at_ms: p.decided_at_ms, decided_by: by, result_version: version,
+    });
+  }
+
+  private async completeApproved(p: SkillChangeProposal, written: Skill): Promise<void> {
+    if (p.proposed_files.write.length > 0 || p.proposed_files.remove.length > 0) return;
+    await this.versioning.completeFiles(written);
   }
 
   /**
@@ -361,6 +399,7 @@ export class SkillChangeService {
     approver: string;
     /** Why the person approves. Stored with the decision. */
     reason?: string;
+    copy?: { folder_hash: string };
   }): Promise<ApproveResult> {
     await this.sweepIfDue();
     const found = await this.requireProposal(input.proposal_id, input.team_id);
@@ -412,6 +451,8 @@ export class SkillChangeService {
           },
           source: "extracted",
           source_session_id: claimed.source_session_id,
+          folder_hash: input.copy?.folder_hash,
+          owner_of_copy: input.copy !== undefined,
         },
         // The head keeps its placement; only the content changes.
         placement: {},
@@ -422,17 +463,22 @@ export class SkillChangeService {
         proposal_id: claimed.proposal_id,
       });
 
-      const done = await this.proposals.transitionProposal(claimed.proposal_id, ["approved"], {
-        status: "approved",
-        decided_at_ms: claimed.decided_at_ms,
-        decided_by: input.approver,
-        result_version: skill.version,
-      });
+      const done = await this.noteApproval(claimed, skill.version, input.approver);
       if (!done) {
         this.logger?.warn(`${TAG} proposal ${claimed.proposal_id}: version v${skill.version} written but result_version not recorded`);
       }
       return { status: "approved", proposal: done ?? { ...claimed, result_version: skill.version }, skill };
     } catch (err) {
+      const written = await this.approvedVersion(claimed).catch(() => null);
+      if (written === null) throw err;
+      if (written) {
+        await this.noteApproval(claimed, written.version, input.approver)
+          .then(() => (input.copy ? undefined : this.completeApproved(claimed, written)))
+          .catch((noteErr) => {
+            this.logger?.error(`${TAG} proposal ${claimed.proposal_id}: v${written.version} written but not noted: ${(noteErr as Error).message}`);
+          });
+        throw err;
+      }
       // The head moved between our check and the write: the proposal is stale, not retryable.
       // Any other failure puts the proposal back to pending so it can be approved after the cause is fixed.
       const conflict = (err as { code?: string }).code === "SKILL_VERSION_STALE";
@@ -688,7 +734,7 @@ export class SkillChangeService {
     proposal_id: string;
   }): Promise<Skill> {
     const { change, placement, text } = p;
-    if (change.source !== SYNCED_ORIGIN) assertNotSyncedCopy(change.head);
+    if (change.source !== SYNCED_ORIGIN && !change.owner_of_copy) assertNotSyncedCopy(change.head);
     const audit: AppendVersionAudit = {
       ...placement,
       source_session_id: change.source_session_id ?? "",

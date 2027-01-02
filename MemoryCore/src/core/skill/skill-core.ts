@@ -57,6 +57,8 @@ import {
   assertCopyOwner,
   assertRemovableCopy,
   listSyncedSkills,
+  approveCopy,
+  undoCopy,
   mergeSyncedCopy,
   type MergeSyncedSkillInput,
   ownedBy,
@@ -266,6 +268,7 @@ export interface RollbackInput extends IdFields {
   reason: string;
   /** When set, the head must still be this version. */
   expected_version?: number;
+  owner_of_copy?: boolean;
 }
 
 export interface PromoteInput extends IdFields {
@@ -302,6 +305,7 @@ export interface DecideProposalInput {
   user_id: string;
   /** Why the user decides so. Optional. */
   reason?: string;
+  copy?: { folder_hash: string };
 }
 
 export interface DeleteInput extends IdFields {
@@ -674,6 +678,7 @@ export class SkillCore {
         source: "rollback",
         reason,
         restore_from: target,
+        ...(input.owner_of_copy ? { owner_of_copy: true, folder_hash: target.folder_hash } : {}),
       }));
     } catch (e) {
       toCoreError(e);
@@ -757,10 +762,30 @@ export class SkillCore {
         team_id: input.team_id,
         approver: input.user_id,
         reason: input.reason,
+        copy: input.copy,
       });
     } catch (e) {
       toCoreError(e);
     }
+  }
+
+  /** For the owner of a private copy only: the caller checked who that is. Null when `mayWrite` refused a new version. */
+  approveSyncedCopy(input: DecideProposalInput & { team_id: string }, mayWrite: () => Promise<boolean>): Promise<ApproveResult | null> {
+    const store = this.requireSkillSyncStore();
+    return this.serializeCatalogWrite(() => approveCopy(this, store, input, {
+      mayWrite,
+      completeFiles: (version) => this.versioning.completeFiles(version),
+      loadPackage: (files) => this.loadCatalogPackage("skill", { files }),
+    }));
+  }
+
+  /** Same contract as `approveSyncedCopy`. */
+  undoSyncedCopy(input: RollbackInput & { team_id: string }, mayWrite: () => Promise<boolean>): Promise<Skill | null> {
+    const store = this.requireSkillSyncStore();
+    return this.serializeCatalogWrite(() => undoCopy(this, store, input, {
+      mayWrite,
+      completeFiles: (version) => this.versioning.completeFiles(version),
+    }));
   }
 
   /** A suggestion of the system for a synced copy, which the write routes refuse: it only waits for a person. */
@@ -1810,8 +1835,16 @@ export class SkillCore {
     return this.serializeCatalogWrite(async () => reportUnsyncedFolder(store, input));
   }
 
-  listSyncedSkills(input: { team_id: string; user_id: string }, copies: SyncedCopyAssets): Promise<SyncedSkillView[]> {
-    return listSyncedSkills(this, this.requireSkillSyncStore(), input, copies);
+  listSyncedSkills(
+    input: { team_id: string; user_id: string },
+    copies: SyncedCopyAssets,
+    withSteps = false,
+  ): Promise<SyncedSkillView[]> {
+    const store = this.requireSkillSyncStore();
+    if (!withSteps) return listSyncedSkills(this, store, input, copies);
+    return listSyncedSkills(this, store, input, copies, async (version) =>
+      (await this.versioning.hasFiles(version).catch(() => false))
+      || this.serializeCatalogWrite(() => this.versioning.completeFiles(version)));
   }
 
   /** Removes the content of a synced copy and keeps the stop record. Safe to repeat. */

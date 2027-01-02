@@ -8,13 +8,16 @@
 import { randomBase62 } from "../../utils/short-id.js";
 import { isSecretSkillFile, type SkillCopySendReason } from "./skill-copy.js";
 import { parseSkillFile } from "./skill-format.js";
-import type { SkillCore } from "./skill-core.js";
+import type { ApproveResult } from "./skill-change-service.js";
+import type { DecideProposalInput, RollbackInput, SkillCore } from "./skill-core.js";
+import { SkillCoreError } from "./skill-errors.js";
 import type { SkillResourcePayload } from "./skill-resource-store.js";
 import {
   describeTeamCatalogPackage,
   teamCatalogContentHash,
   type TeamCatalogBytesFile,
   type TeamCatalogFileMeta,
+  type TeamCatalogSourceFile,
 } from "./team-catalog.js";
 import { SYNCED_ORIGIN, type Skill } from "./types.js";
 
@@ -358,7 +361,18 @@ export interface SyncedSkillFolderView {
   reason: { code: SkillCopySendReason; path: string | null } | null;
 }
 
+/** A version that the server wrote for an approval or an undo, so that a machine can take it. */
+export interface SyncedSkillStep {
+  from: number;
+  to: number;
+  /** The folder hash of `to`. */
+  hash: string;
+  kind: "approved" | "undone";
+}
+
 export interface SyncedSkillView {
+  /** Oldest first. Only the list of the owner has it. */
+  steps?: SyncedSkillStep[];
   /** Null for a folder that was never synced, or whose copy is gone with no stop record. */
   skill_id: string | null;
   name: string | null;
@@ -374,6 +388,7 @@ export async function listSyncedSkills(
   store: SkillSyncStore,
   input: { team_id: string; user_id: string },
   copies: SyncedCopyAssets,
+  completeFiles?: (version: Skill) => Promise<boolean>,
 ): Promise<SyncedSkillView[]> {
   const inventory = core.listLocalSkillInventory({ user_id: input.user_id });
   const present = new Set(inventory.filter((row) => row.present)
@@ -427,7 +442,8 @@ export async function listSyncedSkills(
     });
   }
   // A folder that got a new name feeds a new copy. The old copy stays, with no folder.
-  for (const { skill_id } of await copies.listOf(input.team_id, input.user_id)) {
+  const owned = await copies.listOf(input.team_id, input.user_id);
+  for (const { skill_id } of owned) {
     if (skills.has(skill_id)) continue;
     const head = await headOrNull(core, skill_id, input.team_id);
     if (head?.origin === SYNCED_ORIGIN) out.push({ skill_id, name: head.name, version: head.version, stopped: null, folders: [] });
@@ -437,7 +453,143 @@ export async function listSyncedSkills(
     if (stop.owner_user_id !== input.user_id || skills.has(stop.skill_id)) continue;
     out.push({ skill_id: stop.skill_id, name: null, version: null, stopped: stoppedOf(stop), folders: [] });
   }
+  if (completeFiles) {
+    const ownedIds = new Set<string | null>(owned.map((copy) => copy.skill_id));
+    for (const view of out) {
+      view.steps = view.skill_id && view.version !== null && ownedIds.has(view.skill_id)
+        ? await stepsOf(core, input.team_id, view.skill_id, view.version, completeFiles)
+        : [];
+    }
+  }
   return out;
+}
+
+async function stepsOf(
+  core: SkillCore,
+  teamId: string,
+  skillId: string,
+  upTo: number,
+  completeFiles: (version: Skill) => Promise<boolean>,
+): Promise<SyncedSkillStep[]> {
+  const steps: SyncedSkillStep[] = [];
+  for (const version of (await versionsOf(core, teamId, skillId)).reverse()) {
+    if (version.version > upTo) continue;
+    const kind = version.proposal_id ? "approved" : version.change_source === "rollback" ? "undone" : null;
+    if (kind && (await completeFiles(version))) {
+      steps.push({ from: version.base_version, to: version.version, hash: version.folder_hash ?? "", kind });
+    }
+  }
+  return steps;
+}
+
+async function versionsOf(core: SkillCore, teamId: string, skillId: string): Promise<Skill[]> {
+  const all: Skill[] = [];
+  let offset = 0;
+  for (;;) {
+    const { items } = await core.listVersions({ skill_id: skillId, team_id: teamId, pagination: { limit: VERSION_LIMIT, offset } });
+    const lowest = all.at(-1)?.version ?? Infinity;
+    if (offset > 0 && !((items[0]?.version ?? 0) >= lowest)) {
+      offset = Math.max(0, offset - VERSION_LIMIT / 2);
+      continue;
+    }
+    const fresh = items.filter((version) => version.version < lowest);
+    all.push(...fresh);
+    if (items.length < VERSION_LIMIT || fresh.length === 0) return all;
+    offset += items.length - 1;
+  }
+}
+
+interface OwnerWrite {
+  mayWrite: () => Promise<boolean>;
+  completeFiles: (version: Skill) => Promise<boolean>;
+}
+
+const staleCopy = (message: string) => new SkillCoreError("SKILL_VERSION_STALE", message);
+const refusedCopy = (message: string) => new SkillCoreError("SKILL_CHANGE_INVALID", message);
+
+async function assertComplete(write: OwnerWrite, version: Skill): Promise<void> {
+  if (!(await write.completeFiles(version))) {
+    throw new SkillCoreError("STORAGE_NOT_FOUND", `the files of v${version.version} are incomplete`);
+  }
+}
+
+function assertOpenCopy(store: SkillSyncStore, teamId: string, skillId: string): void {
+  if (isStoppedCopy(store, teamId, skillId)) throw refusedCopy("a team admin removed this synced copy");
+  if (isShared(store, teamId, skillId)) throw refusedCopy("a shared third-party copy changes only from a machine");
+}
+
+export async function approveCopy(
+  core: SkillCore,
+  store: SkillSyncStore,
+  input: DecideProposalInput & { team_id: string },
+  write: OwnerWrite & { loadPackage: (files: TeamCatalogSourceFile[]) => Promise<TeamCatalogBytesFile[]> },
+): Promise<ApproveResult | null> {
+  const { team_id: teamId, proposal_id } = input;
+  const proposal = await core.getProposal(proposal_id, teamId);
+  if (!proposal) throw new SkillCoreError("SKILL_PROPOSAL_NOT_FOUND", `proposal ${proposal_id} not found`);
+  const head = await core.get({ skill_id: proposal.skill_id, team_id: teamId });
+
+  const written = await core.changes.approvedVersion(proposal);
+  if (written) {
+    await assertComplete(write, written);
+    const noted = proposal.result_version === written.version
+      ? proposal
+      : await core.changes.noteApproval(proposal, written.version, input.user_id);
+    return { status: "approved", proposal: noted ?? { ...proposal, result_version: written.version }, skill: written };
+  }
+  if (proposal.status === "approved" && proposal.result_version > 0) {
+    throw staleCopy(`v${proposal.result_version} holds no proof of this approval any more, head is ${head.version}`);
+  }
+  if (!(await write.mayWrite())) return null;
+  assertOpenCopy(store, teamId, head.skill_id);
+
+  let copy: { folder_hash: string } | undefined;
+  if (proposal.status === "pending" && head.version === proposal.base_version) {
+    await assertComplete(write, head);
+    const resources = await versionResources(core, teamId, head);
+    const executable = skillFileExecBit(head.content, resources, head.folder_hash ?? "");
+    if (executable === undefined) throw refusedCopy(`the files of v${head.version} do not give its folder hash`);
+    const files = await write.loadPackage([
+      { path: "SKILL.md", content: proposal.proposed_content, encoding: "utf-8", is_executable: executable },
+      ...resources.map((f) => ({ path: f.path, content: f.bytes.toString("base64"), encoding: "base64" as const, is_executable: f.is_executable })),
+    ]);
+    copy = { folder_hash: teamCatalogContentHash(files) };
+  }
+  const result = await core.approveProposal({ ...input, copy });
+  if (result.status === "approved") await assertComplete(write, result.skill);
+  return result;
+}
+
+export async function undoCopy(
+  core: SkillCore,
+  store: SkillSyncStore,
+  input: RollbackInput & { team_id: string },
+  write: OwnerWrite,
+): Promise<Skill | null> {
+  const { team_id: teamId, skill_id: skillId, target_version: target, expected_version: expected } = input;
+  if (expected === undefined) throw refusedCopy("an undo of a synced copy needs expected_version");
+  const head = await core.get({ skill_id: skillId, team_id: teamId });
+  const at = async (version: number) => (await headOrNull(core, skillId, teamId, version)) ?? undefined;
+  const proof = await core.changes.storedVersion(skillId, expected, teamId);
+
+  const done = await core.changes.storedVersion(skillId, expected + 1, teamId);
+  if (done?.change_source === "rollback" && done.base_version === expected) {
+    if (!proof) throw staleCopy(`v${expected} holds no proof of this undo any more, head is ${head.version}`);
+    if (proof.base_version !== target) throw refusedCopy(`v${done.version} restored v${proof.base_version}`);
+    await assertComplete(write, done);
+    return done;
+  }
+  if (head.version !== expected) throw staleCopy(`expected version ${expected}, head is ${head.version}`);
+  if (!head.proposal_id || head.base_version !== target) {
+    throw refusedCopy("only the newest approval of a synced copy is undone, to the version before it");
+  }
+  if (!(await write.mayWrite())) return null;
+  assertOpenCopy(store, teamId, skillId);
+  const before = await at(target);
+  if (before) await assertComplete(write, before);
+  const restored = await core.rollback({ ...input, owner_of_copy: true });
+  await assertComplete(write, restored);
+  return restored;
 }
 
 /** Throws unless the copy can be removed by an admin. Returns false when it is already removed. */
@@ -510,9 +662,9 @@ function reach(store: SkillSyncStore, folder: SyncFolder, hash: string): void {
   store.saveSyncFolder({ ...folder, folder_hashes });
 }
 
-async function headOrNull(core: SkillCore, skillId: string, teamId: string): Promise<Skill | null> {
+async function headOrNull(core: SkillCore, skillId: string, teamId: string, version?: number): Promise<Skill | null> {
   try {
-    return await core.get({ skill_id: skillId, team_id: teamId });
+    return await core.get({ skill_id: skillId, team_id: teamId, version });
   } catch (e) {
     if ((e as { code?: string }).code === "SKILL_NOT_FOUND") return null;
     throw e;
@@ -569,8 +721,6 @@ async function findServerSkill(
     JSON.stringify(entries.map((e) => [e.path, e.size_bytes]).sort());
   const sent = files && shape(files.map((f) => ({ path: f.path, size_bytes: f.bytes.length })));
   const sentResources = files && shape(files.filter((f) => f.path !== "SKILL.md").map((f) => ({ path: f.path, size_bytes: f.bytes.length })));
-  // A stored version does not keep the exec bit of SKILL.md.
-  const execBits = skillFile ? [skillFile.is_executable] : [false, true];
   for (const name of names) {
     const named = (await core.list({ team_id: teamId, filters: { name_prefix: name }, pagination: { limit: VERSION_LIMIT } }))
       .items.filter((s) => s.name === name);
@@ -578,13 +728,9 @@ async function findServerSkill(
       const { items } = await core.listVersions({ skill_id: skill.skill_id, team_id: teamId, pagination: { limit: VERSION_LIMIT } });
       for (const version of items) {
         if (files && (version.content !== skillMd || shape(version.manifest) !== sentResources)) continue;
-        const resources: TeamCatalogBytesFile[] = [];
-        for (const entry of version.manifest) {
-          const read = await core.readFile({ skill_id: skill.skill_id, version: version.version, team_id: teamId, path: entry.path, encoding: "base64" });
-          resources.push({ path: entry.path, bytes: Buffer.from(read.content, "base64"), is_executable: entry.is_executable });
-        }
-        const bytes = Buffer.from(version.content, "utf8");
-        if (execBits.some((is_executable) => teamCatalogContentHash([{ path: "SKILL.md", bytes, is_executable }, ...resources]) === hash)) {
+        const resources = await versionResources(core, teamId, version);
+        const execBits = skillFile ? [skillFile.is_executable] : undefined;
+        if (skillFileExecBit(version.content, resources, hash, execBits) !== undefined) {
           return { skill_id: skill.skill_id, catalog_item_id: null, catalog_path: null };
         }
       }
@@ -613,6 +759,21 @@ async function findServerSkill(
     }
   }
   return null;
+}
+
+async function versionResources(core: SkillCore, teamId: string, version: Skill): Promise<TeamCatalogBytesFile[]> {
+  const resources: TeamCatalogBytesFile[] = [];
+  for (const entry of version.manifest) {
+    const read = await core.readFile({ skill_id: version.skill_id, version: version.version, team_id: teamId, path: entry.path, encoding: "base64" });
+    resources.push({ path: entry.path, bytes: Buffer.from(read.content, "base64"), is_executable: entry.is_executable });
+  }
+  return resources;
+}
+
+/** A stored version does not keep the exec bit of SKILL.md: the bit with which the files give `hash`, or undefined. */
+function skillFileExecBit(content: string, resources: TeamCatalogBytesFile[], hash: string, bits = [false, true]): boolean | undefined {
+  const bytes = Buffer.from(content, "utf8");
+  return bits.find((is_executable) => teamCatalogContentHash([{ path: "SKILL.md", bytes, is_executable }, ...resources]) === hash);
 }
 
 /** `skills/<folder>/` prefixes of a plugin package. */
