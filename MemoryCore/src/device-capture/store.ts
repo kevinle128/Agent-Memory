@@ -128,32 +128,6 @@ export interface CaptureRow {
   gap_to?: number;
   /** Also kind "dropped": why Core kept only the number and the digest of the row. */
   reason?: string;
-  /** Kind "dropped": the kind of the row it stands for. Rows stored before this field have none. */
-  of?: "req" | "res";
-}
-
-/** The requests of one exchange id that wait for a reply: those that are kept and those that were dropped. */
-export interface OpenRequests {
-  kept: number;
-  dropped: number;
-}
-
-/**
- * Counts one request (kept or dropped) or one reply of an exchange id. Returns true for a reply that can only answer a dropped
- * request (some wait, no kept one does). When both kinds wait, the reply is kept: it may be the reply of the kept request. It
- * closes a dropped request then, so the next reply is kept as well.
- */
-export function countExchangeRow(o: OpenRequests, row: "kept" | "dropped" | "res"): boolean {
-  if (row !== "res") {
-    o[row]++;
-    return false;
-  }
-  if (o.dropped > 0) {
-    o.dropped--;
-    return o.kept === 0;
-  }
-  if (o.kept > 0) o.kept--;
-  return false;
 }
 
 export interface CaptureTurnMark {
@@ -2001,30 +1975,6 @@ export class DeviceCaptureStore {
   /** True when the stored request of this exchange was dropped on receipt. */
   isDroppedExchange(deviceId: string, streamId: string, ex: string): boolean {
     return this.files().some((f) => !!this.db.prepare(`SELECT 1 FROM ${f}.device_capture_rows INDEXED BY device_capture_rows_ex WHERE device_id = ? AND stream_id = ? AND ex = ? AND kind = 'dropped' LIMIT 1`).get(deviceId, streamId, ex));
-  }
-
-  /**
-   * The requests of an exchange id stored before `seq` that wait for a reply, counted by `countExchangeRow` in the order of the
-   * rows. A dropped row names the kind it stands for; one stored before that field is taken as a reply when a dropped request
-   * waits, else as a request.
-   */
-  async openRequests(dev: string, st: string, ex: string, seq: number): Promise<OpenRequests> {
-    const rows = new Map<number, { f: string; kind: string; body: Uint8Array | null }>();
-    for (const f of this.files()) {
-      const found = this.db
-        .prepare(`SELECT seq, kind, CASE WHEN kind = 'dropped' THEN body END AS body FROM ${f}.device_capture_rows INDEXED BY device_capture_rows_ex WHERE device_id = ? AND stream_id = ? AND ex = ? AND seq < ? AND kind IN ('req', 'res', 'dropped')`)
-        .all(dev, st, ex, seq) as { seq: number; kind: string; body: Uint8Array | null }[];
-      for (const r of found) if (!rows.has(r.seq)) rows.set(r.seq, { f, kind: r.kind, body: r.body });
-    }
-    const open: OpenRequests = { kept: 0, dropped: 0 };
-    for (const [, r] of [...rows].sort(([a], [b]) => a - b)) {
-      if (r.kind !== "dropped") countExchangeRow(open, r.kind === "req" ? "kept" : "res");
-      else {
-        const of = r.body ? (await this.open(this.read(r.f, r.body))).of : undefined;
-        countExchangeRow(open, (of ?? (open.dropped > 0 ? "res" : "req")) === "req" ? "dropped" : "res");
-      }
-    }
-    return open;
   }
 
   /** The number of the request row of an exchange, or null. */

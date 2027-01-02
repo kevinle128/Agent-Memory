@@ -242,7 +242,7 @@ describe("a model request of Codex that is packed against a usage report", () =>
   const call = whole(2, `${CALL}${SHARED}and a new question`, "codex");
   // It keeps its own request line and copies the shared text out of the report.
   const copied = packed(call, report, { ops: [[CALL.length, REPORT.length, SHARED.length]], data: brotliCompressSync(`${CALL}and a new question`).toString("base64") });
-  const small = { seq: 1, t: 900, kind: "dropped", ex: "e1", tool: "codex", agent: "ag1", pid: null, d: report.d, reason: "telemetry", of: "req" };
+  const small = { seq: 1, t: 900, kind: "dropped", ex: "e1", tool: "codex", agent: "ag1", pid: null, d: report.d, reason: "telemetry" };
 
   it("is stored whole when both are in one batch, and the report is not", async () => {
     const h = setup();
