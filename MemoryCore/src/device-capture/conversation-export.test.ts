@@ -1019,6 +1019,55 @@ describe("the export of conversations: two teams", () => {
     expect(await builtAgainInAWait(h, a, 250)).toEqual([30]);
   });
 
+  it("does not take a record of before a rebuild for a call of the rebuilt conversation", async () => {
+    const { h, a } = await twoTeams();
+    await h.send(batch([...call(1, 1), ...call(3, 3), ...call(5, 5)], [mark("later", 6)]));
+    await sendAndProve(h);
+    // A late mark gives the first call to the other team; what is built again is refused, and then Core starts again.
+    a.answer = () => ({ outcome: "permanent", status: 413 });
+    h.team = "team-2";
+    await h.send(batch([], [mark("earlier", 2)], { id: "late", from: 7, to: 6 }));
+    await h.drain();
+    h.now += 31 * MIN;
+    await pass(h);
+    h.open(true, ON);
+    a.answer = () => ({ outcome: "sent" });
+    const before = a.calls().length;
+    h.now += 2 * MIN;
+    await pass(h);
+    h.now += MIN;
+    await pass(h);
+    // Calls 2 and 3 are calls 4 and 5 now. Their old records have the same ids, and point into the text of before.
+    expect([a.calls().slice(before).map((c) => c.metadata.call), cursors(h)]).toEqual([["4", "5"], [[5, 5], [1, 1]]]);
+  });
+
+  for (const restart of [false, true]) {
+    it(`does not prove a rebuilt conversation by the record of a call of before the rebuild${restart ? ", also after a start" : ""}`, async () => {
+      const { h, a } = await twoTeams();
+      await h.send(batch([...call(1, 1), ...call(3, 3), ...call(5, 5)], [mark("later", 6)]));
+      await sendAndProve(h);
+      // Langfuse takes what is built again, but not the new record of call 5. The one of before has the same id.
+      h.team = "team-2";
+      a.drop = (c) => c.metadata.call === "5";
+      await h.send(batch([], [mark("earlier", 2)], { id: "late", from: 7, to: 6 }));
+      await h.drain();
+      h.now += 31 * MIN;
+      await pass(h);
+      a.drop = () => false;
+      if (restart) h.open(true, ON);
+      const before = a.calls().length;
+      h.now += 2 * MIN;
+      await pass(h);
+      expect(cursors(h)[0]![1]).toBeLessThan(5);
+      for (const minutes of [15, 1]) {
+        h.now += minutes * MIN;
+        await pass(h);
+      }
+      // After a start Langfuse has said that it holds call 4, so only call 5 goes again.
+      expect([a.calls().slice(before).map((c) => c.metadata.call), cursors(h)[0]]).toEqual([restart ? ["5"] : ["4", "5"], [5, 5]]);
+    });
+  }
+
   it("sends no call whole to another team, also when a conversation cannot be built again", async () => {
     const { h, b } = await twoTeams();
     await first(h);
@@ -1555,5 +1604,191 @@ describe("the export of conversations: a chat that never rests", () => {
     h.now += 2 * MIN;
     await pass(h);
     expect(lf.calls().map((c) => c.metadata.call)).toEqual(["1", "2", "2"]);
+  });
+});
+
+describe("the export of conversations: which calls go up again", () => {
+  /** The numbers of the calls that went up after the first `from` ones. */
+  const sentCalls = (lf: Langfuse, from: number) => lf.calls().slice(from).map((c) => c.metadata.call);
+
+  it("sends the calls of other streams that have the row number of a call that Langfuse holds", async () => {
+    const { h, lf } = await exporting();
+    for (const [i, stream] of [STREAM, "stream-2", "stream-3"].entries()) {
+      await h.send(batch(call(1, 2 * i + 1), [mark(`t${i + 1}`, 2)], { stream, id: stream }));
+    }
+    // Langfuse keeps the record of the first call only.
+    lf.drop = (c) => c.metadata.call !== "1";
+    h.now += 31 * MIN;
+    await pass(h);
+    lf.drop = () => false;
+    const before = lf.calls().length;
+    h.open(true, ON);
+    h.now += 2 * MIN;
+    await pass(h);
+    expect(sentCalls(lf, before)).toEqual(["2", "3"]);
+  });
+
+  it("sends a held call with its new answer when the answer changes before the next try", async () => {
+    const { h, lf } = await exporting();
+    await h.send(batch([call(1, 1)[0]!], [mark("t1", 1)]));
+    await h.send(batch(call(1, 3), [mark("t2", 2)], { stream: "stream-2", id: "second" }));
+    lf.drop = (c) => c.metadata.call !== "1";
+    h.now += 31 * MIN;
+    await pass(h);
+    lf.drop = () => false;
+    h.open(true, ON);
+    // Langfuse holds the first call; the send of the other one is refused.
+    lf.answer = () => ({ outcome: "permanent", status: 413 });
+    h.now += 2 * MIN;
+    await pass(h);
+    lf.answer = () => ({ outcome: "sent" });
+    await h.send(batch([call(1, 1)[1]!], [], { id: "reply" }));
+    const before = lf.calls().length;
+    h.now += 15 * MIN;
+    await pass(h);
+    expect(lf.calls().slice(before).find((c) => c.metadata.call === "1")?.output).toBe(answerOf(1));
+  });
+
+  /**
+   * Two chats, sent and not asked for yet, and from now on a question about the first one fails. `holds` says that
+   * Langfuse keeps the records of the second one.
+   */
+  async function twoOnTheWay(holds = true) {
+    const { h, lf } = await exporting();
+    await h.send(batch(call(1, 1), [mark("t1", 2)]));
+    await h.send(batch(call(3, 1, { "x-claude-code-session-id": "s-2" }), [mark("t2", 4)]));
+    const first = conversationRecordId((await conversationText(h)).trace);
+    const second = conversationRecordId((await conversationText(h, "team-1", "s-2")).trace);
+    if (!holds) lf.drop = (c) => c.id === second || c.traceId === traceOf("t2");
+    h.now += 31 * MIN;
+    await pass(h);
+    const chatOf = (r: FakeRequest) => (r.query.get("filter")!.includes(first) ? "first" : "second");
+    lf.refuses = () => chatOf(lf.requests.at(-1)!) === "first";
+    return {
+      h, lf,
+      /** The chats that a pass asks for, in order, after `minutes`. */
+      async asked(minutes: number) {
+        const from = lf.requests.length;
+        h.now += minutes * MIN;
+        await pass(h);
+        return lf.requests.slice(from).map(chatOf);
+      },
+      sends: () => lf.conversations().filter((c) => c.id === second).length,
+    };
+  }
+
+  it("does not send a version again in a pass that could not ask for it", async () => {
+    const { h, asked, sends } = await twoOnTheWay();
+    // Its time to go again has come too.
+    expect(await asked(15)).toEqual(["first"]);
+    expect(sends()).toBe(1);
+    expect(await asked(1)).toEqual(["second"]);
+    expect(cursors(h)).toEqual([[1, 0], [1, 1]]);
+    await asked(24 * 60);
+    expect(sends()).toBe(1);
+  });
+
+  it("asks for the other chats before a chat whose question failed", async () => {
+    const { asked } = await twoOnTheWay();
+    await asked(15);
+    // The first chat is due again at this pass.
+    expect(await asked(15)).toEqual(["second", "first"]);
+  });
+
+  it("sends what Langfuse does not hold once it has its answer", async () => {
+    const { asked, sends } = await twoOnTheWay(false);
+    await asked(15);
+    await asked(1);
+    await asked(1);
+    expect(sends()).toBe(2);
+  });
+
+  /** Says whether a question is about the chat of this session. */
+  async function about(h: Rig, sessionId: string) {
+    const id = conversationRecordId((await conversationText(h, "team-1", sessionId)).trace);
+    return (r: FakeRequest) => r.query.get("filter")!.includes(id);
+  }
+
+  /** The rows and the mark of one call of the chat of another session. */
+  const otherChat = (seq: number, sessionId: string) => batch(call(seq, 1, { "x-claude-code-session-id": sessionId }), [mark(sessionId, seq + 1)]);
+
+  it("does not send a version whose question came due while another question ran", async () => {
+    const { h, lf } = await exporting();
+    const began = h.now;
+    const passAt = async (ms: number) => {
+      h.now = began + ms;
+      await pass(h);
+    };
+    await h.send(otherChat(1, "s-2"));
+    h.now = began + 16 * MIN + 20_000;
+    await h.send(batch(call(3, 1), [mark("t1", 4)]));
+    await h.drain();
+    const slow = await about(h, "s-1");
+    const second = conversationRecordId((await conversationText(h, "team-1", "s-2")).trace);
+    // Langfuse keeps nothing of the second chat, and the question about the other one gets no answer.
+    lf.drop = (c) => c.id === second || c.traceId === traceOf("s-2");
+    lf.refuses = () => slow(lf.requests.at(-1)!);
+    // The second chat goes up, and may go again 15 minutes later, at minute 47.5.
+    await passAt(32.5 * MIN);
+    await passAt(46 * MIN);
+    // The slow chat goes up: its question is due 30 seconds later.
+    await passAt(46 * MIN + 20_000);
+    await passAt(46 * MIN + 40_000);
+    // At minute 47 the question of the slow chat is due, and the one of the second chat is not. It takes 65 seconds.
+    lf.during = async (what) => void (what === "question" && (h.now += 65_000));
+    await passAt(47 * MIN);
+    expect([h.now - began, lf.conversations().filter((c) => c.id === second).length]).toEqual([48 * MIN + 5_000, 1]);
+  });
+
+  it("sends the chats in the same order after a failed question", async () => {
+    const { h, lf } = await exporting();
+    await h.send(batch(call(1, 1), [mark("t1", 2)]));
+    await h.send(otherChat(3, "s-2"));
+    lf.drop = () => true;
+    h.now += 31 * MIN;
+    await pass(h);
+    lf.drop = () => false;
+    // The question of the first chat fails once.
+    lf.refuses = () => true;
+    h.now += MIN;
+    await pass(h);
+    lf.refuses = () => false;
+    // From now on the POST of the second chat gets no answer in time, and that stops the sends of the team.
+    lf.answer = (json) => (json.includes(traceOf("s-2")) ? { outcome: "broken", error: "TimeoutError" } : { outcome: "sent" });
+    for (let round = 0; round < 3; round++) {
+      h.now += 15 * MIN;
+      await pass(h);
+    }
+    expect(cursors(h)).toEqual([[1, 1], [1, 0]]);
+  });
+
+  it("asks for a chat whose question failed before a chat that came after the failure", async () => {
+    const { h, lf } = await exporting();
+    const began = h.now;
+    const passAt = async (ms: number) => {
+      h.now = began + ms;
+      await pass(h);
+    };
+    const arrives = async (ms: number, seq: number, sessionId: string) => {
+      h.now = began + ms;
+      await h.send(otherChat(seq, sessionId));
+      await h.drain();
+    };
+    await h.send(batch(call(1, 1), [mark("t1", 2)]));
+    await arrives(15 * MIN, 3, "s-2");
+    const first = await about(h, "s-1");
+    // The question about the first chat fails once; one about another chat fails each time.
+    lf.refuses = () => !first(lf.requests.at(-1)!) || lf.requests.filter(first).length === 1;
+    await passAt(31 * MIN);
+    await passAt(32 * MIN);
+    // This chat comes after the failure.
+    await arrives(33 * MIN, 5, "s-3");
+    const third = await about(h, "s-3");
+    await passAt(46 * MIN);
+    // The second chat holds back the question of the first one until the third one is due too.
+    await passAt(63 * MIN);
+    await passAt(64 * MIN);
+    expect(lf.requests.filter((r) => first(r) || third(r)).map((r) => (first(r) ? "first" : "third"))).toEqual(["first", "first", "third"]);
+    expect(cursors(h)[0]).toEqual([1, 1]);
   });
 });

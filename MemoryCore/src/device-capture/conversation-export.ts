@@ -63,13 +63,15 @@ interface Pending {
   notBefore?: number;
   /** Ask Langfuse before the send: Core started, and does not know what it sent. */
   askFirst: boolean;
-  /** The calls that Langfuse showed as held at that question; they do not go again. */
-  held?: Set<number>;
+  /** Number and answer of the calls that Langfuse showed as held at that question; one does not go again while both hold. */
+  held?: Map<number, string>;
   /** The version that went up and is not proved. No newer one goes up before it is. */
   sent?: { n: number; askAt: number; againAt: number; wait: number; unproved: number };
   /** The wait after the next send or question that fails for this session alone. */
   wait: number;
   warned?: boolean;
+  /** The place in the queue of the questions: the lowest one is asked first. */
+  place: number;
 }
 
 /** When a session that is not on the way is sent, or asked for. */
@@ -86,12 +88,14 @@ interface Built {
 export class ConversationExport {
   private readonly sessions = new Map<number, Pending>();
   private readonly timers = new Set<NodeJS.Timeout>();
+  /** The last place that was given in the queue of the questions. */
+  private places = 0;
 
   constructor(private readonly d: ConversationExportDeps) {
     for (const c of d.store.unprovedConversations()) {
       // Also `latest`, so that new calls do not put off the question after a start.
       const at = d.now() + RESTART_MS;
-      this.sessions.set(c.id, { teamId: c.teamId, due: at, latest: at, askFirst: true, wait: AGAIN_MS });
+      this.sessions.set(c.id, { teamId: c.teamId, due: at, latest: at, askFirst: true, wait: AGAIN_MS, place: ++this.places });
     }
   }
 
@@ -111,7 +115,7 @@ export class ConversationExport {
 
   private unsent(teamId: string): Pending {
     const now = this.d.now();
-    return { teamId, due: now + QUIET_MS, latest: now + LONGEST_MS, askFirst: false, wait: AGAIN_MS };
+    return { teamId, due: now + QUIET_MS, latest: now + LONGEST_MS, askFirst: false, wait: AGAIN_MS, place: ++this.places };
   }
 
   /** The sessions of one team whose time has come, one at a time. `hold` is the wait of the team, for both exports. */
@@ -125,12 +129,13 @@ export class ConversationExport {
       }
       const team = await connect();
       if (!team) return;
-      await this.ask(teamId, team.connection);
+      const answered = await this.ask(teamId, team.connection);
       yield;
       for (const [id, s] of [...this.sessions]) {
         if (this.d.stopped() || this.d.now() < hold.blockedUntil) return;
         if (s.teamId !== teamId) continue;
-        if (s.sent ? this.d.now() < s.sent.againAt : s.askFirst || this.d.now() < readyAt(s)) continue;
+        // A version on the way goes again only after an answer to its own question in this pass: Langfuse may hold it.
+        if (s.sent ? !answered.has(s) || this.d.now() < s.sent.againAt : s.askFirst || this.d.now() < readyAt(s)) continue;
         await this.send(id, s, connect, hold);
         yield;
       }
@@ -139,8 +144,11 @@ export class ConversationExport {
     }
   }
 
-  /** For each version of a team whose time has come, one question: the highest cursor, and each call record. */
-  private async ask(teamId: string, connection: LangfuseConnection): Promise<void> {
+  /**
+   * For each version of a team whose time has come, one question: the highest cursor, and each call record. Returns the
+   * sessions that got an answer.
+   */
+  private async ask(teamId: string, connection: LangfuseConnection): Promise<Set<Pending>> {
     const { store, log } = this.d;
     const asked: { id: number; s: Pending; v: ConversationVersion; trace: string; unproved: number }[] = [];
     const now = this.d.now();
@@ -155,6 +163,7 @@ export class ConversationExport {
       // A proof that one of these calls loses after this point counts against the answer.
       else asked.push({ id, s, v, trace: conversationTraceId(v.key), unproved: s.sent?.unproved ?? store.lostProofs(id, v.n) });
     }
+    asked.sort((a, b) => a.s.place - b.s.place);
     const records = new Map<string, LangfuseRecord[]>();
     const answered: typeof asked = [];
     const to = new Date(now + DAY_MS).toISOString();
@@ -165,7 +174,7 @@ export class ConversationExport {
       const from = new Date(Math.max(0, a.v.earliest - DAY_MS)).toISOString();
       try {
         for (let at = 0; at < ids.length; at += ASK_IDS) {
-          if (this.d.stopped()) return;
+          if (this.d.stopped()) return new Set();
           for (const r of await askRecords(connection, ids.slice(at, at + ASK_IDS), from, to)) (records.get(r.id) ?? records.set(r.id, []).get(r.id)!).push(r);
         }
       } catch (e) {
@@ -173,12 +182,10 @@ export class ConversationExport {
         // and the round ends: a Langfuse that is down does not get a question for each session.
         const until = this.d.now() + a.s.wait;
         a.s.notBefore = until;
-        if (a.s.sent) {
-          a.s.sent.askAt = until;
-          // Nor does its version go again before that question.
-          a.s.sent.againAt = Math.max(a.s.sent.againAt, until);
-        }
+        if (a.s.sent) a.s.sent.askAt = until;
         a.s.wait = Math.min(a.s.wait * 2, MAX_WAIT_MS);
+        // Behind each session that is in the list now, and before each one that comes later: none waits for ever.
+        a.s.place = ++this.places;
         log.warn(`device-capture: Langfuse question for conversations failed: ${(e as Error).message}`);
         break;
       }
@@ -187,7 +194,8 @@ export class ConversationExport {
     for (const { id, s, v, trace, unproved } of answered) {
       // Two versions of a record come back both: the highest cursor counts, so an old one cannot hide a missing new one.
       const cursor = Math.max(0, ...(records.get(conversationRecordId(trace)) ?? []).filter((r) => r.traceId === trace).map((r) => Number(r.metadata.cursor) || 0));
-      const held = v.calls.filter((c) => c.answer !== null && (records.get(callRecordId(c.traceId, c.seq)) ?? []).some((r) => r.traceId === c.traceId && r.metadata.answer_sha256 === c.answer));
+      // The id of a record has no number of the call in it: a record of before a rebuild has the id of the call of now.
+      const held = v.calls.filter((c) => c.answer !== null && (records.get(callRecordId(c.traceId, c.seq)) ?? []).some((r) => r.traceId === c.traceId && Number(r.metadata.call) === c.n && r.metadata.answer_sha256 === c.answer));
       const fresh = unproved === store.lostProofs(id, v.n);
       if (cursor === v.n && held.length === v.calls.length && fresh && store.proveConversation(id, v.n)) {
         const left = store.conversationVersion(id)!;
@@ -198,8 +206,9 @@ export class ConversationExport {
           Object.assign(s, { sent: undefined, held: undefined, notBefore: undefined, askFirst: false, wait: AGAIN_MS, warned: false });
         }
       } else if (s.sent) s.sent.askAt = this.d.now() + ASK_MS;
-      else Object.assign(s, { askFirst: false, held: fresh ? new Set(held.map((c) => c.seq)) : undefined });
+      else Object.assign(s, { askFirst: false, held: fresh ? new Map(held.map((c) => [c.n, c.answer!])) : undefined });
     }
+    return new Set(answered.map((a) => a.s));
   }
 
   /** One version of a session: the records of its turns first, the conversation alone and last. */
@@ -308,7 +317,7 @@ export class ConversationExport {
       const refs = new Map<number, CallRef>();
       for (const c of calls) {
         // The last call goes always: the conversation takes its answer.
-        if (s.held?.has(c.seq) && c.n !== v.n) continue;
+        if (s.held?.get(c.n) === c.answer && c.n !== v.n) continue;
         refs.set(c.seq, { n: c.n, conversation: trace, ranges: (await gunzipAsync(c.ranges)).toString("utf8"), sha256: c.sha256 });
       }
       const exchanges = await this.d.exchanges(turn, new Set([...here.keys(), ...own]), kept);
