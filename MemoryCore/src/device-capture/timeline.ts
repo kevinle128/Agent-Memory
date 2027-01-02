@@ -85,10 +85,19 @@ export const isCompressedFrame = (r: CaptureRow): boolean => !!r.raw && ((Buffer
 
 /** One exchange of a large turn can take long to parse: a pause before the next one lets other work of the process run. */
 const pause = () => new Promise<void>((r) => setImmediate(r));
-/** Whether a raw request that `readHttp` could not read is a POST to a path that `path` matches: its start line still names it. */
-const unreadPost = (raw: Buffer, path: (p: string) => boolean) => {
-  const start = raw.subarray(0, Math.max(raw.indexOf("\r\n"), 0)).toString("latin1");
-  return /^POST /.test(start) && path((start.split(" ")[1] ?? "").split("?")[0] ?? "");
+/**
+ * The start line and headers of a raw request that `readHttp` could not read, with no body: they stay readable when the body
+ * does not, so the rules on headers can still leave the request out. A head that is not whole gives its whole lines only.
+ */
+const headOf = (raw: Buffer): HttpMessage => {
+  const end = raw.indexOf("\r\n\r\n");
+  const lines = raw.subarray(0, end < 0 ? Math.max(raw.lastIndexOf("\r\n"), 0) : end).toString("latin1").split("\r\n");
+  const headers: Record<string, string> = {};
+  for (const line of lines.slice(1)) {
+    const i = line.indexOf(":");
+    if (i > 0) headers[line.slice(0, i).trim().toLowerCase()] = line.slice(i + 1).trim();
+  }
+  return { start: lines[0] ?? "", headers, body: Buffer.alloc(0) };
 };
 
 class Collector {
@@ -180,7 +189,11 @@ async function claudeExchange(c: Collector, group: CaptureRow[], ctx: TimelineCo
   if (!reqRow || !raw) return;
   // A model request whose framing or compression cannot be read is unreadable, not skipped.
   if (!req) {
-    if (unreadPost(raw, (p) => p === "/v1/messages")) throw new Error("unreadable request");
+    const head = headOf(raw);
+    const requestClass = head.headers["x-claude-code-request-class"];
+    // A subagent's request and a title or other side request are left out by their headers, as `claudeCall` does.
+    const main = !head.headers["x-claude-code-agent-id"] && (!requestClass || requestClass === "main");
+    if (/^POST /.test(head.start) && pathOf(head) === "/v1/messages" && main) throw new Error("unreadable request");
     return;
   }
   // A subagent's own requests are left out; its call and result in the main loop stay.
@@ -362,7 +375,9 @@ async function codexHttp(c: Collector, group: CaptureRow[], ctx: TimelineContext
   if (!reqRow || !raw) return;
   // A model request whose framing or compression cannot be read is unreadable, not skipped.
   if (!req) {
-    if (unreadPost(raw, (p) => p === "/backend-api/codex/responses")) throw new Error("unreadable request");
+    const head = headOf(raw);
+    // A memory or other auxiliary request is left out by its headers, as a readable one is.
+    if (/^POST /.test(head.start) && pathOf(head) === "/backend-api/codex/responses" && !codexAuxiliary(head.headers, {})) throw new Error("unreadable request");
     return;
   }
   if (!/^POST /.test(req.start) || pathOf(req) !== "/backend-api/codex/responses") return;
