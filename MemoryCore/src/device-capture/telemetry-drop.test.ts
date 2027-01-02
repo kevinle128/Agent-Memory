@@ -229,20 +229,40 @@ describe.each([
   const [o, q, s] = call(1, "tel") as [CaptureRow, CaptureRow, CaptureRow];
 
   it.each([
-    ["the report first, all in one batch", [[R, r, o, q, s]], [R]],
-    ["the report first, the model call in a second batch", [[R, r], [o, q, s]], [R, r]],
-    ["the report first, the model reply alone in the last batch", [[R, r], [o, q], [s]], [R, r]],
-    ["the model call first, all in one batch", [[o, q, s, R, r]], [R]],
-    ["the model call first, the report in a second batch", [[o, q, s], [R, r]], [R]],
-    ["a report while the model answers, the model reply alone in the last batch", [[o, q], [R, r], [s]], [R]],
-  ])("keeps the model reply: %s", async (_, batches, dropped) => {
+    ["the report first, all in one batch", [[R, r, o, q, s]]],
+    ["the report first, the model call in a second batch", [[R, r], [o, q, s]]],
+    ["the report first, the model reply alone in the last batch", [[R, r], [o, q], [s]]],
+    ["the report first, its reply in a batch with the model call", [[R], [r, o, q, s]]],
+    ["the model call first, all in one batch", [[o, q, s, R, r]]],
+    ["the model call first, the report in a second batch", [[o, q, s], [R, r]]],
+    ["the model call first, the report reply alone in the last batch", [[o, q, s, R], [r]]],
+    ["a report while the model answers, the model reply alone in the last batch", [[o, q], [R, r], [s]]],
+  ])("keeps the model reply and drops the report reply: %s", async (_, batches) => {
     const h = setup();
     const named = batches.flat();
     const rows = inOrder(named);
     let from = 0;
     for (const [i, b] of batches.entries()) expect(await send(h, batch(`b${i}`, rows.slice(from, (from += b.length))))).toMatchObject({ status: 200 });
     await h.service.settle();
-    expect(h.rows()).toEqual(rows.map((row, i) => (dropped.includes(named[i]!) ? small(row) : row)));
+    expect(h.rows()).toEqual(rows.map((row, i) => (named[i] === R || named[i] === r ? small(row) : row)));
+  });
+
+  it("gives the model call the same Langfuse output and end time as a turn without the report, the model call first", async () => {
+    // The same turn with the two numbers of the report held by rows that belong to no exchange.
+    const filler = signed([4, 5].map((seq) => ({ seq, t: T0, kind: "open", tool: report.tool, agent: "ag1" })));
+    const [dropped, without] = await Promise.all(
+      [inOrder([o, q, s, R, r]), [...inOrder([o, q, s]), ...filler]].map(async (rows) => {
+        const h = setup();
+        expect(await send(h, batch("b1", rows, [mark(5, report.tool)]))).toMatchObject({ status: 200 });
+        await h.service.settle();
+        return { items: h.store.itemsOf(h.store.turnsOf("user-a", 1, 0)[0]!), sent: h.sent };
+      }),
+    );
+    expect(dropped!.sent).toHaveLength(1);
+    const text = JSON.stringify(dropped!.sent);
+    expect(text).toContain("langfuse.observation.output");
+    expect(dropped!.sent).toEqual(without!.sent);
+    expect(dropped!.items).toEqual(without!.items);
   });
 
   it("finds the stored request of the model call in the older of two files", async () => {
@@ -256,8 +276,9 @@ describe.each([
       expect(await store("b2", 2, 4)).toMatchObject({ status: 200 });
       expect(await store("b3", 4, 5)).toMatchObject({ status: 200, data: { stored_through: 5 } });
       expect((await h.store.rawOf(A.deviceId, "s1", 5))?.toString("base64")).toBe(rows[4]!.raw);
-      // The report request is still dropped: no text is stored under its number.
+      // The report request and its reply are still dropped: no text is stored under their numbers.
       expect(await h.store.rawOf(A.deviceId, "s1", 3)).toBeNull();
+      expect(await h.store.rawOf(A.deviceId, "s1", 4)).toBeNull();
     } finally {
       h.close();
       rmSync(h.dir, { recursive: true, force: true });

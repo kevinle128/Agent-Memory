@@ -1977,6 +1977,18 @@ export class DeviceCaptureStore {
     return this.files().some((f) => !!this.db.prepare(`SELECT 1 FROM ${f}.device_capture_rows INDEXED BY device_capture_rows_ex WHERE device_id = ? AND stream_id = ? AND ex = ? AND kind = 'dropped' LIMIT 1`).get(deviceId, streamId, ex));
   }
 
+  /**
+   * True when the last request of an exchange before `seq` was dropped and no reply of the exchange came after it. A dropped
+   * request and the reply it took are stored one after the other, so an odd run of dropped rows ends with such a request.
+   */
+  isDroppedRequestOpen(dev: string, st: string, ex: string, seq: number): boolean {
+    const rows = this.files()
+      .flatMap((f) => this.db.prepare(`SELECT seq, kind FROM ${f}.device_capture_rows INDEXED BY device_capture_rows_ex WHERE device_id = ? AND stream_id = ? AND ex = ? AND seq < ? AND kind IN ('req', 'res', 'dropped')`).all(dev, st, ex, seq) as { seq: number; kind: string }[])
+      .sort((a, b) => b.seq - a.seq);
+    const run = rows.findIndex((r) => r.kind !== "dropped");
+    return (run === -1 ? rows.length : run) % 2 === 1;
+  }
+
   /** The number of the request row of an exchange, or null. */
   requestSeq(dev: string, st: string, ex: string): number | null {
     const seqs = this.files()

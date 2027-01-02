@@ -922,15 +922,26 @@ export class DeviceCaptureService {
   /**
    * The telemetry of a coding tool is not kept: the request and its reply become rows of kind `dropped`, which hold their numbers
    * and digests only. A reply can come in a later batch than its request. The recorder can give two exchanges one id, so a reply
-   * is dropped only when no request of its id is kept, in this batch or in a file.
+   * is dropped when it is the first reply of its id after a dropped request, or when no request of its id is kept, in this batch
+   * or in a file. A kept reply of a dropped request would be read as a reply of the kept request of its id.
    */
   private dropTelemetry(id: string, stream: string, rows: CaptureRow[]): CaptureRow[] {
     const requests = new Set(rows.filter(isTelemetry));
     const exchanges = new Set([...requests].map((r) => r.ex));
     const kept = new Set(rows.filter((r) => r.kind === "req" && !requests.has(r)).map((r) => r.ex));
     const { store } = this.d;
+    // Per id: whether its last request in this batch was dropped and no reply came after it.
+    const open = new Map<string, boolean>();
     return rows.map((r) => {
-      const reply = r.kind === "res" && !!r.ex && (exchanges.has(r.ex) || store.isDroppedExchange(id, stream, r.ex)) && !kept.has(r.ex) && store.requestSeq(id, stream, r.ex) === null;
+      let reply = false;
+      if (r.kind === "req" && r.ex) open.set(r.ex, requests.has(r));
+      else if (r.kind === "res" && r.ex) {
+        if (exchanges.has(r.ex) || store.isDroppedExchange(id, stream, r.ex)) {
+          const afterDropped = open.get(r.ex) ?? store.isDroppedRequestOpen(id, stream, r.ex, r.seq);
+          reply = afterDropped || (!kept.has(r.ex) && store.requestSeq(id, stream, r.ex) === null);
+        }
+        open.set(r.ex, false);
+      }
       return reply || requests.has(r) ? { seq: r.seq, t: r.t, kind: "dropped", ex: r.ex, tool: r.tool, host: r.host, agent: r.agent, pid: r.pid, d: r.d, reason: "telemetry" } : r;
     });
   }
