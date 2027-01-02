@@ -92,6 +92,8 @@ export interface ListProposalsOptions {
   owner_agent_id?: string;
   skill_id?: string;
   status?: SkillProposalStatus[];
+  /** Only proposals with this `result_version`. */
+  result_version?: number;
   /** Only proposals made from this session. */
   source_session_id?: string;
   /** Only proposals created before this epoch ms. */

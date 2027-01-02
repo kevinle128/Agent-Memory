@@ -21,7 +21,7 @@ import type { ISkillStore } from "./skill-store.interface.js";
 import { IdempotentNoOpError, SkillStoreError } from "./skill-store.interface.js";
 import { SkillResourceStore, SkillResourceError, type SkillResourcePayload } from "./skill-resource-store.js";
 import type { StorageAdapter } from "../storage/adapter.js";
-import type { AppendVersionAudit, SkillManifestEntry, SkillOrigin, Skill } from "./types.js";
+import { SYNCED_ORIGIN, type AppendVersionAudit, type SkillManifestEntry, type SkillOrigin, type Skill } from "./types.js";
 
 function computeContentHash(content: string): string {
   return createHash("md5").update(content, "utf-8").digest("hex");
@@ -358,9 +358,53 @@ export class SkillVersioning {
     }
   }
 
+  async completeFiles(version: Skill): Promise<boolean> {
+    try {
+      if (await this.hasFiles(version)) return true;
+      const source = await this.fileSourceOf(version);
+      if (!source || !(await this.completeFiles(source))) return false;
+      if (!(await this.isStored(version)) || !(await this.isStored(source))) return false;
+      try {
+        await this.storage.copyTree(source.storage_dir, version.storage_dir, { overwrite: true });
+      } finally {
+        if (!(await this.isStored(version))) await this.cleanupVersionDir(version.storage_dir);
+      }
+      return await this.hasFiles(version);
+    } catch (e) {
+      this.logger?.warn(`[skill-tx] ${version.skill_id} v${version.version}: files not complete: ${(e as Error).message}`);
+      return false;
+    }
+  }
+
   // ─────────────────────────────────────────────────
   //  helpers
   // ─────────────────────────────────────────────────
+
+  private async isStored(version: Skill): Promise<boolean> {
+    const row = await this.store.getByVersion(version.skill_id, version.version, version.team_id);
+    return row?.storage_dir === version.storage_dir;
+  }
+
+  async hasFiles(version: Skill): Promise<boolean> {
+    if (version.manifest.length === 0) return this.isStored(version);
+    const prefix = `${this.resources.versionDir(version.skill_id, version.version)}/files/`;
+    const sizes = new Map<string, number>();
+    let marker: string | undefined;
+    do {
+      const page = await this.storage.readdirPage(prefix, { recursive: true, maxKeys: 10_000, marker });
+      for (const entry of page.entries) sizes.set(entry.key.slice(prefix.length), entry.size);
+      marker = page.nextMarker;
+    } while (marker);
+    return version.manifest.every((entry) => sizes.get(entry.path) === entry.size_bytes) && this.isStored(version);
+  }
+
+  private async fileSourceOf(version: Skill): Promise<Skill | null> {
+    const undo = version.change_source === "rollback" && version.origin === SYNCED_ORIGIN;
+    if (!version.proposal_id && !undo) return null;
+    const base = await this.store.getByVersion(version.skill_id, version.base_version, version.team_id);
+    if (version.proposal_id) return base;
+    return base?.proposal_id ? this.store.getByVersion(version.skill_id, base.base_version, version.team_id) : null;
+  }
 
   private async cleanupVersionDir(dir: string): Promise<void> {
     if (!dir) return;

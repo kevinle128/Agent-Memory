@@ -184,6 +184,16 @@ describe('a copy synced from a machine', () => {
     },
   );
 
+  it('sends the rollback of the owner of a private copy with every field that Core checks', async () => {
+    world.addSyncedSkill('s-sync', 'A', 'mia');
+    const undo = { skill_id: 's-sync', target_version: 2, expected_version: 3, reason: 'back' };
+
+    const res = await run('rollback', 'mia', undo);
+
+    expect(res.status).toBe(200);
+    expect(res.sent).toEqual({ ...undo, team_id: 'A', user_id: 'mia', user_key: 'key-mia' });
+  });
+
   it.each(WRITE)('refuses %s to another member, a person of another team and a person who left', async (action) => {
     world.addSyncedSkill('s-sync', 'A', 'mia');
 

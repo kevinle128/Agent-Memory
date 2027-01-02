@@ -445,11 +445,11 @@ describe("a decision on a suggestion for a private copy", () => {
     expect(await stored(skill_id)).toEqual(WAITS);
   });
 
-  it.each(["an", "lead"])("is never an approval by route, for %s: the suggestion stays as it is", async (userKey) => {
+  it("is never an approval by route for a team admin: the suggestion stays as it is", async () => {
     const { skill_id, proposal_id } = await suggested();
     const transition = vi.spyOn(h.store, "transitionProposal");
 
-    const res = await decide(handleProposalApprove, userKey, proposal_id);
+    const res = await decide(handleProposalApprove, "lead", proposal_id);
 
     expect(res).toMatchObject({ code: 40001, message: expect.stringContaining("machine") });
     // Refused before the claim, so the suggestion never moved.
