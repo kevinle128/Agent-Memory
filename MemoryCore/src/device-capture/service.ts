@@ -1767,10 +1767,23 @@ export class DeviceCaptureService {
     if (store.turnOfKey(turn)?.rev !== turn.rev) throw new RowsGone();
     return groups.map((group) => {
       const rows = () => store.readRows(turn, framesLast(group), kept);
-      if (!group.some((r) => calls.has(r.seq))) return { rows };
-      if (!group.some((r) => r.kind.startsWith("ws-"))) return { rows, all: rows };
+      const own = group.some((r) => calls.has(r.seq));
+      if (!group.some((r) => r.kind.startsWith("ws-"))) return own ? { rows, all: rows } : { rows };
+      if (!own && !this.hasEarlierCalls(turn, group[0]!.ex!)) return { rows };
       return { rows, all: () => store.readRows(turn, framesLast(store.listRowsOfExchanges(turn, [group[0]!.ex!], Number.MAX_SAFE_INTEGER)), kept) };
     });
+  }
+
+  /** True when a request of the socket before the turn is a call of a conversation, or its turn still waits for the step. */
+  private hasEarlierCalls(turn: TurnRecord, ex: string): boolean {
+    const { store } = this.d;
+    const before = store.listRowsOfExchanges(turn, [ex], turn.startSeq);
+    if (before.length === 0) return false;
+    const first = before[0]!.seq;
+    const calls = new Set(store.storedCalls(turn.deviceId, turn.streamId, first - 1, turn.startSeq));
+    // A reply of a turn that waits goes up with the same bytes without this read. The read lets the log count each such
+    // reply, and it is made only while an earlier turn waits.
+    return before.some((r) => calls.has(r.seq)) || store.rowsWaitForStep(turn, first, turn.startSeq);
   }
 
   private async listExchanges(turn: TurnRecord, kept: KeptConversations): Promise<ListedRow[][]> {
