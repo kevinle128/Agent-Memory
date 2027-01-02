@@ -275,9 +275,6 @@ export interface L0FtsSearchResult {
 // VectorStore class
 // ============================
 
-/** The plain session history list looks for its page in the newest messages first. */
-const SESSION_HISTORY_FIRST_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
-
 /**
  * The run rows of one session. Bind session, team, user, agent. The "+" signs
  * keep SQLite on the (team, session, time) index: the other index would read
@@ -835,6 +832,8 @@ export class VectorStore implements IMemoryStore {
     this.db.exec("DROP INDEX IF EXISTS idx_l0_user_timestamp");
     // The partial index requires +timestamp so SQLite cannot use it for session lists.
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_l0_session_question ON l0_conversations(user_id, +timestamp) WHERE +timestamp IS NOT NULL");
+    // The + in the condition keeps SQLite from using this index for a read that does not repeat it.
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_l0_session_list ON l0_conversations(team_id, user_id, agent_id, session_id, timestamp, role, project_hash) WHERE +team_id IS NOT NULL");
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_l0_agent_recorded ON l0_conversations(agent_id, recorded_at)");
     this.fillIsolationColumns("l0_conversations");
 
@@ -2936,22 +2935,31 @@ export class VectorStore implements IMemoryStore {
    * GROUP BY gives one page of sessions; the preview, project and L1 count
    * are then read per session of that page only.
    */
-  listL0Sessions(filter: L0SessionListFilter): L0SessionListResult {
+  async listL0Sessions(filter: L0SessionListFilter): Promise<L0SessionListResult> {
     if (this.degraded) return { sessions: [], total: 0 };
 
     try {
+      let pausedAt = performance.now();
       const { where, params } = this.l0FilterWhere(filter);
       const and = where ? `${where} AND` : "WHERE";
+      const useListIndex = filter.teamId !== undefined && filter.taskId === undefined;
+      const from = useListIndex ? "l0_conversations INDEXED BY idx_l0_session_list" : "l0_conversations";
+      const listWhere = useListIndex ? `${where} AND +team_id IS NOT NULL` : where;
+      const canSeekSession = useListIndex && filter.userId !== undefined && filter.agentId !== undefined;
+      const sessionFrom = canSeekSession ? from : "l0_conversations";
+      const sessionAnd = canSeekSession ? `${listWhere} AND` : and;
+      // Without the rowid the index decides which of two messages with equal times comes first.
+      const storedFirst = canSeekSession ? ", rowid ASC" : "";
 
       const totalRow = this.db
-        .prepare(`SELECT COUNT(DISTINCT session_id) AS cnt FROM l0_conversations ${where}`)
+        .prepare(`SELECT COUNT(DISTINCT session_id) AS cnt FROM ${from} ${listWhere}`)
         .get(...params) as { cnt: number } | undefined;
       const total = totalRow?.cnt ?? 0;
 
       const groups = this.db
         .prepare(
           `SELECT session_id, MIN(timestamp) AS first_ts, MAX(timestamp) AS last_ts, COUNT(*) AS message_count
-           FROM l0_conversations ${where}
+           FROM ${from} ${listWhere}
            GROUP BY session_id
            ORDER BY last_ts DESC, session_id ASC
            LIMIT ? OFFSET ?`,
@@ -2965,14 +2973,14 @@ export class VectorStore implements IMemoryStore {
       if (groups.length === 0) return { sessions: [], total };
 
       const firstUserStmt = this.db.prepare(
-        `SELECT substr(message_text, 1, ${L0_SESSION_PREVIEW_CHARS}) AS text FROM l0_conversations
-         ${and} session_id = ? AND role = 'user'
-         ORDER BY timestamp ASC, recorded_at ASC LIMIT 1`,
+        `SELECT substr(message_text, 1, ${L0_SESSION_PREVIEW_CHARS}) AS text FROM ${sessionFrom}
+         ${sessionAnd} session_id = ? AND role = 'user'
+         ORDER BY timestamp ASC, recorded_at ASC${storedFirst} LIMIT 1`,
       );
       const projectStmt = this.db.prepare(
-        `SELECT project_key, project_hash, project_name FROM l0_conversations
-         ${and} session_id = ? AND project_hash != ''
-         ORDER BY timestamp DESC LIMIT 1`,
+        `SELECT project_key, project_hash, project_name FROM ${sessionFrom}
+         ${sessionAnd} session_id = ? AND project_hash != ''
+         ORDER BY timestamp DESC${storedFirst} LIMIT 1`,
       );
 
       // L1 count uses the scope only: the time range selects L0 rows, not memories.
@@ -2992,12 +3000,17 @@ export class VectorStore implements IMemoryStore {
         .all(...scope.params, ...ids) as Array<{ session_id: string; n: number }>;
       const l1Counts = new Map(l1Rows.map((r) => [r.session_id, Number(r.n)] as const));
 
-      const sessions: L0SessionSummary[] = groups.map((g) => {
+      const sessions: L0SessionSummary[] = [];
+      for (const g of groups) {
+        if (performance.now() - pausedAt >= 50) {
+          await new Promise((resolve) => setImmediate(resolve));
+          pausedAt = performance.now();
+        }
         const firstUser = firstUserStmt.get(...params, g.session_id) as { text: string } | undefined;
         const project = projectStmt.get(...params, g.session_id) as
           | { project_key: string; project_hash: string; project_name: string }
           | undefined;
-        return {
+        sessions.push({
           session_id: g.session_id,
           first_ts: Number(g.first_ts ?? 0),
           last_ts: Number(g.last_ts ?? 0),
@@ -3007,8 +3020,8 @@ export class VectorStore implements IMemoryStore {
           project_hash: project?.project_hash ?? "",
           project_name: project?.project_name ?? "",
           l1_count: l1Counts.get(g.session_id) ?? 0,
-        };
-      });
+        });
+      }
       return { sessions, total };
     } catch (err) {
       this.logger?.warn(`[sqlite] listL0Sessions failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -3039,9 +3052,10 @@ export class VectorStore implements IMemoryStore {
   // The session history reads do not turn an error into an empty result: the
   // page would then say that a session has no record.
 
-  listSessionHistory(filter: SessionHistoryListFilter): SessionHistorySummary[] {
+  async listSessionHistory(filter: SessionHistoryListFilter): Promise<SessionHistorySummary[]> {
+    let pausedAt = performance.now();
     // "default" is the id of messages that have no session.
-    const conditions = ["team_id = ?", "session_id NOT IN ('', 'default')"];
+    const conditions = ["team_id = ?", "+team_id IS NOT NULL", "session_id NOT IN ('', 'default')"];
     const params: SQLInputValue[] = [filter.teamId];
     if (filter.userId !== undefined) {
       conditions.push("user_id = ?");
@@ -3063,53 +3077,51 @@ export class VectorStore implements IMemoryStore {
       rangeParams.push(filter.timeEndMs);
     }
     const inRange = range.join("");
-    const page = (since?: number) =>
-      this.db
-        .prepare(
-          // The window read names the time index: SQLite would else read every
-          // message of the team, however old.
-          `SELECT session_id, user_id, agent_id, MAX(timestamp) AS last_ts
-           FROM l0_conversations ${since === undefined ? "" : "INDEXED BY idx_l0_timestamp "}WHERE ${conditions.join(" AND ")}${inRange}${since === undefined ? "" : " AND timestamp >= ?"}
-           GROUP BY session_id, user_id, agent_id
-           ORDER BY last_ts DESC, session_id ASC, user_id ASC, agent_id ASC
-           LIMIT ? OFFSET ?`,
-        )
-        .all(...params, ...rangeParams, ...(since === undefined ? [] : [since]), filter.limit, filter.offset) as Array<{
-          session_id: string;
-          user_id: string;
-          agent_id: string;
-          last_ts: number;
-        }>;
-
-    // The plain list reads the newest messages first: the sessions with a
-    // message in this window are the start of the full order, so a full page
-    // from the window is the same page as from the whole history.
-    let groups = filter.userId === undefined && filter.sessionIdContains === undefined && range.length === 0
-      ? page(Date.now() - SESSION_HISTORY_FIRST_WINDOW_MS)
-      : [];
-    if (groups.length < filter.limit) groups = page();
+    const from = "l0_conversations INDEXED BY idx_l0_session_list";
+    const groups = this.db
+      .prepare(
+        `SELECT session_id, user_id, agent_id, MAX(timestamp) AS last_ts
+         FROM ${from} WHERE ${conditions.join(" AND ")}${inRange}
+         GROUP BY session_id, user_id, agent_id
+         ORDER BY last_ts DESC, session_id ASC, user_id ASC, agent_id ASC
+         LIMIT ? OFFSET ?`,
+      )
+      .all(...params, ...rangeParams, filter.limit, filter.offset) as Array<{
+        session_id: string;
+        user_id: string;
+        agent_id: string;
+        last_ts: number;
+      }>;
 
     // The other values are read for the sessions of this page only.
     const sessionWhere = "session_id = ? AND team_id = ? AND user_id = ? AND agent_id = ?";
+    const messageWhere = `${sessionWhere} AND +team_id IS NOT NULL`;
     const totals = this.db.prepare(
-      `SELECT MIN(timestamp) AS first_ts, COUNT(*) AS message_count FROM l0_conversations WHERE ${sessionWhere}${inRange}`,
+      `SELECT MIN(timestamp) AS first_ts, COUNT(*) AS message_count FROM ${from} WHERE ${messageWhere}${inRange}`,
     );
     const firstUser = this.db.prepare(
-      `SELECT substr(message_text, 1, ${L0_SESSION_PREVIEW_CHARS}) AS text FROM l0_conversations
-       WHERE ${sessionWhere} AND role = 'user'${inRange}
-       ORDER BY timestamp ASC, recorded_at ASC LIMIT 1`,
+      `SELECT substr(message_text, 1, ${L0_SESSION_PREVIEW_CHARS}) AS text FROM ${from}
+       WHERE ${messageWhere} AND role = 'user'${inRange}
+       ORDER BY timestamp ASC, recorded_at ASC, rowid ASC LIMIT 1`,
     );
     const l1Count = this.db.prepare(`SELECT COUNT(*) AS n FROM l1_records WHERE ${sessionWhere}`);
     const failed = this.db.prepare(
       `SELECT 1 FROM memory_generation_sessions WHERE ${SESSION_ROWS_WHERE} AND status = 'failed' LIMIT 1`,
     );
-    return groups.map((g) => {
+    const withTotals = groups.map((g) => {
       const ids = [g.session_id, filter.teamId, g.user_id, g.agent_id];
-      const total = totals.get(...ids, ...rangeParams) as { first_ts: number; message_count: number };
+      return { g, ids, total: totals.get(...ids, ...rangeParams) as { first_ts: number; message_count: number } };
+    });
+    const sessions: SessionHistorySummary[] = [];
+    for (const { g, ids, total } of withTotals) {
+      if (performance.now() - pausedAt >= 50) {
+        await new Promise((resolve) => setImmediate(resolve));
+        pausedAt = performance.now();
+      }
       const l3 = this.querySessionHistoryL3Run({
         teamId: filter.teamId, userId: g.user_id, agentId: g.agent_id, sessionId: g.session_id,
       });
-      return {
+      sessions.push({
         session_id: g.session_id,
         user_id: g.user_id,
         agent_id: g.agent_id,
@@ -3119,8 +3131,9 @@ export class VectorStore implements IMemoryStore {
         message_count: Number(total.message_count),
         l1_count: Number((l1Count.get(...ids) as { n: number }).n),
         has_failed_run: failed.get(...ids) !== undefined || l3?.status === "failed",
-      };
-    });
+      });
+    }
+    return sessions;
   }
 
   querySessionMessageIds(key: SessionKey): string[] {
