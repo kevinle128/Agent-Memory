@@ -10,7 +10,7 @@
 import { createHash } from "node:crypto";
 import { memberOf } from "./conversation.js";
 import { exchangeReader, framesLast, type RawPart } from "./parse.js";
-import type { CaptureRow, ConversationKey, TurnRecord } from "./store.js";
+import type { CaptureRow, ConversationKey, ListedRow, TurnRecord } from "./store.js";
 
 type Attr = { key: string; value: { stringValue: string } | { arrayValue: { values: { stringValue: string }[] } } };
 
@@ -477,7 +477,37 @@ export interface TurnExchange {
    * its team, and for a socket when a reply in the turn can be of a request of an earlier one that has such a record.
    */
   all?: () => CaptureRow[] | AsyncIterable<CaptureRow>;
+  /** Names the socket and the agent of `all`. The turns of one build with the same name share one read of it. */
+  key?: string;
 }
+
+/** One exchange with all its rows, read. It is the same for each turn that shows a part of it. */
+interface ExchangeRead {
+  ex: string | undefined;
+  /** In the order of the rows. */
+  messages: Message[];
+  /** Each request with the replies to it. */
+  replies: Map<Message, Message[]>;
+  /** The number and the time of each row, and whether it is a reply over HTTP. */
+  rows: { seq: number; t: number; res: boolean }[];
+  flags: string[];
+  /** The first frame of a reply over a socket that has no last frame yet: no message shows it. */
+  open?: number;
+}
+
+/** What a build holds of the socket that it read last: the list of its rows and what they say. */
+export interface LastSocket {
+  key?: string;
+  list?: ListedRow[];
+  read?: ExchangeRead;
+  /** Whether the socket has a later row than it had when `list` began. */
+  grew?: () => boolean;
+  /** How often this build read a socket again because it had grown. */
+  again?: number;
+}
+
+/** `last` for the socket `key`. What it holds of another socket is dropped first: a build holds one socket at a time. */
+export const socketOf = (last: LastSocket, key: string): LastSocket => (last.key === key ? last : Object.assign(last, { key, list: undefined, read: undefined }));
 
 /** A span of the new form; `call` says which call a record is of, and what it holds as its answer. */
 export type ConversationSpan = TurnSpan & { call?: { seq: number; answer?: string; answerSha256: string; endedAt: number } };
@@ -489,6 +519,37 @@ interface Message {
   seq: number;
   t: number;
   request: boolean;
+}
+
+async function readWhole(rows: CaptureRow[] | AsyncIterable<CaptureRow>): Promise<ExchangeRead> {
+  const reader = exchangeReader(0);
+  const messages: Message[] = [];
+  const times: ExchangeRead["rows"] = [];
+  let ex: string | undefined;
+  let open: number | undefined;
+  for await (const row of Array.isArray(rows) ? framesLast(rows) : rows) {
+    ex ??= row.ex;
+    times.push({ seq: row.seq, t: row.t, res: row.kind === "res" });
+    if (row.kind === "ws-frame" && row.dir !== "c2s" && row.raw) {
+      // The first byte holds the last-frame bit and the opcode; a control frame does not end or start a message.
+      const head = Buffer.from(row.raw.slice(0, 4), "base64")[0] ?? 0;
+      if ((head & 0xf) < 8) open = head & 0x80 ? undefined : (head & 0xf) !== 0 ? row.seq : (open ?? row.seq);
+    }
+    const found = await reader.read(row);
+    if (!found) continue;
+    const request = found.to === "input" && (row.kind === "req" || rec(tryJson(found.part.text)).type === "response.create");
+    messages.push({ ...found, t: row.t, request });
+  }
+  messages.sort((a, b) => a.seq - b.seq);
+  const requests = messages.filter((m) => m.request);
+  // A reply is of the last request before it; what came before the first request is of the first one.
+  const replies = new Map(requests.map((r) => [r, [] as Message[]]));
+  let current = requests[0];
+  for (const m of messages) {
+    if (m.request) current = m;
+    else if (m.to === "output" && current) replies.get(current)!.push(m);
+  }
+  return { ex, messages, replies, rows: times, flags: reader.flags(), open };
 }
 
 /**
@@ -572,12 +633,13 @@ async function callSpan(turn: TurnRecord, trace: Attr[], call: CallRef, ex: stri
  *
  * A reply over a socket goes up once. `inCall` says that the reply to a request of an earlier turn, `answerSha256` for the
  * whole of it, goes with the record of that call; else it goes with the turn that holds its rows. A row after `heldTo` is
- * in no complete turn, so the turn of its request sends it.
+ * in no complete turn, so the turn of its request sends it. `lost` takes the proof of the call of a request away, and is
+ * false when there is none to take.
  */
 export async function* conversationTurnSpans(
   turn: TurnRecord,
   exchanges: TurnExchange[],
-  o: { sessionId: string; call: (seq: number) => CallRef | null | undefined; rest: boolean; inCall: (seq: number, answerSha256: string) => boolean; heldTo: number },
+  o: { sessionId: string; call: (seq: number) => CallRef | null | undefined; rest: boolean; inCall: (seq: number, answerSha256: string) => boolean; heldTo: number; lost: (seq: number) => boolean; last?: LastSocket },
 ): AsyncGenerator<ConversationSpan, void, void> {
   const trace = traceAttrs(turn, o.sessionId);
   const ofTurn = (seq: number) => seq > turn.startSeq && seq <= turn.endSeq;
@@ -596,37 +658,43 @@ export async function* conversationTurnSpans(
       yield { json: generationJson(turn, trace, `ex:${whole.ex}`, whole.said, whole.from, whole.to), root: false };
       continue;
     }
-    const reader = exchangeReader(0);
-    const messages: Message[] = [];
-    let ex: string | undefined;
+    const held = exchange.key !== undefined && o.last ? socketOf(o.last, exchange.key) : undefined;
+    // While a build runs, only the newest request of a socket can still get a reply. A grown socket is listed again for a
+    // turn that holds that request or a row of its reply, and also when nothing was read from its list. No wait may come
+    // between this and the use.
+    const newest = held?.read && [...held.read.replies].at(-1);
+    // Of that request and its reply rows, the last one up to the end of the turn.
+    const row = newest && newest[0].seq <= turn.endSeq ? (newest[1].findLast((m) => m.seq <= turn.endSeq) ?? newest[0]) : undefined;
+    // The first frame of a reply that had no last frame when the socket was read: its end can be among the rows that came
+    // since. It is of the request before it, which need not be the newest one; undefined when the socket holds no request.
+    const open = held?.read?.open;
+    const asked = held?.read ? [...held.read.replies.keys()] : [];
+    const opener = open === undefined ? undefined : (asked.findLast((r) => r.seq < open) ?? asked[0]);
+    // The requests whose replies this turn may hold unfinished.
+    const due = [...new Set([...(row && ofTurn(row.seq) ? [newest![0].seq] : []), ...(open !== undefined && ofTurn(open) ? [opener?.seq] : [])])];
+    if (held?.list && (!held.read || due.length > 0) && held.grew?.()) {
+      // Such a read takes the whole socket, so a build makes two at most. After them each such call loses its proof without a
+      // read, and the next version makes it new. With no proof to take, nothing would send the rows: the socket is read.
+      const kept = () => due.map((seq) => seq === undefined || !o.lost(seq)).some(Boolean);
+      if (!held.read || (held.again = (held.again ?? 0) + 1) <= 2 || kept()) held.list = held.read = undefined;
+      else held.grew = undefined;
+    }
+    const read = held?.read ?? (await readWhole(exchange.all()));
+    if (held) held.read = read;
+    const { ex, messages, replies, flags } = read;
     let from = Infinity;
     let to = 0;
-    const rows = exchange.all();
-    for await (const row of Array.isArray(rows) ? framesLast(rows) : rows) {
-      ex ??= row.ex;
-      // The times of the turn as the old way takes them: its rows, and a reply over HTTP that came after them.
-      if (row.seq > turn.startSeq && (row.seq <= turn.endSeq || row.kind === "res")) {
-        from = Math.min(from, row.t);
-        to = Math.max(to, row.t);
-      }
-      const found = await reader.read(row);
-      if (!found) continue;
-      const request = found.to === "input" && (row.kind === "req" || rec(tryJson(found.part.text)).type === "response.create");
-      messages.push({ ...found, t: row.t, request });
+    // The times of the turn as the old way takes them: its rows, and a reply over HTTP that came after them.
+    for (const row of read.rows) {
+      if (row.seq <= turn.startSeq || (row.seq > turn.endSeq && !row.res)) continue;
+      from = Math.min(from, row.t);
+      to = Math.max(to, row.t);
     }
-    messages.sort((a, b) => a.seq - b.seq);
-    const requests = messages.filter((m) => m.request);
-    // A reply is of the last request before it; what came before the first request is of the first one.
-    const replies = new Map(requests.map((r) => [r, [] as Message[]]));
-    let current = requests[0];
-    for (const m of messages) {
-      if (m.request) current = m;
-      else if (m.to === "output" && current) replies.get(current)!.push(m);
-    }
+    const requests = [...replies.keys()];
     const mine = requests.filter((r) => ofTurn(r.seq));
     for (const request of mine) {
       const call = o.call(request.seq);
-      if (call) yield await callSpan(turn, trace, call, ex, request, replies.get(request)!, reader.flags());
+      if (call) yield await callSpan(turn, trace, call, ex, request, replies.get(request)!, flags);
     }
     if (!o.rest) continue;
     ran(from, to);
@@ -645,7 +713,7 @@ export async function* conversationTurnSpans(
     ].sort((a, b) => a.seq - b.seq);
     const collected = collector();
     for (const m of left) collected.add(m.to, m.part);
-    const said = collected.done(reader.flags());
+    const said = collected.done(flags);
     // With a call in the turn, an id of its own: a part of the exchange must not take the place of a record that holds all of it.
     const times = own ? left.map((m) => m.t) : [from, to];
     if (said) yield { json: generationJson(turn, trace, `${own ? "rest" : "ex"}:${ex}`, said, Math.min(...times), Math.max(...times)), root: false };

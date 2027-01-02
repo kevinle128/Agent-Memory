@@ -14,8 +14,9 @@ import { readCallRecord, readConversation } from "./langfuse-client.js";
 import type { LangfuseSender, SendOutcome } from "./langfuse-export.js";
 import { callRecordId, conversationRecordId, conversationTraceId, turnTraceId } from "./langfuse-trace.js";
 import { AGENT, batch, DEV, mark, rig, STREAM, T0, type Rig } from "./sessions-test-support.js";
-import { DeviceCaptureStore, type CaptureRow, type CaptureStoreOptions } from "./store.js";
-import { claudeSse, fakeLangfuse, httpRequest, httpResponse, sendJson, sse, wsFrameRow, wsFrames, wsMsgRow, wsOpenRow, type FakeRequest } from "./test-support.js";
+import type { CaptureBatch } from "./service.js";
+import { DeviceCaptureStore, type CaptureRow, type CaptureStoreOptions, type TurnRecord } from "./store.js";
+import { claudeSse, fakeLangfuse, httpRequest, httpResponse, sendJson, sse, wsFrameRow, wsFrames, wsFramesShared, wsMsgRow, wsOpenRow, type FakeRequest } from "./test-support.js";
 
 const rigs: Rig[] = [];
 const servers: { close(): Promise<void> }[] = [];
@@ -766,7 +767,7 @@ describe("the export of conversations: a socket", () => {
 
 describe("the export of conversations: a reply over a socket goes up once", () => {
   const OTHER = "agent-b";
-  const TURNS = ["c0", "c1", "c2", "c3", "c4"];
+  const TURNS = ["c0", "c1", "c2", "c3", "c4", "c5"];
 
   const create = (text: string, source?: string) => ({ type: "response.create", model: "gpt", input: [{ type: "message", role: "user", content: [{ type: "input_text", text }] }], ...(source ? { client_metadata: { thread_source: source } } : {}) });
   /** A request that is in no conversation. */
@@ -1256,6 +1257,539 @@ describe("the export of conversations: a reply over a socket goes up once", () =
     await sendAndProve(h);
     expect(replies(lf, "c2")).toContain(said(part("ends title"), done("r2")));
     await settled(h, lf);
+  });
+
+  /** Puts `wrap` around the read of the exchanges of a turn: a step in the middle of a build. */
+  function aroundRead(h: Rig, wrap: (turn: TurnRecord, read: (last: boolean) => Promise<{ key?: string }[]>) => Promise<unknown>) {
+    const service = h.service as unknown as { exchangesWithCalls(turn: TurnRecord, calls: unknown, kept: unknown, last?: unknown): Promise<{ key?: string }[]> };
+    const real = service.exchangesWithCalls.bind(h.service);
+    service.exchangesWithCalls = (turn, calls, kept, last) => wrap(turn, (shared) => real(turn, calls, kept, shared ? last : undefined)) as Promise<{ key?: string }[]>;
+  }
+  /** Runs `act` once, before the exchanges of the turn `turnId` are read. */
+  function inBuild(h: Rig, turnId: string, act: () => unknown) {
+    let acted = false;
+    aroundRead(h, async (turn, read) => {
+      if (turn.turnId === turnId && !acted) {
+        acted = true;
+        await act();
+      }
+      return read(true);
+    });
+  }
+  /** A batch that goes in while a build holds its conversation: `send` would wait for the step, and the step for the build. */
+  const ingest = (h: Rig, b: CaptureBatch) => h.service.ingest(DEV, b, { userKey: "k", serviceId: "default" });
+  /** Two turns on one socket, each with a call of its own. The reply of the second one has not ended. */
+  const twoCalls = async (h: Rig, o: Socket) => {
+    await h.send(batch([upgrade(1, o), ...ws(2, [create("one"), started("r1"), part("reply one"), done("r1")], o)], [codex("c1", 5)]));
+    await h.send(batch(ws(6, [create("two"), started("r2"), part("begins two")], o), [codex("c2", 8)]));
+  };
+
+  for (const [what, o] of [["", {}], [", with compressed frames", { deflate: true }]] as const) {
+    it(`sends the same records with one read of a socket as with a read for each turn${what}`, async () => {
+      const run = async (perTurn: boolean) => {
+        const { h, lf } = await exporting();
+        // No exchange has a name to share a read under, and no list is shared.
+        if (perTurn) aroundRead(h, async (_, read) => (await read(false)).map(({ key: _key, ...exchange }) => exchange));
+        const other = { ...o, ex: "sock-b", agent: OTHER, session: "cx-3" };
+        // A socket with no call at all, which lives over the turns too.
+        const titles = { ...o, ex: "sock-t" };
+        await h.send(batch([
+          upgrade(1, o), ...ws(2, [create("one"), started("r1"), part("begins one")], o),
+          upgrade(5, other), ...ws(6, [create("other"), started("r2"), part("reply other"), done("r2")], other),
+          upgrade(10, titles), ...ws(11, [title("name it"), started("t1"), part("begins name")], titles),
+        ], [codex("c1", 4), codex("c3", 9, OTHER)]));
+        await h.send(batch([
+          ...ws(14, [part("ends one"), done("r1"), create("two"), started("r3"), part("reply two"), done("r3"), title("name two"), started("r4"), part("begins title")], o),
+          ...ws(23, [part("ends name"), done("t1")], titles),
+        ], [codex("c2", 24)]));
+        await h.send(batch([
+          ...ws(25, [part("ends title"), done("r4"), note, create("three"), started("r5"), part("reply three"), done("r5")], o),
+          ...ws(32, [title("name three"), started("t2"), part("reply name"), done("t2")], titles),
+          ...ws(36, [create("more"), started("r6"), part("reply more"), done("r6")], other),
+        ], [codex("c4", 35), codex("c5", 39, OTHER)]));
+        await sendAndProve(h);
+        await settled(h, lf);
+        return lf.bodies.map((body) => body.map((c) => c.json));
+      };
+      const want = await run(true);
+      expect(want.flat().length).toBeGreaterThan(12);
+      expect(await run(false)).toEqual(want);
+    });
+
+    it(`keeps the hash of the text that was sent, and sends a part that came during the build with the next turn${what}`, async () => {
+      const { h, lf } = await exporting();
+      await twoCalls(h, o);
+      // The build has read all it sends when its first body goes out.
+      let late = true;
+      lf.during = async (what) => {
+        if (what !== "send" || !late) return;
+        late = false;
+        await ingest(h, batch(ws(9, [part("ends two"), done("r2")], o)));
+      };
+      await sendAndProve(h);
+      const two = callRecordId(traceOf("c2"), 6);
+      const first = said(started("r1"), part("reply one"), done("r1"));
+      const begun = said(started("r2"), part("begins two"));
+      expect(lf.records.get(two)!.map((c) => c.output)).toEqual([begun]);
+      expect(answers(h)).toEqual([sha(first), sha(begun)]);
+      await h.send(batch(http(11, { session: "cx-b" }), [codex("c3", 12)]));
+      await h.drain();
+      await sendAndProve(h);
+      const whole = said(started("r2"), part("begins two"), part("ends two"), done("r2"));
+      expect(lf.records.get(two)!.at(-1)!.output).toBe(whole);
+      expect(answers(h)[1]).toBe(sha(whole));
+      await settled(h, lf);
+    });
+
+    it(`sends the end of a reply that comes after the build read its socket and before its last turn${what}`, async () => {
+      // The chat has no further mark, so no later build would send the end.
+      const lf = await asPerTurn(async (h) => {
+        await twoCalls(h, o);
+        inBuild(h, "c2", () => ingest(h, batch(ws(9, [part("ends two"), done("r2")], o))));
+      });
+      expect(outputs(lf, [["c1", 2], ["c2", 6]])).toEqual([reply("r1", "reply one"), reply("r2", "begins two", "ends two")]);
+    });
+
+    it(`reads a socket once for a build, and no more than twice when it grows all the time${what}`, async () => {
+      const reads = async (grows: boolean, after: CaptureRow[] = []) => {
+        const { h, lf } = await exporting();
+        await h.send(batch([upgrade(1, o), ...ws(2, [create("one"), started("r1"), part("reply one"), done("r1")], o)], [codex("c1", 5)]));
+        await h.send(batch(ws(6, [create("two"), started("r2"), part("reply two"), done("r2")], o), [codex("c2", 9)]));
+        await h.send(batch(ws(10, [create("three"), started("r3"), part("begins three")], o), [codex("c3", 12)]));
+        if (after.length > 0) await h.send(batch(after));
+        const list = vi.spyOn(h.store, "listRowsOfExchange");
+        let seq = 13 + after.length;
+        if (grows) aroundRead(h, async (_, read) => {
+          await ingest(h, batch(ws(seq++, [part("more")], o)));
+          return read(true);
+        });
+        await sendAndProve(h);
+        expect(outputs(lf, [["c3", 10]])[0]).toContain("begins three");
+        return list.mock.calls.length;
+      };
+      expect(await reads(false)).toBe(1);
+      expect(await reads(true)).toBe(2);
+      // Another process has a socket of the same name, with later rows: they are not growth.
+      expect(await reads(false, ws(13, [create("other"), started("r4")], o).map((r) => ({ ...r, agent: null, pid: 7 })))).toBe(1);
+    });
+
+    it(`sends nothing of a build when its turn goes in the middle of it${what}`, async () => {
+      const { h, lf } = await exporting();
+      await twoCalls(h, o);
+      inBuild(h, "c2", () => h.store.deleteTurn(h.store.turnOfKey({ deviceId: DEV.deviceId, streamId: STREAM, turnId: "c2" } as TurnRecord)!));
+      h.now += 31 * MIN;
+      await pass(h);
+      expect([lf.bodies.length, cursors(h).map(([, proved]) => proved)]).toEqual([0, [0]]);
+    });
+  }
+
+  /** Sends until nothing is due, and says how many versions of the chat went up by then. */
+  async function settledAfterOneMore(h: Rig, lf: Langfuse, versions: number) {
+    await sendAndProve(h);
+    await settled(h, lf);
+    expect(lf.conversations()).toHaveLength(versions);
+  }
+
+  /** Runs `chat` with one read of a socket for a build, and with a read for each turn, which is the old way. Both send the same bytes. */
+  async function asPerTurn(chat: (h: Rig) => Promise<void>) {
+    const run = async (perTurn: boolean) => {
+      const { h, lf } = await exporting();
+      // No exchange has a name to share a read under, and no list is shared.
+      if (perTurn) aroundRead(h, async (_, read) => (await read(false)).map(({ key: _key, ...exchange }) => exchange));
+      await chat(h);
+      await sendAndProve(h);
+      await settled(h, lf);
+      return { lf, bytes: lf.bodies.map((body) => body.map((c) => c.json)) };
+    };
+    const want = await run(true);
+    const got = await run(false);
+    expect(got.bytes).toEqual(want.bytes);
+    return got.lf;
+  }
+  /** The messages of a compressed socket, one row each. Those of a direction share one deflate context, as a real socket does. */
+  async function compressed(messages: { type: string }[], o: Socket = {}) {
+    const ofTool = (m: { type: string }) => m.type === "response.create" || m.type === "response.processed";
+    const both = await Promise.all([true, false].map(async (tool) => [tool, await wsFramesShared(messages.filter((m) => ofTool(m) === tool).map((m) => JSON.stringify(m)), { masked: tool })] as const));
+    const frames = new Map(both);
+    return messages.map((m) => {
+      const frame = frames.get(ofTool(m))!.shift()!;
+      return (seq: number): CaptureRow => ({ ...wsFrameRow(seq, ofTool(m) ? "c2s" : "s2c", frame, { ex: o.ex }), t: T0 + seq, agent: o.agent ?? AGENT });
+    });
+  }
+  /** The rows of `places`, numbered from `seq`. */
+  const numbered = (seq: number, places: ((seq: number) => CaptureRow)[]) => places.map((row, i) => row(seq + i));
+  const outputs = (lf: Langfuse, calls: [string, number][]) => calls.map(([turn, seq]) => lf.latest(callRecordId(traceOf(turn), seq))?.output);
+  const reply = (id: string, ...parts: string[]) => said(started(id), ...parts.map(part), done(id));
+
+  it("sends the same records when the frames of a socket share one deflate context over its turns", async () => {
+    const again = "an invented phrase that comes again and again. ".repeat(4);
+    const o = { deflate: true }, titles = { deflate: true, ex: "sock-t" };
+    // A socket with calls, and one with none: a turn reads the first one whole, and of the other its own rows after the earlier frames.
+    const messages = [
+      create(`one ${again}`), started("r1"), part(`begins one ${again}`),
+      part(`ends one ${again}`), done("r1"), create(`two ${again}`), started("r2"), part(`reply two ${again}`), done("r2"),
+      create(`three ${again}`), started("r3"), part(`reply three ${again}`), done("r3"),
+    ];
+    const chat = await compressed(messages, o);
+    // A later message points back into earlier ones: it is much shorter than when it is compressed alone.
+    const alone = wsFrames([JSON.stringify(messages.at(-2))], { masked: false, deflate: true })[0]!;
+    expect(Buffer.from((chat.at(-2)!(1) as { raw: string }).raw, "base64").length).toBeLessThan(alone.length / 2);
+    const names = await compressed([
+      title(`name one ${again}`), started("t1"), part(`begins name ${again}`),
+      part(`ends name ${again}`), done("t1"), title(`name two ${again}`), started("t2"),
+      part(`second name ${again}`), done("t2"),
+    ], titles);
+    const lf = await asPerTurn(async (h) => {
+      await h.send(batch([upgrade(1, o), upgrade(2, titles), ...numbered(3, chat.slice(0, 3)), ...numbered(6, names.slice(0, 3))], [codex("c1", 8)]));
+      await h.send(batch([...numbered(9, chat.slice(3, 9)), ...numbered(15, names.slice(3, 7))], [codex("c2", 18)]));
+      await h.send(batch([...numbered(19, chat.slice(9)), ...numbered(23, names.slice(7))], [codex("c3", 24)]));
+    });
+    expect(outputs(lf, [["c1", 3], ["c2", 11], ["c3", 19]])).toEqual([
+      reply("r1", `begins one ${again}`, `ends one ${again}`), reply("r2", `reply two ${again}`), reply("r3", `reply three ${again}`),
+    ]);
+    // The later messages of the socket with no call could be read.
+    expect([holders(lf, "ends name"), holders(lf, "second name")]).toEqual([["c2:other"], ["c3:other"]]);
+  });
+
+  it("sends the same records when each turn holds calls of two compressed sockets", async () => {
+    const o = { deflate: true }, second = { deflate: true, ex: "sock-b" };
+    const chat = (socket: string) => ["one", "two"].flatMap((n) => [create(`${socket} asks ${n}`), started(`${socket}-${n}`), part(`${socket} says ${n}`), done(`${socket}-${n}`)]);
+    const a = await compressed(chat("a"), o), b = await compressed(chat("b"), second);
+    const lf = await asPerTurn(async (h) => {
+      await h.send(batch([upgrade(1, o), upgrade(2, second), ...numbered(3, a.slice(0, 4)), ...numbered(7, b.slice(0, 4))], [codex("c1", 10)]));
+      await h.send(batch([...numbered(11, a.slice(4)), ...numbered(15, b.slice(4))], [codex("c2", 18)]));
+    });
+    expect(outputs(lf, [["c1", 3], ["c1", 7], ["c2", 11], ["c2", 15]])).toEqual([
+      reply("a-one", "a says one"), reply("b-one", "b says one"), reply("a-two", "a says two"), reply("b-two", "b says two"),
+    ]);
+  });
+
+  it("sends the same records when two processes have a socket of the same name, and no agent key", async () => {
+    // Both are in one chat, so one build reads the two sockets.
+    const of = (pid: number) => (r: CaptureRow): CaptureRow => ({ ...r, agent: null, pid });
+    const seven = of(7), eight = of(8);
+    const mine = (turn: string, end: number, pid: number) => ({ ...codex(turn, end), key: { pid } });
+    const lf = await asPerTurn(async (h) => {
+      await h.send(batch([
+        eight(upgrade(1)), seven(upgrade(2)),
+        ...ws(3, [create("one of 7"), started("r1"), part("begins one of 7")]).map(seven),
+        ...ws(6, [create("one of 8"), started("r2"), part("reply of 8"), done("r2")]).map(eight),
+      ], [mine("c1", 5, 7), mine("c3", 9, 8)]));
+      // The reply of process 7 ends in a turn of its own with no call in the socket.
+      await h.send(batch([...ws(10, [part("ends one of 7"), done("r1")]).map(seven), ...http(12).map(seven)], [mine("c2", 13, 7)]));
+      await h.send(batch(ws(14, [create("two of 8"), started("r4"), part("second reply of 8"), done("r4")]).map(eight), [mine("c4", 17, 8)]));
+    });
+    expect(outputs(lf, [["c1", 3], ["c3", 6], ["c4", 14]])).toEqual([
+      reply("r1", "begins one of 7", "ends one of 7"), reply("r2", "reply of 8"), reply("r4", "second reply of 8"),
+    ]);
+  });
+
+  /** Runs `act` once, while the rows of the turn `turnId` are listed: its exchanges are asked for, and nothing of them is read. */
+  function inList(h: Rig, turnId: string, act: () => unknown) {
+    const list = h.store.listRowsOfTurn.bind(h.store);
+    let acted = false;
+    vi.spyOn(h.store, "listRowsOfTurn").mockImplementation(async (...args) => {
+      const rows = await list(...args);
+      if (args[0].turnId === turnId && !acted) {
+        acted = true;
+        await act();
+      }
+      return rows;
+    });
+  }
+  /** One row for each message: as a decoded message, or as the raw frame that the recorder could not decode. */
+  const asMessages = async (messages: { type: string }[]) => messages.map((m) => (seq: number) => ws(seq, [m])[0]!);
+  const asRawFrames = async (messages: { type: string }[]) => messages.map((m) => (seq: number): CaptureRow => {
+    const fromTool = m.type === "response.create";
+    return { ...wsFrameRow(seq, fromTool ? "c2s" : "s2c", wsFrames([JSON.stringify(m)], { masked: fromTool, deflate: false })[0]!), t: T0 + seq, agent: AGENT };
+  });
+  for (const [what, o, rowsOf] of [
+    ["", {}, asMessages],
+    [", with raw frames", {}, asRawFrames],
+    [", with frames that share a deflate context", { deflate: true }, (messages: { type: string }[]) => compressed(messages, { deflate: true })],
+  ] as const) {
+    it(`sends the end of a reply that comes while the rows of its turn are listed${what}`, async () => {
+      const rows = await rowsOf([create("one"), started("r1"), part("reply one"), done("r1"), create("two"), started("r2"), part("begins two"), part("ends two"), done("r2")]);
+      const lf = await asPerTurn(async (h) => {
+        await h.send(batch([upgrade(1, o), ...numbered(2, rows.slice(0, 4))], [codex("c1", 5)]));
+        await h.send(batch(numbered(6, rows.slice(4, 7)), [codex("c2", 8)]));
+        inList(h, "c2", () => ingest(h, batch(numbered(9, rows.slice(7)))));
+      });
+      expect(outputs(lf, [["c1", 2], ["c2", 6]])).toEqual([reply("r1", "reply one"), reply("r2", "begins two", "ends two")]);
+    });
+  }
+
+  it("lists a compressed socket again when it grew and nothing was read from its list", async () => {
+    // The first turn has its call over HTTP, and of the socket only a request that is no call: the socket is listed, not read.
+    const rows = await compressed([title("name it"), started("t1"), part("the name"), done("t1"), create("two"), started("r2"), part("begins two"), part("ends two"), done("r2")], { deflate: true });
+    const lf = await asPerTurn(async (h) => {
+      await h.send(batch([upgrade(1, { deflate: true }), ...numbered(2, rows.slice(0, 4)), ...http(6, { session: "cx-1" })], [codex("c1", 7)]));
+      await h.send(batch(numbered(8, rows.slice(4, 7)), [codex("c2", 10)]));
+      inList(h, "c2", () => ingest(h, batch(numbered(11, rows.slice(7)))));
+    });
+    expect(outputs(lf, [["c2", 8]])).toEqual([reply("r2", "begins two", "ends two")]);
+  });
+
+  it("reads a socket again when a later turn holds the first frame of a reply whose last frame came after the read", async () => {
+    /** A raw frame of the server, not masked; `op` 0 goes on with the message before it. */
+    const frame = (seq: number, op: number, fin: boolean, payload: Buffer): CaptureRow => {
+      const head = payload.length < 126 ? Buffer.from([(fin ? 0x80 : 0) | op, payload.length]) : Buffer.from([(fin ? 0x80 : 0) | op, 126, payload.length >> 8, payload.length & 255]);
+      return { ...wsFrameRow(seq, "s2c", Buffer.concat([head, payload])), t: T0 + seq, agent: AGENT };
+    };
+    const rows = await asRawFrames([create("one"), started("r1"), part("begins one"), done("r1")]);
+    const ends = Buffer.from(JSON.stringify(part("ends one")));
+    const half = ends.length >> 1;
+    const { h, lf } = await exporting();
+    await h.send(batch([upgrade(1), ...numbered(2, rows.slice(0, 3))], [codex("c1", 4)]));
+    // The later turn has its own call over HTTP, and of the socket only the first frame of the rest of the reply.
+    await h.send(batch([frame(5, 1, false, ends.subarray(0, half)), ...http(6, { session: "cx-1" })], [codex("c2", 7)]));
+    // Its last frame comes after the first turn read the socket, and no turn holds it. No later mark comes.
+    inBuild(h, "c2", () => ingest(h, batch([frame(8, 0, true, ends.subarray(half)), rows[3]!(9)])));
+    await sendAndProve(h);
+    // The call lost its proof in the build, so the next version sends it with the whole reply.
+    await sendAndProve(h);
+    await settled(h, lf);
+    expect(outputs(lf, [["c1", 2]])).toEqual([reply("r1", "begins one", "ends one")]);
+  });
+
+  it("reads a socket again for the first frame of a reply when a newer request of the tool lies between its two frames", async () => {
+    /** A raw frame of the server, not masked; `op` 0 goes on with the message before it. */
+    const frame = (seq: number, op: number, fin: boolean, payload: Buffer): CaptureRow => {
+      const head = payload.length < 126 ? Buffer.from([(fin ? 0x80 : 0) | op, payload.length]) : Buffer.from([(fin ? 0x80 : 0) | op, 126, payload.length >> 8, payload.length & 255]);
+      return { ...wsFrameRow(seq, "s2c", Buffer.concat([head, payload])), t: T0 + seq, agent: AGENT };
+    };
+    const rows = await asRawFrames([create("one"), started("r1"), part("begins one"), create("two")]);
+    const ends = Buffer.from(JSON.stringify(part("ends one")));
+    const half = ends.length >> 1;
+    const { h, lf } = await exporting();
+    await h.send(batch([upgrade(1), ...numbered(2, rows.slice(0, 3))], [codex("c1", 4)]));
+    // The later turn holds the first frame of the rest of the reply; a newer request of the tool comes after it, in no turn.
+    await h.send(batch([frame(5, 1, false, ends.subarray(0, half)), ...http(6, { session: "cx-1" }), rows[3]!(8)], [codex("c2", 7)]));
+    // The last frame of the reply comes after the first turn read the socket. A row after it would be of the newer request.
+    inBuild(h, "c2", () => ingest(h, batch([frame(9, 0, true, ends.subarray(half))])));
+    await sendAndProve(h);
+    // The call lost its proof in the build, so the next version sends it with the whole reply.
+    await sendAndProve(h);
+    await settled(h, lf);
+    expect(outputs(lf, [["c1", 2]])).toEqual([said(started("r1"), part("begins one"), part("ends one"))]);
+  });
+
+  for (const [what, o] of [["", {}], [", with compressed frames", { deflate: true }]] as const) {
+    const b = { ...o, ex: "sock-b" };
+    it(`sends the end of a reply when the last turn of the build lies on another socket${what}`, async () => {
+      const lf = await asPerTurn(async (h) => {
+        await twoCalls(h, o);
+        await h.send(batch([upgrade(9, b), ...ws(10, [create("three"), started("r3"), part("reply three"), done("r3")], b)], [codex("c3", 13)]));
+        inBuild(h, "c2", () => ingest(h, batch(ws(14, [part("ends two"), done("r2")], o))));
+      });
+      expect(outputs(lf, [["c1", 2], ["c2", 6], ["c3", 10]])).toEqual([reply("r1", "reply one"), reply("r2", "begins two", "ends two"), reply("r3", "reply three")]);
+    });
+
+    it(`sends the end of a reply that comes between two later turns that hold only parts of it${what}`, async () => {
+      let lists = 0;
+      const chat = (late: boolean) => async (h: Rig) => {
+        // The two later turns have calls of another chat, so their build does not make the record of the first call. One
+        // pass sends the first chat and then builds the other one: the call is proved with the reply as that build reads it.
+        await h.send(batch([upgrade(1, o), ...ws(2, [create("one"), started("r1"), part("begins one")], o)], [codex("c1", 4)]));
+        await h.send(batch([...ws(5, [part("goes on")], o), ...http(6), ...ws(8, [part("goes further")], o), ...http(9)], [codex("c2", 7), codex("c3", 10)]));
+        if (late) inBuild(h, "c3", () => ingest(h, batch(ws(11, [part("ends one"), done("r1")], o))));
+        const list = vi.spyOn(h.store, "listRowsOfExchange");
+        await sendAndProve(h);
+        lists = list.mock.calls.length;
+        await sendAndProve(h);
+      };
+      const begun = [started("r1"), part("begins one"), part("goes on"), part("goes further")];
+      const copies = (lf: Langfuse) => lf.records.get(callRecordId(traceOf("c1"), 2))!.map((c) => c.output);
+      // Nothing comes during a build: each of the two chats lists the socket once.
+      expect(copies(await asPerTurn(chat(false)))).toEqual([said(...begun)]);
+      expect(lists).toBe(2);
+      // The end comes between the two turns: one list more, and the call loses its proof and goes up again with the end.
+      expect(copies(await asPerTurn(chat(true)))).toEqual([said(...begun), said(...begun, part("ends one"), done("r1"))]);
+      expect(lists).toBe(3);
+    });
+
+    /** One socket reply that goes on under later later turns, each with a call over HTTP in the same chat. */
+    const goingOn = async (h: Rig, later: number) => {
+      await h.send(batch([upgrade(1, o), ...ws(2, [create("one"), started("r1"), part("begins one")], o)], [codex("c1", 4)]));
+      const rows: CaptureRow[] = [], marks = [];
+      for (let k = 0, seq = 5; k < later; k++, seq += 3) {
+        rows.push(...ws(seq, [part("goes on " + k)], o), ...http(seq + 1, { session: "cx-1" }));
+        marks.push(codex("c" + (k + 2), seq + 2));
+      }
+      await h.send(batch(rows, marks));
+      return 5 + 3 * later;
+    };
+    const BEGUN = (later: number) => [started("r1"), part("begins one"), ...Array.from({ length: later }, (_, k) => part("goes on " + k))];
+    const FIRST = callRecordId(traceOf("c1"), 2);
+
+    it(`sends the whole reply with the next version when its end comes after the build made the record of its call${what}`, async () => {
+      for (const late of [false, true]) {
+        const { h, lf } = await exporting();
+        const seq = await goingOn(h, 2);
+        if (late) inBuild(h, "c3", () => ingest(h, batch(ws(seq, [part("ends one"), done("r1")], o))));
+        const list = vi.spyOn(h.store, "listRowsOfExchange");
+        await sendAndProve(h);
+        // Without the end, the version is proved and no call lost a proof. With it, the call of the reply is not.
+        expect([list.mock.calls.length, cursors(h)]).toEqual(late ? [2, [[3, 0]]] : [1, [[3, 3]]]);
+        const records = [...lf.records.keys()];
+        await settledAfterOneMore(h, lf, late ? 2 : 1);
+        expect(lf.latest(FIRST)!.output).toBe(said(...BEGUN(2), ...(late ? [part("ends one"), done("r1")] : [])));
+        // The next version updates the records that are there. The end is in the record of its call and in no other one.
+        expect([...lf.records.keys()]).toEqual(records);
+        if (late) expect(holders(lf, "ends one")).toEqual(["c1:call"]);
+      }
+    });
+
+    for (const restarted of [false, true]) {
+      it(`reads a socket 3 times at most in a build, and the next version has the whole reply${restarted ? ", also after a restart" : ""}${what}`, async () => {
+        const { h, lf } = await exporting();
+        let seq = await goingOn(h, 30);
+        let rows = 0, growing = true;
+        // Rows of the reply arrive before the exchanges of each turn of the first build.
+        aroundRead(h, async (_, read) => {
+          if (growing) await ingest(h, batch(ws(seq++, [part("more " + rows++)], o)));
+          return read(true);
+        });
+        const list = vi.spyOn(h.store, "listRowsOfExchange");
+        await sendAndProve(h);
+        expect([rows, list.mock.calls.length, cursors(h)]).toEqual([31, 3, [[31, 0]]]);
+        // Nothing arrives any more: no new row and no new mark.
+        growing = false;
+        if (restarted) h.open(true, ON);
+        const reads = vi.spyOn(h.store, "listRowsOfExchange");
+        reads.mockClear();
+        await settledAfterOneMore(h, lf, 2);
+        expect(reads.mock.calls.length).toBe(1);
+        expect(lf.latest(FIRST)!.output).toBe(said(...BEGUN(30), ...Array.from({ length: rows }, (_, k) => part("more " + k))));
+      });
+    }
+
+    it(`takes the proof at the limit of reads, so that an end that comes there goes up with the next version${what}`, async () => {
+      const { h, lf } = await exporting();
+      let seq = await goingOn(h, 4);
+      // Before the second and the third turn come rows that are no part of the reply. The end comes before the fourth.
+      const before: Record<string, { type: string }[]> = { c2: [note], c3: [note], c4: [part("ends one"), done("r1")] };
+      aroundRead(h, async (turn, read) => {
+        const messages = before[turn.turnId];
+        if (messages) {
+          delete before[turn.turnId];
+          await ingest(h, batch(ws(seq, messages, o)));
+          seq += messages.length;
+        }
+        return read(true);
+      });
+      const list = vi.spyOn(h.store, "listRowsOfExchange");
+      await sendAndProve(h);
+      expect([list.mock.calls.length, cursors(h)]).toEqual([3, [[5, 0]]]);
+      await settledAfterOneMore(h, lf, 2);
+      expect(lf.latest(FIRST)!.output).toBe(said(...BEGUN(4), part("ends one"), done("r1")));
+    });
+
+    for (const restarted of [false, true]) {
+      it(`reads a socket again over the limit of reads when no call loses a proof${restarted ? ", also after a restart" : ""}${what}`, async () => {
+        const { h, lf } = await exporting();
+        // The reply of the first socket goes on over two turns.
+        let seq = await goingOn(h, 2);
+        // The second socket: a call, and then a turn with a call and a title, whose reply has only begun.
+        await h.send(batch([upgrade(seq, b), ...ws(seq + 1, [create("four"), started("r4"), part("reply four"), done("r4")], b)], [codex("c4", seq + 4)]));
+        await h.send(batch(ws(seq + 5, [create("five"), started("r5"), part("reply five"), done("r5"), title("name it"), started("t1"), part("begins title")], b), [codex("c5", seq + 11)]));
+        seq += 12;
+        // Two rows that are no reply take both repeated reads of the build. The end of the title comes before the last turn.
+        const before: Record<string, [{ type: string }[], Socket]> = { c2: [[note], o], c3: [[note], o], c5: [[part("ends title"), done("t1")], b] };
+        aroundRead(h, async (turn, read) => {
+          const found = before[turn.turnId];
+          if (found) {
+            delete before[turn.turnId];
+            await ingest(h, batch(ws(seq, ...found)));
+            seq += found[0].length;
+          }
+          return read(true);
+        });
+        const list = vi.spyOn(h.store, "listRowsOfExchange");
+        await sendAndProve(h);
+        const reads = (ex: string) => list.mock.calls.filter((call) => call[1] === ex).length;
+        expect([reads(upgrade().ex!), reads(b.ex)]).toEqual([3, 2]);
+        if (restarted) h.open(true, ON);
+        await settled(h, lf);
+        expect(holders(lf, "ends title")).toEqual(["c5:other"]);
+        expect(lf.bodies.flat().filter((c) => c.output?.includes("ends title"))).toHaveLength(1);
+      });
+    }
+
+    it(`sends each record once and reads a socket once more when new requests come in the middle of a build${what}`, async () => {
+      const { h, lf } = await exporting();
+      for (const k of [1, 2, 3]) await h.send(batch([...(k === 1 ? [upgrade(1, o)] : []), ...ws(4 * k - 2, [create("ask " + k), started("r" + k), part("reply " + k), done("r" + k)], o)], [codex("c" + k, 4 * k + 1)]));
+      let seq = 14;
+      // From the second turn on: the first one reads the socket, and the later rows are not in that read.
+      aroundRead(h, async (turn, read) => {
+        if (turn.turnId !== "c1") await ingest(h, batch(ws(seq++, [create("later " + seq)], o)));
+        return read(true);
+      });
+      const list = vi.spyOn(h.store, "listRowsOfExchange");
+      await sendAndProve(h);
+      expect([list.mock.calls.length, lf.calls().length, cursors(h)]).toEqual([2, 3, [[3, 3]]]);
+    });
+
+    it(`takes the proof of a call that it did not make anew, as Langfuse holds it, when its reply got longer${what}`, async () => {
+      const { h, lf } = await exporting();
+      const seq = await goingOn(h, 1);
+      // Langfuse does not keep the record of the second call. After a start, the question finds only the first one.
+      let drops = 1;
+      lf.drop = (c) => c.traceId === traceOf("c2") && c.metadata.call !== undefined && drops-- > 0;
+      h.now += 31 * MIN;
+      await pass(h);
+      h.open(true, ON);
+      await ingest(h, batch(ws(seq, [part("ends one"), done("r1")], o)));
+      h.now += 2 * MIN;
+      await pass(h);
+      // The build did not make the first call, and its reply is not the one that went up.
+      expect(lf.bodies.slice(-2).flat().filter((c) => c.metadata.call).map((c) => c.metadata.call)).toEqual(["2"]);
+      expect(cursors(h)).toEqual([[2, 0]]);
+      await settledAfterOneMore(h, lf, 3);
+      expect(lf.latest(FIRST)!.output).toBe(said(...BEGUN(1), part("ends one"), done("r1")));
+    });
+
+    it(`reads each of two sockets that grow all the time no more than twice in a build${what}`, async () => {
+      const { h } = await exporting();
+      await twoCalls(h, o);
+      await h.send(batch([upgrade(9, b), ...ws(10, [create("three"), started("r3"), part("reply three"), done("r3")], b)], [codex("c3", 13)]));
+      await h.send(batch(ws(14, [create("four"), started("r4"), part("begins four")], b), [codex("c4", 16)]));
+      const list = vi.spyOn(h.store, "listRowsOfExchange");
+      let seq = 17;
+      aroundRead(h, async (_, read) => {
+        await ingest(h, batch([...ws(seq, [part("more")], o), ...ws(seq + 1, [part("more")], b)]));
+        seq += 2;
+        return read(true);
+      });
+      await sendAndProve(h);
+      const reads = (ex: string) => list.mock.calls.filter((call) => call[1] === ex).length;
+      expect([reads(upgrade().ex!), reads(b.ex)]).toEqual([2, 2]);
+    });
+  }
+
+  it("sends the same records when the rows of a socket are copied to the other file in the middle of a build", async () => {
+    const run = async (copy: boolean) => {
+      const h = make();
+      const lf = await langfuse();
+      h.sender = lf.sender;
+      h.connection = lf.connection;
+      // The upgrade and the first request are stored before the sessions file is on: they stay in the history file.
+      h.open(false);
+      await h.send(batch([upgrade(), ...ws(2, [create("one")])]));
+      h.open(true, ON);
+      await h.send(batch(ws(3, [started("r1"), part("reply one"), done("r1")]), [codex("c1", 5)]));
+      await h.send(batch(ws(6, [create("two"), started("r2"), part("reply two"), done("r2")]), [codex("c2", 9)]));
+      expect(h.query(h.old, "SELECT seq FROM device_capture_rows ORDER BY seq")).toEqual([{ seq: 1 }, { seq: 2 }]);
+      const columns = "device_id, stream_id, seq, user_id, kind, tool, ex, agent_key, pid, t, digest, body";
+      // Core's own connection has the history file attached.
+      if (copy) inBuild(h, "c2", () => h.store.connection().exec(`INSERT OR IGNORE INTO main.device_capture_rows (${columns}) SELECT ${columns} FROM other.device_capture_rows`));
+      await sendAndProve(h);
+      expect(h.query(h.sessions, "SELECT seq FROM device_capture_rows WHERE seq <= 2")).toHaveLength(copy ? 2 : 0);
+      return lf.bodies.map((body) => body.map((c) => c.json));
+    };
+    const want = await run(false);
+    expect(want.flat().length).toBeGreaterThan(3);
+    expect(await run(true)).toEqual(want);
   });
 });
 
