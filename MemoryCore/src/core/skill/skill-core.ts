@@ -336,6 +336,8 @@ export interface ReadFileInput extends IdFields {
   version?: number;
   path: string;
   encoding?: "utf-8" | "base64";
+  /** For a read that is no use of the skill. Not in the request schema. */
+  skipAccessNotice?: boolean;
 }
 
 export interface ExportInput extends IdFields {
@@ -954,7 +956,7 @@ export class SkillCore {
 
     const r = await this.resources.readResource(input.skill_id, ver, input.path, input.encoding ?? "utf-8");
     if (!r) throw new SkillCoreError("STORAGE_NOT_FOUND", "version directory missing (may be GC'd)");
-    this.notifyAccessed(head);
+    if (!input.skipAccessNotice) this.notifyAccessed(head);
     return {
       path: r.path,
       content: r.content,

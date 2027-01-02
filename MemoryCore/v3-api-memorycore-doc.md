@@ -768,7 +768,7 @@ The waiting suggestions of the system for the private synced copies of one perso
 
 **Body:** `user_key`, `team_id`, `owner_user_id`. For that person while a member of the team, or for an admin of the team while the owner is a current member, else 40301 `SKILL_SYNC_READ_REFUSED`.
 
-**`data`:** `{ items }`. Only suggestions whose base is the present version of the copy. Each item: `proposal_id`, `skill_id`, `name`, `base_version`, `can_decide` (true for the owner only), `old_content`, `new_content` (both the whole `SKILL.md`), `reason`, `kind` (`outdated_command`, `missing_step`, `wrong_order`, `unclear_text`), `created_at_ms`, and:
+**`data`:** `{ items }`. Only suggestions whose base is the present version of the copy. Each item: `proposal_id`, `skill_id`, `name`, `base_version`, `can_decide` (true for the owner only), `old_content`, `new_content` (both the whole `SKILL.md`), `reason`, `kind` (`outdated_command`, `missing_step`, `wrong_order`, `unclear_text`, `structure`: a part of another file of the skill moved into `SKILL.md`, because agents do not open that file), `created_at_ms`, and:
 
 - `numbers`: `{ sessions, uses, judged }` of the problem on this version; 1 session and 1 use for a single correction by the user.
 - `uses`: the uses that the suggestion names, newest first: `at_ms`, `tool`, `task`, `goal` (`yes`, `no`, `unknown`), `follow` (`full`, `broken`, `not_used`, `unknown`), `corrected`, `step`, `problem`, `note`, `message_id` (`step`, `problem` and `message_id` can be null). A use whose session was deleted is left out.

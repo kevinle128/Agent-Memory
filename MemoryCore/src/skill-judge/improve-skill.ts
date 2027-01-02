@@ -1,6 +1,7 @@
 /**
- * Writes a suggestion for a private synced copy when a problem of its owner repeats: at most one call for a row, and it never
- * applies. It withdraws a suggestion whose problem is no longer found in enough sessions.
+ * Writes a suggestion for a private synced copy when a problem of its owner repeats: one look for each row, and it never
+ * applies. A second call, only after "no change", can move text into `SKILL.md` from a file that agents do not open.
+ * It withdraws a suggestion whose problem is no longer found in enough sessions.
  */
 
 import { readFileSync } from "node:fs";
@@ -9,17 +10,19 @@ import type { SkillCore } from "../core/skill/skill-core.js";
 import { readSyncedChange } from "../core/skill/skill-format.js";
 import { SYNCED_ORIGIN, type Skill } from "../core/skill/types.js";
 import { skillTextSha } from "../device-capture/skill-loads.js";
-import type { DeviceCaptureStore } from "../device-capture/store.js";
+import type { DeviceCaptureStore, TurnRecord } from "../device-capture/store.js";
 import { failureReason, pause } from "../skill-suggestions/model.js";
-import { historyLinesAsync } from "../skill-suggestions/split.js";
+import { historyLinesAsync, runStepsAsync } from "../skill-suggestions/split.js";
 import { MAX_TRIES, SkillSuggestionStore } from "../skill-suggestions/store.js";
-import { itemsByTeam, type SessionItem } from "../skill-suggestions/worker.js";
+import { countsFor, itemsByTeam, type SessionItem } from "../skill-suggestions/worker.js";
 import type { SubscriptionFetch } from "../subscription-pool/providers/types.js";
+import { nextPass } from "../skill-suggestions/next-pass.js";
 import { countProblems, usesByPerson, type Resolve, type SkillUse } from "./group-uses.js";
 import { createImproveTable, ImproveStore, type ImproveRow, type MadeSuggestion, type UseDetail } from "./improve-store.js";
-import { GOOD_USES, IMPROVE_PROMPT, improveInput, readImproveAnswer, START_SESSIONS, type ImproveFacts } from "./improve.js";
+import { GOOD_USES, IMPROVE_PROMPT, improveInput, MOVE_PROMPT, moveInput, namedFiles, readImproveAnswer, readMoveAnswer, START_SESSIONS, type ImproveFacts, type ImproveInput, type Improvement } from "./improve.js";
 import { faultClass, stopReason } from "./judge.js";
 import { callSource, SourceCallError, type SourceAnswer } from "./source-call.js";
+import { fileScan, itemsComplete, searchedFiles } from "./opened.js";
 import { loadId, type CitedItem } from "./store.js";
 import { SkillJudgeWorker, type JudgeRuntime, type SkillJudgeOptions } from "./worker.js";
 
@@ -36,7 +39,7 @@ type Switch = Awaited<ReturnType<SkillImproveDeps["team"]>>;
 
 /** What the step reads of the stored skills of one team. */
 export interface TeamSkills {
-  core: Pick<SkillCore, "listVersions" | "listProposals" | "suggestForSyncedCopy" | "withdrawProposal">;
+  core: Pick<SkillCore, "listVersions" | "readFile" | "listProposals" | "suggestForSyncedCopy" | "withdrawProposal">;
   resolve: Resolve;
   asset: (skillId: string) => Promise<{ owner_user_id: string; visibility: string } | null>;
 }
@@ -200,6 +203,29 @@ export function improveSkill(deps: SkillImproveDeps): (row: ImproveRow, runtime:
     };
   }
 
+  const turnsOf = (userId: string, sessionId: string) => capture.sessionTurns(userId, sessionId, 0, Number.MAX_SAFE_INTEGER);
+  const markOf = (t: TurnRecord) => JSON.stringify([t.deviceId, t.streamId, t.turnId, t.teamId, t.rev, t.recorded, t.l0Done]);
+
+  async function searchSession(search: SkillSuggestionStore, row: ImproveRow, team: Switch, sessionId: string, files: ReturnType<typeof searchedFiles>, current: () => boolean) {
+    const since = search.firstStartedAt() ?? 0;
+    const turns = await turnsOf(row.userId, sessionId);
+    const scan = fileScan(files);
+    let complete = turns.length > 0;
+    for (const turn of turns) {
+      if (!current()) break;
+      await nextPass();
+      const now = capture.turnOfKey(turn);
+      if (!now || now.teamId !== row.teamId || !countsFor(team.wasOn, since, now.endedAt)) {
+        complete = false;
+        continue;
+      }
+      const items = capture.itemsOf(now);
+      if (!now.recorded || !now.l0Done || !itemsComplete(items)) complete = false;
+      await runStepsAsync(scan.steps(items));
+    }
+    return { turns, scan, complete };
+  }
+
   /** A stop of Core between a suggestion and the end of its row leaves it with no row: the row takes it back. */
   async function takeBack(rows: ImproveStore, skills: TeamSkills, row: ImproveRow, skillId: string): Promise<boolean> {
     const own = rows.callOf(row.id);
@@ -207,8 +233,8 @@ export function improveSkill(deps: SkillImproveDeps): (row: ImproveRow, runtime:
     const taken = new Set(rows.callsOf(skillId, row.id).map((c) => c.proposalId));
     const { items } = await skills.core.listProposals({ team_id: row.teamId, skill_id: skillId, status: ["pending"] });
     const texts = new Map((await allVersions(skills, row.teamId, skillId)).map((v) => [v.version, v.content]));
-    // Of the system, of no other row, and on the text of this call.
     const left = items.find((p) => p.created_by === "" && !taken.has(p.proposal_id)
+      && (p.change_summary[0] === "structure") === (own.kind === "structure")
       && (p.base_version === own.version || (texts.has(own.version) && texts.get(p.base_version) === texts.get(own.version))));
     if (left) rows.drop(row.id, "", { kind: left.change_summary[0], proposalId: left.proposal_id });
     return !!left;
@@ -297,7 +323,7 @@ export function improveSkill(deps: SkillImproveDeps): (row: ImproveRow, runtime:
     const facts: ImproveFacts = {
       skill: head.content,
       bad: rows.details(chosen.of.map((u) => u.id)).map((d) => ({
-        id: d.id, at: d.at, session: d.sessionId, taskLabel: d.taskLabel, note: d.note,
+        id: d.id, at: d.at, session: d.sessionId, taskLabel: d.taskLabel, note: d.note, goal: d.goal,
         ...(d.problemStep !== null && { step: (JSON.parse(d.problemStep) as { line: string }).line }),
         ...(d.problemText !== null && { problem: d.problemText }),
         ...evidence.get(d.id)!,
@@ -305,7 +331,154 @@ export function improveSkill(deps: SkillImproveDeps): (row: ImproveRow, runtime:
       good: rows.details(good.map((u) => u.id)).sort((a, b) => b.at - a.at),
       ...(rejected?.reason && { rejection: rejected.reason }),
     };
-    return { facts, skillId, head, stamp, good: good.map((u) => u.id), sessionOf: new Map(mine.map((u) => [u.id, u.sessionId])) };
+    return { facts, skillId, head, stamp, team, good: good.map((u) => u.id), sessionOf: new Map(mine.map((u) => [u.id, u.sessionId])) };
+  }
+
+  type Made = Exclude<Awaited<ReturnType<typeof prepare>>, Ended | undefined>;
+  type Looked = { end: string; stop?: SourceCallError } | { move: Extract<Improvement, { result: "change" }>; baseVersion: number };
+
+  async function ask(row: ImproveRow, runtime: JudgeRuntime, made: Made, prompt: URL, input: ImproveInput): Promise<SourceAnswer | SourceCallError> {
+    const { source, model, level } = runtime;
+    const system = readFileSync(prompt, "utf8");
+    const started = now();
+    let out: SourceAnswer | SourceCallError;
+    try {
+      out = await callSource({ source, model, level, system, user: input.user, maxOutputTokens: MAX_OUTPUT_TOKENS }, deps.fetch);
+    } catch (e) {
+      if (!(e instanceof SourceCallError)) throw e;
+      out = e;
+    }
+    if (!(out instanceof SourceCallError)) {
+      // Every session whose text the call holds, so that its deletion reaches the record.
+      const sent = [...input.uses.map((u) => u.id), ...made.good];
+      deps.keep?.({
+        createdAtMs: started, durationMs: now() - started, stage: "skill_author", model, teamId: row.teamId, userId: row.userId,
+        system, prompt: input.user, answer: out.text, maxOutputTokens: MAX_OUTPUT_TOKENS, thinking: level,
+        tokensIn: out.tokens.in, tokensOut: out.tokens.out, tokensThinking: out.tokens.thinking,
+        sessions: [...new Set(sent.map((id) => made.sessionOf.get(id)!))].map((sessionId) => ({ userId: row.userId, sessionId })),
+      });
+    }
+    // A cut answer is a fault with counts: it is paid for.
+    const counts = Object.entries(out.tokens ?? {}).map(([name, count]) => ` tokens_${name}=${count}`).join("");
+    deps.log.info(`skill-author: call model=${model} ms=${now() - started}${counts}${out instanceof SourceCallError ? ` fault=${out.kind}` : ""}`);
+    return out;
+  }
+
+  async function lookForMove(sources: SkillSuggestionStore, row: ImproveRow, runtime: JudgeRuntime, made: Made, uses: ImproveInput["uses"], skills: TeamSkills, current: () => boolean): Promise<Looked | undefined> {
+    /** What the row says when the next read throws: never a message or a text of a session. */
+    let code = "skills_unread";
+    const readCopy = async (): Promise<{ head: Skill } | { end: string }> => {
+      const head = await ownCopy(skills, row.teamId, row.userId, made.skillId);
+      if (!head) return { end: "not_covered" };
+      return (await waits(skills, row.teamId, made.skillId)) ? { end: "open_suggestion" } : { head };
+    };
+    const sameCopy = async () => {
+      const copy = await readCopy();
+      return "head" in copy && copy.head.version !== made.head.version ? { end: "skill_changed" } : copy;
+    };
+    try {
+      const first = await readCopy();
+      if (!current()) return undefined;
+      if ("end" in first) return first;
+      const named = namedFiles(made.facts.bad, made.head.manifest.map((m) => m.path));
+      if (!named.length) return { end: "no_common_cause" };
+      const files: { path: string; content: string }[] = [];
+      for (const path of named) {
+        const { content } = await skills.core.readFile({ skill_id: made.skillId, team_id: row.teamId, version: made.head.version, path, skipAccessNotice: true });
+        files.push({ path, content });
+      }
+
+      code = "error";
+      const lines = searchedFiles(files);
+      const sessions = new Map<string, Awaited<ReturnType<typeof searchSession>>>();
+      for (const { session } of uses) {
+        if (!current()) return undefined;
+        if (!sessions.has(session)) sessions.set(session, await searchSession(sources, row, made.team, session, lines, current));
+      }
+      // The search yields: a late reply can have opened a turn of a session that was searched before.
+      for (const [sessionId, of] of sessions) {
+        if (!of.complete) continue;
+        const marks = new Set(of.turns.map(markOf));
+        const now = await turnsOf(row.userId, sessionId);
+        of.complete = now.length === of.turns.length && now.every((t) => marks.has(markOf(t)));
+      }
+      if (!current()) return undefined;
+      const inputNow = () => moveInput({ ...made.facts, files, bad: made.facts.bad.map((use) => {
+        const of = sessions.get(use.session);
+        return { ...use, states: of?.scan.states(of.complete) };
+      }) });
+      if (!inputNow().movable.length) return { end: "no_common_cause" };
+
+      code = "skills_unread";
+      const before = await sameCopy();
+      if (!current()) return undefined;
+      if ("end" in before) return before;
+      code = "team_switch_unread";
+      const team = await deps.team(row.teamId, row.userId);
+      if (!current()) return undefined;
+      if (!team.on) return { end: "move_failed team_off" };
+
+      code = "error";
+      // From here to the call no `await`: `turnOfKey` does not yield, so the proof is that of the time of the call.
+      for (const of of sessions.values()) {
+        of.complete &&= of.turns.every((turn) => {
+          const now = capture.turnOfKey(turn);
+          return !!now && markOf(now) === markOf(turn);
+        });
+      }
+      const input = inputNow();
+      if (!input.movable.length) return { end: "no_common_cause" };
+      const out = await ask(row, runtime, made, MOVE_PROMPT, input);
+      if (!current()) return undefined;
+      if (out instanceof SourceCallError) return { end: `move_failed ${out.kind}`, ...(faultClass(out) !== "try" && { stop: out }) };
+      sources.answered("author", now());
+
+      code = "skills_unread";
+      const after = await sameCopy();
+      if (!current()) return undefined;
+      if ("end" in after) return after;
+      const versions = (await allVersions(skills, row.teamId, made.skillId)).map((v) => v.content);
+      if (!current()) return undefined;
+      const answer = readMoveAnswer(out.text, input, { present: after.head.content, versions });
+      if ("fault" in answer) {
+        if (answer.fault === "skill_changed") return { end: answer.fault };
+        return { end: answer.fault === "unparseable" ? "move_failed unparseable" : `move_refused ${answer.fault}` };
+      }
+      return answer.result === "none" ? { end: "no_common_cause" } : { move: answer, baseVersion: after.head.version };
+    } catch (e) {
+      if (!current()) return undefined;
+      deps.log.warn(`skill-author: the second look failed team=${row.teamId} session=${row.sessionId}: ${failureReason(e)}`);
+      return { end: `move_failed ${code}` };
+    }
+  }
+
+  /** Stores where the second look ended. A fault of these writes counts one try, as each fault of the database. */
+  async function endMove(rows: ImproveStore, sources: SkillSuggestionStore, row: ImproveRow, runtime: JudgeRuntime, skills: TeamSkills, skillId: string, seen: number[], looked: Looked, current: () => boolean): Promise<void> {
+    if ("end" in looked) {
+      const { stop } = looked;
+      if (!stop) return rows.endSeen(row.id, looked.end, seen, now());
+      // One transaction: a row that ends without the stop would let the next row pay inside the waiting time.
+      return rows.together(() => {
+        rows.endSeen(row.id, looked.end, seen, now());
+        sources.stopProvider("author", "skill_author", stopReason(stop), now(), now() + pause(stop.waitMs), false, runtime.model);
+      });
+    }
+    const { move } = looked;
+    // Before the suggestion: after a stop of Core the row still says what the answer named.
+    rows.answered(row.id, { seen, named: move.uses }, now(), move.kind);
+    let proposalId: string;
+    try {
+      ({ proposal_id: proposalId } = await skills.core.suggestForSyncedCopy({
+        skill_id: skillId, team_id: row.teamId, base_version: looked.baseVersion, content: move.content, reason: move.reason, kind: move.kind,
+      }));
+    } catch (e) {
+      // After a stop the row stays as it is: the next start finds a suggestion that was stored and links it.
+      if (!current()) return;
+      const stale = (e as { code?: string }).code === "SKILL_VERSION_STALE";
+      if (!stale) deps.log.warn(`skill-author: a move cannot be stored team=${row.teamId}: ${failureReason(e)}`);
+      return rows.end(row.id, stale ? "skill_changed" : "move_failed error");
+    }
+    rows.end(row.id, "", { kind: move.kind, proposalId });
   }
 
   async function improve(rows: ImproveStore, sources: SkillSuggestionStore, row: ImproveRow, runtime: JudgeRuntime, current: () => boolean, call: { claimed: boolean }): Promise<void> {
@@ -355,39 +528,23 @@ export function improveSkill(deps: SkillImproveDeps): (row: ImproveRow, runtime:
     if ("fault" in readSyncedChange(made.head.content, made.head.content)) return rows.drop(row.id, "broken_file");
     if (!input.uses.length) return rows.drop(row.id, "input_too_long");
 
-    const { source, model, level } = runtime;
-    const by = { sourceName: source.source_name, model, promptVersion: IMPROVE_PROMPT.version, skillId: made.skillId, version: made.head.version, stamp: made.stamp };
+    const by = { sourceName: runtime.source.source_name, model: runtime.model, promptVersion: IMPROVE_PROMPT.version, skillId: made.skillId, version: made.head.version, stamp: made.stamp };
     // Another call of the skill runs or has answered: the row is prepared again later, and then sees what it saw.
     if (!rows.claim(row.id, by, now())) return wait("skill_busy");
     call.claimed = true;
-    const system = readFileSync(IMPROVE_PROMPT.file, "utf8");
-    const started = now();
-    let out: SourceAnswer | SourceCallError;
-    try {
-      out = await callSource({ source, model, level, system, user: input.user, maxOutputTokens: MAX_OUTPUT_TOKENS }, deps.fetch);
-    } catch (e) {
-      if (!(e instanceof SourceCallError)) throw e;
-      out = e;
-    }
-    if (!(out instanceof SourceCallError)) {
-      const { sessionOf, good } = made;
-      // Every session whose text the call holds, so that its deletion reaches the record.
-      const sent = [...input.uses.map((u) => u.id), ...good];
-      deps.keep?.({
-        createdAtMs: started, durationMs: now() - started, stage: "skill_author", model, teamId: row.teamId, userId: row.userId,
-        system, prompt: input.user, answer: out.text, maxOutputTokens: MAX_OUTPUT_TOKENS, thinking: level,
-        tokensIn: out.tokens.in, tokensOut: out.tokens.out, tokensThinking: out.tokens.thinking,
-        sessions: [...new Set(sent.map((id) => sessionOf.get(id)!))].map((sessionId) => ({ userId: row.userId, sessionId })),
-      });
-    }
-    // A cut answer is a fault with counts: it is paid for.
-    const counts = Object.entries(out.tokens ?? {}).map(([name, count]) => ` tokens_${name}=${count}`).join("");
-    deps.log.info(`skill-author: call model=${model} ms=${now() - started}${counts}${out instanceof SourceCallError ? ` fault=${out.kind}` : ""}`);
+    const out = await ask(row, runtime, made, IMPROVE_PROMPT.file, input);
     // After a stop nothing is written: the next start counts the call as one try.
     if (!current()) return;
     if (out instanceof SourceCallError) return fault(rows, sources, row, runtime, out);
     sources.answered("author", now());
     const seen = input.uses.map((u) => u.id);
+    // "No change" reads the same on any text. Only after it a second call can follow, and until its end the row is not written.
+    const first = readImproveAnswer(out.text, input, { present: made.head.content, versions: [] });
+    if (!("fault" in first) && first.result === "none" && !first.kind) {
+      const looked = await lookForMove(sources, row, runtime, made, input.uses, skills, current);
+      if (looked && current()) await endMove(rows, sources, row, runtime, skills, made.skillId, seen, looked, current);
+      return;
+    }
     rows.answered(row.id, { seen, named: [] }, now());
 
     // Again, directly before the suggestion: the copy and its suggestions can have changed during the call.
@@ -399,7 +556,7 @@ export function improveSkill(deps: SkillImproveDeps): (row: ImproveRow, runtime:
     if ("fault" in answer) return answer.fault === "unparseable" ? void rows.tried(row, answer.fault, now()) : rows.end(row.id, answer.fault);
     if (answer.result === "none") return rows.end(row.id, "no_common_cause", { kind: answer.kind });
     // Before the suggestion: after a stop of Core the row still says what the answer named.
-    rows.answered(row.id, { seen, named: answer.uses }, now());
+    rows.answered(row.id, { seen, named: answer.uses }, now(), answer.kind);
     let proposalId: string;
     try {
       ({ proposal_id: proposalId } = await skills.core.suggestForSyncedCopy({

@@ -1,17 +1,20 @@
 /** The step that writes a suggestion for a private synced copy: which row calls, what the call sees, and what becomes of its answer. */
 
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { createSkillHarness, skillMd } from "../core/skill/__contract__/skill-core-harness.js";
 import { teamCatalogContentHash } from "../core/skill/team-catalog.js";
 import type { ModelCallRecord } from "../core/report/llm-call-types.js";
 import { skillTextSha } from "../device-capture/skill-loads.js";
 import type { StoredSkillLoad, TurnRecord } from "../device-capture/store.js";
+import type { TimelineItem } from "../device-capture/timeline.js";
 import { cleanups } from "../skill-suggestions/run-test-support.js";
 import { SkillSuggestionStore } from "../skill-suggestions/store.js";
 import { batch, claudeCall, mark, OTHER_USER, T0, USER, userText } from "../skill-suggestions/test-support.js";
 import { createGroupTable, GroupStore } from "./group-store.js";
 import { knownProblems, judgedUses } from "./group-uses.js";
 import { ImproveStore, type ImproveRow } from "./improve-store.js";
+import { IMPROVE_PROMPT, MOVE_PROMPT } from "./improve.js";
 import { improveSkill, startSkillImprove, type SkillImproveDeps } from "./improve-skill.js";
 import { FAULTY_VERSION, GUESSING_VERSION, JudgeStore, storeUses } from "./store.js";
 import { failed, fakeSource, judged, noNetwork, oneName, reply, RUNTIME, skillFile, timedOut, type Answering } from "./test-support.js";
@@ -47,7 +50,7 @@ interface Use {
   folder?: string;
 }
 
-async function authoring(o: { name?: string; body?: string; content?: string; mode?: "chat" | "code"; keptVersions?: number } = {}) {
+async function authoring(o: { name?: string; body?: string; content?: string; mode?: "chat" | "code"; keptVersions?: number; files?: Record<string, string> } = {}) {
   const h = judged();
   createGroupTable(h.store.connection());
   /** The skills that a read counted as used. */
@@ -59,12 +62,13 @@ async function authoring(o: { name?: string; body?: string; content?: string; mo
   source.answering = (r) => reply(r, r.test ? "OK" : change(named(r.user)));
 
   /** Sends the folder of one person, as the sync route does; gives the id of the copy. */
-  const send = async (body: string, who = "user-a", notes = "notes") => {
+  const send = async (body: string, who = "user-a", notes = "notes", others = o.files ?? {}) => {
     const content = o.content ?? skillMd(o.name ?? NAME, body);
+    const sent = [{ path: "SKILL.md", content }, { path: "notes.txt", content: notes }, ...Object.entries(others).map(([path, text]) => ({ path, content: text }))];
     const made = await skills.core.receiveSyncedSkill({
       user_id: who, team_id: TEAM, machine_id: `machine-${who}`, harness: "claude", root_kind: "claude_user", relative_path: `${NAME}/SKILL.md`,
-      folder_hash: teamCatalogContentHash([{ path: "SKILL.md", bytes: Buffer.from(content), is_executable: false }, { path: "notes.txt", bytes: Buffer.from(notes), is_executable: false }]),
-      files: [{ path: "SKILL.md", content, encoding: "utf-8" }, { path: "notes.txt", content: notes, encoding: "utf-8" }],
+      folder_hash: teamCatalogContentHash(sent.map((f) => ({ path: f.path, bytes: Buffer.from(f.content), is_executable: false }))),
+      files: sent.map((f) => ({ ...f, encoding: "utf-8" as const })),
     }, { ownerOf: async () => who, listOf: async () => [] });
     return made.skill_id!;
   };
@@ -121,7 +125,7 @@ async function authoring(o: { name?: string; body?: string; content?: string; mo
     const n = ++turns;
     const agent = `ag${u.session ?? n}`;
     const who = u.who ?? USER;
-    const seq = n * 100;
+    const seq = 1;
     const stream = `s${n}`;
     const question = u.question ?? `write the notes ${"abcdefghijklmnopqrstuvwxyz"[n % 26]!.repeat(4 + Math.floor(n / 26))}`;
     const first = userText(question);
@@ -565,6 +569,738 @@ describe("the input", () => {
     await big.pass();
     expect(big.calls()).toHaveLength(0);
     expect(big.rows()[0]).toMatchObject({ status: "done", reason: "input_too_long" });
+  });
+});
+
+const FILE = "references/steps.md";
+const NAMING = `the agent did not open ${FILE}`;
+
+/** The second call is the only one whose uses say whether a file was opened. */
+const isSecond = (r: { user: string }) => /^(Opened|Not opened|Not known): /m.test(r.user);
+const move = (uses = ["U1", "U2", "U3"], over: object = {}) =>
+  JSON.stringify({ result: "change", file: FILE, reason: "Chuyển bước kiểm tra.", uses, edits: [{ old: "2. Run the tests.", new: "2. Run `make check`." }], ...over });
+
+function twice(a: Authoring, second: Answering = (r) => reply(r, move(named(r.user))), first: Answering = (r) => reply(r, none)) {
+  a.source.answering = (r) => (r.test ? reply(r, "OK") : isSecond(r) ? second(r) : first(r));
+}
+
+/** One line of 50 characters or more, so that a read of the file could be seen. */
+const TEXT = "Before the release, run `make check` and read the whole of what it says.";
+
+async function look(text = TEXT, second?: Answering, first?: Answering) {
+  const a = await authoring({ files: { [FILE]: text, "references/other.md": "other" } });
+  twice(a, second, first);
+  return a;
+}
+const three = (a: Authoring) => a.sessions(3, { problem: NAMING, group: 1 });
+const outcome = (a: Authoring) => a.rows().find((r) => r.uses !== null)!;
+const uses = (row: Row) => JSON.parse(row.uses as string) as { seen: number[]; named: number[] };
+const spyOnRead = (a: Authoring) => {
+  const spy = vi.spyOn(a.skills.core, "readFile");
+  cleanups.push(() => spy.mockRestore());
+  return spy;
+};
+function beforeTheRead(a: Authoring, first: () => Promise<unknown>) {
+  const read = a.skills.core.readFile.bind(a.skills.core);
+  spyOnRead(a).mockImplementationOnce(async (input) => {
+    await first();
+    return read(input);
+  });
+}
+const suggestByHand = async (a: Authoring) =>
+  a.skills.core.suggestForSyncedCopy({ skill_id: a.copy, team_id: TEAM, base_version: 1, content: (await a.head()).content.replace("tests", "checks"), reason: "Khác.", kind: "unclear_text" });
+
+describe("when the second call runs", () => {
+  it("sends the first call as without the second look, then the file and the new lines with its own prompt", async () => {
+    const a = await look();
+    await three(a);
+    const [first, second] = a.calls();
+    expect(a.calls()).toHaveLength(2);
+    expect(first!.user).not.toMatch(/<file|^(Goal reached|Session|Opened|Not opened|Not known):/m);
+    expect(JSON.stringify(first!.body)).not.toContain("for the second time");
+    expect(JSON.stringify(second!.body)).toContain("for the second time");
+    expect(second!.user).toContain(`<file path="${FILE}">\n${TEXT}\n</file>`);
+    expect(second!.user).not.toContain('references/other.md">');
+    expect(second!.user.match(/^Not opened: references\/steps\.md$/gm)).toHaveLength(3);
+  });
+
+  it("reads the file without a notice of an access, of the version of the first call", async () => {
+    const a = await look();
+    const read = spyOnRead(a);
+    a.accessed.length = 0;
+    await three(a);
+    expect(read.mock.calls.map(([input]) => input.version)).toEqual([1]);
+    expect(a.accessed).toEqual([]);
+    await a.skills.core.readFile({ skill_id: a.copy, team_id: TEAM, path: FILE });
+    expect(a.accessed).toEqual([a.copy]);
+  });
+
+  it("sends the present text of the named file, also when it changed after the uses", async () => {
+    const a = await look();
+    for (let i = 0; i < 3; i++) await a.use({ problem: NAMING, group: 1 });
+    await a.send(BODY, "user-a", "notes", { [FILE]: TEXT.replace("check", "verify") });
+    await a.pass();
+    expect(a.calls()[1]!.user).toContain(`<file path="${FILE}">\n${TEXT.replace("check", "verify")}\n</file>`);
+  });
+
+  it.each([
+    ["a change", () => change(), ""],
+    ["a fault", () => change(["U1", "U2", "U9"]), "missing_use"],
+    ["\"outside the skill\"", () => JSON.stringify({ result: "none", kind: "outside_skill", reason: "Thiếu công cụ." }), "no_common_cause"],
+  ])("is not made after %s of the first call, and no file is read", async (_, answer, reason) => {
+    const a = await look(undefined, undefined, (r) => reply(r, answer()));
+    const read = spyOnRead(a);
+    await three(a);
+    expect(a.calls()).toHaveLength(1);
+    expect(a.rows()[0]).toMatchObject({ status: "done", reason });
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("is not made after a change of the structure of the first call, which cannot be read", async () => {
+    const a = await look(undefined, undefined, (r) => reply(r, change(undefined, { kind: "structure" })));
+    const read = spyOnRead(a);
+    await three(a);
+    expect(a.calls()).toHaveLength(1);
+    expect(a.rows()[0]).toMatchObject({ status: "waiting", reason: "unparseable", tries: 1 });
+    expect(uses(a.rows()[0]!).seen).toHaveLength(3);
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("is made after \"none\" with an unknown kind", async () => {
+    const a = await look(undefined, undefined, (r) => reply(r, JSON.stringify({ result: "none", kind: "other", reason: "Không." })));
+    await three(a);
+    expect(a.calls()).toHaveLength(2);
+  });
+
+  it.each([
+    ["no named file", TEXT, (a: Authoring) => a.sessions(3)],
+    ["a file that is too large", "y ".repeat(25_000), three],
+    ["one correction alone", TEXT, (a: Authoring) => a.sessions(1, { problem: NAMING, corrected: true })],
+  ])("is not made with %s", async (_, text, run) => {
+    const a = await look(text);
+    await run(a);
+    expect(a.calls()).toHaveLength(1);
+    expect(a.rows()[0]).toMatchObject({ status: "done", reason: "no_common_cause" });
+    expect(uses(a.rows()[0]!)).toMatchObject({ named: [] });
+    expect(uses(a.rows()[0]!).seen.length).toBeGreaterThan(0);
+  });
+
+  it.each([
+    [["yes", "no", "unknown"]],
+    [[null, "yes", "no"]],
+  ])("sends the goal of each bad and good use as it is stored: %j", async (values) => {
+    const a = await look();
+    const goal = (id: number, value: string | null) => a.db().prepare("UPDATE skill_use_judgements SET goal = ? WHERE id = ?").run(value, id);
+    for (const value of values) goal(await a.use({ follow: "full" }), value);
+    for (const value of values) goal(await a.use({ problem: NAMING, group: 1 }), value);
+    await a.pass();
+    const { user } = a.calls()[1]!;
+    const expected = [...values].reverse().map((v) => (v === "yes" || v === "no" ? `Goal reached: ${v}` : undefined));
+    const blocks = user.slice(user.indexOf("U1:"), user.indexOf("\nGood uses:")).trim().split("\n\n");
+    expect(blocks.map((b) => /^Goal reached: .*$/m.exec(b)?.[0])).toEqual(expected);
+    const good = user.slice(user.indexOf("Good uses:")).split("\n").slice(1);
+    expect(good.map((line) => /Goal reached: \w+/.exec(line)?.[0])).toEqual(expected);
+  });
+});
+
+describe("the end of a second look", () => {
+  it("writes a suggestion of the structure that changes `SKILL.md` only", async () => {
+    const a = await look();
+    await three(a);
+    expect(await a.proposals()).toMatchObject([{ status: "pending", base_version: 1, change_reason: "Chuyển bước kiểm tra.", change_summary: ["structure"] }]);
+    expect((await a.proposals())[0]!.proposed_content).toContain("2. Run `make check`.");
+    expect(a.rows()[0]).toMatchObject({ status: "done", reason: "", kind: "structure", asked_at: null });
+    expect(uses(a.rows()[0]!).named).toHaveLength(3);
+    const head = await a.head();
+    expect(head.version).toBe(1);
+    expect(head.manifest.map((m) => m.path).sort()).toEqual(["notes.txt", "references/other.md", FILE]);
+  });
+
+  it.each([
+    ["answers \"none\"", () => none, "no_common_cause"],
+    ["names uses of 2 sessions", () => move(["U1", "U2"]), "move_refused too_few_sessions"],
+    ["names a missing use", () => move(["U1", "U2", "U9"]), "move_refused missing_use"],
+    ["does not fit the text", () => move(undefined, { edits: [{ old: "`make deploy`", new: "x" }] }), "move_refused change_does_not_fit"],
+    ["cannot be read", () => "I cannot.", "move_failed unparseable"],
+  ])("ends the row when it %s, and the same uses start no new call", async (_, answer, reason) => {
+    const a = await look(undefined, (r) => reply(r, answer()));
+    await three(a);
+    expect(a.rows()[0]).toMatchObject({ status: "done", reason, tries: 0, proposal_id: null, asked_at: null });
+    expect(uses(a.rows()[0]!)).toMatchObject({ named: [] });
+    expect(uses(a.rows()[0]!).seen).toHaveLength(3);
+    for (let i = 0; i < 3; i++) await a.pass();
+    await a.sessions(1, { problem: NAMING, group: 1 });
+    expect(a.calls()).toHaveLength(2);
+    expect(await a.proposals()).toEqual([]);
+  });
+
+  it.each([["before", 1], ["during", 2]] as const)("stores skill_changed when the version changes %s the second call", async (when, calls) => {
+    const change = (a: Authoring) => a.send(BODY, "user-a", "notes", { [FILE]: "Changed." });
+    const a = await look();
+    if (when === "before") beforeTheRead(a, () => change(a));
+    else twice(a, async (r) => {
+      await change(a);
+      return reply(r, move());
+    });
+    await three(a);
+    expect(a.calls()).toHaveLength(calls);
+    expect(a.rows()[0]).toMatchObject({ status: "done", reason: "skill_changed" });
+    expect(await a.proposals()).toEqual([]);
+  });
+
+  it.each([
+    ["a suggestion is opened", (a: Authoring) => suggestByHand(a), "open_suggestion"],
+    ["the copy is shared", async (a: Authoring) => a.config.assets.set(a.copy, { owner_user_id: "user-a", visibility: "team" }), "not_covered"],
+  ])("makes no second call when %s before it", async (_, happen, reason) => {
+    for (const late of [false, true]) {
+      const a = await look();
+      if (late) beforeTheRead(a, () => happen(a));
+      else twice(a, undefined, async (r) => {
+        await happen(a);
+        return reply(r, none);
+      });
+      await three(a);
+      expect(a.calls()).toHaveLength(1);
+      expect(a.rows()[0]).toMatchObject({ status: "done", reason });
+      expect(uses(a.rows()[0]!).seen).toHaveLength(3);
+    }
+  });
+
+  it.each([
+    ["the switch is off", (a: Authoring) => { a.deps.team = async () => ({ on: false, wasOn: () => true }); }, "move_failed team_off"],
+    ["the switch cannot be read", (a: Authoring) => { a.deps.team = async () => { throw new Error("no metadata"); }; }, "move_failed team_switch_unread"],
+    ["a file cannot be read", (a: Authoring) => { spyOnRead(a).mockRejectedValue(new Error("no storage")); }, "move_failed skills_unread"],
+    ["the search fails", (a: Authoring) => { vi.spyOn(a.store, "itemsOf").mockImplementation(() => { throw new Error("no items"); }); }, "move_failed error"],
+  ])("makes no second call when %s", async (_, set, reason) => {
+    const a = await look(undefined, undefined, (r) => {
+      set(a);
+      return reply(r, none);
+    });
+    await three(a);
+    expect(a.calls()).toHaveLength(1);
+    expect(a.rows()[0]).toMatchObject({ status: "done", reason, tries: 0 });
+    for (let i = 0; i < 3; i++) await a.pass();
+    expect(a.calls()).toHaveLength(1);
+  });
+
+  it.each([
+    ["a limit", () => failed(429), "move_failed rate_limit", true],
+    ["an outage", () => timedOut(), "move_failed timeout", true],
+    ["a wrong answer", () => failed(400), "move_failed bad_request", false],
+  ])("ends the row after %s, with the code and no message", async (_, fault, reason, stopped) => {
+    const a = await look(undefined, fault);
+    await three(a);
+    expect(a.rows()[0]).toMatchObject({ status: "done", reason, tries: 0, asked_at: null });
+    expect(!!new SkillSuggestionStore(a.db()).stopOf("author")).toBe(stopped);
+    for (let i = 0; i < 3; i++) await a.pass(24 * 60 * 60_000);
+    expect(a.calls()).toHaveLength(2);
+    await three(a);
+    await a.pass(24 * 60 * 60_000);
+    expect(a.calls()).toHaveLength(4);
+  });
+
+  it("stores move_failed error when the suggestion cannot be written", async () => {
+    const a = await look();
+    const spy = vi.spyOn(a.skills.core, "suggestForSyncedCopy").mockRejectedValue(new Error("disk full"));
+    cleanups.push(() => spy.mockRestore());
+    await three(a);
+    expect(a.rows()[0]).toMatchObject({ status: "done", reason: "move_failed error", tries: 0, proposal_id: null });
+  });
+
+  it("links the move that a stop of Core left without its row, and pays no further call", async () => {
+    const a = await look();
+    const make = a.skills.core.suggestForSyncedCopy.bind(a.skills.core);
+    const spy = vi.spyOn(a.skills.core, "suggestForSyncedCopy").mockImplementationOnce(async (input) => {
+      await make(input);
+      a.worker.stop();
+      throw new Error("stopped");
+    });
+    cleanups.push(() => spy.mockRestore());
+    await three(a);
+    expect(a.rows()[0]).toMatchObject({ status: "waiting", proposal_id: null });
+
+    const restarted = a.start();
+    expect(a.rows()[0]).toMatchObject({ tries: 1, reason: "core_stopped" });
+    a.clock.now += 60 * 60_000;
+    await restarted.runDue();
+    const [waiting] = await a.proposals();
+    expect(a.calls()).toHaveLength(2);
+    expect(a.rows()[0]).toMatchObject({ status: "done", reason: "", kind: "structure", proposal_id: waiting!.proposal_id });
+  });
+
+  it.each(["after the first call", "during the second call"])("writes nothing when Core stops %s, and the next start counts one try", async (when) => {
+    const a = await look();
+    const stop = (r: Parameters<Answering>[0], text: string) => {
+      a.worker.stop();
+      return reply(r, text);
+    };
+    if (when === "after the first call") twice(a, undefined, (r) => stop(r, none));
+    else twice(a, (r) => stop(r, move()));
+    await three(a);
+    expect(a.rows()[0]).toMatchObject({ status: "waiting", uses: null });
+    a.start();
+    expect(a.rows()[0]).toMatchObject({ status: "waiting", tries: 1, reason: "core_stopped", uses: null });
+  });
+
+  it.each(["got no answer", "got an answer that could not be read"])("takes back only a suggestion of its own, for a row that %s before", async (first) => {
+    const a = await look();
+    a.source.answering = (r) => (r.test ? reply(r, "OK") : first === "got no answer" ? failed(400) : reply(r, "I cannot."));
+    await three(a);
+    const id = a.rows()[0]!.judgement_id as number;
+    const make = a.skills.core.suggestForSyncedCopy.bind(a.skills.core);
+    const spy = vi.spyOn(a.skills.core, "suggestForSyncedCopy").mockImplementationOnce(async (input) => {
+      await make(input);
+      a.worker.stop();
+      throw new Error("stopped");
+    });
+    cleanups.push(() => spy.mockRestore());
+    a.source.answering = (r) => reply(r, r.test ? "OK" : change(named(r.user)));
+    for (let i = 0; i < 3; i++) await a.use({ problem: TESTS });
+    // Only the rows of the other problem are due, so that one of them makes the suggestion.
+    a.db().prepare("UPDATE skill_improvements SET next_at = ? WHERE judgement_id <= 3").run(Number.MAX_SAFE_INTEGER);
+    await a.pass(0);
+    const restarted = a.start();
+    a.db().prepare("UPDATE skill_improvements SET next_at = 0 WHERE judgement_id = ?").run(id);
+    a.clock.now += 60 * 60_000;
+    await restarted.runDue();
+    const [waiting] = await a.proposals();
+    expect(a.rows()[0]).toMatchObject({ judgement_id: id, status: "done", reason: "open_suggestion", proposal_id: null });
+    expect(a.rows().filter((r) => r.proposal_id === waiting!.proposal_id)).toHaveLength(1);
+  });
+
+  it.each(["before", "after"])("keeps the row and the stop of the source together when Core stops %s they are written", async (when) => {
+    const a = await look(undefined, () => failed(429));
+    const together = ImproveStore.prototype.together;
+    const spy = vi.spyOn(ImproveStore.prototype, "together").mockImplementationOnce(function (this: ImproveStore, write) {
+      if (when === "after") together.call(this, write);
+      a.worker.stop();
+      if (when === "before") throw new Error("stopped");
+    });
+    cleanups.push(() => spy.mockRestore());
+    // The correction puts this problem first; the rows of the other one stay due.
+    for (let i = 0; i < 3; i++) await a.use({ problem: NAMING, group: 1, corrected: i === 0 });
+    for (let i = 0; i < 3; i++) await a.use({ problem: TESTS });
+    await a.pass();
+    const restarted = a.start();
+    const stops = () => new SkillSuggestionStore(a.db()).stopOf("author");
+    if (when === "before") {
+      expect(stops()).toBeUndefined();
+      expect(a.rows()[0]).toMatchObject({ status: "waiting", tries: 1, reason: "core_stopped", uses: null });
+      twice(a);
+      a.clock.now += 60 * 60_000;
+      await restarted.runDue();
+      expect(a.calls().filter(isSecond)).toHaveLength(2);
+      return;
+    }
+    expect(a.rows()[0]).toMatchObject({ status: "done", reason: "move_failed rate_limit" });
+    expect(stops()).toBeDefined();
+    await restarted.runDue();
+    expect(a.calls()).toHaveLength(2);
+    a.source.answering = (r) => reply(r, r.test ? "OK" : none);
+    a.clock.now += 24 * 60 * 60_000;
+    await restarted.runDue();
+    expect(a.calls().length).toBeGreaterThan(2);
+    expect(a.rows()[0]).toMatchObject({ reason: "move_failed rate_limit" });
+  });
+
+  it("does not end the row when the stop of the source cannot be written, and counts one try", async () => {
+    const a = await look(undefined, () => failed(429));
+    const spy = vi.spyOn(SkillSuggestionStore.prototype, "stopProvider").mockImplementation(() => {
+      throw new Error("disk full");
+    });
+    cleanups.push(() => spy.mockRestore());
+    await three(a);
+    expect(a.rows()[0]).toMatchObject({ status: "waiting", tries: 1, uses: null });
+  });
+
+  it("ends the row for its own problem when a correction comes during the second call", async () => {
+    const a = await look();
+    twice(a, async (r) => {
+      await a.use({ corrected: true, follow: "full" });
+      return reply(r, none);
+    });
+    await three(a);
+    expect(a.rows()[0]).toMatchObject({ status: "done", reason: "no_common_cause" });
+    twice(a);
+    await a.pass();
+    expect(a.calls()).toHaveLength(3);
+    expect(a.calls()[2]!.user).toContain("Correction by the user:");
+  });
+
+  it("holds another row of the copy during both calls, which then sees what this row saw", async () => {
+    const a = await look();
+    const busy: unknown[] = [];
+    const meanwhile = async () => {
+      for (let i = 0; i < 3; i++) await a.use({ problem: TESTS });
+      new ImproveStore(a.db()).takeOver(a.clock.now);
+      await a.beside().runDue();
+      busy.push(a.rows().filter((r) => r.reason === "skill_busy").length);
+    };
+    twice(a, async (r) => {
+      await meanwhile();
+      return reply(r, none);
+    }, async (r) => {
+      await meanwhile();
+      return reply(r, none);
+    });
+    for (let i = 0; i < 3; i++) await a.use({ problem: NAMING, group: 1 });
+    await a.pass();
+    expect(busy).toHaveLength(2);
+    expect(Math.min(...(busy as number[]))).toBeGreaterThan(0);
+  });
+
+  it("keeps a record of each call with its own prompt and input", async () => {
+    const a = await look();
+    await three(a);
+    expect(a.kept.map((k) => k.prompt)).toEqual(a.calls().map((c) => c.user));
+    expect(a.kept.map((k) => k.system)).toEqual([IMPROVE_PROMPT.file, MOVE_PROMPT].map((url) => readFileSync(url, "utf8")));
+    expect(a.kept.map((k) => k.sessions.length)).toEqual([3, 3]);
+    expect(a.logs.filter((l) => l.startsWith("skill-author: call"))).toHaveLength(2);
+  });
+
+  it("logs a fault of the source in the second call, with no record for it", async () => {
+    const a = await look(undefined, () => failed(400));
+    await three(a);
+    expect(a.kept).toHaveLength(1);
+    expect(a.logs.filter((l) => l.startsWith("skill-author: call"))).toHaveLength(2);
+    expect(a.logs.join("\n")).toContain("fault=bad_request");
+  });
+});
+
+describe("whether the session opened a named file", () => {
+  const LINE = "Before the release, run the check of the notes and read what it says.";
+  const NAMING = `the agent did not open ${FILE}`;
+
+  const item = (over: object) => ({ id: "x1", type: "tool_call", ts: 1, call_id: "x", name: "Read", args: { file_path: `/work/skills/notes/${FILE}` }, status: "ok", result: "1\tx", ...over }) as unknown as TimelineItem;
+  const read = item({});
+  const ls = item({ name: "Bash", args: { command: "ls" }, result: "SKILL.md" });
+
+  /** The newest of 4 sessions is the one under test: the other 3 did not open the file, so the second call is made. */
+  const TESTED = "sess-ag4";
+  const four = async (a: Authoring) => { for (let i = 0; i < 4; i++) await a.use({ problem: NAMING, group: 1 }); };
+  const stateOfTested = (a: Authoring) => {
+    const { user } = a.calls()[1]!;
+    return [.../^U1:\n[\s\S]*?(?=\n\nU2:)/m.exec(user)![0].matchAll(/^(Opened|Not opened|Not known): references\/steps\.md$/gm)].map((m) => m[1]);
+  };
+
+  async function states(o: { turn?: Partial<TurnRecord>; first?: boolean; items?: TimelineItem[]; now?: (turn: TurnRecord) => TurnRecord | null; late?: boolean; before?: (a: Authoring) => void } = {}) {
+    const a = await look(`# Steps\n${LINE}`, (r) => reply(r, none));
+    await four(a);
+    const turns = a.store.sessionTurns.bind(a.store);
+    const items = a.store.itemsOf.bind(a.store);
+    const key = a.store.turnOfKey.bind(a.store);
+    let searched = false;
+    const read: string[] = [];
+    const extra = (turn: TurnRecord): TurnRecord => ({ ...turn, turnId: "extra", ...o.turn });
+    if (o.turn !== undefined || o.items !== undefined || o.late) {
+      vi.spyOn(a.store, "sessionTurns").mockImplementation(async (...args) => {
+        const of = await turns(...args);
+        if (!of.length || args[1] !== TESTED || args[2] !== 0 || args[3] !== Number.MAX_SAFE_INTEGER) return of;
+        const again = searched;
+        searched = true;
+        const added = o.turn !== undefined || o.items !== undefined ? extra(of[0]!) : null;
+        const other = added && again && o.now ? o.now(added) : added;
+        const all = !other ? of : o.first ? [other, ...of] : [...of, other];
+        return again && o.late ? [...all, { ...of[0]!, turnId: "late" }] : all;
+      });
+      vi.spyOn(a.store, "turnOfKey").mockImplementation((turn) => (turn.turnId === "extra" ? turn : key(turn)));
+      vi.spyOn(a.store, "itemsOf").mockImplementation((turn) => {
+        read.push(turn.turnId);
+        return turn.turnId === "extra" ? (o.items ?? [ls]) : items(turn);
+      });
+    }
+    o.before?.(a);
+    await a.pass();
+    expect(a.calls()).toHaveLength(2);
+    return { states: stateOfTested(a), read };
+  }
+  const all = (state: string) => [state];
+
+  it("says Not opened when nothing shows a read", async () => {
+    expect((await states()).states).toEqual(all("Not opened"));
+  });
+
+  it("says Opened for a read in another turn of the session, before or after the use", async () => {
+    expect((await states({ first: true, items: [read] })).states).toEqual(all("Opened"));
+    expect((await states({ items: [read] })).states).toEqual(all("Opened"));
+  });
+
+  it.each([
+    ["a turn that is not recorded", { turn: { recorded: false } }],
+    ["a turn that a late reply opened again", { turn: { l0Done: false } }],
+    ["a turn with no items", { items: [] }],
+    ["a pending call", { items: [item({ name: "Bash", args: {}, status: "pending", result: undefined })] }],
+    ["an unreadable item", { items: [ls, { id: "e", type: "error", ts: 1, status: "unreadable", text: "" } as TimelineItem] }],
+    ["a skipped row with no gap record", { items: [ls, { id: "gap.skipped.9", type: "error", ts: 1, status: "gap_missing", text: "" } as TimelineItem] }],
+    ["a turn whose revision changes during the search", { turn: {}, now: (t: TurnRecord) => ({ ...t, rev: t.rev + 1 }) }],
+    ["a turn that goes during the search", { turn: {}, now: () => null }],
+    ["a turn that stops being recorded during the search", { turn: {}, now: (t: TurnRecord) => ({ ...t, recorded: false }) }],
+    ["a turn that opens again during the search", { turn: {}, now: (t: TurnRecord) => ({ ...t, l0Done: false }) }],
+    ["a turn that arrived during the search", { late: true }],
+  ])("says Not known for a session with %s", async (_, o) => {
+    expect((await states(o)).states).toEqual(all("Not known"));
+  });
+
+  it.each([
+    ["of another team", { turn: { teamId: "team-2" } }],
+    ["without a team", { turn: { teamId: null } }],
+    ["before the start of the search", { turn: { endedAt: 1 } }],
+    ["of a time when the switch was off", { turn: { endedAt: 4_000_000_000_000 }, before: (a: Awaited<ReturnType<typeof authoring>>) => { a.team.wasOn = (time) => time !== 4_000_000_000_000; } }],
+  ])("says Not known for a turn %s, and never reads its items", async (_, o) => {
+    const of = await states({ ...o, items: [read] });
+    expect(of.states).toEqual(all("Not known"));
+    expect(of.read).not.toContain("extra");
+  });
+
+  async function searching(atItems: (a: Authoring, turn: TurnRecord) => void, atEnd: () => void = () => {}) {
+    const a = await look(`# Steps\n${LINE}`, (r) => reply(r, none));
+    await four(a);
+    const turns = a.store.sessionTurns.bind(a.store);
+    const items = a.store.itemsOf.bind(a.store);
+    let reads = 0;
+    let next = false;
+    vi.spyOn(a.store, "sessionTurns").mockImplementation(async (...args) => {
+      if (args[1] === TESTED && args[2] === 0 && args[3] === Number.MAX_SAFE_INTEGER) {
+        next = ++reads === 1;
+        if (reads === 2) atEnd();
+      }
+      return turns(...args);
+    });
+    vi.spyOn(a.store, "itemsOf").mockImplementation((turn) => {
+      if (next) atItems(a, turn as TurnRecord);
+      next = false;
+      return items(turn);
+    });
+    await a.pass();
+    return stateOfTested(a);
+  }
+
+  it("says Not known for a turn that moves to another team during the search", async () => {
+    expect(await searching((a, turn) => a.store.setTaskAndTeam(turn, null, "team-2"))).toEqual(all("Not known"));
+  });
+
+  it("does not read a turn that moves to another team while the search waits", async () => {
+    const a = await look(`# Steps\n${LINE}`, (r) => reply(r, none));
+    await four(a);
+    const turns = a.store.sessionTurns.bind(a.store);
+    const moved = new Set<string>();
+    const read: string[] = [];
+    vi.spyOn(a.store, "sessionTurns").mockImplementation(async (...args) => {
+      const of = await turns(...args);
+      if (args[1] === TESTED && args[2] === 0 && args[3] === Number.MAX_SAFE_INTEGER && !moved.has(of[0]!.turnId)) {
+        moved.add(of[0]!.turnId);
+        setImmediate(() => a.store.setTaskAndTeam(of[0]!, null, "team-2"));
+      }
+      return of;
+    });
+    const items = a.store.itemsOf.bind(a.store);
+    vi.spyOn(a.store, "itemsOf").mockImplementation((turn) => {
+      if (!moved.has(turn.turnId)) return items(turn);
+      read.push(turn.turnId);
+      return [item({})];
+    });
+    await a.pass();
+    expect(stateOfTested(a)).toEqual(all("Not known"));
+    expect(read).toEqual([]);
+  });
+
+  it("lets other work of the event loop run while a session is searched", async () => {
+    let count = 0;
+    let on = false;
+    const tick = () => {
+      if (!on) return;
+      count++;
+      setImmediate(tick);
+    };
+    await searching(
+      () => {
+        on = true;
+        setImmediate(tick);
+      },
+      () => {
+        on = false;
+      },
+    );
+    expect(count).toBeGreaterThan(0);
+  });
+
+  it("says Opened for a clear read beside a turn that may not be read", async () => {
+    const a = await states({ items: [read], turn: {} });
+    expect(a.states).toEqual(all("Opened"));
+  });
+
+  it("says Not known when no turn of a session is found", async () => {
+    const a = await look(LINE, (r) => reply(r, none));
+    await four(a);
+    const turns = a.store.sessionTurns.bind(a.store);
+    vi.spyOn(a.store, "sessionTurns").mockImplementation(async (user, session, from, to) => (session === TESTED && from === 0 && to === Number.MAX_SAFE_INTEGER ? [] : turns(user, session, from, to)));
+    await a.pass();
+    expect(stateOfTested(a)).toEqual(all("Not known"));
+  });
+
+  it("gives each use a line, also a use that does not name the file", async () => {
+    const a = await look(LINE, (r) => reply(r, none));
+    await a.use({ problem: NAMING, group: 1 });
+    await a.use({ problem: BUILD, group: 1 });
+    await a.use({ problem: BUILD, group: 1 });
+    await a.pass();
+    expect(a.calls()[1]!.user.match(/^Not opened: references\/steps\.md$/gm)).toHaveLength(3);
+  });
+});
+
+describe("the proof of the second look, and the row that owns a move", () => {
+  /**
+   * Session 3 is searched first, then session 2. From the step of the second look that `when` names, the turns of session 3
+   * read as if a late reply had opened them again.
+   */
+  function lateReply(a: Authoring, when: "during the search of the next session" | "while the last lists are compared" | "while the switch is read") {
+    let late = false;
+    let reads = 0;
+    const list = a.store.sessionTurns.bind(a.store);
+    const key = a.store.turnOfKey.bind(a.store);
+    const items = a.store.itemsOf.bind(a.store);
+    const team = a.deps.team;
+    const newer = (t: TurnRecord) => (late && t.sessionId === "sess-ag3" ? { ...t, rev: t.rev + 1 } : t);
+    vi.spyOn(a.store, "sessionTurns").mockImplementation(async (...args) => {
+      const whole = args[1] === "sess-ag2" && args[2] === 0 && args[3] === Number.MAX_SAFE_INTEGER;
+      if (when === "while the last lists are compared" && whole && ++reads === 2) late = true;
+      return (await list(...args)).map(newer);
+    });
+    vi.spyOn(a.store, "turnOfKey").mockImplementation((turn) => {
+      const now = key(turn);
+      return now && newer(now);
+    });
+    vi.spyOn(a.store, "itemsOf").mockImplementation((turn) => {
+      if (when === "during the search of the next session" && (turn as TurnRecord).sessionId === "sess-ag2") late = true;
+      return items(turn);
+    });
+    if (when === "while the switch is read") {
+      a.deps.team = async (teamId, userId) => {
+        late = true;
+        return team(teamId, userId);
+      };
+    }
+  }
+
+  it.each(["during the search of the next session", "while the last lists are compared", "while the switch is read"] as const)("takes no \"Not opened\" from a session that got a late reply %s", async (when) => {
+    const a = await look();
+    twice(a, undefined, (r) => {
+      lateReply(a, when);
+      return reply(r, none);
+    });
+    await three(a);
+    expect(a.calls()).toHaveLength(1);
+    expect(a.rows()[0]).toMatchObject({ status: "done", reason: "no_common_cause" });
+  });
+
+  it.each([["with", NAMING], ["without", BUILD]])("ends the row when the read after \"no change\" fails, %s a named file", async (_, problem) => {
+    const a = await look();
+    twice(a, undefined, (r) => {
+      vi.spyOn(a.skills.core, "listProposals").mockRejectedValueOnce(new Error("no storage"));
+      return reply(r, none);
+    });
+    await a.sessions(3, { problem, group: 1 });
+    expect(a.rows()[0]).toMatchObject({ status: "done", reason: "move_failed skills_unread", tries: 0 });
+    expect(uses(a.rows()[0]!).seen).toHaveLength(3);
+    for (let i = 0; i < 3; i++) await a.pass();
+    expect(a.calls()).toHaveLength(1);
+  });
+
+  it("does not search a session whose use is not in the input", async () => {
+    const a = await look();
+    const old = await a.use({ problem: NAMING, group: 1 });
+    for (let i = 0; i < 3; i++) await a.use({ problem: NAMING, group: 1 });
+    a.db().prepare("UPDATE skill_use_judgements SET note = ? WHERE id = ?").run("n ".repeat(30_000), old);
+    const list = a.store.sessionTurns.bind(a.store);
+    vi.spyOn(a.store, "sessionTurns").mockImplementation(async (...args) => {
+      if (args[1] === "sess-ag1" && args[2] === 0 && args[3] === Number.MAX_SAFE_INTEGER) throw new Error("searched");
+      return list(...args);
+    });
+    await a.pass();
+    expect(a.calls()).toHaveLength(2);
+  });
+
+  it("stores the id of a suggestion that the store confirmed, also after a stop", async () => {
+    const a = await look();
+    const make = a.skills.core.suggestForSyncedCopy.bind(a.skills.core);
+    const spy = vi.spyOn(a.skills.core, "suggestForSyncedCopy").mockImplementationOnce(async (input) => {
+      const made = await make(input);
+      a.worker.stop();
+      return made;
+    });
+    cleanups.push(() => spy.mockRestore());
+    await three(a);
+    const [waiting] = await a.proposals();
+    expect(a.rows()[0]).toMatchObject({ status: "done", kind: "structure", proposal_id: waiting!.proposal_id });
+  });
+
+  it("does not give a move to a row of the first call that stored its named uses", async () => {
+    const a = await look();
+    a.source.answering = (r) => reply(r, r.test ? "OK" : change(["U1"]));
+    const make = a.skills.core.suggestForSyncedCopy.bind(a.skills.core);
+    const spy = vi.spyOn(a.skills.core, "suggestForSyncedCopy")
+      .mockRejectedValueOnce(new Error("disk full"))
+      .mockImplementationOnce(async (input) => {
+        await make(input);
+        a.worker.stop();
+        throw new Error("stopped");
+      });
+    cleanups.push(() => spy.mockRestore());
+    await a.sessions(1, { corrected: true, follow: "full" });
+    const id = a.rows()[0]!.judgement_id as number;
+    expect(uses(a.rows()[0]!).named).toHaveLength(1);
+    const due = (at: number) => a.db().prepare("UPDATE skill_improvements SET next_at = ? WHERE judgement_id = ?").run(at, id);
+
+    twice(a);
+    for (let i = 0; i < 3; i++) await a.use({ problem: NAMING, group: 1 });
+    due(Number.MAX_SAFE_INTEGER);
+    await a.pass(0);
+    const restarted = a.start();
+    due(0);
+    a.clock.now += 60 * 60_000;
+    await restarted.runDue();
+
+    const [waiting] = await a.proposals();
+    expect(waiting!.change_summary).toEqual(["structure"]);
+    expect(a.rows()[0]).toMatchObject({ judgement_id: id, status: "done", reason: "open_suggestion", proposal_id: null });
+    expect(a.rows().filter((r) => r.proposal_id === waiting!.proposal_id)).toHaveLength(1);
+  });
+
+  it("makes no suggestion when the version changes while the switch is read", async () => {
+    const a = await look();
+    twice(a, undefined, (r) => {
+      const team = a.deps.team;
+      a.deps.team = async (teamId, userId) => {
+        await a.send(BODY, "user-a", "notes", { [FILE]: "Changed." });
+        return team(teamId, userId);
+      };
+      return reply(r, none);
+    });
+    await three(a);
+    expect(a.calls()).toHaveLength(2);
+    expect(a.rows()[0]).toMatchObject({ status: "done", reason: "skill_changed" });
+    expect(await a.proposals()).toEqual([]);
+  });
+});
+
+describe("a prompt of an earlier version", () => {
+  it("makes no call from the same uses after \"no change\" of an earlier prompt, also when a use is judged again", async () => {
+    const a = await authoring();
+    a.source.answering = (r) => reply(r, r.test ? "OK" : none);
+    await a.sessions(3);
+    a.db().prepare("UPDATE skill_improvements SET prompt_version = 'earlier'").run();
+    const [first] = a.db().prepare("SELECT * FROM skill_use_judgements ORDER BY id").all() as Row[];
+    a.db().prepare("UPDATE skill_use_judgements SET replaced_at = ? WHERE id = ?").run(a.clock.now, first!.id as number);
+    const columns = Object.keys(first!).filter((c) => c !== "id" && c !== "replaced_at");
+    a.db().prepare(`INSERT INTO skill_use_judgements (${columns.join(", ")}) SELECT ${columns.join(", ")} FROM skill_use_judgements WHERE id = ?`).run(first!.id as number);
+    const id = (a.db().prepare("SELECT MAX(id) AS id FROM skill_use_judgements").get() as { id: number }).id;
+    a.db().prepare("INSERT INTO skill_problem_links (judgement_id, group_id, status, next_at, at) VALUES (?, 1, 'grouped', 0, ?)").run(id, a.clock.now);
+    await a.sessions(2);
+    expect(a.calls()).toHaveLength(1);
+    await a.sessions(1);
+    expect(a.calls()).toHaveLength(2);
+    await a.sessions(1, { corrected: true, follow: "full" });
+    expect(a.calls()).toHaveLength(3);
   });
 });
 

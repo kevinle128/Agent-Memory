@@ -63,6 +63,7 @@ export interface UseDetail {
   sessionId: string;
   at: number;
   taskLabel: string;
+  goal: string | null;
   problemStep: string | null;
   problemText: string | null;
   note: string;
@@ -326,8 +327,8 @@ export class ImproveStore {
   }
 
   /** A call of this row got an answer: its uses are seen, whatever becomes of the row. */
-  answered(judgementId: number, uses: SeenUses, at: number): void {
-    this.db.prepare(`UPDATE ${TABLE} SET uses = ?, at = ? WHERE judgement_id = ?`).run(JSON.stringify(uses), at, judgementId);
+  answered(judgementId: number, uses: SeenUses, at: number, kind?: string): void {
+    this.db.prepare(`UPDATE ${TABLE} SET uses = ?, at = ?, kind = ? WHERE judgement_id = ?`).run(JSON.stringify(uses), at, kind ?? null, judgementId);
   }
 
   /** The row is done: no later pass takes it. */
@@ -337,9 +338,30 @@ export class ImproveStore {
       .run(reason, more.kind ?? null, more.proposalId ?? null, judgementId);
   }
 
-  /** The call of a row that got an answer: the version it was made on. */
-  callOf(judgementId: number): { version: number } | undefined {
-    return this.db.prepare(`SELECT version FROM ${TABLE} WHERE judgement_id = ? AND uses IS NOT NULL`).get(judgementId) as { version: number } | undefined;
+  /** `end` together with the uses that the call saw, in one statement, so that no stop of Core parts them. */
+  endSeen(judgementId: number, reason: string, seen: number[], at: number): void {
+    this.db
+      .prepare(`UPDATE ${TABLE} SET status = 'done', reason = ?, uses = ?, at = ?, kind = NULL, asked_at = NULL, fault_at = NULL WHERE ${WAITS}`)
+      .run(reason, JSON.stringify({ seen, named: [] } satisfies SeenUses), at, judgementId);
+  }
+
+  /** Runs writes that hold no `await` in one transaction: all of them are kept, or none. */
+  together(write: () => void): void {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      write();
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+  }
+
+  /** The call of a row whose stored answer names uses: only such a call can have made a suggestion. */
+  callOf(judgementId: number): { version: number; kind: string | null } | undefined {
+    const row = this.db.prepare(`SELECT version, kind, uses FROM ${TABLE} WHERE judgement_id = ? AND uses IS NOT NULL`)
+      .get(judgementId) as { version: number; kind: string | null; uses: string } | undefined;
+    return row && (JSON.parse(row.uses) as SeenUses).named.length ? row : undefined;
   }
 
   /** The calls of a skill that got an answer, those of one row left out. */
@@ -410,7 +432,7 @@ export class ImproveStore {
   details(ids: readonly number[]): UseDetail[] {
     if (!ids.length) return [];
     return this.db
-      .prepare(`SELECT j.id, j.session_id AS sessionId, j.judged_at AS at, COALESCE(t.label, '') AS taskLabel, j.problem_step AS problemStep,
+      .prepare(`SELECT j.id, j.session_id AS sessionId, j.judged_at AS at, COALESCE(t.label, '') AS taskLabel, j.goal, j.problem_step AS problemStep,
           j.problem_text AS problemText, COALESCE(j.note, '') AS note, j.correction, j.evidence
         FROM ${JUDGEMENTS} j LEFT JOIN skill_suggestion_tasks t ON t.task_id = j.task_id
         WHERE j.id IN (${marks(ids)}) AND j.replaced_at IS NULL`)

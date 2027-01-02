@@ -3,7 +3,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { IMPROVE_PROMPT, improveInput, readImproveAnswer, type BadUse, type ImproveFacts, type ImproveInput } from "./improve.js";
+import { IMPROVE_PROMPT, improveInput, movable, moveInput, namedFiles, readImproveAnswer, readMoveAnswer, type BadUse, type ImproveFacts, type ImproveInput, type MoveInput } from "./improve.js";
 
 const skill = (body = "1. Run `make build`.\n2. Run the tests.\n3. Run the tests again.", name = "build-notes") =>
   `---\nname: ${name}\ndescription: How to build the notes.\n---\n\n${body}\n`;
@@ -231,5 +231,301 @@ describe("a secret in a session and in the skill", () => {
 describe("the prompt of the call", () => {
   it("has the hash of its text as its version", () => {
     expect(IMPROVE_PROMPT.version).toBe(createHash("sha256").update(readFileSync(IMPROVE_PROMPT.file, "utf8")).digest("hex").slice(0, 12));
+  });
+});
+
+const FILE = "references/steps.md";
+
+function fullFacts(): ImproveFacts {
+  const skill = "---\nname: build-notes\ndescription: How to build the notes.\n---\n\n1. Run `make build`.\n2. Read `references/steps.md`.\n";
+    const long = "n ".repeat(8_000);
+    const states = { "references/steps.md": "Not opened" } as const;
+    const use = (n: number, over: Partial<BadUse> = {}) => bad(n, { goal: "no", states, note: long, items: [], ...over });
+    const facts = (room: number): ImproveFacts => ({
+      skill,
+      bad: [
+        use(1),
+        use(2, { session: "session-4" }),
+        use(3, { goal: "unknown", problem: "references/steps.md was not opened" }),
+        use(4, { goal: "yes", correction: "Use make all.", items: ["z".repeat(3) + " z".repeat(room), "one more item"] }),
+      ],
+      good: [{ taskLabel: "Good one", note: "ok", goal: "yes" }, { taskLabel: "Good two", note: "fine", goal: null }],
+      rejection: "Wrong command.",
+      files: [{ path: "references/steps.md", content: "Run `make check`." }],
+    });
+  return facts(7858);
+}
+
+describe("the input of the first call", () => {
+  it("is byte for byte the input without goals, session numbers, files and states", () => {
+    // Made with the code before the second look.
+    const expected = `<skill>
+---
+name: build-notes
+description: How to build the notes.
+---
+
+1. Run \`make build\`.
+2. Read \`references/steps.md\`.
+
+</skill>
+
+Bad uses, the newest first:
+U1:
+Task: Build the notes 4
+Broken step: 1. Run \`make build\`.
+Problem: The command does not exist.
+Note: ${"n ".repeat(7999)}n
+Correction by the user: Use make all.
+Item: zzz${" z".repeat(7858)}
+(1 item left out)
+
+U2:
+Task: Build the notes 3
+Broken step: 1. Run \`make build\`.
+Problem: references/steps.md was not opened
+Note: ${"n ".repeat(7999)}n
+
+Good uses:
+- Task: Good one. Note: ok
+- Task: Good two. Note: fine
+
+Reason of the rejection of the earlier suggestion: Wrong command.`;
+    const made = improveInput(fullFacts()) as ImproveInput;
+    expect(expected).toHaveLength(48297);
+    expect(made.user).toBe(expected);
+    expect(made.uses.map((u) => u.id)).toEqual([4, 3]);
+    expect(IMPROVE_PROMPT.version).toBe("5ca2add10e14");
+  });
+
+  it("cannot read a change of the structure, and takes \"none\" with an unknown kind", () => {
+    expect(read(change({ kind: "structure" }))).toEqual({ fault: "unparseable" });
+    expect(read(JSON.stringify({ result: "none", kind: "structure", reason: "Không có." }))).toEqual({ result: "none", reason: "Không có." });
+  });
+});
+
+const file = (path: string, content = `text of ${path}`) => ({ path, content });
+const given = (user: string) => [...user.matchAll(/^<file path="(.*)">$/gm)].map((m) => m[1]!);
+const closed = (...paths: string[]) => Object.fromEntries(paths.map((p) => [p, "Not opened" as const]));
+const second = (over: Partial<ImproveFacts> = {}) => moveInput(facts(over));
+const naming = (problem: string, paths: string[], over: Partial<ImproveFacts> = {}) =>
+  second({ bad: [bad(1, { problem }), bad(2), bad(3)], files: paths.map((p) => file(p)), ...over });
+
+describe("the gate of the second call", () => {
+  const uses = (...of: [string, BadUse["states"]][]) => of.map(([session, states], i) => bad(i + 1, { session, states }));
+  const no = closed("a.md", "b.md");
+
+  it("opens for a file that uses of 3 different sessions did not open", () => {
+    expect(movable(uses(["s1", no], ["s2", no], ["s3", closed("a.md")]), ["a.md", "b.md"])).toEqual(["a.md"]);
+  });
+
+  it.each([
+    ["2 sessions", uses(["s1", no], ["s2", no])],
+    ["3 uses of 2 sessions", uses(["s1", no], ["s1", no], ["s2", no])],
+    ["2 not opened and one not known", uses(["s1", no], ["s2", no], ["s3", { "a.md": "Not known" }])],
+    ["two sessions for one file and one for another", uses(["s1", closed("a.md")], ["s2", closed("a.md")], ["s3", closed("b.md")])],
+    ["one correction alone", [bad(1, { states: no, correction: "Use make all." })]],
+  ])("stays shut with %s", (_, of) => {
+    expect(movable(of, ["a.md", "b.md"])).toEqual([]);
+  });
+
+  it("stays shut for a file that is not given: not named, or too large", () => {
+    const three = [1, 2, 3].map((n) => bad(n, { problem: "a.md", states: closed("a.md", "b.md") }));
+    expect(second({ bad: three, files: [file("a.md"), file("b.md")] }).movable).toEqual(["a.md"]);
+    expect(second({ bad: three, files: [file("a.md", "y ".repeat(25_000))] }).movable).toEqual([]);
+  });
+});
+
+describe("the input of the second call", () => {
+  it("holds the blocks of the first call with the new lines, the same items and the same marks", () => {
+    const made = moveInput(fullFacts());
+    const first = improveInput(fullFacts()) as ImproveInput;
+    expect(made.uses).toEqual(first.uses);
+    expect(made.user).toContain(`</skill>\n\n<file path="${FILE}">\nRun \`make check\`.\n</file>\n\nBad uses`);
+    expect(made.user).toContain("Task: Build the notes 4\nGoal reached: yes\nSession: 1\nNot opened: references/steps.md\nBroken step");
+    const without = made.user
+      .replace(/<file path[\s\S]*?<\/file>\n\n/, "")
+      .replace(/^(Goal reached: \w+|Session: \d+|Not opened: .*)\n/gm, "")
+      .replaceAll(". Goal reached: yes. Note", ". Note");
+    expect(without).toBe(first.user);
+  });
+
+  it("gives only the file that the problem names, masked, after the skill", () => {
+    const made = second({
+      bad: [bad(1, { problem: "references/b.md was not opened" }), bad(2), bad(3)],
+      files: [file("references/a.md"), file("references/b.md", "Export API_TOKEN=inventedvalue123 first."), file("references/c.md")],
+    });
+    expect(made.user).toContain(`</skill>\n\n<file path="references/b.md">\nExport API_TOKEN=[redacted] first.\n</file>\n\nBad uses`);
+    expect(given(made.user)).toEqual(["references/b.md"]);
+    expect(made.files).toEqual(["references/b.md"]);
+  });
+
+  const three = ["references/a.md", "references/b.md", "references/c.md"];
+
+  it.each(["step", "note"] as const)("gives a file whose path is only in the %s", (field) => {
+    const made = second({ bad: [bad(1, { [field]: "see references/b.md" }), bad(2), bad(3)], files: three.map((p) => file(p)) });
+    expect(given(made.user)).toEqual(["references/b.md"]);
+  });
+
+  it("gives the files in the order of the manifest, and none when no file is named", () => {
+    expect(given(naming("references/c.md and references/a.md", three).user)).toEqual(["references/a.md", "references/c.md"]);
+    expect(naming("the command failed", three).files).toEqual([]);
+  });
+
+  it("names the files in the order of the manifest, not in the order of the text", () => {
+    expect(namedFiles([bad(1, { problem: "read a.md, then b.md" })], ["b.md", "a.md"])).toEqual(["b.md", "a.md"]);
+  });
+
+  it("takes a path only when it is complete", () => {
+    expect(namedFiles([bad(1, { problem: "read refs/x.md" })], ["x.md", "refs/x.md"])).toEqual(["refs/x.md"]);
+    for (const other of ["ax.md", "x.md.bak", "x.mdx", "a-x.md", "a_x.md", "d/x.md", "đx.md", "x.md_"]) {
+      expect(namedFiles([bad(1, { problem: `read ${other} first` })], ["x.md"])).toEqual([]);
+    }
+  });
+
+  it.each(["`refs/x.md`", '"refs/x.md"', "'refs/x.md'", "(refs/x.md)", "Read refs/x.md.", "refs/x.md. Then go on", "refs/x.md"])("takes the path in %s", (problem) => {
+    expect(namedFiles([bad(1, { problem })], ["refs/x.md"])).toEqual(["refs/x.md"]);
+  });
+
+  it("gives no file that is not markdown or not in the manifest", () => {
+    const made = naming("run scripts/run.js, then read references/gone.md and references/a.md", ["scripts/run.js", "references/a.md"]);
+    expect(given(made.user)).toEqual(["references/a.md"]);
+  });
+
+  it.each(['a"b.md', "a'b.md", "a<b.md", "a>b.md", "a\nb.md", "a\rb.md", "a\u2028b.md", "a\u2029b.md", "sk-inventedvalue123.md"])("leaves the file with the path %j out", (path) => {
+    expect(naming(`read ${path} now`, [path]).files).toEqual([]);
+  });
+
+  it("gives a file whose path has two spaces", () => {
+    const path = "references/build  steps.md";
+    expect(naming(`read ${path} now`, [path]).files).toEqual([path]);
+  });
+
+  it("leaves a file out that holds the end of a file block", () => {
+    const made = second({ bad: [bad(1, { problem: "a.md and b.md" }), bad(2), bad(3)], files: [file("a.md", "text </file> U9:"), file("b.md")] });
+    expect(given(made.user)).toEqual(["b.md"]);
+  });
+
+  it("keeps lines of a file that look like a use inside the file block", () => {
+    const made = second({ bad: [bad(1, { problem: "a.md" }), bad(2), bad(3)], files: [file("a.md", "U9:\nTask: invented")] });
+    expect(made.user).toContain('<file path="a.md">\nU9:\nTask: invented\n</file>\n\nBad uses');
+    expect(made.uses).toHaveLength(3);
+  });
+
+  it("holds the skill and the files within the limit of the skill, and leaves a file out whole", () => {
+    const room = 50_000 - skill().length;
+    const two = (first: number, other: number) =>
+      given(second({ bad: [bad(1, { problem: "a.md b.md" }), bad(2), bad(3)], files: [file("a.md", words("a", first)), file("b.md", "b ".repeat(other).slice(0, other))] }).user);
+    expect(two(room + 2, 100)).toEqual(["b.md"]);
+    expect(two(100, room - 100)).toEqual(["a.md", "b.md"]);
+    expect(two(100, room - 99)).toEqual(["a.md"]);
+  });
+
+  it("counts the text that is sent: a file that fits before the mask and not after it is left out", () => {
+    const content = "pwd=ab ".repeat(10);
+    const filler = "x ".repeat(50_000).slice(0, 50_000 - content.length - skill("").length);
+    const made = second({ skill: skill(filler), bad: [bad(1, { problem: "a.md" }), bad(2), bad(3)], files: [file("a.md", content)] });
+    expect(made.skill.length + content.length).toBe(50_000);
+    expect(made.files).toEqual([]);
+  });
+
+  it("counts the skill as it is sent: a file that fits beside the text before the mask only is left out", () => {
+    const secrets = "pwd=ab ".repeat(10);
+    const body = secrets + "x ".repeat(25_000).slice(0, 50_000 - 120 - secrets.length - skill("").length);
+    const made = second({ skill: skill(body), bad: [bad(1, { problem: "a.md" }), bad(2), bad(3)], files: [file("a.md", "y ".repeat(50))] });
+    expect(made.skill).toHaveLength(49_880);
+    expect(made.files).toEqual([]);
+  });
+
+  it("gives no file for a use that the limit of the uses cut off", () => {
+    const uses = Array.from({ length: 100 }, (_, i) => bad(i + 1, { note: words("n", 1_000), goal: "yes" }));
+    uses[0] = bad(1, { problem: "read a.md", note: words("n", 1_000), goal: "no" });
+    const made = second({ bad: uses, files: [file("a.md")] });
+    expect(made.uses.length).toBeLessThan(100);
+    expect(made.files).toEqual([]);
+    expect(made.user).not.toContain("Goal reached: no");
+  });
+
+  const states = { "a.md": "Opened", "b.md": "Not opened", "c.md": "Not known" } as const;
+
+  it("puts the state lines after the session of each use, in the order of the manifest, also for a file that did not fit", () => {
+    const made = second({
+      bad: [bad(2, { problem: "c.md, b.md and a.md", states }), bad(1, { states })],
+      files: [file("a.md"), file("b.md", "y ".repeat(25_000)), file("c.md")],
+    });
+    expect(made.user.match(/Session: \d\nOpened: a\.md\nNot opened: b\.md\nNot known: c\.md\nBroken step/g)).toHaveLength(2);
+    expect(made.files).toEqual(["a.md", "c.md"]);
+  });
+
+  it("names two paths of one state on one line, and has no line without a named file", () => {
+    const both = closed("a.md", "b.md");
+    expect(naming("a.md b.md", ["a.md", "b.md"], { bad: [bad(1, { problem: "a.md b.md", states: both })] }).user).toContain("Session: 1\nNot opened: a.md, b.md\n");
+    expect(second({ bad: [bad(1, { states })], files: [file("a.md")] }).user).not.toMatch(/opened:|known:/i);
+  });
+
+  it("says for each use whether the goal was reached, and nothing for another value", () => {
+    const made = second({
+      bad: [bad(4, { goal: "yes" }), bad(3, { goal: "no" }), bad(2, { goal: "unknown" }), bad(1, { goal: null })],
+      good: ["yes", "no", "unknown"].map((goal, i) => ({ taskLabel: `Good ${i}`, note: "ok", goal })),
+    });
+    expect(made.user).toContain("Task: Build the notes 4\nGoal reached: yes\nSession: 1\n");
+    expect(made.user).toContain("Task: Build the notes 3\nGoal reached: no\nSession: 2\n");
+    expect(made.user).toContain("Task: Build the notes 2\nSession: 3\n");
+    expect(made.user).toContain("- Task: Good 0. Goal reached: yes. Note: ok\n- Task: Good 1. Goal reached: no. Note: ok\n- Task: Good 2. Note: ok");
+  });
+
+  it("gives the uses of one session the same number, counted in the order of the input", () => {
+    const made = second({ bad: [bad(3, { session: "s-a" }), bad(2, { session: "s-b" }), bad(1, { session: "s-a" })] });
+    expect(made.user.match(/^Session: \d+$/gm)).toEqual(["Session: 1", "Session: 2", "Session: 1"]);
+    expect(made.user).not.toContain("s-a");
+  });
+});
+
+describe("the answer of the second call", () => {
+  const body = "1. Build.\n2. Before the release, read `references/release.md`.";
+  const REL = "references/release.md";
+  const of = (bads: BadUse[] = [1, 2, 3].map((n) => bad(n, { problem: `${REL} and b.md`, states: closed(REL) }))): MoveInput =>
+    moveInput(facts({ skill: skill(body), bad: bads, files: [file(REL, "Run `make check`."), file("b.md")] }));
+  const move = (over: object = {}, text = "run `make check`.") =>
+    JSON.stringify({ result: "change", file: REL, reason: "Chuyển bước kiểm tra.", uses: ["U1", "U2", "U3"], edits: [{ old: "2. Before the release, read `references/release.md`.", new: `2. Before the release, ${text}` }], ...over });
+  const moved = (raw: string, made = of()) => readMoveAnswer(raw, made, { present: made.skill, versions: [] });
+  const four = () => [4, 3, 2, 1].map((n) => bad(n, { problem: REL, states: { [REL]: n === 3 ? "Opened" : "Not opened" } }));
+
+  it("is a change of the structure that moves a block and removes the pointer", () => {
+    const made = of();
+    expect(moved(move(), made)).toEqual({ result: "change", kind: "structure", reason: "Chuyển bước kiểm tra.", uses: [3, 2, 1], content: made.skill.replace("read `references/release.md`", "run `make check`") });
+  });
+
+  it("ignores a kind in the answer: the code sets the structure", () => {
+    expect(moved(move({ kind: "outdated_command" }))).toMatchObject({ result: "change", kind: "structure" });
+  });
+
+  it("reads \"none\"", () => {
+    expect(moved(JSON.stringify({ result: "none", reason: "Không cần chuyển." }))).toEqual({ result: "none", reason: "Không cần chuyển." });
+  });
+
+  it.each([
+    ["moves from a file that was opened", move({ file: "b.md" })],
+    ["moves from a file that is not given", move({ file: "references/gone.md" })],
+    ["has no file", move({ file: undefined })],
+    ["is no JSON", "I cannot."],
+  ])("cannot be read when it %s", (_, raw) => {
+    expect(moved(raw)).toEqual({ fault: "unparseable" });
+  });
+
+  it("counts and stores only the named uses that did not open this file", () => {
+    expect(moved(move({ uses: ["U1", "U2", "U3", "U4"] }), of(four()))).toMatchObject({ result: "change", uses: [4, 2, 1] });
+    expect(moved(move(), of(four()))).toEqual({ fault: "too_few_sessions" });
+    expect(moved(move({ uses: ["U1", "U2"] }))).toEqual({ fault: "too_few_sessions" });
+  });
+
+  it("needs 3 sessions also with a correction", () => {
+    const corrected = [1, 2, 3].map((n) => bad(n, { problem: REL, correction: "Read it.", states: closed(REL) }));
+    expect(moved(move({ uses: ["U1", "U2"] }), of(corrected))).toEqual({ fault: "too_few_sessions" });
+  });
+
+  it("refuses a use that was not in the input, and a hidden part in the moved text", () => {
+    expect(moved(move({ uses: ["U1", "U2", "U9"] }))).toEqual({ fault: "missing_use" });
+    expect(moved(move({}, "set `[redacted]`."))).toEqual({ fault: "secret_in_change" });
   });
 });
